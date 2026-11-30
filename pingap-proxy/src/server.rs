@@ -2684,8 +2684,11 @@ impl ProxyHttp for Server {
             connection_only,
             retrying_status,
         );
-        if e.retry() && !connection_only {
-            remember_failed_backend(ctx);
+        if e.retry() {
+            ctx.upstream.status = None;
+            if !connection_only {
+                remember_failed_backend(ctx);
+            }
         }
         e
     }
@@ -8897,5 +8900,126 @@ addr = "127.0.0.1:6188"
             .await
             .unwrap();
         assert_eq!(Some(StatusCode::FORBIDDEN), ctx.state.status);
+    }
+
+    #[tokio::test]
+    async fn test_status_retry_clears_upstream_status_for_circuit_breaker() {
+        use pingap_core::UpstreamInstance;
+        use pingora::upstreams::peer::Peer;
+
+        #[derive(Default)]
+        struct Recorder {
+            responses: std::sync::Mutex<Vec<(String, u16)>>,
+            transport_failures: std::sync::Mutex<Vec<String>>,
+        }
+        impl UpstreamInstance for Recorder {
+            fn on_transport_failure(&self, address: &str) {
+                self.transport_failures
+                    .lock()
+                    .unwrap()
+                    .push(address.to_string());
+            }
+            fn on_response(&self, address: &str, status: StatusCode) {
+                self.responses
+                    .lock()
+                    .unwrap()
+                    .push((address.to_string(), status.as_u16()));
+            }
+            fn completed(&self) -> i32 {
+                0
+            }
+        }
+
+        let toml = TEST_TOML
+            .replace(
+                "addrs = [\"127.0.0.1:5000\"]",
+                "addrs = [\"127.0.0.1:5000\", \"127.0.0.1:5002\"]",
+            )
+            .replace(
+                "upstream = \"charts\"",
+                "upstream = \"charts\"\nretry_status_codes = \"503\"\nmax_retries = 1",
+            );
+        let server = new_server_from(&toml, None);
+
+        // (a) Attempt 1 returns 503 (retried) -> attempt 2 hits transport error before headers.
+        let (mut session, _client) = new_duplex_session(
+            "GET /vicanso/pingap HTTP/1.1\r\nHost: a\r\n\r\n",
+        )
+        .await;
+        let mut ctx = Ctx::default();
+        server
+            .early_request_filter(&mut session, &mut ctx)
+            .await
+            .unwrap();
+
+        let peer1 = server.upstream_peer(&mut session, &mut ctx).await.unwrap();
+        let addr1 = peer1.address().to_string();
+        let recorder = Arc::new(Recorder::default());
+        ctx.upstream.upstream_instance = Some(recorder.clone());
+
+        let mut resp503 = ResponseHeader::build(503, None).unwrap();
+        let err1 = server
+            .upstream_response_filter(&mut session, &mut resp503, &mut ctx)
+            .await
+            .unwrap_err();
+        assert_eq!(Some(StatusCode::SERVICE_UNAVAILABLE), ctx.upstream.status);
+
+        let err1 = server.error_while_proxy(
+            &peer1,
+            &mut session,
+            err1,
+            &mut ctx,
+            false,
+        );
+        assert!(err1.retry());
+        assert_eq!(None, ctx.upstream.status);
+        assert!(recorder.transport_failures.lock().unwrap().is_empty());
+
+        let peer2 = server.upstream_peer(&mut session, &mut ctx).await.unwrap();
+        let addr2 = peer2.address().to_string();
+        assert_ne!(addr1, addr2);
+        ctx.upstream.upstream_instance = Some(recorder.clone());
+
+        let err2 =
+            pingora::Error::new(pingora::ErrorType::ReadTimedout).into_up();
+        let err2 = server.error_while_proxy(
+            &peer2,
+            &mut session,
+            err2,
+            &mut ctx,
+            false,
+        );
+        assert!(!err2.retry());
+        assert_eq!(vec![addr2], *recorder.transport_failures.lock().unwrap());
+        assert_eq!(vec![(addr1, 503)], *recorder.responses.lock().unwrap());
+
+        // (b) When retry budget denies retrying, `ctx.upstream.status` stays `Some(503)`.
+        let (mut session_b, _client_b) = new_duplex_session(
+            "GET /vicanso/pingap HTTP/1.1\r\nHost: a\r\n\r\n",
+        )
+        .await;
+        let mut ctx_b = Ctx::default();
+        ctx_b.upstream.retries = 1;
+        ctx_b.upstream.max_retries = Some(1);
+        ctx_b.upstream.status = Some(StatusCode::SERVICE_UNAVAILABLE);
+        ctx_b.state.retrying_status = true;
+        let mut forced = pingora::Error::explain(
+            pingora::ErrorType::HTTPStatus(503),
+            "retryable upstream status",
+        );
+        forced.as_up();
+        forced.set_retry(true);
+        let err_b = server.error_while_proxy(
+            &peer1,
+            &mut session_b,
+            forced,
+            &mut ctx_b,
+            false,
+        );
+        assert!(!err_b.retry());
+        assert_eq!(
+            Some(StatusCode::SERVICE_UNAVAILABLE),
+            ctx_b.upstream.status
+        );
     }
 }
