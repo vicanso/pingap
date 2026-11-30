@@ -42,7 +42,7 @@ use tracing::{error, info};
 pub type BinaryMeta = (Bytes, Bytes);
 
 /// Body payload returned by [`HttpCacheStorage::lookup_hit`].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug)]
 pub enum HitBody {
     /// Body already buffered in memory (e.g. TinyUFO hot hit or small entry).
     Memory(Bytes),
@@ -52,7 +52,34 @@ pub enum HitBody {
         path: PathBuf,
         body_offset: u64,
         body_len: usize,
+        file: Option<std::fs::File>,
     },
+}
+
+#[cfg(test)]
+impl PartialEq for HitBody {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Memory(a), Self::Memory(b)) => a == b,
+            (
+                Self::Disk {
+                    path: p1,
+                    body_offset: o1,
+                    body_len: l1,
+                    file: f1,
+                },
+                Self::Disk {
+                    path: p2,
+                    body_offset: o2,
+                    body_len: l2,
+                    file: f2,
+                },
+            ) => {
+                p1 == p2 && o1 == o2 && l1 == l2 && f1.is_some() == f2.is_some()
+            },
+            _ => false,
+        }
+    }
 }
 
 /// Represents a cached object containing metadata and body content
@@ -916,13 +943,27 @@ impl HandleHit for CompleteHit {
 impl DiskHit {
     /// Creates a lazy disk-backed hit handler over `[0, body_len)` starting at
     /// `body_offset` in `path`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(path: PathBuf, body_offset: u64, body_len: usize) -> Self {
+        Self::from_file(path, None, body_offset, body_len)
+    }
+
+    /// Creates a lazy disk-backed hit handler from an already-opened `file`
+    /// positioned at `body_offset`, or falls back to opening `path` lazily when
+    /// `file` is `None`.
+    pub fn from_file(
+        path: PathBuf,
+        file: Option<std::fs::File>,
+        body_offset: u64,
+        body_len: usize,
+    ) -> Self {
+        let needs_seek = file.is_none();
         Self {
             path,
             body_offset,
             body_len,
-            file: None,
-            needs_seek: true,
+            file,
+            needs_seek,
             done: false,
             range_start: 0,
             range_end: body_len,
@@ -1222,7 +1263,13 @@ impl Storage for HttpCache {
                     path,
                     body_offset,
                     body_len,
-                } => Box::new(DiskHit::new(path, body_offset, body_len)),
+                    file,
+                } => Box::new(DiskHit::from_file(
+                    path,
+                    file,
+                    body_offset,
+                    body_len,
+                )),
             };
             Ok(Some((meta, hit_handler)))
         } else {

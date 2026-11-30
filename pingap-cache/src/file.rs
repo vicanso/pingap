@@ -822,6 +822,7 @@ enum ColdHitInspect {
         meta: BinaryMeta,
         body_offset: u64,
         body_len: usize,
+        file: Option<std::fs::File>,
     },
 }
 
@@ -917,6 +918,10 @@ fn inspect_cache_file_sync(
             meta: (Bytes::from(meta0), Bytes::from(meta1)),
             body_offset,
             body_len,
+            #[cfg(unix)]
+            file: Some(src),
+            #[cfg(not(unix))]
+            file: None,
         }),
         Err(e) if e.kind() == ErrorKind::UnexpectedEof => {
             drop(src);
@@ -2189,6 +2194,7 @@ impl HttpCacheStorage for FileCache {
                 meta,
                 body_offset,
                 body_len,
+                file: file_handle,
             } => {
                 #[cfg(test)]
                 self.cold_disk_reads.fetch_add(1, Ordering::Relaxed);
@@ -2207,6 +2213,7 @@ impl HttpCacheStorage for FileCache {
                         path: file,
                         body_offset,
                         body_len,
+                        file: file_handle,
                     },
                 )))
             },
@@ -3938,14 +3945,20 @@ mod tests {
             looked_meta
         );
         let expected_offset = (8 + meta0.len() + meta1.len()) as u64;
-        assert_eq!(
-            HitBody::Disk {
-                path: file_path.clone(),
-                body_offset: expected_offset,
-                body_len: large_body.len(),
-            },
-            hit_body
-        );
+        let HitBody::Disk {
+            path,
+            body_offset,
+            body_len,
+            file: disk_file,
+        } = hit_body
+        else {
+            panic!("expected HitBody::Disk");
+        };
+        assert_eq!(file_path, path);
+        assert_eq!(expected_offset, body_offset);
+        assert_eq!(large_body.len(), body_len);
+        assert_eq!(cfg!(unix), disk_file.is_some());
+        drop(disk_file);
         assert_eq!(true, reader.get_hot(&combined).is_none());
 
         for _ in 0..200 {
@@ -4559,5 +4572,227 @@ mod tests {
         assert!(cold.get(&k_a1.combined(), b"ns-a").await.unwrap().is_none());
         assert!(cold.get(&k_b1.combined(), b"ns-b").await.unwrap().is_some());
         assert!(cold.get(&k_empty.combined(), b"").await.unwrap().is_some());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_disk_hit_survives_update_meta_offset_shift() {
+        use super::super::http_cache::{DiskHit, HttpCache};
+        use pingora::cache::key::CacheHashKey;
+        use pingora::cache::storage::HandleHit;
+        use pingora::cache::{CacheKey, CacheMeta, Storage};
+
+        let dir = tempdir().unwrap();
+        let cfg = format!("{}?cache_max=0", dir.path().to_str().unwrap());
+        let cache = Arc::new(FileCache::new(&cfg).unwrap());
+        let now = SystemTime::now();
+        let mut resp = pingora::http::ResponseHeader::build(200, None).unwrap();
+        resp.insert_header("etag", "\"v1\"").unwrap();
+        let meta =
+            CacheMeta::new(now + Duration::from_secs(60), now, 0, 0, resp);
+        let (m0, m1) = meta.serialize().unwrap();
+
+        let body: Vec<u8> = (0..150_000u32).map(|i| (i % 251) as u8).collect();
+        let mut cache_key = CacheKey::new("ns", "/race-update-meta");
+        cache_key.user_tag = "ns".to_string();
+        let combined = cache_key.combined();
+        cache
+            .put(
+                &combined,
+                b"ns",
+                CacheObject {
+                    meta: (Bytes::from(m0.clone()), Bytes::from(m1.clone())),
+                    body: Bytes::from(body.clone()),
+                },
+            )
+            .await
+            .unwrap();
+        let file_path = cache.get_file_path(&combined, "ns");
+        let original_len = std::fs::metadata(&file_path).unwrap().len();
+
+        // 1. Direct `lookup_hit` -> `DiskHit::from_file`, then `update_meta`
+        //    grows metadata by > 128 bytes (atomic rename shifts `body_offset`).
+        let (_, hit_body) =
+            cache.lookup_hit(&combined, b"ns").await.unwrap().unwrap();
+        let HitBody::Disk {
+            path,
+            body_offset,
+            body_len,
+            file,
+        } = hit_body
+        else {
+            panic!("expected HitBody::Disk");
+        };
+        assert_eq!(true, file.is_some());
+        let mut hit = DiskHit::from_file(path, file, body_offset, body_len);
+
+        let bigger_meta = (
+            Bytes::from(vec![b'M'; m0.len() + 160]),
+            Bytes::from(vec![b'N'; m1.len() + 160]),
+        );
+        assert_eq!(
+            true,
+            cache
+                .update_meta(&combined, b"ns", bigger_meta)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            true,
+            std::fs::metadata(&file_path).unwrap().len() >= original_len + 128
+        );
+
+        let mut full_read = Vec::with_capacity(body.len());
+        while let Some(piece) = hit.read_body().await.unwrap() {
+            full_read.extend_from_slice(&piece);
+        }
+        assert_eq!(body, full_read);
+
+        // 2. Range seek after `HttpCache::update_meta` with larger serialized
+        //    headers (>128B growth after header compression) must still seek
+        //    relative to the retained fd's original offset.
+        let http_cache: &'static HttpCache = Box::leak(Box::new(
+            HttpCache::new(Some(cache.directory.clone()), cache.clone(), 0),
+        ));
+        let span = pingora::cache::trace::Span::inactive().handle();
+        // Restore valid `CacheMeta` before `HttpCache::lookup` deserializes it.
+        http_cache
+            .update_meta(&cache_key, &meta, &span)
+            .await
+            .unwrap();
+        let (_, mut range_hit) =
+            http_cache.lookup(&cache_key, &span).await.unwrap().unwrap();
+        let len_before_range_update =
+            std::fs::metadata(&file_path).unwrap().len();
+
+        let mut even_larger_resp =
+            pingora::http::ResponseHeader::build(200, None).unwrap();
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let noisy_header: String = (0..512)
+            .map(|_| {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                char::from(b'a' + ((state >> 32) % 26) as u8)
+            })
+            .collect();
+        even_larger_resp
+            .insert_header("x-large-meta", noisy_header)
+            .unwrap();
+        let even_larger_meta = CacheMeta::new(
+            now + Duration::from_secs(180),
+            now,
+            0,
+            0,
+            even_larger_resp,
+        );
+        http_cache
+            .update_meta(&cache_key, &even_larger_meta, &span)
+            .await
+            .unwrap();
+        assert_eq!(
+            true,
+            std::fs::metadata(&file_path).unwrap().len()
+                >= len_before_range_update + 128
+        );
+        range_hit.seek(1_024, Some(100_000)).unwrap();
+        let mut range_read = Vec::new();
+        while let Some(piece) = range_hit.read_body().await.unwrap() {
+            range_read.extend_from_slice(&piece);
+        }
+        assert_eq!(&body[1_024..100_000], range_read.as_slice());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_disk_hit_survives_unlink_after_lookup() {
+        use super::super::http_cache::DiskHit;
+        use pingora::cache::storage::HandleHit;
+
+        let dir = tempdir().unwrap();
+        let cfg = format!("{}?cache_max=0", dir.path().to_str().unwrap());
+        let cache = FileCache::new(&cfg).unwrap();
+        let body: Vec<u8> = (0..150_000u32).map(|i| (i % 241) as u8).collect();
+
+        let k_remove = key("unlink-remove");
+        cache
+            .put(
+                &k_remove,
+                b"ns",
+                CacheObject {
+                    meta: (
+                        Bytes::from_static(b"meta0"),
+                        Bytes::from_static(b"meta1"),
+                    ),
+                    body: Bytes::from(body.clone()),
+                },
+            )
+            .await
+            .unwrap();
+        let remove_path = cache.get_file_path(&k_remove, "ns");
+        let (_, hit_body) =
+            cache.lookup_hit(&k_remove, b"ns").await.unwrap().unwrap();
+        let HitBody::Disk {
+            path,
+            body_offset,
+            body_len,
+            file,
+        } = hit_body
+        else {
+            panic!("expected HitBody::Disk");
+        };
+        let mut hit = DiskHit::from_file(path, file, body_offset, body_len);
+
+        // Unlink via `remove` before reading any body bytes.
+        cache.remove(&k_remove, b"ns").await.unwrap();
+        assert_eq!(false, remove_path.exists());
+
+        let mut read_after_remove = Vec::with_capacity(body.len());
+        while let Some(piece) = hit.read_body().await.unwrap() {
+            read_after_remove.extend_from_slice(&piece);
+        }
+        assert_eq!(body, read_after_remove);
+
+        // Also verify eviction via `clear` after `lookup_hit` keeps the body readable.
+        let k_clear = key("unlink-clear");
+        cache
+            .put(
+                &k_clear,
+                b"ns",
+                CacheObject {
+                    meta: (
+                        Bytes::from_static(b"meta0"),
+                        Bytes::from_static(b"meta1"),
+                    ),
+                    body: Bytes::from(body.clone()),
+                },
+            )
+            .await
+            .unwrap();
+        let clear_path = cache.get_file_path(&k_clear, "ns");
+        let (_, hit_body_clear) =
+            cache.lookup_hit(&k_clear, b"ns").await.unwrap().unwrap();
+        let HitBody::Disk {
+            path,
+            body_offset,
+            body_len,
+            file,
+        } = hit_body_clear
+        else {
+            panic!("expected HitBody::Disk");
+        };
+        let mut hit_clear =
+            DiskHit::from_file(path, file, body_offset, body_len);
+
+        let stats = cache
+            .clear(SystemTime::now() + Duration::from_secs(60))
+            .await
+            .unwrap();
+        assert_eq!(1, stats.success);
+        assert_eq!(false, clear_path.exists());
+
+        let mut read_after_clear = Vec::with_capacity(body.len());
+        while let Some(piece) = hit_clear.read_body().await.unwrap() {
+            read_after_clear.extend_from_slice(&piece);
+        }
+        assert_eq!(body, read_after_clear);
     }
 }
