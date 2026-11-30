@@ -27,7 +27,7 @@ use crate::{
 };
 use bytesize::ByteSize;
 use serde::Serialize;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::str::FromStr;
 use toml::Value;
 use toml::map::Map;
@@ -338,7 +338,14 @@ fn parse_nginx_location_selector(head: &[String]) -> String {
         head.get(2).map(String::as_str),
     ) {
         (Some("="), Some(p)) => format!("={p}"),
-        (Some("~" | "~*"), Some(p)) => format!("~{p}"),
+        (Some("~"), Some(p)) => format!("~{p}"),
+        (Some("~*"), Some(p)) => {
+            if p.starts_with("(?i)") {
+                format!("~{p}")
+            } else {
+                format!("~(?i){p}")
+            }
+        },
         (Some("^~"), Some(p)) => p.to_string(),
         (Some(p), None) => p.to_string(),
         (Some(a), Some(b)) => format!("{a} {b}"),
@@ -532,6 +539,115 @@ fn finalize_nginx_location(
     loc_name
 }
 
+fn addrs_overlap(a: &str, b: &str) -> bool {
+    a.split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .any(|addr_a| {
+            b.split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .any(|addr_b| addr_a == addr_b)
+        })
+}
+
+fn merge_server_entry(
+    existing_name: &str,
+    existing: &mut ServerConf,
+    incoming_name: &str,
+    incoming: ServerConf,
+    source: &str,
+    warnings: &mut Vec<String>,
+) {
+    let existing_tls = existing.global_certificates.unwrap_or(false);
+    let incoming_tls = incoming.global_certificates.unwrap_or(false);
+    if existing_tls != incoming_tls {
+        warnings.push(format!(
+            "{source} server({incoming_name}) shares addr '{}' with '{existing_name}', colliding TLS and non-TLS listeners",
+            incoming.addr
+        ));
+    }
+    if existing_tls || incoming_tls {
+        existing.global_certificates = Some(true);
+    }
+    if existing.enabled_h2.unwrap_or(false)
+        || incoming.enabled_h2.unwrap_or(false)
+    {
+        existing.enabled_h2 = Some(true);
+    }
+    if let Some(new_locs) = incoming.locations {
+        let locs = existing.locations.get_or_insert_with(Vec::new);
+        for loc in new_locs {
+            if !locs.contains(&loc) {
+                locs.push(loc);
+            }
+        }
+    }
+}
+
+fn insert_or_merge_server(
+    config: &mut PingapConfig,
+    name: String,
+    incoming: ServerConf,
+    source: &str,
+    warnings: &mut Vec<String>,
+) {
+    let target = config
+        .servers
+        .iter()
+        .find(|(_, existing)| existing.addr == incoming.addr)
+        .map(|(k, _)| k.clone())
+        .or_else(|| {
+            config
+                .servers
+                .iter()
+                .find(|(_, existing)| {
+                    addrs_overlap(&existing.addr, &incoming.addr)
+                })
+                .map(|(k, _)| k.clone())
+        });
+    if let Some(existing_name) = target {
+        let new_parts: Vec<String> = incoming
+            .addr
+            .split(',')
+            .map(str::trim)
+            .filter(|part| {
+                !part.is_empty()
+                    && !config.servers.iter().any(|(other_name, srv)| {
+                        other_name != &existing_name
+                            && addrs_overlap(&srv.addr, part)
+                    })
+            })
+            .map(str::to_string)
+            .collect();
+        if let Some(existing) = config.servers.get_mut(&existing_name) {
+            let mut merged_parts: Vec<String> = existing
+                .addr
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+            for part in new_parts {
+                if !merged_parts.contains(&part) {
+                    merged_parts.push(part);
+                }
+            }
+            existing.addr = merged_parts.join(",");
+            merge_server_entry(
+                &existing_name,
+                existing,
+                &name,
+                incoming,
+                source,
+                warnings,
+            );
+            return;
+        }
+    }
+    config.servers.insert(name, incoming);
+}
+
 fn collect_nginx_server(
     body: &[NginxItem],
     server_idx: usize,
@@ -696,7 +812,8 @@ fn collect_nginx_server(
     } else {
         addrs.join(",")
     };
-    config.servers.insert(
+    insert_or_merge_server(
+        config,
         server_name,
         ServerConf {
             addr: listen_addr,
@@ -706,6 +823,8 @@ fn collect_nginx_server(
             enabled_h2: enable_h2.then_some(true),
             ..Default::default()
         },
+        "nginx",
+        warnings,
     );
 }
 
@@ -1204,19 +1323,20 @@ fn build_caddy_site(
     }
 
     let listen_port = port.unwrap_or(if has_tls { 443 } else { 80 });
-    let grouped = BTreeMap::from([(server_name, server_locations)]);
-    for (name, locs) in grouped {
-        config.servers.insert(
-            name,
-            ServerConf {
-                addr: format!("0.0.0.0:{listen_port}"),
-                locations: (!locs.is_empty()).then_some(locs),
-                global_certificates: has_tls.then_some(true),
-                enabled_h2: has_tls.then_some(true),
-                ..Default::default()
-            },
-        );
-    }
+    insert_or_merge_server(
+        config,
+        server_name,
+        ServerConf {
+            addr: format!("0.0.0.0:{listen_port}"),
+            locations: (!server_locations.is_empty())
+                .then_some(server_locations),
+            global_certificates: has_tls.then_some(true),
+            enabled_h2: has_tls.then_some(true),
+            ..Default::default()
+        },
+        "caddy",
+        warnings,
+    );
 }
 
 /// Translates a `Caddyfile` into a draft Pingap TOML configuration plus
@@ -1337,5 +1457,119 @@ mod tests {
                 .values()
                 .any(|l| { l.rewrite.as_deref() == Some("^/api(.*)$ $1") })
         );
+    }
+
+    #[test]
+    fn test_convert_nginx_merges_same_addr_vhosts_and_preserves_case_insensitive_regex()
+     {
+        let nginx_conf = r#"
+        http {
+            server {
+                listen 80;
+                server_name alpha.example.com;
+                location ~* \.(png|jpg)$ {
+                    proxy_pass http://127.0.0.1:8001;
+                }
+            }
+            server {
+                listen 80;
+                server_name beta.example.com;
+                location ~* (?i)\.(gif|webp)$ {
+                    proxy_pass http://127.0.0.1:8002;
+                }
+                location ~ /ExactCase$ {
+                    proxy_pass http://127.0.0.1:8002;
+                }
+            }
+        }
+        "#;
+
+        let res = convert_nginx_to_toml(nginx_conf).unwrap();
+        assert_eq!(1, res.servers);
+        assert_eq!(3, res.locations);
+        assert_eq!(2, res.upstreams);
+        assert!(res.warnings.is_empty(), "{:?}", res.warnings);
+
+        let parsed: PingapTomlConfig = toml::from_str(&res.toml).unwrap();
+        let cfg = parsed.to_pingap_config(false).unwrap();
+        cfg.validate().unwrap();
+
+        let srv = cfg.servers.values().next().unwrap();
+        assert_eq!("0.0.0.0:80", srv.addr);
+        assert_eq!(3, srv.locations.as_ref().unwrap().len());
+
+        let paths: Vec<&str> = cfg
+            .locations
+            .values()
+            .filter_map(|l| l.path.as_deref())
+            .collect();
+        assert!(paths.contains(&r"~(?i)\.(png|jpg)$"), "{paths:?}");
+        assert!(paths.contains(&r"~(?i)\.(gif|webp)$"), "{paths:?}");
+        assert!(paths.contains(&"~/ExactCase$"), "{paths:?}");
+
+        // Colliding TLS and non-TLS servers on the same address still merge
+        // and emit a collision warning.
+        let mixed_nginx = r#"
+        http {
+            server {
+                listen 8080;
+                server_name plain.example.com;
+                location / { proxy_pass http://127.0.0.1:9001; }
+            }
+            server {
+                listen 8080 ssl http2;
+                server_name tls.example.com;
+                ssl_certificate /tmp/cert.pem;
+                ssl_certificate_key /tmp/key.pem;
+                location / { proxy_pass http://127.0.0.1:9002; }
+            }
+        }
+        "#;
+        let mixed = convert_nginx_to_toml(mixed_nginx).unwrap();
+        assert_eq!(1, mixed.servers);
+        assert!(
+            mixed
+                .warnings
+                .iter()
+                .any(|w| w.contains("colliding TLS and non-TLS")),
+            "{:?}",
+            mixed.warnings
+        );
+        let mixed_cfg = toml::from_str::<PingapTomlConfig>(&mixed.toml)
+            .unwrap()
+            .to_pingap_config(false)
+            .unwrap();
+        let mixed_srv = mixed_cfg.servers.values().next().unwrap();
+        assert_eq!(Some(true), mixed_srv.global_certificates);
+        assert_eq!(Some(true), mixed_srv.enabled_h2);
+    }
+
+    #[test]
+    fn test_convert_caddy_merges_same_addr_sites_and_validates() {
+        let caddy = r#"
+        api.example.com {
+            reverse_proxy 127.0.0.1:3001
+        }
+        admin.example.com {
+            reverse_proxy 127.0.0.1:3002
+        }
+        "#;
+
+        let res = convert_caddy_to_toml(caddy).unwrap();
+        assert_eq!(1, res.servers);
+        assert_eq!(2, res.locations);
+        assert_eq!(2, res.upstreams);
+        assert_eq!(2, res.certificates);
+        assert!(res.warnings.is_empty(), "{:?}", res.warnings);
+
+        let parsed: PingapTomlConfig = toml::from_str(&res.toml).unwrap();
+        let cfg = parsed.to_pingap_config(false).unwrap();
+        cfg.validate().unwrap();
+
+        let srv = cfg.servers.values().next().unwrap();
+        assert_eq!("0.0.0.0:443", srv.addr);
+        assert_eq!(Some(true), srv.global_certificates);
+        assert_eq!(Some(true), srv.enabled_h2);
+        assert_eq!(2, srv.locations.as_ref().unwrap().len());
     }
 }
