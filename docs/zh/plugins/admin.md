@@ -95,7 +95,7 @@ tokens = ["deploy:4f0a...e1"]                    # 名称:sha256(token)
 readonly_tokens = ["monitor:9c2b...7d"]
 ```
 
-- **只读**的账号和 token 可以访问接口的全部 `GET`，不能做任何修改：`/configs` 下的 `POST`、`DELETE`（包括导入）和 `POST /restart` 返回 `403 Forbidden, this account is read-only`。它们能读到 admin 展示的一切，包括配置里的各种凭据：这个角色的意思是“改不坏东西”，不是“看不到密钥”。界面上不再显示这类账号做不了的操作——保存、删除、新建、导入、恢复历史版本、重启——并提示当前账号是只读的。这只是为了看的人方便：这类账号能做什么由接口决定，和页面显示什么无关。
+- **只读**的账号和 token 可以访问接口的全部 `GET`，不能做任何修改：`/configs` 下的 `POST`、`DELETE`（包括导入）和 `POST /restart` 返回 `403 Forbidden, this account is read-only`。通过 `/api/configs*`、`/api/config-history*` 和 `/api/configs/snapshots` 返回的配置密钥字段、凭据、私钥/证书以及解析后的 `$ENV:`/`$FILE:` 引用值，会对只读账号和 token 遮蔽为 `crc32:` 校验和；可写账号仍可查看原始值。界面上不再显示这类账号做不了的操作——保存、删除、新建、导入、恢复历史版本、重启——并提示当前账号是只读的。这只是为了看的人方便：这类账号能做什么由接口决定，和页面显示什么无关。
 - 一个用户名只能出现在两个列表之一，token 的名称不能重复。只配了只读的账号或 token、没有任何可写的时，插件会被拒绝：那样谁也改不了任何东西。
 - **API token** 给不经过登录页的调用方用——部署脚本、监控：
 

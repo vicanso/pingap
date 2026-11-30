@@ -136,13 +136,14 @@ readonly_tokens = ["monitor:9c2b...7d"]
 - **Read-only** accounts and tokens get every `GET` of the API and none of
   what changes something: `POST` and `DELETE` under `/configs` (an import
   included) and `POST /restart` are answered `403 Forbidden, this account is
-  read-only`. What they can read is everything the admin shows, the
-  credentials inside the configuration included: it is a role that can not
-  break anything, not one that is kept from secrets. The pages leave out what
-  such an account can not do - saving, removing, creating, importing,
-  restoring a version, restarting - and say that the account is read-only.
-  That is for the reader's sake: what such an account may do is decided by
-  the API, whatever a page shows.
+  read-only`. Secret fields, credentials, private keys/certificates, and
+  resolved `$ENV:`/`$FILE:` reference values returned across `/api/configs*`,
+  `/api/config-history*`, and `/api/configs/snapshots` are masked as `crc32:`
+  checksums for read-only accounts and tokens while writable accounts continue
+  to see raw values. The pages leave out what such an account can not do -
+  saving, removing, creating, importing, restoring a version, restarting - and
+  say that the account is read-only. That is for the reader's sake: what such
+  an account may do is decided by the API, whatever a page shows.
 - A user name is in one of the two lists, and the name of a token is there
   once. With read-only accounts or tokens and none that may write, the
   plugin is refused: nobody could change anything.
