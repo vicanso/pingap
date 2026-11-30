@@ -237,6 +237,9 @@ export function ExForm({
     defaultValues[item.name] = defaultValue;
   });
   const setUpdated = (key: string, value: unknown) => {
+    if (readOnly) {
+      return;
+    }
     // Compute from a ref so rapid edits never race on a stale closure, while
     // keeping sibling state setters and `onValueChange` outside any state
     // updater (React 19 forbids cross-component updates during render).
@@ -256,7 +259,7 @@ export function ExForm({
     resolver: zodResolver(schema as z.ZodSchema<Record<string, unknown>>),
     defaultValues,
   });
-  const dirty = updatedCount > 0;
+  const dirty = !readOnly && updatedCount > 0;
   // Saving and removing navigate on their way out (to the saved entity, or back
   // to the list). Those redirects run before the dirty count is cleared, so the
   // guard has to know to stand down for them. A ref, because useBlocker reads it
@@ -825,11 +828,11 @@ export function ExForm({
                 "sticky bottom-2 z-10 mt-4 flex flex-wrap items-center gap-2 rounded-lg border border-border bg-card/90 px-3 py-2.5 backdrop-blur-md sm:gap-3 sm:px-4 sm:py-3",
                 // Keep the bar clear of the home indicator on notched phones.
                 "pb-[max(0.625rem,env(safe-area-inset-bottom))] sm:pb-[max(0.75rem,env(safe-area-inset-bottom))]",
-                updatedCount > 0 &&
+                dirty &&
                   "border-primary/45 shadow-sm ring-1 ring-primary/20",
               )}
             >
-              {updatedCount > 0 && !readOnly && (
+              {dirty && (
                 <div className="machine hidden items-center rounded-full border border-primary/30 bg-primary/12 px-2.5 py-0.5 text-[11.5px] font-medium text-primary sm:inline-flex">
                   {updatedCount} {t("modified") || "modified"}
                 </div>
