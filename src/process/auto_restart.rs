@@ -1697,6 +1697,19 @@ impl ConfigObserverService {
     }
 }
 
+async fn wait_backoff_or_shutdown(
+    delay_ms: u32,
+    shutdown: &mut ShutdownWatch,
+) -> bool {
+    if *shutdown.borrow() {
+        return true;
+    }
+    tokio::select! {
+        _ = shutdown.changed() => true,
+        _ = tokio::time::sleep(Duration::from_millis(u64::from(delay_ms))) => false,
+    }
+}
+
 #[async_trait]
 impl BackgroundService for ConfigObserverService {
     async fn start(&self, mut shutdown: ShutdownWatch) {
@@ -1791,7 +1804,11 @@ impl BackgroundService for ConfigObserverService {
                             if held {
                                 delay = MIN_DELAY;
                             }
-                            tokio::time::sleep(Duration::from_millis(delay as u64)).await;
+                            if wait_backoff_or_shutdown(delay, &mut shutdown)
+                                .await
+                            {
+                                break;
+                            }
                             self.delay.store((delay * 2).min(MAX_DELAY), Ordering::Relaxed);
                         }
                     }
@@ -2941,5 +2958,64 @@ upstream = "api"
                 .iter()
                 .any(|line| line.contains("HTTP-01 challenge"))
         );
+    }
+
+    #[tokio::test]
+    async fn test_config_observer_service_aborts_error_backoff_on_shutdown() {
+        use pingora::services::background::BackgroundService;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        static LOG_HANDLE: std::sync::LazyLock<
+            pingap_logger::LoggerReloadHandle,
+        > = std::sync::LazyLock::new(|| {
+            pingap_logger::logger_try_init(pingap_logger::LoggerParams {
+                log: String::new(),
+                level: "error".to_string(),
+                capacity: 0,
+                json: false,
+            })
+            .unwrap()
+            .0
+        });
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let manager = Arc::new(
+            pingap_config::new_etcd_config_manager(&format!(
+                "etcd://127.0.0.1:{port}/pingap?connect_timeout=100ms&timeout=100ms"
+            ))
+            .unwrap(),
+        );
+        assert_eq!(true, manager.support_observer());
+
+        let service = super::new_observer_service(
+            manager,
+            LOG_HANDLE.clone(),
+            Duration::from_secs(60),
+            true,
+        );
+        service
+            .delay
+            .store(super::MAX_DELAY, std::sync::atomic::Ordering::Relaxed);
+
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(async move {
+            service.start(shutdown_rx).await;
+        });
+
+        // Allow `observe()` to fail against the closed port and enter the 60s backoff sleep.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let stop_started = Instant::now();
+        shutdown_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect(
+                "ConfigObserverService must abort error backoff immediately on shutdown",
+            )
+            .unwrap();
+        assert_eq!(true, stop_started.elapsed() < Duration::from_secs(2));
     }
 }
