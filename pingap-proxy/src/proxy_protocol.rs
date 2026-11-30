@@ -61,15 +61,31 @@ struct TlvEntry {
     tlvs: Arc<ProxyProtocolTlvs>,
 }
 
+struct Shard {
+    entries: AHashMap<usize, TlvEntry>,
+    sweep_at: usize,
+}
+
 #[repr(align(128))]
-#[derive(Default)]
-struct TlvShard(RwLock<AHashMap<usize, TlvEntry>>);
+struct TlvShard(RwLock<Shard>);
 
 /// Sharded store mapping live connections' [`SocketDigest`] pointers to their
 /// decoded inbound PROXY protocol v2 TLVs, cleaned up lazily via [`Weak`].
-#[derive(Default)]
 pub(crate) struct ProxyProtocolTlvStore {
     shards: [TlvShard; TLV_SHARDS],
+}
+
+impl Default for ProxyProtocolTlvStore {
+    fn default() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| {
+                TlvShard(RwLock::new(Shard {
+                    entries: AHashMap::new(),
+                    sweep_at: TLV_MIN_SWEEP_SIZE,
+                }))
+            }),
+        }
+    }
 }
 
 impl ProxyProtocolTlvStore {
@@ -77,8 +93,12 @@ impl ProxyProtocolTlvStore {
         Arc::as_ptr(digest) as usize
     }
 
+    fn shard_index(key: usize) -> usize {
+        (key >> 4 ^ key >> 12) % TLV_SHARDS
+    }
+
     fn shard(&self, key: usize) -> &TlvShard {
-        &self.shards[(key >> 4) % TLV_SHARDS]
+        &self.shards[Self::shard_index(key)]
     }
 
     pub(crate) fn insert(
@@ -87,11 +107,14 @@ impl ProxyProtocolTlvStore {
         tlvs: Arc<ProxyProtocolTlvs>,
     ) {
         let key = Self::key(digest);
-        let mut map = self.shard(key).0.write();
-        if map.len() >= TLV_MIN_SWEEP_SIZE {
-            map.retain(|_, entry| entry.digest.strong_count() > 0);
+        let mut shard = self.shard(key).0.write();
+        if shard.entries.len() >= shard.sweep_at {
+            shard
+                .entries
+                .retain(|_, entry| entry.digest.strong_count() > 0);
+            shard.sweep_at = (shard.entries.len() * 2).max(TLV_MIN_SWEEP_SIZE);
         }
-        map.insert(
+        shard.entries.insert(
             key,
             TlvEntry {
                 digest: Arc::downgrade(digest),
@@ -105,8 +128,8 @@ impl ProxyProtocolTlvStore {
         digest: &Arc<SocketDigest>,
     ) -> Option<Arc<ProxyProtocolTlvs>> {
         let key = Self::key(digest);
-        let map = self.shard(key).0.read();
-        let entry = map.get(&key)?;
+        let shard = self.shard(key).0.read();
+        let entry = shard.entries.get(&key)?;
         let expected = entry.digest.as_ptr();
         (expected == Arc::as_ptr(digest)).then(|| entry.tlvs.clone())
     }
@@ -1182,6 +1205,86 @@ mod tests {
         let fresh_digest = fresh.get_socket_digest().unwrap();
         store.insert(&fresh_digest, tlvs.clone());
         assert_eq!(Some(tlvs), store.get(&fresh_digest));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_tlv_store_sweep_threshold_scales_dynamically() {
+        assert_eq!(true, std::mem::align_of::<TlvShard>() >= 128);
+        let store = ProxyProtocolTlvStore::default();
+        let tlvs = Arc::new(ProxyProtocolTlvs::default());
+
+        let mut discarded = Vec::new();
+        let mut alloc_shard0 = |count: usize| -> Vec<Arc<SocketDigest>> {
+            let mut out = Vec::with_capacity(count);
+            for _ in 0..(count * 64).max(256) {
+                if out.len() == count {
+                    break;
+                }
+                let d = Arc::new(SocketDigest::from_raw_fd(0));
+                if ProxyProtocolTlvStore::shard_index(
+                    ProxyProtocolTlvStore::key(&d),
+                ) == 0
+                {
+                    out.push(d);
+                } else {
+                    discarded.push(d);
+                }
+            }
+            assert_eq!(count, out.len());
+            out
+        };
+
+        // Insert 256 live digests into shard 0; sweep has not run yet.
+        let mut live = alloc_shard0(TLV_MIN_SWEEP_SIZE);
+        for d in &live {
+            store.insert(d, tlvs.clone());
+        }
+        {
+            let shard = store.shards[0].0.read();
+            assert_eq!(TLV_MIN_SWEEP_SIZE, shard.entries.len());
+            assert_eq!(TLV_MIN_SWEEP_SIZE, shard.sweep_at);
+        }
+
+        // Inserting the 257th live digest triggers a sweep, finds all 256 alive,
+        // and doubles `sweep_at` to 512.
+        let extra = alloc_shard0(1).pop().unwrap();
+        store.insert(&extra, tlvs.clone());
+        live.push(extra);
+        {
+            let shard = store.shards[0].0.read();
+            assert_eq!(TLV_MIN_SWEEP_SIZE + 1, shard.entries.len());
+            assert_eq!(TLV_MIN_SWEEP_SIZE * 2, shard.sweep_at);
+        }
+
+        // Subsequent inserts before reaching `sweep_at` keep `sweep_at == 512`.
+        for d in alloc_shard0(10) {
+            store.insert(&d, tlvs.clone());
+            live.push(d);
+        }
+        let filled = TLV_MIN_SWEEP_SIZE + 11;
+        {
+            let shard = store.shards[0].0.read();
+            assert_eq!(filled, shard.entries.len());
+            assert_eq!(TLV_MIN_SWEEP_SIZE * 2, shard.sweep_at);
+        }
+
+        // Drop all live digests, fill shard 0 up to `sweep_at` (512), then
+        // insert one live anchor: sweep clears the dead entries and shrinks
+        // `sweep_at` back down to `TLV_MIN_SWEEP_SIZE`.
+        drop(live);
+        for d in alloc_shard0(TLV_MIN_SWEEP_SIZE * 2 - filled) {
+            store.insert(&d, tlvs.clone());
+        }
+        let anchor = alloc_shard0(1).pop().unwrap();
+        store.insert(&anchor, tlvs.clone());
+        drop(discarded);
+        {
+            let shard = store.shards[0].0.read();
+            assert_eq!(1, shard.entries.len());
+            assert_eq!(TLV_MIN_SWEEP_SIZE, shard.sweep_at);
+        }
+        assert_eq!(Some(tlvs), store.get(&anchor));
     }
 
     #[cfg(unix)]
