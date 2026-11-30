@@ -665,17 +665,20 @@ fn render_pretty_toml(conf: &PingapTomlConfig) -> Option<String> {
 }
 
 fn mask_snapshot_toml(raw_toml: &str) -> String {
-    let Ok(parsed) = PingapTomlConfig::from_toml(raw_toml) else {
+    if let Ok(parsed) = PingapTomlConfig::from_toml(raw_toml)
+        && let Ok(conf) = parsed
+            .to_pingap_config(false)
+            .or_else(|_| parsed.to_pingap_config(true))
+    {
+        let masked = pingap_config::mask_pingap_config(&conf);
+        if let Ok(raw) = toml::to_string_pretty(&masked) {
+            return pingap_util::toml_omit_empty_value(&raw).unwrap_or(raw);
+        }
+    }
+    let Ok(table) = toml::from_str::<toml::Table>(raw_toml) else {
         return String::new();
     };
-    let Ok(conf) = parsed.to_pingap_config(false) else {
-        return String::new();
-    };
-    let masked = pingap_config::mask_pingap_config(&conf);
-    let Ok(raw) = toml::to_string_pretty(&masked) else {
-        return String::new();
-    };
-    pingap_util::toml_omit_empty_value(&raw).unwrap_or(raw)
+    pingap_config::masked_toml(&table)
 }
 
 fn snapshot_bucket_mut<'a>(
@@ -6098,5 +6101,119 @@ header = "Authorization"
         assert_eq!(super::MAX_CONFIG_SNAPSHOTS, ring_arr.len());
         assert_eq!("ring-24", ring_arr[0]["remark"]);
         assert_eq!("ring-5", ring_arr[19]["remark"]);
+    }
+
+    #[tokio::test]
+    async fn test_mask_snapshot_toml_and_list_with_includes_and_partial_fallback()
+     {
+        let with_includes = r#"[basic]
+name = "pingap"
+webhook_secret = "wh-include-secret"
+
+[storages.shared_pool]
+category = "config"
+value = 'addrs = ["127.0.0.1:9001"]'
+
+[upstreams.u_inc]
+includes = ["shared_pool"]
+
+[locations.l1]
+upstream = "u_inc"
+path = "/api"
+
+[plugins.jwt_auth]
+category = "jwt"
+secret = "jwt-include-secret"
+header = "Authorization"
+"#;
+
+        // 1. `mask_snapshot_toml` resolves `includes` when `to_pingap_config(false)`
+        //    fails due to `addrs` coming from `[storages.shared_pool]`.
+        let masked_inc = super::mask_snapshot_toml(with_includes);
+        assert_eq!(false, masked_inc.is_empty());
+        assert_eq!(true, masked_inc.contains("127.0.0.1:9001"), "{masked_inc}");
+        assert_eq!(
+            false,
+            masked_inc.contains("wh-include-secret"),
+            "{masked_inc}"
+        );
+        assert_eq!(
+            false,
+            masked_inc.contains("jwt-include-secret"),
+            "{masked_inc}"
+        );
+        assert_eq!(true, masked_inc.contains("crc32:"), "{masked_inc}");
+
+        // 2. Partial/broken snapshot where even `to_pingap_config(true)` fails
+        //    falls back to table-level secret masking rather than returning "".
+        let broken_with_secret = r#"[basic]
+webhook_secret = "wh-broken-secret"
+
+[upstreams.broken]
+includes = ["missing_storage"]
+
+[plugins.jwt_auth]
+category = "jwt"
+secret = "jwt-broken-secret"
+"#;
+        let masked_broken = super::mask_snapshot_toml(broken_with_secret);
+        assert_eq!(false, masked_broken.is_empty());
+        assert_eq!(
+            false,
+            masked_broken.contains("wh-broken-secret"),
+            "{masked_broken}"
+        );
+        assert_eq!(
+            false,
+            masked_broken.contains("jwt-broken-secret"),
+            "{masked_broken}"
+        );
+        assert_eq!(true, masked_broken.contains("crc32:"), "{masked_broken}");
+
+        // 3. `list_config_snapshots(true)` & `GET /api/configs/snapshots` for read-only
+        //    users return non-empty masked TOML for `includes` configs.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pingap.toml");
+        std::fs::write(&file, with_includes).unwrap();
+        let b64 = pingap_util::base64_encode;
+        let (admin, _) = new_admin_on(
+            &file,
+            &format!(
+                "authorizations = [\"{}\"]\nreadonly_authorizations = [\"{}\"]",
+                b64("alice:pw-a"),
+                b64("bob:pw-b"),
+            ),
+        );
+        let rw_auth = signed("alice", "pw-a");
+        let ro_auth = signed("bob", "pw-b");
+
+        let create_body = r#"{"remark":"includes"}"#;
+        let create_req = format!(
+            "POST /api/configs/snapshots HTTP/1.1\r\nAuthorization: {rw_auth}\r\nContent-Length: {}\r\n\r\n{create_body}",
+            create_body.len()
+        );
+        let (create_code, _) =
+            answer(&admin, "127.0.0.1:3018", &create_req).await;
+        assert_eq!(200, create_code);
+
+        let ro_list = admin.list_config_snapshots(true);
+        assert_eq!(1, ro_list.len());
+        assert_eq!(false, ro_list[0].toml.is_empty());
+        assert_eq!(false, ro_list[0].toml.contains("wh-include-secret"));
+        assert_eq!(false, ro_list[0].toml.contains("jwt-include-secret"));
+        assert_eq!(true, ro_list[0].toml.contains("crc32:"));
+
+        let get_req = format!(
+            "GET /api/configs/snapshots HTTP/1.1\r\nAuthorization: {ro_auth}\r\n\r\n"
+        );
+        let (get_code, get_body) =
+            answer(&admin, "127.0.0.1:3018", &get_req).await;
+        assert_eq!(200, get_code, "{get_body}");
+        let resp: serde_json::Value = serde_json::from_str(&get_body).unwrap();
+        let snap_toml = resp["snapshots"][0]["toml"].as_str().unwrap();
+        assert_eq!(false, snap_toml.is_empty());
+        assert_eq!(false, snap_toml.contains("wh-include-secret"));
+        assert_eq!(false, snap_toml.contains("jwt-include-secret"));
+        assert_eq!(true, snap_toml.contains("crc32:"));
     }
 }
