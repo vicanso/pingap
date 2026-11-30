@@ -651,12 +651,41 @@ async fn read_with_shared_idle<R: AsyncRead + Unpin>(
     }
 }
 
+async fn read_relay_chunk<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    buf: &mut [u8],
+    idle_limit_ms: Option<u64>,
+    last_active_ms: &AtomicU64,
+    sleep: Option<std::pin::Pin<&mut tokio::time::Sleep>>,
+    treat_unexpected_eof_as_eof: bool,
+) -> std::io::Result<usize> {
+    match read_with_shared_idle(
+        reader,
+        buf,
+        idle_limit_ms,
+        last_active_ms,
+        sleep,
+    )
+    .await
+    {
+        Ok(n) => Ok(n),
+        Err(e)
+            if treat_unexpected_eof_as_eof
+                && e.kind() == std::io::ErrorKind::UnexpectedEof =>
+        {
+            Ok(0)
+        },
+        Err(e) => Err(e),
+    }
+}
+
 async fn copy_one_way<R, W>(
     reader: &mut R,
     writer: &mut W,
     idle_limit_ms: Option<u64>,
     last_active_ms: &AtomicU64,
     byte_counter: &AtomicU64,
+    treat_unexpected_eof_as_eof: bool,
 ) -> std::io::Result<()>
 where
     R: AsyncRead + Unpin,
@@ -671,12 +700,13 @@ where
         .map(|limit_ms| tokio::time::sleep(Duration::from_millis(limit_ms)));
     let mut sleep = std::pin::pin!(sleep_fut);
     loop {
-        let n = read_with_shared_idle(
+        let n = read_relay_chunk(
             reader,
             &mut buf,
             idle_limit_ms,
             last_active_ms,
             sleep.as_mut().as_pin_mut(),
+            treat_unexpected_eof_as_eof,
         )
         .await?;
         if n == 0 {
@@ -700,12 +730,18 @@ fn classify_relay_result(res: std::io::Result<()>) -> &'static str {
     }
 }
 
+#[derive(Clone, Copy)]
+struct RelayOptions {
+    client_eof: bool,
+    terminated_tls: bool,
+    idle_timeout: Option<Duration>,
+}
+
 async fn relay_split_streams<D, UR, UW>(
     down: D,
     mut up_r: UR,
     mut up_w: UW,
-    client_eof: bool,
-    idle_timeout: Option<Duration>,
+    options: RelayOptions,
     tx_counter: &AtomicU64,
     rx_counter: &AtomicU64,
 ) -> &'static str
@@ -715,12 +751,13 @@ where
     UW: AsyncWrite + Unpin,
 {
     let (mut down_r, mut down_w) = tokio::io::split(down);
-    let idle_limit_ms = idle_timeout
+    let idle_limit_ms = options
+        .idle_timeout
         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX).max(1));
     let last_active_ms =
         AtomicU64::new(if idle_limit_ms.is_some() { now_ms() } else { 0 });
 
-    if client_eof {
+    if options.client_eof {
         let _ = up_w.shutdown().await;
         return classify_relay_result(
             copy_one_way(
@@ -729,6 +766,7 @@ where
                 idle_limit_ms,
                 &last_active_ms,
                 rx_counter,
+                false,
             )
             .await,
         );
@@ -740,6 +778,7 @@ where
         idle_limit_ms,
         &last_active_ms,
         tx_counter,
+        options.terminated_tls,
     );
     let u2c = copy_one_way(
         &mut up_r,
@@ -747,6 +786,7 @@ where
         idle_limit_ms,
         &last_active_ms,
         rx_counter,
+        false,
     );
     classify_relay_result(tokio::try_join!(c2u, u2c).map(|_| ()))
 }
@@ -898,38 +938,21 @@ pub struct StreamApp {
 async fn relay_to_connected<D: AsyncRead + AsyncWrite + Unpin>(
     down: D,
     conn: ConnectedUpstream,
-    client_eof: bool,
-    idle_timeout: Option<Duration>,
+    options: RelayOptions,
     tx_bytes: &AtomicU64,
     rx_bytes: &AtomicU64,
 ) -> &'static str {
     match conn {
         ConnectedUpstream::Tcp(up) => {
             let (up_r, up_w) = up.into_split();
-            relay_split_streams(
-                down,
-                up_r,
-                up_w,
-                client_eof,
-                idle_timeout,
-                tx_bytes,
-                rx_bytes,
-            )
-            .await
+            relay_split_streams(down, up_r, up_w, options, tx_bytes, rx_bytes)
+                .await
         },
         #[cfg(unix)]
         ConnectedUpstream::Unix(up) => {
             let (up_r, up_w) = up.into_split();
-            relay_split_streams(
-                down,
-                up_r,
-                up_w,
-                client_eof,
-                idle_timeout,
-                tx_bytes,
-                rx_bytes,
-            )
-            .await
+            relay_split_streams(down, up_r, up_w, options, tx_bytes, rx_bytes)
+                .await
         },
     }
 }
@@ -939,6 +962,7 @@ struct RelayParams<'a> {
     local_addr: Option<SocketAddr>,
     peeked_bytes: &'a [u8],
     client_eof: bool,
+    terminated_tls: bool,
 }
 
 impl StreamApp {
@@ -1105,8 +1129,11 @@ impl StreamApp {
         relay_to_connected(
             down,
             conn,
-            params.client_eof,
-            runtime.idle_timeout,
+            RelayOptions {
+                client_eof: params.client_eof,
+                terminated_tls: params.terminated_tls,
+                idle_timeout: runtime.idle_timeout,
+            },
             &state.tx_bytes,
             &state.rx_bytes,
         )
@@ -1139,6 +1166,7 @@ impl StreamApp {
                         local_addr,
                         peeked_bytes: &[],
                         client_eof: false,
+                        terminated_tls: true,
                     },
                     state,
                 )
@@ -1169,6 +1197,7 @@ impl StreamApp {
                 local_addr,
                 peeked_bytes: &peek.buf,
                 client_eof: peek.client_eof,
+                terminated_tls: false,
             },
             state,
         )
@@ -2301,6 +2330,7 @@ mod tests {
                 Some(2_000),
                 &last_active_task,
                 &counter_task,
+                false,
             )
             .await
         });
@@ -2467,6 +2497,7 @@ mod tests {
                 Some(60),
                 &last_active_task,
                 &counter_task,
+                false,
             )
             .await
         });
@@ -2633,5 +2664,328 @@ mod tests {
         ] {
             assert_eq!(true, log_str.contains(expected), "{log_str}");
         }
+    }
+
+    #[tokio::test]
+    async fn test_relay_split_streams_unexpected_eof_only_masked_on_terminated_tls_downstream()
+     {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        struct MockDownstream {
+            read_payload: &'static [u8],
+            read_pos: usize,
+            trigger_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+            trigger_tx: Option<tokio::sync::oneshot::Sender<()>>,
+            out: tokio::io::DuplexStream,
+        }
+
+        impl AsyncRead for MockDownstream {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                if self.read_pos < self.read_payload.len() {
+                    let remain = &self.read_payload[self.read_pos..];
+                    let n = remain.len().min(buf.remaining());
+                    buf.put_slice(&remain[..n]);
+                    self.read_pos += n;
+                    return Poll::Ready(Ok(()));
+                }
+                if let Some(rx) = self.trigger_rx.as_mut() {
+                    match Pin::new(rx).poll(cx) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(_) => {
+                            self.trigger_rx = None;
+                        },
+                    }
+                }
+                Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "peer closed without close_notify",
+                )))
+            }
+        }
+
+        impl AsyncWrite for MockDownstream {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                Pin::new(&mut self.out).poll_write(cx, buf)
+            }
+
+            fn poll_flush(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.out).poll_flush(cx)
+            }
+
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                let res = Pin::new(&mut self.out).poll_shutdown(cx);
+                if res.is_ready()
+                    && let Some(tx) = self.trigger_tx.take()
+                {
+                    let _ = tx.send(());
+                }
+                res
+            }
+        }
+
+        struct UnexpectedEofReader;
+        impl AsyncRead for UnexpectedEofReader {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "upstream unexpected eof",
+                )))
+            }
+        }
+
+        async fn run_case(terminated_tls: bool) -> (&'static str, Vec<u8>) {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let (down_out, mut client_rx) = tokio::io::duplex(1024);
+            let down = MockDownstream {
+                read_payload: b"PING",
+                read_pos: 0,
+                trigger_rx: Some(rx),
+                trigger_tx: Some(tx),
+                out: down_out,
+            };
+            let (mut up_w_in, up_r) = tokio::io::duplex(1024);
+            let (up_w, mut up_r_out) = tokio::io::duplex(1024);
+            up_w_in.write_all(b"PONG").await.unwrap();
+            drop(up_w_in);
+
+            let tx_bytes = AtomicU64::new(0);
+            let rx_bytes = AtomicU64::new(0);
+            let result = relay_split_streams(
+                down,
+                up_r,
+                up_w,
+                RelayOptions {
+                    client_eof: false,
+                    terminated_tls,
+                    idle_timeout: Some(Duration::from_secs(2)),
+                },
+                &tx_bytes,
+                &rx_bytes,
+            )
+            .await;
+
+            let mut down_received = Vec::new();
+            client_rx.read_to_end(&mut down_received).await.unwrap();
+            let mut up_received = Vec::new();
+            up_r_out.read_to_end(&mut up_received).await.unwrap();
+            assert_eq!(b"PING", &up_received[..]);
+            assert_eq!(4, tx_bytes.load(Ordering::Relaxed));
+            assert_eq!(4, rx_bytes.load(Ordering::Relaxed));
+            (result, down_received)
+        }
+
+        // Terminated TLS treats downstream UnexpectedEof (missing close_notify)
+        // as clean EOF and preserves the full u2c response.
+        let (ok_res, ok_body) = run_case(true).await;
+        assert_eq!("ok", ok_res);
+        assert_eq!(b"PONG", &ok_body[..]);
+
+        // Plain/passthrough relay must still surface downstream UnexpectedEof as relay_error.
+        let (err_res, _) = run_case(false).await;
+        assert_eq!("relay_error", err_res);
+
+        // Upstream UnexpectedEof must NEVER be masked even when terminated_tls is true.
+        let (down, _client_rx) = tokio::io::duplex(1024);
+        let (up_w, _up_r_out) = tokio::io::duplex(1024);
+        let tx_bytes = AtomicU64::new(0);
+        let rx_bytes = AtomicU64::new(0);
+        let up_err = relay_split_streams(
+            down,
+            UnexpectedEofReader,
+            up_w,
+            RelayOptions {
+                client_eof: false,
+                terminated_tls: true,
+                idle_timeout: Some(Duration::from_secs(2)),
+            },
+            &tx_bytes,
+            &rx_bytes,
+        )
+        .await;
+        assert_eq!("relay_error", up_err);
+    }
+
+    #[cfg(all(unix, feature = "tls-rustls"))]
+    #[tokio::test]
+    async fn test_stream_server_rustls_close_without_close_notify_logs_ok() {
+        use pingap_config::CertificateConf;
+        use std::collections::HashMap;
+
+        struct StaticCerts(Arc<pingap_certificate::DynamicCertificates>);
+        impl CertificateProvider for StaticCerts {
+            fn get(
+                &self,
+                sni: &str,
+            ) -> Option<Arc<pingap_certificate::TlsCertificate>> {
+                self.0
+                    .get(sni)
+                    .or_else(|| {
+                        self.0.get(pingap_certificate::DEFAULT_SERVER_NAME)
+                    })
+                    .cloned()
+            }
+            fn get_pair(
+                &self,
+                sni: &str,
+            ) -> pingap_certificate::CertificatePair {
+                pingap_certificate::lookup_certificates(&self.0, sni)
+            }
+            fn list(&self) -> Arc<pingap_certificate::DynamicCertificates> {
+                self.0.clone()
+            }
+            fn store(&self, _data: pingap_certificate::DynamicCertificates) {}
+        }
+
+        pingap_certificate::install_default_crypto_provider();
+        let params = pingap_certificate::rcgen::CertificateParams::new(vec![
+            "stream.rustls.test".to_string(),
+        ])
+        .unwrap();
+        let kp = pingap_certificate::rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&kp).unwrap();
+        let mut cert_confs = HashMap::new();
+        cert_confs.insert(
+            "stream_cert".to_string(),
+            CertificateConf {
+                domains: Some("stream.rustls.test".to_string()),
+                tls_cert: Some(cert.pem()),
+                tls_key: Some(kp.serialize_pem()),
+                is_default: Some(true),
+                ..Default::default()
+            },
+        );
+        let (certs, errs) = pingap_certificate::parse_certificates(&cert_confs);
+        assert_eq!(true, errs.is_empty(), "{errs:?}");
+
+        let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_listener.local_addr().unwrap();
+        let up_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = up_listener.accept().await {
+                let mut req = Vec::new();
+                let mut byte = [0u8; 1];
+                while let Ok(1) = sock.read(&mut byte).await {
+                    req.push(byte[0]);
+                    if byte[0] == b'\n' {
+                        break;
+                    }
+                }
+                let _ = sock.write_all(b"PONG\n").await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let mut ups = AHashMap::new();
+        ups.insert(
+            "up".to_string(),
+            make_upstream("up", &[up_addr.to_string()], None),
+        );
+        let mut sni_routes = BTreeMap::new();
+        sni_routes.insert("stream.rustls.test".to_string(), "up".to_string());
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("tls-stream.sock");
+        let log_path = dir.path().join("stream-access.log");
+        let conf = StreamConf {
+            addr: format!("unix:{}", sock_path.display()),
+            upstream: Some("up".to_string()),
+            sni_routes: Some(sni_routes),
+            global_certificates: Some(true),
+            access_log: Some(format!(
+                "{} {{\"stream\":\"{{stream}}\",\"sni\":\"{{sni}}\",\"upstream\":\"{{upstream}}\",\"result\":\"{{result}}\"}}",
+                log_path.display()
+            )),
+            idle_timeout: Some(Duration::from_secs(5)),
+            ..Default::default()
+        };
+
+        let (log_tx, mut log_rx) = tokio::sync::mpsc::channel::<BytesMut>(8);
+        let srv = StreamServer::new(
+            "rustls-tls".to_string(),
+            conf.clone(),
+            StreamContext {
+                stream_provider: StaticStreams::new("rustls-tls", &conf),
+                upstream_provider: Arc::new(StaticUpstreams(ups)),
+                certificate_provider: Arc::new(StaticCerts(Arc::new(certs))),
+                server_conf: Arc::new(PingoraServerConf::default()),
+                logger: Some(log_tx),
+            },
+        )
+        .unwrap();
+        let mut service = srv.build_internal(false).unwrap();
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let srv_task = tokio::spawn(async move {
+            pingora::services::Service::start_service(
+                &mut service,
+                None,
+                stop_rx,
+                1,
+            )
+            .await;
+        });
+
+        let unix = loop {
+            match UnixStream::connect(&sock_path).await {
+                Ok(stream) => break stream,
+                Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        };
+
+        let mut roots = pingora::tls::RootCertStore::empty();
+        roots
+            .add(pingora::tls::CertificateDer::from(cert.der().to_vec()))
+            .unwrap();
+        let client_cfg = pingora::tls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let connector = pingora::tls::TlsConnector::from(Arc::new(client_cfg));
+        let server_name =
+            pingora::tls::ServerName::try_from("stream.rustls.test").unwrap();
+        let mut tls = connector.connect(server_name, unix).await.unwrap();
+        tls.write_all(b"hello\n").await.unwrap();
+        tls.flush().await.unwrap();
+        let mut reply = Vec::new();
+        tls.read_to_end(&mut reply).await.unwrap();
+        assert_eq!(b"PONG\n", &reply[..]);
+        // Drop without calling `tls.shutdown().await`, omitting TLS close_notify
+        // just like Python `ssl` / Go clients after reading server close_notify.
+        drop(tls);
+
+        let log_line = timeout(Duration::from_secs(2), log_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let log_str = String::from_utf8(log_line.to_vec()).unwrap();
+        for expected in [
+            r#""stream":"rustls-tls""#,
+            r#""sni":"stream.rustls.test""#,
+            r#""upstream":"up""#,
+            r#""result":"ok""#,
+        ] {
+            assert_eq!(true, log_str.contains(expected), "{log_str}");
+        }
+
+        let _ = stop_tx.send(true);
+        let _ = timeout(Duration::from_secs(2), srv_task).await;
+        up_task.abort();
     }
 }
