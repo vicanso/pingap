@@ -287,6 +287,7 @@ interface Basic {
   upstream_connect_offload_thread_per_pool?: number;
   grace_period?: string;
   graceful_shutdown_timeout?: string;
+  shutdown_drain_delay?: string;
   upstream_keepalive_pool_size?: number;
   log_buffered_size?: string;
   log_format_json?: boolean;

@@ -35,11 +35,13 @@
 //! configuration is, in the directory of its pid file.
 
 use pingap_core::{NotificationData, NotificationLevel};
+#[cfg(unix)]
+use pingora::server::ShutdownSignal;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 use tracing::{error, info, warn};
@@ -230,14 +232,178 @@ static PANIC_RECORDED: AtomicBool = AtomicBool::new(false);
 /// Whether the process has entered its graceful shutdown / drain phase.
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 
+/// Pre-drain delay in milliseconds after `SIGTERM` before closing listeners.
+static SHUTDOWN_DRAIN_DELAY_MS: AtomicU64 = AtomicU64::new(0);
+
 /// Returns whether the process is draining for shutdown.
 pub fn is_shutting_down() -> bool {
     SHUTTING_DOWN.load(Ordering::Acquire)
 }
 
+/// Sets whether the process is draining for shutdown.
+pub fn set_shutting_down(val: bool) {
+    SHUTTING_DOWN.store(val, Ordering::Release);
+}
+
+/// Configures the optional pre-drain delay after `SIGTERM` before closing
+/// listening sockets.
+pub fn set_shutdown_drain_delay(delay: Option<Duration>) {
+    let ms =
+        delay.map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    SHUTDOWN_DRAIN_DELAY_MS.store(ms, Ordering::Release);
+}
+
+/// Returns the configured pre-drain delay after `SIGTERM`.
+pub fn shutdown_drain_delay() -> Duration {
+    Duration::from_millis(SHUTDOWN_DRAIN_DELAY_MS.load(Ordering::Acquire))
+}
+
+#[cfg(test)]
+pub(crate) static SHUTDOWN_STATE_TEST_LOCK: tokio::sync::Mutex<()> =
+    tokio::sync::Mutex::const_new(());
+
 #[cfg(test)]
 pub(crate) fn set_shutting_down_for_test(val: bool) {
-    SHUTTING_DOWN.store(val, Ordering::Release);
+    set_shutting_down(val);
+}
+
+#[cfg(unix)]
+trait SignalStream: Send {
+    fn recv(&mut self) -> impl std::future::Future<Output = Option<()>> + Send;
+}
+
+#[cfg(unix)]
+impl SignalStream for tokio::signal::unix::Signal {
+    fn recv(&mut self) -> impl std::future::Future<Output = Option<()>> + Send {
+        Self::recv(self)
+    }
+}
+
+#[cfg(all(unix, test))]
+impl SignalStream for tokio::sync::mpsc::UnboundedReceiver<()> {
+    fn recv(&mut self) -> impl std::future::Future<Output = Option<()>> + Send {
+        Self::recv(self)
+    }
+}
+
+#[cfg(unix)]
+fn signal_stream(
+    kind: tokio::signal::unix::SignalKind,
+    name: &'static str,
+) -> Option<tokio::signal::unix::Signal> {
+    match tokio::signal::unix::signal(kind) {
+        Ok(sig) => Some(sig),
+        Err(e) => {
+            error!(
+                target: LOG_TARGET,
+                signal = name,
+                error = %e,
+                "failed to register shutdown signal handler"
+            );
+            None
+        },
+    }
+}
+
+#[cfg(unix)]
+async fn next_signal<S: SignalStream>(source: &mut Option<S>) {
+    match source {
+        Some(sig) => {
+            if sig.recv().await.is_none() {
+                *source = None;
+                std::future::pending::<()>().await;
+            }
+        },
+        None => std::future::pending::<()>().await,
+    }
+}
+
+#[cfg(unix)]
+async fn wait_drain_delay<S: SignalStream>(
+    delay: Duration,
+    sigterm: &mut Option<S>,
+    sigint: &mut Option<S>,
+    sigquit: &mut Option<S>,
+) -> ShutdownSignal {
+    let drain_delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
+    info!(
+        target: LOG_TARGET,
+        drain_delay_ms,
+        "SIGTERM received, draining readiness before closing listeners"
+    );
+    tokio::select! {
+        _ = tokio::time::sleep(delay) => ShutdownSignal::GracefulTerminate,
+        _ = next_signal(sigterm) => {
+            info!(
+                target: LOG_TARGET,
+                "second SIGTERM received during drain delay, closing listeners immediately"
+            );
+            ShutdownSignal::GracefulTerminate
+        }
+        _ = next_signal(sigint) => {
+            info!(
+                target: LOG_TARGET,
+                "SIGINT received during drain delay, fast shutdown"
+            );
+            ShutdownSignal::FastShutdown
+        }
+        _ = next_signal(sigquit) => {
+            info!(
+                target: LOG_TARGET,
+                "SIGQUIT received during drain delay, graceful upgrade"
+            );
+            ShutdownSignal::GracefulUpgrade
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn resolve_shutdown_signal<S: SignalStream>(
+    sigterm: &mut Option<S>,
+    sigint: &mut Option<S>,
+    sigquit: &mut Option<S>,
+) -> ShutdownSignal {
+    tokio::select! {
+        _ = next_signal(sigquit) => ShutdownSignal::GracefulUpgrade,
+        _ = next_signal(sigint) => ShutdownSignal::FastShutdown,
+        _ = next_signal(sigterm) => {
+            set_shutting_down(true);
+            let delay = shutdown_drain_delay();
+            if delay.is_zero() {
+                ShutdownSignal::GracefulTerminate
+            } else {
+                wait_drain_delay(delay, sigterm, sigint, sigquit).await
+            }
+        }
+    }
+}
+
+/// Shutdown signal watcher supporting two-phase `SIGTERM` draining:
+/// immediately marks the process as draining so `/health` returns `503` while
+/// keeping listeners open for `basic.shutdown_drain_delay` before returning
+/// `GracefulTerminate`.
+#[cfg(unix)]
+pub struct DrainShutdownSignalWatch;
+
+#[cfg(unix)]
+#[async_trait::async_trait]
+impl pingora::server::ShutdownSignalWatch for DrainShutdownSignalWatch {
+    async fn recv(&self) -> ShutdownSignal {
+        let mut sigterm = signal_stream(
+            tokio::signal::unix::SignalKind::terminate(),
+            "SIGTERM",
+        );
+        let mut sigint = signal_stream(
+            tokio::signal::unix::SignalKind::interrupt(),
+            "SIGINT",
+        );
+        let mut sigquit =
+            signal_stream(tokio::signal::unix::SignalKind::quit(), "SIGQUIT");
+        if sigterm.is_none() && sigint.is_none() && sigquit.is_none() {
+            return ShutdownSignal::FastShutdown;
+        }
+        resolve_shutdown_signal(&mut sigterm, &mut sigint, &mut sigquit).await
+    }
 }
 
 /// The run before this one, where it did not end cleanly: for the admin.
@@ -555,5 +721,167 @@ mod tests {
         assert_eq!(true, runs(&mark(pid, started), &process_started));
         assert_eq!(false, runs(&mark(pid, started + 1), &process_started));
         assert_eq!(false, runs(&mark(0, started), &process_started));
+    }
+
+    #[cfg(unix)]
+    struct DrainStateReset;
+
+    #[cfg(unix)]
+    impl Drop for DrainStateReset {
+        fn drop(&mut self) {
+            set_shutting_down(false);
+            set_shutdown_drain_delay(None);
+        }
+    }
+
+    #[cfg(unix)]
+    fn signal_channel() -> (
+        tokio::sync::mpsc::UnboundedSender<()>,
+        Option<tokio::sync::mpsc::UnboundedReceiver<()>>,
+    ) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        (tx, Some(rx))
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn test_drain_shutdown_signal_sigterm_zero_delay_immediate() {
+        let _lock = SHUTDOWN_STATE_TEST_LOCK.lock().await;
+        let _reset = DrainStateReset;
+        set_shutting_down(false);
+        set_shutdown_drain_delay(Some(Duration::ZERO));
+
+        let (term_tx, mut term_rx) = signal_channel();
+        let (_int_tx, mut int_rx) = signal_channel();
+        let (_quit_tx, mut quit_rx) = signal_channel();
+
+        let start = tokio::time::Instant::now();
+        term_tx.send(()).unwrap();
+        let signal =
+            resolve_shutdown_signal(&mut term_rx, &mut int_rx, &mut quit_rx)
+                .await;
+        assert_eq!(true, matches!(signal, ShutdownSignal::GracefulTerminate));
+        assert_eq!(true, is_shutting_down());
+        assert_eq!(Duration::ZERO, start.elapsed());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn test_drain_shutdown_signal_sigterm_waits_full_delay() {
+        let _lock = SHUTDOWN_STATE_TEST_LOCK.lock().await;
+        let _reset = DrainStateReset;
+        set_shutting_down(false);
+        set_shutdown_drain_delay(Some(Duration::from_secs(5)));
+
+        let (term_tx, mut term_rx) = signal_channel();
+        let (_int_tx, mut int_rx) = signal_channel();
+        let (_quit_tx, mut quit_rx) = signal_channel();
+
+        let start = tokio::time::Instant::now();
+        let handle = tokio::spawn(async move {
+            resolve_shutdown_signal(&mut term_rx, &mut int_rx, &mut quit_rx)
+                .await
+        });
+        tokio::task::yield_now().await;
+        assert_eq!(false, is_shutting_down());
+        assert_eq!(false, handle.is_finished());
+
+        term_tx.send(()).unwrap();
+        tokio::task::yield_now().await;
+        assert_eq!(true, is_shutting_down());
+        assert_eq!(false, handle.is_finished());
+
+        tokio::time::advance(Duration::from_secs(4)).await;
+        assert_eq!(false, handle.is_finished());
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let signal = handle.await.unwrap();
+        assert_eq!(true, matches!(signal, ShutdownSignal::GracefulTerminate));
+        assert_eq!(Duration::from_secs(5), start.elapsed());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn test_drain_shutdown_signal_second_sigterm_cuts_delay_short() {
+        let _lock = SHUTDOWN_STATE_TEST_LOCK.lock().await;
+        let _reset = DrainStateReset;
+        set_shutting_down(false);
+        set_shutdown_drain_delay(Some(Duration::from_secs(5)));
+
+        let (term_tx, mut term_rx) = signal_channel();
+        let (_int_tx, mut int_rx) = signal_channel();
+        let (_quit_tx, mut quit_rx) = signal_channel();
+
+        let start = tokio::time::Instant::now();
+        let handle = tokio::spawn(async move {
+            resolve_shutdown_signal(&mut term_rx, &mut int_rx, &mut quit_rx)
+                .await
+        });
+        tokio::task::yield_now().await;
+
+        term_tx.send(()).unwrap();
+        tokio::task::yield_now().await;
+        assert_eq!(true, is_shutting_down());
+        assert_eq!(false, handle.is_finished());
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(false, handle.is_finished());
+
+        term_tx.send(()).unwrap();
+        let signal = handle.await.unwrap();
+        assert_eq!(true, matches!(signal, ShutdownSignal::GracefulTerminate));
+        assert_eq!(Duration::from_secs(1), start.elapsed());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn test_drain_shutdown_signal_sigint_cuts_delay_short() {
+        let _lock = SHUTDOWN_STATE_TEST_LOCK.lock().await;
+        let _reset = DrainStateReset;
+        set_shutting_down(false);
+        set_shutdown_drain_delay(Some(Duration::from_secs(5)));
+
+        let (term_tx, mut term_rx) = signal_channel();
+        let (int_tx, mut int_rx) = signal_channel();
+        let (_quit_tx, mut quit_rx) = signal_channel();
+
+        let start = tokio::time::Instant::now();
+        let handle = tokio::spawn(async move {
+            resolve_shutdown_signal(&mut term_rx, &mut int_rx, &mut quit_rx)
+                .await
+        });
+        tokio::task::yield_now().await;
+
+        term_tx.send(()).unwrap();
+        tokio::task::yield_now().await;
+        assert_eq!(true, is_shutting_down());
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        int_tx.send(()).unwrap();
+        let signal = handle.await.unwrap();
+        assert_eq!(true, matches!(signal, ShutdownSignal::FastShutdown));
+        assert_eq!(Duration::from_secs(1), start.elapsed());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn test_drain_shutdown_signal_sigquit_immediate_without_draining() {
+        let _lock = SHUTDOWN_STATE_TEST_LOCK.lock().await;
+        let _reset = DrainStateReset;
+        set_shutting_down(false);
+        set_shutdown_drain_delay(Some(Duration::from_secs(5)));
+
+        let (_term_tx, mut term_rx) = signal_channel();
+        let (_int_tx, mut int_rx) = signal_channel();
+        let (quit_tx, mut quit_rx) = signal_channel();
+
+        let start = tokio::time::Instant::now();
+        quit_tx.send(()).unwrap();
+        let signal =
+            resolve_shutdown_signal(&mut term_rx, &mut int_rx, &mut quit_rx)
+                .await;
+        assert_eq!(true, matches!(signal, ShutdownSignal::GracefulUpgrade));
+        assert_eq!(false, is_shutting_down());
+        assert_eq!(Duration::ZERO, start.elapsed());
     }
 }

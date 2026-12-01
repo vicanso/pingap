@@ -359,6 +359,19 @@ fn planned_listen_addresses(
     Ok(addrs)
 }
 
+fn server_run_args() -> server::RunArgs {
+    #[cfg(unix)]
+    {
+        server::RunArgs {
+            shutdown_signal: Box::new(process::DrainShutdownSignalWatch),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        server::RunArgs::default()
+    }
+}
+
 fn new_server_config(
     args: &Args,
     conf: &PingapConfig,
@@ -857,7 +870,7 @@ fn run_admin_node(args: Args) -> Result<(), Box<dyn Error>> {
     // `run`, not `run_forever`: it returns once the runtimes have exited.
     // A fast stop (SIGINT) never runs the flush service, so the same flush
     // runs once more here. This path writes no exit mark.
-    my_server.run(server::RunArgs::default());
+    my_server.run(server_run_args());
     process::remove_on_clean_exit();
     webhook::flush_pending_before_exit();
     pingap_logger::flush_application_log();
@@ -1215,6 +1228,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let basic_conf = &config.basic;
 
     webhook::set_webhook_notification_sender(basic_conf);
+    process::set_shutdown_drain_delay(basic_conf.shutdown_drain_delay);
 
     // return if test mode
     if args.test {
@@ -1333,6 +1347,11 @@ fn run() -> Result<(), Box<dyn Error>> {
         grace_period_seconds = server_conf.grace_period_seconds,
         graceful_shutdown_timeout_seconds =
             server_conf.graceful_shutdown_timeout_seconds,
+        shutdown_drain_delay = {
+            let delay = process::shutdown_drain_delay();
+            (!delay.is_zero())
+                .then(|| pingap_util::format_duration(delay).to_string())
+        },
         upstream_keepalive_pool_size = server_conf.upstream_keepalive_pool_size,
         listener_tasks_per_fd = server_conf.listener_tasks_per_fd,
         "server configuration"
@@ -1736,7 +1755,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     // a fast shutdown (SIGINT) takes them down without running the flush
     // service, so the webhook gets one more chance to post its last batch
     // before the process goes.
-    my_server.run(server::RunArgs::default());
+    my_server.run(server_run_args());
     // The end of a fast stop (SIGINT), which says nothing as it begins:
     // the mark goes now. A graceful one took it away as it began.
     process::remove_on_clean_exit();

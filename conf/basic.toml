@@ -82,6 +82,13 @@
 # Timeout in seconds of the final step for the graceful shutdown. Default `5s`
 # graceful_shutdown_timeout = "5s"
 
+# Optional pre-drain delay after `SIGTERM` before closing listening sockets.
+# While waiting, `/health` immediately answers `503` with `"draining":true` so
+# load balancers and Kubernetes can pull the instance out of rotation while
+# listeners keep serving in-flight and propagation-delayed requests.
+# Default `none` (close listeners immediately)
+# shutdown_drain_delay = "10s"
+
 # Keepalive pool size for client connections to upstream. Default `128`
 # upstream_keepalive_pool_size = 128
 

@@ -83,7 +83,8 @@ What is on `main` and in no release yet.
 - **More settings hot-reload in place** under `--autoreload` (and under
   `--autorestart` without triggering a process restart):
   - `[basic]`: `log_level` (reloads the tracing filter live, including on
-    etcd watch updates), `trusted_proxies`, and `error_template`.
+    etcd watch updates), `trusted_proxies`, `error_template`, and
+    `shutdown_drain_delay`.
   - `[servers.*]`: `locations`, `strict_sni`, `enable_server_timing`,
     `downstream_read_timeout`, `downstream_write_timeout`, `h1_pipelining`,
     `allow_ips`, `deny_ips`, `min_send_rate`, `total_drain_timeout`,
@@ -101,10 +102,15 @@ What is on `main` and in no release yet.
     `reuse_port`, TLS settings, added/removed servers or streams) also
     still require a restart.
 - **The `health` plugin answers `503` with `"draining":true` during graceful
-  shutdown.** Once `SIGTERM` or `SIGQUIT` starts draining, readiness checks
-  immediately return `503 Service Unavailable` with
-  `"ready":false,"draining":true` (even while upstreams remain healthy;
-  `draining` is omitted during normal serving). See
+  shutdown, with opt-in `basic.shutdown_drain_delay` for two-phase draining.**
+  Once `SIGTERM` or `SIGQUIT` starts draining, readiness checks immediately
+  return `503 Service Unavailable` with `"ready":false,"draining":true` (even
+  while upstreams remain healthy; `draining` is omitted during normal serving).
+  By default (`basic.shutdown_drain_delay` unset), `SIGTERM` closes listening
+  sockets immediately as before; setting e.g. `shutdown_drain_delay = "10s"`
+  holds listeners open during the drain window while `/health` immediately
+  answers `503`, a second `SIGTERM` or `SIGINT` cuts the delay short, and
+  `SIGQUIT` (`-d -u`) passes straight through without delay. See
   [health](../pingap-plugin/docs/health.md).
 - **New CLI import and quick-start persistence flags:**
   - `--from-nginx <FILE>` and `--from-caddy <FILE>` convert an Nginx config
@@ -149,7 +155,7 @@ What is on `main` and in no release yet.
   `LocationConf.retry_status_codes`, `ServerConf` (`allow_ips`, `deny_ips`,
   `min_send_rate`, `total_drain_timeout`, `keepalive_request_limit`),
   `CertificateConf.tls_alpn_challenge`, and `BasicConf`
-  (`docker_labels_enabled`, `docker_labels_server`,
+  (`shutdown_drain_delay`, `docker_labels_enabled`, `docker_labels_server`,
   `docker_labels_tls_server`).
 - **pingap-core**: `ConnectionInfo::remote_addr` and
   `ConnectionInfo::server_addr` changed from `Option<String>` to

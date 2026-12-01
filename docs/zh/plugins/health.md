@@ -54,6 +54,15 @@ HTTP/1.1 503 Service Unavailable
 
 一旦进入优雅退出排流阶段，就绪探针会立即返回 `503` 并在响应体附带 `"draining":true`（正常服务时不输出 `draining` 字段），以便负载均衡器或 Kubernetes 在存量请求排流期间及时摘除流量。
 
+默认情况下（未配置 `basic.shutdown_drain_delay`），收到 `SIGTERM` 会立即关闭监听端口，仅等待已接收的存量请求处理完成（`grace_period` 与 `graceful_shutdown_timeout`）。如果希望在负载均衡器或 Kubernetes 探测到 `503` 并完成流量摘除之前继续保持监听端口开放，可配置 `basic.shutdown_drain_delay`（支持热更新）：
+
+```toml
+[basic]
+shutdown_drain_delay = "10s"
+```
+
+配置 `shutdown_drain_delay` 后，第一次收到 `SIGTERM` 时 `/health` 会立即返回 `503 {"ready":false,"draining":true,...}`，同时监听端口会在该排流窗口内保持开放；延迟结束后（或期间再次收到 `SIGTERM` / `SIGINT` 提前结束等待）才停止接收新连接并完成优雅退出。`SIGQUIT`（`-d -u` 平滑升级使用）不经过该延迟，直接进入交接流程。
+
 后端是否健康以它的健康检查结果为准。熔断器不在判断之内：被熔断器暂时挡住的后端仍然算健康。upstream 的第一轮健康检查跑完之前，所有后端都算健康。
 
 ## 使用说明

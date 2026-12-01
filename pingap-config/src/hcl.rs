@@ -1622,6 +1622,7 @@ auto_restart_check_interval = "2m"
 error_template = ""
 grace_period = "1m"
 graceful_shutdown_timeout = "20s"
+shutdown_drain_delay = "10s"
 log_buffered_size = "4.0 KiB"
 log_compress_algorithm = "zstd"
 log_compress_days_ago = 3
@@ -1809,6 +1810,10 @@ update_frequency = "1m"
             convert_pingap_config(toml_roundtrip.as_bytes(), false).unwrap();
 
         assert_eq!("charts", config.basic.name.unwrap());
+        assert_eq!(
+            Some(std::time::Duration::from_secs(10)),
+            config.basic.shutdown_drain_delay
+        );
         assert_eq!(2, config.servers.len());
         assert_eq!(4, config.upstreams.len());
         assert_eq!(4, config.locations.len());

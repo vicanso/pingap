@@ -2365,6 +2365,14 @@ pub struct BasicConf {
     #[serde(default)]
     #[serde(with = "pingap_util::duration_serde")]
     pub graceful_shutdown_timeout: Option<Duration>,
+    /// Optional pre-drain delay after `SIGTERM` before closing listening
+    /// sockets (default: none / immediate close). While waiting, `/health`
+    /// immediately answers `503` with `"draining":true` so load balancers
+    /// and Kubernetes can pull the instance out of rotation while listeners
+    /// keep serving in-flight and propagation-delayed requests.
+    #[serde(default)]
+    #[serde(with = "pingap_util::duration_serde")]
+    pub shutdown_drain_delay: Option<Duration>,
     /// Maximum number of idle connections to keep in upstream connection pool
     pub upstream_keepalive_pool_size: Option<usize>,
     /// Trusted downstream proxy IPs/CIDRs. When set, `X-Forwarded-For` /

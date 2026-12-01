@@ -423,6 +423,7 @@ fn copy_hot_reload_basic(
     target.webhook_retries = source.webhook_retries;
     target.log_level.clone_from(&source.log_level);
     target.trusted_proxies.clone_from(&source.trusted_proxies);
+    target.shutdown_drain_delay = source.shutdown_drain_delay;
     target.error_template.clone_from(&source.error_template);
 }
 
@@ -900,8 +901,8 @@ async fn reload_streams_runtime(
 ///    - Webhook settings (`webhook`, `webhook_type`, `webhook_notifications`,
 ///      `webhook_batch_window`, `webhook_batch_max_events`,
 ///      `webhook_min_level`, `webhook_headers`, `webhook_secret`,
-///      `webhook_template`, `webhook_retries`), `log_level`, and
-///      `trusted_proxies`
+///      `webhook_template`, `webhook_retries`), `log_level`,
+///      `trusted_proxies`, and `shutdown_drain_delay`
 /// 4. Sends notifications for successful updates
 /// 5. If hot_reload_only=false and there are non-hot-reloadable changes,
 ///    triggers a full server restart
@@ -1055,6 +1056,8 @@ async fn apply_config_without_restart(
             .basic
             .trusted_proxies
             .clone_from(&new_config.basic.trusted_proxies);
+        hot_reload_config.basic.shutdown_drain_delay =
+            new_config.basic.shutdown_drain_delay;
         let error_template_changed = hot_reload_config.basic.error_template
             != new_config.basic.error_template;
         if error_template_changed {
@@ -1481,6 +1484,9 @@ async fn apply_config_without_restart(
             return Ok(false);
         }
         // update current config to what is running now
+        crate::process::set_shutdown_drain_delay(
+            running_config.basic.shutdown_drain_delay,
+        );
         config_manager.set_current_config(running_config);
         // Said once the entries are running: the service looks for them
         // there.
@@ -1513,6 +1519,9 @@ async fn apply_config_without_restart(
     }
     // restart mode
     // update current config to what is running now
+    crate::process::set_shutdown_drain_delay(
+        running_config.basic.shutdown_drain_delay,
+    );
     config_manager.set_current_config(running_config);
     pingap_acme::hand_over(&handed_to_acme);
 
@@ -2431,6 +2440,7 @@ locations = ["api"]
             super::ONLY_HOT_RELOAD
                 .store(false, std::sync::atomic::Ordering::Relaxed);
             pingap_core::set_trusted_proxies(&None);
+            crate::process::set_shutdown_drain_delay(None);
         }
     }
 
@@ -2456,6 +2466,8 @@ locations = ["api"]
     async fn test_apply_config_hot_reloads_basic_log_level_and_trusted_proxies()
     {
         let _lock = APPLY_CONFIG_TEST_LOCK.lock().await;
+        let _shutdown_lock =
+            crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
         let _reset = GlobalTestReset;
 
         let base = test_pingap_config(
@@ -2530,6 +2542,8 @@ trusted_proxies = ["10.0.0.0/8"]
     async fn test_apply_config_restart_mode_skips_false_restarts_and_keeps_acme_http()
      {
         let _lock = APPLY_CONFIG_TEST_LOCK.lock().await;
+        let _shutdown_lock =
+            crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
         let _reset = GlobalTestReset;
         super::set_acme_here(true, false);
 
@@ -2624,6 +2638,8 @@ log_level = "info"
     async fn test_apply_config_hot_reloads_server_runtime_and_keeps_listener_restarts()
      {
         let _lock = APPLY_CONFIG_TEST_LOCK.lock().await;
+        let _shutdown_lock =
+            crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
         let _reset = GlobalTestReset;
 
         let dir = tempfile::tempdir().unwrap();
@@ -2905,6 +2921,8 @@ upstream = "api"
         let mut hot = base.clone();
         hot.basic.log_level = Some("debug".to_string());
         hot.basic.trusted_proxies = Some(vec!["192.168.0.0/16".to_string()]);
+        hot.basic.shutdown_drain_delay =
+            Some(std::time::Duration::from_secs(10));
         hot.basic.error_template = Some("err:{{content}}".to_string());
         hot.basic.webhook = Some("https://hook.test/updated".to_string());
         hot.basic.webhook_secret = Some("secret-updated".to_string());
@@ -3017,5 +3035,93 @@ upstream = "api"
             )
             .unwrap();
         assert_eq!(true, stop_started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn test_apply_config_hot_reloads_shutdown_drain_delay() {
+        let _lock = APPLY_CONFIG_TEST_LOCK.lock().await;
+        let _shutdown_lock =
+            crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
+        let _reset = GlobalTestReset;
+        crate::process::set_shutdown_drain_delay(None);
+
+        let base = test_pingap_config(
+            r#"
+[basic]
+log_level = "info"
+"#,
+        );
+        let manager = std::sync::Arc::new(
+            pingap_config::new_memory_config_manager("", None),
+        );
+        manager.set_current_config(base.clone());
+        assert_eq!(
+            std::time::Duration::ZERO,
+            crate::process::shutdown_drain_delay()
+        );
+
+        let mut with_delay = base.clone();
+        with_delay.basic.shutdown_drain_delay =
+            Some(std::time::Duration::from_secs(10));
+        assert_eq!(
+            Vec::<String>::new(),
+            super::preview_left_for_restart(&base, &with_delay)
+        );
+        let restart_requested = super::apply_config_without_restart(
+            manager.clone(),
+            &with_delay,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(false, restart_requested);
+        assert_eq!(
+            Some(std::time::Duration::from_secs(10)),
+            manager.get_current_config().basic.shutdown_drain_delay
+        );
+        assert_eq!(
+            std::time::Duration::from_secs(10),
+            crate::process::shutdown_drain_delay()
+        );
+
+        // Also in restart mode (`hot_reload_only = false`), changing
+        // `shutdown_drain_delay` applies in place with empty `left_for_restart`.
+        let mut shorter = with_delay.clone();
+        shorter.basic.shutdown_drain_delay =
+            Some(std::time::Duration::from_secs(3));
+        let restart_requested = super::apply_config_without_restart(
+            manager.clone(),
+            &shorter,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(false, restart_requested);
+        assert_eq!(
+            Vec::<String>::new(),
+            super::left_for_restart(
+                manager.get_current_config().as_ref(),
+                &shorter
+            )
+        );
+        assert_eq!(
+            std::time::Duration::from_secs(3),
+            crate::process::shutdown_drain_delay()
+        );
+
+        // Clearing back to `None` resets the drain delay to zero immediately.
+        let restart_requested =
+            super::apply_config_without_restart(manager.clone(), &base, false)
+                .await
+                .unwrap();
+        assert_eq!(false, restart_requested);
+        assert_eq!(
+            None,
+            manager.get_current_config().basic.shutdown_drain_delay
+        );
+        assert_eq!(
+            std::time::Duration::ZERO,
+            crate::process::shutdown_drain_delay()
+        );
     }
 }

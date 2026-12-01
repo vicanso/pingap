@@ -59,6 +59,24 @@ with `"draining":true` (the `draining` field is omitted while serving normally)
 so load balancers and Kubernetes can pull the instance out of rotation while
 in-flight requests finish draining.
 
+By default (`basic.shutdown_drain_delay` unset), `SIGTERM` closes listening
+sockets immediately and waits only for already-accepted / in-flight requests
+(`grace_period` and `graceful_shutdown_timeout`). To keep listeners open while
+load balancers or Kubernetes endpoints observe the `503` readiness failure and
+stop sending new traffic, set `basic.shutdown_drain_delay` (hot-reloadable):
+
+```toml
+[basic]
+shutdown_drain_delay = "10s"
+```
+
+With `shutdown_drain_delay` set, the first `SIGTERM` switches `/health` to
+`503 {"ready":false,"draining":true,...}` immediately while keeping listeners
+open for that duration; once the delay expires (or earlier on a second
+`SIGTERM` or `SIGINT`), Pingap stops accepting new connections and finishes
+graceful shutdown. `SIGQUIT` (used by `-d -u` hot upgrades) passes straight
+through without delay.
+
 A backend is healthy when its health check says so. The circuit breaker is
 not looked at: a backend it is holding back still counts. Every backend counts
 as healthy until the first round of checks of its upstream has run.

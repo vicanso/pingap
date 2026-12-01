@@ -506,6 +506,10 @@ export default {
     gracefulShutdownTimeout: "优雅关闭时长",
     gracefulShutdownTimeoutPlaceholder: "输入优雅关闭时长(如10s)",
     gracefulShutdownTimeoutTips: "优雅关闭时等待进行中请求结束的最长时间。",
+    shutdownDrainDelay: "退出排流延迟",
+    shutdownDrainDelayPlaceholder: "输入收到SIGTERM后的排流等待时长(如10s)",
+    shutdownDrainDelayTips:
+      "收到 SIGTERM 后等待多久再关闭监听端口。等待期间 /health 立即返回 503 与 draining: true，便于负载均衡器摘除流量。留空则立即关闭监听。",
     autoRestartCheckInterval: "自动重启检测间隔",
     autoRestartCheckIntervalPlaceholder: "输入自动重启检测间隔(如30s)",
     autoRestartCheckIntervalTips: "文件配置变更轮询间隔（需要重启类变更）。",

@@ -386,6 +386,8 @@ mod tests {
     async fn test_health_graceful_drain_auto_503() {
         use tokio_test::io::Builder;
 
+        let _lock = crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
+
         struct ResetDraining;
         impl Drop for ResetDraining {
             fn drop(&mut self) {

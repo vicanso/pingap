@@ -27,11 +27,11 @@
 ### 热更新、优雅退出与命令行
 
 - **更多配置项支持 `--autoreload` 就地热更新**（在 `--autorestart` 下也不会触发进程重启）：
-  - `[basic]`：`log_level`（实时刷新日志过滤级别，etcd watch 变更同样生效）、`trusted_proxies` 与 `error_template`。
+  - `[basic]`：`log_level`（实时刷新日志过滤级别，etcd watch 变更同样生效）、`trusted_proxies`、`error_template` 与 `shutdown_drain_delay`。
   - `[servers.*]`：`locations`、`strict_sni`、`enable_server_timing`、`downstream_read_timeout`、`downstream_write_timeout`、`h1_pipelining`、`allow_ips`、`deny_ips`、`min_send_rate`、`total_drain_timeout`、`remark`，以及兼容输出目标的 `access_log` 变更。
   - `[streams.*]`：`upstream`、`sni_routes`、`proxy_protocol`、`send_proxy_protocol`、`connect_timeout`、`idle_timeout`、`sni_read_timeout`、`max_connections`、`allow_ips`、`deny_ips`、`remark`，以及兼容输出目标的 `access_log` 变更。
   - **兼容输出目标（sink-compatible）的 `access_log` 变更**：仅调整日志格式、切换为写入应用日志，或修改过滤参数（`skip`、`min_status`、`min_latency`、`sample`）可就地热更新；更换输出文件/目标路径或写入器参数（`rolling`、`keep`、`channel_buffer`、`flush_timeout`、syslog 传输参数）仍需重启进程。监听器级参数（`addr`、`threads`、`reuse_port`、TLS 配置、增删 server 或 stream）同样仍需重启。
-- **`health` 插件在优雅退出排流期间返回 `503` 与 `"draining":true`。** 一旦收到 `SIGTERM` 或 `SIGQUIT` 进入排流阶段，就绪探针会立即返回 `503 Service Unavailable` 及 `"ready":false,"draining":true`（即使所有上游仍健康；正常服务时不返回 `draining` 字段）。见 [health](../plugins/health.md)。
+- **`health` 插件在优雅退出排流期间返回 `503` 与 `"draining":true`，并支持可选的 `basic.shutdown_drain_delay` 两阶段排流。** 一旦收到 `SIGTERM` 或 `SIGQUIT` 进入排流阶段，就绪探针会立即返回 `503 Service Unavailable` 及 `"ready":false,"draining":true`（即使所有上游仍健康；正常服务时不返回 `draining` 字段）。默认情况下（`basic.shutdown_drain_delay` 未设置），收到 `SIGTERM` 仍沿用立即关闭监听的原有行为；若配置如 `shutdown_drain_delay = "10s"`，则在收到 `SIGTERM` 后会在排流延迟期间保持监听开放，同时 `/health` 立即响应 `503`，再次收到 `SIGTERM` 或 `SIGINT` 可提前结束等待，`SIGQUIT`（`-d -u`）则无延迟直接透传交接。见 [health](../plugins/health.md)。
 - **新增配置导入与快速启动持久化命令行参数：**
   - `--from-nginx <FILE>` 与 `--from-caddy <FILE>` 可不带 `-c` 直接将 Nginx 配置或 Caddyfile 转换为 Pingap TOML 输出到标准输出（转换警告打印到标准错误）。
   - `--save-conf <path>` 在使用 `--upstream` 快速启动时，将生成的配置持久化到指定文件、目录或 `etcd://` 地址并以此存储启动，使管理后台修改和优雅重启后的配置得以保留。
@@ -48,7 +48,7 @@
 ### 使用这些 crate 的开发者
 
 - **tokio 可以回到 1.54。** pingora 0.9.1 不再给连接建容量为 0 的缓冲区，这些 crate 不再要求 `tokio = ">=1.53.3, <1.54"`（[cloudflare/pingora#1059](https://github.com/cloudflare/pingora/issues/1059)）。原先把 tokio 限制在 1.54 以下的项目可以升到 1.54.1。
-- **pingap-config**：`PingapConfig` 新增 `streams: HashMap<String, StreamConf>`，并新增 `StreamConf`；另有 `UpstreamConf.slow_start`、`LocationConf.retry_status_codes`、`ServerConf`（`allow_ips`、`deny_ips`、`min_send_rate`、`total_drain_timeout`、`keepalive_request_limit`）、`CertificateConf.tls_alpn_challenge` 与 `BasicConf`（`docker_labels_enabled`、`docker_labels_server`、`docker_labels_tls_server`）。
+- **pingap-config**：`PingapConfig` 新增 `streams: HashMap<String, StreamConf>`，并新增 `StreamConf`；另有 `UpstreamConf.slow_start`、`LocationConf.retry_status_codes`、`ServerConf`（`allow_ips`、`deny_ips`、`min_send_rate`、`total_drain_timeout`、`keepalive_request_limit`）、`CertificateConf.tls_alpn_challenge` 与 `BasicConf`（`shutdown_drain_delay`、`docker_labels_enabled`、`docker_labels_server`、`docker_labels_tls_server`）。
 - **pingap-core**：`ConnectionInfo::remote_addr` 与 `ConnectionInfo::server_addr` 类型从 `Option<String>` 改为 `Option<AddrStr>`（最高 45 字节栈内联存储并实现 `Deref<Target = str>`），新增无堆分配的 `get_remote_addr_str`（与 `get_remote_addr` 并存）；`UpstreamInfo.address` 改为 `Arc<str>`（与 `location`、`name` 一致）；`OtelTracer::new_upstream_span` 接受 `impl Into<Cow<'static, str>>`；`ConnectionInfo` 新增 `proxy_protocol_tlvs: Option<Arc<ProxyProtocolTlvs>>`，`CtxLogField` 新增 `ProxyProtocol*` 变体。
 - **pingap-location**：`LocationHostIndex::candidate_indices` 返回类型由 `Vec<usize>` 改为 `CandidateIndices<'_>`（实现 `Deref<Target = [usize]>` 与 `IntoIterator`），在单桶命中时零分配返回借用切片，多桶归并时使用栈内 `SmallVec`。
 - **pingap-logger**：`Parser` 新增 `needs_latency` 字段，并新增 `StreamLogContext`、`StreamLogParser` 与 `StreamLogger`。

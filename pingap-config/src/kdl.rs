@@ -855,6 +855,7 @@ basic {
     worker_threads 4
     daemon #true
     grace_period "10s"
+    shutdown_drain_delay "10s"
 }
 "#;
         let toml_str = convert_kdl_to_toml(kdl_input).unwrap();
@@ -863,6 +864,7 @@ basic {
         assert_eq!(basic["worker_threads"].as_integer().unwrap(), 4);
         assert_eq!(basic["daemon"].as_bool().unwrap(), true);
         assert_eq!(basic["grace_period"].as_str().unwrap(), "10s");
+        assert_eq!(basic["shutdown_drain_delay"].as_str().unwrap(), "10s");
     }
 
     #[test]
@@ -1188,6 +1190,7 @@ location "app" {
 [basic]
 worker_threads = 4
 daemon = false
+shutdown_drain_delay = "10s"
 
 [upstreams.backend]
 addrs = ["127.0.0.1:8080", "127.0.0.1:8081"]

@@ -530,6 +530,11 @@ export default {
       "Input graceful shutdown timeout(e.g. 10s)",
     gracefulShutdownTimeoutTips:
       "Max time to drain in-flight requests during graceful shutdown.",
+    shutdownDrainDelay: "Shutdown Drain Delay",
+    shutdownDrainDelayPlaceholder:
+      "Input pre-drain delay on SIGTERM(e.g. 10s)",
+    shutdownDrainDelayTips:
+      "Optional delay after SIGTERM before closing listeners. While waiting, /health answers 503 with draining: true so load balancers can pull the instance out of rotation. Leave empty to close listeners immediately.",
     autoRestartCheckInterval: "Auto Restart Check Interval",
     autoRestartCheckIntervalPlaceholder:
       "Input auto restart check interval(e.g. 30s)",

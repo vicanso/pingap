@@ -1695,6 +1695,84 @@ case_daemon() {
   expect "the request that was under way is answered" 200 "$(cat "$DIR/slow.status")"
   wait_for 15 gone "$pid"
   expect "and the process ends" yes "$(gone "$pid" && echo yes || echo no)"
+
+  # Two-phase draining with basic.shutdown_drain_delay: /health immediately
+  # answers 503 draining:true on SIGTERM while listeners stay open during the
+  # drain delay window, then close once the delay expires.
+  local drain_proxy=$((PORT_BASE + 43)) drain_admin=$((PORT_BASE + 44))
+  local drain_up=$((PORT_BASE + 45)) drain_pid drain_health_resp
+  backend "$drain_up" drain_b1
+  mkdir -p "$DIR/drain/c"
+  cat >"$DIR/drain/c/basic.toml" <<CONF
+[basic]
+log_level = "info"
+auto_restart_check_interval = "1s"
+pid_file = "$DIR/drain/pingap.pid"
+upgrade_sock = "$DIR/drain/pingap_upgrade.sock"
+grace_period = "1s"
+graceful_shutdown_timeout = "1s"
+shutdown_drain_delay = "3s"
+CONF
+  printf '[upstreams.b1]\naddrs = ["127.0.0.1:%s"]\n' "$drain_up" >"$DIR/drain/c/upstreams.toml"
+  cat >"$DIR/drain/c/plugins.toml" <<'CONF'
+[plugins.health]
+category = "health"
+path = "/health"
+CONF
+  cat >"$DIR/drain/c/locations.toml" <<'CONF'
+[locations.health]
+path = "/health"
+plugins = ["health"]
+
+[locations.b1]
+upstream = "b1"
+path = "/"
+CONF
+  printf '[servers.main]\naddr = "127.0.0.1:%s"\nlocations = ["health", "b1"]\n' "$drain_proxy" >"$DIR/drain/c/servers.toml"
+  LOGS+=("$DIR/drain/pingap.log" "$DIR/drain/launcher.out")
+  "$DIR/pingap" -c "$DIR/drain/c" --log "$DIR/drain/pingap.log?rolling=never" \
+    --admin "127.0.0.1:$drain_admin?token=ci:$TOKEN_SHA" -d >>"$DIR/drain/launcher.out" 2>&1
+  expect "drain daemon starts with 0" 0 $?
+  wait_for 10 test -s "$DIR/drain/pingap.pid"
+  wait_port "$drain_proxy" || fail "the drain daemon listens on $drain_proxy"
+  drain_pid=$(cat "$DIR/drain/pingap.pid" 2>/dev/null)
+  expect "drain daemon pid runs" yes "$(alive "$drain_pid" && echo yes || echo no)"
+
+  drain_health_resp=$(curl -s -m 8 -w '\n%{http_code}' "http://127.0.0.1:$drain_proxy/health")
+  expect "before SIGTERM GET /health returns 200 ready without draining" ok "$(
+    python3 - "$drain_health_resp" <<'PY'
+import json, sys
+body_text, code = sys.argv[1].rsplit("\n", 1)
+assert code == "200", (code, body_text)
+data = json.loads(body_text)
+assert data.get("ready") is True, data
+assert "draining" not in data, data
+print("ok")
+PY
+  )"
+
+  kill -TERM "$drain_pid"
+  wait_for 2 status_is 503 "http://127.0.0.1:$drain_proxy/health"
+  drain_health_resp=$(curl -s -m 8 -w '\n%{http_code}' "http://127.0.0.1:$drain_proxy/health")
+  expect "during shutdown_drain_delay GET /health returns 503 ready:false draining:true" ok "$(
+    python3 - "$drain_health_resp" <<'PY'
+import json, sys
+body_text, code = sys.argv[1].rsplit("\n", 1)
+assert code == "503", (code, body_text)
+data = json.loads(body_text)
+assert data.get("ready") is False, data
+assert data.get("draining") is True, data
+print("ok")
+PY
+  )"
+  expect "during shutdown_drain_delay listeners stay open (/ returns 200)" 200 \
+    "$(status "http://127.0.0.1:$drain_proxy/")"
+
+  wait_for 10 status_is 000 "http://127.0.0.1:$drain_proxy/"
+  expect "after shutdown_drain_delay expires listeners close" 000 \
+    "$(status "http://127.0.0.1:$drain_proxy/")"
+  wait_for 15 gone "$drain_pid"
+  expect "drain daemon exits cleanly" yes "$(gone "$drain_pid" && echo yes || echo no)"
 }
 
 # ---------------------------------------------------------------------------
