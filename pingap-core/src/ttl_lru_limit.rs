@@ -316,24 +316,31 @@ impl ExactInflight {
     pub fn incr(&self, key: &str) -> (ExactInflightGuard, isize) {
         let key_hash = self.hasher.hash_one(key);
         let shard_idx = (key_hash as usize) & (EXACT_INFLIGHT_SHARDS - 1);
-        let counter = {
+        // Increment inside the shard lock so a concurrent Drop cannot observe
+        // a zero count and remove the entry before this thread bumps it.
+        let acquired = {
             let mut map = self.state.shards[shard_idx]
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = map.get(&key_hash) {
-                Some(Arc::clone(existing))
-            } else if self.state.active_keys.load(Ordering::Relaxed)
-                >= self.state.max_keys
+                let value = existing.fetch_add(1, Ordering::AcqRel) + 1;
+                Some((Arc::clone(existing), value))
+            } else if self
+                .state
+                .active_keys
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |active| {
+                    (active < self.state.max_keys).then_some(active + 1)
+                })
+                .is_ok()
             {
-                None
-            } else {
-                let entry = Arc::new(AtomicIsize::new(0));
+                let entry = Arc::new(AtomicIsize::new(1));
                 map.insert(key_hash, Arc::clone(&entry));
-                self.state.active_keys.fetch_add(1, Ordering::Relaxed);
-                Some(entry)
+                Some((entry, 1))
+            } else {
+                None
             }
         };
-        let Some(counter) = counter else {
+        let Some((counter, value)) = acquired else {
             return (
                 ExactInflightGuard {
                     state: Arc::clone(&self.state),
@@ -343,7 +350,6 @@ impl ExactInflight {
                 1,
             );
         };
-        let value = counter.fetch_add(1, Ordering::Relaxed) + 1;
         (
             ExactInflightGuard {
                 state: Arc::clone(&self.state),
@@ -360,7 +366,7 @@ impl Drop for ExactInflightGuard {
         let Some(counter) = self.counter.take() else {
             return;
         };
-        let remaining = counter.fetch_sub(1, Ordering::Relaxed) - 1;
+        let remaining = counter.fetch_sub(1, Ordering::AcqRel) - 1;
         if remaining > 0 {
             return;
         }
@@ -370,10 +376,10 @@ impl Drop for ExactInflightGuard {
             .unwrap_or_else(|e| e.into_inner());
         if let Some(stored) = map.get(&self.key_hash)
             && Arc::ptr_eq(stored, &counter)
-            && stored.load(Ordering::Relaxed) <= 0
+            && stored.load(Ordering::Acquire) <= 0
         {
             map.remove(&self.key_hash);
-            self.state.active_keys.fetch_sub(1, Ordering::Relaxed);
+            self.state.active_keys.fetch_sub(1, Ordering::AcqRel);
         }
     }
 }
@@ -477,5 +483,132 @@ mod test {
         );
         let (_g4, v4) = inflight.incr("192.0.2.1");
         assert_eq!(1, v4);
+    }
+
+    #[test]
+    fn test_exact_inflight_max_keys_saturation() {
+        use std::sync::atomic::Ordering;
+
+        let inflight = super::ExactInflight::new(4);
+        let mut held = Vec::new();
+        for i in 0..4 {
+            let (guard, value) = inflight.incr(&format!("k{i}"));
+            assert_eq!(1, value);
+            assert_eq!(true, guard.counter.is_some());
+            held.push(guard);
+        }
+        assert_eq!(4, inflight.state.active_keys.load(Ordering::Acquire));
+
+        // Existing tracked key still increments accurately while saturated.
+        let (k0_second, v_k0) = inflight.incr("k0");
+        assert_eq!(2, v_k0);
+        assert_eq!(true, k0_second.counter.is_some());
+        assert_eq!(4, inflight.state.active_keys.load(Ordering::Acquire));
+
+        // New distinct keys beyond `max_keys` fall back to unguarded count 1.
+        let (overflow_a, v_a) = inflight.incr("overflow-a");
+        let (overflow_a2, v_a2) = inflight.incr("overflow-a");
+        let (overflow_b, v_b) = inflight.incr("overflow-b");
+        assert_eq!(1, v_a);
+        assert_eq!(1, v_a2);
+        assert_eq!(1, v_b);
+        assert_eq!(true, overflow_a.counter.is_none());
+        assert_eq!(true, overflow_a2.counter.is_none());
+        assert_eq!(true, overflow_b.counter.is_none());
+        assert_eq!(4, inflight.state.active_keys.load(Ordering::Acquire));
+
+        // Dropping unguarded overflow guards does not corrupt active_keys.
+        drop(overflow_a);
+        drop(overflow_a2);
+        drop(overflow_b);
+        assert_eq!(4, inflight.state.active_keys.load(Ordering::Acquire));
+
+        // Freeing one tracked slot lets a previously unguarded key register.
+        held.pop();
+        assert_eq!(3, inflight.state.active_keys.load(Ordering::Acquire));
+        let (admitted_1, v_admitted_1) = inflight.incr("overflow-a");
+        let (admitted_2, v_admitted_2) = inflight.incr("overflow-a");
+        assert_eq!(1, v_admitted_1);
+        assert_eq!(2, v_admitted_2);
+        assert_eq!(true, admitted_1.counter.is_some());
+        assert_eq!(4, inflight.state.active_keys.load(Ordering::Acquire));
+
+        drop(admitted_1);
+        drop(admitted_2);
+        drop(k0_second);
+        drop(held);
+        assert_eq!(0, inflight.state.active_keys.load(Ordering::Acquire));
+        for shard in &inflight.state.shards {
+            assert_eq!(true, shard.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn test_exact_inflight_multithreaded_incr_drop_races() {
+        use std::sync::atomic::Ordering;
+
+        // 1. Hot single-key churn: every live guard must stay anchored in its
+        // shard map with count >= 1, and no orphaned counters may leak.
+        let hot = Arc::new(super::ExactInflight::new(16));
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let hot = Arc::clone(&hot);
+                std::thread::spawn(move || {
+                    for _ in 0..10_000 {
+                        let (guard, value) = hot.incr("hot-key");
+                        assert_eq!(true, value >= 1);
+                        let Some(counter) = guard.counter.as_ref() else {
+                            panic!("hot-key should remain tracked");
+                        };
+                        let shard_idx = (guard.key_hash as usize)
+                            & (super::EXACT_INFLIGHT_SHARDS - 1);
+                        let map = hot.state.shards[shard_idx].lock().unwrap();
+                        let stored = map
+                            .get(&guard.key_hash)
+                            .expect("live guard key missing from shard map");
+                        assert_eq!(true, Arc::ptr_eq(stored, counter));
+                        assert_eq!(true, stored.load(Ordering::Acquire) >= 1);
+                        drop(map);
+                        drop(guard);
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().expect("hot-key thread panicked");
+        }
+        assert_eq!(0, hot.state.active_keys.load(Ordering::Acquire));
+        for shard in &hot.state.shards {
+            assert_eq!(true, shard.lock().unwrap().is_empty());
+        }
+
+        // 2. Multi-key contention across shards at max_keys saturation:
+        // active_keys must stay <= max_keys and return cleanly to 0.
+        let capped = Arc::new(super::ExactInflight::new(4));
+        let threads: Vec<_> = (0..8)
+            .map(|tid| {
+                let capped = Arc::clone(&capped);
+                std::thread::spawn(move || {
+                    for i in 0..4_000 {
+                        let key = format!("k-{}-{}", tid, i % 16);
+                        let (guard, value) = capped.incr(&key);
+                        assert_eq!(true, value >= 1);
+                        assert_eq!(
+                            true,
+                            capped.state.active_keys.load(Ordering::Acquire)
+                                <= 4
+                        );
+                        drop(guard);
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().expect("capped thread panicked");
+        }
+        assert_eq!(0, capped.state.active_keys.load(Ordering::Acquire));
+        for shard in &capped.state.shards {
+            assert_eq!(true, shard.lock().unwrap().is_empty());
+        }
     }
 }
