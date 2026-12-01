@@ -238,14 +238,18 @@ A request body is read up to 8 MiB; a larger one is answered `413`.
 | Method | Route | Purpose |
 | --- | --- | --- |
 | `GET` | `/configs/{category}` | Read configuration for a category |
-| `POST` | `/configs/{category}/{name}` | Create or update one entry |
-| `POST` | `/configs/import` | Import a whole configuration |
+| `POST` | `/configs/{category}/{name}` | Create or update one entry. Pass `?dry_run=1` (or `true`) to validate without saving and return `{ valid, updated_categories, diff, restart_required, left_for_restart, restart_unsupported }` |
+| `POST` | `/configs/import` | Import a whole configuration (TOML, HCL, or KDL). Pass `?dry_run=1` (or `true`) to validate and return the diff preview without saving |
+| `POST` | `/configs/diff` | Validate a candidate configuration (TOML, HCL, or KDL) without saving and return `{ valid, updated_categories, diff, restart_required, left_for_restart, restart_unsupported }` |
+| `GET` | `/configs/snapshots` | List up to 20 recent in-memory full-config snapshots (`{ snapshots: [{ id, created_at, source, remark, hash, lines, toml }] }`); secrets in `toml` are masked as `crc32:` for read-only accounts and tokens |
+| `POST` | `/configs/snapshots` | Manually capture an in-memory snapshot of the current stored configuration (optional JSON body `{ remark }`) |
 | `POST` | `/configs/quick-site` | Atomically create a full site (upstream, location, optional TLS cert/plugins, server binding) |
 | `POST` | `/configs/apply-plugin-preset` | Atomically create/reuse preset plugins, optionally save a reusable `plugin_preset` template in `storages`, and prepend/append plugins to target locations |
 | `DELETE` | `/configs/{category}/{name}` | Delete one entry |
 | `GET` | `/config-history/{category}/{name}` | Previous versions, when the storage backend supports history |
 | `GET` | `/basic` | Process info, enabled features (includes the TLS backend name `openssl` / `rustls`), supported plugins, upstream health, and `restart_unsupported`: why this process cannot be restarted from here (`container`, `foreground`, `platform`), empty where it can |
-| `GET` | `/certificates` | The domains, issuer, validity and ACME source of the loaded certificates. Not the certificates themselves, nor their keys: both used to be in the response, the key read from its file where the configuration only names one. |
+| `GET` | `/traffic` | Read the last 15 minutes of in-memory 10-second traffic buckets (`interval`, `time`, `requests`, `status_2xx`–`status_5xx`, latency stats, per-upstream buckets, L4 `streams` summaries, and `cache_memory_evictions`) |
+| `GET` | `/certificates` | Loaded certificates by name: `domains`, `acme`, `not_after`, `not_before`, `issuer`, `issuer_cn`, `is_ca`, `ocsp_stapling`, `ocsp_stapled`, `chain_count`, and `renewal_days`. Not the certificates themselves, nor their keys: both used to be in the response, the key read from its file where the configuration only names one. |
 | `POST` | `/aes` | AES encrypt/decrypt helper used by the UI for secrets |
 | `POST` | `/convert-config` | Converts an Nginx config or Caddyfile snippet (`{ format, content }`) into Pingap TOML and returns `{ toml, warnings }` for preview before importing |
 | `POST` | `/debug/route-match` | Simulates route selection (`normalize_path`, `HostIndex`, condition headers/query/cookies, `rewrite`) without side effects and returns the matched location, plugin chain, and all evaluated candidates |

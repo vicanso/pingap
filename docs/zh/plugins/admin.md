@@ -140,14 +140,18 @@ readonly_tokens = ["monitor:9c2b...7d"]
 | Method | Route | Purpose |
 | --- | --- | --- |
 | `GET` | `/configs/{category}` | 读取某类别配置 |
-| `POST` | `/configs/{category}/{name}` | 创建或更新一条 |
-| `POST` | `/configs/import` | 导入整份配置 |
+| `POST` | `/configs/{category}/{name}` | 创建或更新一条；传入 `?dry_run=1`（或 `true`）可只校验不落盘，并返回 `{ valid, updated_categories, diff, restart_required, left_for_restart, restart_unsupported }` |
+| `POST` | `/configs/import` | 导入整份配置（支持 TOML、HCL 或 KDL）；传入 `?dry_run=1`（或 `true`）可只校验并返回变更预览而不保存 |
+| `POST` | `/configs/diff` | 校验候选整份配置（TOML、HCL 或 KDL）而不落盘，返回 `{ valid, updated_categories, diff, restart_required, left_for_restart, restart_unsupported }` |
+| `GET` | `/configs/snapshots` | 列出内存中保留的最近至多 20 份完整配置快照（`{ snapshots: [{ id, created_at, source, remark, hash, lines, toml }] }`）；只读账号和 token 收到的 `toml` 中密钥会遮蔽为 `crc32:` 校验和 |
+| `POST` | `/configs/snapshots` | 手动为当前已存储配置生成一份内存快照（可选 JSON 请求体 `{ remark }`） |
 | `POST` | `/configs/quick-site` | 原子化创建一个完整站点（Upstream、Location、可选证书/推荐插件及 Server 绑定） |
 | `POST` | `/configs/apply-plugin-preset` | 原子化创建或复用预设插件、可选保存为 `storages` 中的 `plugin_preset` 模板，并挂载到多个目标 Location |
 | `DELETE` | `/configs/{category}/{name}` | 删除一条 |
 | `GET` | `/config-history/{category}/{name}` | 历史版本（存储后端支持时） |
 | `GET` | `/basic` | 进程信息、启用特性（含 TLS 后端名 `openssl` / `rustls`）、支持的插件、上游健康，以及 `restart_unsupported`：这个进程为什么不能从这里重启（`container`、`foreground`、`platform`），能重启时为空 |
-| `GET` | `/certificates` | 已加载证书的域名、颁发者、有效期和 ACME 来源。不包含证书本身和私钥：以前这两项都在响应里，配置里只写了文件路径的私钥也会从文件里读出来返回。 |
+| `GET` | `/traffic` | 读取最近 15 分钟按 10 秒分桶的内存流量统计（`interval`、`time`、`requests`、`status_2xx`–`status_5xx`、延迟统计、按上游分桶、四层 `streams` 汇总及 `cache_memory_evictions`） |
+| `GET` | `/certificates` | 已加载证书的 `domains`、`acme`、`not_after`、`not_before`、`issuer`、`issuer_cn`、`is_ca`、`ocsp_stapling`、`ocsp_stapled`、`chain_count` 与 `renewal_days`。不包含证书本身和私钥：以前这两项都在响应里，配置里只写了文件路径的私钥也会从文件里读出来返回。 |
 | `POST` | `/aes` | UI 用于密钥的 AES 加解密辅助 |
 | `POST` | `/convert-config` | 将 Nginx 配置或 Caddyfile（`{ format, content }`）转换为 Pingap TOML 与转换告警（`{ toml, warnings }`），供导入前预览 |
 | `POST` | `/debug/route-match` | 无副作用仿真请求路由匹配（复用真实 `normalize_path`、`HostIndex`、条件匹配与 `rewrite`），返回命中路由、插件链与各候选规则判定原因 |

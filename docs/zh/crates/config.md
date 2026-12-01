@@ -12,6 +12,7 @@ pub struct PingapConfig {
     pub upstreams: HashMap<String, UpstreamConf>,
     pub locations: HashMap<String, LocationConf>,
     pub servers: HashMap<String, ServerConf>,
+    pub streams: HashMap<String, StreamConf>,
     pub plugins: HashMap<String, PluginConf>,
     pub certificates: HashMap<String, CertificateConf>,
     pub storages: HashMap<String, StorageConf>,
@@ -22,6 +23,7 @@ pub struct PingapConfig {
 | --- | --- |
 | `basic` | 进程级设置：线程、用户/组、pid 文件、日志、webhook、Sentry、Pyroscope、可信代理 |
 | `servers` | 监听器：地址、TLS、HTTP/2、访问日志、指标、服务的 location |
+| `streams` | 四层监听器：地址、默认/SNI 路由上游、本地 TLS/mTLS、PROXY protocol、访问日志 |
 | `locations` | 路由规则：主机/路径匹配、改写、头、插件、限制 |
 | `upstreams` | 后端池：地址、发现、负载均衡、健康检查、超时、熔断 |
 | `plugins` | 插件实例，按名称索引，`category` 选择实现 |

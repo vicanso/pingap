@@ -4,6 +4,7 @@
 
 - [static-serve](https://github.com/vicanso/pingap/tree/main/examples/static-serve)
 - [api-gateway](https://github.com/vicanso/pingap/tree/main/examples/api-gateway)
+- [ai-gateway](https://github.com/vicanso/pingap/tree/main/examples/ai-gateway)
 - [web-socket](https://github.com/vicanso/pingap/tree/main/examples/web-socket)
 - [grpc-web](https://github.com/vicanso/pingap/tree/main/examples/grpc-web)
 - [transparent-proxy](https://github.com/vicanso/pingap/tree/main/examples/transparent-proxy)
@@ -63,4 +64,12 @@ sudo cargo run -- -c=examples/transparent-proxy/transparent-proxy.toml --admin=1
 
 ```bash
 curl -kv --resolve '*:443:127.0.0.1' 'https://cn.bing.com/'
+```
+
+## ai-gateway
+
+面向 OpenAI 兼容 LLM API 与 MCP SSE 流式响应的网关示例，包含首字节时间（TTFT）访问日志（`{:upstream_first_body_time}`）、未开启压缩缓冲的 SSE 路由、基于 `fallback_upstream` 的 429/5xx 熔断故障转移，以及高基数按 API Key 精确限流（`mode = "exact"`、`max_keys = 50000`）。详见 [ai-gateway](https://github.com/vicanso/pingap/tree/main/examples/ai-gateway)。
+
+```bash
+cargo run -- -c=examples/ai-gateway --admin=127.0.0.1:3018 --autoreload
 ```

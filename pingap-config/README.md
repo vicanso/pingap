@@ -16,6 +16,7 @@ pub struct PingapConfig {
     pub upstreams: HashMap<String, UpstreamConf>,
     pub locations: HashMap<String, LocationConf>,
     pub servers: HashMap<String, ServerConf>,
+    pub streams: HashMap<String, StreamConf>,
     pub plugins: HashMap<String, PluginConf>,
     pub certificates: HashMap<String, CertificateConf>,
     pub storages: HashMap<String, StorageConf>,
@@ -26,6 +27,7 @@ pub struct PingapConfig {
 | --- | --- |
 | `basic` | Process-wide settings: threads, user/group, pid file, logging, webhooks, Sentry, Pyroscope, trusted proxies |
 | `servers` | Listeners: address, TLS, HTTP/2, access log, metrics, which locations they serve |
+| `streams` | Layer 4 listeners: address, default or SNI-routed upstreams, local TLS/mTLS, PROXY protocol, access log |
 | `locations` | Routing rules: host/path matching, rewrite, headers, plugins, limits |
 | `upstreams` | Backend pools: addresses, discovery, load balancing, health checks, timeouts, circuit breaking |
 | `plugins` | Plugin instances, keyed by name, with `category` selecting the implementation |

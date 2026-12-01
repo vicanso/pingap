@@ -3,9 +3,60 @@
 用新版本替换旧版本、配置保持不变时会发生哪些变化。新增功能见
 [更新日志](https://github.com/vicanso/pingap/blob/main/CHANGELOG.md)；这一页只讲可能出问题或让人意外的地方。
 
-## 0.16 之后
+## 0.16.2 之后
 
 已经在 `main` 上、还没有发布的变化。
+
+### 上游、路由与缓存
+
+- **HTTP/2 上游的 `max_h2_streams` 默认值为 `100`。** 当上游设置了 `alpn = "H2"` 或 `"H2H1"` 且未显式配置 `max_h2_streams` 时，每条上游连接的并发 HTTP/2 流数默认设为 `100`，不再沿用 pingora 默认的 `1`。若后端要求单连接单流，请显式配置 `max_h2_streams = 1`。
+- **配置熔断规则时自动启用 `backend_stats`。** 当配置了 `circuit_break_max_consecutive_failures` 或 `circuit_break_max_failure_percent` 且未设置 `enable_backend_stats` 时，会自动开启后端统计，不再需要再手动加一行 `enable_backend_stats = true`。显式设置 `enable_backend_stats = false` 仍会关闭统计（并使熔断不生效），同时在启动、`pingap -t` 和重载时打印配置警告。
+- **上游地址使用 `:443` 但未配置 `sni` 会发出校验警告。** Pingap 仅在配置了 `sni` 时才对上游发起 TLS 连接；未设置 `sni` 时会向 `443` 端口发送明文 HTTP。当上游 `addrs` 中包含 `:443`（`host:443`、`ipv4:443` 或 `[ipv6]:443`）且未配置 `sni` 时，启动、`pingap -t` 和重载会对同一组发现打印一次警告（`--strict` 下仍只是警告）。
+- **新增的重试、慢启动与缓存控制选项均为可选**（但 `etcd://` 下的 `cluster_purge` 默认为 `true`）：
+  - `[locations.*]` 新增 `retry_status_codes`（逗号分隔的 `400..=599` 状态码），支持在响应头尚未发往客户端时对幂等请求触发跨节点重试（配置了 `retry_status_codes` 且未设 `max_retries` 时默认允许重试 `1` 次，显式设为 `max_retries = 0` 可关闭）。上游已返回响应后不会回退到 `fallback_upstream`；见 [pingap-location](../crates/location.md)。
+  - `[upstreams.*]` 新增 `slow_start`，在后端从健康检查失败恢复、熔断器关闭恢复或启动后经服务发现新上线时，在设定时长内将有效权重从 `10%` 线性爬坡至 `100%`（适用于 `round_robin`、`least_conn` 与新的 `sticky` 会话）。未配置时保持全权重；见 [pingap-upstream](../crates/upstream.md)。
+  - [`cache`](../plugins/cache.md) 插件新增 `use_stale`、`stale_if_error`、`stale_while_revalidate`、`lock_age`、`lock_timeout` 与 `min_uses`（同一 URI 至少请求 `1..=1000` 次后再写入缓存）。`PURGE` 现同时支持路径前缀（`PURGE /prefix/*`）和标签头（`Cache-Tag` / `X-Cache-Tag`），返回 `204` 与 `x-purged-count`。使用 `etcd://` 存储时，`cluster_purge` 默认为 `true`，会将成功的 `PURGE` 操作广播给集群内其他节点同步清理（设置 `cluster_purge = false` 可保留仅当前节点清理的旧行为）。
+
+### 服务与四层代理
+
+- **新增四层 TCP/TLS 代理（`[streams.*]`）以及 server、PROXY protocol 选项均为可选开启**，未配置时保持原有行为不变：
+  - `[streams.*]` 新增与七层 HTTP 流水线隔离的四层监听器，支持纯 TCP 转发（`upstream`）、TLS SNI 透传（`sni_routes`、`sni_read_timeout`）与本地 TLS/双向 TLS 终结（`global_certificates`、`tls_cipher_list`、`tls_ciphersuites`、`tls_min_version`、`tls_max_version`、`tls_client_ca`、`tls_client_auth`、`tls_client_crl`），以及 `access_log`（支持 `combined`/`common`/`short`/`tiny`/`json` 预设与 `{stream}`、`{tls_*}`、`{pp_*}` 等标签）、`proxy_protocol` 和 `send_proxy_protocol`（`v1`/`v2`）。在 `tls-rustls` 构建下，stream 的 `tls_cipher_list` / `tls_ciphersuites` / `tls_min_version` / `tls_max_version` 会在配置校验时拒绝，与 `[servers.*]` 一致；见 [pingap-proxy](../crates/proxy.md)。
+  - `[servers.*]` 新增 `tls_client_crl`（OpenSSL 与 rustls 双后端双向 TLS 吊销列表校验）、TLS 握手前的 `allow_ips` / `deny_ips`、`min_send_rate`、`total_drain_timeout` 与 `keepalive_request_limit`。
+  - 入站 PROXY protocol v2 头可通过 `$proxy_protocol_*` / `$proxy_protocol_tlv_0x..` 注入请求头，并在访问日志中使用 `{:proxy_protocol_*}`。与 `$tls_client_*` 相同，当连接上没有对应 TLV 时，对应请求头会设置为空值，防止客户端自带头伪造。
+
+### 热更新、优雅退出与命令行
+
+- **更多配置项支持 `--autoreload` 就地热更新**（在 `--autorestart` 下也不会触发进程重启）：
+  - `[basic]`：`log_level`（实时刷新日志过滤级别，etcd watch 变更同样生效）、`trusted_proxies` 与 `error_template`。
+  - `[servers.*]`：`locations`、`strict_sni`、`enable_server_timing`、`downstream_read_timeout`、`downstream_write_timeout`、`h1_pipelining`、`allow_ips`、`deny_ips`、`min_send_rate`、`total_drain_timeout`、`remark`，以及兼容输出目标的 `access_log` 变更。
+  - `[streams.*]`：`upstream`、`sni_routes`、`proxy_protocol`、`send_proxy_protocol`、`connect_timeout`、`idle_timeout`、`sni_read_timeout`、`max_connections`、`allow_ips`、`deny_ips`、`remark`，以及兼容输出目标的 `access_log` 变更。
+  - **兼容输出目标（sink-compatible）的 `access_log` 变更**：仅调整日志格式、切换为写入应用日志，或修改过滤参数（`skip`、`min_status`、`min_latency`、`sample`）可就地热更新；更换输出文件/目标路径或写入器参数（`rolling`、`keep`、`channel_buffer`、`flush_timeout`、syslog 传输参数）仍需重启进程。监听器级参数（`addr`、`threads`、`reuse_port`、TLS 配置、增删 server 或 stream）同样仍需重启。
+- **`health` 插件在优雅退出排流期间返回 `503` 与 `"draining":true`。** 一旦收到 `SIGTERM` 或 `SIGQUIT` 进入排流阶段，就绪探针会立即返回 `503 Service Unavailable` 及 `"ready":false,"draining":true`（即使所有上游仍健康；正常服务时不返回 `draining` 字段）。见 [health](../plugins/health.md)。
+- **新增配置导入与快速启动持久化命令行参数：**
+  - `--from-nginx <FILE>` 与 `--from-caddy <FILE>` 可不带 `-c` 直接将 Nginx 配置或 Caddyfile 转换为 Pingap TOML 输出到标准输出（转换警告打印到标准错误）。
+  - `--save-conf <path>` 在使用 `--upstream` 快速启动时，将生成的配置持久化到指定文件、目录或 `etcd://` 地址并以此存储启动，使管理后台修改和优雅重启后的配置得以保留。
+
+### 证书与 ACME
+
+- **使用 Let's Encrypt staging 环境申请证书会打印警告。** 当 `acme_directory` 为 `https://acme-staging-v02.api.letsencrypt.org/directory` 时，下单会打印警告提示签发的证书不被浏览器信任。
+- **`tls_alpn_challenge = true` 拒绝通配符域名、`dns_challenge` 与 `tls-rustls`。** 开启 RFC 8737 TLS-ALPN-01（见 [pingap-acme](../crates/acme.md)）时，若同时开启 `dns_challenge = true`、域名包含 `*.` 通配符，或运行在 `tls-rustls` 构建下（Pingora 的 rustls 监听器不支持多协议自定义 ALPN），会在配置校验阶段直接拒绝；请改用 `http-01` / `dns-01` 或 `openssl` 构建。
+
+### Admin
+
+- **只读账号与只读 token 在 API 响应中对密钥做遮蔽处理。** 使用 `readonly_authorizations` 或 `readonly_tokens` 访问 `/api/configs*`、`/api/config-history*` 与 `/api/configs/snapshots` 时，密钥字段、凭据、私钥/证书、带密钥 URL 以及解析后的 `$ENV:` / `$FILE:` 引用值都会替换为 `crc32:` 校验和；可写账号仍可查看原始值。见 [admin](../plugins/admin.md)。
+
+### 使用这些 crate 的开发者
+
+- **tokio 可以回到 1.54。** pingora 0.9.1 不再给连接建容量为 0 的缓冲区，这些 crate 不再要求 `tokio = ">=1.53.3, <1.54"`（[cloudflare/pingora#1059](https://github.com/cloudflare/pingora/issues/1059)）。原先把 tokio 限制在 1.54 以下的项目可以升到 1.54.1。
+- **pingap-config**：`PingapConfig` 新增 `streams: HashMap<String, StreamConf>`，并新增 `StreamConf`；另有 `UpstreamConf.slow_start`、`LocationConf.retry_status_codes`、`ServerConf`（`allow_ips`、`deny_ips`、`min_send_rate`、`total_drain_timeout`、`keepalive_request_limit`）、`CertificateConf.tls_alpn_challenge` 与 `BasicConf`（`docker_labels_enabled`、`docker_labels_server`、`docker_labels_tls_server`）。
+- **pingap-core**：`ConnectionInfo::remote_addr` 与 `ConnectionInfo::server_addr` 类型从 `Option<String>` 改为 `Option<AddrStr>`（最高 45 字节栈内联存储并实现 `Deref<Target = str>`），新增无堆分配的 `get_remote_addr_str`（与 `get_remote_addr` 并存）；`UpstreamInfo.address` 改为 `Arc<str>`（与 `location`、`name` 一致）；`OtelTracer::new_upstream_span` 接受 `impl Into<Cow<'static, str>>`；`ConnectionInfo` 新增 `proxy_protocol_tlvs: Option<Arc<ProxyProtocolTlvs>>`，`CtxLogField` 新增 `ProxyProtocol*` 变体。
+- **pingap-location**：`LocationHostIndex::candidate_indices` 返回类型由 `Vec<usize>` 改为 `CandidateIndices<'_>`（实现 `Deref<Target = [usize]>` 与 `IntoIterator`），在单桶命中时零分配返回借用切片，多桶归并时使用栈内 `SmallVec`。
+- **pingap-logger**：`Parser` 新增 `needs_latency` 字段，并新增 `StreamLogContext`、`StreamLogParser` 与 `StreamLogger`。
+- **pingap-certificate**：`TlsSettingParams` 新增 `client_crl: Option<String>`，同时导出 `validate_streams_tls_for_backend` 与 `validate_certificates_tls_for_backend`（与 `validate_servers_tls_for_backend` 对应）。
+
+## 0.16.0 升级到 0.16.2
+
+在 `0.16.1` 与 `0.16.2` 中已发布的变化。
 
 ### 插件
 
@@ -32,26 +83,14 @@
 
 - **写成 IPv4 映射形式的网段就是对应的 IPv4 网段。** `ip_list`、`basic.trusted_proxies`，以及用同一套匹配的其他列表（`maintenance`、`combined_auth`、cache 的 `purge_ip_list`）里的 `::ffff:192.168.1.0/120` 以前匹配不到任何地址：查询被收成 IPv4，网段却仍按 IPv6 保存。现在它匹配 `192.168.1.0/24`，包括被看成 `::ffff:192.168.1.7` 的客户端。写成 IPv4 的网段不变。短于 96 的前缀（`::/0`）仍然只匹配 IPv6。
 
-### 服务与四层代理
-
-- **新增的 server、stream 与 PROXY protocol 选项均为可选开启**，未配置时保持原有行为不变：
-  - `[servers.*]` 新增 `tls_client_crl`（OpenSSL 与 rustls 双后端双向 TLS 吊销列表校验）、TLS 握手前的 `allow_ips` / `deny_ips`、`min_send_rate` 与 `total_drain_timeout`。
-  - `[streams.*]` 新增本地 TLS 终结与双向 TLS（`global_certificates`、`tls_cipher_list`、`tls_ciphersuites`、`tls_min_version`、`tls_max_version`、`tls_client_ca`、`tls_client_auth`、`tls_client_crl`）、`access_log`（支持 `combined`/`common`/`short`/`tiny`/`json` 预设与 `{stream}`、`{tls_*}`、`{pp_*}` 等标签）及 `send_proxy_protocol`（`v1`/`v2`）。在 `tls-rustls` 构建下，stream 的 `tls_cipher_list` / `tls_ciphersuites` / `tls_min_version` / `tls_max_version` 会在配置校验时拒绝，与 `[servers.*]` 一致。
-  - 入站 PROXY protocol v2 头可通过 `$proxy_protocol_*` / `$proxy_protocol_tlv_0x..` 注入请求头，并在访问日志中使用 `{:proxy_protocol_*}`。与 `$tls_client_*` 相同，当连接上没有对应 TLV 时，对应请求头会设置为空值，防止客户端自带头伪造。
-
 ### 使用这些 crate 的开发者
 
 - **pingap-util**：新增 `home_dir()`，`resolve_path` 展开 `~` 用的就是它。`IpRules` 把 IPv4 映射前缀存成对应的 IPv4 网段：`::ffff:192.168.1.0/120` 匹配 `192.168.1.7`。
-- **pingap-core**：`basic.trusted_proxies` 对映射前缀做同样的处理。`ConnectionInfo::remote_addr` 与 `ConnectionInfo::server_addr` 类型从 `Option<String>` 改为 `Option<AddrStr>`（最高 45 字节栈内联存储并实现 `Deref<Target = str>`），同时新增无堆分配的 `get_remote_addr_str`（与 `get_remote_addr` 并存）。
-- **pingap-location**：`LocationHostIndex::candidate_indices` 返回类型由 `Vec<usize>` 改为 `CandidateIndices<'_>`（实现 `Deref<Target = [usize]>` 与 `IntoIterator`），在单桶命中时零分配返回借用切片，多桶归并时使用栈内 `SmallVec`。
+- **pingap-core**：`basic.trusted_proxies` 对映射前缀做同样的处理。代理只在 `Plugin::step()` 等于当前回调时调用 `handle_request`，默认是 `request`。请求阶段不是 `request`、又没有实现 `step()` 的插件不再被调用。`handle_response_body` 和 `handle_upstream_response_body` 只在 `handles_response_body()` 或 `handles_upstream_response_body()` 返回 `true` 时调用，默认都是 `false`。改响应头的回调不变。
 - **pingap-imageoptim**：`image_optim` 插件不再由 `main` 之前的构造函数注册。自己写程序使用这个 crate 的，要在创建插件之前调用 `pingap_imageoptim::register()`；不调用的话，工厂里没有 `image_optim`。
-- **pingap-plugin**：它的插件改为在第一次调用 `get_plugin_factory()` 时放进工厂，不再在 `main` 之前，对调用方没有影响。`PluginFactory` 现在是公开导出的。这些 crate 不再依赖 `ctor`。
-- **pingap-plugin**：`PluginFactory::register` 现在返回 `Result`，category 为空或已经登记过就拒绝，不再换掉原来的构造函数。配置不用改。同名再登记一次是 `Plugin {category} invalid, message: category is already registered`。
-- **pingap-core**：代理只在 `Plugin::step()` 等于当前回调时调用 `handle_request`，默认是 `request`。请求阶段不是 `request`、又没有实现 `step()` 的插件不再被调用。`handle_response_body` 和 `handle_upstream_response_body` 只在 `handles_response_body()` 或 `handles_upstream_response_body()` 返回 `true` 时调用，默认都是 `false`。改写了 body 方法但标记仍是 `false` 的插件不再被调用。改响应头的回调不变。
+- **pingap-plugin**：它的插件改为在第一次调用 `get_plugin_factory()` 时放进工厂，不再在 `main` 之前，对调用方没有影响。`PluginFactory` 现在是公开导出的。这些 crate 不再依赖 `ctor`。`PluginFactory::register` 返回 `Result`，category 为空或已经登记过就拒绝（`Plugin {category} invalid, message: category is already registered`），不再换掉原来的构造函数。
 - **pingap-proxy**：服务器的压缩模块换成了 `pingap_core::ResponseCompression`（它会补全 brotli 流，[#256](https://github.com/vicanso/pingap/issues/256)），不再是 pingora 的。自己写的插件如果要调整压缩，得按这个类型取：`downstream_modules_ctx.get_mut::<pingap_core::ResponseCompression>()`。按 pingora 的 `ResponseCompression` 取会拿到空，插件也就静默地不再调整压缩，不会报错。它 deref 到 pingora 的 `ResponseCompressionCtx`，上面的调用不用改。
-- **tokio 可以回到 1.54。** pingora 0.9.1 不再给连接建容量为 0 的缓冲区，这些 crate 不再要求 `tokio = ">=1.53.3, <1.54"`（[cloudflare/pingora#1059](https://github.com/cloudflare/pingora/issues/1059)）。原先把 tokio 限制在 1.54 以下的项目可以升到 1.54.1。
-- **pingap-core / pingap-logger**：`UpstreamInfo.address` 改为 `Arc<str>`（与 `location`、`name` 一致），`OtelTracer::new_upstream_span` 接受 `impl Into<Cow<'static, str>>`，`Parser` 新增 `needs_latency` 字段。`ConnectionInfo` 新增 `proxy_protocol_tlvs: Option<Arc<ProxyProtocolTlvs>>`，`CtxLogField` 新增 `ProxyProtocol*` 变体；`pingap-logger` 新增 `StreamLogContext`、`StreamLogParser` 与 `StreamLogger`。
-- **pingap-certificate**：`TlsSettingParams` 新增 `client_crl: Option<String>`，同时导出 `validate_streams_tls_for_backend`（与 `validate_servers_tls_for_backend` 对应）。
+- **0.16.2 中限制 tokio 低于 1.54**：`0.16.1` 与 `0.16.2` 因 pingora 0.9.0 会为连接创建容量为 0 的缓冲区，将 `tokio` 限制为 `>=1.53.3, <1.54`（[cloudflare/pingora#1059](https://github.com/cloudflare/pingora/issues/1059)）；`0.16.2` 之后升级到 pingora 0.9.1 已解除该限制（见上文）。
 
 ## 从 0.15 升级到 0.16
 
