@@ -1104,4 +1104,76 @@ mod tests {
 
         remove_all(&publisher, &publisher.event_path).await;
     }
+
+    #[tokio::test]
+    async fn test_try_acquire_lock_contention_release_and_expiry() {
+        let name = format!("lock-{}", nanoid::nanoid!(12));
+        let node_a = local(&name, "timeout=2s");
+        let node_b = local(&name, "timeout=2s");
+
+        // Acquire succeeds and stays isolated under `<path>-locks`.
+        let lock_a = node_a
+            .try_acquire_lock("renew/example.com", Duration::from_secs(10))
+            .await
+            .unwrap()
+            .expect("node_a should acquire uncontested lock");
+        assert_eq!("", node_a.fetch("").await.unwrap());
+        let lock_entries = node_a
+            .fetch_prefix(&as_prefix(&node_a.lock_path))
+            .await
+            .unwrap();
+        assert_eq!(1, lock_entries.len());
+
+        // Concurrent second acquire on the same lock name returns Ok(None).
+        let contested = node_b
+            .try_acquire_lock("renew/example.com", Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert_eq!(true, contested.is_none());
+
+        // Distinct lock name can still be acquired concurrently.
+        let other = node_b
+            .try_acquire_lock("renew/other.com", Duration::from_secs(10))
+            .await
+            .unwrap()
+            .expect("distinct lock key should be acquirable");
+        other.release().await;
+
+        // Explicit release allows immediate re-acquire.
+        lock_a.release().await;
+        let lock_b = node_b
+            .try_acquire_lock("renew/example.com", Duration::from_secs(10))
+            .await
+            .unwrap()
+            .expect("node_b should acquire released lock immediately");
+
+        // Dropping without `release()` stops keep-alive without revoking the
+        // lease immediately; once the short TTL expires in etcd, node_a can
+        // take over without an explicit release.
+        drop(lock_b);
+        let before_expiry = node_a
+            .try_acquire_lock("renew/example.com", Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(true, before_expiry.is_none());
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let mut takeover = None;
+        while tokio::time::Instant::now() < deadline {
+            if let Some(lock) = node_a
+                .try_acquire_lock("renew/example.com", Duration::from_secs(2))
+                .await
+                .unwrap()
+            {
+                takeover = Some(lock);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        let takeover =
+            takeover.expect("node_a should take over lock after lease expiry");
+        takeover.release().await;
+
+        remove_all(&node_a, &node_a.lock_path).await;
+    }
 }
