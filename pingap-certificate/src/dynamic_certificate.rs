@@ -2191,6 +2191,163 @@ aqcrKJfS+xaKWxXPiNlpBMG5
         assert_eq!(true, get_acme_alpn_cert(domain).is_none());
     }
 
+    #[cfg(feature = "openssl")]
+    fn generate_self_signed_leaf(
+        domain: &str,
+        serial: u64,
+    ) -> (String, String, Vec<u8>) {
+        let mut params =
+            rcgen::CertificateParams::new(vec![domain.to_string()]).unwrap();
+        params.serial_number = Some(rcgen::SerialNumber::from(serial));
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        let der = cert.der().to_vec();
+        (cert.pem(), key.serialize_pem(), der)
+    }
+
+    #[cfg(feature = "openssl")]
+    async fn run_alpn_loopback(
+        acceptor: &pingora::tls::ssl::SslAcceptor,
+        certificates: &GlobalCertificate,
+        sni: &str,
+        alpn_wire: &[u8],
+    ) -> (Option<Vec<u8>>, Vec<u8>) {
+        use pingora::protocols::l4::stream::Stream as L4Stream;
+        use pingora::protocols::tls::server::handshake_with_callback;
+        use pingora::tls::ssl::{SslConnector, SslMethod, SslVerifyMode};
+
+        let listener =
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let acceptor = acceptor.clone();
+        let certs_cb = certificates.clone();
+        let server = tokio::spawn(async move {
+            let (tcp_stream, _) = listener.accept().await.unwrap();
+            let _ = handshake_with_callback(
+                &acceptor,
+                L4Stream::from(tcp_stream),
+                &certs_cb,
+            )
+            .await;
+        });
+
+        let sni = sni.to_string();
+        let alpn_wire = alpn_wire.to_vec();
+        let client = tokio::task::spawn_blocking(move || {
+            let mut builder = SslConnector::builder(SslMethod::tls()).unwrap();
+            builder.set_verify(SslVerifyMode::NONE);
+            builder.set_alpn_protos(&alpn_wire).unwrap();
+            let tcp = std::net::TcpStream::connect(addr).unwrap();
+            let tls = builder.build().connect(&sni, tcp).unwrap();
+            let selected =
+                tls.ssl().selected_alpn_protocol().map(<[u8]>::to_vec);
+            let der = tls.ssl().peer_certificate().unwrap().to_der().unwrap();
+            (selected, der)
+        })
+        .await
+        .unwrap();
+
+        server.await.unwrap();
+        client
+    }
+
+    #[cfg(feature = "openssl")]
+    #[test]
+    fn test_openssl_acme_alpn_loopback_handshake() {
+        use pingora::tls::ssl::{SslAcceptor, SslMethod};
+
+        struct AcmeCertGuard(&'static str);
+        impl Drop for AcmeCertGuard {
+            fn drop(&mut self) {
+                remove_acme_alpn_cert(self.0);
+            }
+        }
+
+        const DOMAIN: &str = "alpn-live.example.test";
+        let _guard = AcmeCertGuard(DOMAIN);
+
+        let (regular_pem, regular_key, regular_der) =
+            generate_self_signed_leaf(DOMAIN, 101);
+        let (acme_pem, acme_key, acme_der) =
+            generate_self_signed_leaf(DOMAIN, 202);
+        assert_ne!(regular_der, acme_der);
+
+        let configs = HashMap::from([(
+            "regular".to_string(),
+            CertificateConf {
+                is_default: Some(true),
+                tls_cert: Some(regular_pem),
+                tls_key: Some(regular_key),
+                ..Default::default()
+            },
+        )]);
+        let (certs, errors) = parse_certificates(&configs);
+        assert_eq!(true, errors.is_empty(), "{errors:?}");
+        let certificates = GlobalCertificate::new(Arc::new(Store(certs)));
+
+        set_acme_alpn_cert(DOMAIN, acme_pem.as_bytes(), acme_key.as_bytes())
+            .unwrap();
+        let mut tls_settings = certificates
+            .new_tls_settings(&TlsSettingParams {
+                server_name: "web".to_string(),
+                enabled_h2: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let acceptor = std::mem::replace(
+            &mut *tls_settings,
+            SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap(),
+        )
+        .build();
+
+        tokio_test::block_on(async {
+            // `acme-tls/1` client for the registered domain receives the challenge cert.
+            let (selected, der) = run_alpn_loopback(
+                &acceptor,
+                &certificates,
+                DOMAIN,
+                b"\x0aacme-tls/1",
+            )
+            .await;
+            assert_eq!(Some(ACME_TLS_ALPN_PROTOCOL.to_vec()), selected);
+            assert_eq!(acme_der, der);
+
+            // Normal browser ALPN (`h2`, `http/1.1`) on the same listener gets the regular cert.
+            let (selected, der) = run_alpn_loopback(
+                &acceptor,
+                &certificates,
+                DOMAIN,
+                b"\x02h2\x08http/1.1",
+            )
+            .await;
+            assert_eq!(Some(b"h2".to_vec()), selected);
+            assert_eq!(regular_der, der);
+
+            // `acme-tls/1` for a domain without an active challenge falls back cleanly.
+            let (selected, der) = run_alpn_loopback(
+                &acceptor,
+                &certificates,
+                "other.example.test",
+                b"\x0aacme-tls/1\x08http/1.1",
+            )
+            .await;
+            assert_eq!(Some(b"http/1.1".to_vec()), selected);
+            assert_eq!(regular_der, der);
+
+            // Removing the ACME challenge stops serving it immediately.
+            remove_acme_alpn_cert(DOMAIN);
+            let (selected, der) = run_alpn_loopback(
+                &acceptor,
+                &certificates,
+                DOMAIN,
+                b"\x0aacme-tls/1\x08http/1.1",
+            )
+            .await;
+            assert_eq!(Some(b"http/1.1".to_vec()), selected);
+            assert_eq!(regular_der, der);
+        });
+    }
+
     struct MtlsCrlFixture {
         ca_pem: String,
         crl_pem: String,
@@ -2200,12 +2357,31 @@ aqcrKJfS+xaKWxXPiNlpBMG5
         valid_key_pem: String,
         revoked_cert_pem: String,
         revoked_key_pem: String,
+        untrusted_cert_pem: String,
+        untrusted_key_pem: String,
     }
 
-    fn build_mtls_crl_fixture() -> MtlsCrlFixture {
+    fn sign_test_client(
+        issuer: &rcgen::Issuer<'_, &rcgen::KeyPair>,
+        cn: &str,
+        serial: u64,
+    ) -> (String, String) {
+        let mut params =
+            rcgen::CertificateParams::new(vec![cn.to_string()]).unwrap();
+        params.serial_number = Some(rcgen::SerialNumber::from(serial));
+        params.extended_key_usages =
+            vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+        let mut dn = rcgen::DistinguishedName::new();
+        dn.push(rcgen::DnType::CommonName, cn);
+        params.distinguished_name = dn;
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.signed_by(&key, issuer).unwrap();
+        (cert.pem(), key.serialize_pem())
+    }
+
+    fn build_test_ca(cn: &str) -> (String, rcgen::KeyPair) {
         let mut ca_params =
-            rcgen::CertificateParams::new(vec!["pingap-ca.test".to_string()])
-                .unwrap();
+            rcgen::CertificateParams::new(vec![cn.to_string()]).unwrap();
         ca_params.is_ca =
             rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
         ca_params.key_usages = vec![
@@ -2215,7 +2391,11 @@ aqcrKJfS+xaKWxXPiNlpBMG5
         ];
         let ca_key = rcgen::KeyPair::generate().unwrap();
         let ca_cert = ca_params.self_signed(&ca_key).unwrap();
-        let ca_pem = ca_cert.pem();
+        (ca_cert.pem(), ca_key)
+    }
+
+    fn build_mtls_crl_fixture() -> MtlsCrlFixture {
+        let (ca_pem, ca_key) = build_test_ca("pingap-ca.test");
         let issuer = rcgen::Issuer::from_ca_cert_pem(&ca_pem, &ca_key).unwrap();
 
         let mut server_params =
@@ -2227,23 +2407,17 @@ aqcrKJfS+xaKWxXPiNlpBMG5
         let server_cert =
             server_params.signed_by(&server_key, &issuer).unwrap();
 
-        let sign_client = |cn: &str, serial: u64| {
-            let mut params =
-                rcgen::CertificateParams::new(vec![cn.to_string()]).unwrap();
-            params.serial_number = Some(rcgen::SerialNumber::from(serial));
-            params.extended_key_usages =
-                vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
-            let mut dn = rcgen::DistinguishedName::new();
-            dn.push(rcgen::DnType::CommonName, cn);
-            params.distinguished_name = dn;
-            let key = rcgen::KeyPair::generate().unwrap();
-            let cert = params.signed_by(&key, &issuer).unwrap();
-            (cert.pem(), key.serialize_pem())
-        };
-
-        let (valid_cert_pem, valid_key_pem) = sign_client("valid-client", 1001);
+        let (valid_cert_pem, valid_key_pem) =
+            sign_test_client(&issuer, "valid-client", 1001);
         let (revoked_cert_pem, revoked_key_pem) =
-            sign_client("revoked-client", 1002);
+            sign_test_client(&issuer, "revoked-client", 1002);
+
+        let (other_ca_pem, other_ca_key) = build_test_ca("untrusted-ca.test");
+        let other_issuer =
+            rcgen::Issuer::from_ca_cert_pem(&other_ca_pem, &other_ca_key)
+                .unwrap();
+        let (untrusted_cert_pem, untrusted_key_pem) =
+            sign_test_client(&other_issuer, "untrusted-client", 2001);
 
         let now = time::OffsetDateTime::now_utc();
         let crl = rcgen::CertificateRevocationListParams {
@@ -2271,6 +2445,8 @@ aqcrKJfS+xaKWxXPiNlpBMG5
             valid_key_pem,
             revoked_cert_pem,
             revoked_key_pem,
+            untrusted_cert_pem,
+            untrusted_key_pem,
         }
     }
 
@@ -2355,14 +2531,15 @@ aqcrKJfS+xaKWxXPiNlpBMG5
         assert_eq!(true, errors.is_empty(), "{errors:?}");
         let certificates = GlobalCertificate::new(Arc::new(Store(certs)));
 
-        let run_handshake = |optional: bool,
+        let run_handshake = |with_crl: bool,
+                             optional: bool,
                              client_auth: Option<(&str, &str)>|
          -> bool {
             let mut tls_settings = certificates
                 .new_tls_settings(&TlsSettingParams {
                     server_name: "web".to_string(),
                     client_ca: Some(fixture.ca_pem.clone()),
-                    client_crl: Some(fixture.crl_pem.clone()),
+                    client_crl: with_crl.then(|| fixture.crl_pem.clone()),
                     client_auth_optional: optional,
                     ..Default::default()
                 })
@@ -2413,25 +2590,60 @@ aqcrKJfS+xaKWxXPiNlpBMG5
             client_ok && server_ok
         };
 
-        assert_eq!(
-            true,
-            run_handshake(
+        for with_crl in [true, false] {
+            assert_eq!(
+                true,
+                run_handshake(
+                    with_crl,
+                    false,
+                    Some((&fixture.valid_cert_pem, &fixture.valid_key_pem))
+                )
+            );
+            assert_eq!(false, run_handshake(with_crl, false, None));
+            assert_eq!(
                 false,
-                Some((&fixture.valid_cert_pem, &fixture.valid_key_pem))
-            )
-        );
+                run_handshake(
+                    with_crl,
+                    false,
+                    Some((
+                        &fixture.untrusted_cert_pem,
+                        &fixture.untrusted_key_pem
+                    ))
+                )
+            );
+            assert_eq!(
+                true,
+                run_handshake(
+                    with_crl,
+                    true,
+                    Some((&fixture.valid_cert_pem, &fixture.valid_key_pem))
+                )
+            );
+            assert_eq!(true, run_handshake(with_crl, true, None));
+            assert_eq!(
+                false,
+                run_handshake(
+                    with_crl,
+                    true,
+                    Some((
+                        &fixture.untrusted_cert_pem,
+                        &fixture.untrusted_key_pem
+                    ))
+                )
+            );
+        }
         assert_eq!(
             false,
             run_handshake(
+                true,
                 false,
                 Some((&fixture.revoked_cert_pem, &fixture.revoked_key_pem))
             )
         );
-        assert_eq!(false, run_handshake(false, None));
-        assert_eq!(true, run_handshake(true, None));
         assert_eq!(
             false,
             run_handshake(
+                true,
                 true,
                 Some((&fixture.revoked_cert_pem, &fixture.revoked_key_pem))
             )
@@ -2461,7 +2673,8 @@ aqcrKJfS+xaKWxXPiNlpBMG5
         assert_eq!(true, errors.is_empty(), "{errors:?}");
         let certificates = GlobalCertificate::new(Arc::new(Store(certs)));
 
-        let run_handshake = |optional: bool,
+        let run_handshake = |with_crl: bool,
+                             optional: bool,
                              client_auth: Option<(&str, &str)>|
          -> bool {
             tokio_test::block_on(async {
@@ -2469,7 +2682,7 @@ aqcrKJfS+xaKWxXPiNlpBMG5
                     .new_tls_settings(&TlsSettingParams {
                         server_name: "web".to_string(),
                         client_ca: Some(fixture.ca_pem.clone()),
-                        client_crl: Some(fixture.crl_pem.clone()),
+                        client_crl: with_crl.then(|| fixture.crl_pem.clone()),
                         client_auth_optional: optional,
                         ..Default::default()
                     })
@@ -2534,25 +2747,60 @@ aqcrKJfS+xaKWxXPiNlpBMG5
             })
         };
 
-        assert_eq!(
-            true,
-            run_handshake(
+        for with_crl in [true, false] {
+            assert_eq!(
+                true,
+                run_handshake(
+                    with_crl,
+                    false,
+                    Some((&fixture.valid_cert_pem, &fixture.valid_key_pem))
+                )
+            );
+            assert_eq!(false, run_handshake(with_crl, false, None));
+            assert_eq!(
                 false,
-                Some((&fixture.valid_cert_pem, &fixture.valid_key_pem))
-            )
-        );
+                run_handshake(
+                    with_crl,
+                    false,
+                    Some((
+                        &fixture.untrusted_cert_pem,
+                        &fixture.untrusted_key_pem
+                    ))
+                )
+            );
+            assert_eq!(
+                true,
+                run_handshake(
+                    with_crl,
+                    true,
+                    Some((&fixture.valid_cert_pem, &fixture.valid_key_pem))
+                )
+            );
+            assert_eq!(true, run_handshake(with_crl, true, None));
+            assert_eq!(
+                false,
+                run_handshake(
+                    with_crl,
+                    true,
+                    Some((
+                        &fixture.untrusted_cert_pem,
+                        &fixture.untrusted_key_pem
+                    ))
+                )
+            );
+        }
         assert_eq!(
             false,
             run_handshake(
+                true,
                 false,
                 Some((&fixture.revoked_cert_pem, &fixture.revoked_key_pem))
             )
         );
-        assert_eq!(false, run_handshake(false, None));
-        assert_eq!(true, run_handshake(true, None));
         assert_eq!(
             false,
             run_handshake(
+                true,
                 true,
                 Some((&fixture.revoked_cert_pem, &fixture.revoked_key_pem))
             )

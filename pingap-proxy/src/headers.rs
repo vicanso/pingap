@@ -262,4 +262,115 @@ mod tests {
             header.headers.get("x-pp-custom").unwrap().to_str().unwrap()
         );
     }
+
+    #[tokio::test]
+    async fn test_set_append_proxy_protocol_ssl_tlvs_partial_and_spoof_overwrite()
+     {
+        let session = new_session().await;
+        let location = Arc::new(
+            Location::new(
+                "test-pp-ssl-tlvs",
+                &LocationConf {
+                    proxy_set_headers: Some(vec![
+                        "x-pp-tls-ver:$proxy_protocol_tls_version".to_string(),
+                        "x-pp-tls-cn:$proxy_protocol_tls_cn".to_string(),
+                        "x-pp-tls-cipher:$proxy_protocol_tls_cipher"
+                            .to_string(),
+                    ]),
+                    proxy_add_headers: Some(vec![
+                        "x-pp-ssl-audit:$proxy_protocol_tls_version"
+                            .to_string(),
+                    ]),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+
+        let mut ctx = Ctx::default();
+        ctx.conn.proxy_protocol_tlvs =
+            Some(Arc::new(pingap_core::ProxyProtocolTlvs {
+                tls_version: Some("TLSv1.3".to_string()),
+                ..Default::default()
+            }));
+        ctx.upstream.location_instance = Some(location.clone());
+
+        let mut header = RequestHeader::build("GET", b"/", None).unwrap();
+        header.insert_header("x-pp-tls-ver", "TLSv1.0").unwrap();
+        header
+            .insert_header("x-pp-tls-cn", "spoofed.invalid")
+            .unwrap();
+        header.insert_header("x-pp-tls-cipher", "NULL").unwrap();
+
+        set_append_proxy_headers(&session, &ctx, &mut header);
+        assert_eq!(
+            "TLSv1.3",
+            header
+                .headers
+                .get("x-pp-tls-ver")
+                .unwrap()
+                .to_str()
+                .unwrap()
+        );
+        assert_eq!(
+            "",
+            header.headers.get("x-pp-tls-cn").unwrap().to_str().unwrap()
+        );
+        assert_eq!(
+            "",
+            header
+                .headers
+                .get("x-pp-tls-cipher")
+                .unwrap()
+                .to_str()
+                .unwrap()
+        );
+        assert_eq!(
+            "TLSv1.3",
+            header
+                .headers
+                .get("x-pp-ssl-audit")
+                .unwrap()
+                .to_str()
+                .unwrap()
+        );
+
+        // Absent TLV struct overwrites all three client-spoofed headers cleanly.
+        let mut empty_ctx = Ctx::default();
+        empty_ctx.upstream.location_instance = Some(location);
+        let mut header2 = RequestHeader::build("GET", b"/", None).unwrap();
+        header2.insert_header("x-pp-tls-ver", "TLSv1.0").unwrap();
+        header2
+            .insert_header("x-pp-tls-cn", "spoofed.invalid")
+            .unwrap();
+        header2.insert_header("x-pp-tls-cipher", "NULL").unwrap();
+        set_append_proxy_headers(&session, &empty_ctx, &mut header2);
+        assert_eq!(
+            "",
+            header2
+                .headers
+                .get("x-pp-tls-ver")
+                .unwrap()
+                .to_str()
+                .unwrap()
+        );
+        assert_eq!(
+            "",
+            header2
+                .headers
+                .get("x-pp-tls-cn")
+                .unwrap()
+                .to_str()
+                .unwrap()
+        );
+        assert_eq!(
+            "",
+            header2
+                .headers
+                .get("x-pp-tls-cipher")
+                .unwrap()
+                .to_str()
+                .unwrap()
+        );
+    }
 }

@@ -7332,13 +7332,30 @@ addr = "127.0.0.1:6188"
 
         let req = b"GET /vicanso/pingap HTTP/1.1\r\nHost: test\r\n\r\n";
 
+        // Limit of 0 clamps safely (saturating_sub(1) -> 0 reuses) and closes after the 1st request.
+        let mut zero_server = new_server_with(Some(Arc::new(PongProvider)));
+        zero_server.keepalive_request_limit = Some(0);
+        assert_eq!(
+            Some(0),
+            zero_server
+                .http_server_options(false)
+                .keepalive_request_limit
+        );
+        let (mut client, task) = spawn_with_limit(Some(0)).await;
+        client.write_all(req).await.unwrap();
+        let resp0 = read_one_response(&mut client).await.to_lowercase();
+        assert_eq!(true, resp0.starts_with("http/1.1 200 ok"));
+        assert_eq!(true, resp0.contains("connection: close"), "{resp0}");
+        let mut eof = [0u8; 8];
+        assert_eq!(0, client.read(&mut eof).await.unwrap());
+        task.await.unwrap();
+
         // Limit of 1 closes after the very first response.
         let (mut client, task) = spawn_with_limit(Some(1)).await;
         client.write_all(req).await.unwrap();
         let resp1 = read_one_response(&mut client).await.to_lowercase();
         assert_eq!(true, resp1.starts_with("http/1.1 200 ok"));
         assert_eq!(true, resp1.contains("connection: close"), "{resp1}");
-        let mut eof = [0u8; 8];
         assert_eq!(0, client.read(&mut eof).await.unwrap());
         task.await.unwrap();
 
@@ -7354,6 +7371,17 @@ addr = "127.0.0.1:6188"
         assert_eq!(true, resp2.starts_with("http/1.1 200 ok"));
         assert_eq!(true, resp2.contains("connection: close"), "{resp2}");
         assert_eq!(0, client.read(&mut eof).await.unwrap());
+        task.await.unwrap();
+
+        // Unset limit keeps alive across multiple requests.
+        let (mut client, task) = spawn_with_limit(None).await;
+        for _ in 0..2 {
+            client.write_all(req).await.unwrap();
+            let resp = read_one_response(&mut client).await.to_lowercase();
+            assert_eq!(true, resp.starts_with("http/1.1 200 ok"));
+            assert_eq!(false, resp.contains("connection: close"), "{resp}");
+        }
+        drop(client);
         task.await.unwrap();
     }
 
@@ -8367,6 +8395,184 @@ addr = "127.0.0.1:6188"
             .await
             .unwrap_err();
         assert_eq!(pingora::ErrorType::ConnectionClosed, *err.etype());
+    }
+
+    #[cfg(unix)]
+    fn build_pp2_ssl_header(
+        src_ip: [u8; 4],
+        src_port: u16,
+        sub_tlvs: &[(u8, &[u8])],
+    ) -> Vec<u8> {
+        let mut ssl_payload = vec![0x01, 0x00, 0x00, 0x00, 0x00];
+        for (sub_type, val) in sub_tlvs {
+            ssl_payload.push(*sub_type);
+            ssl_payload.extend_from_slice(&(val.len() as u16).to_be_bytes());
+            ssl_payload.extend_from_slice(val);
+        }
+        let mut tlv = vec![pingap_core::PP2_TYPE_SSL];
+        tlv.extend_from_slice(&(ssl_payload.len() as u16).to_be_bytes());
+        tlv.extend_from_slice(&ssl_payload);
+
+        let mut payload = Vec::with_capacity(12 + tlv.len());
+        payload.extend_from_slice(&src_ip);
+        payload.extend_from_slice(&[198, 51, 100, 1]);
+        payload.extend_from_slice(&src_port.to_be_bytes());
+        payload.extend_from_slice(&443u16.to_be_bytes());
+        payload.extend_from_slice(&tlv);
+
+        let mut out = Vec::with_capacity(16 + payload.len());
+        out.extend_from_slice(b"\r\n\r\n\0\r\nQUIT\n");
+        out.push(0x21);
+        out.push(0x11);
+        out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        out.extend_from_slice(&payload);
+        out
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_server_proxy_protocol_ssl_sub_tlvs_end_to_end() {
+        use pingora::protocols::GetSocketDigest;
+        use std::os::unix::io::AsRawFd;
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::{TcpListener, TcpStream};
+
+        let toml = TEST_TOML
+            .replace("proxy_protocol = false", "proxy_protocol = true");
+        let mut server = new_server_from(&toml, None);
+        if server.proxy_protocol_tlvs.is_none() {
+            server.proxy_protocol_tlvs =
+                Some(Arc::new(ProxyProtocolTlvStore::default()));
+        }
+        let store = server.proxy_protocol_tlvs.clone().unwrap();
+
+        let pp2 = build_pp2_ssl_header(
+            [192, 0, 2, 50],
+            51234,
+            &[
+                (pingap_core::PP2_SUBTYPE_SSL_VERSION, b"TLSv1.3"),
+                (pingap_core::PP2_SUBTYPE_SSL_CN, b"mtls-client.example"),
+                (
+                    pingap_core::PP2_SUBTYPE_SSL_CIPHER,
+                    b"TLS_AES_256_GCM_SHA384",
+                ),
+            ],
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.write_all(&pp2).await.unwrap();
+        client
+            .write_all(
+                b"GET /vicanso/pingap HTTP/1.1\r\nHost: github.com\r\nX-PP-TLS-Ver: TLSv1.0\r\nX-PP-TLS-CN: spoofed.invalid\r\nX-PP-TLS-Cipher: RC4\r\n\r\n",
+            )
+            .await
+            .unwrap();
+
+        let (sock, _) = listener.accept().await.unwrap();
+        let mut l4 = pingora::protocols::l4::stream::Stream::from(sock);
+        l4.set_socket_digest(pingora::protocols::SocketDigest::from_raw_fd(
+            l4.as_raw_fd(),
+        ));
+
+        let tlvs = crate::proxy_protocol::accept_with_tlvs(
+            &mut l4,
+            crate::proxy_protocol::TIMEOUTS,
+            |ip| ip.is_loopback(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let digest = l4.get_socket_digest().unwrap();
+        store.insert(&digest, tlvs);
+
+        let mut session = Session::new_h1(Box::new(l4));
+        session.read_request().await.unwrap();
+
+        let mut ctx = Ctx::default();
+        assert_eq!(
+            true,
+            server
+                .early_request_filter(&mut session, &mut ctx)
+                .await
+                .is_ok()
+        );
+        assert_eq!(Some("192.0.2.50"), ctx.conn.remote_addr.as_deref());
+
+        let location = Arc::new(
+            Location::new(
+                "pp-ssl-loc",
+                &pingap_config::LocationConf {
+                    proxy_set_headers: Some(vec![
+                        "x-pp-tls-ver:$proxy_protocol_tls_version".to_string(),
+                        "x-pp-tls-cn:$proxy_protocol_tls_cn".to_string(),
+                        "x-pp-tls-cipher:$proxy_protocol_tls_cipher"
+                            .to_string(),
+                    ]),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        ctx.upstream.location_instance = Some(location.clone());
+
+        let mut upstream_req = session.req_header().clone();
+        server
+            .upstream_request_filter(&mut session, &mut upstream_req, &mut ctx)
+            .await
+            .unwrap();
+        assert_eq!(
+            "TLSv1.3",
+            upstream_req
+                .headers
+                .get("x-pp-tls-ver")
+                .unwrap()
+                .to_str()
+                .unwrap()
+        );
+        assert_eq!(
+            "mtls-client.example",
+            upstream_req
+                .headers
+                .get("x-pp-tls-cn")
+                .unwrap()
+                .to_str()
+                .unwrap()
+        );
+        assert_eq!(
+            "TLS_AES_256_GCM_SHA384",
+            upstream_req
+                .headers
+                .get("x-pp-tls-cipher")
+                .unwrap()
+                .to_str()
+                .unwrap()
+        );
+
+        let persisted =
+            server.persist_connection_context(&session, &ctx).unwrap();
+        let mut reused_ctx = Ctx::default();
+        server.on_connection_reuse(&mut session, &mut reused_ctx, persisted);
+        reused_ctx.upstream.location_instance = Some(location);
+        let mut upstream_req2 = session.req_header().clone();
+        server
+            .upstream_request_filter(
+                &mut session,
+                &mut upstream_req2,
+                &mut reused_ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            "mtls-client.example",
+            upstream_req2
+                .headers
+                .get("x-pp-tls-cn")
+                .unwrap()
+                .to_str()
+                .unwrap()
+        );
     }
 
     #[tokio::test]

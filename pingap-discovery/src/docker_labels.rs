@@ -745,4 +745,151 @@ mod tests {
         assert_eq!(None, routes[0].tls);
         assert_eq!(None, routes[0].weight);
     }
+
+    #[cfg(unix)]
+    async fn serve_once_over_unix(
+        listener: &tokio::net::UnixListener,
+        status_line: &str,
+        body: &str,
+    ) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            let n = stream.read(&mut chunk).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        let response = format!(
+            "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+        let _ = stream.shutdown().await;
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_docker_label_watcher_list_routes_over_unix_socket() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let sock_path = tempdir.path().join("docker.sock");
+        let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+
+        let payload = r#"[
+  {
+    "Id": "c1",
+    "Names": ["/api-1"],
+    "Labels": {
+      "pingap.enable": "true",
+      "pingap.name": "API.Edge",
+      "pingap.host": "api.example.test, v2.example.test",
+      "pingap.path": "/v1",
+      "pingap.tls": "acme",
+      "pingap.plugins": "auth, rate_limit",
+      "pingap.server": "https_edge",
+      "pingap.weight": "500"
+    },
+    "Ports": [{ "PrivatePort": 8080, "PublicPort": 18080, "Type": "tcp" }],
+    "NetworkSettings": {
+      "Networks": {
+        "bridge": { "IPAddress": "172.20.0.10", "Gateway": "172.20.0.1" }
+      }
+    }
+  },
+  {
+    "Id": "c2",
+    "Names": ["/api-2"],
+    "Labels": {
+      "pingap.enable": "1",
+      "pingap.name": "API.Edge",
+      "pingap.host": "api.example.test"
+    },
+    "Ports": [{ "PrivatePort": 8080, "Type": "tcp" }],
+    "NetworkSettings": {
+      "Networks": {
+        "bridge": { "IPAddress": "172.20.0.11" }
+      }
+    }
+  },
+  {
+    "Id": "c3",
+    "Names": ["/disabled"],
+    "Labels": {
+      "pingap.enable": "false",
+      "pingap.host": "disabled.example.test"
+    },
+    "Ports": [{ "PrivatePort": 80, "Type": "tcp" }],
+    "NetworkSettings": {
+      "Networks": {
+        "bridge": { "IPAddress": "172.20.0.12" }
+      }
+    }
+  }
+]"#;
+
+        let docker = bollard::Docker::connect_with_unix(
+            sock_path.to_str().unwrap(),
+            5,
+            bollard::API_DEFAULT_VERSION,
+        )
+        .unwrap();
+        let watcher = DockerLabelWatcher {
+            docker,
+            sender: None,
+            failing: AtomicBool::new(false),
+        };
+
+        let server = tokio::spawn({
+            async move {
+                let req =
+                    serve_once_over_unix(&listener, "HTTP/1.1 200 OK", payload)
+                        .await;
+                let err_req = serve_once_over_unix(
+                    &listener,
+                    "HTTP/1.1 500 Internal Server Error",
+                    r#"{"message":"daemon error"}"#,
+                )
+                .await;
+                (req, err_req)
+            }
+        });
+
+        let routes = watcher.list_routes().await.unwrap();
+        assert_eq!(1, routes.len());
+        assert_eq!(
+            DockerLabelRoute {
+                name: "api_edge".to_string(),
+                addrs: vec![
+                    "172.20.0.11:8080".to_string(),
+                    "172.20.0.1:18080".to_string(),
+                ],
+                hosts: vec![
+                    "api.example.test".to_string(),
+                    "v2.example.test".to_string(),
+                ],
+                path: Some("/v1".to_string()),
+                tls: Some("acme".to_string()),
+                plugins: vec!["auth".to_string(), "rate_limit".to_string()],
+                server: Some("https_edge".to_string()),
+                weight: Some(500),
+            },
+            routes[0]
+        );
+
+        assert_eq!(true, watcher.list_routes().await.is_err());
+
+        let (req, err_req) = server.await.unwrap();
+        assert_eq!(true, req.starts_with("GET "), "{req}");
+        assert_eq!(true, req.contains("/containers/json"), "{req}");
+        assert_eq!(true, req.contains("pingap.enable"), "{req}");
+        assert_eq!(true, err_req.contains("/containers/json"), "{err_req}");
+    }
 }
