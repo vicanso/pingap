@@ -244,6 +244,83 @@ case_samples() {
     grep -q "/plugins/$name\`" "$ROOT/website/.vitepress/config.mts" || out="$out $name"
   done
   expect "every plugin page is in the sidebar of the site" "" "$out"
+
+  # Importers (--from-nginx on :80 and --from-caddy on :443) emit valid TOML.
+  cat >"$DIR/import.nginx.conf" <<'NGX'
+http {
+    server {
+        listen 80;
+        server_name alpha.example.test;
+        location / {
+            proxy_pass http://127.0.0.1:8001;
+        }
+    }
+    server {
+        listen 80;
+        server_name beta.example.test;
+        location / {
+            proxy_pass http://127.0.0.1:8002;
+        }
+    }
+}
+NGX
+  if "$BIN" --from-nginx "$DIR/import.nginx.conf" >"$DIR/from_nginx.toml" 2>"$DIR/from_nginx.err"; then
+    out=$("$BIN" -t -c "$DIR/from_nginx.toml" 2>&1 | plain)
+    expect_match "--from-nginx multi-vhost :80 validates" 'Validate config success' "$out"
+    if grep -q '0\.0\.0\.0:80' "$DIR/from_nginx.toml" &&
+      grep -q '127\.0\.0\.1:8001' "$DIR/from_nginx.toml" &&
+      grep -q '127\.0\.0\.1:8002' "$DIR/from_nginx.toml"; then
+      ok "--from-nginx merges multi-vhost :80 sites and preserves upstreams"
+    else
+      fail "--from-nginx merges multi-vhost :80 sites" "$(cat "$DIR/from_nginx.toml")"
+    fi
+  else
+    fail "--from-nginx" "$(plain <"$DIR/from_nginx.err" | tail -5)"
+  fi
+
+  cat >"$DIR/Caddyfile" <<'CADDY'
+api.example.test {
+    reverse_proxy 127.0.0.1:3001
+}
+admin.example.test {
+    reverse_proxy 127.0.0.1:3002
+}
+CADDY
+  if "$BIN" --from-caddy "$DIR/Caddyfile" >"$DIR/from_caddy.toml" 2>"$DIR/from_caddy.err"; then
+    out=$("$BIN" -t -c "$DIR/from_caddy.toml" 2>&1 | plain)
+    expect_match "--from-caddy multi-site :443 validates" 'Validate config success' "$out"
+    if grep -q '0\.0\.0\.0:443' "$DIR/from_caddy.toml" &&
+      grep -q 'global_certificates = true' "$DIR/from_caddy.toml"; then
+      ok "--from-caddy merges multi-site :443 config with global_certificates"
+    else
+      fail "--from-caddy merges multi-site :443 config" "$(cat "$DIR/from_caddy.toml")"
+    fi
+  else
+    fail "--from-caddy" "$(plain <"$DIR/from_caddy.err" | tail -5)"
+  fi
+
+  # --save-conf persists quick-start config to a fresh path and refuses overwriting a non-empty file.
+  local save_proxy=$((PORT_BASE + 1)) save_up=$((PORT_BASE + 2)) save_pid before_save
+  pingap "$DIR/save.log" --upstream "127.0.0.1:$save_up" \
+    --addr "127.0.0.1:$save_proxy" --save-conf "$DIR/saved.toml"
+  save_pid=$LAST_PID
+  wait_port "$save_proxy" || fail "--save-conf quick-start listens on $save_proxy"
+  stop "$save_pid"
+  out=$("$BIN" -t -c "$DIR/saved.toml" 2>&1 | plain)
+  expect_match "--save-conf output validates" 'Validate config success' "$out"
+  if grep -q "127\\.0\\.0\\.1:$save_up" "$DIR/saved.toml"; then
+    ok "--save-conf wrote upstream into $DIR/saved.toml"
+  else
+    fail "--save-conf wrote upstream" "$(cat "$DIR/saved.toml")"
+  fi
+  before_save=$(cat "$DIR/saved.toml")
+  if "$BIN" --upstream "127.0.0.1:$save_up" --addr "127.0.0.1:$save_proxy" \
+    --save-conf "$DIR/saved.toml" >"$DIR/save_overwrite.out" 2>&1; then
+    fail "--save-conf refuses overwriting non-empty file" "unexpected exit 0"
+  else
+    ok "--save-conf refuses overwriting non-empty file"
+  fi
+  expect "--save-conf refusal leaves existing file intact" "$before_save" "$(cat "$DIR/saved.toml")"
 }
 
 # ---------------------------------------------------------------------------
@@ -254,11 +331,37 @@ case_proxy() {
   backend $up b1
   basic_conf "$DIR/c"
   printf '[upstreams.b1]\naddrs = ["127.0.0.1:%s"]\n' $up >"$DIR/c/upstreams.toml"
-  printf '[locations.b1]\nupstream = "b1"\npath = "/"\n' >"$DIR/c/locations.toml"
-  printf '[servers.main]\naddr = "127.0.0.1:%s"\nlocations = ["b1"]\n' $proxy >"$DIR/c/servers.toml"
+  cat >"$DIR/c/plugins.toml" <<'CONF'
+[plugins.health]
+category = "health"
+path = "/health"
+CONF
+  cat >"$DIR/c/locations.toml" <<'CONF'
+[locations.health]
+path = "/health"
+plugins = ["health"]
+
+[locations.b1]
+upstream = "b1"
+path = "/"
+CONF
+  printf '[servers.main]\naddr = "127.0.0.1:%s"\nlocations = ["health", "b1"]\n' $proxy >"$DIR/c/servers.toml"
   pingap "$DIR/pingap.log" -c "$DIR/c" --admin "127.0.0.1:$admin"
   wait_port $proxy || fail "pingap listens on $proxy"
 
+  local health_resp
+  health_resp=$(curl -s -m 8 -w '\n%{http_code}' "http://127.0.0.1:$proxy/health")
+  expect "GET /health returns 200 ready without draining" ok "$(
+    python3 - "$health_resp" <<'PY'
+import json, sys
+body_text, code = sys.argv[1].rsplit("\n", 1)
+assert code == "200", (code, body_text)
+data = json.loads(body_text)
+assert data.get("ready") is True, data
+assert "draining" not in data, data
+print("ok")
+PY
+  )"
   expect "GET through the proxy" "plain - - - path=/hello?a=1 200" \
     "$(curl -s -m 8 -w ' %{http_code}' "http://127.0.0.1:$proxy/hello?a=1" | tr -d '\n' | sed 's/ conn=[0-9]* req=[0-9]*//')"
   expect "POST with a body" 200 \
@@ -425,6 +528,155 @@ PY
   )"
   expect "GET through proxy still returns 200 after rollback" 200 \
     "$(status "http://127.0.0.1:$proxy/hello?a=1")"
+
+  # ?dry_run=1 validates valid/invalid config updates without mutating stored config or snapshots.
+  local before_snaps dry_ok_resp dry_bad_code after_snaps
+  before_snaps=$(body "http://127.0.0.1:$admin/api/configs/snapshots" |
+    python3 -c 'import json,sys; print(len(json.load(sys.stdin).get("snapshots", [])))' 2>/dev/null)
+  dry_ok_resp=$(curl -s -m 8 -w '\n%{http_code}' -X POST -H 'Content-Type: application/json' \
+    -d "{\"addrs\":[\"127.0.0.1:$up\"],\"remark\":\"dry-run-only\"}" \
+    "http://127.0.0.1:$admin/api/configs/upstream/b1?dry_run=1")
+  expect "POST ?dry_run=1 previews valid edit without mutating storage" ok "$(
+    python3 - "$dry_ok_resp" <<'PY'
+import json, sys
+body_text, code = sys.argv[1].rsplit("\n", 1)
+assert code == "200", (code, body_text)
+data = json.loads(body_text)
+assert data.get("valid") is True, data
+assert any("dry-run-only" in line for line in data.get("diff", [])), data
+print("ok")
+PY
+  )"
+  expect "?dry_run=1 leaves stored upstream remark untouched" "" "$(
+    body "http://127.0.0.1:$admin/api/configs/upstream" |
+      python3 -c 'import json,sys; print(json.load(sys.stdin)["b1"].get("remark") or "")' 2>/dev/null
+  )"
+  after_snaps=$(body "http://127.0.0.1:$admin/api/configs/snapshots" |
+    python3 -c 'import json,sys; print(len(json.load(sys.stdin).get("snapshots", [])))' 2>/dev/null)
+  expect "?dry_run=1 creates no snapshot" "$before_snaps" "$after_snaps"
+
+  dry_bad_code=$(status -X POST -H 'Content-Type: application/json' \
+    -d '{"addrs":[]}' \
+    "http://127.0.0.1:$admin/api/configs/upstream/b1?dry_run=1")
+  expect "invalid POST ?dry_run=1 returns 400" 400 "$dry_bad_code"
+  expect "invalid ?dry_run=1 leaves stored upstream intact" "127.0.0.1:$up" "$(
+    body "http://127.0.0.1:$admin/api/configs/upstream" |
+      python3 -c 'import json,sys; print(",".join(json.load(sys.stdin)["b1"].get("addrs", [])))' 2>/dev/null
+  )"
+
+  # Read-only account and token mask secrets (`crc32:`) in full config & snapshots and receive 403 on writes.
+  local ro_proxy=$((PORT_BASE + 14)) ro_admin=$((PORT_BASE + 15))
+  local rw_tok="e2e-rw-tok" ro_tok="e2e-ro-tok" rw_sha ro_sha ro_acct_hdr ro_pid
+  local rw_full ro_snap masked_full masked_snap masked_acct
+  rw_sha=$(printf '%s' "$rw_tok" | python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')
+  ro_sha=$(printf '%s' "$ro_tok" | python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')
+  mkdir -p "$DIR/ro"
+  cat >"$DIR/ro/basic.toml" <<CONF
+[basic]
+log_level = "info"
+pid_file = "$DIR/ro.pid"
+upgrade_sock = "$DIR/ro_upgrade.sock"
+CONF
+  printf '[upstreams.b1]\naddrs = ["127.0.0.1:%s"]\n' "$up" >"$DIR/ro/upstreams.toml"
+  printf '[locations.b1]\nupstream = "b1"\npath = "/"\n' >"$DIR/ro/locations.toml"
+  cat >"$DIR/ro/plugins.toml" <<'CONF'
+[plugins.ro_sec]
+category = "key_auth"
+header = "X-Api-Key"
+keys = ["e2e-top-secret-key"]
+CONF
+  printf '[servers.main]\naddr = "127.0.0.1:%s"\nlocations = ["b1"]\n' "$ro_proxy" >"$DIR/ro/servers.toml"
+  pingap "$DIR/ro_pingap.log" -c "$DIR/ro" \
+    --admin "admin:adminpass@127.0.0.1:$ro_admin/?token=rw:$rw_sha&readonly=viewer:viewpass&readonly_token=ro:$ro_sha"
+  ro_pid=$LAST_PID
+  wait_port "$ro_admin" || fail "ro admin listens on $ro_admin"
+
+  expect "RW token creates manual snapshot with raw secret" ok "$(
+    ro_snap=$(curl -s -m 8 -w '\n%{http_code}' -X POST -H 'Content-Type: application/json' \
+      -H "Authorization: Bearer $rw_tok" -d '{"remark":"ro-mask-check"}' \
+      "http://127.0.0.1:$ro_admin/api/configs/snapshots")
+    python3 - "$ro_snap" <<'PY'
+import json, sys
+body_text, code = sys.argv[1].rsplit("\n", 1)
+assert code == "200", (code, body_text)
+item = json.loads(body_text)
+assert "e2e-top-secret-key" in item.get("toml", ""), item
+print("ok")
+PY
+  )"
+  rw_full=$(body -H "Authorization: Bearer $rw_tok" "http://127.0.0.1:$ro_admin/api/configs/full")
+  expect "RW token sees raw secret in /api/configs/full" ok "$(
+    python3 - "$rw_full" <<'PY'
+import json, sys
+data = json.loads(sys.argv[1])
+assert "e2e-top-secret-key" in data.get("original", ""), data
+print("ok")
+PY
+  )"
+
+  masked_full=$(body -H "Authorization: Bearer $ro_tok" "http://127.0.0.1:$ro_admin/api/configs/full")
+  expect "RO token masks secrets (crc32:) in /api/configs/full" ok "$(
+    python3 - "$masked_full" <<'PY'
+import json, sys
+data = json.loads(sys.argv[1])
+orig = data.get("original", "")
+assert "e2e-top-secret-key" not in orig, orig
+assert "crc32:" in orig, orig
+print("ok")
+PY
+  )"
+  masked_snap=$(body -H "Authorization: Bearer $ro_tok" "http://127.0.0.1:$ro_admin/api/configs/snapshots")
+  expect "RO token masks secrets (crc32:) in /api/configs/snapshots" ok "$(
+    python3 - "$masked_snap" <<'PY'
+import json, sys
+snaps = json.loads(sys.argv[1]).get("snapshots", [])
+assert snaps, snaps
+toml = "\n".join(s.get("toml", "") for s in snaps)
+assert "e2e-top-secret-key" not in toml, toml
+assert "crc32:" in toml, toml
+print("ok")
+PY
+  )"
+  expect "RO token gets read_only=true in /api/basic" ok "$(
+    body -H "Authorization: Bearer $ro_tok" "http://127.0.0.1:$ro_admin/api/basic" |
+      python3 -c 'import json,sys; d=json.load(sys.stdin); assert d.get("read_only") is True, d; print("ok")'
+  )"
+  expect "RO token receives 403 on upstream write" 403 "$(
+    status -X POST -H 'Content-Type: application/json' \
+      -H "Authorization: Bearer $ro_tok" \
+      -d "{\"addrs\":[\"127.0.0.1:$up\"],\"remark\":\"ro-write\"}" \
+      "http://127.0.0.1:$ro_admin/api/configs/upstream/b1"
+  )"
+  expect "RO token receives 403 on snapshot create" 403 "$(
+    status -X POST -H 'Content-Type: application/json' \
+      -H "Authorization: Bearer $ro_tok" -d '{"remark":"nope"}' \
+      "http://127.0.0.1:$ro_admin/api/configs/snapshots"
+  )"
+  expect "RO token receives 403 on config import" 403 "$(
+    printf '%s' "$rw_full" | python3 -c 'import json,sys; print(json.load(sys.stdin)["original"], end="")' |
+      curl -s -o /dev/null -m 8 -w '%{http_code}' -X POST \
+        -H "Authorization: Bearer $ro_tok" --data-binary @- \
+        "http://127.0.0.1:$ro_admin/api/configs/import"
+  )"
+
+  ro_acct_hdr=$(python3 -c 'import hashlib,time; ts=int(time.time()); cred="viewer:viewpass:" + str(ts); print(hashlib.sha256(cred.encode()).hexdigest() + ":" + str(ts))')
+  masked_acct=$(body -H "Authorization: $ro_acct_hdr" "http://127.0.0.1:$ro_admin/api/configs/full")
+  expect "RO account masks secrets (crc32:) in /api/configs/full" ok "$(
+    python3 - "$masked_acct" <<'PY'
+import json, sys
+orig = json.loads(sys.argv[1]).get("original", "")
+assert "e2e-top-secret-key" not in orig, orig
+assert "crc32:" in orig, orig
+print("ok")
+PY
+  )"
+  expect "RO account receives 403 on upstream write" 403 "$(
+    status -X POST -H 'Content-Type: application/json' \
+      -H "Authorization: $ro_acct_hdr" \
+      -d "{\"addrs\":[\"127.0.0.1:$up\"],\"remark\":\"ro-acct-write\"}" \
+      "http://127.0.0.1:$ro_admin/api/configs/upstream/b1"
+  )"
+  stop "$ro_pid"
 }
 
 # ---------------------------------------------------------------------------
@@ -1156,7 +1408,8 @@ case_proxy_protocol() {
   if command -v nginx >/dev/null && command -v openssl >/dev/null; then
     mkdir -p "$DIR/ng/tmp"
     openssl req -x509 -newkey rsa:2048 -nodes -keyout "$DIR/ng/key.pem" \
-      -out "$DIR/ng/cert.pem" -days 2 -subj /CN=nginx.test 2>/dev/null
+      -out "$DIR/ng/cert.pem" -days 2 -subj /CN=nginx.test \
+      -addext "subjectAltName=DNS:nginx.test" 2>/dev/null
     cat >"$DIR/ng/nginx.conf" <<EOT
 daemon off;
 master_process off;

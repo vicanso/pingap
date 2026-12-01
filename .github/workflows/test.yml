@@ -59,6 +59,9 @@ jobs:
         uses: actions/setup-node@v7
       - name: build-web
         run: make build-web
+      - name: Lint web admin
+        if: matrix.toolchain == 'stable'
+        run: cd web && npm run lint
       - name: Install build dependencies
         run: |
           sudo apt update
@@ -122,6 +125,11 @@ jobs:
           E2E_SYSTEMD=1 ./scripts/e2e/run.sh target/release/pingap || failed=1
           E2E_PORT_BASE=28300 ./scripts/e2e/run.sh target/release/pingap-full || failed=1
           exit $failed
+      - name: Run rustls end-to-end checks
+        if: matrix.toolchain == 'stable'
+        run: |
+          cargo build --release --no-default-features --features=tls-rustls,full
+          E2E_PORT_BASE=28600 ./scripts/e2e/run.sh target/release/pingap
   windows:
     # Temporarily disabled
     if: false
