@@ -22,7 +22,7 @@ use crate::hash_strategy::HashStrategy;
 use crate::peer_tracer::UpstreamPeerTracer;
 use crate::{LOG_TARGET, UpstreamProvider, Upstreams};
 use ahash::AHashMap;
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use async_trait::async_trait;
 use bytesize::ByteSize;
 use dashmap::mapref::entry::Entry;
@@ -711,6 +711,49 @@ pub struct Upstream {
     /// Cached `Arc<str>` per backend socket address for zero-allocation lookup.
     #[debug(skip)]
     address_cache: BackendAddressCache,
+
+    /// Cached cumulative-weight table for O(log N) independent P2C sampling.
+    #[debug(skip)]
+    p2c_table: ArcSwapOption<P2cTable>,
+
+    /// Lock-free SplitMix64 state for P2C second-candidate selection.
+    #[debug(skip)]
+    p2c_rng: AtomicU64,
+}
+
+/// Cumulative-weight backend table rebuilt only when the discovery `BTreeSet`
+/// changes, giving O(log N) independent weighted P2C sampling without advancing
+/// Pingora's `RoundRobin` cursor or flattening large weights.
+struct P2cTable {
+    set_ptr: usize,
+    entries: Box<[(u64, Backend)]>,
+    total_weight: u64,
+}
+
+impl P2cTable {
+    fn from_set(set: &Arc<BTreeSet<Backend>>) -> Self {
+        let mut entries = Vec::with_capacity(set.len());
+        let mut total = 0u64;
+        for backend in set.iter() {
+            total = total.saturating_add(backend.weight.max(1) as u64);
+            entries.push((total, backend.clone()));
+        }
+        Self {
+            set_ptr: Arc::as_ptr(set) as usize,
+            entries: entries.into_boxed_slice(),
+            total_weight: total.max(1),
+        }
+    }
+
+    #[inline]
+    fn sample(&self, rand: u64) -> Option<&Backend> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        let target = rand % self.total_weight;
+        let idx = self.entries.partition_point(|(cw, _)| *cw <= target);
+        self.entries.get(idx).map(|(_, b)| b)
+    }
 }
 
 // Creates new backend servers based on discovery method (DNS/Docker/Static)
@@ -1638,6 +1681,8 @@ impl Upstream {
             first_round,
             slow_start,
             address_cache: BackendAddressCache::default(),
+            p2c_table: ArcSwapOption::const_empty(),
+            p2c_rng: AtomicU64::new(0x9e37_79b9_7f4a_7c15),
         };
         debug!(
             target: LOG_TARGET,
@@ -1941,13 +1986,56 @@ impl Upstream {
     /// the weights it has. Taken in turn, one each, a backend of weight
     /// nine got as many as one of weight one.
     ///
-    /// O(1) weighted Power of Two Choices (P2C) for large backend sets
-    /// (`> P2C_BACKEND_THRESHOLD`). Draws up to two distinct healthy backends
-    /// from Pingora's weighted round-robin selector and picks the lighter one.
+    #[inline]
+    fn next_p2c_rand(&self) -> u64 {
+        let mut z = self
+            .p2c_rng
+            .fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn p2c_table_for(&self, set: &Arc<BTreeSet<Backend>>) -> Arc<P2cTable> {
+        let ptr = Arc::as_ptr(set) as usize;
+        if let Some(cached) = self.p2c_table.load_full()
+            && cached.set_ptr == ptr
+        {
+            return cached;
+        }
+        let table = Arc::new(P2cTable::from_set(set));
+        self.p2c_table.store(Some(table.clone()));
+        table
+    }
+
+    fn sample_p2c_candidate(
+        &self,
+        backends: &pingora::lb::Backends,
+        table: &P2cTable,
+        exclude: &Backend,
+    ) -> Option<Backend> {
+        const P2C_SAMPLE_ATTEMPTS: usize = 8;
+        for _ in 0..P2C_SAMPLE_ATTEMPTS {
+            let candidate = table.sample(self.next_p2c_rand())?;
+            if candidate != exclude
+                && backends.ready(candidate)
+                && self.allow_slow_start_admission(candidate)
+            {
+                return Some(candidate.clone());
+            }
+        }
+        None
+    }
+
+    /// O(1) / O(log N) weighted Power of Two Choices (P2C) for large backend
+    /// sets (`> P2C_BACKEND_THRESHOLD`). Draws the primary candidate from
+    /// Pingora's weighted round-robin selector and, when busy, compares against
+    /// an independent weighted-random second choice.
     fn try_select_least_conn_p2c(
         &self,
         lb: &LoadBalancer<RoundRobin>,
         counts: &InflightCounts,
+        set: &Arc<BTreeSet<Backend>>,
     ) -> Option<Backend> {
         let slow_start = self.slow_start.as_deref();
         let first = lb
@@ -1960,18 +2048,20 @@ impl Upstream {
         let first_load = weighted_load(counts, &first, slow_start);
         let best = if first_load.0 == 0 {
             first
-        } else if let Some(second) =
-            lb.select_with(b"", FAST_SELECT_STEPS, |b, health| {
-                health && b != &first && self.allow_slow_start_admission(b)
-            })
-            && is_less_loaded(
-                weighted_load(counts, &second, slow_start),
-                first_load,
-            )
-        {
-            second
         } else {
-            first
+            let table = self.p2c_table_for(set);
+            let backends = lb.backends();
+            if let Some(second) =
+                self.sample_p2c_candidate(backends, &table, &first)
+                && is_less_loaded(
+                    weighted_load(counts, &second, slow_start),
+                    first_load,
+                )
+            {
+                second
+            } else {
+                first
+            }
         };
         self.accept_backend(&best, true).then_some(best)
     }
@@ -2089,7 +2179,8 @@ impl Upstream {
         }
         if failed.is_empty()
             && set.len() > P2C_BACKEND_THRESHOLD
-            && let Some(chosen) = self.try_select_least_conn_p2c(lb, counts)
+            && let Some(chosen) =
+                self.try_select_least_conn_p2c(lb, counts, &set)
         {
             let count = counts.of(&chosen, &set);
             return Some((chosen, count));
@@ -5533,5 +5624,207 @@ mod tests {
                 .unwrap();
             assert_eq!(first.addr_str, next.addr_str);
         }
+    }
+
+    #[tokio::test]
+    async fn test_least_conn_p2c_skew_weights_and_slow_start() {
+        let session = request_session().await;
+        let count = P2C_BACKEND_THRESHOLD + 8;
+        let (mut listeners, addrs) = listening(count);
+
+        // 32 weight=1 backends (0..32) + 8 weight=3 backends (32..40).
+        let weighted_addrs: Vec<String> = addrs
+            .iter()
+            .enumerate()
+            .map(|(idx, addr)| {
+                if idx >= P2C_BACKEND_THRESHOLD {
+                    format!("{addr} 3")
+                } else {
+                    addr.clone()
+                }
+            })
+            .collect();
+        let up = Upstream::new(
+            "least-p2c-skew-weight",
+            &UpstreamConf {
+                addrs: weighted_addrs,
+                algo: Some("least_conn".to_string()),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        up.run_health_check().await.unwrap();
+
+        // Skew 0..32 (weight=1) with inflight=12 and half of weight=3 (32..36)
+        // with inflight=36 (weighted load = 12), while keeping 36..40 (weight=3)
+        // lightly loaded (inflight=1 => weighted load = 1/3). Every backend has
+        // inflight >= 1 so P2C always draws two candidates and compares load.
+        let super::SelectionLb::RoundRobin(lb) = &up.lb else {
+            panic!("expected RoundRobin load balancer");
+        };
+        let set = lb.backends().get_backend();
+        let counts = up.least_conn.as_ref().unwrap();
+        let skewed_w1: std::collections::HashSet<&str> = addrs
+            [..P2C_BACKEND_THRESHOLD]
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let skewed_w3: std::collections::HashSet<&str> = addrs
+            [P2C_BACKEND_THRESHOLD..P2C_BACKEND_THRESHOLD + 4]
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let light_w3: std::collections::HashSet<&str> = addrs
+            [P2C_BACKEND_THRESHOLD + 4..]
+            .iter()
+            .map(String::as_str)
+            .collect();
+
+        for backend in set.iter() {
+            let addr = backend.addr.to_string();
+            let initial = if skewed_w1.contains(addr.as_str()) {
+                12
+            } else if skewed_w3.contains(addr.as_str()) {
+                36
+            } else {
+                1
+            };
+            counts.of(backend, &set).store(initial, Ordering::Relaxed);
+        }
+
+        let mut light_w3_hits = 0usize;
+        let mut skewed_w3_hits = 0usize;
+        let mut skewed_w1_hits = 0usize;
+        for _ in 0..300 {
+            let mut slot = None;
+            let peer = up
+                .new_http_peer_for(
+                    &session,
+                    PeerAttempt {
+                        client_ip: &mut None,
+                        count_processing: false,
+                        failed: &[],
+                        inflight: Some(&mut slot),
+                        sticky_cookie: None,
+                        location: None,
+                    },
+                )
+                .await
+                .unwrap();
+            let addr = peer.address().to_string();
+            if light_w3.contains(addr.as_str()) {
+                light_w3_hits += 1;
+            } else if skewed_w3.contains(addr.as_str()) {
+                skewed_w3_hits += 1;
+            } else if skewed_w1.contains(addr.as_str()) {
+                skewed_w1_hits += 1;
+            }
+            drop(slot);
+        }
+        // Under WRR alone light_w3 and skewed_w3 have identical weights (4 * 3 = 12 each).
+        // P2C weighted_load must strongly prefer light_w3 over skewed_w3 and skewed_w1.
+        assert!(
+            light_w3_hits > skewed_w3_hits * 2 && light_w3_hits >= 100,
+            "P2C should avoid skewed weight=3 backends: light_w3={light_w3_hits}, skewed_w3={skewed_w3_hits}, skewed_w1={skewed_w1_hits}"
+        );
+
+        // Reset to uniform equal inflight=1 across all 40 backends: weight=3
+        // backends (8 of 40) carry 24/56 (~43%) of WRR weight AND lower
+        // weighted_load (1/3 vs 1/1), so they dominate weight=1 backends per node.
+        for backend in set.iter() {
+            counts.of(backend, &set).store(1, Ordering::Relaxed);
+        }
+        let mut w3_total = 0usize;
+        let mut w1_total = 0usize;
+        for _ in 0..320 {
+            let mut slot = None;
+            let peer = up
+                .new_http_peer_for(
+                    &session,
+                    PeerAttempt {
+                        client_ip: &mut None,
+                        count_processing: false,
+                        failed: &[],
+                        inflight: Some(&mut slot),
+                        sticky_cookie: None,
+                        location: None,
+                    },
+                )
+                .await
+                .unwrap();
+            let addr = peer.address().to_string();
+            if skewed_w1.contains(addr.as_str()) {
+                w1_total += 1;
+            } else {
+                w3_total += 1;
+            }
+            drop(slot);
+        }
+        // Per-backend average: w3_total/8 vs w1_total/32 must be strongly > 3x.
+        assert!(
+            w3_total * 32 > w1_total * 8 * 4,
+            "weight=3 backends should win significantly more per backend under P2C: w3={w3_total}, w1={w1_total}"
+        );
+
+        // P2C + slow_start: 8 recovered backends warming at 10% must be throttled
+        // relative to 32 already-warm backends.
+        let ss_up = Upstream::new(
+            "least-p2c-slow-start",
+            &UpstreamConf {
+                addrs: addrs.clone(),
+                algo: Some("least_conn".to_string()),
+                slow_start: Some(Duration::from_secs(30)),
+                health_check: Some(
+                    "tcp://127.0.0.1?connection_timeout=1s".to_string(),
+                ),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        ss_up.run_health_check().await.unwrap();
+        // Drop last 8 listeners so they fail health check, then bring them back up.
+        let down_addrs: Vec<String> = addrs[P2C_BACKEND_THRESHOLD..].to_vec();
+        listeners.truncate(P2C_BACKEND_THRESHOLD);
+        ss_up.run_health_check().await.unwrap();
+        let _rebound: Vec<_> = down_addrs
+            .iter()
+            .map(|a| std::net::TcpListener::bind(a).unwrap())
+            .collect();
+        ss_up.run_health_check().await.unwrap();
+
+        let warming_set: std::collections::HashSet<&str> =
+            down_addrs.iter().map(String::as_str).collect();
+        let mut warm_hits = 0usize;
+        let mut warming_hits = 0usize;
+        for _ in 0..400 {
+            let mut slot = None;
+            let peer = ss_up
+                .new_http_peer_for(
+                    &session,
+                    PeerAttempt {
+                        client_ip: &mut None,
+                        count_processing: false,
+                        failed: &[],
+                        inflight: Some(&mut slot),
+                        sticky_cookie: None,
+                        location: None,
+                    },
+                )
+                .await
+                .unwrap();
+            let addr = peer.address().to_string();
+            if warming_set.contains(addr.as_str()) {
+                warming_hits += 1;
+            } else {
+                warm_hits += 1;
+            }
+            drop(slot);
+        }
+        assert!(
+            warm_hits >= 350 && warming_hits <= 50,
+            "P2C + slow_start should throttle warming backends: warm={warm_hits}, warming={warming_hits}"
+        );
     }
 }
