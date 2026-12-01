@@ -4795,4 +4795,100 @@ mod tests {
         }
         assert_eq!(body, read_after_clear);
     }
+
+    #[tokio::test]
+    async fn test_background_full_size_scan_triggers_eviction_over_max_size() {
+        let dir = tempdir().unwrap();
+        let setup_cfg = format!(
+            "{}?cache_max=0&max_size=10mb",
+            dir.path().to_str().unwrap()
+        );
+        let writer = FileCache::new(&setup_cfg).unwrap();
+        let obj = CacheObject {
+            meta: (Bytes::from_static(b"m0"), Bytes::from_static(b"m1")),
+            body: Bytes::from(vec![5u8; 20_000]),
+        };
+        let file_len = (8 + 2 + 2 + 20_000) as u64;
+        let now = SystemTime::now();
+        for idx in 0..10 {
+            let k = key(&format!("evict-{idx}"));
+            writer.put(&k, b"", obj.clone()).await.unwrap();
+            let age = if idx < 6 { 120 } else { 5 };
+            set_atime(
+                writer.get_file_path(&k, ""),
+                now - Duration::from_secs(age),
+            );
+        }
+        let initial_disk_bytes = 10 * file_len;
+        assert_eq!(
+            initial_disk_bytes,
+            writer.current_size.load(Ordering::Relaxed)
+        );
+
+        // Re-open with tight max_size (100_000) and scan_limit = 3 so the
+        // initial bounded walk undercounts (~60_000 < 100_000).
+        let tight_max = 100_000u64;
+        let bounded_cfg = format!(
+            "{}?cache_max=0&max_size={tight_max}",
+            dir.path().to_str().unwrap()
+        );
+        let reader = FileCache::new_with_scan_limit(&bounded_cfg, 3).unwrap();
+        assert_eq!(true, reader.size_scan_pending.load(Ordering::Acquire));
+        assert_eq!(
+            true,
+            reader.current_size.load(Ordering::Relaxed) < tight_max
+        );
+
+        // Trigger background `maybe_schedule_full_size_scan` via `get`.
+        assert_eq!(
+            true,
+            reader.get(&key("missing"), b"").await.unwrap().is_none()
+        );
+        for _ in 0..200 {
+            if !reader.size_scan_pending.load(Ordering::Acquire)
+                && !reader.evicting.load(Ordering::Acquire)
+                && reader.current_size.load(Ordering::Relaxed)
+                    == initial_disk_bytes
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(false, reader.size_scan_pending.load(Ordering::Acquire));
+        assert_eq!(
+            initial_disk_bytes,
+            reader.current_size.load(Ordering::Relaxed)
+        );
+
+        // Now even a small `put` observes the resynced `current_size > max_size`
+        // and evicts oldest files back within `max_size`.
+        let small = CacheObject {
+            meta: (Bytes::from_static(b"s0"), Bytes::from_static(b"s1")),
+            body: Bytes::from(vec![7u8; 1024]),
+        };
+        let trigger_key = key("trigger");
+        reader.put(&trigger_key, b"", small).await.unwrap();
+
+        let after_size = reader.current_size.load(Ordering::Relaxed);
+        assert_eq!(
+            true,
+            after_size <= tight_max,
+            "expected eviction below {tight_max}, got {after_size}"
+        );
+        assert_eq!(after_size, measure_dir_size(dir.path().to_str().unwrap()));
+        assert_eq!(true, reader.get_file_path(&trigger_key, "").exists());
+        // Oldest entries (idx 0..6) should have been evicted before newer ones.
+        let remaining_old = (0..6)
+            .filter(|idx| {
+                reader
+                    .get_file_path(&key(&format!("evict-{idx}")), "")
+                    .exists()
+            })
+            .count();
+        assert_eq!(
+            true,
+            remaining_old < 6,
+            "expected oldest entries to be evicted"
+        );
+    }
 }

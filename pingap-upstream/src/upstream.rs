@@ -3846,8 +3846,12 @@ mod tests {
         assert_eq!("example.com", host_name("example.com:8080"));
     }
 
+    static TRANSPARENT_DNS_TEST_LOCK: tokio::sync::Mutex<()> =
+        tokio::sync::Mutex::const_new(());
+
     #[tokio::test]
     async fn test_resolve_host() {
+        let _guard = TRANSPARENT_DNS_TEST_LOCK.lock().await;
         assert_eq!(
             Some("127.0.0.1:8080".parse().unwrap()),
             resolve_host("127.0.0.1:8080", 80, false).await
@@ -3932,6 +3936,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_transparent_peer() {
+        let _guard = TRANSPARENT_DNS_TEST_LOCK.lock().await;
         let peer_for = async |host: &str| {
             let input_header =
                 format!("GET /vicanso/pingap HTTP/1.1\r\nHost: {host}\r\n\r\n");
@@ -5825,6 +5830,121 @@ mod tests {
         assert!(
             warm_hits >= 350 && warming_hits <= 50,
             "P2C + slow_start should throttle warming backends: warm={warm_hits}, warming={warming_hits}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_transparent_dns_cache_concurrent_ttl_expiry_and_eviction() {
+        use std::net::IpAddr;
+
+        let _guard = TRANSPARENT_DNS_TEST_LOCK.lock().await;
+        struct Cleanup;
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                super::TRANSPARENT_DNS_CACHE
+                    .retain(|k, _| !k.starts_with("dns-test-"));
+            }
+        }
+        let _cleanup = Cleanup;
+
+        super::TRANSPARENT_DNS_CACHE.clear();
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+
+        // 1. Expired entry returns None on lookup; fresh entry returns Some(ip).
+        let now = pingap_core::now_ms();
+        let mut expired = super::CachedHostIp::default();
+        expired.record(ip, false, now.saturating_sub(1));
+        super::TRANSPARENT_DNS_CACHE
+            .insert(Box::from("dns-test-expired.invalid"), expired);
+        assert_eq!(
+            None,
+            super::lookup_cached_host_ip("dns-test-expired.invalid", false)
+        );
+        super::store_cached_host_ip("dns-test-live.invalid", ip, false);
+        assert_eq!(
+            Some(ip),
+            super::lookup_cached_host_ip("dns-test-live.invalid", false)
+        );
+
+        // 2. When len >= MAX_TRANSPARENT_DNS_ENTRIES with expired entries present,
+        // `store_cached_host_ip` retains live entries and prunes expired ones.
+        super::TRANSPARENT_DNS_CACHE.clear();
+        let past = pingap_core::now_ms().saturating_sub(10);
+        let future = pingap_core::now_ms().saturating_add(60_000);
+        for i in 0..2_000 {
+            let mut e = super::CachedHostIp::default();
+            e.record(ip, false, past);
+            super::TRANSPARENT_DNS_CACHE
+                .insert(Box::from(format!("dns-test-old-{i}.invalid")), e);
+        }
+        for i in 0..(super::MAX_TRANSPARENT_DNS_ENTRIES - 2_000) {
+            let mut e = super::CachedHostIp::default();
+            e.record(ip, false, future);
+            super::TRANSPARENT_DNS_CACHE
+                .insert(Box::from(format!("dns-test-keep-{i}.invalid")), e);
+        }
+        assert_eq!(
+            super::MAX_TRANSPARENT_DNS_ENTRIES,
+            super::TRANSPARENT_DNS_CACHE.len()
+        );
+        super::store_cached_host_ip("dns-test-after-retain.invalid", ip, false);
+        assert_eq!(
+            super::MAX_TRANSPARENT_DNS_ENTRIES - 2_000 + 1,
+            super::TRANSPARENT_DNS_CACHE.len()
+        );
+        assert_eq!(
+            Some(ip),
+            super::lookup_cached_host_ip("dns-test-keep-0.invalid", false)
+        );
+        assert_eq!(
+            Some(ip),
+            super::lookup_cached_host_ip(
+                "dns-test-after-retain.invalid",
+                false
+            )
+        );
+
+        // 3. When all 4096 entries are live (none expired), crossing the cap
+        // clears the table and inserts the new entry cleanly.
+        for i in 0..1_999 {
+            let mut e = super::CachedHostIp::default();
+            e.record(ip, false, future);
+            super::TRANSPARENT_DNS_CACHE
+                .insert(Box::from(format!("dns-test-fill-{i}.invalid")), e);
+        }
+        assert_eq!(
+            super::MAX_TRANSPARENT_DNS_ENTRIES,
+            super::TRANSPARENT_DNS_CACHE.len()
+        );
+        super::store_cached_host_ip("dns-test-overflow.invalid", ip, false);
+        assert_eq!(1, super::TRANSPARENT_DNS_CACHE.len());
+        assert_eq!(
+            Some(ip),
+            super::lookup_cached_host_ip("dns-test-overflow.invalid", false)
+        );
+
+        // 4. Concurrent reads/writes across the 4096 cap do not deadlock/panic
+        // and leave the map bounded.
+        let mut tasks = Vec::new();
+        for tid in 0..8 {
+            tasks.push(tokio::spawn(async move {
+                let ip: IpAddr =
+                    format!("127.0.0.{}", (tid % 250) + 1).parse().unwrap();
+                for i in 0..800 {
+                    let host = format!("dns-test-c-{tid}-{i}.invalid");
+                    super::store_cached_host_ip(&host, ip, i % 2 == 0);
+                    let _ = super::lookup_cached_host_ip(&host, i % 2 == 0);
+                }
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+        assert!(
+            super::TRANSPARENT_DNS_CACHE.len()
+                <= super::MAX_TRANSPARENT_DNS_ENTRIES + 8,
+            "cache len exceeded bound: {}",
+            super::TRANSPARENT_DNS_CACHE.len()
         );
     }
 }

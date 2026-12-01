@@ -1158,6 +1158,7 @@ mod tests {
 
     #[test]
     fn test_cache_params() {
+        let _mem_guard = MEMORY_BACKEND_TEST_LOCK.blocking_read();
         let params = Cache::try_from(
             &toml::from_str::<PluginConf>(
                 r###"
@@ -1214,6 +1215,7 @@ vary_headers = ["Accept-Encoding", " accept "]
     /// them.
     #[test]
     fn test_cache_flags_are_read_by_their_value() {
+        let _mem_guard = MEMORY_BACKEND_TEST_LOCK.blocking_read();
         let cache = |conf: &str| {
             Cache::try_from(&toml::from_str::<PluginConf>(conf).unwrap())
                 .unwrap()
@@ -1234,6 +1236,7 @@ vary_headers = ["Accept-Encoding", " accept "]
     /// `X-B: 1` alone shared an entry.
     #[tokio::test]
     async fn test_cache_key_keeps_a_slot_per_header() {
+        let _mem_guard = MEMORY_BACKEND_TEST_LOCK.read().await;
         let cache = Cache::try_from(
             &toml::from_str::<PluginConf>("headers = [\"X-A\", \"X-B\"]")
                 .unwrap(),
@@ -1309,6 +1312,7 @@ vary_headers = ["Accept-Encoding", " accept "]
     /// got it.
     #[tokio::test]
     async fn test_cache_leaves_upgrade_requests() {
+        let _mem_guard = MEMORY_BACKEND_TEST_LOCK.read().await;
         let cache = Cache::try_from(&toml::from_str::<PluginConf>("").unwrap())
             .unwrap();
         for (headers, cached) in [
@@ -1360,6 +1364,7 @@ vary_headers = ["Accept-Encoding", " accept "]
 
     #[test]
     fn test_cache_control_params() {
+        let _mem_guard = MEMORY_BACKEND_TEST_LOCK.blocking_read();
         let new = |conf: &str| {
             Cache::try_from(&toml::from_str::<PluginConf>(conf).unwrap())
         };
@@ -1448,6 +1453,7 @@ vary_headers = ["Accept-Encoding", " accept "]
     /// an entry of their own.
     #[tokio::test]
     async fn test_key_query_is_of_the_request_the_plugins_leave() {
+        let _mem_guard = MEMORY_BACKEND_TEST_LOCK.read().await;
         let cache = Cache::try_from(
             &toml::from_str::<PluginConf>("ignore_query = [\"utm_source\"]")
                 .unwrap(),
@@ -1488,6 +1494,7 @@ vary_headers = ["Accept-Encoding", " accept "]
     /// gets its copy checked.
     #[tokio::test]
     async fn test_cache_control_of_a_request() {
+        let _mem_guard = MEMORY_BACKEND_TEST_LOCK.read().await;
         let cache = Cache::try_from(
             &toml::from_str::<PluginConf>(
                 "bypass_headers = [\"X-Preview\"]\nbypass_cookies = [\"session\"]\nignore_query = [\"utm_source\"]\nrespect_client_no_cache = true\ndefault_ttl = \"30s\"",
@@ -1686,6 +1693,7 @@ vary_headers = ["Accept-Encoding", " accept "]
     /// other value silently disabled locking altogether.
     #[test]
     fn test_cache_lock_any_duration() {
+        let _mem_guard = MEMORY_BACKEND_TEST_LOCK.blocking_read();
         let lock_of = |lock: &str| {
             Cache::try_from(
                 &toml::from_str::<PluginConf>(&format!(
@@ -1706,6 +1714,7 @@ vary_headers = ["Accept-Encoding", " accept "]
     }
     #[tokio::test]
     async fn test_cache() {
+        let _mem_guard = MEMORY_BACKEND_TEST_LOCK.read().await;
         let cache = Cache::try_from(
             &toml::from_str::<PluginConf>(
                 r###"
@@ -1752,6 +1761,7 @@ max_ttl = "1m"
     /// in with a second slash in front of it.
     #[tokio::test]
     async fn test_skip_goes_by_the_path_as_it_is_read_too() {
+        let _mem_guard = MEMORY_BACKEND_TEST_LOCK.read().await;
         let cache = Cache::try_from(
             &toml::from_str::<PluginConf>(
                 "skip = \"^/api/|[?&]preview=\"\nmax_ttl = \"1m\"\n",
@@ -1833,6 +1843,7 @@ max_ttl = "1m"
     /// a request that accepts none, and the compressed ones stayed.
     #[tokio::test]
     async fn test_purge_removes_every_key_variant() {
+        let _mem_guard = MEMORY_BACKEND_TEST_LOCK.read().await;
         let cache = Cache::try_from(
             &toml::from_str::<PluginConf>(
                 r###"
@@ -1924,6 +1935,7 @@ purge_ip_list = ["127.0.0.1"]
 
     #[tokio::test]
     async fn test_purge_namespace_memory_backend_unsupported() {
+        let _mem_guard = MEMORY_BACKEND_TEST_LOCK.read().await;
         // No directory -> memory backend, which cannot enumerate entries.
         let cache = Cache::try_from(
             &toml::from_str::<PluginConf>(
@@ -2010,6 +2022,7 @@ purge_ip_list = ["127.0.0.1"]
     /// of `X-Forwarded-For`: sending the header was enough to purge.
     #[tokio::test]
     async fn test_purge_ignores_forged_forwarded_for() {
+        let _mem_guard = MEMORY_BACKEND_TEST_LOCK.read().await;
         let cache = Cache::try_from(
             &toml::from_str::<PluginConf>(
                 r###"
@@ -2050,6 +2063,7 @@ purge_ip_list = ["127.0.0.1"]
 
     #[tokio::test]
     async fn test_purge_forbidden_ip() {
+        let _mem_guard = MEMORY_BACKEND_TEST_LOCK.read().await;
         let cache = Cache::try_from(
             &toml::from_str::<PluginConf>(
                 r###"
@@ -2066,6 +2080,8 @@ purge_ip_list = ["192.168.1.1"]
 
     static BROADCASTER_TEST_LOCK: tokio::sync::Mutex<()> =
         tokio::sync::Mutex::const_new(());
+    static MEMORY_BACKEND_TEST_LOCK: tokio::sync::RwLock<()> =
+        tokio::sync::RwLock::const_new(());
 
     #[tokio::test]
     async fn test_purge_cluster_broadcast() {
@@ -2191,6 +2207,7 @@ purge_ip_list = ["127.0.0.1"]
 
     #[tokio::test]
     async fn test_cache_new_stale_lock_and_min_uses_options() {
+        let _mem_guard = MEMORY_BACKEND_TEST_LOCK.read().await;
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("no-create");
         for bad in [
@@ -2292,6 +2309,7 @@ min_uses = 1
 
     #[tokio::test]
     async fn test_min_uses_tracker_and_query_settlement() {
+        let _mem_guard = MEMORY_BACKEND_TEST_LOCK.read().await;
         let tracker = MinUsesTracker::with_shard_cap(4);
         let shard0_keys: Vec<String> = (0..1000)
             .map(|i| format!("/p/{i:04}"))
@@ -2595,5 +2613,100 @@ purge_ip_list = ["127.0.0.1"]
             },
             events[2].action
         );
+    }
+
+    #[tokio::test]
+    async fn test_eviction_managers_hot_reload_resize_and_dry_run_isolation() {
+        let _mem_guard = MEMORY_BACKEND_TEST_LOCK.write().await;
+        let size_a = 1_114_112u64;
+        let size_b = 2_228_224u64;
+        let size_dry = 3_342_336u64;
+
+        let build = |max_size: u64, lock_secs: u64| {
+            let conf = format!(
+                r###"
+directory = "memory://?max_size={max_size}b"
+eviction = true
+lock = "{lock_secs}s"
+"###
+            );
+            Cache::try_from(&toml::from_str::<PluginConf>(&conf).unwrap())
+                .unwrap()
+        };
+
+        // 1. `dry_run` before any resize does not allocate an EvictionManager or
+        // CacheLock for unseen sizes/durations.
+        assert_eq!(
+            true,
+            pingap_cache::dry_run(|| get_eviction_manager(size_dry)).is_none()
+        );
+        let dry_before = pingap_cache::dry_run(|| build(size_dry, 17));
+        assert_ne!(size_dry, dry_before.http_cache.max_size);
+        assert_eq!(
+            false,
+            EVICTION_MANAGERS.lock().unwrap().contains_key(&size_dry)
+        );
+        assert_eq!(
+            false,
+            CACHE_LOCKS
+                .lock()
+                .unwrap()
+                .contains_key(&Duration::from_secs(17))
+        );
+
+        // 2. Real build A allocates a Manager for size_a.
+        let cache_a = build(size_a, 1);
+        assert_eq!(size_a, cache_a.http_cache.max_size);
+        let mgr_a = *EVICTION_MANAGERS
+            .lock()
+            .unwrap()
+            .get(&size_a)
+            .expect("size_a manager should be registered");
+        let ptr_a = cache_a.eviction.unwrap() as *const _ as *const ();
+        assert_eq!(mgr_a as *const _ as *const (), ptr_a);
+
+        // 3. Hot-reload resize A -> B creates a distinct Manager for size_b and
+        // reuses it on repeated reloads of size_b.
+        let cache_b = build(size_b, 1);
+        assert_eq!(size_b, cache_b.http_cache.max_size);
+        let mgr_b = *EVICTION_MANAGERS
+            .lock()
+            .unwrap()
+            .get(&size_b)
+            .expect("size_b manager should be registered");
+        let ptr_b = cache_b.eviction.unwrap() as *const _ as *const ();
+        assert_eq!(mgr_b as *const _ as *const (), ptr_b);
+        assert_eq!(false, std::ptr::eq(ptr_a, ptr_b));
+
+        let cache_b_again = build(size_b, 1);
+        let ptr_b_again =
+            cache_b_again.eviction.unwrap() as *const _ as *const ();
+        assert_eq!(true, std::ptr::eq(ptr_b, ptr_b_again));
+
+        // 4. `dry_run` after A -> B still returns existing `mgr_b` for `size_b`,
+        // never mutates `MEMORY_BACKEND` to `size_dry`, and never inserts
+        // `size_dry` into `EVICTION_MANAGERS` or `19s` into `CACHE_LOCKS`.
+        let dry_existing =
+            pingap_cache::dry_run(|| get_eviction_manager(size_b));
+        assert_eq!(
+            Some(ptr_b),
+            dry_existing.map(|m| m as *const _ as *const ())
+        );
+        let dry_after = pingap_cache::dry_run(|| build(size_dry, 19));
+        assert_eq!(size_b, dry_after.http_cache.max_size);
+        assert_eq!(
+            false,
+            EVICTION_MANAGERS.lock().unwrap().contains_key(&size_dry)
+        );
+        assert_eq!(
+            false,
+            CACHE_LOCKS
+                .lock()
+                .unwrap()
+                .contains_key(&Duration::from_secs(19))
+        );
+
+        // Restore default memory backend so sibling tests see an active store.
+        let _ = Cache::try_from(&toml::from_str::<PluginConf>("").unwrap());
     }
 }

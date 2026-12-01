@@ -466,4 +466,87 @@ mod tests {
         assert_eq!(true, skipped >= 2, "skipped ran {skipped}");
         assert_eq!(true, failed >= 2, "failed ran {failed}");
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_shutdown_drain_timeout_when_task_hangs() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        use tokio::sync::Notify;
+
+        struct HungTask {
+            started: Arc<Notify>,
+            finished: Arc<AtomicBool>,
+        }
+        #[async_trait]
+        impl BackgroundTask for HungTask {
+            async fn execute(&self, _count: u32) -> Result<bool, Error> {
+                self.started.notify_one();
+                std::future::pending::<()>().await;
+                self.finished.store(true, Ordering::Relaxed);
+                Ok(true)
+            }
+        }
+
+        struct SlowCompletingTask {
+            started: Arc<Notify>,
+            finished: Arc<AtomicBool>,
+            takes: Duration,
+        }
+        #[async_trait]
+        impl BackgroundTask for SlowCompletingTask {
+            async fn execute(&self, _count: u32) -> Result<bool, Error> {
+                self.started.notify_one();
+                tokio::time::sleep(self.takes).await;
+                self.finished.store(true, Ordering::Relaxed);
+                Ok(true)
+            }
+        }
+
+        let hung_started = Arc::new(Notify::new());
+        let hung_finished = Arc::new(AtomicBool::new(false));
+        let slow_started = Arc::new(Notify::new());
+        let slow_finished = Arc::new(AtomicBool::new(false));
+
+        let mut service = BackgroundTaskService::new(
+            "drain-timeout",
+            Duration::from_millis(50),
+            vec![
+                (
+                    "hung".to_string(),
+                    Box::new(HungTask {
+                        started: hung_started.clone(),
+                        finished: hung_finished.clone(),
+                    }),
+                ),
+                (
+                    "slow".to_string(),
+                    Box::new(SlowCompletingTask {
+                        started: slow_started.clone(),
+                        finished: slow_finished.clone(),
+                        takes: Duration::from_secs(1),
+                    }),
+                ),
+            ],
+        );
+        service.set_immediately(true);
+
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let shutdown_at = Arc::new(std::sync::Mutex::new(None));
+        let shutdown_at_driver = shutdown_at.clone();
+
+        let driver = async {
+            tokio::join!(hung_started.notified(), slow_started.notified());
+            *shutdown_at_driver.lock().unwrap() =
+                Some(tokio::time::Instant::now());
+            stop.send(true).unwrap();
+        };
+
+        tokio::join!(service.start(shutdown), driver);
+
+        let elapsed = shutdown_at.lock().unwrap().unwrap().elapsed();
+        assert_eq!(true, elapsed >= Duration::from_secs(5), "{elapsed:?}");
+        assert_eq!(true, elapsed < Duration::from_secs(6), "{elapsed:?}");
+        assert_eq!(true, slow_finished.load(Ordering::Relaxed));
+        assert_eq!(false, hung_finished.load(Ordering::Relaxed));
+    }
 }

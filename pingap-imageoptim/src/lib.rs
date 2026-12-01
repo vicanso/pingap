@@ -1362,4 +1362,222 @@ png_quality = 90
             );
         }
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_image_optimize_max_concurrent_storm_and_early_drop() {
+        use pingora::cache::{CachePhase, MemCache};
+        use std::time::Duration;
+        use tokio::sync::Barrier;
+
+        static MEM_CACHE: LazyLock<MemCache> = LazyLock::new(MemCache::new);
+
+        let optim = Arc::new(
+            ImageOptim::try_from(
+                &toml::from_str::<PluginConf>(
+                    r###"
+category = "image_optim"
+output_types = "webp"
+max_concurrent = 2
+"###,
+                )
+                .unwrap(),
+            )
+            .unwrap(),
+        );
+
+        let new_png_resp = || {
+            let mut resp = ResponseHeader::build(200, None).unwrap();
+            resp.insert_header("content-type", "image/png").unwrap();
+            resp.insert_header("content-length", "128").unwrap();
+            resp
+        };
+
+        // 1. Saturate max_concurrent = 2, verify excess passes through with
+        // `NoCacheReason::Deferred`, and confirm early stream drop releases
+        // `InFlightGuard`.
+        let mut s1 = new_session("image/webp").await;
+        s1.cache.enable(&*MEM_CACHE, None, None, None, None);
+        let mut ctx1 = Ctx::default();
+        let mut r1 = new_png_resp();
+        assert_eq!(
+            ResponsePluginResult::Modified,
+            optim
+                .handle_upstream_response(&mut s1, &mut ctx1, &mut r1)
+                .unwrap()
+        );
+        let mut partial_chunk = Some(Bytes::from_static(b"partial-png"));
+        assert_eq!(
+            ResponseBodyPluginResult::PartialReplaced,
+            optim
+                .handle_upstream_response_body(
+                    &mut s1,
+                    &mut ctx1,
+                    &mut partial_chunk,
+                    false,
+                )
+                .unwrap()
+        );
+
+        let mut s2 = new_session("image/webp").await;
+        s2.cache.enable(&*MEM_CACHE, None, None, None, None);
+        let mut ctx2 = Ctx::default();
+        let mut r2 = new_png_resp();
+        assert_eq!(
+            ResponsePluginResult::Modified,
+            optim
+                .handle_upstream_response(&mut s2, &mut ctx2, &mut r2)
+                .unwrap()
+        );
+        assert_eq!(2, optim.in_flight.load(Ordering::Acquire));
+
+        let mut s3 = new_session("image/webp").await;
+        s3.cache.enable(&*MEM_CACHE, None, None, None, None);
+        let mut ctx3 = Ctx::default();
+        let mut r3 = new_png_resp();
+        assert_eq!(
+            ResponsePluginResult::Unchanged,
+            optim
+                .handle_upstream_response(&mut s3, &mut ctx3, &mut r3)
+                .unwrap()
+        );
+        assert_eq!(
+            CachePhase::Disabled(NoCacheReason::Deferred),
+            s3.cache.phase()
+        );
+        assert_eq!(
+            true,
+            ctx3.get_modify_body_handler(&optim.handler_id).is_none()
+        );
+        assert_eq!(
+            Some("128"),
+            r3.headers
+                .get("content-length")
+                .and_then(|v| v.to_str().ok())
+        );
+        let mut passthrough = Some(Bytes::from_static(b"raw-original"));
+        assert_eq!(
+            ResponseBodyPluginResult::Unchanged,
+            optim
+                .handle_upstream_response_body(
+                    &mut s3,
+                    &mut ctx3,
+                    &mut passthrough,
+                    true,
+                )
+                .unwrap()
+        );
+        assert_eq!(Some(Bytes::from_static(b"raw-original")), passthrough);
+
+        // Drop ctx1 early before `end_of_stream = true` -> InFlightGuard releases.
+        drop(ctx1);
+        assert_eq!(1, optim.in_flight.load(Ordering::Acquire));
+
+        let mut s4 = new_session("image/webp").await;
+        s4.cache.enable(&*MEM_CACHE, None, None, None, None);
+        let mut ctx4 = Ctx::default();
+        let mut r4 = new_png_resp();
+        assert_eq!(
+            ResponsePluginResult::Modified,
+            optim
+                .handle_upstream_response(&mut s4, &mut ctx4, &mut r4)
+                .unwrap()
+        );
+        assert_eq!(2, optim.in_flight.load(Ordering::Acquire));
+
+        drop(ctx2);
+        drop(ctx4);
+        assert_eq!(0, optim.in_flight.load(Ordering::Acquire));
+
+        // 2. Concurrent storm across 16 tasks exceeding max_concurrent = 2.
+        let png = Bytes::from(sample_png());
+        let storm_size = 16;
+        let barrier = Arc::new(Barrier::new(storm_size));
+        let max_observed = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::with_capacity(storm_size);
+
+        for _ in 0..storm_size {
+            let optim = Arc::clone(&optim);
+            let barrier = Arc::clone(&barrier);
+            let max_observed = Arc::clone(&max_observed);
+            let png = png.clone();
+            handles.push(tokio::spawn(async move {
+                let mut session = new_session("image/webp").await;
+                session.cache.enable(&*MEM_CACHE, None, None, None, None);
+                let mut ctx = Ctx::default();
+                let mut resp = ResponseHeader::build(200, None).unwrap();
+                resp.insert_header("content-type", "image/png").unwrap();
+                resp.insert_header("content-length", png.len().to_string())
+                    .unwrap();
+
+                barrier.wait().await;
+                let res = optim
+                    .handle_upstream_response(&mut session, &mut ctx, &mut resp)
+                    .unwrap();
+                max_observed.fetch_max(
+                    optim.in_flight.load(Ordering::Acquire),
+                    Ordering::AcqRel,
+                );
+
+                match res {
+                    ResponsePluginResult::Modified => {
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+                        let mut body = Some(png);
+                        let body_res = optim
+                            .handle_upstream_response_body(
+                                &mut session,
+                                &mut ctx,
+                                &mut body,
+                                true,
+                            )
+                            .unwrap();
+                        assert_eq!(
+                            ResponseBodyPluginResult::FullyReplaced,
+                            body_res
+                        );
+                        assert_eq!(
+                            Some(image::ImageFormat::WebP),
+                            image::guess_format(&body.unwrap()).ok()
+                        );
+                        true
+                    },
+                    ResponsePluginResult::Unchanged => {
+                        assert_eq!(
+                            CachePhase::Disabled(NoCacheReason::Deferred),
+                            session.cache.phase()
+                        );
+                        let mut body = Some(png.clone());
+                        let body_res = optim
+                            .handle_upstream_response_body(
+                                &mut session,
+                                &mut ctx,
+                                &mut body,
+                                true,
+                            )
+                            .unwrap();
+                        assert_eq!(
+                            ResponseBodyPluginResult::Unchanged,
+                            body_res
+                        );
+                        assert_eq!(Some(png), body);
+                        false
+                    },
+                }
+            }));
+        }
+
+        let mut converted = 0usize;
+        let mut deferred = 0usize;
+        for handle in handles {
+            if handle.await.unwrap() {
+                converted += 1;
+            } else {
+                deferred += 1;
+            }
+        }
+        assert_eq!(true, max_observed.load(Ordering::Acquire) <= 2);
+        assert_eq!(true, converted >= 2, "converted={converted}");
+        assert_eq!(true, deferred >= 1, "deferred={deferred}");
+        assert_eq!(storm_size, converted + deferred);
+        assert_eq!(0, optim.in_flight.load(Ordering::Acquire));
+    }
 }

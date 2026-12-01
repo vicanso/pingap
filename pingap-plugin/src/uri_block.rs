@@ -716,4 +716,72 @@ dry_run = true
             error("paths = ['x']\nstep = \"response\"")
         );
     }
+
+    #[test]
+    fn test_uri_block_all_presets_do_not_block_normal_rest_or_graphql_traffic()
+    {
+        let all = new_plugin(r#"presets = ["all"]"#).unwrap();
+        for (method, uri) in [
+            (
+                "GET",
+                "/api/v1/users/42/profile?include=roles,permissions&sort=-created_at",
+            ),
+            (
+                "GET",
+                "/api/v1/orders?status=pending&filter=total%3E%3D100&fields=id,name,sql_enabled",
+            ),
+            (
+                "GET",
+                "/api/v2/repositories/my-org/backend.js/commits?branch=main&per_page=50",
+            ),
+            (
+                "GET",
+                "/api/v1/documents/2026.01.report.pdf?download=false&version=1.2",
+            ),
+            (
+                "POST",
+                "/api/v1/webhooks/github?event=push&action=synchronize",
+            ),
+            (
+                "PUT",
+                "/api/v1/settings/environment?mode=production&key=api_url",
+            ),
+            ("DELETE", "/api/v1/sessions/current?reason=user_logout"),
+            (
+                "GET",
+                "/api/v1/search?q=how+to+select+from+union+station&tab=docs",
+            ),
+            (
+                "GET",
+                "/api/v1/articles?title=JavaScript+Guide&author=or+1&summary=click+to+load",
+            ),
+            (
+                "GET",
+                "/api/v1/metrics?sleep_ms=500&benchmark_id=42&onload_count=1&focus_mode=1",
+            ),
+            ("GET", "/api/v1/files/schema.json?format=pretty"),
+            ("GET", "/api/v1/backups/policy?type=snapshot"),
+            ("GET", "/.well-known/acme-challenge/token123"),
+            ("GET", "/.well-known/openid-configuration"),
+            ("POST", "/graphql"),
+            (
+                "GET",
+                "/graphql?query=%7Buser(id%3A%2242%22)%7Bid%20name%20email%20posts(limit%3A10)%7Btitle%7D%7D%7D&operationName=GetUser",
+            ),
+            (
+                "GET",
+                "/api/graphql?query=query%20ListOrders(%24filter%3A%20String)%20%7B%20orders(filter%3A%20%24filter)%20%7B%20id%20status%20%7D%20%7D&variables=%7B%22filter%22%3A%22active%22%7D",
+            ),
+            (
+                "GET",
+                "/graphql?query=%7Bsearch(text%3A%22union%20members%20select%20committee%22)%7Bid%7D%7D",
+            ),
+        ] {
+            assert_eq!(
+                None,
+                blocked(&all, method, uri),
+                "all preset falsely blocked {method} {uri}"
+            );
+        }
+    }
 }
