@@ -564,6 +564,7 @@ fn merge_certificates(
         conf.map(|conf| CertificateConf {
             tls_cert: None,
             tls_key: None,
+            remark: None,
             ..conf.clone()
         })
     };
@@ -610,7 +611,11 @@ fn merge_certificates(
         if same_settings {
             if let Some(running) = before {
                 changes.kept.insert(name.clone());
-                changes.merged.insert(name.clone(), running.clone());
+                let mut merged = running.clone();
+                if let Some(after_conf) = after {
+                    merged.remark.clone_from(&after_conf.remark);
+                }
+                changes.merged.insert(name.clone(), merged);
             }
             continue;
         }
@@ -3123,5 +3128,140 @@ log_level = "info"
             std::time::Duration::ZERO,
             crate::process::shutdown_drain_delay()
         );
+    }
+
+    #[test]
+    fn test_merge_certificates_ignores_remark_on_acme() {
+        let cert_with = |remark: Option<&str>, pem: &str| CertificateConf {
+            domains: Some("example.com".to_string()),
+            tls_cert: Some(pem.to_string()),
+            tls_key: Some(pem.to_string()),
+            acme: Some("lets_encrypt".to_string()),
+            remark: remark.map(str::to_string),
+            ..Default::default()
+        };
+        let current =
+            HashMap::from([("site".to_string(), cert_with(None, "running"))]);
+        let new = HashMap::from([(
+            "site".to_string(),
+            cert_with(Some("xxxx"), "as stored"),
+        )]);
+
+        for here in [NO_LISTENER, HERE] {
+            let changes = merge_certificates(&current, &new, here);
+            assert_eq!(Vec::<String>::new(), changes.left);
+            assert_eq!(Vec::<String>::new(), changes.handed);
+            assert_eq!(false, changes.changed);
+            assert_eq!(true, changes.kept.contains("site"));
+            assert_eq!(Some("xxxx".to_string()), changes.merged["site"].remark);
+            assert_eq!(
+                Some("running".to_string()),
+                changes.merged["site"].tls_cert
+            );
+            assert_eq!(
+                Some("running".to_string()),
+                changes.merged["site"].tls_key
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_apply_config_hot_reloads_server_and_acme_certificate_remark()
+    {
+        let _lock = APPLY_CONFIG_TEST_LOCK.lock().await;
+        let _shutdown_lock =
+            crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
+        let _reset = GlobalTestReset;
+        super::set_acme_here(true, false);
+
+        let (cert_1, key_1) = self_signed_pem("example.com");
+        let mut base = test_pingap_config(
+            r#"
+[basic]
+log_level = "info"
+
+[upstreams.api]
+addrs = ["127.0.0.1:9000"]
+
+[locations.api]
+upstream = "api"
+path = "/api"
+
+[servers.web]
+addr = "127.0.0.1:18181"
+locations = ["api"]
+"#,
+        );
+        base.certificates.insert(
+            "acme".to_string(),
+            CertificateConf {
+                domains: Some("example.com".to_string()),
+                acme: Some("lets_encrypt".to_string()),
+                tls_cert: Some(cert_1.clone()),
+                tls_key: Some(key_1.clone()),
+                ..Default::default()
+            },
+        );
+        let manager = std::sync::Arc::new(
+            pingap_config::new_memory_config_manager("", None),
+        );
+        manager.set_current_config(base.clone());
+
+        // 1. Adding remark to [servers.*] hot-reloads cleanly without restart.
+        let mut with_server_remark = base.clone();
+        if let Some(web) = with_server_remark.servers.get_mut("web") {
+            web.remark = Some("xxxx".to_string());
+        }
+        assert_eq!(
+            Vec::<String>::new(),
+            super::preview_left_for_restart(&base, &with_server_remark)
+        );
+        let restart_requested = super::apply_config_without_restart(
+            manager.clone(),
+            &with_server_remark,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(false, restart_requested);
+        assert_eq!(
+            Some("xxxx".to_string()),
+            manager.get_current_config().servers["web"].remark
+        );
+
+        // 2. Adding/changing certificate.remark on an ACME HTTP-01 cert (with
+        //    http_listener = false and orders = true) does not request a restart.
+        for note in ["cert-remark-1", "cert-remark-2"] {
+            let current_before = manager.get_current_config();
+            let mut next = current_before.as_ref().clone();
+            if let Some(cert) = next.certificates.get_mut("acme") {
+                cert.remark = Some(note.to_string());
+            }
+            assert_eq!(
+                Vec::<String>::new(),
+                super::preview_left_for_restart(current_before.as_ref(), &next)
+            );
+            let restart_requested = super::apply_config_without_restart(
+                manager.clone(),
+                &next,
+                false,
+            )
+            .await
+            .unwrap();
+            assert_eq!(false, restart_requested);
+            let updated = manager.get_current_config();
+            assert_eq!(
+                Some(note.to_string()),
+                updated.certificates["acme"].remark
+            );
+            assert_eq!(
+                Some(cert_1.clone()),
+                updated.certificates["acme"].tls_cert
+            );
+            assert_eq!(
+                Some(key_1.clone()),
+                updated.certificates["acme"].tls_key
+            );
+        }
     }
 }

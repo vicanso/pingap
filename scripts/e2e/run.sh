@@ -457,6 +457,25 @@ print("ok")
 PY
   )"
 
+  local diff_srv_remark_json
+  diff_srv_remark_json=$(python3 - "$base_toml" "$proxy" <<'PY' | curl -s -m 8 -X POST --data-binary @- "http://127.0.0.1:$admin/api/configs/diff"
+import sys
+toml_text, proxy_port = sys.argv[1], sys.argv[2]
+print(toml_text.replace(f'addr = "127.0.0.1:{proxy_port}"', f'addr = "127.0.0.1:{proxy_port}"\nremark = "xxxx"'))
+PY
+  )
+  expect "POST /api/configs/diff marks server remark edit as hot-reloadable" ok "$(
+    python3 - "$diff_srv_remark_json" <<'PY'
+import json, sys
+data = json.loads(sys.argv[1])
+assert data.get("valid") is True, data
+assert data.get("restart_required") is False, data
+assert data.get("left_for_restart") == [], data
+assert any("server:main" in line for line in data.get("diff", [])), data
+print("ok")
+PY
+  )"
+
   local diff_moved=$((PORT_BASE + 13))
   diff_srv_json=$(python3 - "$base_toml" "$proxy" "$diff_moved" <<'PY' | curl -s -m 8 -X POST --data-binary @- "http://127.0.0.1:$admin/api/configs/diff"
 import sys
@@ -1296,15 +1315,24 @@ case_reload() {
   expect_match "and said in the log, which has no level of its own any more" '^[1-9]' \
     "$(plain <"$DIR/pingap.log" | sed -n '/reload log level/,$p' | grep -c 'reload location success')"
 
-  # A change only a restart applies, in a process that never restarts by
-  # itself: it says so, and goes on as it was started. The files are put
-  # in place whole: a file read while it is written is another change.
   put() { # <file of the configuration> <printf arguments>...
     local file=$1
     shift
     # shellcheck disable=SC2059
     printf "$@" >"$DIR/put.next" && mv -f "$DIR/put.next" "$DIR/c/$file"
   }
+
+  # Adding remark to [servers.main] hot-reloads in place without a restart warning.
+  put servers.toml '[servers.main]\naddr = "127.0.0.1:%s"\nlocations = ["one", "two"]\nremark = "xxxx"\n' "$proxy"
+  wait_for 10 grep -q 'reload server runtime success' "$DIR/pingap.log"
+  expect "adding server remark triggers no restart warning" 0 \
+    "$(plain <"$DIR/pingap.log" | grep -c 'takes a restart to apply')"
+  expect "server keeps serving after remark hot-reload" 200 \
+    "$(status -H 'Host: one.test' "http://127.0.0.1:$proxy/")"
+
+  # A change only a restart applies, in a process that never restarts by
+  # itself: it says so, and goes on as it was started. The files are put
+  # in place whole: a file read while it is written is another change.
   put servers.toml '[servers.main]\naddr = "127.0.0.1:%s"\nlocations = ["one", "two"]\n' $moved
   wait_for 10 grep -q 'takes a restart to apply' "$DIR/pingap.log"
   expect_match "a new addr of a server: the log says it takes a restart, and what" \
