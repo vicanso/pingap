@@ -25,7 +25,7 @@
 # logs of the processes it ran.
 set -u
 
-CASES="samples proxy compression retry_cache reload webhook abnormal_exit foreground proxy_protocol stream direction_d daemon restart restart_guard upgrade systemd"
+CASES="samples proxy mcp compression retry_cache reload webhook abnormal_exit foreground proxy_protocol stream direction_d daemon restart restart_guard upgrade systemd"
 
 BIN_ARG=${1:-target/release/pingap}
 if [ ! -x "$BIN_ARG" ]; then
@@ -374,6 +374,8 @@ PY
   expect "the admin serves the script the page names ($asset)" 200 \
     "$(status "http://127.0.0.1:$admin/$asset")"
   expect "the admin API answers" 200 "$(status "http://127.0.0.1:$admin/api/basic")"
+  expect "POST /api/mcp returns 404 when enable_mcp is omitted" 404 \
+    "$(status -X POST -H 'Content-Type: application/json' -d '{}' "http://127.0.0.1:$admin/api/mcp")"
 
   # A key that takes a cargo feature. A build that has it reads the key;
   # one that has not says so, and refuses it with --strict.
@@ -677,6 +679,178 @@ PY
       "http://127.0.0.1:$ro_admin/api/configs/upstream/b1"
   )"
   stop "$ro_pid"
+}
+
+# ---------------------------------------------------------------------------
+# mcp: opt-in stateless Admin MCP endpoint (?enable_mcp=true), RO filtering &
+# crc32 masking, RW dry_run/live upserts, snapshot restore, and admin-plugin guardrails.
+case_mcp() {
+  local proxy=$((PORT_BASE + 200)) admin=$((PORT_BASE + 201)) up=$((PORT_BASE + 202))
+  local rw_tok="mcp-rw-tok" ro_tok="mcp-ro-tok" rw_sha ro_sha
+  rw_sha=$(printf '%s' "$rw_tok" | python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')
+  ro_sha=$(printf '%s' "$ro_tok" | python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')
+  backend "$up" b1
+  basic_conf "$DIR/c"
+  printf '[upstreams.b1]\naddrs = ["127.0.0.1:%s"]\n' "$up" >"$DIR/c/upstreams.toml"
+  printf '[locations.b1]\nupstream = "b1"\npath = "/"\n' >"$DIR/c/locations.toml"
+  cat >"$DIR/c/plugins.toml" <<'CONF'
+[plugins.mcp_sec]
+category = "key_auth"
+header = "X-Api-Key"
+keys = ["mcp-top-secret-key"]
+
+[plugins.protected_admin]
+category = "admin"
+path = "/extra-admin"
+authorizations = ["YWRtaW46cGFzcw=="]
+CONF
+  printf '[servers.main]\naddr = "127.0.0.1:%s"\nlocations = ["b1"]\n' "$proxy" >"$DIR/c/servers.toml"
+  pingap "$DIR/pingap.log" -c "$DIR/c" \
+    --admin "admin:adminpass@127.0.0.1:$admin/?token=rw:$rw_sha&readonly_token=ro:$ro_sha&enable_mcp=true"
+  wait_port "$admin" || fail "mcp admin listens on $admin"
+
+  expect "GET /api/basic reports mcp_enabled=true" ok "$(
+    body -H "Authorization: Bearer $rw_tok" "http://127.0.0.1:$admin/api/basic" |
+      python3 -c 'import json,sys; d=json.load(sys.stdin); assert d.get("mcp_enabled") is True, d; print("ok")'
+  )"
+  expect "GET /api/mcp returns 405 Method Not Allowed" 405 \
+    "$(status -H "Authorization: Bearer $rw_tok" "http://127.0.0.1:$admin/api/mcp")"
+  expect "unauthenticated POST /api/mcp returns 401" 401 \
+    "$(status -X POST -H 'Content-Type: application/json' -d '{}' "http://127.0.0.1:$admin/api/mcp")"
+
+  expect "MCP initialize, notifications/initialized, tools/list, masking, upserts, guards, and snapshot restore" ok "$(
+    python3 - "$admin" "$rw_tok" "$ro_tok" "$up" <<'PY'
+import json, sys, urllib.error, urllib.request
+
+port, rw_tok, ro_tok, up_port = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+url = f"http://127.0.0.1:{port}/api/mcp"
+
+def post_mcp(token, payload):
+    data = json.dumps(payload).encode()
+    req = urllib.request.Request(
+        url,
+        data=data,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {token}",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=8) as resp:
+        body = resp.read().decode()
+        return resp.status, (json.loads(body) if body else None)
+
+def call_tool(token, name, arguments):
+    st, doc = post_mcp(token, {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": name, "arguments": arguments},
+    })
+    assert st == 200, (name, st, doc)
+    return doc
+
+# 1. initialize & notifications/initialized
+st, init = post_mcp(ro_tok, {
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "initialize",
+    "params": {"protocolVersion": "2025-03-26"},
+})
+assert st == 200 and init["result"]["protocolVersion"] == "2025-03-26", init
+
+st, notif = post_mcp(ro_tok, {"jsonrpc": "2.0", "method": "notifications/initialized"})
+assert st == 202 and notif is None, (st, notif)
+
+# 2. tools/list RO=9, RW=15 (no restart)
+_, ro_tools = post_mcp(ro_tok, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+ro_names = [t["name"] for t in ro_tools["result"]["tools"]]
+assert len(ro_names) == 9, ro_names
+assert "upsert_config" not in ro_names, ro_names
+
+_, rw_tools = post_mcp(rw_tok, {"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
+rw_names = [t["name"] for t in rw_tools["result"]["tools"]]
+assert len(rw_names) == 15, rw_names
+assert not any("restart" in n for n in rw_names), rw_names
+
+# 3. RO get_config masks secrets; RW sees raw; schema template works
+ro_cfg = call_tool(ro_tok, "get_config", {"category": "plugin"})
+ro_cfg_text = ro_cfg["result"]["content"][0]["text"]
+assert "mcp-top-secret-key" not in ro_cfg_text and "crc32:" in ro_cfg_text, ro_cfg_text
+
+rw_cfg = call_tool(rw_tok, "get_config", {"category": "plugin"})
+assert "mcp-top-secret-key" in rw_cfg["result"]["content"][0]["text"], rw_cfg
+
+_, schema = post_mcp(ro_tok, {
+    "jsonrpc": "2.0",
+    "id": 4,
+    "method": "resources/read",
+    "params": {"uri": "pingap://schema/upstream"},
+})
+assert "addrs" in schema["result"]["contents"][0]["text"], schema
+
+# 4. RO write rejected
+ro_write = call_tool(ro_tok, "upsert_config", {
+    "category": "upstream",
+    "name": "u_mcp",
+    "config": {"addrs": [f"127.0.0.1:{up_port}"]},
+})
+assert ro_write["error"]["code"] == -32003, ro_write
+
+# 5. RW dry_run + live upsert_config
+dry = call_tool(rw_tok, "upsert_config", {
+    "category": "upstream",
+    "name": "u_mcp",
+    "config": {"addrs": [f"127.0.0.1:{up_port}"]},
+    "dry_run": True,
+})
+dry_data = json.loads(dry["result"]["content"][0]["text"])
+assert dry_data["valid"] is True, dry_data
+
+before_up = json.loads(call_tool(rw_tok, "get_config", {"category": "upstream"})["result"]["content"][0]["text"])
+assert "u_mcp" not in before_up, before_up
+
+live = call_tool(rw_tok, "upsert_config", {
+    "category": "upstream",
+    "name": "u_mcp",
+    "config": {"addrs": [f"127.0.0.1:{up_port}"]},
+})
+assert json.loads(live["result"]["content"][0]["text"])["saved"] is True, live
+after_up = json.loads(call_tool(rw_tok, "get_config", {"category": "upstream"})["result"]["content"][0]["text"])
+assert "u_mcp" in after_up, after_up
+
+# 6. Prohibited admin plugin create/modify/delete rejected
+for res in [
+    call_tool(rw_tok, "upsert_config", {
+        "category": "plugin",
+        "name": "new_adm",
+        "config": {"category": "admin", "path": "/x"},
+    }),
+    call_tool(rw_tok, "upsert_config", {
+        "category": "plugin",
+        "name": "protected_admin",
+        "config": {"category": "ping", "path": "/p"},
+    }),
+    call_tool(rw_tok, "delete_config", {
+        "category": "plugin",
+        "name": "protected_admin",
+    }),
+]:
+    assert res["error"]["code"] == -32003, res
+
+# 7. restore_snapshot rolls back u_mcp while keeping protected_admin
+snaps = json.loads(call_tool(rw_tok, "list_snapshots", {})["result"]["content"][0]["text"])["snapshots"]
+assert snaps, snaps
+snap_id = snaps[0]["id"]
+restored = call_tool(rw_tok, "restore_snapshot", {"snapshot_id": snap_id})
+assert json.loads(restored["result"]["content"][0]["text"])["restored"] is True, restored
+final_up = json.loads(call_tool(rw_tok, "get_config", {"category": "upstream"})["result"]["content"][0]["text"])
+assert "u_mcp" not in final_up, final_up
+final_pl = json.loads(call_tool(rw_tok, "get_config", {"category": "plugin"})["result"]["content"][0]["text"])
+assert "protected_admin" in final_pl, final_pl
+print("ok")
+PY
+  )"
 }
 
 # ---------------------------------------------------------------------------

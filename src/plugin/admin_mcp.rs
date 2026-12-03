@@ -1,0 +1,2526 @@
+// Copyright 2024-2025 Tree xie.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Stateless MCP Streamable HTTP endpoint (`POST <admin_path>/api/mcp`) for
+//! inspecting and managing Pingap configuration with explicit opt-in and
+//! admin-plugin / restart safety boundaries.
+
+use super::ADMIN_SERVER_PLUGIN;
+use super::admin::{
+    AdminServe, ApplyPluginPresetRequest, Identity, QuickSiteRequest, audit,
+    certificates_json, config_error_response, convert_config_from_bytes,
+    get_request_body, recent_events_from_params,
+};
+use bytes::Bytes;
+use http::{HeaderValue, Method, StatusCode, header};
+use pingap_config::{Category, PingapTomlConfig, PluginConf};
+use pingap_core::HttpResponse;
+use pingora::proxy::Session;
+use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
+
+const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
+const SCHEMA_URI_PREFIX: &str = "pingap://schema/";
+
+const READ_TOOLS: [&str; 9] = [
+    "get_basic",
+    "get_config",
+    "get_traffic",
+    "list_certificates",
+    "get_recent_events",
+    "simulate_route_match",
+    "convert_config",
+    "list_snapshots",
+    "get_config_history",
+];
+
+const WRITE_TOOLS: [&str; 6] = [
+    "preview_config_diff",
+    "upsert_config",
+    "delete_config",
+    "quick_site",
+    "apply_plugin_preset",
+    "restore_snapshot",
+];
+
+const CONFIG_CATEGORIES: [&str; 8] = [
+    "basic",
+    "server",
+    "stream",
+    "location",
+    "upstream",
+    "plugin",
+    "certificate",
+    "storage",
+];
+
+struct JsonRpcRequest {
+    id: Option<Value>,
+    method: String,
+    params: Option<Value>,
+}
+
+struct JsonRpcFailure {
+    status: StatusCode,
+    id: Value,
+    code: i64,
+    message: String,
+}
+
+impl JsonRpcFailure {
+    fn bad_request(id: Value, code: i64, message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            id,
+            code,
+            message: message.into(),
+        }
+    }
+
+    fn ok(id: Value, code: i64, message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::OK,
+            id,
+            code,
+            message: message.into(),
+        }
+    }
+
+    fn into_response(self) -> HttpResponse {
+        jsonrpc_error_http(self.status, self.id, self.code, &self.message)
+    }
+}
+
+fn jsonrpc_http(status: StatusCode, payload: &Value) -> HttpResponse {
+    HttpResponse::try_from_json_status(payload, status)
+        .unwrap_or_else(|_| HttpResponse::unknown_error("Json serde fail"))
+}
+
+fn jsonrpc_result_http(id: Value, result: Value) -> HttpResponse {
+    jsonrpc_http(
+        StatusCode::OK,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": result,
+        }),
+    )
+}
+
+fn jsonrpc_error_http(
+    status: StatusCode,
+    id: Value,
+    code: i64,
+    message: &str,
+) -> HttpResponse {
+    jsonrpc_http(
+        status,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": code,
+                "message": message,
+            },
+        }),
+    )
+}
+
+fn accepted_empty() -> HttpResponse {
+    HttpResponse {
+        status: StatusCode::ACCEPTED,
+        headers: Some(vec![(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        )]),
+        body: Bytes::new(),
+        ..Default::default()
+    }
+}
+
+fn is_valid_jsonrpc_id(value: &Value) -> bool {
+    matches!(value, Value::String(_) | Value::Number(_))
+}
+
+fn parse_jsonrpc_request(
+    raw: Value,
+) -> std::result::Result<JsonRpcRequest, JsonRpcFailure> {
+    let Value::Object(mut obj) = raw else {
+        return Err(JsonRpcFailure::bad_request(
+            Value::Null,
+            -32600,
+            "Invalid Request: expected JSON object",
+        ));
+    };
+    let id = obj.remove("id");
+    let err_id = id
+        .as_ref()
+        .filter(|v| is_valid_jsonrpc_id(v))
+        .cloned()
+        .unwrap_or(Value::Null);
+
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Err(JsonRpcFailure::bad_request(
+            err_id,
+            -32600,
+            "Invalid Request: jsonrpc must be \"2.0\"",
+        ));
+    }
+    let Some(method) = obj
+        .get("method")
+        .and_then(Value::as_str)
+        .filter(|m| !m.is_empty())
+        .map(str::to_string)
+    else {
+        return Err(JsonRpcFailure::bad_request(
+            err_id,
+            -32600,
+            "Invalid Request: missing method",
+        ));
+    };
+    if let Some(id_val) = &id
+        && !is_valid_jsonrpc_id(id_val)
+    {
+        return Err(JsonRpcFailure::bad_request(
+            Value::Null,
+            -32600,
+            "Invalid Request: id must be a string or number",
+        ));
+    }
+    let params = match obj.remove("params") {
+        None | Some(Value::Null) => None,
+        Some(v @ (Value::Object(_) | Value::Array(_))) => Some(v),
+        Some(_) => {
+            return Err(JsonRpcFailure::bad_request(
+                err_id,
+                -32600,
+                "Invalid Request: params must be an object or array",
+            ));
+        },
+    };
+    Ok(JsonRpcRequest { id, method, params })
+}
+
+pub(super) async fn handle_mcp_request(
+    plugin: &AdminServe,
+    session: &mut Session,
+    identity: &Identity,
+    ip: &str,
+) -> pingora::Result<HttpResponse> {
+    let buf = match get_request_body(session).await {
+        Ok(buf) => buf,
+        Err(err) => return Ok(config_error_response(&err)),
+    };
+    let raw: Value = match serde_json::from_slice(&buf) {
+        Ok(value) => value,
+        Err(err) => {
+            return Ok(JsonRpcFailure::bad_request(
+                Value::Null,
+                -32700,
+                format!("Parse error: {err}"),
+            )
+            .into_response());
+        },
+    };
+    let req = match parse_jsonrpc_request(raw) {
+        Ok(req) => req,
+        Err(failure) => return Ok(failure.into_response()),
+    };
+    let Some(id) = req.id else {
+        return Ok(accepted_empty());
+    };
+    let resp = match dispatch_method(
+        plugin,
+        identity,
+        ip,
+        &req.method,
+        req.params,
+        &id,
+    )
+    .await
+    {
+        Ok(result) => jsonrpc_result_http(id, result),
+        Err(failure) => failure.into_response(),
+    };
+    Ok(resp)
+}
+
+async fn dispatch_method(
+    plugin: &AdminServe,
+    identity: &Identity,
+    ip: &str,
+    method: &str,
+    params: Option<Value>,
+    id: &Value,
+) -> std::result::Result<Value, JsonRpcFailure> {
+    match method {
+        "initialize" => Ok(initialize_result()),
+        "ping" => Ok(json!({})),
+        "tools/list" => Ok(json!({
+            "tools": tool_definitions(identity.read_only),
+        })),
+        "tools/call" => {
+            handle_tools_call(plugin, identity, ip, params, id).await
+        },
+        "resources/list" => Ok(json!({
+            "resources": static_resources(),
+        })),
+        "resources/templates/list" => Ok(json!({
+            "resourceTemplates": resource_templates(),
+        })),
+        "resources/read" => {
+            handle_resources_read(plugin, identity.read_only, params, id).await
+        },
+        _ => Err(JsonRpcFailure::ok(
+            id.clone(),
+            -32601,
+            format!("Method not found: {method}"),
+        )),
+    }
+}
+
+fn initialize_result() -> Value {
+    json!({
+        "protocolVersion": MCP_PROTOCOL_VERSION,
+        "capabilities": {
+            "tools": { "listChanged": false },
+            "resources": { "subscribe": false, "listChanged": false },
+        },
+        "serverInfo": {
+            "name": "pingap-admin",
+            "version": pingap_util::get_pkg_version(),
+        },
+        "instructions": "Manage Pingap proxy configuration via MCP. Preview changes with preview_config_diff or dry_run: true before mutating. Entries with category \"admin\" cannot be created, modified, or deleted via MCP, and server restarts are not exposed via MCP.",
+    })
+}
+
+fn tool_annotations(
+    read_only: bool,
+    destructive: bool,
+    idempotent: bool,
+) -> Value {
+    json!({
+        "readOnlyHint": read_only,
+        "destructiveHint": destructive,
+        "idempotentHint": idempotent,
+        "openWorldHint": false,
+    })
+}
+
+fn tool_def(
+    name: &str,
+    description: &str,
+    input_schema: Value,
+    annotations: Value,
+) -> Value {
+    json!({
+        "name": name,
+        "description": description,
+        "inputSchema": input_schema,
+        "annotations": annotations,
+    })
+}
+
+fn empty_object_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false,
+    })
+}
+
+fn read_only_tool_definitions() -> Vec<Value> {
+    let ro_idem = tool_annotations(true, false, true);
+    vec![
+        tool_def(
+            "get_basic",
+            "Read Pingap process info, enabled features, supported plugins, upstream health summary, and runtime counters.",
+            empty_object_schema(),
+            ro_idem.clone(),
+        ),
+        tool_def(
+            "get_config",
+            "Read Pingap configuration for one category or 'full' (rendered TOML/HCL/KDL). Secrets are masked for read-only credentials.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "category": {
+                        "type": "string",
+                        "enum": ["basic", "server", "stream", "location", "upstream", "plugin", "certificate", "storage", "full"]
+                    }
+                },
+                "required": ["category"],
+                "additionalProperties": false
+            }),
+            ro_idem.clone(),
+        ),
+        tool_def(
+            "get_traffic",
+            "Read the last 15 minutes of in-memory 10-second traffic buckets, status counts, latencies, upstream metrics, stream summaries, and memory cache evictions.",
+            empty_object_schema(),
+            ro_idem.clone(),
+        ),
+        tool_def(
+            "list_certificates",
+            "List loaded TLS certificate metadata (domains, ACME provider, validity window, issuer, OCSP status, renewal days) without private keys or raw PEM bodies.",
+            empty_object_schema(),
+            ro_idem.clone(),
+        ),
+        tool_def(
+            "get_recent_events",
+            "Read recent in-memory diagnostic events (5xx, dry_run, reload_fail).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "kind": {
+                        "type": "string",
+                        "enum": ["all", "5xx", "dry_run", "reload_fail"]
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 200
+                    }
+                },
+                "additionalProperties": false
+            }),
+            ro_idem.clone(),
+        ),
+        tool_def(
+            "simulate_route_match",
+            "Simulate HTTP route matching without side effects and return matched location, plugin chain, rewritten URI, and candidate evaluation reasons.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "host": { "type": "string" },
+                    "path": { "type": "string" },
+                    "method": { "type": "string" },
+                    "server": { "type": "string" },
+                    "headers": {
+                        "type": "object",
+                        "additionalProperties": { "type": "string" }
+                    },
+                    "query": { "type": "string" },
+                    "cookies": { "type": "string" }
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            }),
+            ro_idem.clone(),
+        ),
+        tool_def(
+            "convert_config",
+            "Convert an Nginx configuration or Caddyfile snippet into Pingap TOML and conversion warnings.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "format": {
+                        "type": "string",
+                        "enum": ["nginx", "caddy"]
+                    },
+                    "content": { "type": "string" }
+                },
+                "required": ["format", "content"],
+                "additionalProperties": false
+            }),
+            ro_idem.clone(),
+        ),
+        tool_def(
+            "list_snapshots",
+            "List up to 20 recent in-memory full-config snapshots. Secrets in TOML are masked for read-only credentials.",
+            empty_object_schema(),
+            ro_idem.clone(),
+        ),
+        tool_def(
+            "get_config_history",
+            "Read previous saved versions of a configuration entry when the storage backend supports history.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "category": {
+                        "type": "string",
+                        "enum": CONFIG_CATEGORIES
+                    },
+                    "name": { "type": "string" }
+                },
+                "required": ["category", "name"],
+                "additionalProperties": false
+            }),
+            ro_idem,
+        ),
+    ]
+}
+
+fn write_tool_definitions() -> Vec<Value> {
+    vec![
+        tool_def(
+            "preview_config_diff",
+            "Validate a candidate full configuration (TOML, HCL, or KDL) without saving and return diff, restart_required, and left_for_restart.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "data": { "type": "string" }
+                },
+                "required": ["data"],
+                "additionalProperties": false
+            }),
+            tool_annotations(true, false, true),
+        ),
+        tool_def(
+            "upsert_config",
+            "Create or update a configuration entry. Pass dry_run: true to preview diff without saving. Cannot create or modify admin plugins.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "category": {
+                        "type": "string",
+                        "enum": CONFIG_CATEGORIES
+                    },
+                    "name": { "type": "string" },
+                    "config": { "type": "object" },
+                    "dry_run": { "type": "boolean" }
+                },
+                "required": ["category", "name", "config"],
+                "additionalProperties": false
+            }),
+            tool_annotations(false, false, true),
+        ),
+        tool_def(
+            "delete_config",
+            "Delete a configuration entry after checking references. Pass dry_run: true to validate without saving. Cannot delete admin plugins.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "category": {
+                        "type": "string",
+                        "enum": CONFIG_CATEGORIES
+                    },
+                    "name": { "type": "string" },
+                    "dry_run": { "type": "boolean" }
+                },
+                "required": ["category", "name"],
+                "additionalProperties": false
+            }),
+            tool_annotations(false, true, true),
+        ),
+        tool_def(
+            "quick_site",
+            "Atomically create a full site (upstream, location, optional TLS cert/plugins, and server binding).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "domains": { "type": "array", "items": { "type": "string" } },
+                    "upstreams": { "type": "array", "items": { "type": "string" } },
+                    "path": { "type": "string" },
+                    "addr": { "type": "string" },
+                    "existing_server": { "type": "string" },
+                    "tls_mode": { "type": "string", "enum": ["none", "acme", "custom"] },
+                    "tls_cert": { "type": "string" },
+                    "tls_key": { "type": "string" },
+                    "enable_reverse_proxy_headers": { "type": "boolean" },
+                    "enable_compression": { "type": "boolean" },
+                    "enable_security_headers": { "type": "boolean" }
+                },
+                "required": ["name", "upstreams"],
+                "additionalProperties": false
+            }),
+            tool_annotations(false, false, false),
+        ),
+        tool_def(
+            "apply_plugin_preset",
+            "Atomically create/reuse plugins, optionally save a plugin_preset template, and attach plugins to locations. Cannot target admin plugins.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "save_preset_name": { "type": "string" },
+                    "save_preset_description": { "type": "string" },
+                    "plugins": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": { "type": "string" },
+                                "config": { "type": "object" }
+                            },
+                            "required": ["name", "config"]
+                        }
+                    },
+                    "plugin_names": { "type": "array", "items": { "type": "string" } },
+                    "locations": { "type": "array", "items": { "type": "string" } },
+                    "position": { "type": "string", "enum": ["prepend", "append"] },
+                    "overwrite_plugins": { "type": "boolean" }
+                },
+                "additionalProperties": false
+            }),
+            tool_annotations(false, false, false),
+        ),
+        tool_def(
+            "restore_snapshot",
+            "Restore stored configuration to an earlier snapshot ID. Pass dry_run: true to preview diff without saving. Cannot alter admin plugins.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "snapshot_id": { "type": "string" },
+                    "dry_run": { "type": "boolean" }
+                },
+                "required": ["snapshot_id"],
+                "additionalProperties": false
+            }),
+            tool_annotations(false, true, true),
+        ),
+    ]
+}
+
+fn tool_definitions(read_only: bool) -> Vec<Value> {
+    let mut tools = read_only_tool_definitions();
+    if !read_only {
+        tools.extend(write_tool_definitions());
+    }
+    tools
+}
+
+fn static_resources() -> Value {
+    json!([
+        {
+            "uri": "pingap://basic",
+            "name": "Process Basic Info",
+            "description": "Pingap runtime status, version, features, supported plugins, and upstream health.",
+            "mimeType": "application/json",
+        },
+        {
+            "uri": "pingap://config/full",
+            "name": "Full Configuration (TOML)",
+            "description": "Complete expanded Pingap TOML configuration (secrets masked for read-only credentials).",
+            "mimeType": "application/toml",
+        },
+        {
+            "uri": "pingap://traffic",
+            "name": "Traffic Snapshot",
+            "description": "Last 15 minutes of 10-second traffic, latency, upstream, and stream buckets.",
+            "mimeType": "application/json",
+        },
+        {
+            "uri": "pingap://certificates",
+            "name": "Loaded Certificates",
+            "description": "Loaded TLS certificate metadata without private keys or raw PEM bodies.",
+            "mimeType": "application/json",
+        },
+    ])
+}
+
+fn resource_templates() -> Value {
+    json!([
+        {
+            "uriTemplate": "pingap://schema/{category}",
+            "name": "Configuration Schema Keys",
+            "description": "Known configuration field names for basic, server, stream, location, upstream, certificate, or storage.",
+            "mimeType": "application/json",
+        }
+    ])
+}
+
+fn tool_ok_json(value: &Value) -> Value {
+    let text =
+        serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".into());
+    json!({
+        "content": [{
+            "type": "text",
+            "text": text,
+        }]
+    })
+}
+
+fn tool_error_text(message: impl Into<String>) -> Value {
+    json!({
+        "content": [{
+            "type": "text",
+            "text": message.into(),
+        }],
+        "isError": true,
+    })
+}
+
+fn parse_tool_call_params(
+    params: Option<Value>,
+    id: &Value,
+) -> std::result::Result<(String, Map<String, Value>), JsonRpcFailure> {
+    let invalid = |msg: &str| JsonRpcFailure::ok(id.clone(), -32602, msg);
+    let Some(Value::Object(mut obj)) = params else {
+        return Err(invalid("Invalid params: expected object"));
+    };
+    let Some(name) = obj
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+    else {
+        return Err(invalid("Invalid params: missing tool name"));
+    };
+    let arguments = match obj.remove("arguments") {
+        None | Some(Value::Null) => Map::new(),
+        Some(Value::Object(map)) => map,
+        Some(_) => {
+            return Err(invalid(
+                "Invalid params: tool arguments must be an object",
+            ));
+        },
+    };
+    Ok((name, arguments))
+}
+
+fn req_str(
+    args: &Map<String, Value>,
+    key: &str,
+    id: &Value,
+) -> std::result::Result<String, JsonRpcFailure> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| {
+            JsonRpcFailure::ok(
+                id.clone(),
+                -32602,
+                format!("Invalid params: '{key}' must be a string"),
+            )
+        })
+}
+
+fn opt_str(
+    args: &Map<String, Value>,
+    key: &str,
+    id: &Value,
+) -> std::result::Result<Option<String>, JsonRpcFailure> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(val)) => Ok(Some(val.clone())),
+        Some(_) => Err(JsonRpcFailure::ok(
+            id.clone(),
+            -32602,
+            format!("Invalid params: '{key}' must be a string"),
+        )),
+    }
+}
+
+fn opt_bool(
+    args: &Map<String, Value>,
+    key: &str,
+    id: &Value,
+) -> std::result::Result<bool, JsonRpcFailure> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(val)) => Ok(*val),
+        Some(_) => Err(JsonRpcFailure::ok(
+            id.clone(),
+            -32602,
+            format!("Invalid params: '{key}' must be a boolean"),
+        )),
+    }
+}
+
+fn validate_config_category(
+    raw: &str,
+    allow_full: bool,
+    id: &Value,
+) -> std::result::Result<String, JsonRpcFailure> {
+    let normalized = raw.trim().to_ascii_lowercase();
+    let valid = CONFIG_CATEGORIES.contains(&normalized.as_str())
+        || (allow_full && normalized == "full");
+    if valid {
+        return Ok(normalized);
+    }
+    Err(JsonRpcFailure::ok(
+        id.clone(),
+        -32602,
+        format!("Invalid params: unknown category '{raw}'"),
+    ))
+}
+
+fn response_error_message(resp: &HttpResponse) -> String {
+    let raw = String::from_utf8_lossy(&resp.body);
+    serde_json::from_str::<Value>(&raw)
+        .ok()
+        .and_then(|v| {
+            v.get("message").and_then(Value::as_str).map(str::to_string)
+        })
+        .unwrap_or_else(|| raw.into_owned())
+}
+
+fn parse_response_json(resp: &HttpResponse) -> Value {
+    serde_json::from_slice::<Value>(&resp.body).unwrap_or_else(|_| json!({}))
+}
+
+async fn handle_tools_call(
+    plugin: &AdminServe,
+    identity: &Identity,
+    ip: &str,
+    params: Option<Value>,
+    id: &Value,
+) -> std::result::Result<Value, JsonRpcFailure> {
+    let (name, args) = parse_tool_call_params(params, id)?;
+    if READ_TOOLS.contains(&name.as_str()) {
+        return call_read_tool(plugin, identity, &name, args, id).await;
+    }
+    if WRITE_TOOLS.contains(&name.as_str()) {
+        if identity.read_only {
+            audit(
+                identity,
+                ip,
+                &Method::POST,
+                &format!("/mcp/{name}"),
+                StatusCode::FORBIDDEN,
+            );
+            return Err(JsonRpcFailure::ok(
+                id.clone(),
+                -32003,
+                format!(
+                    "Forbidden: read-only account cannot execute mutating tool '{name}'"
+                ),
+            ));
+        }
+        return call_write_tool(plugin, identity, ip, &name, args, id).await;
+    }
+    Err(JsonRpcFailure::ok(
+        id.clone(),
+        -32602,
+        format!("Unknown tool: {name}"),
+    ))
+}
+
+async fn call_read_tool(
+    plugin: &AdminServe,
+    identity: &Identity,
+    name: &str,
+    args: Map<String, Value>,
+    id: &Value,
+) -> std::result::Result<Value, JsonRpcFailure> {
+    match name {
+        "get_basic" => {
+            let val = plugin
+                .basic_info_json(identity.read_only)
+                .await
+                .map_err(|e| error_to_jsonrpc(id, &e))?;
+            Ok(tool_ok_json(&val))
+        },
+        "get_config" => {
+            tool_get_config(plugin, identity.read_only, &args, id).await
+        },
+        "get_traffic" => {
+            let val =
+                serde_json::to_value(pingap_performance::traffic_snapshot())
+                    .unwrap_or_else(|_| json!({}));
+            Ok(tool_ok_json(&val))
+        },
+        "list_certificates" => Ok(tool_ok_json(&certificates_json())),
+        "get_recent_events" => tool_get_recent_events(&args, id),
+        "simulate_route_match" => {
+            tool_simulate_route_match(plugin, &args, id).await
+        },
+        "convert_config" => tool_convert_config(&args, id),
+        "list_snapshots" => {
+            let snapshots = plugin.list_config_snapshots(identity.read_only);
+            Ok(tool_ok_json(&json!({ "snapshots": snapshots })))
+        },
+        "get_config_history" => {
+            tool_get_config_history(plugin, identity.read_only, &args, id).await
+        },
+        _ => Err(JsonRpcFailure::ok(
+            id.clone(),
+            -32602,
+            format!("Unknown tool: {name}"),
+        )),
+    }
+}
+
+fn error_to_jsonrpc(id: &Value, err: &pingora::Error) -> JsonRpcFailure {
+    let resp = config_error_response(err);
+    JsonRpcFailure::ok(id.clone(), -32603, response_error_message(&resp))
+}
+
+async fn tool_get_config(
+    plugin: &AdminServe,
+    read_only: bool,
+    args: &Map<String, Value>,
+    id: &Value,
+) -> std::result::Result<Value, JsonRpcFailure> {
+    let raw_cat = req_str(args, "category", id)?;
+    let category = validate_config_category(&raw_cat, true, id)?;
+    let resp = match plugin.get_config(&category, read_only).await {
+        Ok(resp) => resp,
+        Err(err) => {
+            let err_resp = config_error_response(&err);
+            return Ok(tool_error_text(response_error_message(&err_resp)));
+        },
+    };
+    let mut val = parse_response_json(&resp);
+    if category == "basic" {
+        val = val.get("basic").cloned().unwrap_or_else(|| json!({}));
+    } else if category == "storage" {
+        val = val.get("storages").cloned().unwrap_or_else(|| json!({}));
+    }
+    Ok(tool_ok_json(&val))
+}
+
+fn tool_get_recent_events(
+    args: &Map<String, Value>,
+    id: &Value,
+) -> std::result::Result<Value, JsonRpcFailure> {
+    let kind = opt_str(args, "kind", id)?;
+    let limit = match args.get("limit") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(num)) => {
+            let Some(val) = num.as_u64() else {
+                return Err(JsonRpcFailure::ok(
+                    id.clone(),
+                    -32602,
+                    "Invalid params: 'limit' must be a positive integer",
+                ));
+            };
+            Some(val as usize)
+        },
+        Some(_) => {
+            return Err(JsonRpcFailure::ok(
+                id.clone(),
+                -32602,
+                "Invalid params: 'limit' must be an integer",
+            ));
+        },
+    };
+    match recent_events_from_params(kind.as_deref(), limit) {
+        Ok(resp) => Ok(tool_ok_json(&parse_response_json(&resp))),
+        Err(err) => {
+            let err_resp = config_error_response(&err);
+            Ok(tool_error_text(response_error_message(&err_resp)))
+        },
+    }
+}
+
+async fn tool_simulate_route_match(
+    plugin: &AdminServe,
+    args: &Map<String, Value>,
+    id: &Value,
+) -> std::result::Result<Value, JsonRpcFailure> {
+    let _ = req_str(args, "path", id)?;
+    let bytes = serde_json::to_vec(args).map_err(|e| {
+        JsonRpcFailure::ok(id.clone(), -32602, format!("Invalid params: {e}"))
+    })?;
+    match plugin.simulate_route_match_from_bytes(&bytes).await {
+        Ok(resp) => Ok(tool_ok_json(&parse_response_json(&resp))),
+        Err(err) => {
+            let err_resp = config_error_response(&err);
+            Ok(tool_error_text(response_error_message(&err_resp)))
+        },
+    }
+}
+
+fn tool_convert_config(
+    args: &Map<String, Value>,
+    id: &Value,
+) -> std::result::Result<Value, JsonRpcFailure> {
+    let format = req_str(args, "format", id)?;
+    let content = req_str(args, "content", id)?;
+    let payload = json!({ "format": format, "content": content });
+    let bytes = serde_json::to_vec(&payload).map_err(|e| {
+        JsonRpcFailure::ok(id.clone(), -32602, format!("Invalid params: {e}"))
+    })?;
+    match convert_config_from_bytes(&bytes) {
+        Ok(resp) => Ok(tool_ok_json(&parse_response_json(&resp))),
+        Err(err) => {
+            let err_resp = config_error_response(&err);
+            Ok(tool_error_text(response_error_message(&err_resp)))
+        },
+    }
+}
+
+async fn tool_get_config_history(
+    plugin: &AdminServe,
+    read_only: bool,
+    args: &Map<String, Value>,
+    id: &Value,
+) -> std::result::Result<Value, JsonRpcFailure> {
+    let raw_cat = req_str(args, "category", id)?;
+    let category = validate_config_category(&raw_cat, false, id)?;
+    let name = req_str(args, "name", id)?;
+    if category != "basic" && name.trim().is_empty() {
+        return Err(JsonRpcFailure::ok(
+            id.clone(),
+            -32602,
+            "Invalid params: 'name' must not be empty",
+        ));
+    }
+    let effective_name = if category == "basic" && name == "basic" {
+        ""
+    } else {
+        name.as_str()
+    };
+    match plugin
+        .config_history_json(&category, effective_name, read_only)
+        .await
+    {
+        Ok(val) => Ok(tool_ok_json(&val)),
+        Err(err) => {
+            let err_resp = config_error_response(&err);
+            Ok(tool_error_text(response_error_message(&err_resp)))
+        },
+    }
+}
+
+async fn call_write_tool(
+    plugin: &AdminServe,
+    identity: &Identity,
+    ip: &str,
+    name: &str,
+    args: Map<String, Value>,
+    id: &Value,
+) -> std::result::Result<Value, JsonRpcFailure> {
+    match name {
+        "preview_config_diff" => {
+            tool_preview_config_diff(plugin, identity, ip, &args, id).await
+        },
+        "upsert_config" => {
+            tool_upsert_config(plugin, identity, ip, &args, id).await
+        },
+        "delete_config" => {
+            tool_delete_config(plugin, identity, ip, &args, id).await
+        },
+        "quick_site" => tool_quick_site(plugin, identity, ip, &args, id).await,
+        "apply_plugin_preset" => {
+            tool_apply_plugin_preset(plugin, identity, ip, &args, id).await
+        },
+        "restore_snapshot" => {
+            tool_restore_snapshot(plugin, identity, ip, &args, id).await
+        },
+        _ => Err(JsonRpcFailure::ok(
+            id.clone(),
+            -32602,
+            format!("Unknown tool: {name}"),
+        )),
+    }
+}
+
+fn is_admin_category_str(value: &str) -> bool {
+    value.trim().eq_ignore_ascii_case("admin")
+}
+
+fn is_admin_plugin_toml(value: &toml::Value) -> bool {
+    value
+        .get("category")
+        .and_then(toml::Value::as_str)
+        .is_some_and(is_admin_category_str)
+}
+
+fn is_admin_plugin_json(value: &Value) -> bool {
+    value
+        .get("category")
+        .and_then(Value::as_str)
+        .is_some_and(is_admin_category_str)
+}
+
+async fn stored_plugin_is_admin(plugin: &AdminServe, name: &str) -> bool {
+    if name == ADMIN_SERVER_PLUGIN {
+        return true;
+    }
+    if let Ok(stored) = plugin.manager.load_all().await {
+        return stored
+            .plugins
+            .as_ref()
+            .and_then(|map| map.get(name))
+            .is_some_and(is_admin_plugin_toml);
+    }
+    if let Ok(Some(conf)) = plugin
+        .manager
+        .get::<PluginConf>(Category::Plugin, name)
+        .await
+    {
+        return conf
+            .get("category")
+            .and_then(toml::Value::as_str)
+            .is_some_and(is_admin_category_str);
+    }
+    false
+}
+
+fn forbid_mcp_tool(
+    identity: &Identity,
+    ip: &str,
+    tool_name: &str,
+    id: &Value,
+    message: &str,
+) -> JsonRpcFailure {
+    audit(
+        identity,
+        ip,
+        &Method::POST,
+        &format!("/mcp/{tool_name}"),
+        StatusCode::FORBIDDEN,
+    );
+    JsonRpcFailure::ok(id.clone(), -32003, message)
+}
+
+fn audit_and_map_write_result(
+    identity: &Identity,
+    ip: &str,
+    tool_name: &str,
+    res: pingora::Result<HttpResponse>,
+    ok_payload: Option<Value>,
+) -> Value {
+    match res {
+        Ok(resp) => {
+            audit(
+                identity,
+                ip,
+                &Method::POST,
+                &format!("/mcp/{tool_name}"),
+                resp.status,
+            );
+            let value =
+                ok_payload.unwrap_or_else(|| parse_response_json(&resp));
+            tool_ok_json(&value)
+        },
+        Err(err) => {
+            let err_resp = config_error_response(&err);
+            audit(
+                identity,
+                ip,
+                &Method::POST,
+                &format!("/mcp/{tool_name}"),
+                err_resp.status,
+            );
+            tool_error_text(response_error_message(&err_resp))
+        },
+    }
+}
+
+async fn tool_preview_config_diff(
+    plugin: &AdminServe,
+    identity: &Identity,
+    ip: &str,
+    args: &Map<String, Value>,
+    id: &Value,
+) -> std::result::Result<Value, JsonRpcFailure> {
+    let data = req_str(args, "data", id)?;
+    let res = plugin.import_config_from_toml(&data, true).await;
+    Ok(audit_and_map_write_result(
+        identity,
+        ip,
+        "preview_config_diff",
+        res,
+        None,
+    ))
+}
+
+async fn tool_upsert_config(
+    plugin: &AdminServe,
+    identity: &Identity,
+    ip: &str,
+    args: &Map<String, Value>,
+    id: &Value,
+) -> std::result::Result<Value, JsonRpcFailure> {
+    let raw_cat = req_str(args, "category", id)?;
+    let category = validate_config_category(&raw_cat, false, id)?;
+    let name = req_str(args, "name", id)?;
+    if category != "basic" && name.trim().is_empty() {
+        return Err(JsonRpcFailure::ok(
+            id.clone(),
+            -32602,
+            "Invalid params: 'name' must not be empty",
+        ));
+    }
+    let Some(config_val @ Value::Object(_)) = args.get("config") else {
+        return Err(JsonRpcFailure::ok(
+            id.clone(),
+            -32602,
+            "Invalid params: 'config' must be an object",
+        ));
+    };
+    let dry_run = opt_bool(args, "dry_run", id)?;
+    if category == "plugin"
+        && (is_admin_plugin_json(config_val)
+            || stored_plugin_is_admin(plugin, &name).await)
+    {
+        return Err(forbid_mcp_tool(
+            identity,
+            ip,
+            "upsert_config",
+            id,
+            "Forbidden: admin plugins cannot be created or modified via MCP",
+        ));
+    }
+    let buf = serde_json::to_vec(config_val).map_err(|e| {
+        JsonRpcFailure::ok(id.clone(), -32602, format!("Invalid params: {e}"))
+    })?;
+    let res = plugin
+        .update_config_from_bytes(&category, &name, &buf, dry_run)
+        .await;
+    let ok_payload = (!dry_run).then(|| {
+        json!({
+            "saved": true,
+            "category": category,
+            "name": name,
+        })
+    });
+    Ok(audit_and_map_write_result(
+        identity,
+        ip,
+        "upsert_config",
+        res,
+        ok_payload,
+    ))
+}
+
+async fn tool_delete_config(
+    plugin: &AdminServe,
+    identity: &Identity,
+    ip: &str,
+    args: &Map<String, Value>,
+    id: &Value,
+) -> std::result::Result<Value, JsonRpcFailure> {
+    let raw_cat = req_str(args, "category", id)?;
+    let category = validate_config_category(&raw_cat, false, id)?;
+    let name = req_str(args, "name", id)?;
+    if category != "basic" && name.trim().is_empty() {
+        return Err(JsonRpcFailure::ok(
+            id.clone(),
+            -32602,
+            "Invalid params: 'name' must not be empty",
+        ));
+    }
+    let dry_run = opt_bool(args, "dry_run", id)?;
+    if category == "plugin" && stored_plugin_is_admin(plugin, &name).await {
+        return Err(forbid_mcp_tool(
+            identity,
+            ip,
+            "delete_config",
+            id,
+            "Forbidden: admin plugins cannot be deleted via MCP",
+        ));
+    }
+    let res = plugin
+        .remove_config_with_dry_run(&category, &name, dry_run)
+        .await;
+    let ok_payload = (!dry_run).then(|| {
+        json!({
+            "deleted": true,
+            "category": category,
+            "name": name,
+        })
+    });
+    Ok(audit_and_map_write_result(
+        identity,
+        ip,
+        "delete_config",
+        res,
+        ok_payload,
+    ))
+}
+
+async fn tool_quick_site(
+    plugin: &AdminServe,
+    identity: &Identity,
+    ip: &str,
+    args: &Map<String, Value>,
+    id: &Value,
+) -> std::result::Result<Value, JsonRpcFailure> {
+    let bytes = serde_json::to_vec(args).map_err(|e| {
+        JsonRpcFailure::ok(id.clone(), -32602, format!("Invalid params: {e}"))
+    })?;
+    let req: QuickSiteRequest =
+        serde_json::from_slice(&bytes).map_err(|e| {
+            JsonRpcFailure::ok(
+                id.clone(),
+                -32602,
+                format!("Invalid params: {e}"),
+            )
+        })?;
+    let site_name = req.name.trim();
+    let touches_admin = (req.enable_compression.unwrap_or(false)
+        && stored_plugin_is_admin(plugin, &format!("{site_name}-compression"))
+            .await)
+        || (req.enable_security_headers.unwrap_or(false)
+            && stored_plugin_is_admin(
+                plugin,
+                &format!("{site_name}-security-headers"),
+            )
+            .await);
+    if touches_admin {
+        return Err(forbid_mcp_tool(
+            identity,
+            ip,
+            "quick_site",
+            id,
+            "Forbidden: quick_site cannot overwrite an admin plugin",
+        ));
+    }
+    let res = plugin.create_quick_site_from_bytes(&bytes).await;
+    Ok(audit_and_map_write_result(
+        identity,
+        ip,
+        "quick_site",
+        res,
+        None,
+    ))
+}
+
+async fn preset_touches_admin_plugin(
+    plugin: &AdminServe,
+    req: &ApplyPluginPresetRequest,
+) -> bool {
+    for def in &req.plugins {
+        let incoming_admin = def
+            .config
+            .get("category")
+            .and_then(toml::Value::as_str)
+            .is_some_and(is_admin_category_str);
+        if incoming_admin
+            || stored_plugin_is_admin(plugin, def.name.trim()).await
+        {
+            return true;
+        }
+    }
+    for name in &req.plugin_names {
+        if stored_plugin_is_admin(plugin, name.trim()).await {
+            return true;
+        }
+    }
+    false
+}
+
+async fn tool_apply_plugin_preset(
+    plugin: &AdminServe,
+    identity: &Identity,
+    ip: &str,
+    args: &Map<String, Value>,
+    id: &Value,
+) -> std::result::Result<Value, JsonRpcFailure> {
+    let bytes = serde_json::to_vec(args).map_err(|e| {
+        JsonRpcFailure::ok(id.clone(), -32602, format!("Invalid params: {e}"))
+    })?;
+    let req: ApplyPluginPresetRequest = serde_json::from_slice(&bytes)
+        .map_err(|e| {
+            JsonRpcFailure::ok(
+                id.clone(),
+                -32602,
+                format!("Invalid params: {e}"),
+            )
+        })?;
+    if preset_touches_admin_plugin(plugin, &req).await {
+        return Err(forbid_mcp_tool(
+            identity,
+            ip,
+            "apply_plugin_preset",
+            id,
+            "Forbidden: apply_plugin_preset cannot create, modify, or target admin plugins",
+        ));
+    }
+    let res = plugin.apply_plugin_preset_from_bytes(&bytes).await;
+    Ok(audit_and_map_write_result(
+        identity,
+        ip,
+        "apply_plugin_preset",
+        res,
+        None,
+    ))
+}
+
+fn admin_plugins_map(cfg: &PingapTomlConfig) -> BTreeMap<String, toml::Value> {
+    cfg.plugins
+        .iter()
+        .flatten()
+        .filter(|(_, val)| is_admin_plugin_toml(val))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
+async fn tool_restore_snapshot(
+    plugin: &AdminServe,
+    identity: &Identity,
+    ip: &str,
+    args: &Map<String, Value>,
+    id: &Value,
+) -> std::result::Result<Value, JsonRpcFailure> {
+    let snapshot_id = req_str(args, "snapshot_id", id)?;
+    let dry_run = opt_bool(args, "dry_run", id)?;
+    let Some(snapshot) = plugin.get_snapshot_by_id(&snapshot_id) else {
+        audit(
+            identity,
+            ip,
+            &Method::POST,
+            "/mcp/restore_snapshot",
+            StatusCode::NOT_FOUND,
+        );
+        return Ok(tool_error_text(format!(
+            "snapshot '{snapshot_id}' not found"
+        )));
+    };
+    let snapshot_cfg =
+        PingapTomlConfig::from_toml(&snapshot.toml).map_err(|e| {
+            JsonRpcFailure::ok(
+                id.clone(),
+                -32603,
+                format!("invalid snapshot TOML: {e}"),
+            )
+        })?;
+    let stored = match plugin.manager.load_all().await {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            audit(
+                identity,
+                ip,
+                &Method::POST,
+                "/mcp/restore_snapshot",
+                StatusCode::BAD_REQUEST,
+            );
+            return Ok(tool_error_text(format!(
+                "failed to load current config: {e}"
+            )));
+        },
+    };
+    if admin_plugins_map(&stored) != admin_plugins_map(&snapshot_cfg) {
+        return Err(forbid_mcp_tool(
+            identity,
+            ip,
+            "restore_snapshot",
+            id,
+            "Forbidden: restore_snapshot cannot add, remove, or modify admin plugins",
+        ));
+    }
+    let res = plugin
+        .import_config_from_toml(&snapshot.toml, dry_run)
+        .await;
+    let ok_payload = (!dry_run).then(|| {
+        json!({
+            "restored": true,
+            "snapshot_id": snapshot.id,
+            "hash": snapshot.hash,
+            "source": snapshot.source,
+            "remark": snapshot.remark,
+        })
+    });
+    Ok(audit_and_map_write_result(
+        identity,
+        ip,
+        "restore_snapshot",
+        res,
+        ok_payload,
+    ))
+}
+
+async fn handle_resources_read(
+    plugin: &AdminServe,
+    read_only: bool,
+    params: Option<Value>,
+    id: &Value,
+) -> std::result::Result<Value, JsonRpcFailure> {
+    let Some(Value::Object(obj)) = params else {
+        return Err(JsonRpcFailure::ok(
+            id.clone(),
+            -32602,
+            "Invalid params: expected object with 'uri'",
+        ));
+    };
+    let Some(uri) = obj.get("uri").and_then(Value::as_str) else {
+        return Err(JsonRpcFailure::ok(
+            id.clone(),
+            -32602,
+            "Invalid params: missing string 'uri'",
+        ));
+    };
+    let (mime_type, text) = match uri {
+        "pingap://basic" => {
+            let val = plugin
+                .basic_info_json(read_only)
+                .await
+                .map_err(|e| error_to_jsonrpc(id, &e))?;
+            (
+                "application/json",
+                serde_json::to_string_pretty(&val).unwrap_or_default(),
+            )
+        },
+        "pingap://config/full" => {
+            let resp = plugin
+                .get_config("full", read_only)
+                .await
+                .map_err(|e| error_to_jsonrpc(id, &e))?;
+            let val = parse_response_json(&resp);
+            let text = val
+                .get("full")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            ("application/toml", text)
+        },
+        "pingap://traffic" => (
+            "application/json",
+            serde_json::to_string_pretty(
+                &pingap_performance::traffic_snapshot(),
+            )
+            .unwrap_or_default(),
+        ),
+        "pingap://certificates" => (
+            "application/json",
+            serde_json::to_string_pretty(&certificates_json())
+                .unwrap_or_default(),
+        ),
+        _ => return read_schema_resource(uri, id),
+    };
+    Ok(json!({
+        "contents": [{
+            "uri": uri,
+            "mimeType": mime_type,
+            "text": text,
+        }]
+    }))
+}
+
+fn read_schema_resource(
+    uri: &str,
+    id: &Value,
+) -> std::result::Result<Value, JsonRpcFailure> {
+    let Some(category) = uri.strip_prefix(SCHEMA_URI_PREFIX) else {
+        return Err(JsonRpcFailure::ok(
+            id.clone(),
+            -32002,
+            format!("Resource not found: {uri}"),
+        ));
+    };
+    let Some(keys) = pingap_config::known_keys_for_category(category) else {
+        return Err(JsonRpcFailure::ok(
+            id.clone(),
+            -32002,
+            format!("Unknown schema category: {category}"),
+        ));
+    };
+    let text = serde_json::to_string_pretty(&json!({
+        "category": category.trim().to_ascii_lowercase(),
+        "keys": keys,
+    }))
+    .unwrap_or_default();
+    Ok(json!({
+        "contents": [{
+            "uri": uri,
+            "mimeType": "application/json",
+            "text": text,
+        }]
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config_manager::try_init_config_manager;
+    use crate::plugin::admin::AdminServe;
+    use hex::ToHex;
+    use pingap_config::{ConfigManager, PluginConf};
+    use pingap_core::Ctx;
+    use pingora::proxy::Session;
+    use pretty_assertions::assert_eq;
+    use sha2::{Digest, Sha256};
+    use std::sync::Arc;
+    use tokio_test::io::Builder;
+
+    fn token_entry(name: &str, token: &str) -> String {
+        format!(
+            "{name}:{}",
+            Sha256::digest(token.as_bytes()).encode_hex::<String>()
+        )
+    }
+
+    fn setup_admin(
+        toml_body: &str,
+        extra_admin_conf: &str,
+    ) -> (
+        tempfile::TempDir,
+        std::path::PathBuf,
+        AdminServe,
+        Arc<ConfigManager>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pingap.toml");
+        std::fs::write(&file, toml_body).unwrap();
+        let url = format!("{}?enable_history=true", file.to_string_lossy());
+        try_init_config_manager(&url).unwrap();
+        let mut admin = AdminServe::try_from(
+            &toml::from_str::<PluginConf>(&format!(
+                "category = \"admin\"\n{extra_admin_conf}"
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let manager =
+            Arc::new(pingap_config::new_config_manager(&url).unwrap());
+        admin.manager = manager.clone();
+        (dir, file, admin, manager)
+    }
+
+    async fn send_http(
+        admin: &AdminServe,
+        server_addr: &str,
+        raw_req: &str,
+    ) -> (u16, Vec<(String, String)>, String) {
+        let mock_io = Builder::new().read(raw_req.as_bytes()).build();
+        let mut session = Session::new_h1(Box::new(mock_io));
+        session.read_request().await.unwrap();
+        let mut ctx = Ctx::default();
+        ctx.conn.server_addr = Some(server_addr.into());
+        let resp = super::super::admin::handle_request_admin(
+            admin,
+            &mut session,
+            &mut ctx,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let headers = resp
+            .headers
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(k, v)| {
+                (k.as_str().to_string(), v.to_str().unwrap_or("").to_string())
+            })
+            .collect();
+        (
+            resp.status.as_u16(),
+            headers,
+            String::from_utf8_lossy(&resp.body).into_owned(),
+        )
+    }
+
+    async fn mcp_call(
+        admin: &AdminServe,
+        auth: Option<&str>,
+        body: &str,
+    ) -> (u16, Value) {
+        let auth_hdr = auth
+            .map(|a| format!("Authorization: {a}\r\n"))
+            .unwrap_or_default();
+        let req = format!(
+            "POST /api/mcp HTTP/1.1\r\nHost: 127.0.0.1:3018\r\nContent-Type: application/json\r\n{auth_hdr}Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let (status, _, resp_body) =
+            send_http(admin, "127.0.0.1:3018", &req).await;
+        let json = serde_json::from_str::<Value>(&resp_body)
+            .unwrap_or_else(|_| json!({ "raw": resp_body }));
+        (status, json)
+    }
+
+    async fn tool_call(
+        admin: &AdminServe,
+        auth: &str,
+        tool_name: &str,
+        arguments: Value,
+    ) -> Value {
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": tool_name,
+                "arguments": arguments,
+            }
+        });
+        let (status, resp) =
+            mcp_call(admin, Some(auth), &payload.to_string()).await;
+        assert_eq!(200, status, "{resp}");
+        resp
+    }
+
+    fn parse_tool_json(resp: &Value) -> Value {
+        assert_eq!(None, resp.get("error"), "unexpected jsonrpc error: {resp}");
+        let result = &resp["result"];
+        assert_eq!(
+            false,
+            result
+                .get("isError")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            "unexpected tool error: {resp}"
+        );
+        let text = result["content"][0]["text"].as_str().unwrap();
+        serde_json::from_str(text).unwrap()
+    }
+
+    const SAMPLE_TOML: &str = r#"
+[basic]
+name = "pingap-mcp-test"
+threads = 2
+webhook_secret = "wh-mcp-secret"
+
+[upstreams.u1]
+addrs = ["127.0.0.1:5000"]
+
+[locations.l1]
+upstream = "u1"
+path = "/api"
+
+[servers.web]
+addr = "127.0.0.1:18080"
+locations = ["l1"]
+
+[plugins.jwt_auth]
+category = "jwt"
+secret = "jwt-mcp-secret"
+header = "Authorization"
+
+[plugins.my_admin]
+category = "admin"
+path = "/admin"
+authorizations = ["YWRtaW46cGFzc3dvcmQ="]
+enable_mcp = true
+"#;
+
+    #[tokio::test]
+    async fn test_mcp_gate_methods_auth_and_protocol() {
+        // 1. Disabled by default -> 404.
+        let (_d0, _f0, disabled_admin, _) = setup_admin(SAMPLE_TOML, "");
+        assert_eq!(false, disabled_admin.enable_mcp);
+        let (status, _, body) = send_http(
+            &disabled_admin,
+            "127.0.0.1:3018",
+            "POST /api/mcp HTTP/1.1\r\nHost: 127.0.0.1:3018\r\nContent-Length: 2\r\n\r\n{}",
+        )
+        .await;
+        assert_eq!(404, status, "{body}");
+
+        // 2. Enabled without credentials -> cross-origin POST refused with 403.
+        let (_d1, _f1, open_admin, _) =
+            setup_admin(SAMPLE_TOML, "enable_mcp = true");
+        let (cross_status, _, _) = send_http(
+            &open_admin,
+            "127.0.0.1:3018",
+            "POST /api/mcp HTTP/1.1\r\nHost: 127.0.0.1:3018\r\nOrigin: https://evil.test\r\nContent-Length: 2\r\n\r\n{}",
+        )
+        .await;
+        assert_eq!(403, cross_status);
+
+        // 3. Enabled with tokens -> auth, method check, parse errors, initialize, ping, notifications.
+        let (_d2, _f2, admin, _) = setup_admin(
+            SAMPLE_TOML,
+            &format!(
+                "enable_mcp = true\ntokens = [\"{}\"]\nreadonly_tokens = [\"{}\"]",
+                token_entry("rw", "tok-rw"),
+                token_entry("ro", "tok-ro"),
+            ),
+        );
+        let rw = "Bearer tok-rw";
+        let ro = "Bearer tok-ro";
+
+        // Unauthenticated -> 401.
+        let (unauth_status, _) = mcp_call(&admin, None, "{}").await;
+        assert_eq!(401, unauth_status);
+
+        // GET /api/mcp -> 405 + Allow: POST.
+        let (get_status, headers, _) = send_http(
+            &admin,
+            "127.0.0.1:3018",
+            "GET /api/mcp HTTP/1.1\r\nHost: 127.0.0.1:3018\r\nAuthorization: Bearer tok-rw\r\n\r\n",
+        )
+        .await;
+        assert_eq!(405, get_status);
+        assert_eq!(
+            true,
+            headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("allow") && v == "POST"),
+            "{headers:?}"
+        );
+
+        // Invalid JSON -> 400 + -32700.
+        let (bad_json_status, bad_json) =
+            mcp_call(&admin, Some(rw), "{not json").await;
+        assert_eq!(400, bad_json_status);
+        assert_eq!(-32700, bad_json["error"]["code"]);
+
+        // Invalid JSON-RPC -> 400 + -32600.
+        let (bad_rpc_status, bad_rpc) = mcp_call(
+            &admin,
+            Some(rw),
+            r#"{"jsonrpc":"1.0","id":1,"method":"ping"}"#,
+        )
+        .await;
+        assert_eq!(400, bad_rpc_status);
+        assert_eq!(-32600, bad_rpc["error"]["code"]);
+
+        // Notification -> 202 empty body.
+        let notif = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+        let (notif_status, _, notif_body) = send_http(
+            &admin,
+            "127.0.0.1:3018",
+            &format!(
+                "POST /api/mcp HTTP/1.1\r\nHost: 127.0.0.1:3018\r\nAuthorization: {rw}\r\nContent-Length: {}\r\n\r\n{notif}",
+                notif.len()
+            ),
+        )
+        .await;
+        assert_eq!(202, notif_status);
+        assert_eq!("", notif_body);
+
+        // Initialize.
+        let (init_status, init) = mcp_call(
+            &admin,
+            Some(ro),
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#,
+        )
+        .await;
+        assert_eq!(200, init_status);
+        assert_eq!(MCP_PROTOCOL_VERSION, init["result"]["protocolVersion"]);
+        assert_eq!("pingap-admin", init["result"]["serverInfo"]["name"]);
+        let instructions = init["result"]["instructions"].as_str().unwrap();
+        assert_eq!(true, instructions.contains("dry_run"));
+        assert_eq!(true, instructions.contains("admin"));
+        assert_eq!(true, instructions.contains("restart"));
+
+        // Ping.
+        let (ping_status, ping) = mcp_call(
+            &admin,
+            Some(ro),
+            r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#,
+        )
+        .await;
+        assert_eq!(200, ping_status);
+        assert_eq!(json!({}), ping["result"]);
+
+        // Unknown method -> -32601.
+        let (unk_status, unk) = mcp_call(
+            &admin,
+            Some(rw),
+            r#"{"jsonrpc":"2.0","id":3,"method":"unknown/method"}"#,
+        )
+        .await;
+        assert_eq!(200, unk_status);
+        assert_eq!(-32601, unk["error"]["code"]);
+
+        // tools/list: RW = 15 (no restart), RO = 9 read-only.
+        let (_, rw_tools) = mcp_call(
+            &admin,
+            Some(rw),
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/list"}"#,
+        )
+        .await;
+        let rw_names: Vec<&str> = rw_tools["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(15, rw_names.len(), "{rw_names:?}");
+        assert_eq!(
+            false,
+            rw_names.iter().any(|n| n.contains("restart")),
+            "{rw_names:?}"
+        );
+
+        let (_, ro_tools) = mcp_call(
+            &admin,
+            Some(ro),
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/list"}"#,
+        )
+        .await;
+        let ro_names: Vec<&str> = ro_tools["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(9, ro_names.len(), "{ro_names:?}");
+        for expected in READ_TOOLS {
+            assert_eq!(true, ro_names.contains(&expected), "{ro_names:?}");
+        }
+        for forbidden in WRITE_TOOLS {
+            assert_eq!(false, ro_names.contains(&forbidden), "{ro_names:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_mcp_resources_and_read_tools() {
+        let (_dir, file, admin, manager) = setup_admin(
+            SAMPLE_TOML,
+            &format!(
+                "enable_mcp = true\ntokens = [\"{}\"]\nreadonly_tokens = [\"{}\"]",
+                token_entry("rw", "tok-rw"),
+                token_entry("ro", "tok-ro"),
+            ),
+        );
+        let cfg = manager
+            .load_all()
+            .await
+            .unwrap()
+            .to_pingap_config(true)
+            .unwrap();
+        manager.set_current_config(cfg.clone());
+        crate::locations::try_init_locations(&cfg.locations).unwrap();
+        crate::server_locations::try_init_server_locations(
+            &cfg.servers,
+            &cfg.locations,
+        )
+        .unwrap();
+
+        // Create history entry for u1.
+        let history_dir = file.parent().unwrap().join("pingap.toml-history");
+        std::fs::create_dir_all(&history_dir).unwrap();
+        std::fs::write(
+            history_dir.join("pingap.toml-100"),
+            SAMPLE_TOML.replace("127.0.0.1:5000", "127.0.0.1:5099"),
+        )
+        .unwrap();
+
+        let rw = "Bearer tok-rw";
+        let ro = "Bearer tok-ro";
+
+        // resources/list & resources/templates/list.
+        let (_, res_list) = mcp_call(
+            &admin,
+            Some(ro),
+            r#"{"jsonrpc":"2.0","id":1,"method":"resources/list"}"#,
+        )
+        .await;
+        let uris: Vec<&str> = res_list["result"]["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["uri"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            vec![
+                "pingap://basic",
+                "pingap://config/full",
+                "pingap://traffic",
+                "pingap://certificates",
+            ],
+            uris
+        );
+        let (_, tpl_list) = mcp_call(
+            &admin,
+            Some(ro),
+            r#"{"jsonrpc":"2.0","id":2,"method":"resources/templates/list"}"#,
+        )
+        .await;
+        assert_eq!(
+            "pingap://schema/{category}",
+            tpl_list["result"]["resourceTemplates"][0]["uriTemplate"]
+        );
+
+        // resources/read: pingap://basic, pingap://config/full (RO masked vs RW raw), pingap://schema/upstream.
+        let (_, basic_res) = mcp_call(
+            &admin,
+            Some(ro),
+            r#"{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"pingap://basic"}}"#,
+        )
+        .await;
+        let basic_json: Value = serde_json::from_str(
+            basic_res["result"]["contents"][0]["text"].as_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(true, basic_json["mcp_enabled"].as_bool().unwrap());
+        assert_eq!(true, basic_json["read_only"].as_bool().unwrap());
+
+        let (_, full_ro) = mcp_call(
+            &admin,
+            Some(ro),
+            r#"{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"pingap://config/full"}}"#,
+        )
+        .await;
+        let ro_toml =
+            full_ro["result"]["contents"][0]["text"].as_str().unwrap();
+        assert_eq!(false, ro_toml.contains("jwt-mcp-secret"), "{ro_toml}");
+        assert_eq!(false, ro_toml.contains("wh-mcp-secret"), "{ro_toml}");
+        assert_eq!(true, ro_toml.contains("crc32:"), "{ro_toml}");
+
+        let (_, full_rw) = mcp_call(
+            &admin,
+            Some(rw),
+            r#"{"jsonrpc":"2.0","id":5,"method":"resources/read","params":{"uri":"pingap://config/full"}}"#,
+        )
+        .await;
+        let rw_toml =
+            full_rw["result"]["contents"][0]["text"].as_str().unwrap();
+        assert_eq!(true, rw_toml.contains("jwt-mcp-secret"), "{rw_toml}");
+
+        let (_, schema_res) = mcp_call(
+            &admin,
+            Some(ro),
+            r#"{"jsonrpc":"2.0","id":6,"method":"resources/read","params":{"uri":"pingap://schema/upstream"}}"#,
+        )
+        .await;
+        let schema_json: Value = serde_json::from_str(
+            schema_res["result"]["contents"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!("upstream", schema_json["category"]);
+        assert_eq!(
+            true,
+            schema_json["keys"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|k| k == "addrs")
+        );
+
+        let (_, schema_plugin) = mcp_call(
+            &admin,
+            Some(ro),
+            r#"{"jsonrpc":"2.0","id":7,"method":"resources/read","params":{"uri":"pingap://schema/plugin"}}"#,
+        )
+        .await;
+        assert_eq!(-32002, schema_plugin["error"]["code"]);
+
+        let (_, traffic_res) = mcp_call(
+            &admin,
+            Some(ro),
+            r#"{"jsonrpc":"2.0","id":8,"method":"resources/read","params":{"uri":"pingap://traffic"}}"#,
+        )
+        .await;
+        assert_eq!(
+            true,
+            traffic_res["result"]["contents"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("requests")
+        );
+
+        let (_, certs_res) = mcp_call(
+            &admin,
+            Some(ro),
+            r#"{"jsonrpc":"2.0","id":9,"method":"resources/read","params":{"uri":"pingap://certificates"}}"#,
+        )
+        .await;
+        assert_eq!(
+            "application/json",
+            certs_res["result"]["contents"][0]["mimeType"]
+        );
+
+        // Read tools: get_basic, get_config (basic & plugin masked for RO), get_traffic, list_certificates.
+        let basic_tool = parse_tool_json(
+            &tool_call(&admin, rw, "get_basic", json!({})).await,
+        );
+        assert_eq!(false, basic_tool["read_only"].as_bool().unwrap());
+        assert_eq!(true, basic_tool["mcp_enabled"].as_bool().unwrap());
+
+        let basic_cfg = parse_tool_json(
+            &tool_call(
+                &admin,
+                ro,
+                "get_config",
+                json!({ "category": "basic" }),
+            )
+            .await,
+        );
+        assert_eq!("pingap-mcp-test", basic_cfg["name"]);
+        assert_eq!(
+            false,
+            basic_cfg.to_string().contains("wh-mcp-secret"),
+            "{basic_cfg}"
+        );
+
+        let plugin_ro = parse_tool_json(
+            &tool_call(
+                &admin,
+                ro,
+                "get_config",
+                json!({ "category": "plugin" }),
+            )
+            .await,
+        );
+        assert_eq!(
+            false,
+            plugin_ro.to_string().contains("jwt-mcp-secret"),
+            "{plugin_ro}"
+        );
+        assert_eq!(
+            true,
+            plugin_ro.to_string().contains("crc32:"),
+            "{plugin_ro}"
+        );
+
+        let traffic = parse_tool_json(
+            &tool_call(&admin, ro, "get_traffic", json!({})).await,
+        );
+        assert_eq!(true, traffic.get("requests").is_some());
+
+        let certs = parse_tool_json(
+            &tool_call(&admin, ro, "list_certificates", json!({})).await,
+        );
+        assert_eq!(true, certs.is_object());
+
+        // get_recent_events.
+        pingap_core::record_recent_event(pingap_core::RecentEvent {
+            kind: pingap_core::RecentEventKind::DryRun,
+            location: Some("l1".to_string()),
+            category: Some("limit".to_string()),
+            message: "mcp event test".to_string(),
+            ..Default::default()
+        });
+        let events = parse_tool_json(
+            &tool_call(
+                &admin,
+                ro,
+                "get_recent_events",
+                json!({ "kind": "dry_run", "limit": 5 }),
+            )
+            .await,
+        );
+        assert_eq!(false, events["events"].as_array().unwrap().is_empty());
+
+        // simulate_route_match (with cookies).
+        let sim = parse_tool_json(
+            &tool_call(
+                &admin,
+                ro,
+                "simulate_route_match",
+                json!({
+                    "server": "web",
+                    "path": "/api/users",
+                    "cookies": "session=1"
+                }),
+            )
+            .await,
+        );
+        assert_eq!("l1", sim["matched"]["name"]);
+
+        // convert_config.
+        let conv = parse_tool_json(
+            &tool_call(
+                &admin,
+                ro,
+                "convert_config",
+                json!({
+                    "format": "nginx",
+                    "content": "server { listen 80; location / { proxy_pass http://127.0.0.1:4000; } }"
+                }),
+            )
+            .await,
+        );
+        assert_eq!(
+            true,
+            conv["toml"].as_str().unwrap().contains("127.0.0.1:4000")
+        );
+
+        // get_config_history.
+        let hist = parse_tool_json(
+            &tool_call(
+                &admin,
+                ro,
+                "get_config_history",
+                json!({ "category": "upstream", "name": "u1" }),
+            )
+            .await,
+        );
+        assert_eq!(1, hist["history"].as_array().unwrap().len());
+
+        // list_snapshots (empty initially, then non-empty after RW edit).
+        let snaps0 = parse_tool_json(
+            &tool_call(&admin, ro, "list_snapshots", json!({})).await,
+        );
+        assert_eq!(0, snaps0["snapshots"].as_array().unwrap().len());
+    }
+
+    #[tokio::test]
+    async fn test_mcp_write_tools_and_safety_prohibitions() {
+        let (_dir, file, admin, manager) = setup_admin(
+            SAMPLE_TOML,
+            &format!(
+                "enable_mcp = true\ntokens = [\"{}\"]\nreadonly_tokens = [\"{}\"]",
+                token_entry("rw", "tok-rw"),
+                token_entry("ro", "tok-ro"),
+            ),
+        );
+        let rw = "Bearer tok-rw";
+        let ro = "Bearer tok-ro";
+
+        // 1. Unknown/prohibited restart_server -> -32602 error.
+        let restart_resp =
+            tool_call(&admin, rw, "restart_server", json!({})).await;
+        assert_eq!(-32602, restart_resp["error"]["code"]);
+
+        // 2. RO calling EVERY write tool -> refused (-32003).
+        for (tool, args) in [
+            ("preview_config_diff", json!({ "data": SAMPLE_TOML })),
+            (
+                "upsert_config",
+                json!({ "category": "upstream", "name": "u2", "config": { "addrs": ["127.0.0.1:5002"] } }),
+            ),
+            (
+                "delete_config",
+                json!({ "category": "upstream", "name": "u1" }),
+            ),
+            (
+                "quick_site",
+                json!({ "name": "s1", "upstreams": ["127.0.0.1:6000"], "addr": "127.0.0.1:18081" }),
+            ),
+            (
+                "apply_plugin_preset",
+                json!({
+                    "plugins": [{ "name": "sec", "config": { "category": "response_headers", "preset": "security" } }],
+                    "locations": ["l1"]
+                }),
+            ),
+            ("restore_snapshot", json!({ "snapshot_id": "missing" })),
+        ] {
+            let resp = tool_call(&admin, ro, tool, args).await;
+            assert_eq!(
+                -32003, resp["error"]["code"],
+                "expected 403 error for RO calling {tool}: {resp}"
+            );
+        }
+
+        // 3. Prohibited admin plugin mutations (RW):
+        // 3a. Creating new category="admin" plugin (mixed case too).
+        for cat in ["admin", "Admin"] {
+            let resp = tool_call(
+                &admin,
+                rw,
+                "upsert_config",
+                json!({
+                    "category": "plugin",
+                    "name": "evil_admin",
+                    "config": { "category": cat, "path": "/evil" }
+                }),
+            )
+            .await;
+            assert_eq!(-32003, resp["error"]["code"], "{resp}");
+        }
+        // 3b. Modifying existing admin plugin (same category, changed category, or dry_run).
+        for (cat_cfg, dry) in [
+            (json!({ "category": "ping", "path": "/ping" }), false),
+            (json!({ "category": "admin", "path": "/changed" }), false),
+            (json!({ "category": "admin", "path": "/changed" }), true),
+        ] {
+            let mod_admin = tool_call(
+                &admin,
+                rw,
+                "upsert_config",
+                json!({
+                    "category": "plugin",
+                    "name": "my_admin",
+                    "config": cat_cfg,
+                    "dry_run": dry,
+                }),
+            )
+            .await;
+            assert_eq!(-32003, mod_admin["error"]["code"], "{mod_admin}");
+        }
+        // 3c. Deleting existing admin plugin (both dry_run and live).
+        for dry in [true, false] {
+            let del_admin = tool_call(
+                &admin,
+                rw,
+                "delete_config",
+                json!({ "category": "plugin", "name": "my_admin", "dry_run": dry }),
+            )
+            .await;
+            assert_eq!(-32003, del_admin["error"]["code"], "{del_admin}");
+        }
+        // 3d. apply_plugin_preset creating/targeting admin plugin.
+        let preset_create_admin = tool_call(
+            &admin,
+            rw,
+            "apply_plugin_preset",
+            json!({
+                "plugins": [{ "name": "new_adm", "config": { "category": "admin", "path": "/adm2" } }],
+                "locations": ["l1"]
+            }),
+        )
+        .await;
+        assert_eq!(
+            -32003, preset_create_admin["error"]["code"],
+            "{preset_create_admin}"
+        );
+        let preset_target_admin = tool_call(
+            &admin,
+            rw,
+            "apply_plugin_preset",
+            json!({
+                "plugin_names": ["my_admin"],
+                "locations": ["l1"]
+            }),
+        )
+        .await;
+        assert_eq!(
+            -32003, preset_target_admin["error"]["code"],
+            "{preset_target_admin}"
+        );
+
+        // 4. preview_config_diff + upsert_config (dry_run + real) + delete_config (dry_run + real).
+        let diff = parse_tool_json(
+            &tool_call(
+                &admin,
+                rw,
+                "preview_config_diff",
+                json!({
+                    "data": SAMPLE_TOML.replace("threads = 2", "threads = 4")
+                }),
+            )
+            .await,
+        );
+        assert_eq!(true, diff["valid"].as_bool().unwrap());
+        assert_eq!(true, diff["restart_required"].as_bool().unwrap());
+
+        let before = std::fs::read_to_string(&file).unwrap();
+        let upsert_dry = parse_tool_json(
+            &tool_call(
+                &admin,
+                rw,
+                "upsert_config",
+                json!({
+                    "category": "upstream",
+                    "name": "u2",
+                    "config": { "addrs": ["127.0.0.1:5002"] },
+                    "dry_run": true
+                }),
+            )
+            .await,
+        );
+        assert_eq!(true, upsert_dry["valid"].as_bool().unwrap());
+        assert_eq!(before, std::fs::read_to_string(&file).unwrap());
+
+        let upsert_live = parse_tool_json(
+            &tool_call(
+                &admin,
+                rw,
+                "upsert_config",
+                json!({
+                    "category": "upstream",
+                    "name": "u2",
+                    "config": { "addrs": ["127.0.0.1:5002"] }
+                }),
+            )
+            .await,
+        );
+        assert_eq!(true, upsert_live["saved"].as_bool().unwrap());
+
+        // Deleting referenced upstream u1 fails validation in dry_run.
+        let del_ref_dry = tool_call(
+            &admin,
+            rw,
+            "delete_config",
+            json!({ "category": "upstream", "name": "u1", "dry_run": true }),
+        )
+        .await;
+        assert_eq!(true, del_ref_dry["result"]["isError"].as_bool().unwrap());
+
+        // Deleting unreferenced u2 dry_run succeeds without removing u2, then real delete removes u2.
+        let del_dry = parse_tool_json(
+            &tool_call(
+                &admin,
+                rw,
+                "delete_config",
+                json!({ "category": "upstream", "name": "u2", "dry_run": true }),
+            )
+            .await,
+        );
+        assert_eq!(true, del_dry["valid"].as_bool().unwrap());
+        assert_eq!(
+            true,
+            manager
+                .load_all()
+                .await
+                .unwrap()
+                .upstreams
+                .unwrap()
+                .contains_key("u2")
+        );
+
+        let del_live = parse_tool_json(
+            &tool_call(
+                &admin,
+                rw,
+                "delete_config",
+                json!({ "category": "upstream", "name": "u2" }),
+            )
+            .await,
+        );
+        assert_eq!(true, del_live["deleted"].as_bool().unwrap());
+
+        // 5. quick_site + apply_plugin_preset + restore_snapshot.
+        let qs = parse_tool_json(
+            &tool_call(
+                &admin,
+                rw,
+                "quick_site",
+                json!({
+                    "name": "mcp_site",
+                    "domains": ["mcp.example.com"],
+                    "upstreams": ["127.0.0.1:7001"],
+                    "addr": "127.0.0.1:18082",
+                    "enable_compression": true
+                }),
+            )
+            .await,
+        );
+        assert_eq!("mcp_site", qs["server"]);
+
+        let preset = parse_tool_json(
+            &tool_call(
+                &admin,
+                rw,
+                "apply_plugin_preset",
+                json!({
+                    "plugins": [{
+                        "name": "mcp_sec_hdr",
+                        "config": { "category": "response_headers", "preset": "security" }
+                    }],
+                    "locations": ["l1"]
+                }),
+            )
+            .await,
+        );
+        assert_eq!(
+            vec![json!("mcp_sec_hdr")],
+            *preset["created_plugins"].as_array().unwrap()
+        );
+
+        // List snapshots: find the earliest before_update snapshot (before u2 was added).
+        let snaps = parse_tool_json(
+            &tool_call(&admin, rw, "list_snapshots", json!({})).await,
+        );
+        let arr = snaps["snapshots"].as_array().unwrap();
+        assert_eq!(false, arr.is_empty());
+        let first_snap_id =
+            arr.last().unwrap()["id"].as_str().unwrap().to_string();
+
+        // Dry run restore_snapshot works and doesn't mutate.
+        let restore_dry = parse_tool_json(
+            &tool_call(
+                &admin,
+                rw,
+                "restore_snapshot",
+                json!({ "snapshot_id": first_snap_id, "dry_run": true }),
+            )
+            .await,
+        );
+        assert_eq!(true, restore_dry["valid"].as_bool().unwrap());
+        assert_eq!(
+            true,
+            manager
+                .load_all()
+                .await
+                .unwrap()
+                .servers
+                .unwrap()
+                .contains_key("mcp_site")
+        );
+
+        // Live restore_snapshot rolls back mcp_site and mcp_sec_hdr while preserving my_admin.
+        let restore_live = parse_tool_json(
+            &tool_call(
+                &admin,
+                rw,
+                "restore_snapshot",
+                json!({ "snapshot_id": first_snap_id }),
+            )
+            .await,
+        );
+        assert_eq!(true, restore_live["restored"].as_bool().unwrap());
+        let restored_toml = manager.load_all().await.unwrap();
+        assert_eq!(
+            false,
+            restored_toml
+                .servers
+                .as_ref()
+                .is_some_and(|s| s.contains_key("mcp_site"))
+        );
+        assert_eq!(
+            true,
+            restored_toml
+                .plugins
+                .as_ref()
+                .is_some_and(|p| p.contains_key("my_admin"))
+        );
+
+        // 6. Prohibited restore_snapshot altering an admin plugin -> -32003.
+        let mut altered_toml = SAMPLE_TOML.replace(
+            "authorizations = [\"YWRtaW46cGFzc3dvcmQ=\"]",
+            "authorizations = [\"YWRtaW46bmV3cGFzcw==\"]",
+        );
+        // Ensure valid TOML with modified admin plugin is captured into a snapshot directly.
+        let altered_parsed =
+            PingapTomlConfig::from_toml(&altered_toml).unwrap();
+        let altered_snap = admin
+            .record_snapshot_from_toml(
+                &altered_parsed,
+                "manual",
+                "altered-admin",
+                false,
+            )
+            .unwrap();
+        let blocked_restore = tool_call(
+            &admin,
+            rw,
+            "restore_snapshot",
+            json!({ "snapshot_id": altered_snap.id }),
+        )
+        .await;
+        assert_eq!(
+            -32003, blocked_restore["error"]["code"],
+            "{blocked_restore}"
+        );
+
+        // Also snapshot missing the admin plugin -> blocked.
+        altered_toml = SAMPLE_TOML
+            .split("[plugins.my_admin]")
+            .next()
+            .unwrap()
+            .to_string();
+        let missing_admin_parsed =
+            PingapTomlConfig::from_toml(&altered_toml).unwrap();
+        let missing_snap = admin
+            .record_snapshot_from_toml(
+                &missing_admin_parsed,
+                "manual",
+                "missing-admin",
+                false,
+            )
+            .unwrap();
+        let blocked_restore2 = tool_call(
+            &admin,
+            rw,
+            "restore_snapshot",
+            json!({ "snapshot_id": missing_snap.id }),
+        )
+        .await;
+        assert_eq!(
+            -32003, blocked_restore2["error"]["code"],
+            "{blocked_restore2}"
+        );
+
+        // Also snapshot adding a new admin plugin -> blocked.
+        let added_admin_toml = format!(
+            "{SAMPLE_TOML}\n[plugins.extra_admin]\ncategory = \"admin\"\npath = \"/extra\"\n"
+        );
+        let added_admin_parsed =
+            PingapTomlConfig::from_toml(&added_admin_toml).unwrap();
+        let added_snap = admin
+            .record_snapshot_from_toml(
+                &added_admin_parsed,
+                "manual",
+                "added-admin",
+                false,
+            )
+            .unwrap();
+        let blocked_restore3 = tool_call(
+            &admin,
+            rw,
+            "restore_snapshot",
+            json!({ "snapshot_id": added_snap.id }),
+        )
+        .await;
+        assert_eq!(
+            -32003, blocked_restore3["error"]["code"],
+            "{blocked_restore3}"
+        );
+    }
+}

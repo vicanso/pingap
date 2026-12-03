@@ -22,7 +22,8 @@ use pingap_plugin::{PluginFactory, get_plugin_factory};
 // `get_hash_key` in particular MUST stay byte-identical to the one plugins use
 // to compute their config key, otherwise hot-reload change detection breaks.
 pub(crate) use pingap_plugin::{
-    get_hash_key, get_int_conf, get_step_conf, get_str_conf, get_str_slice_conf,
+    get_bool_conf, get_hash_key, get_int_conf, get_step_conf, get_str_conf,
+    get_str_slice_conf,
 };
 use pingap_proxy::ServerConf;
 use pingap_util::base64_encode;
@@ -36,6 +37,7 @@ use std::sync::{LazyLock, Once};
 use tracing::{error, info, warn};
 
 mod admin;
+mod admin_mcp;
 mod health;
 mod stats;
 
@@ -133,8 +135,16 @@ pub fn parse_admin_plugin(
     let mut readonly_authorizations = vec![];
     let mut tokens = vec![];
     let mut readonly_tokens = vec![];
+    let mut enable_mcp = false;
     for pair in info.query().unwrap_or_default().split('&') {
         let Some((key, value)) = pair.split_once('=') else {
+            if pair == "enable_mcp" {
+                return Err(Error::Invalid {
+                    category: "admin".to_string(),
+                    message: "enable_mcp: expect true, false, 1, or 0"
+                        .to_string(),
+                });
+            }
             continue;
         };
         // What is percent-encoded is decoded and nothing else is touched,
@@ -161,6 +171,19 @@ pub fn parse_admin_plugin(
             // built.
             "token" => tokens.push(value),
             "readonly_token" => readonly_tokens.push(value),
+            "enable_mcp" => {
+                enable_mcp = match value.trim().to_ascii_lowercase().as_str() {
+                    "true" | "1" => true,
+                    "false" | "0" => false,
+                    _ => {
+                        return Err(Error::Invalid {
+                            category: "admin".to_string(),
+                            message: "enable_mcp: expect true, false, 1, or 0"
+                                .to_string(),
+                        });
+                    },
+                };
+            },
             _ => {},
         }
     }
@@ -172,6 +195,9 @@ pub fn parse_admin_plugin(
     conf.insert("path".to_string(), path.into());
     conf.insert("authorizations".to_string(), vec![authorization].into());
     conf.insert("max_age".to_string(), max_age.into());
+    if enable_mcp {
+        conf.insert("enable_mcp".to_string(), true.into());
+    }
     for (key, values) in [
         ("readonly_authorizations", readonly_authorizations),
         ("tokens", tokens),
@@ -996,6 +1022,44 @@ mod tests {
                 "Plugin admin invalid, message: expect user:password@addr, or the base64 of user:password in place of the user",
                 parse_admin_plugin(addr).unwrap_err().to_string(),
                 "{addr}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_admin_plugin_enable_mcp() {
+        let (_, _, conf) = parse_admin_plugin("a:b@127.0.0.1:3018").unwrap();
+        assert_eq!(false, conf.contains_key("enable_mcp"));
+        assert_eq!(false, get_bool_conf(&conf, "enable_mcp"));
+
+        for query in ["enable_mcp=true", "enable_mcp=1"] {
+            let (_, _, conf) =
+                parse_admin_plugin(&format!("a:b@127.0.0.1:3018?{query}"))
+                    .unwrap();
+            assert_eq!(
+                Some(&toml::Value::Boolean(true)),
+                conf.get("enable_mcp"),
+                "{query}"
+            );
+            assert_eq!(true, get_bool_conf(&conf, "enable_mcp"), "{query}");
+        }
+
+        for query in ["enable_mcp=false", "enable_mcp=0"] {
+            let (_, _, conf) =
+                parse_admin_plugin(&format!("a:b@127.0.0.1:3018?{query}"))
+                    .unwrap();
+            assert_eq!(false, conf.contains_key("enable_mcp"), "{query}");
+            assert_eq!(false, get_bool_conf(&conf, "enable_mcp"), "{query}");
+        }
+
+        for bad in ["enable_mcp=maybe", "enable_mcp=", "enable_mcp"] {
+            assert_eq!(
+                true,
+                parse_admin_plugin(&format!("a:b@127.0.0.1:3018?{bad}"))
+                    .unwrap_err()
+                    .to_string()
+                    .contains("enable_mcp"),
+                "{bad}"
             );
         }
     }

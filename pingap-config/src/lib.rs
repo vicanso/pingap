@@ -464,6 +464,7 @@ pub use secrets::{
     masked_toml,
 };
 pub use storage::*;
+pub use unknown::known_keys_for_category;
 
 #[cfg(test)]
 mod tests {

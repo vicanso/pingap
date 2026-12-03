@@ -96,6 +96,16 @@ export const PLUGIN_FIELDS: Partial<
       category: ExFormItemCategory.NUMBER,
     },
     {
+      name: "enable_mcp",
+      label: t("adminEnableMcp"),
+      placeholder: "",
+      tips: t("adminEnableMcpTips"),
+      defaultValue: conf.enable_mcp as boolean,
+      span: 3,
+      category: ExFormItemCategory.RADIOS,
+      options: newBooleanOptions(),
+    },
+    {
       name: "authorizations",
       label: t("adminAuthorization"),
       placeholder: t("adminAuthorizationPlaceholder"),

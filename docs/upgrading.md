@@ -142,6 +142,14 @@ What is on `main` and in no release yet.
   `/api/configs*`, `/api/config-history*`, and `/api/configs/snapshots`.
   Writable accounts continue to receive raw values. See
   [admin](../pingap-plugin/docs/admin.md).
+- **Opt-in Admin MCP Server (`POST <path>/api/mcp`).** Disabled by default
+  (`enable_mcp = false`, returning `404`); enable with `enable_mcp = true` or
+  `--admin ...?enable_mcp=true` to expose a stateless MCP Streamable HTTP
+  (`2025-03-26`) endpoint with 9 read-only tools, 6 write-scoped tools, and
+  read-only resources/schema templates. Read-only credentials only see the 9
+  read-only tools and receive `crc32:` masked secrets; MCP never exposes server
+  restarts and refuses creating, modifying, or deleting `admin` plugins. See
+  [admin](../pingap-plugin/docs/admin.md#mcp-server).
 
 ### For users of the crates
 

@@ -38,6 +38,7 @@ interface Basic {
   // Why this process cannot be restarted from the page, where it cannot:
   // "container", "foreground" or "platform". Empty where it can.
   restart_unsupported: string;
+  mcp_enabled?: boolean;
   upstream_healthy_status: Record<string, UpstreamHealthyStatus>;
   // The run before this one, where it did not end cleanly: it crashed,
   // panicked or was killed, and was started again.

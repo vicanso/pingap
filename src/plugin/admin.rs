@@ -12,7 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{get_hash_key, get_int_conf, get_str_conf, get_str_slice_conf};
+use super::{
+    get_bool_conf, get_hash_key, get_int_conf, get_str_conf, get_str_slice_conf,
+};
 use crate::certificates::new_certificate_provider;
 use crate::config_manager::get_config_manager;
 use crate::locations::new_location_provider;
@@ -193,10 +195,11 @@ pub struct AdminServe {
     /// `readonly_tokens`.
     tokens: Vec<ApiToken>,
     pub plugin_step: PluginStep,
-    manager: Arc<ConfigManager>,
+    pub(super) manager: Arc<ConfigManager>,
     max_age: Duration,
     hash_value: String,
     ip_fail_limit: TtlLruLimit,
+    pub(super) enable_mcp: bool,
 }
 
 /// A token of the API, as the configuration keeps it: by a name to tell
@@ -211,12 +214,12 @@ struct ApiToken {
 
 /// Who a request to the API comes from.
 #[derive(Debug, Clone, PartialEq)]
-struct Identity {
+pub(super) struct Identity {
     /// The user of an account, `token:<name>` for a token, and
     /// `anonymous` on an admin that has no credentials at all.
-    name: String,
+    pub(super) name: String,
     /// May look and not change.
-    read_only: bool,
+    pub(super) read_only: bool,
 }
 
 /// `user:password` in base64, as `authorizations` has its entries.
@@ -335,6 +338,7 @@ struct BasicInfo {
     /// `container`, `foreground` or `platform`, for the page to say
     /// instead of offering it. Nothing where it can.
     restart_unsupported: String,
+    mcp_enabled: bool,
     git_hash: String,
     now: u64,
     /// The run before this one, where it did not end cleanly: it crashed,
@@ -415,6 +419,8 @@ impl TryFrom<&PluginConf> for AdminServe {
             path = path.substring(0, path.len() - 1).to_string();
         }
 
+        let enable_mcp = get_bool_conf(value, "enable_mcp");
+
         let params = AdminServe {
             hash_value,
             max_age,
@@ -432,6 +438,7 @@ impl TryFrom<&PluginConf> for AdminServe {
             authorizations,
             readonly_authorizations,
             tokens,
+            enable_mcp,
         };
 
         Ok(params)
@@ -455,7 +462,9 @@ struct AesResp {
 /// was read into memory for as long as it kept coming.
 const MAX_BODY_SIZE: usize = 8 * 1024 * 1024;
 
-async fn get_request_body(session: &mut Session) -> pingora::Result<BytesMut> {
+pub(super) async fn get_request_body(
+    session: &mut Session,
+) -> pingora::Result<BytesMut> {
     let too_large = || {
         pingap_core::new_internal_error(
             413,
@@ -631,14 +640,14 @@ const MAX_SNAPSHOT_MANAGERS: usize = 64;
 static SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
-struct ConfigSnapshotItem {
-    id: String,
-    created_at: u64,
-    source: String,
-    remark: String,
-    hash: String,
-    lines: usize,
-    toml: String,
+pub(super) struct ConfigSnapshotItem {
+    pub(super) id: String,
+    pub(super) created_at: u64,
+    pub(super) source: String,
+    pub(super) remark: String,
+    pub(super) hash: String,
+    pub(super) lines: usize,
+    pub(super) toml: String,
 }
 
 struct SnapshotBucket {
@@ -924,7 +933,7 @@ impl AdminServe {
         })?;
         Ok(config)
     }
-    fn record_snapshot_from_toml(
+    pub(super) fn record_snapshot_from_toml(
         &self,
         stored: &PingapTomlConfig,
         source: &str,
@@ -974,7 +983,7 @@ impl AdminServe {
         self.record_snapshot_from_toml(&stored, source, remark, dedup_auto)
     }
 
-    fn list_config_snapshots(
+    pub(super) fn list_config_snapshots(
         &self,
         read_only: bool,
     ) -> Vec<ConfigSnapshotItem> {
@@ -1002,6 +1011,19 @@ impl AdminServe {
             .collect()
     }
 
+    pub(super) fn get_snapshot_by_id(
+        &self,
+        id: &str,
+    ) -> Option<ConfigSnapshotItem> {
+        let manager_key = Arc::as_ptr(&self.manager) as usize;
+        let guard = CONFIG_SNAPSHOTS.read();
+        let bucket = guard.get(&manager_key)?;
+        if bucket.owner.strong_count() == 0 {
+            return None;
+        }
+        bucket.items.iter().find(|item| item.id == id).cloned()
+    }
+
     async fn create_snapshot(
         &self,
         session: &mut Session,
@@ -1026,7 +1048,7 @@ impl AdminServe {
         HttpResponse::try_from_json(&item)
     }
 
-    async fn get_config(
+    pub(super) async fn get_config(
         &self,
         category: &str,
         read_only: bool,
@@ -1086,13 +1108,38 @@ impl AdminServe {
         Ok(resp)
     }
 
-    async fn remove_config(
+    async fn preview_delete_diff(
+        &self,
+        category: &Category,
+        name: &str,
+    ) -> pingora::Result<HttpResponse> {
+        let stored = self.manager.load_all().await.map_err(|e| {
+            error!(target: LOG_TARGET, error = e.to_string(), "load config fail");
+            pingap_core::new_internal_error(400, e)
+        })?;
+        check_delete_references(&stored, category, name)?;
+        let mut candidate = stored.clone();
+        candidate.delete(category, name);
+        self.preview_config_diff(stored, candidate).await
+    }
+
+    pub(super) async fn remove_config_with_dry_run(
         &self,
         category: &str,
         name: &str,
+        dry_run: bool,
     ) -> pingora::Result<HttpResponse> {
         let category = Category::from_str(category)
             .map_err(|e| pingap_core::new_internal_error(400, e))?;
+        if name.contains('/') || name.contains('\\') || name.contains('\0') {
+            return Err(pingap_core::new_internal_error(
+                400,
+                format!("invalid config name: {name:?}"),
+            ));
+        }
+        if dry_run {
+            return self.preview_delete_diff(&category, name).await;
+        }
         let basic = category == Category::Basic;
         let cat_section = format_category(&category).to_string();
         let pre_snapshot = self.manager.load_all().await.ok();
@@ -1265,26 +1312,25 @@ impl AdminServe {
         })
     }
 
-    async fn update_config(
+    pub(super) async fn update_config_from_bytes(
         &self,
-        session: &mut Session,
         category: &str,
         name: &str,
+        buf: &[u8],
+        dry_run: bool,
     ) -> pingora::Result<HttpResponse> {
-        if name.is_empty() {
+        if name.is_empty() && !matches!(category, CATEGORY_BASIC | "pingap") {
             return Err(pingap_core::new_internal_error(
                 400,
                 "name is empty".to_string(),
             ));
         }
-        let dry_run = is_dry_run_query(session.req_header().uri.query());
-        let buf = get_request_body(session).await?;
 
         let preview = match category {
             CATEGORY_UPSTREAM => {
                 self.handle_update_config::<UpstreamConf>(
                     name,
-                    &buf,
+                    buf,
                     Category::Upstream,
                     dry_run,
                 )
@@ -1293,7 +1339,7 @@ impl AdminServe {
             CATEGORY_LOCATION => {
                 self.handle_update_config::<LocationConf>(
                     name,
-                    &buf,
+                    buf,
                     Category::Location,
                     dry_run,
                 )
@@ -1302,7 +1348,7 @@ impl AdminServe {
             CATEGORY_SERVER => {
                 self.handle_update_config::<ServerConf>(
                     name,
-                    &buf,
+                    buf,
                     Category::Server,
                     dry_run,
                 )
@@ -1311,7 +1357,7 @@ impl AdminServe {
             CATEGORY_STREAM => {
                 self.handle_update_config::<StreamConf>(
                     name,
-                    &buf,
+                    buf,
                     Category::Stream,
                     dry_run,
                 )
@@ -1320,7 +1366,7 @@ impl AdminServe {
             CATEGORY_PLUGIN => {
                 self.handle_update_config::<PluginConf>(
                     name,
-                    &buf,
+                    buf,
                     Category::Plugin,
                     dry_run,
                 )
@@ -1329,7 +1375,7 @@ impl AdminServe {
             CATEGORY_CERTIFICATE => {
                 self.handle_update_config::<CertificateConf>(
                     name,
-                    &buf,
+                    buf,
                     Category::Certificate,
                     dry_run,
                 )
@@ -1338,7 +1384,7 @@ impl AdminServe {
             CATEGORY_STORAGE => {
                 self.handle_update_config::<StorageConf>(
                     name,
-                    &buf,
+                    buf,
                     Category::Storage,
                     dry_run,
                 )
@@ -1349,7 +1395,7 @@ impl AdminServe {
                 let preview = self
                     .handle_update_config::<BasicConf>(
                         "",
-                        &buf,
+                        buf,
                         Category::Basic,
                         dry_run,
                     )
@@ -1377,31 +1423,47 @@ impl AdminServe {
 
         Ok(preview.unwrap_or_else(HttpResponse::no_content))
     }
-    async fn import_config(
+
+    async fn update_config(
         &self,
         session: &mut Session,
-        force_diff: bool,
+        category: &str,
+        name: &str,
     ) -> pingora::Result<HttpResponse> {
-        let query = session.req_header().uri.query().map(str::to_string);
-        let dry_run = force_diff || is_dry_run_query(query.as_deref());
-        let format_hint =
-            query_param(query.as_deref(), "format").map(|v| v.into_owned());
-        let content_type = pingap_core::get_req_header_value(
-            session.req_header(),
-            "content-type",
-        )
-        .map(str::to_string);
+        if name.is_empty() {
+            return Err(pingap_core::new_internal_error(
+                400,
+                "name is empty".to_string(),
+            ));
+        }
+        let dry_run = is_dry_run_query(session.req_header().uri.query());
         let buf = get_request_body(session).await?;
+        self.update_config_from_bytes(category, name, &buf, dry_run)
+            .await
+    }
+
+    pub(super) async fn import_config_from_toml(
+        &self,
+        raw_toml: &str,
+        dry_run: bool,
+    ) -> pingora::Result<HttpResponse> {
+        self.import_config_from_bytes(raw_toml.as_bytes(), None, None, dry_run)
+            .await
+    }
+
+    async fn import_config_from_bytes(
+        &self,
+        buf: &[u8],
+        format_hint: Option<&str>,
+        content_type: Option<&str>,
+        dry_run: bool,
+    ) -> pingora::Result<HttpResponse> {
         let refuse = |message: String| {
             error!(target: LOG_TARGET, error = message, "import config fail");
             pingap_core::new_internal_error(400, message)
         };
-        let table = parse_import_table(
-            &buf,
-            format_hint.as_deref(),
-            content_type.as_deref(),
-        )
-        .map_err(refuse)?;
+        let table = parse_import_table(buf, format_hint, content_type)
+            .map_err(refuse)?;
         // An import replaces what is stored. One with nothing in it, or
         // with its sections under names pingap does not read
         // (`[upstream.x]` for `[upstreams.x]`), reads as an empty
@@ -1454,11 +1516,35 @@ impl AdminServe {
 
         Ok(HttpResponse::no_content())
     }
-    async fn create_quick_site(
+
+    async fn import_config(
         &self,
         session: &mut Session,
+        force_diff: bool,
     ) -> pingora::Result<HttpResponse> {
+        let query = session.req_header().uri.query().map(str::to_string);
+        let dry_run = force_diff || is_dry_run_query(query.as_deref());
+        let format_hint =
+            query_param(query.as_deref(), "format").map(|v| v.into_owned());
+        let content_type = pingap_core::get_req_header_value(
+            session.req_header(),
+            "content-type",
+        )
+        .map(str::to_string);
         let buf = get_request_body(session).await?;
+        self.import_config_from_bytes(
+            &buf,
+            format_hint.as_deref(),
+            content_type.as_deref(),
+            dry_run,
+        )
+        .await
+    }
+
+    pub(super) async fn create_quick_site_from_bytes(
+        &self,
+        buf: &[u8],
+    ) -> pingora::Result<HttpResponse> {
         let refuse = |message: String| {
             error!(
                 target: LOG_TARGET,
@@ -1468,7 +1554,7 @@ impl AdminServe {
             pingap_core::new_internal_error(400, message)
         };
         let req: QuickSiteRequest =
-            serde_json::from_slice(&buf).map_err(|e| refuse(e.to_string()))?;
+            serde_json::from_slice(buf).map_err(|e| refuse(e.to_string()))?;
         let mut config = self
             .manager
             .load_all()
@@ -1504,11 +1590,19 @@ impl AdminServe {
         HttpResponse::try_from_json_status(&resp, StatusCode::CREATED)
             .map_err(|e| pingap_core::new_internal_error(500, e))
     }
-    async fn apply_plugin_preset(
+
+    async fn create_quick_site(
         &self,
         session: &mut Session,
     ) -> pingora::Result<HttpResponse> {
         let buf = get_request_body(session).await?;
+        self.create_quick_site_from_bytes(&buf).await
+    }
+
+    pub(super) async fn apply_plugin_preset_from_bytes(
+        &self,
+        buf: &[u8],
+    ) -> pingora::Result<HttpResponse> {
         let refuse = |message: String| {
             error!(
                 target: LOG_TARGET,
@@ -1518,7 +1612,7 @@ impl AdminServe {
             pingap_core::new_internal_error(400, message)
         };
         let req: ApplyPluginPresetRequest =
-            serde_json::from_slice(&buf).map_err(|e| refuse(e.to_string()))?;
+            serde_json::from_slice(buf).map_err(|e| refuse(e.to_string()))?;
         let mut config = self
             .manager
             .load_all()
@@ -1553,22 +1647,207 @@ impl AdminServe {
         HttpResponse::try_from_json_status(&resp, StatusCode::OK)
             .map_err(|e| pingap_core::new_internal_error(500, e))
     }
+
+    async fn apply_plugin_preset(
+        &self,
+        session: &mut Session,
+    ) -> pingora::Result<HttpResponse> {
+        let buf = get_request_body(session).await?;
+        self.apply_plugin_preset_from_bytes(&buf).await
+    }
+
+    pub(super) async fn basic_info_json(
+        &self,
+        read_only: bool,
+    ) -> pingora::Result<serde_json::Value> {
+        let (current_config, config_hash) =
+            match self.manager.current_config_hash() {
+                Some(hash) => {
+                    (self.manager.get_current_config(), hash.as_ref().clone())
+                },
+                None => {
+                    let stored = Arc::new(self.load_config(true).await?);
+                    let hash = self
+                        .manager
+                        .get_current_config()
+                        .hash()
+                        .unwrap_or_default();
+                    (stored, hash)
+                },
+            };
+        let info = get_process_system_info();
+        let (processing, accepted) = get_processing_accepted();
+
+        let mut basic_info = BasicInfo {
+            start_time: get_start_time(),
+            version: pingap_util::get_pkg_version().to_string(),
+            rustc_version: pingap_util::get_rustc_version().to_string(),
+            config_hash,
+            user: current_config.basic.user.clone().unwrap_or_default(),
+            group: current_config.basic.group.clone().unwrap_or_default(),
+            pid: info.pid.to_string(),
+            threads: info.threads,
+            accepted,
+            processing,
+            kernel: info.kernel,
+            memory_mb: info.memory_mb,
+            memory: info.memory,
+            arch: info.arch,
+            cpus: info.cpus,
+            physical_cpus: info.physical_cpus,
+            total_memory: info.total_memory,
+            used_memory: info.used_memory,
+            features: vec![],
+            fd_count: info.fd_count,
+            tcp_count: info.tcp_count,
+            tcp6_count: info.tcp6_count,
+            supported_plugins: super::plugin_factory().supported_plugins(),
+            upstream_healthy_status: new_upstream_provider().healthy_status(),
+            support_history: self.manager.support_history(),
+            read_only,
+            restart_unsupported: no_restart()
+                .map(|obstacle| obstacle.code().to_string())
+                .unwrap_or_default(),
+            mcp_enabled: self.enable_mcp,
+            git_hash: crate::git_hash().to_string(),
+            now: pingap_core::now_sec(),
+            abnormal_exit: abnormal_exit(),
+        };
+        basic_info.features.push("default".to_string());
+        basic_info
+            .features
+            .push(pingap_certificate::TLS_BACKEND.to_string());
+
+        cfg_if::cfg_if! {
+            if #[cfg(feature = "tracing")] {
+                basic_info.features.push("tracing".to_string());
+            }
+        }
+        cfg_if::cfg_if! {
+            if #[cfg(feature = "full")] {
+                basic_info.features.push("full".to_string());
+            }
+        }
+        cfg_if::cfg_if! {
+            if #[cfg(feature = "pyro")] {
+                basic_info.features.push("pyroscope".to_string());
+            }
+        }
+
+        serde_json::to_value(&basic_info)
+            .map_err(|e| pingap_core::new_internal_error(500, e))
+    }
+
+    pub(super) async fn config_history_json(
+        &self,
+        category: &str,
+        name: &str,
+        read_only: bool,
+    ) -> pingora::Result<serde_json::Value> {
+        let category = Category::from_str(category).map_err(|e| {
+            error!(target: LOG_TARGET, error = e.to_string(), "get config category fail");
+            pingap_core::new_internal_error(400, e)
+        })?;
+        let arr = self
+            .manager
+            .history(category.clone(), name)
+            .await
+            .map_err(|e| {
+                error!(target: LOG_TARGET, error = e.to_string(), "get config history fail");
+                pingap_core::new_internal_error(400, e)
+            })?
+            .unwrap_or_default();
+
+        let key = format_category(&category);
+        let entry_of = |text: &str| -> Option<toml::Value> {
+            let data: toml::Table = toml::from_str(text).ok()?;
+            let data = data.get(key)?;
+            if name.is_empty() {
+                Some(data.clone())
+            } else {
+                data.get(name).cloned()
+            }
+        };
+        let current_referenced = if read_only {
+            self.manager.get_current_config().referenced.clone()
+        } else {
+            HashSet::new()
+        };
+        let mut last = self
+            .manager
+            .fetch_raw(category.clone(), name)
+            .await
+            .ok()
+            .and_then(|text| entry_of(&text));
+        let mut history = vec![];
+        for item in arr {
+            let Some(data) = entry_of(&item.data) else {
+                continue;
+            };
+            if last.as_ref() == Some(&data) {
+                continue;
+            }
+            let out_data = if read_only {
+                pingap_config::mask_category_toml_value(
+                    category.clone(),
+                    &data,
+                    &current_referenced,
+                )
+            } else {
+                data.clone()
+            };
+            history.push(json!({
+                "created_at": item.created_at,
+                "data": out_data,
+            }));
+            if history.len() >= MAX_HISTORY_VERSIONS {
+                break;
+            }
+            last = Some(data);
+        }
+        Ok(json!({
+            "history": history,
+        }))
+    }
+}
+
+fn check_delete_references(
+    stored: &PingapTomlConfig,
+    category: &Category,
+    name: &str,
+) -> pingora::Result<()> {
+    if *category == Category::Storage
+        && let Some((kind, by)) = stored.including(name)
+    {
+        return Err(pingap_core::new_internal_error(
+            400,
+            format!("storage({name}) is in used by {kind}({by})"),
+        ));
+    }
+    let cat_name = category.to_string();
+    for replace_include in [true, false] {
+        if let Ok(cfg) = stored.to_pingap_config(replace_include) {
+            cfg.check_removable(&cat_name, name)
+                .map_err(|e| pingap_core::new_internal_error(400, e))?;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
-struct PresetPluginDef {
-    name: String,
-    config: toml::map::Map<String, toml::Value>,
+pub(super) struct PresetPluginDef {
+    pub(super) name: String,
+    pub(super) config: toml::map::Map<String, toml::Value>,
 }
 
 #[derive(Debug, Deserialize)]
-struct ApplyPluginPresetRequest {
+pub(super) struct ApplyPluginPresetRequest {
     save_preset_name: Option<String>,
     save_preset_description: Option<String>,
     #[serde(default)]
-    plugins: Vec<PresetPluginDef>,
+    pub(super) plugins: Vec<PresetPluginDef>,
     #[serde(default)]
-    plugin_names: Vec<String>,
+    pub(super) plugin_names: Vec<String>,
     #[serde(default)]
     locations: Vec<String>,
     position: Option<String>,
@@ -1595,8 +1874,8 @@ struct SavedPluginPreset {
 }
 
 #[derive(Debug, Deserialize)]
-struct QuickSiteRequest {
-    name: String,
+pub(super) struct QuickSiteRequest {
+    pub(super) name: String,
     #[serde(default)]
     domains: Vec<String>,
     #[serde(default)]
@@ -1608,8 +1887,8 @@ struct QuickSiteRequest {
     tls_cert: Option<String>,
     tls_key: Option<String>,
     enable_reverse_proxy_headers: Option<bool>,
-    enable_compression: Option<bool>,
-    enable_security_headers: Option<bool>,
+    pub(super) enable_compression: Option<bool>,
+    pub(super) enable_security_headers: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -2312,7 +2591,7 @@ fn toml_to_running_config(
     }
 }
 
-fn config_error_response(err: &pingora::Error) -> HttpResponse {
+pub(super) fn config_error_response(err: &pingora::Error) -> HttpResponse {
     let status = match err.etype() {
         pingora::ErrorType::HTTPStatus(code) => StatusCode::from_u16(*code)
             .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
@@ -2359,7 +2638,31 @@ fn get_method_path(session: &Session) -> (Method, String) {
     (method, path.to_string())
 }
 
-async fn handle_request_admin(
+async fn handle_mcp_route(
+    plugin: &AdminServe,
+    session: &mut Session,
+    identity: &Identity,
+    ip: &str,
+    method: &Method,
+) -> pingora::Result<HttpResponse> {
+    if !plugin.enable_mcp {
+        return Ok(HttpResponse::not_found("MCP endpoint is not enabled"));
+    }
+    if *method != Method::POST {
+        return Ok(HttpResponse {
+            status: StatusCode::METHOD_NOT_ALLOWED,
+            headers: Some(vec![(
+                header::ALLOW,
+                HeaderValue::from_static("POST"),
+            )]),
+            body: Bytes::from_static(b"Method Not Allowed"),
+            ..Default::default()
+        });
+    }
+    super::admin_mcp::handle_mcp_request(plugin, session, identity, ip).await
+}
+
+pub(super) async fn handle_request_admin(
     plugin: &AdminServe,
     session: &mut Session,
     ctx: &mut Ctx,
@@ -2481,6 +2784,11 @@ async fn handle_request_admin(
             ..Default::default()
         }));
     }
+    if path == "/mcp" {
+        let resp =
+            handle_mcp_route(plugin, session, &identity, ip, &method).await?;
+        return Ok(Some(resp));
+    }
     let params: Vec<String> = path
         .split('/')
         .map(|item| decode(item).unwrap_or_default().to_string())
@@ -2518,17 +2826,15 @@ async fn handle_request_admin(
                         "Url is invalid(no name)",
                     ))
                 } else {
-                    plugin.remove_config(category, &params[3]).await
+                    plugin
+                        .remove_config_with_dry_run(category, &params[3], false)
+                        .await
                 }
             },
             _ => plugin.get_config(category, identity.read_only).await,
         }
         .unwrap_or_else(|err| config_error_response(&err))
     } else if path.starts_with("/config-history") {
-        let category = Category::from_str(category).map_err(|e| {
-            error!(target: LOG_TARGET, error = e.to_string(), "get config category fail");
-            pingap_core::new_internal_error(400, e)
-        })?;
         // The name segment is optional in the url but not in the code below,
         // so reject a short url instead of indexing past the end of `params`.
         let Some(name) = params.get(3).cloned() else {
@@ -2537,151 +2843,13 @@ async fn handle_request_admin(
                 "Url is invalid(no name)",
             ));
         };
-        let arr = plugin.manager.history(category.clone(), &name).await.map_err(|e| {
-            error!(target: LOG_TARGET, error = e.to_string(), "get config history fail");
-            pingap_core::new_internal_error(400, e)
-        })?.unwrap_or_default();
-
-        let key = format_category(&category);
-        // The entry in a document: its own file, the file of its
-        // category, or the one of the whole configuration.
-        let entry_of = |text: &str| -> Option<toml::Value> {
-            let data: toml::Table = toml::from_str(text).ok()?;
-            let data = data.get(key)?;
-            if name.is_empty() {
-                Some(data.clone())
-            } else {
-                data.get(&name).cloned()
-            }
-        };
-        // The versions of the entry, the newest first, each with the time
-        // it was replaced at. A version is kept for every save of the
-        // file, and where that file is more than this entry most of them
-        // are changes to something else: what is the same as the version
-        // after it - or as the entry is now - is nothing to go back to.
-        let current_referenced = if identity.read_only {
-            plugin.manager.get_current_config().referenced.clone()
-        } else {
-            HashSet::new()
-        };
-        let mut last = plugin
-            .manager
-            .fetch_raw(category.clone(), &name)
-            .await
-            .ok()
-            .and_then(|text| entry_of(&text));
-        let mut history = vec![];
-        for item in arr {
-            let Some(data) = entry_of(&item.data) else {
-                continue;
-            };
-            if last.as_ref() == Some(&data) {
-                continue;
-            }
-            let out_data = if identity.read_only {
-                pingap_config::mask_category_toml_value(
-                    category.clone(),
-                    &data,
-                    &current_referenced,
-                )
-            } else {
-                data.clone()
-            };
-            history.push(json!({
-                "created_at": item.created_at,
-                "data": out_data,
-            }));
-            if history.len() >= MAX_HISTORY_VERSIONS {
-                break;
-            }
-            last = Some(data);
-        }
-        HttpResponse::try_from_json(&json!({
-            "history": history,
-        }))
-        .unwrap_or(HttpResponse::unknown_error("Json serde fail"))
+        let val = plugin
+            .config_history_json(category, &name, identity.read_only)
+            .await?;
+        HttpResponse::try_from_json(&val)
+            .unwrap_or(HttpResponse::unknown_error("Json serde fail"))
     } else if path == "/basic" {
-        // What is running, where something is. The page asks every five
-        // seconds, and each time the storage was read, parsed and its
-        // includes expanded for two fields, and every entry of the running
-        // configuration written out for a hash of it. A control panel node
-        // runs nothing: there the two fields are the stored ones.
-        let (current_config, config_hash) =
-            match plugin.manager.current_config_hash() {
-                Some(hash) => {
-                    (plugin.manager.get_current_config(), hash.as_ref().clone())
-                },
-                None => {
-                    let stored = Arc::new(plugin.load_config(true).await?);
-                    let hash = plugin
-                        .manager
-                        .get_current_config()
-                        .hash()
-                        .unwrap_or_default();
-                    (stored, hash)
-                },
-            };
-        let info = get_process_system_info();
-
-        let (processing, accepted) = get_processing_accepted();
-
-        let mut basic_info = BasicInfo {
-            start_time: get_start_time(),
-            version: pingap_util::get_pkg_version().to_string(),
-            rustc_version: pingap_util::get_rustc_version().to_string(),
-            config_hash,
-            user: current_config.basic.user.clone().unwrap_or_default(),
-            group: current_config.basic.group.clone().unwrap_or_default(),
-            pid: info.pid.to_string(),
-            threads: info.threads,
-            accepted,
-            processing,
-            kernel: info.kernel,
-            memory_mb: info.memory_mb,
-            memory: info.memory,
-            arch: info.arch,
-            cpus: info.cpus,
-            physical_cpus: info.physical_cpus,
-            total_memory: info.total_memory,
-            used_memory: info.used_memory,
-            features: vec![],
-            fd_count: info.fd_count,
-            tcp_count: info.tcp_count,
-            tcp6_count: info.tcp6_count,
-            supported_plugins: super::plugin_factory().supported_plugins(),
-            upstream_healthy_status: new_upstream_provider().healthy_status(),
-            support_history: plugin.manager.support_history(),
-            read_only: identity.read_only,
-            restart_unsupported: no_restart()
-                .map(|obstacle| obstacle.code().to_string())
-                .unwrap_or_default(),
-            git_hash: crate::git_hash().to_string(),
-            now: pingap_core::now_sec(),
-            abnormal_exit: abnormal_exit(),
-        };
-        basic_info.features.push("default".to_string());
-        // TLS backend name (`openssl` or `rustls`) so the admin UI can disable
-        // settings the active binary cannot honour and show it on the home page.
-        basic_info
-            .features
-            .push(pingap_certificate::TLS_BACKEND.to_string());
-
-        cfg_if::cfg_if! {
-            if #[cfg(feature = "tracing")] {
-                basic_info.features.push("tracing".to_string());
-            }
-        }
-        cfg_if::cfg_if! {
-            if #[cfg(feature = "full")] {
-                basic_info.features.push("full".to_string());
-            }
-        }
-        cfg_if::cfg_if! {
-            if #[cfg(feature = "pyro")] {
-                basic_info.features.push("pyroscope".to_string());
-            }
-        }
-
+        let basic_info = plugin.basic_info_json(identity.read_only).await?;
         HttpResponse::try_from_json(&basic_info)
             .unwrap_or(HttpResponse::unknown_error("Json serde fail"))
     } else if path == "/traffic" {
@@ -2709,8 +2877,7 @@ async fn handle_request_admin(
         HttpResponse::try_from_json(&AesResp { value })
             .unwrap_or(HttpResponse::unknown_error("Json serde fail"))
     } else if path == "/certificates" {
-        let certificates = new_certificate_provider().list();
-        HttpResponse::try_from_json(&certificate_infos(&certificates))
+        HttpResponse::try_from_json(&certificates_json())
             .unwrap_or(HttpResponse::unknown_error("Json serde fail"))
     } else if path == "/debug/route-match" && method == Method::POST {
         plugin
@@ -2740,6 +2907,7 @@ struct RouteMatchRequest {
     host: Option<String>,
     path: String,
     query: Option<String>,
+    #[serde(alias = "cookies")]
     cookie: Option<String>,
     headers: Option<HashMap<String, String>>,
 }
@@ -2983,12 +3151,11 @@ impl AdminServe {
         self.load_config(true).await
     }
 
-    async fn simulate_route_match(
+    pub(super) async fn simulate_route_match_from_bytes(
         &self,
-        session: &mut Session,
+        buf: &[u8],
     ) -> std::result::Result<HttpResponse, pingora::BError> {
-        let buf = get_request_body(session).await?;
-        let params: RouteMatchRequest = serde_json::from_slice(buf.as_ref())
+        let params: RouteMatchRequest = serde_json::from_slice(buf)
             .map_err(|e| pingap_core::new_internal_error(400, e))?;
         let config = self.active_config_for_debug().await?;
         let server =
@@ -3050,6 +3217,20 @@ impl AdminServe {
         })
         .unwrap_or(HttpResponse::unknown_error("Json serde fail")))
     }
+
+    async fn simulate_route_match(
+        &self,
+        session: &mut Session,
+    ) -> std::result::Result<HttpResponse, pingora::BError> {
+        let buf = get_request_body(session).await?;
+        self.simulate_route_match_from_bytes(&buf).await
+    }
+}
+
+pub(super) fn certificates_json() -> serde_json::Value {
+    let certificates = new_certificate_provider().list();
+    serde_json::to_value(certificate_infos(&certificates))
+        .unwrap_or_else(|_| json!({}))
 }
 
 fn parse_event_kind(
@@ -3090,20 +3271,38 @@ fn parse_events_query(
     Ok((kind, limit))
 }
 
+fn recent_events_json(
+    kind: Option<RecentEventKind>,
+    limit: usize,
+) -> HttpResponse {
+    let events =
+        recent_events(kind, limit.clamp(1, pingap_core::MAX_RECENT_EVENTS));
+    HttpResponse::try_from_json(&json!({ "events": events }))
+        .unwrap_or(HttpResponse::unknown_error("Json serde fail"))
+}
+
+pub(super) fn recent_events_from_params(
+    kind: Option<&str>,
+    limit: Option<usize>,
+) -> std::result::Result<HttpResponse, pingora::BError> {
+    let parsed_kind = match kind {
+        Some(raw) => parse_event_kind(raw)?,
+        None => None,
+    };
+    Ok(recent_events_json(parsed_kind, limit.unwrap_or(100)))
+}
+
 fn recent_events_response(
     session: &Session,
 ) -> std::result::Result<HttpResponse, pingora::BError> {
     let (kind, limit) = parse_events_query(session.req_header().uri.query())?;
-    let events = recent_events(kind, limit);
-    Ok(HttpResponse::try_from_json(&json!({ "events": events }))
-        .unwrap_or(HttpResponse::unknown_error("Json serde fail")))
+    Ok(recent_events_json(kind, limit))
 }
 
-async fn convert_config_response(
-    session: &mut Session,
+pub(super) fn convert_config_from_bytes(
+    buf: &[u8],
 ) -> std::result::Result<HttpResponse, pingora::BError> {
-    let buf = get_request_body(session).await?;
-    let params: ConvertConfigRequest = serde_json::from_slice(buf.as_ref())
+    let params: ConvertConfigRequest = serde_json::from_slice(buf)
         .map_err(|e| pingap_core::new_internal_error(400, e))?;
     let format = params.format.trim().to_ascii_lowercase();
     let converted = match format.as_str() {
@@ -3129,6 +3328,13 @@ async fn convert_config_response(
     .unwrap_or(HttpResponse::unknown_error("Json serde fail")))
 }
 
+async fn convert_config_response(
+    session: &mut Session,
+) -> std::result::Result<HttpResponse, pingora::BError> {
+    let buf = get_request_body(session).await?;
+    convert_config_from_bytes(&buf)
+}
+
 /// Whether a request to the API changes something: an entry of the
 /// configuration, all of it (an import), or the process (a restart).
 /// `/aes` is a `POST` that only computes.
@@ -3139,7 +3345,7 @@ fn is_write_request(method: &Method, route: &str) -> bool {
 
 /// One line for one change through the admin: who, from where, what, and
 /// how it ended. A change that was refused is one too.
-fn audit(
+pub(super) fn audit(
     identity: &Identity,
     ip: &str,
     method: &Method,

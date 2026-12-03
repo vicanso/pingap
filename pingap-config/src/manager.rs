@@ -258,7 +258,7 @@ impl PingapTomlConfig {
     }
     /// The entry that names the storage `name` in its `includes`, as its
     /// kind and its own name.
-    fn including(&self, name: &str) -> Option<(&'static str, &str)> {
+    pub fn including(&self, name: &str) -> Option<(&'static str, &str)> {
         [
             ("upstream", &self.upstreams),
             ("location", &self.locations),
@@ -291,7 +291,7 @@ impl PingapTomlConfig {
         };
         section.as_ref()?.get(name)
     }
-    fn delete(&mut self, category: &Category, name: &str) {
+    pub fn delete(&mut self, category: &Category, name: &str) {
         match category {
             Category::Basic => self.basic = None,
             Category::Server => {

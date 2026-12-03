@@ -53,6 +53,24 @@ fn known_keys<T: Default + Serialize>() -> Vec<String> {
     }
 }
 
+/// Returns the sorted configuration field names for a known config category,
+/// or `None` for `plugin` (whose fields vary by plugin category) and unknown
+/// categories.
+pub fn known_keys_for_category(category: &str) -> Option<Vec<String>> {
+    let mut keys = match category.trim().to_ascii_lowercase().as_str() {
+        "basic" => known_keys::<BasicConf>(),
+        "server" => known_keys::<ServerConf>(),
+        "stream" => known_keys::<StreamConf>(),
+        "location" => known_keys::<LocationConf>(),
+        "upstream" => known_keys::<UpstreamConf>(),
+        "certificate" => known_keys::<CertificateConf>(),
+        "storage" => known_keys::<StorageConf>(),
+        _ => return None,
+    };
+    keys.sort();
+    Some(keys)
+}
+
 /// The number of single character edits between two keys, as far as it is
 /// below `limit`.
 fn edit_distance(a: &str, b: &str, limit: usize) -> Option<usize> {
@@ -600,6 +618,32 @@ else = 1
                 "{kind}: {keys:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_known_keys_for_category() {
+        for (kind, expected) in [
+            ("basic", "trusted_proxies"),
+            ("Server", "addr"),
+            ("stream", "sni_routes"),
+            ("location", "upstream"),
+            ("upstream", "addrs"),
+            ("certificate", "tls_key"),
+            ("storage", "value"),
+        ] {
+            let keys = known_keys_for_category(kind)
+                .unwrap_or_else(|| panic!("expected keys for {kind}"));
+            let mut sorted = keys.clone();
+            sorted.sort();
+            assert_eq!(sorted, keys, "{kind} keys should be sorted");
+            assert_eq!(
+                true,
+                keys.iter().any(|key| key == expected),
+                "{kind}: {keys:?}"
+            );
+        }
+        assert_eq!(None, known_keys_for_category("plugin"));
+        assert_eq!(None, known_keys_for_category("unknown"));
     }
 
     #[test]

@@ -23,6 +23,7 @@ the admin UI should live on an existing server behind a path prefix.
 | `readonly_tokens` | string[] | `[]` | The same, for tokens that can read and not change anything. |
 | `max_age` | duration | `2d` | How long a signed token is good for, counted from the time it carries. |
 | `ip_fail_limit` | int | `10` | Failed attempts per IP before that IP is blocked for 5 minutes. |
+| `enable_mcp` | bool | `false` | Opt in to expose the stateless MCP Streamable HTTP endpoint at `<path>/api/mcp`. |
 
 ## Via the command line
 
@@ -45,7 +46,7 @@ there are accounts of its kind:
 
 ```bash
 pingap -c /opt/pingap/conf \
-  --admin="pingap:123123@127.0.0.1:3018?readonly=bob:s3cret&token=ci:5e88...d8&readonly_token=monitor:9c2b...7d"
+  --admin="pingap:123123@127.0.0.1:3018?readonly=bob:s3cret&token=ci:5e88...d8&readonly_token=monitor:9c2b...7d&enable_mcp=true"
 ```
 
 | Parameter | Is |
@@ -54,6 +55,7 @@ pingap -c /opt/pingap/conf \
 | `token` | An API token that may write: `name:<sha256 of the token>`. |
 | `readonly_token` | An API token that may look. |
 | `max_age` | How long a login holds (default `2d`). |
+| `enable_mcp` | Enable the opt-in MCP endpoint (`true`/`1` enables, `false`/`0` disables; default `false`). |
 
 They are the `readonly_authorizations`, `tokens` and `readonly_tokens` of the
 plugin, described below, and are checked the same way. `PINGAP_ADMIN_ADDR`
@@ -76,6 +78,7 @@ path = "/pingap"
 authorizations = ["cGluZ2FwOjEyMzEyMw=="]   # pingap:123123
 max_age = "1h"
 ip_fail_limit = 5
+enable_mcp = true
 
 [locations.admin]
 path = "/pingap"
@@ -247,13 +250,14 @@ A request body is read up to 8 MiB; a larger one is answered `413`.
 | `POST` | `/configs/apply-plugin-preset` | Atomically create/reuse preset plugins, optionally save a reusable `plugin_preset` template in `storages`, and prepend/append plugins to target locations |
 | `DELETE` | `/configs/{category}/{name}` | Delete one entry |
 | `GET` | `/config-history/{category}/{name}` | Previous versions, when the storage backend supports history |
-| `GET` | `/basic` | Process info, enabled features (includes the TLS backend name `openssl` / `rustls`), supported plugins, upstream health, and `restart_unsupported`: why this process cannot be restarted from here (`container`, `foreground`, `platform`), empty where it can |
+| `GET` | `/basic` | Process info, enabled features (includes the TLS backend name `openssl` / `rustls`), supported plugins, upstream health, `mcp_enabled`, and `restart_unsupported`: why this process cannot be restarted from here (`container`, `foreground`, `platform`), empty where it can |
 | `GET` | `/traffic` | Read the last 15 minutes of in-memory 10-second traffic buckets (`interval`, `time`, `requests`, `status_2xx`–`status_5xx`, latency stats, per-upstream buckets, L4 `streams` summaries, and `cache_memory_evictions`) |
 | `GET` | `/certificates` | Loaded certificates by name: `domains`, `acme`, `not_after`, `not_before`, `issuer`, `issuer_cn`, `is_ca`, `ocsp_stapling`, `ocsp_stapled`, `chain_count`, and `renewal_days`. Not the certificates themselves, nor their keys: both used to be in the response, the key read from its file where the configuration only names one. |
 | `POST` | `/aes` | AES encrypt/decrypt helper used by the UI for secrets |
 | `POST` | `/convert-config` | Converts an Nginx config or Caddyfile snippet (`{ format, content }`) into Pingap TOML and returns `{ toml, warnings }` for preview before importing |
 | `POST` | `/debug/route-match` | Simulates route selection (`normalize_path`, `HostIndex`, condition headers/query/cookies, `rewrite`) without side effects and returns the matched location, plugin chain, and all evaluated candidates |
 | `GET` | `/debug/events` | Reads up to 200 recent in-memory diagnostic events (`kind=5xx`, `dry_run`, `reload_fail`, `limit=1..200`) |
+| `POST` | `/mcp` | Stateless MCP Streamable HTTP endpoint (JSON-RPC 2.0, `protocolVersion: "2025-03-26"`). Opt-in via `enable_mcp = true` (returns `404` when disabled, `405` with `Allow: POST` for other methods) |
 | `POST` | `/restart` | Trigger a graceful restart. Answered `400` with the reason where none can be made: pingap in the foreground or as the first process of a container, anywhere but on Linux, a new listen address that cannot be bound, a replacement that does not come up |
 
 `/basic` describes the process: its `user`, `group` and `config_hash` are
@@ -307,6 +311,48 @@ TS=$(date +%s)
 TOKEN=$(printf 'pingap:123123:%s' "$TS" | shasum -a 256 | cut -d' ' -f1)
 curl -H "Authorization: $TOKEN:$TS" http://127.0.0.1:3018/api/basic
 ```
+
+## MCP Server
+
+When `enable_mcp = true` (or `--admin ...?enable_mcp=true`), Pingap exposes a stateless MCP Streamable HTTP endpoint (`protocolVersion: "2025-03-26"`, JSON-RPC 2.0) at `POST <path>/api/mcp`. By default `enable_mcp` is `false` and requests to `/api/mcp` return `404`. Non-`POST` requests when enabled return `405 Method Not Allowed` with `Allow: POST`.
+
+The endpoint shares the exact authentication, IP failure limiting, credential-less cross-origin protections, 8 MiB request-body limit, validation, snapshot recording, secret masking, and audit logging of the Admin REST API.
+
+### Client configuration
+
+Configure a read-only (`readonly_tokens`) or read-write (`tokens`) Bearer API token in the admin plugin, then point your MCP client at `<path>/api/mcp`:
+
+```json
+{
+  "mcpServers": {
+    "pingap": {
+      "url": "http://127.0.0.1:3018/api/mcp",
+      "headers": {
+        "Authorization": "Bearer <your-api-token>"
+      }
+    }
+  }
+}
+```
+
+### Tools and resources
+
+- **Read-only tools (9, available to both read-only and read-write credentials):**
+  `get_basic`, `get_config`, `get_traffic`, `list_certificates`, `get_recent_events`, `simulate_route_match`, `convert_config`, `list_snapshots`, `get_config_history`.
+- **Write-scoped tools (6, read-write credentials only):**
+  `preview_config_diff`, `upsert_config`, `delete_config`, `quick_site`, `apply_plugin_preset`, `restore_snapshot`.
+- **Resources & templates:**
+  - `pingap://basic` (`application/json`)
+  - `pingap://config/full` (`application/toml`, secrets masked as `crc32:` for read-only credentials)
+  - `pingap://traffic` (`application/json`)
+  - `pingap://certificates` (`application/json`)
+  - `pingap://schema/{category}` (`application/json`, sorted known field keys for `basic`, `server`, `stream`, `location`, `upstream`, `certificate`, `storage`)
+
+### Read-only and safety guarantees
+
+- **Read-only filtering and masking:** When authenticated with `readonly_authorizations` or `readonly_tokens`, `tools/list` returns only the 9 read-only tools, all secret fields and resolved `$ENV:`/`$FILE:` values returned by `get_config`, `get_config_history`, `list_snapshots`, and `pingap://config/full` are masked as `crc32:` checksums, and any call to a write-scoped tool is refused and recorded with status `403` in the admin audit log.
+- **`admin` plugins are protected:** MCP cannot create, modify, overwrite, target, or delete any plugin with `category = "admin"` across `upsert_config`, `delete_config`, `quick_site`, `apply_plugin_preset`, or `restore_snapshot` (snapshot restores require the set of `admin` plugins in the snapshot to match the stored configuration byte-for-byte). Refused attempts are audited with status `403`.
+- **Server restarts are not exposed:** No restart tool is registered or accepted via MCP (`restart_server` returns a JSON-RPC error). Changes requiring a listener or thread restart (`restart_required = true` from `preview_config_diff` / `dry_run: true`) must still be applied through the Web Admin UI or `POST /api/restart`.
 
 ## Control-panel mode
 

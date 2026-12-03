@@ -44,6 +44,7 @@
 ### Admin
 
 - **只读账号与只读 token 在 API 响应中对密钥做遮蔽处理。** 使用 `readonly_authorizations` 或 `readonly_tokens` 访问 `/api/configs*`、`/api/config-history*` 与 `/api/configs/snapshots` 时，密钥字段、凭据、私钥/证书、带密钥 URL 以及解析后的 `$ENV:` / `$FILE:` 引用值都会替换为 `crc32:` 校验和；可写账号仍可查看原始值。见 [admin](../plugins/admin.md)。
+- **新增可选 Admin MCP 服务（`POST <path>/api/mcp`）。** 默认关闭（`enable_mcp = false`，返回 `404`）；通过 `enable_mcp = true` 或 `--admin ...?enable_mcp=true` 开启无状态 MCP Streamable HTTP（`2025-03-26`）接口，提供 9 个只读工具、6 个变更工具与只读资源/Schema 模板。只读凭证仅可见 9 个只读工具并收到 `crc32:` 遮蔽后的密钥；MCP 不暴露服务重启，且禁止创建、修改或删除 `admin` 插件。见 [admin](../plugins/admin.md#mcp-服务)。
 
 ### 使用这些 crate 的开发者
 

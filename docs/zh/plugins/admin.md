@@ -19,6 +19,7 @@
 | `readonly_tokens` | string[] | `[]` | 格式相同，只能读取、不能修改的 token。 |
 | `max_age` | duration | `2d` | 签名令牌的有效期，从令牌里带的时间算起。 |
 | `ip_fail_limit` | int | `10` | 每 IP 失败次数上限，之后封锁 5 分钟。 |
+| `enable_mcp` | bool | `false` | 可选启用位于 `<path>/api/mcp` 的无状态 MCP Streamable HTTP 接口。 |
 
 ## 通过命令行
 
@@ -35,7 +36,7 @@ pingap -c /opt/pingap/conf --admin=pingap:123123@0.0.0.0:80/pingap
 
 ```bash
 pingap -c /opt/pingap/conf \
-  --admin="pingap:123123@127.0.0.1:3018?readonly=bob:s3cret&token=ci:5e88...d8&readonly_token=monitor:9c2b...7d"
+  --admin="pingap:123123@127.0.0.1:3018?readonly=bob:s3cret&token=ci:5e88...d8&readonly_token=monitor:9c2b...7d&enable_mcp=true"
 ```
 
 | 参数 | 含义 |
@@ -44,6 +45,7 @@ pingap -c /opt/pingap/conf \
 | `token` | 可写的 API token：`名称:<token 的 sha256>`。 |
 | `readonly_token` | 只读的 API token。 |
 | `max_age` | 一次登录的有效期（默认 `2d`）。 |
+| `enable_mcp` | 是否启用 MCP 接口（`true`/`1` 开启，`false`/`0` 关闭；默认 `false`）。 |
 
 它们就是插件的 `readonly_authorizations`、`tokens`、`readonly_tokens`（见下文），校验规则也相同。`PINGAP_ADMIN_ADDR` 同样可以带这些参数。写在这里的密码中，`&`、`#`、`%` 要用百分号编码（`%26`、`%23`、`%25`）；其他字符（包括 `+`）按原样读取。
 
@@ -58,6 +60,7 @@ path = "/pingap"
 authorizations = ["cGluZ2FwOjEyMzEyMw=="]   # pingap:123123
 max_age = "1h"
 ip_fail_limit = 5
+enable_mcp = true
 
 [locations.admin]
 path = "/pingap"
@@ -149,13 +152,14 @@ readonly_tokens = ["monitor:9c2b...7d"]
 | `POST` | `/configs/apply-plugin-preset` | 原子化创建或复用预设插件、可选保存为 `storages` 中的 `plugin_preset` 模板，并挂载到多个目标 Location |
 | `DELETE` | `/configs/{category}/{name}` | 删除一条 |
 | `GET` | `/config-history/{category}/{name}` | 历史版本（存储后端支持时） |
-| `GET` | `/basic` | 进程信息、启用特性（含 TLS 后端名 `openssl` / `rustls`）、支持的插件、上游健康，以及 `restart_unsupported`：这个进程为什么不能从这里重启（`container`、`foreground`、`platform`），能重启时为空 |
+| `GET` | `/basic` | 进程信息、启用特性（含 TLS 后端名 `openssl` / `rustls`）、支持的插件、上游健康、`mcp_enabled`，以及 `restart_unsupported`：这个进程为什么不能从这里重启（`container`、`foreground`、`platform`），能重启时为空 |
 | `GET` | `/traffic` | 读取最近 15 分钟按 10 秒分桶的内存流量统计（`interval`、`time`、`requests`、`status_2xx`–`status_5xx`、延迟统计、按上游分桶、四层 `streams` 汇总及 `cache_memory_evictions`） |
 | `GET` | `/certificates` | 已加载证书的 `domains`、`acme`、`not_after`、`not_before`、`issuer`、`issuer_cn`、`is_ca`、`ocsp_stapling`、`ocsp_stapled`、`chain_count` 与 `renewal_days`。不包含证书本身和私钥：以前这两项都在响应里，配置里只写了文件路径的私钥也会从文件里读出来返回。 |
 | `POST` | `/aes` | UI 用于密钥的 AES 加解密辅助 |
 | `POST` | `/convert-config` | 将 Nginx 配置或 Caddyfile（`{ format, content }`）转换为 Pingap TOML 与转换告警（`{ toml, warnings }`），供导入前预览 |
 | `POST` | `/debug/route-match` | 无副作用仿真请求路由匹配（复用真实 `normalize_path`、`HostIndex`、条件匹配与 `rewrite`），返回命中路由、插件链与各候选规则判定原因 |
 | `GET` | `/debug/events` | 读取内存中最近 200 条诊断事件（支持 `kind=5xx` / `dry_run` / `reload_fail`、`limit=1..200`） |
+| `POST` | `/mcp` | 无状态 MCP Streamable HTTP 接口（JSON-RPC 2.0，`protocolVersion: "2025-03-26"`）。需配置 `enable_mcp = true` 开启（未启用返回 `404`，非 `POST` 请求返回 `405` 与 `Allow: POST`） |
 | `POST` | `/restart` | 触发优雅重启。做不了重启时返回 `400` 并说明原因：pingap 在前台运行或是容器的第一个进程、不是 Linux、新增的监听地址绑不上、接替的进程起不来 |
 
 `/basic` 描述的是进程本身：其中的 `user`、`group`、`config_hash` 取自运行中的配置，而不是存储里的；UI 每隔几秒请求一次，所以它不读存储。控制面板节点不运行配置：那里的 `user`、`group` 每次请求时从存储读取，`config_hash` 是空配置的哈希。
@@ -180,6 +184,48 @@ TS=$(date +%s)
 TOKEN=$(printf 'pingap:123123:%s' "$TS" | shasum -a 256 | cut -d' ' -f1)
 curl -H "Authorization: $TOKEN:$TS" http://127.0.0.1:3018/api/basic
 ```
+
+## MCP 服务
+
+配置 `enable_mcp = true`（或 `--admin ...?enable_mcp=true`）后，Pingap 会在 `POST <path>/api/mcp` 暴露无状态的 MCP Streamable HTTP 接口（`protocolVersion: "2025-03-26"`，JSON-RPC 2.0）。默认 `enable_mcp` 为 `false`，访问 `/api/mcp` 返回 `404`；启用后非 `POST` 请求返回 `405 Method Not Allowed` 与 `Allow: POST`。
+
+该接口完全复用 Admin REST API 的认证体系、IP 失败封锁、无凭证跨站与域名校验、8 MiB 请求体上限、配置全量校验、快照记录、只读密钥遮蔽与审计日志。
+
+### 客户端配置示例
+
+在 admin 插件中配置只读（`readonly_tokens`）或可写（`tokens`）Bearer API token，并在 MCP 客户端中指向 `<path>/api/mcp`：
+
+```json
+{
+  "mcpServers": {
+    "pingap": {
+      "url": "http://127.0.0.1:3018/api/mcp",
+      "headers": {
+        "Authorization": "Bearer <your-api-token>"
+      }
+    }
+  }
+}
+```
+
+### 工具与资源概览
+
+- **只读工具（9 个，只读和可写凭证均可调用）：**
+  `get_basic`、`get_config`、`get_traffic`、`list_certificates`、`get_recent_events`、`simulate_route_match`、`convert_config`、`list_snapshots`、`get_config_history`。
+- **变更工具（6 个，仅限可写凭证）：**
+  `preview_config_diff`、`upsert_config`、`delete_config`、`quick_site`、`apply_plugin_preset`、`restore_snapshot`。
+- **资源与模板：**
+  - `pingap://basic`（`application/json`）
+  - `pingap://config/full`（`application/toml`，只读凭证下密钥遮蔽为 `crc32:`）
+  - `pingap://traffic`（`application/json`）
+  - `pingap://certificates`（`application/json`）
+  - `pingap://schema/{category}`（`application/json`，返回 `basic`、`server`、`stream`、`location`、`upstream`、`certificate`、`storage` 的已排序已知字段列表）
+
+### 只读限制与安全边界
+
+- **只读工具过滤与密钥遮蔽：** 使用 `readonly_authorizations` 或 `readonly_tokens` 时，`tools/list` 仅返回 9 个只读工具；`get_config`、`get_config_history`、`list_snapshots` 与 `pingap://config/full` 中的密钥字段及解析后的 `$ENV:`/`$FILE:` 引用值都会遮蔽为 `crc32:` 校验和；任何调用变更工具的请求都会被拒绝并以状态 `403` 记入管理审计日志。
+- **禁止修改或删除 `admin` 插件：** `upsert_config`、`delete_config`、`quick_site`、`apply_plugin_preset` 与 `restore_snapshot` 均禁止创建、修改、覆盖、挂载或删除 `category = "admin"` 插件（`restore_snapshot` 要求快照中的 `admin` 插件集合与当前已存储配置完全一致），越权尝试会被拒绝并审计为 `403`。
+- **不暴露服务重启：** MCP 不提供也不接受任何服务重启工具（调用 `restart_server` 返回 JSON-RPC 错误）。当 `preview_config_diff` 或 `dry_run: true` 返回 `restart_required = true` 时，请通过 Web 管理界面或 `POST /api/restart` 执行重启。
 
 ## 控制面板模式
 

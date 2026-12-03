@@ -1129,6 +1129,9 @@ export default {
       "给脚本用的令牌，请求时带 Authorization: Bearer <token>。每项是名称加 token 的 SHA-256，token 本身不保存。删除一项即吊销对应的 token。",
     adminReadonlyTokens: "只读 API Token",
     adminReadonlyTokensTips: "只能读取、不能修改配置也不能重启的 API token。",
+    adminEnableMcp: "启用 MCP 服务",
+    adminEnableMcpTips:
+      "可选在 <path>/api/mcp 暴露无状态 MCP Streamable HTTP 接口以查看和管理配置。通过 MCP 禁止修改或删除 admin 插件，也不提供服务重启操作。",
     dirPath: "目录",
     dirPathPlaceholder: "输入使用静态服务的目录",
     dirIndex: "默认文件",

@@ -1214,6 +1214,9 @@ export default {
     adminReadonlyTokens: "Read-only API Tokens",
     adminReadonlyTokensTips:
       "API tokens that can read and can not change anything or restart.",
+    adminEnableMcp: "Enable MCP Server",
+    adminEnableMcpTips:
+      "Expose an opt-in stateless MCP Streamable HTTP endpoint at <path>/api/mcp for inspecting and managing configuration. Admin plugins cannot be modified or deleted and server restarts are not exposed via MCP.",
     dirPath: "Directory",
     dirPathPlaceholder: "Input the path for static serve",
     dirIndex: "Index",

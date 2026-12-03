@@ -200,7 +200,7 @@ pub fn get_str_slice_conf(value: &PluginConf, key: &str) -> Vec<String> {
 
 pub(crate) use pingap_core::decode_query_value;
 
-pub(crate) fn get_bool_conf(value: &PluginConf, key: &str) -> bool {
+pub fn get_bool_conf(value: &PluginConf, key: &str) -> bool {
     match value.get(key) {
         Some(toml::Value::Boolean(item)) => *item,
         Some(other) => {
