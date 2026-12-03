@@ -57,7 +57,7 @@ if [ "${TLS_BACKEND}" = "rustls" ]; then
   FULL_SUFFIX="-rustls-full"
 fi
 
-# PINGAP_VERSION=0.15.0 to install that release instead of the latest one.
+# PINGAP_VERSION=0.15.0 (or nightly) installs that release instead of the latest one.
 # PINGAP_SERVICE=1 to also install a systemd service. Linux with systemd only.
 INSTALL_SERVICE="${PINGAP_SERVICE:-0}"
 
@@ -346,12 +346,12 @@ main() {
     warn "The Windows release job is currently disabled in publish.yml; the asset may not exist for the latest tag."
   fi
 
-  # PINGAP_VERSION=0.15.0 (or v0.15.0) installs that release, to stay on
-  # one or to go back to it; the latest one otherwise.
+  # PINGAP_VERSION=0.15.0 (or v0.15.0) installs that release, and `nightly`
+  # installs the rolling prerelease from main; the latest release otherwise.
   version="${PINGAP_VERSION:-}"
   if [ -n "${version}" ]; then
     case "${version}" in
-      v*) ;;
+      v*|nightly) ;;
       *) version="v${version}" ;;
     esac
   else

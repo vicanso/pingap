@@ -1,0 +1,357 @@
+name: "nightly"
+on:
+  schedule:
+    # 02:00 CST (UTC+8) every day
+    - cron: "0 18 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Build even if main has no new commits since the last nightly"
+        required: false
+        type: boolean
+        default: false
+
+# One nightly run per ref at a time; never cancel a half-updated release.
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    runs-on: ubuntu-22.04
+    outputs:
+      should_build: ${{ steps.decide.outputs.should_build }}
+      publish: ${{ steps.decide.outputs.publish }}
+      commit: ${{ steps.decide.outputs.commit }}
+      prev_sha: ${{ steps.decide.outputs.prev_sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Check whether main moved since the last nightly
+        id: decide
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORCE_BUILD: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+
+          commit="$(git rev-parse HEAD)"
+          if [ "${GITHUB_REF}" = "refs/heads/main" ]; then
+            publish="true"
+          else
+            # Running manually on a feature branch only rehearses the builds and
+            # never moves the `nightly` tag or release.
+            publish="false"
+          fi
+
+          ref_info="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/nightly" -q '(if type == "array" then map(select(.ref == "refs/tags/nightly")) | .[0] else . end) | select(. != null) | [.object.type, .object.sha] | @tsv' 2>/dev/null || true)"
+          prev_sha=""
+          if [ -n "$ref_info" ]; then
+            IFS=$'\t' read -r obj_type obj_sha <<< "$ref_info"
+            if [ "$obj_type" = "tag" ]; then
+              prev_sha="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${obj_sha}" -q '.object.sha' 2>/dev/null || true)"
+            else
+              prev_sha="$obj_sha"
+            fi
+          fi
+
+          release_id="$(
+            gh api --paginate "repos/${GITHUB_REPOSITORY}/releases" \
+              -q '.[] | select(.tag_name == "nightly" and .draft == false) | .id' | head -n 1 || true
+          )"
+
+          should_build="true"
+          if [ "$publish" = "false" ]; then
+            echo "Non-main ref (${GITHUB_REF}): running rehearsal build without publishing"
+          elif [ "${FORCE_BUILD}" = "true" ]; then
+            echo "Force build requested for commit ${commit}"
+          elif [ "$prev_sha" = "$commit" ] && [ -n "$release_id" ]; then
+            should_build="false"
+            echo "::notice::nightly is already up to date at ${commit}; skipping build"
+          else
+            echo "Building nightly for ${commit} (previous: ${prev_sha:-none})"
+          fi
+
+          {
+            echo "should_build=${should_build}"
+            echo "publish=${publish}"
+            echo "commit=${commit}"
+            echo "prev_sha=${prev_sha}"
+          } >> "$GITHUB_OUTPUT"
+
+  macos:
+    needs: [check]
+    if: success() && needs.check.outputs.should_build == 'true'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.check.outputs.commit }}
+          persist-credentials: false
+      - name: setup node
+        uses: actions/setup-node@v7
+      - name: build-web
+        run: make build-web
+      - name: Install toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.98.1
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - name: Install protobuf
+        run: brew install protobuf
+      - name: release
+        run: |
+          rustc --version
+          cargo build --release --target=aarch64-apple-darwin
+          mv target/aarch64-apple-darwin/release/pingap ./pingap-darwin-aarch64
+          tar -czvf pingap-darwin-aarch64.tar.gz pingap-darwin-aarch64
+
+          cargo build --release --target=aarch64-apple-darwin --features=full
+          mv target/aarch64-apple-darwin/release/pingap ./pingap-darwin-aarch64-full
+          tar -czvf pingap-darwin-aarch64-full.tar.gz pingap-darwin-aarch64-full
+
+          cargo build --release --target=x86_64-apple-darwin
+          mv target/x86_64-apple-darwin/release/pingap ./pingap-darwin-x86
+          tar -czvf pingap-darwin-x86.tar.gz pingap-darwin-x86
+
+          cargo build --release --target=x86_64-apple-darwin --features=full
+          mv target/x86_64-apple-darwin/release/pingap ./pingap-darwin-x86-full
+          tar -czvf pingap-darwin-x86-full.tar.gz pingap-darwin-x86-full
+
+          ls -lh pingap*.gz
+          ./pingap-darwin-aarch64 --version
+      - name: Stage assets
+        run: |
+          mkdir -p assets
+          mv ./pingap-darwin-aarch64.tar.gz \
+             ./pingap-darwin-aarch64-full.tar.gz \
+             ./pingap-darwin-x86.tar.gz \
+             ./pingap-darwin-x86-full.tar.gz \
+             assets/
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: nightly-macos
+          path: assets/*
+          retention-days: 1
+          if-no-files-found: error
+
+  linux-musl-x86:
+    needs: [check]
+    if: success() && needs.check.outputs.should_build == 'true'
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.check.outputs.commit }}
+          persist-credentials: false
+      - name: setup node
+        uses: actions/setup-node@v7
+      - name: build-web
+        run: make build-web
+      - name: release
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE:/home/rust/src" \
+            messense/rust-musl-cross:x86_64-musl sh -ec '
+            apt-get update
+            apt-get install protobuf-compiler libprotobuf-dev -y
+            printf "[safe]\n\tdirectory = *\n" >> ~/.gitconfig
+            make release-full
+            mv target/x86_64-unknown-linux-musl/release/pingap ./pingap-linux-musl-x86-full
+            make release-rustls-full
+            mv target/x86_64-unknown-linux-musl/release/pingap ./pingap-linux-musl-x86-rustls-full
+            make release
+            cp target/x86_64-unknown-linux-musl/release/pingap ./pingap-linux-musl-x86
+          '
+      - name: Build deb
+        continue-on-error: true
+        run: |
+          sudo chown -R "$(id -u):$(id -g)" target
+          cargo install cargo-deb --locked
+          cargo deb --target x86_64-unknown-linux-musl --no-build --no-strip \
+            --output ./pingap-linux-x86.deb
+      - name: Pack
+        run: |
+          tar -czvf pingap-linux-musl-x86.tar.gz pingap-linux-musl-x86
+          tar -czvf pingap-linux-musl-x86-full.tar.gz pingap-linux-musl-x86-full
+          tar -czvf pingap-linux-musl-x86-rustls-full.tar.gz pingap-linux-musl-x86-rustls-full
+
+          ls -lh pingap*.gz
+          ./pingap-linux-musl-x86 --version
+          if ./pingap-linux-musl-x86 --version | grep -q unknown; then
+            echo "::warning::the musl build does not know the commit it was built from"
+          fi
+      - name: Stage assets
+        run: |
+          mkdir -p assets
+          mv ./pingap-linux-musl-x86.tar.gz \
+             ./pingap-linux-musl-x86-full.tar.gz \
+             ./pingap-linux-musl-x86-rustls-full.tar.gz \
+             assets/
+          if [ -f ./pingap-linux-x86.deb ]; then
+            ls -lh ./pingap-linux-x86.deb
+            mv ./pingap-linux-x86.deb assets/
+          else
+            echo "no deb produced, skipping"
+          fi
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: nightly-linux-musl-x86
+          path: assets/*
+          retention-days: 1
+          if-no-files-found: error
+
+  linux-musl-aarch64:
+    needs: [check]
+    if: success() && needs.check.outputs.should_build == 'true'
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.check.outputs.commit }}
+          persist-credentials: false
+      - name: setup node
+        uses: actions/setup-node@v7
+      - name: build-web
+        run: make build-web
+      - name: release
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE:/home/rust/src" \
+            messense/rust-musl-cross:aarch64-musl sh -ec '
+            apt-get update
+            apt-get install protobuf-compiler libprotobuf-dev -y
+            printf "[safe]\n\tdirectory = *\n" >> ~/.gitconfig
+            make release-full
+            mv target/aarch64-unknown-linux-musl/release/pingap ./pingap-linux-musl-aarch64-full
+            make release-rustls-full
+            mv target/aarch64-unknown-linux-musl/release/pingap ./pingap-linux-musl-aarch64-rustls-full
+            make release
+            cp target/aarch64-unknown-linux-musl/release/pingap ./pingap-linux-musl-aarch64
+          '
+      - name: Build deb
+        continue-on-error: true
+        run: |
+          sudo chown -R "$(id -u):$(id -g)" target
+          cargo install cargo-deb --locked
+          cargo deb --target aarch64-unknown-linux-musl --no-build --no-strip \
+            --output ./pingap-linux-aarch64.deb
+      - name: Pack
+        run: |
+          tar -czvf pingap-linux-musl-aarch64.tar.gz pingap-linux-musl-aarch64
+          tar -czvf pingap-linux-musl-aarch64-full.tar.gz pingap-linux-musl-aarch64-full
+          tar -czvf pingap-linux-musl-aarch64-rustls-full.tar.gz pingap-linux-musl-aarch64-rustls-full
+
+          ls -lh pingap*.gz
+          file ./pingap-linux-musl-aarch64
+      - name: Stage assets
+        run: |
+          mkdir -p assets
+          mv ./pingap-linux-musl-aarch64.tar.gz \
+             ./pingap-linux-musl-aarch64-full.tar.gz \
+             ./pingap-linux-musl-aarch64-rustls-full.tar.gz \
+             assets/
+          if [ -f ./pingap-linux-aarch64.deb ]; then
+            ls -lh ./pingap-linux-aarch64.deb
+            mv ./pingap-linux-aarch64.deb assets/
+          else
+            echo "no deb produced, skipping"
+          fi
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: nightly-linux-musl-aarch64
+          path: assets/*
+          retention-days: 1
+          if-no-files-found: error
+
+  linux-gnu:
+    needs: [check]
+    if: success() && needs.check.outputs.should_build == 'true'
+    timeout-minutes: 3600
+    runs-on: ${{ matrix.platform.runs-on }}
+    strategy:
+      matrix:
+        platform:
+          - { tag: "x86", runs-on: "ubuntu-22.04" }
+          - { tag: "aarch64", runs-on: "ubuntu-22.04-arm" }
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.check.outputs.commit }}
+          persist-credentials: false
+      - name: setup node
+        uses: actions/setup-node@v7
+      - name: build-web
+        run: make build-web
+      - name: Install build dependencies
+        run: |
+          sudo apt update
+          sudo apt install -y cmake libclang-dev wget gnupg ca-certificates lsb-release --no-install-recommends protobuf-compiler libprotobuf-dev
+      - name: Install toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.98.1
+      - name: Run cargo release
+        run: |
+          rustc --version
+          make release-all
+          ldd target/release/pingap
+          mv target/release/pingap ./pingap-linux-gnu-${{ matrix.platform.tag }}
+          mv target/release/pingap-full ./pingap-linux-gnu-${{ matrix.platform.tag }}-full
+          make release-rustls-full
+          ldd target/release/pingap
+          mv target/release/pingap ./pingap-linux-gnu-${{ matrix.platform.tag }}-rustls-full
+      - name: Pack
+        run: |
+          tar -czvf pingap-linux-gnu-${{ matrix.platform.tag }}.tar.gz ./pingap-linux-gnu-${{ matrix.platform.tag }}
+          tar -czvf pingap-linux-gnu-${{ matrix.platform.tag }}-full.tar.gz ./pingap-linux-gnu-${{ matrix.platform.tag }}-full
+          tar -czvf pingap-linux-gnu-${{ matrix.platform.tag }}-rustls-full.tar.gz ./pingap-linux-gnu-${{ matrix.platform.tag }}-rustls-full
+
+          ls -lh pingap*.gz
+          ./pingap-linux-gnu-${{ matrix.platform.tag }} --version
+      - name: Stage assets
+        run: |
+          mkdir -p assets
+          mv ./pingap-linux-gnu-${{ matrix.platform.tag }}.tar.gz \
+             ./pingap-linux-gnu-${{ matrix.platform.tag }}-full.tar.gz \
+             ./pingap-linux-gnu-${{ matrix.platform.tag }}-rustls-full.tar.gz \
+             assets/
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: nightly-linux-gnu-${{ matrix.platform.tag }}
+          path: assets/*
+          retention-days: 1
+          if-no-files-found: error
+
+  release:
+    needs: [check, macos, linux-musl-x86, linux-musl-aarch64, linux-gnu]
+    if: success() && needs.check.outputs.should_build == 'true' && needs.check.outputs.publish == 'true'
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.check.outputs.commit }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Download built assets
+        uses: actions/download-artifact@v8
+        with:
+          path: ./nightly-assets
+          merge-multiple: true
+      - name: Publish nightly prerelease
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: ./.github/workflows/publish_nightly.sh "${{ needs.check.outputs.commit }}" ./nightly-assets "${{ needs.check.outputs.prev_sha }}"

@@ -23,8 +23,8 @@ on:
 
 # Release toolchain: a pinned recent stable, deliberately newer than the
 # workspace MSRV. test.yml proves the MSRV; this file only has to produce
-# good binaries. The two `toolchain:` pins below and the builder image in
-# the Dockerfile are one setting - move them together.
+# good binaries. The `toolchain:` pins below, in nightly.yml, and the
+# builder image in the Dockerfile are one setting - move them together.
 env:
   CARGO_TERM_COLOR: always
   IMAGE_NAME: vicanso/pingap

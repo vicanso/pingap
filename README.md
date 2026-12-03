@@ -67,7 +67,7 @@ installs the latest release to `/usr/local/bin/pingap` on Linux and macOS (x86_6
 | `PINGAP_TLS=rustls` | Linux: the `-rustls-full` build, without OpenSSL (see [TLS backend](#tls-backend)) |
 | `PINGAP_LIBC=gnu` | Linux: the glibc build in place of the static musl one |
 | `PINGAP_SERVICE=1` | Linux with systemd: also the `pingap` service and a starter configuration in `/etc/pingap/conf`; it is not enabled or started |
-| `PINGAP_VERSION=0.15.0` | That release in place of the latest |
+| `PINGAP_VERSION=0.15.0` | That release in place of the latest (or `nightly` for the rolling prerelease from `main`) |
 
 All assets are on the [releases page](https://github.com/vicanso/pingap/releases).
 
