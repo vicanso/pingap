@@ -1,8 +1,8 @@
 name: "nightly"
 on:
   schedule:
-    # 02:00 CST (UTC+8) every day
-    - cron: "0 18 * * *"
+    # 02:17 CST (UTC+8) every day (off the top-of-hour cron queue spike)
+    - cron: "17 18 * * *"
   workflow_dispatch:
     inputs:
       force:

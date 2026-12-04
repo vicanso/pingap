@@ -138,22 +138,9 @@ if [ "$count" -gt 1 ]; then
     echo "::error::there are ${count} releases for nightly: remove duplicates manually"
     exit 1
 elif [ "$count" = 0 ]; then
-    gh release create nightly -R "$repo" \
-        --draft --prerelease --verify-tag \
+    gh release create nightly "${files[@]}" -R "$repo" \
+        --prerelease --latest=false --verify-tag \
         --title "$title" --notes-file "$notes"
-
-    id="$(
-        gh api --paginate "repos/${repo}/releases" \
-            -q '.[] | select(.tag_name == "nightly") | .id' | head -n 1
-    )"
-    if [ -z "$id" ]; then
-        echo "::error::failed to locate created draft release for nightly"
-        exit 1
-    fi
-
-    gh release upload nightly "${files[@]}" -R "$repo" --clobber
-    gh api -X PATCH "repos/${repo}/releases/${id}" \
-        -F draft=false -F prerelease=true -f make_latest=false -q '.html_url'
 else
     id="$(printf '%s' "$release_ids" | head -n 1)"
     gh release upload nightly "${files[@]}" -R "$repo" --clobber
