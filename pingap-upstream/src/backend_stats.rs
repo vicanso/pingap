@@ -81,6 +81,51 @@ impl BackendStats {
         }
     }
 
+    pub fn matches_config(
+        &self,
+        interval: Duration,
+        failure_status_codes: &[u16],
+    ) -> bool {
+        if self.interval != interval.max(Duration::from_millis(1)) {
+            return false;
+        }
+        let requested = failure_status_codes
+            .iter()
+            .flat_map(|code| StatusCode::from_u16(*code).ok())
+            .collect::<HashSet<StatusCode>>();
+        match &self.failure_status_codes {
+            None => requested.is_empty(),
+            Some(existing) => existing == &requested,
+        }
+    }
+
+    pub fn retain_addresses(&self, live_addrs: &HashSet<String>) {
+        self.consecutive_counters
+            .retain(|addr, _| live_addrs.contains(addr));
+    }
+
+    pub fn copy_consecutive_from(
+        &self,
+        old: &Self,
+        allowed_addrs: &HashSet<String>,
+    ) {
+        for entry in &old.consecutive_counters {
+            let addr = entry.key();
+            if !allowed_addrs.contains(addr) {
+                continue;
+            }
+            let counters = ConsecutiveCounters {
+                failures: AtomicU32::new(
+                    entry.failures.load(Ordering::Relaxed),
+                ),
+                successes: AtomicU32::new(
+                    entry.successes.load(Ordering::Relaxed),
+                ),
+            };
+            self.consecutive_counters.insert(addr.clone(), counters);
+        }
+    }
+
     fn record(&self, address: &str, failure: bool) {
         // Both are observed every time, a success as no failure: an
         // estimator starts its next window when it is next looked at, and
@@ -305,5 +350,35 @@ mod tests {
             let window = stats.get_window_stats("127.0.0.1:8080");
             assert_eq!(true, window.failure_rate_percent <= 100.0);
         }
+    }
+
+    #[test]
+    fn test_matches_config_retain_and_copy_consecutive() {
+        let stats = BackendStats::new(Duration::from_secs(10), vec![502, 503]);
+        assert!(
+            stats.matches_config(Duration::from_secs(10), &[503, 502, 502])
+        );
+        assert!(!stats.matches_config(Duration::from_secs(5), &[502]));
+        assert!(!stats.matches_config(Duration::from_secs(10), &[]));
+
+        stats.on_response("127.0.0.1:8001", StatusCode::BAD_GATEWAY);
+        stats.on_response("127.0.0.1:8001", StatusCode::BAD_GATEWAY);
+        stats.on_response("127.0.0.1:8002", StatusCode::OK);
+        stats.on_response("127.0.0.1:8003", StatusCode::BAD_GATEWAY);
+
+        let copied = BackendStats::new(Duration::from_secs(20), vec![]);
+        let allowed = HashSet::from([
+            "127.0.0.1:8001".to_string(),
+            "127.0.0.1:8002".to_string(),
+        ]);
+        copied.copy_consecutive_from(&stats, &allowed);
+        assert_eq!(2, copied.get_consecutive_failures("127.0.0.1:8001"));
+        assert_eq!(1, copied.get_consecutive_successes("127.0.0.1:8002"));
+        assert_eq!(0, copied.get_consecutive_failures("127.0.0.1:8003"));
+
+        let retained = HashSet::from(["127.0.0.1:8001".to_string()]);
+        stats.retain_addresses(&retained);
+        assert_eq!(2, stats.get_consecutive_failures("127.0.0.1:8001"));
+        assert_eq!(0, stats.get_consecutive_successes("127.0.0.1:8002"));
     }
 }

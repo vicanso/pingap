@@ -35,6 +35,7 @@
 - **新增配置导入与快速启动持久化命令行参数：**
   - `--from-nginx <FILE>` 与 `--from-caddy <FILE>` 可不带 `-c` 直接将 Nginx 配置或 Caddyfile 转换为 Pingap TOML 输出到标准输出（转换警告打印到标准错误）。
   - `--save-conf <path>` 在使用 `--upstream` 快速启动时，将生成的配置持久化到指定文件、目录或 `etcd://` 地址并以此存储启动，使管理后台修改和优雅重启后的配置得以保留。
+- **`[upstreams.*]` 热重载支持静态端点就地刷新与上游重建状态迁移。** 静态上游仅修改 `addrs`（或节点权重）时，通过 `StaticDiscovery` 就地刷新后端集合，保留 `backend_stats`、打开/半开熔断器状态、`least_conn` 在途计数、连接计数、`slow_start` 进度以及修改权重时的节点健康状态，并仅探测新增后端（一对一替换自动启用滚动回退，避免空窗 `503`）。策略参数变更或发现方式切换会通过状态迁移重建（`Upstream Rebuild`）保留统计、收紧熔断窗口、延续慢启动，并在探针配置未变时跳过对已失败静态节点的重探；仅改动 `remark` 时零耗时更新。见 [pingap-upstream](../crates/upstream.md)。
 
 ### 证书与 ACME
 
@@ -50,7 +51,9 @@
 ### 使用这些 crate 的开发者
 
 - **tokio 可以回到 1.54。** pingora 0.9.1 不再给连接建容量为 0 的缓冲区，这些 crate 不再要求 `tokio = ">=1.53.3, <1.54"`（[cloudflare/pingora#1059](https://github.com/cloudflare/pingora/issues/1059)）。原先把 tokio 限制在 1.54 以下的项目可以升到 1.54.1。
-- **pingap-config**：`PingapConfig` 新增 `streams: HashMap<String, StreamConf>`，并新增 `StreamConf`；另有 `UpstreamConf.slow_start`、`LocationConf.retry_status_codes`、`ServerConf`（`allow_ips`、`deny_ips`、`min_send_rate`、`total_drain_timeout`、`keepalive_request_limit`）、`CertificateConf`（`tls_alpn_challenge`、`tls_client_ca`、`tls_client_auth`、`tls_client_crl`）、`BasicConf`（`shutdown_drain_delay`、`docker_labels_enabled`、`docker_labels_server`、`docker_labels_tls_server`），以及 `listener_tls_files_hash`、`ServerConf::tls_files_hash` 与 `StreamConf::tls_files_hash`。
+- **pingap-config**：`PingapConfig` 新增 `streams: HashMap<String, StreamConf>`，并新增 `StreamConf`；另有 `UpstreamConf.slow_start`、`UpstreamConf::policy_hash_key`、`LocationConf.retry_status_codes`、`ServerConf`（`allow_ips`、`deny_ips`、`min_send_rate`、`total_drain_timeout`、`keepalive_request_limit`）、`CertificateConf`（`tls_alpn_challenge`、`tls_client_ca`、`tls_client_auth`、`tls_client_crl`）、`BasicConf`（`shutdown_drain_delay`、`docker_labels_enabled`、`docker_labels_server`、`docker_labels_tls_server`），以及 `listener_tls_files_hash`、`ServerConf::tls_files_hash` 与 `StreamConf::tls_files_hash`。
+- **pingap-discovery**：新增 `StaticDiscovery`（`with_enablement`、`replace`、`set_enabled`）、`resolve_static_backends` 与 `backend_hash_key`，支持静态后端的运行态就地更新；见 [pingap-discovery](../crates/discovery.md)。
+- **pingap-upstream**：新增 `prepare_upstreams` 与 `PreparedUpstreams`（两阶段上游热重载，涵盖就地端点刷新与状态迁移重建），并将原公开字段 `Upstream.key` 替换为方法 `Upstream::key(&self) -> String`。
 - **pingap-core**：`ConnectionInfo::remote_addr` 与 `ConnectionInfo::server_addr` 类型从 `Option<String>` 改为 `Option<AddrStr>`（最高 45 字节栈内联存储并实现 `Deref<Target = str>`），新增无堆分配的 `get_remote_addr_str`（与 `get_remote_addr` 并存）；`UpstreamInfo.address` 改为 `Arc<str>`（与 `location`、`name` 一致）；`OtelTracer::new_upstream_span` 接受 `impl Into<Cow<'static, str>>`；`ConnectionInfo` 新增 `proxy_protocol_tlvs: Option<Arc<ProxyProtocolTlvs>>`，`ConnInfo` 与 `DigestDetail` 新增 `tls_client_auth_policy_id: u128`，`TlsHandshakeInfo` 新增 `client_auth_policy_id: u128`，`CtxLogField` 新增 `ProxyProtocol*` 变体。
 - **pingap-location**：`LocationHostIndex::candidate_indices` 返回类型由 `Vec<usize>` 改为 `CandidateIndices<'_>`（实现 `Deref<Target = [usize]>` 与 `IntoIterator`），在单桶命中时零分配返回借用切片，多桶归并时使用栈内 `SmallVec`。
 - **pingap-logger**：`Parser` 新增 `needs_latency` 字段，并新增 `StreamLogContext`、`StreamLogParser` 与 `StreamLogger`。

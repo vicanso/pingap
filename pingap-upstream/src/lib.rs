@@ -22,6 +22,7 @@ mod backend_stats;
 mod first_round;
 mod hash_strategy;
 mod peer_tracer;
+mod reload;
 mod upstream;
 
 #[cfg(not(any(feature = "openssl", feature = "tls-rustls")))]
@@ -108,4 +109,5 @@ pub trait UpstreamProvider: Send + Sync {
 
 pub use backend_stats::{BackendStats, WindowStats};
 pub use hash_strategy::HashStrategy;
+pub use reload::{PreparedUpstreams, prepare_upstreams};
 pub use upstream::*;

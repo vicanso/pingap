@@ -52,6 +52,11 @@ backends a request has already failed show the path on its own
 (`/var/run/app.sock`). Windows builds have no unix sockets, and the same
 spelling is a configuration error there.
 
+Static discovery also provides `StaticDiscovery` (`with_enablement`, `replace`,
+and `set_enabled`), `resolve_static_backends`, and `backend_hash_key` so
+config reloads can update static endpoints and weights in place without
+rebuilding the upstream.
+
 ### DNS
 
 ```toml

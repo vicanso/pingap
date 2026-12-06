@@ -123,6 +123,17 @@ What is on `main` and in no release yet.
   - `--save-conf <path>` persists a `--upstream` quick-start configuration to
     a file, directory, or `etcd://` URL and boots from that storage so admin
     changes and restarts survive across runs.
+- **Live `[upstreams.*]` reloads refresh static endpoints in place and
+  migrate state across upstream rebuilds.** Changing only static `addrs`
+  (or weights) performs an in-place Endpoint Refresh via `StaticDiscovery`,
+  preserving `backend_stats`, open circuit breakers, `least_conn` inflight
+  counts, active connection counts, `slow_start` progress, and surviving
+  backend health across weight changes while probing only newly added
+  endpoints (with rolling fallback on 1-to-1 replacements). Policy changes
+  and discovery-mode switches trigger a state-migrating Upstream Rebuild
+  (skipping re-probes of dead surviving static backends when health-check
+  probe settings are unchanged), while `remark`-only changes update without
+  probing. See [pingap-upstream](../pingap-upstream/README.md).
 
 ### Certificates & ACME
 
@@ -178,13 +189,21 @@ What is on `main` and in no release yet.
   A project that pins tokio below 1.54 can move to 1.54.1.
 - **pingap-config**: `PingapConfig` adds `streams: HashMap<String, StreamConf>`,
   alongside `StreamConf`, `UpstreamConf.slow_start`,
-  `LocationConf.retry_status_codes`, `ServerConf` (`allow_ips`, `deny_ips`,
-  `min_send_rate`, `total_drain_timeout`, `keepalive_request_limit`),
-  `CertificateConf` (`tls_alpn_challenge`, `tls_client_ca`,
-  `tls_client_auth`, `tls_client_crl`), `BasicConf`
+  `UpstreamConf::policy_hash_key`, `LocationConf.retry_status_codes`,
+  `ServerConf` (`allow_ips`, `deny_ips`, `min_send_rate`, `total_drain_timeout`,
+  `keepalive_request_limit`), `CertificateConf` (`tls_alpn_challenge`,
+  `tls_client_ca`, `tls_client_auth`, `tls_client_crl`), `BasicConf`
   (`shutdown_drain_delay`, `docker_labels_enabled`, `docker_labels_server`,
   `docker_labels_tls_server`), `listener_tls_files_hash`,
   `ServerConf::tls_files_hash`, and `StreamConf::tls_files_hash`.
+- **pingap-discovery**: adds `StaticDiscovery` (`with_enablement`, `replace`,
+  `set_enabled`), `resolve_static_backends`, and `backend_hash_key` for
+  live static endpoint updates; see
+  [pingap-discovery](../pingap-discovery/README.md).
+- **pingap-upstream**: adds `prepare_upstreams` and `PreparedUpstreams` for
+  two-phase live upstream reloads (in-place Endpoint Refresh and
+  state-migrating Upstream Rebuild), and replaces the public `Upstream.key`
+  field with `Upstream::key(&self) -> String`.
 - **pingap-core**: `ConnectionInfo::remote_addr` and
   `ConnectionInfo::server_addr` changed from `Option<String>` to
   `Option<AddrStr>` (stack-inlined up to 45 bytes with

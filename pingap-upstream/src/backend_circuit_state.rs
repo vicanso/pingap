@@ -152,6 +152,55 @@ impl BackendCircuitStates {
             config,
         }
     }
+
+    pub fn retain_addresses(
+        &self,
+        live_addrs: &std::collections::HashSet<String>,
+    ) {
+        self.backend_states
+            .retain(|addr, _| live_addrs.contains(addr));
+    }
+
+    pub fn migrate_from(
+        &self,
+        old: &Self,
+        allowed_addrs: &std::collections::HashSet<String>,
+    ) {
+        self.migrate_from_at(old, allowed_addrs, Instant::now());
+    }
+
+    fn migrate_from_at(
+        &self,
+        old: &Self,
+        allowed_addrs: &std::collections::HashSet<String>,
+        now: Instant,
+    ) {
+        let max_open_until = now + self.config.open_duration;
+        for entry in &old.backend_states {
+            let addr = entry.key();
+            if !allowed_addrs.contains(addr) {
+                continue;
+            }
+            let old_state = entry.value();
+            let code = old_state.current_state.load(Ordering::Relaxed);
+            if code != STATE_OPEN && code != STATE_HALF_OPEN {
+                continue;
+            }
+            let old_data =
+                old_state.data.lock().unwrap_or_else(|err| err.into_inner());
+            let migrated = BackendCircuitState {
+                current_state: AtomicU8::new(code),
+                data: Mutex::new(BreakerStateData {
+                    open_until: old_data.open_until.min(max_open_until),
+                    probes_sent: old_data.probes_sent,
+                    probes_expire_at: old_data
+                        .probes_expire_at
+                        .min(max_open_until),
+                }),
+            };
+            self.backend_states.insert(addr.clone(), Arc::new(migrated));
+        }
+    }
     fn get_or_create_backend_circuit_state(
         &self,
         address: &str,
@@ -575,5 +624,83 @@ mod tests {
         assert!(states.backend_states.contains_key(v6));
         assert!(states.is_backend_acceptable_str(v4));
         assert!(states.is_backend_acceptable_str(v6));
+    }
+
+    #[test]
+    fn test_retain_and_migrate_from_clamps_open_duration() {
+        let now = Instant::now();
+        let stats = BackendStats::new(Duration::from_secs(60), vec![]);
+        let old_states = BackendCircuitStates::new(CircuitBreakerConfig {
+            max_consecutive_failures: 1,
+            max_failure_percent: 0.0,
+            min_requests_threshold: 1,
+            half_open_consecutive_success_threshold: 2,
+            open_duration: Duration::from_secs(60),
+        });
+
+        let open_addr = "127.0.0.1:8080";
+        let half_open_addr = "127.0.0.1:8081";
+        let removed_addr = "127.0.0.1:8082";
+
+        stats.on_transport_failure(open_addr);
+        old_states.update_state_after_request_at(open_addr, true, &stats, now);
+        assert_eq!(STATE_OPEN, old_states.get_state_code(open_addr));
+
+        stats.on_transport_failure(half_open_addr);
+        old_states.update_state_after_request_at(
+            half_open_addr,
+            true,
+            &stats,
+            now,
+        );
+        assert!(old_states.is_backend_acceptable_at(
+            half_open_addr,
+            now + Duration::from_secs(61)
+        ));
+        assert_eq!(STATE_HALF_OPEN, old_states.get_state_code(half_open_addr));
+
+        stats.on_transport_failure(removed_addr);
+        old_states.update_state_after_request_at(
+            removed_addr,
+            true,
+            &stats,
+            now,
+        );
+        assert_eq!(STATE_OPEN, old_states.get_state_code(removed_addr));
+
+        let new_states = BackendCircuitStates::new(CircuitBreakerConfig {
+            max_consecutive_failures: 1,
+            max_failure_percent: 0.0,
+            min_requests_threshold: 1,
+            half_open_consecutive_success_threshold: 2,
+            open_duration: Duration::from_secs(5),
+        });
+        let allowed = std::collections::HashSet::from([
+            open_addr.to_string(),
+            half_open_addr.to_string(),
+        ]);
+        new_states.migrate_from_at(&old_states, &allowed, now);
+
+        assert_eq!(STATE_OPEN, new_states.get_state_code(open_addr));
+        assert!(
+            !new_states.is_backend_acceptable_at(
+                open_addr,
+                now + Duration::from_secs(1)
+            )
+        );
+        assert!(
+            new_states.is_backend_acceptable_at(
+                open_addr,
+                now + Duration::from_secs(6)
+            )
+        );
+        assert_eq!(STATE_HALF_OPEN, new_states.get_state_code(half_open_addr));
+        assert_eq!(STATE_CLOSED, new_states.get_state_code(removed_addr));
+
+        old_states.retain_addresses(&std::collections::HashSet::from([
+            open_addr.to_string(),
+        ]));
+        assert_eq!(STATE_OPEN, old_states.get_state_code(open_addr));
+        assert_eq!(STATE_CLOSED, old_states.get_state_code(removed_addr));
     }
 }

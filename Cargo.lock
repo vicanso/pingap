@@ -4144,6 +4144,7 @@ dependencies = [
 name = "pingap-discovery"
 version = "0.17.0"
 dependencies = [
+ "arc-swap",
  "async-trait",
  "bollard",
  "futures",

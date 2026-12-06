@@ -248,7 +248,10 @@ mod common;
 mod dns;
 mod docker;
 mod docker_labels;
-pub use common::{is_static_discovery, new_static_discovery};
+mod static_discovery;
+pub use common::{
+    is_static_discovery, new_static_discovery, resolve_static_backends,
+};
 pub use dns::{
     is_dns_discovery, is_srv_discovery, new_dns_discover_backends,
     new_srv_discover_backends,
@@ -258,6 +261,7 @@ pub use docker_labels::{
     ContainerEndpoint, ContainerLabelInput, DockerLabelRoute,
     DockerLabelWatcher, extract_routes_from_containers,
 };
+pub use static_discovery::{StaticDiscovery, backend_hash_key};
 
 #[cfg(test)]
 mod tests {

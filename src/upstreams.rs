@@ -18,13 +18,11 @@ use pingap_config::UpstreamConf;
 use pingap_core::{Error, NotificationSender};
 use pingap_upstream::{
     Upstream, UpstreamProvider, Upstreams, new_ahash_upstreams,
+    prepare_upstreams,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::LazyLock;
-use tracing::error;
-
-static LOG_TARGET: &str = "main::upstreams";
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 
@@ -93,61 +91,19 @@ pub async fn try_update_upstreams(
     sender: Option<Arc<NotificationSender>>,
 ) -> Result<Vec<String>> {
     // Built off the thread the reload runs on: an upstream with static
-    // addresses resolves their names when it is built, with a blocking
-    // call.
+    // addresses resolves their names when it is built or refreshed, with a
+    // blocking call.
     let configs = upstream_configs.clone();
-    let built = tokio::task::spawn_blocking(move || {
-        new_ahash_upstreams(&configs, UPSTREAM_PROVIDER.clone(), sender)
+    let prepared = tokio::task::spawn_blocking(move || {
+        prepare_upstreams(&configs, UPSTREAM_PROVIDER.clone(), sender)
             .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())
-    .and_then(|built| built);
-    let (mut upstreams, updated_upstreams) =
-        built.map_err(|message| Error::Invalid { message })?;
-    // run health check before switch to new upstream, all of them at
-    // once: one after the other, every upstream that changed added its
-    // own wait - up to the connect timeout of a backend that is down - to
-    // the time the whole reload took to come into effect.
-    let mut checks = tokio::task::JoinSet::new();
-    // Which upstream a check that did not finish was of.
-    let mut checking = HashMap::new();
-    for (name, up) in upstreams.iter() {
-        // no need to run health check if not new upstream
-        if !updated_upstreams.contains(name) {
-            continue;
-        }
-        let (name, up) = (name.clone(), up.clone());
-        let upstream = name.clone();
-        let check = checks.spawn(async move {
-            let result = up.run_health_check().await;
-            (name, result.map_err(|e| e.to_string()))
-        });
-        checking.insert(check.id(), upstream);
-    }
-    while let Some(checked) = checks.join_next().await {
-        match checked {
-            Ok((_, Ok(()))) => {},
-            Ok((name, Err(error))) => {
-                error!(
-                    target: LOG_TARGET,
-                    error,
-                    upstream = name,
-                    "update upstream health check fail"
-                );
-            },
-            // A check that panicked: the upstream goes into service as it
-            // is, which is what a check that failed leaves as well.
-            Err(error) => {
-                error!(
-                    target: LOG_TARGET,
-                    error = %error,
-                    upstream = checking.get(&error.id()),
-                    "update upstream health check did not finish"
-                );
-            },
-        }
-    }
+    .and_then(|prepared| prepared)
+    .map_err(|message| Error::Invalid { message })?;
+
+    let (mut upstreams, updated_upstreams) = prepared.activate().await;
     for (name, upstream) in UPSTREAM_PROVIDER.list() {
         upstreams.entry(name).or_insert(upstream);
     }
@@ -178,4 +134,92 @@ pub fn remove_unconfigured_upstreams(
         .map(|(name, upstream)| (name.clone(), upstream.clone()))
         .collect();
     UPSTREAM_PROVIDER.store(upstreams);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pingap_core::UpstreamInstance;
+    use pretty_assertions::assert_eq;
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn test_upstreams_endpoint_refresh_remark_and_rebuild() {
+        let listener_a = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener_b = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr_a = listener_a.local_addr().unwrap().to_string();
+        let addr_b = listener_b.local_addr().unwrap().to_string();
+
+        let mut conf = UpstreamConf {
+            addrs: vec![addr_a.clone()],
+            enable_tracer: Some(true),
+            enable_backend_stats: Some(true),
+            read_timeout: Some(Duration::from_secs(5)),
+            ..Default::default()
+        };
+        try_init_upstreams(
+            &HashMap::from([("up_reload_test".to_string(), conf.clone())]),
+            None,
+        )
+        .unwrap();
+
+        let provider = new_upstream_provider();
+        let u0 = provider.get("up_reload_test").unwrap();
+
+        // 1. Endpoint Refresh preserves Arc<Upstream>.
+        conf.addrs = vec![addr_a.clone(), addr_b.clone()];
+        let updated = try_update_upstreams(
+            &HashMap::from([("up_reload_test".to_string(), conf.clone())]),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(vec!["up_reload_test".to_string()], updated);
+        let u1 = provider.get("up_reload_test").unwrap();
+        assert!(Arc::ptr_eq(&u0, &u1));
+        assert_eq!(2, u1.backend_count());
+
+        // 2. Remark-only change keeps Arc<Upstream> in 0ms and reports modified.
+        conf.remark = Some("canary".to_string());
+        let updated = try_update_upstreams(
+            &HashMap::from([("up_reload_test".to_string(), conf.clone())]),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(vec!["up_reload_test".to_string()], updated);
+        let u2 = provider.get("up_reload_test").unwrap();
+        assert!(Arc::ptr_eq(&u1, &u2));
+
+        // 3. Policy change triggers Upstream Rebuild and migrates runtime stats.
+        u2.on_transport_failure(&addr_a);
+        conf.read_timeout = Some(Duration::from_secs(15));
+        let updated = try_update_upstreams(
+            &HashMap::from([("up_reload_test".to_string(), conf)]),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(vec!["up_reload_test".to_string()], updated);
+        let u3 = provider.get("up_reload_test").unwrap();
+        assert!(!Arc::ptr_eq(&u2, &u3));
+        assert_eq!(Some(0), u3.connected());
+        assert_eq!(
+            1,
+            u3.stats()
+                .backend_stats
+                .get(&addr_a)
+                .unwrap()
+                .total_requests
+        );
+
+        // 4. Two-step removal keeps upstream until remove_unconfigured_upstreams.
+        let empty = HashMap::new();
+        let updated = try_update_upstreams(&empty, None).await.unwrap();
+        assert!(updated.is_empty());
+        assert!(provider.get("up_reload_test").is_some());
+        remove_unconfigured_upstreams(&empty);
+        assert!(provider.get("up_reload_test").is_none());
+    }
 }

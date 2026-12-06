@@ -54,6 +54,19 @@ impl FirstRound {
         self.active.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn record_check(&self) {
+        if self.is_active() {
+            self.checked.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Ends the first round immediately when rebuilding an upstream whose
+    /// health probe semantics are unchanged, keeping prior backend readiness.
+    pub(crate) fn finish_immediately(&self) {
+        self.checked.fetch_max(1, Ordering::Relaxed);
+        self.active.store(false, Ordering::Relaxed);
+    }
+
     /// Ends the first round once a round actually checked a backend. A
     /// round with nothing to check - discovery has not found any backend
     /// yet, or failed - leaves it active, so the first backends that do
@@ -84,9 +97,7 @@ impl FirstRoundHealthCheck {
 #[async_trait]
 impl HealthCheck for FirstRoundHealthCheck {
     async fn check(&self, target: &Backend) -> pingora::Result<()> {
-        if self.first_round.is_active() {
-            self.first_round.checked.fetch_add(1, Ordering::Relaxed);
-        }
+        self.first_round.record_check();
         self.inner.check(target).await
     }
 

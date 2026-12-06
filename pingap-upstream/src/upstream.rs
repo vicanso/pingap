@@ -20,6 +20,10 @@ use crate::backend_stats::{BackendStats, WindowStats};
 use crate::first_round::{FirstRound, FirstRoundHealthCheck};
 use crate::hash_strategy::HashStrategy;
 use crate::peer_tracer::UpstreamPeerTracer;
+use crate::reload::{
+    BackendEnabler, BackendGate, GatedHealthCheck, HealthProbeSpec,
+    SharedHealthCheck,
+};
 use crate::{LOG_TARGET, UpstreamProvider, Upstreams};
 use ahash::AHashMap;
 use arc_swap::{ArcSwap, ArcSwapOption};
@@ -30,8 +34,7 @@ use dashmap::{DashMap, DashSet};
 use derive_more::Debug;
 use futures_util::FutureExt;
 use http::StatusCode;
-use pingap_config::Hashable;
-use pingap_config::UpstreamConf;
+use pingap_config::{Hashable, UpstreamConf};
 use pingap_core::InflightGuard;
 use pingap_core::LocationInstance;
 use pingap_core::UpstreamInstance;
@@ -43,19 +46,21 @@ use pingap_core::{
 };
 use pingap_core::{NotificationData, NotificationLevel, NotificationSender};
 use pingap_discovery::{
-    Discovery, TRANSPARENT_DISCOVERY, is_dns_discovery, is_docker_discovery,
-    is_srv_discovery, is_static_discovery, new_dns_discover_backends,
-    new_docker_discover_backends, new_srv_discover_backends,
-    new_static_discovery,
+    Discovery, StaticDiscovery, TRANSPARENT_DISCOVERY, is_dns_discovery,
+    is_docker_discovery, is_srv_discovery, is_static_discovery,
+    new_dns_discover_backends, new_docker_discover_backends,
+    new_srv_discover_backends, resolve_static_backends,
 };
 use pingap_health::{HealthCheckPeer, new_health_check_with_peer};
-use pingora::lb::Backend;
-use pingora::lb::UpdateTimings;
-use pingora::lb::health_check::{HealthObserve, HealthObserveCallback};
+use pingora::lb::health_check::{
+    HealthCheck, HealthObserve, HealthObserveCallback,
+};
 use pingora::lb::selection::{
     BackendIter, BackendSelection, Consistent, RoundRobin,
 };
-use pingora::lb::{Backends, LoadBalancer};
+use pingora::lb::{
+    Backend, Backends, HealthRegistry, LoadBalancer, UpdateTimings,
+};
 use pingora::protocols::ALPN;
 use pingora::protocols::l4::ext::TcpKeepalive;
 use pingora::protocols::l4::socket::SocketAddr as BackendAddr;
@@ -72,7 +77,7 @@ use pingora::utils::tls::{WrappedX509, parse_x509};
 #[cfg(feature = "tls-rustls")]
 use rustls_pki_types::{CertificateDer, pem::PemObject};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{BuildHasher, DefaultHasher, Hash, Hasher, RandomState};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{
@@ -171,14 +176,14 @@ impl SlowStartBackend {
 }
 
 #[derive(Debug)]
-struct SlowStart {
+pub(crate) struct SlowStart {
     duration_ms: u64,
     epoch: Instant,
     states: DashMap<BackendAddr, Arc<SlowStartBackend>>,
 }
 
 impl SlowStart {
-    fn new(duration: Duration) -> Self {
+    pub(crate) fn new(duration: Duration) -> Self {
         let duration_ms = u64::try_from(duration.as_millis())
             .unwrap_or(u64::MAX)
             .max(1);
@@ -187,6 +192,41 @@ impl SlowStart {
             epoch: Instant::now(),
             states: DashMap::new(),
         }
+    }
+
+    pub(crate) fn clone_with_duration(
+        &self,
+        duration: Duration,
+        allowed_addrs: &HashSet<BackendAddr>,
+    ) -> Self {
+        let duration_ms = u64::try_from(duration.as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        let states = DashMap::new();
+        for entry in &self.states {
+            if !allowed_addrs.contains(entry.key()) {
+                continue;
+            }
+            let copied = SlowStartBackend {
+                was_down: AtomicBool::new(
+                    entry.was_down.load(Ordering::Acquire),
+                ),
+                recovered_at_ms: AtomicU64::new(
+                    entry.recovered_at_ms.load(Ordering::Acquire),
+                ),
+                seq: AtomicU64::new(entry.seq.load(Ordering::Relaxed)),
+            };
+            states.insert(entry.key().clone(), Arc::new(copied));
+        }
+        Self {
+            duration_ms,
+            epoch: self.epoch,
+            states,
+        }
+    }
+
+    pub(crate) fn retain_addrs(&self, live_addrs: &HashSet<BackendAddr>) {
+        self.states.retain(|addr, _| live_addrs.contains(addr));
     }
 
     #[inline]
@@ -247,7 +287,7 @@ impl SlowStart {
         next > cur
     }
 
-    fn record_initial_healthy(&self, addr: &BackendAddr) {
+    pub(crate) fn record_initial_healthy(&self, addr: &BackendAddr) {
         if let Some(state) = self.states.get(addr) {
             state.was_down.store(false, Ordering::Release);
             state.recovered_at_ms.store(0, Ordering::Release);
@@ -262,7 +302,7 @@ impl SlowStart {
             .or_insert_with(|| Arc::new(SlowStartBackend::warm()));
     }
 
-    fn mark_down(&self, addr: &BackendAddr) {
+    pub(crate) fn mark_down(&self, addr: &BackendAddr) {
         if let Some(state) = self.states.get(addr) {
             state.was_down.store(true, Ordering::Release);
             state.recovered_at_ms.store(0, Ordering::Release);
@@ -299,7 +339,7 @@ impl SlowStart {
         }
     }
 
-    fn note_recovered(&self, addr: &BackendAddr) {
+    pub(crate) fn note_recovered(&self, addr: &BackendAddr) {
         let start = self.now_offset_ms().max(1);
         if let Some(state) = self.states.get(addr) {
             state.was_down.store(false, Ordering::Release);
@@ -320,6 +360,7 @@ struct SlowStartHealthCheck {
     inner: Box<dyn pingora::lb::health_check::HealthCheck + Send + Sync>,
     first_round: Arc<FirstRound>,
     slow_start: Arc<SlowStart>,
+    seed_initial_warm: bool,
 }
 
 #[async_trait]
@@ -327,12 +368,14 @@ impl pingora::lb::health_check::HealthCheck for SlowStartHealthCheck {
     async fn check(&self, target: &Backend) -> pingora::Result<()> {
         let is_first_round = self.first_round.is_active();
         let result = self.inner.check(target).await;
-        match (is_first_round, result.is_ok()) {
-            (true, true) => {
+        match (is_first_round, self.seed_initial_warm, result.is_ok()) {
+            (true, true, true) => {
                 self.slow_start.record_initial_healthy(&target.addr)
             },
-            (_, false) => self.slow_start.mark_down(&target.addr),
-            (false, true) => self.slow_start.on_check_pass(&target.addr),
+            (true, false, true) | (false, _, true) => {
+                self.slow_start.on_check_pass(&target.addr)
+            },
+            (_, _, false) => self.slow_start.mark_down(&target.addr),
         }
         result
     }
@@ -391,11 +434,31 @@ fn is_less_loaded(a: (u64, u64), b: (u64, u64)) -> bool {
 /// The requests in flight on each backend of an upstream that chooses
 /// by them (`algo = "least_conn"`).
 #[derive(Default)]
-struct InflightCounts {
+pub(crate) struct InflightCounts {
     counts: DashMap<BackendAddr, Arc<AtomicU32>>,
 }
 
 impl InflightCounts {
+    pub(crate) fn clone_for_addrs(
+        &self,
+        allowed: Option<&HashSet<BackendAddr>>,
+    ) -> Self {
+        let counts = DashMap::new();
+        for entry in &self.counts {
+            if allowed.is_some_and(|set| !set.contains(entry.key())) {
+                continue;
+            }
+            counts.insert(entry.key().clone(), entry.value().clone());
+        }
+        Self { counts }
+    }
+
+    pub(crate) fn retain_live(&self, live_addrs: &HashSet<BackendAddr>) {
+        self.counts.retain(|addr, count| {
+            live_addrs.contains(addr) || count.load(Ordering::Relaxed) > 0
+        });
+    }
+
     fn load(&self, backend: &Backend) -> u32 {
         self.counts
             .get(&backend.addr)
@@ -424,11 +487,15 @@ const MAX_CACHED_BACKEND_ADDRESSES: usize = 2048;
 /// bookkeeping, access logs, and OpenTelemetry attributes avoid formatting
 /// `peer.address().to_string()` on every request.
 #[derive(Default)]
-struct BackendAddressCache {
+pub(crate) struct BackendAddressCache {
     addrs: DashMap<BackendAddr, Arc<str>>,
 }
 
 impl BackendAddressCache {
+    pub(crate) fn retain_addrs(&self, live_addrs: &HashSet<BackendAddr>) {
+        self.addrs.retain(|addr, _| live_addrs.contains(addr));
+    }
+
     #[inline]
     fn of(&self, addr: &BackendAddr) -> Arc<str> {
         if let Some(cached) = self.addrs.get(addr) {
@@ -519,10 +586,10 @@ fn backend_id(backend: &Backend) -> u64 {
     hash.0
 }
 
-enum SelectionLb {
-    RoundRobin(LoadBalancer<RoundRobin>),
+pub(crate) enum SelectionLb {
+    RoundRobin(Arc<LoadBalancer<RoundRobin>>),
     Consistent {
-        lb: LoadBalancer<Consistent>,
+        lb: Arc<LoadBalancer<Consistent>>,
         hash: HashStrategy,
     },
     Transparent,
@@ -544,11 +611,22 @@ impl SelectionLb {
             SelectionLb::Transparent => (Duration::ZERO, Duration::ZERO),
         }
     }
-    async fn update(&self) -> pingora::Result<()> {
+    pub(crate) async fn update(&self) -> pingora::Result<()> {
         match self {
             SelectionLb::RoundRobin(lb) => lb.update().await,
             SelectionLb::Consistent { lb, .. } => lb.update().await,
             SelectionLb::Transparent => Ok(()),
+        }
+    }
+    pub(crate) fn set_enable(&self, backend: &Backend, enabled: bool) {
+        match self {
+            SelectionLb::RoundRobin(lb) => {
+                lb.backends().set_enable(backend, enabled);
+            },
+            SelectionLb::Consistent { lb, .. } => {
+                lb.backends().set_enable(backend, enabled);
+            },
+            SelectionLb::Transparent => {},
         }
     }
     /// Timings of the latest backend refresh, `None` until one completed.
@@ -586,7 +664,43 @@ pub struct Upstream {
     pub span_name: Box<str>,
 
     /// Hash key used to detect configuration changes
-    pub key: String,
+    #[debug(skip)]
+    current_key: ArcSwap<String>,
+
+    /// Policy hash key (excludes `addrs` and `remark`, normalizes discovery)
+    pub(crate) policy_key: String,
+
+    /// Raw configured addresses as written in `UpstreamConf::addrs`
+    #[debug(skip)]
+    configured_addrs: ArcSwap<Vec<String>>,
+
+    /// Whether this upstream uses static service discovery
+    pub(crate) is_static_discovery: bool,
+
+    /// Whether an explicit `health_check` URL was configured
+    pub(crate) explicit_health_check: bool,
+
+    /// Live-updatable static service discovery handle (when static)
+    #[debug(skip)]
+    pub(crate) static_discovery: Option<StaticDiscovery>,
+
+    /// Reload health gate tracking unverified newly added or unready backends
+    #[debug(skip)]
+    pub(crate) gate: Arc<BackendGate>,
+
+    /// Underlying active health check before Pingora/FirstRound/SlowStart/Gate wrapping
+    #[debug(skip)]
+    pub(crate) raw_hc: Option<Arc<dyn HealthCheck + Send + Sync>>,
+
+    /// Normalized probe spec used to decide rebuild health continuity
+    pub(crate) health_probe_spec: HealthProbeSpec,
+
+    /// Whether active health checks run concurrently across backends
+    pub(crate) parallel_health_check: bool,
+
+    /// Serializes concurrent Endpoint Refresh updates on this upstream
+    #[debug(skip)]
+    pub(crate) update_lock: tokio::sync::Mutex<()>,
 
     /// Whether to use TLS for connections to backend servers
     tls: bool,
@@ -600,11 +714,11 @@ pub struct Upstream {
     /// - Consistent: Uses consistent hashing
     /// - Transparent: Direct passthrough
     #[debug("lb")]
-    lb: SelectionLb,
+    pub(crate) lb: SelectionLb,
 
     /// The requests in flight per backend, with `algo = "least_conn"`.
     #[debug(skip)]
-    least_conn: Option<InflightCounts>,
+    pub(crate) least_conn: Option<InflightCounts>,
 
     /// The cookie that keeps a client on its backend, with
     /// `algo = "sticky:<cookie>"`.
@@ -612,7 +726,7 @@ pub struct Upstream {
 
     /// Whether a request goes to a backend all the same when none of
     /// them is healthy.
-    fail_open: bool,
+    pub(crate) fail_open: bool,
 
     /// Whose turn it is among backends that are taken unhealthy.
     #[debug(skip)]
@@ -684,7 +798,7 @@ pub struct Upstream {
     ipv4_only: bool,
 
     /// Tracer for monitoring active connections to this upstream
-    peer_tracer: Option<UpstreamPeerTracer>,
+    pub(crate) peer_tracer: Option<UpstreamPeerTracer>,
 
     /// Generic tracer interface for connection monitoring
     tracer: Option<Tracer>,
@@ -694,23 +808,23 @@ pub struct Upstream {
 
     /// Backend stats, success and fail count
     #[debug("backend_stats")]
-    backend_stats: Option<BackendStats>,
+    pub(crate) backend_stats: Option<Arc<BackendStats>>,
 
     /// Circuit breaker states
     #[debug("circuit_breaker_states")]
-    circuit_breaker_states: Option<BackendCircuitStates>,
+    pub(crate) circuit_breaker_states: Option<BackendCircuitStates>,
 
     /// Set until the first health check round has checked a backend;
     /// during it one failed check is enough to mark a backend unhealthy.
-    first_round: Arc<FirstRound>,
+    pub(crate) first_round: Arc<FirstRound>,
 
     /// Backend slow-start state, present when `slow_start` is configured.
     #[debug("slow_start")]
-    slow_start: Option<Arc<SlowStart>>,
+    pub(crate) slow_start: Option<Arc<SlowStart>>,
 
     /// Cached `Arc<str>` per backend socket address for zero-allocation lookup.
     #[debug(skip)]
-    address_cache: BackendAddressCache,
+    pub(crate) address_cache: BackendAddressCache,
 
     /// Cached cumulative-weight table for O(log N) independent P2C sampling.
     #[debug(skip)]
@@ -725,6 +839,9 @@ pub struct Upstream {
 /// changes, giving O(log N) independent weighted P2C sampling without advancing
 /// Pingora's `RoundRobin` cursor or flattening large weights.
 struct P2cTable {
+    // Retains the backing `BTreeSet` allocation so a freed address cannot be
+    // reused by a later update while `set_ptr` still matches.
+    _set: Arc<BTreeSet<Backend>>,
     set_ptr: usize,
     entries: Box<[(u64, Backend)]>,
     total_weight: u64,
@@ -739,6 +856,7 @@ impl P2cTable {
             entries.push((total, backend.clone()));
         }
         Self {
+            _set: Arc::clone(set),
             set_ptr: Arc::as_ptr(set) as usize,
             entries: entries.into_boxed_slice(),
             total_weight: total.max(1),
@@ -756,11 +874,68 @@ impl P2cTable {
     }
 }
 
-// Creates new backend servers based on discovery method (DNS/Docker/Static)
-fn new_backends(
+fn backend_addr_hash(addr: &BackendAddr) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    addr.hash(&mut hasher);
+    hasher.finish()
+}
+
+pub(crate) fn build_discovery(
+    conf: &UpstreamConf,
+    sender: Option<Arc<NotificationSender>>,
+) -> Discovery {
+    let tls = conf.sni.as_ref().is_some_and(|item| !item.is_empty());
+    let mut discovery = Discovery::new(conf.addrs.clone())
+        .with_ipv4_only(conf.ipv4_only.unwrap_or_default())
+        .with_tls(tls)
+        .with_sender(sender);
+    if let Some(dns_server) = &conf.dns_server {
+        discovery = discovery.with_dns_server(dns_server.clone());
+    }
+    if let Some(dns_domain) = &conf.dns_domain {
+        discovery = discovery.with_domain(dns_domain.clone());
+    }
+    if let Some(dns_search) = &conf.dns_search {
+        discovery = discovery.with_search(dns_search.clone());
+    }
+    discovery
+}
+
+fn new_static_backends(
+    discovery: &Discovery,
+    initial_enablement: Option<HashMap<u64, bool>>,
+) -> Result<(Backends, StaticDiscovery)> {
+    let upstreams =
+        resolve_static_backends(discovery).map_err(|e| Error::Common {
+            category: "static_discovery".to_string(),
+            message: e.to_string(),
+        })?;
+    let live = StaticDiscovery::with_enablement(
+        upstreams,
+        initial_enablement.unwrap_or_default(),
+    );
+    let registry = Arc::new(HealthRegistry::with_equivalence(|backend| {
+        backend_addr_hash(&backend.addr)
+    }));
+    let backends =
+        Backends::new_with_health_registry(Box::new(live.clone()), registry);
+    Ok((backends, live))
+}
+
+fn new_backends_with_static(
     discovery_category: &str,
     discovery: &Discovery,
-) -> Result<Backends> {
+    initial_enablement: Option<HashMap<u64, bool>>,
+) -> Result<(Backends, Option<StaticDiscovery>)> {
+    if discovery_category == "static"
+        || (!is_dns_discovery(discovery_category)
+            && !is_srv_discovery(discovery_category)
+            && !is_docker_discovery(discovery_category))
+    {
+        let (backends, live) =
+            new_static_backends(discovery, initial_enablement)?;
+        return Ok((backends, Some(live)));
+    }
     let (result, category) = match discovery_category {
         d if is_dns_discovery(d) => {
             (new_dns_discover_backends(discovery), "dns_discovery")
@@ -771,23 +946,48 @@ fn new_backends(
         d if is_docker_discovery(d) => {
             (new_docker_discover_backends(discovery), "docker_discovery")
         },
-        _ => (new_static_discovery(discovery), "static_discovery"),
+        _ => unreachable!(),
     };
-    result.map_err(|e| Error::Common {
+    let backends = result.map_err(|e| Error::Common {
         category: category.to_string(),
         message: e.to_string(),
-    })
+    })?;
+    Ok((backends, None))
 }
 
-fn update_health_check_params<S>(
+// Creates new backend servers based on discovery method (DNS/Docker/Static)
+#[cfg(test)]
+fn new_backends(
+    discovery_category: &str,
+    discovery: &Discovery,
+) -> Result<Backends> {
+    new_backends_with_static(discovery_category, discovery, None)
+        .map(|(backends, _)| backends)
+}
+
+struct HealthCheckWrapContext {
+    first_round: Arc<FirstRound>,
+    slow_start: Option<Arc<SlowStart>>,
+    seed_initial_warm: bool,
+    gate: Arc<BackendGate>,
+    enabler: Arc<BackendEnabler>,
+    client_cert_key: Option<Arc<CertKey>>,
+}
+
+struct BuiltLoadBalancer {
+    lb: SelectionLb,
+    static_discovery: Option<StaticDiscovery>,
+    raw_hc: Option<Arc<dyn HealthCheck + Send + Sync>>,
+    parallel_health_check: bool,
+}
+
+fn build_wrapped_health_check<S>(
     mut lb: LoadBalancer<S>,
     name: &str,
     conf: &UpstreamConf,
     sender: Option<Arc<NotificationSender>>,
-    first_round: &Arc<FirstRound>,
-    slow_start: Option<Arc<SlowStart>>,
-    client_cert_key: Option<Arc<CertKey>>,
-) -> Result<LoadBalancer<S>>
+    ctx: &HealthCheckWrapContext,
+) -> Result<(LoadBalancer<S>, Arc<dyn HealthCheck + Send + Sync>, bool)>
 where
     S: BackendSelection + 'static,
     S::Iter: BackendIter,
@@ -810,22 +1010,17 @@ where
             .map_err(|e| static_error(e.to_string()))?;
     }
 
-    let observe: Option<HealthObserveCallback> = if let Some(sender) = sender {
-        Some(Box::new(BackendObserveNotification::new(
-            name.to_string(),
-            sender.clone(),
-        )))
-    } else {
-        None
-    };
+    let observe: Option<HealthObserveCallback> = sender.map(|sender| {
+        Box::new(BackendObserveNotification::new(name.to_string(), sender))
+            as HealthObserveCallback
+    });
 
-    // Set up health checking for the backends
     let (health_check_conf, hc) = new_health_check_with_peer(
         name,
         conf.health_check.as_deref().unwrap_or_default(),
         observe,
         HealthCheckPeer {
-            client_cert_key,
+            client_cert_key: ctx.client_cert_key.clone(),
             connector: health_check_connector(conf),
         },
     )
@@ -833,50 +1028,82 @@ where
         message: e.to_string(),
         category: "health".to_string(),
     })?;
-    // Configure health checking
-    lb.parallel_health_check = health_check_conf.parallel_check;
-    let mut hc: Box<dyn pingora::lb::health_check::HealthCheck + Send + Sync> =
-        Box::new(FirstRoundHealthCheck::new(hc, first_round.clone()));
-    if let Some(slow_start) = slow_start {
-        hc = Box::new(SlowStartHealthCheck {
-            inner: hc,
-            first_round: first_round.clone(),
-            slow_start,
+
+    let raw_hc: Arc<dyn HealthCheck + Send + Sync> = Arc::from(hc);
+    let mut wrapped: Box<dyn HealthCheck + Send + Sync> =
+        Box::new(FirstRoundHealthCheck::new(
+            Box::new(SharedHealthCheck(raw_hc.clone())),
+            ctx.first_round.clone(),
+        ));
+    if let Some(slow_start) = &ctx.slow_start {
+        wrapped = Box::new(SlowStartHealthCheck {
+            inner: wrapped,
+            first_round: ctx.first_round.clone(),
+            slow_start: slow_start.clone(),
+            seed_initial_warm: ctx.seed_initial_warm,
         });
     }
-    lb.set_health_check(hc);
+    wrapped = Box::new(GatedHealthCheck {
+        inner: wrapped,
+        gate: ctx.gate.clone(),
+        enabler: ctx.enabler.clone(),
+    });
+    lb.parallel_health_check = health_check_conf.parallel_check;
+    let parallel = lb.parallel_health_check;
+    lb.set_health_check(wrapped);
     lb.update_frequency = update_frequency;
     lb.health_check_frequency = Some(health_check_conf.check_frequency);
-    Ok(lb)
+    Ok((lb, raw_hc, parallel))
+}
+
+fn new_round_robin_lb(
+    backends: Backends,
+    name: &str,
+    conf: &UpstreamConf,
+    sender: Option<Arc<NotificationSender>>,
+    static_discovery: Option<StaticDiscovery>,
+    mut ctx: HealthCheckWrapContext,
+) -> Result<BuiltLoadBalancer> {
+    let lb = LoadBalancer::<RoundRobin>::from_backends(backends);
+    let (lb, raw_hc, parallel_health_check) =
+        build_wrapped_health_check(lb, name, conf, sender, &ctx)?;
+    let lb = Arc::new(lb);
+    ctx.enabler.attach_round_robin(&lb);
+    let _ = &mut ctx;
+    Ok(BuiltLoadBalancer {
+        lb: SelectionLb::RoundRobin(lb),
+        static_discovery,
+        raw_hc: Some(raw_hc),
+        parallel_health_check,
+    })
+}
+
+struct LoadBalancerBuildParams<'a> {
+    first_round: &'a Arc<FirstRound>,
+    slow_start: Option<Arc<SlowStart>>,
+    seed_initial_warm: bool,
+    client_cert_key: Option<Arc<CertKey>>,
+    gate: Arc<BackendGate>,
+    initial_enablement: Option<HashMap<u64, bool>>,
 }
 
 /// Creates a new load balancer instance based on the provided configuration
-///
-/// # Arguments
-/// * `name` - Name identifier for the upstream service
-/// * `conf` - Configuration for the upstream service
-///
-/// # Returns
-/// * `Result<SelectionLb>` - Returns the load balancer
 fn new_load_balancer(
     name: &str,
     conf: &UpstreamConf,
     sender: Option<Arc<NotificationSender>>,
-    first_round: &Arc<FirstRound>,
-    slow_start: Option<Arc<SlowStart>>,
-    client_cert_key: Option<Arc<CertKey>>,
-) -> Result<SelectionLb> {
-    // Determine the service discovery method
+    params: LoadBalancerBuildParams<'_>,
+) -> Result<BuiltLoadBalancer> {
     let discovery_category = conf.guess_discovery();
-    // For transparent discovery, return early with no load balancing. It
-    // has no addresses of its own - a request goes where it points - so
-    // this comes before the check for them: `addrs = []`, which is how the
-    // documentation writes such an upstream, used to be refused.
     if discovery_category == TRANSPARENT_DISCOVERY {
-        return Ok(SelectionLb::Transparent);
+        return Ok(BuiltLoadBalancer {
+            lb: SelectionLb::Transparent,
+            static_discovery: None,
+            raw_hc: None,
+            parallel_health_check: false,
+        });
     }
 
-    // Validate that addresses are provided
     if conf.addrs.is_empty() {
         return Err(Error::Common {
             category: "new_upstream".to_string(),
@@ -884,32 +1111,23 @@ fn new_load_balancer(
         });
     }
 
-    // Determine if TLS should be enabled based on SNI configuration
-    let tls = conf
-        .sni
-        .as_ref()
-        .map(|item| !item.is_empty())
-        .unwrap_or_default();
+    let discovery = build_discovery(conf, sender.clone());
+    let (backends, static_discovery) = new_backends_with_static(
+        &discovery_category,
+        &discovery,
+        params.initial_enablement,
+    )?;
 
-    // Create backend servers using the configured addresses and discovery method
-    let mut discovery = Discovery::new(conf.addrs.clone())
-        .with_ipv4_only(conf.ipv4_only.unwrap_or_default())
-        .with_tls(tls)
-        .with_sender(sender.clone());
-    if let Some(dns_server) = &conf.dns_server {
-        discovery = discovery.with_dns_server(dns_server.clone());
-    }
-    if let Some(dns_domain) = &conf.dns_domain {
-        discovery = discovery.with_domain(dns_domain.clone());
-    }
-    if let Some(dns_search) = &conf.dns_search {
-        discovery = discovery.with_search(dns_search.clone());
-    }
-    let backends = new_backends(&discovery_category, &discovery)?;
+    let enabler = Arc::new(BackendEnabler::new(static_discovery.clone()));
+    let ctx = HealthCheckWrapContext {
+        first_round: params.first_round.clone(),
+        slow_start: params.slow_start,
+        seed_initial_warm: params.seed_initial_warm,
+        gate: params.gate,
+        enabler,
+        client_cert_key: params.client_cert_key,
+    };
 
-    // The algorithm: `round_robin`, or `hash:<type>[:<key>]` such as
-    // `hash:cookie:session_id`. An unknown name is an error rather than
-    // silently round robin (or path hashing).
     let algo = conf.algo.as_deref().unwrap_or("round_robin");
     let invalid = |message: String| Error::Common {
         category: "new_upstream".to_string(),
@@ -917,37 +1135,24 @@ fn new_load_balancer(
     };
     let mut parts = algo.splitn(3, ':');
     match parts.next().unwrap_or_default().trim() {
-        // `least_conn` walks the same set of backends and chooses among
-        // them itself, see `Upstream::select_least_conn`.
-        name @ ("" | "round_robin" | "least_conn") => {
-            // `least_conn:<anything>` was built as plain round robin: by
-            // its name here, and by the whole text where the counting is
-            // switched on.
-            if name == "least_conn"
+        algo_name @ ("" | "round_robin" | "least_conn") => {
+            if algo_name == "least_conn"
                 && parts.next().is_some_and(|rest| !rest.trim().is_empty())
             {
                 return Err(invalid(format!(
                     "algo {algo:?} is invalid, least_conn takes no parameter"
                 )));
             }
-            let lb = update_health_check_params(
-                LoadBalancer::<RoundRobin>::from_backends(backends),
+            new_round_robin_lb(
+                backends,
                 name,
                 conf,
                 sender,
-                first_round,
-                slow_start,
-                client_cert_key,
-            )?;
-            Ok(SelectionLb::RoundRobin(lb))
+                static_discovery,
+                ctx,
+            )
         },
-        // The backend a client was given first is the one it stays on,
-        // told by a cookie of the name that follows. Chosen by round
-        // robin where there is no cookie yet, see `select_sticky`.
         "sticky" => {
-            // All of what follows the name, as it is taken where the
-            // cookie is read: `sticky:route:a;b` was accepted for its
-            // `route` and then asked for a cookie `route:a;b`.
             let cookie = sticky_cookie_name(algo).unwrap_or_default();
             let valid = !cookie.is_empty()
                 && cookie.bytes().all(|byte| {
@@ -958,16 +1163,14 @@ fn new_load_balancer(
                     "algo {algo:?} is invalid, expected sticky:<cookie name>"
                 )));
             }
-            let lb = update_health_check_params(
-                LoadBalancer::<RoundRobin>::from_backends(backends),
+            new_round_robin_lb(
+                backends,
                 name,
                 conf,
                 sender,
-                first_round,
-                slow_start,
-                client_cert_key,
-            )?;
-            Ok(SelectionLb::RoundRobin(lb))
+                static_discovery,
+                ctx,
+            )
         },
         "hash" => {
             let hash_type = parts.next().unwrap_or_default().trim();
@@ -977,16 +1180,27 @@ fn new_load_balancer(
                     "hash type {hash_type:?} of algo {algo:?} is invalid, expected ip, url, path, header, cookie or query"
                 ))
             })?;
-            let lb = update_health_check_params(
-                LoadBalancer::<Consistent>::from_backends(backends),
-                name,
-                conf,
-                sender,
-                first_round,
-                None,
-                client_cert_key,
-            )?;
-            Ok(SelectionLb::Consistent { lb, hash })
+            let ctx_consistent = HealthCheckWrapContext {
+                slow_start: None,
+                ..ctx
+            };
+            let lb = LoadBalancer::<Consistent>::from_backends(backends);
+            let (lb, raw_hc, parallel_health_check) =
+                build_wrapped_health_check(
+                    lb,
+                    name,
+                    conf,
+                    sender,
+                    &ctx_consistent,
+                )?;
+            let lb = Arc::new(lb);
+            ctx_consistent.enabler.attach_consistent(&lb);
+            Ok(BuiltLoadBalancer {
+                lb: SelectionLb::Consistent { lb, hash },
+                static_discovery,
+                raw_hc: Some(raw_hc),
+                parallel_health_check,
+            })
         },
         _ => Err(invalid(format!(
             "algo {algo:?} is invalid, expected round_robin, least_conn, sticky:<cookie> or hash:<type>[:<key>]"
@@ -1512,6 +1726,67 @@ async fn resolve_host(
     Some(resolved)
 }
 
+#[derive(Default)]
+pub(crate) struct UpstreamBuildOptions {
+    pub(crate) seed_initial_warm: bool,
+    pub(crate) initial_enablement: Option<HashMap<u64, bool>>,
+    pub(crate) gate_override: Option<Arc<BackendGate>>,
+    pub(crate) slow_start_override: Option<Arc<SlowStart>>,
+    pub(crate) backend_stats_override: Option<Arc<BackendStats>>,
+    pub(crate) circuit_breaker_override: Option<BackendCircuitStates>,
+    pub(crate) least_conn_override: Option<InflightCounts>,
+    pub(crate) peer_tracer_override: Option<UpstreamPeerTracer>,
+}
+
+pub(crate) fn parse_failure_status_codes(
+    conf: &UpstreamConf,
+) -> Result<Vec<u16>> {
+    conf.backend_failure_status_code
+        .as_deref()
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|code| !code.is_empty())
+        .map(|code| {
+            code.parse::<u16>()
+                .ok()
+                .filter(|code| StatusCode::from_u16(*code).is_ok())
+                .ok_or_else(|| Error::Common {
+                    category: "new_upstream".to_string(),
+                    message: format!(
+                        "backend failure status code {code:?} is invalid"
+                    ),
+                })
+        })
+        .collect()
+}
+
+pub(crate) fn new_circuit_breaker_states(
+    conf: &UpstreamConf,
+) -> Option<BackendCircuitStates> {
+    let max_consecutive = conf
+        .circuit_break_max_consecutive_failures
+        .unwrap_or_default();
+    let max_percent =
+        conf.circuit_break_max_failure_percent.unwrap_or_default();
+    if max_consecutive == 0 && max_percent == 0 {
+        return None;
+    }
+    Some(BackendCircuitStates::new(CircuitBreakerConfig {
+        max_consecutive_failures: max_consecutive,
+        max_failure_percent: max_percent as f64,
+        min_requests_threshold: conf
+            .circuit_break_min_requests_threshold
+            .unwrap_or(10),
+        half_open_consecutive_success_threshold: conf
+            .circuit_break_half_open_consecutive_success_threshold
+            .unwrap_or(5),
+        open_duration: conf
+            .circuit_break_open_duration
+            .unwrap_or(Duration::from_secs(10)),
+    }))
+}
+
 impl Upstream {
     /// Creates a new Upstream instance from the provided configuration
     ///
@@ -1526,22 +1801,52 @@ impl Upstream {
         conf: &UpstreamConf,
         sender: Option<Arc<NotificationSender>>,
     ) -> Result<Self> {
-        let first_round = Arc::new(FirstRound::new());
-        let slow_start = conf
-            .slow_start
-            .filter(|duration| !duration.is_zero())
-            .map(|duration| Arc::new(SlowStart::new(duration)));
-        // Before the checks are made: an `https` one presents it too.
-        let client_cert_key = new_client_cert(conf)?;
-        let lb = new_load_balancer(
+        Self::new_with_options(
             name,
             conf,
             sender,
-            &first_round,
-            slow_start.clone(),
-            client_cert_key.clone(),
+            UpstreamBuildOptions {
+                seed_initial_warm: true,
+                ..Default::default()
+            },
+        )
+    }
+
+    pub(crate) fn new_with_options(
+        name: &str,
+        conf: &UpstreamConf,
+        sender: Option<Arc<NotificationSender>>,
+        opts: UpstreamBuildOptions,
+    ) -> Result<Self> {
+        let first_round = Arc::new(FirstRound::new());
+        let slow_start = opts.slow_start_override.or_else(|| {
+            conf.slow_start
+                .filter(|duration| !duration.is_zero())
+                .map(|duration| Arc::new(SlowStart::new(duration)))
+        });
+        let gate = opts.gate_override.unwrap_or_default();
+        // Before the checks are made: an `https` one presents it too.
+        let client_cert_key = new_client_cert(conf)?;
+        let built = new_load_balancer(
+            name,
+            conf,
+            sender,
+            LoadBalancerBuildParams {
+                first_round: &first_round,
+                slow_start: slow_start.clone(),
+                seed_initial_warm: opts.seed_initial_warm,
+                client_cert_key: client_cert_key.clone(),
+                gate: gate.clone(),
+                initial_enablement: opts.initial_enablement,
+            },
         )?;
         let key = conf.hash_key();
+        let policy_key = conf.policy_hash_key();
+        let is_static = is_static_discovery(&conf.guess_discovery());
+        let explicit_health_check = conf
+            .health_check
+            .as_deref()
+            .is_some_and(|item| !item.trim().is_empty());
         let sni = conf.sni.clone().unwrap_or_default();
         let tls = !sni.is_empty();
         let invalid = |message: String| Error::Common {
@@ -1568,72 +1873,62 @@ impl Upstream {
             conf.tcp_user_timeout,
         );
 
-        let peer_tracer = if conf.enable_tracer.unwrap_or_default() {
+        let peer_tracer = if let Some(tracer) = opts.peer_tracer_override {
+            Some(tracer)
+        } else if conf.enable_tracer.unwrap_or_default() {
             Some(UpstreamPeerTracer::new(name))
         } else {
             None
         };
-        let failure_status_codes = conf
-            .backend_failure_status_code
-            .as_deref()
-            .unwrap_or_default()
-            .split(',')
-            .map(str::trim)
-            .filter(|code| !code.is_empty())
-            .map(|code| {
-                code.parse::<u16>()
-                    .ok()
-                    .filter(|code| StatusCode::from_u16(*code).is_ok())
-                    .ok_or_else(|| {
-                        invalid(format!(
-                            "backend failure status code {code:?} is invalid"
-                        ))
-                    })
-            })
-            .collect::<Result<Vec<u16>>>()?;
+        let failure_status_codes = parse_failure_status_codes(conf)?;
         let tracer = peer_tracer
             .as_ref()
             .map(|peer_tracer| Tracer(Box::new(peer_tracer.to_owned())));
-        let circuit_break_max_consecutive_failures = conf
-            .circuit_break_max_consecutive_failures
-            .unwrap_or_default();
-        let circuit_break_max_failure_percent =
-            conf.circuit_break_max_failure_percent.unwrap_or_default();
-        let circuit_breaker_states = if circuit_break_max_consecutive_failures
-            > 0
-            || circuit_break_max_failure_percent > 0
+        let circuit_breaker_states = opts
+            .circuit_breaker_override
+            .or_else(|| new_circuit_breaker_states(conf));
+        let backend_stats = if let Some(stats) = opts.backend_stats_override {
+            Some(stats)
+        } else if conf
+            .enable_backend_stats
+            .unwrap_or(circuit_breaker_states.is_some())
         {
-            Some(BackendCircuitStates::new(CircuitBreakerConfig {
-                max_consecutive_failures:
-                    circuit_break_max_consecutive_failures,
-                max_failure_percent: circuit_break_max_failure_percent as f64,
-                min_requests_threshold: conf
-                    .circuit_break_min_requests_threshold
-                    .unwrap_or(10),
-                half_open_consecutive_success_threshold: conf
-                    .circuit_break_half_open_consecutive_success_threshold
-                    .unwrap_or(5),
-                open_duration: conf
-                    .circuit_break_open_duration
-                    .unwrap_or(Duration::from_secs(10)),
-            }))
+            Some(Arc::new(BackendStats::new(
+                conf.backend_stats_interval
+                    .unwrap_or_else(|| Duration::from_secs(60)),
+                failure_status_codes,
+            )))
         } else {
             None
+        };
+        let least_conn = if let Some(counts) = opts.least_conn_override {
+            Some(counts)
+        } else {
+            conf.algo
+                .as_deref()
+                .and_then(|algo| algo.split(':').next())
+                .is_some_and(|name| name.trim() == "least_conn")
+                .then(InflightCounts::default)
         };
 
         let up = Self {
             name: name.into(),
             span_name: format!("upstream.{name}").into_boxed_str(),
-            key,
+            current_key: ArcSwap::from_pointee(key),
+            policy_key,
+            configured_addrs: ArcSwap::from_pointee(conf.addrs.clone()),
+            is_static_discovery: is_static,
+            explicit_health_check,
+            static_discovery: built.static_discovery,
+            gate,
+            raw_hc: built.raw_hc,
+            health_probe_spec: HealthProbeSpec::from_conf(conf),
+            parallel_health_check: built.parallel_health_check,
+            update_lock: tokio::sync::Mutex::new(()),
             tls,
             sni,
-            lb,
-            least_conn: conf
-                .algo
-                .as_deref()
-                .and_then(|algo| algo.split(':').next())
-                .is_some_and(|name| name.trim() == "least_conn")
-                .then(InflightCounts::default),
+            lb: built.lb,
+            least_conn,
             sticky: conf
                 .algo
                 .as_deref()
@@ -1665,18 +1960,7 @@ impl Upstream {
             peer_tracer,
             tracer,
             processing: AtomicI32::new(0),
-            backend_stats: if conf
-                .enable_backend_stats
-                .unwrap_or(circuit_breaker_states.is_some())
-            {
-                Some(BackendStats::new(
-                    conf.backend_stats_interval
-                        .unwrap_or_else(|| Duration::from_secs(60)),
-                    failure_status_codes,
-                ))
-            } else {
-                None
-            },
+            backend_stats,
             circuit_breaker_states,
             first_round,
             slow_start,
@@ -1690,6 +1974,66 @@ impl Upstream {
             "new upstream: {up:?}"
         );
         Ok(up)
+    }
+
+    /// Returns the configuration hash key currently represented by this upstream.
+    pub fn key(&self) -> String {
+        self.current_key()
+    }
+
+    pub(crate) fn current_key(&self) -> String {
+        self.current_key.load().as_ref().clone()
+    }
+
+    pub(crate) fn set_current_key(&self, key: String) {
+        self.current_key.store(Arc::new(key));
+    }
+
+    pub(crate) fn configured_addrs(&self) -> Vec<String> {
+        self.configured_addrs.load().as_ref().clone()
+    }
+
+    pub(crate) fn set_configured_addrs(&self, addrs: Vec<String>) {
+        self.configured_addrs.store(Arc::new(addrs));
+    }
+
+    pub(crate) async fn update_lb(&self) -> pingora::Result<()> {
+        self.lb.update().await
+    }
+
+    pub(crate) fn set_enable_backend(&self, backend: &Backend, enabled: bool) {
+        if let Some(discovery) = &self.static_discovery {
+            discovery.set_enabled(backend, enabled);
+        }
+        self.lb.set_enable(backend, enabled);
+    }
+
+    pub(crate) fn clear_p2c_cache(&self) {
+        self.p2c_table.store(None);
+    }
+
+    pub(crate) fn known_backend_addrs(&self) -> HashSet<BackendAddr> {
+        self.get_backends()
+            .map(|backends| {
+                backends
+                    .get_backend()
+                    .iter()
+                    .map(|b| b.addr.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn known_addr_strings(&self) -> HashSet<String> {
+        let mut addrs: HashSet<String> = self
+            .known_backend_addrs()
+            .into_iter()
+            .map(|addr| addr.to_string())
+            .collect();
+        if let Some(cb) = &self.circuit_breaker_states {
+            addrs.extend(cb.get_all_state_codes().into_keys());
+        }
+        addrs
     }
 
     /// Returns a cached `Arc<str>` representation of `addr` so callers do not
@@ -2712,7 +3056,7 @@ pub fn new_ahash_upstreams(
         let key = conf.hash_key();
         if let Some(found) = upstream_provider.get(name) {
             // not modified
-            if found.key == key {
+            if found.current_key() == key {
                 upstreams.insert(name.to_string(), found);
                 continue;
             }
@@ -2764,11 +3108,12 @@ impl BackgroundTask for HealthCheckTask {
                 let (update_frequency, health_check_frequency) =
                     up.lb.get_health_frequency();
 
-                // the first time should match
-                // update check
-                if check_count == 0
-                    || (!update_frequency.is_zero()
-                        && check_frequency_matched(update_frequency))
+                // the first time should match update check (static discovery
+                // already loaded synchronously at construction / reload)
+                if !up.is_static_discovery
+                    && (check_count == 0
+                        || (!update_frequency.is_zero()
+                            && check_frequency_matched(update_frequency)))
                 {
                     let update_backend_start_time = Instant::now();
                     let result = up.lb.update().await;
@@ -2933,7 +3278,7 @@ mod tests {
     use pretty_assertions::assert_eq;
     use std::collections::HashMap;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicI32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
     use std::time::Duration;
     use tokio_test::io::Builder;
 
@@ -4323,13 +4668,18 @@ mod tests {
                 ..Default::default()
             },
             None,
-            &Arc::new(FirstRound::new()),
-            None,
-            None,
+            super::LoadBalancerBuildParams {
+                first_round: &Arc::new(FirstRound::new()),
+                slow_start: None,
+                seed_initial_warm: true,
+                client_cert_key: None,
+                gate: Arc::default(),
+                initial_enablement: None,
+            },
         )
         .unwrap();
         let (update_frequency, health_check_frequency) =
-            round_robin.get_health_frequency();
+            round_robin.lb.get_health_frequency();
         assert_eq!(Duration::from_secs(5), update_frequency);
         assert_eq!(Duration::from_secs(3), health_check_frequency);
 
@@ -4346,13 +4696,18 @@ mod tests {
                 ..Default::default()
             },
             None,
-            &Arc::new(FirstRound::new()),
-            None,
-            None,
+            super::LoadBalancerBuildParams {
+                first_round: &Arc::new(FirstRound::new()),
+                slow_start: None,
+                seed_initial_warm: true,
+                client_cert_key: None,
+                gate: Arc::default(),
+                initial_enablement: None,
+            },
         )
         .unwrap();
         let (update_frequency, health_check_frequency) =
-            consistent.get_health_frequency();
+            consistent.lb.get_health_frequency();
         assert_eq!(Duration::from_secs(10), update_frequency);
         assert_eq!(Duration::from_secs(2), health_check_frequency);
     }
@@ -5945,6 +6300,651 @@ mod tests {
                 <= super::MAX_TRANSPARENT_DNS_ENTRIES + 8,
             "cache len exceeded bound: {}",
             super::TRANSPARENT_DNS_CACHE.len()
+        );
+    }
+
+    struct MapProvider(HashMap<String, Arc<Upstream>>);
+
+    impl UpstreamProvider for MapProvider {
+        fn get(&self, name: &str) -> Option<Arc<Upstream>> {
+            self.0.get(name).cloned()
+        }
+
+        fn list(&self) -> Vec<(String, Arc<Upstream>)> {
+            self.0.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+        }
+    }
+
+    struct RecordingNotification {
+        events: Arc<
+            std::sync::Mutex<
+                Vec<(pingap_core::NotificationLevel, String, String)>,
+            >,
+        >,
+    }
+
+    #[async_trait::async_trait]
+    impl pingap_core::Notification for RecordingNotification {
+        async fn notify(&self, data: pingap_core::NotificationData) {
+            self.events.lock().unwrap().push((
+                data.level,
+                data.title,
+                data.message,
+            ));
+        }
+    }
+
+    async fn spawn_http_server(
+        respond_ok: Arc<AtomicBool>,
+        hits: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> String {
+        use tokio::io::AsyncWriteExt;
+        let listener =
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                hits.fetch_add(1, Ordering::Relaxed);
+                let ok = respond_ok.load(Ordering::Relaxed);
+                tokio::spawn(async move {
+                    let body = if ok {
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+                            .as_slice()
+                    } else {
+                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n"
+                            .as_slice()
+                    };
+                    let _ = stream.write_all(body).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        addr
+    }
+
+    async fn spawn_stalling_server(
+        hits: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> String {
+        let listener =
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                hits.fetch_add(1, Ordering::Relaxed);
+                tokio::spawn(async move {
+                    let _stream = stream;
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                });
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn test_endpoint_refresh_preserves_state_slow_start_and_gates_dead_added()
+     {
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sender: Arc<pingap_core::NotificationSender> =
+            Arc::new(Box::new(RecordingNotification {
+                events: events.clone(),
+            }));
+
+        let alive1_ok = Arc::new(AtomicBool::new(true));
+        let alive1_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let alive1 =
+            spawn_http_server(alive1_ok.clone(), alive1_hits.clone()).await;
+
+        let alive2_ok = Arc::new(AtomicBool::new(true));
+        let alive2_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let alive2 =
+            spawn_http_server(alive2_ok.clone(), alive2_hits.clone()).await;
+
+        let slow_dead_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let slow_dead = spawn_stalling_server(slow_dead_hits.clone()).await;
+
+        let added_ok = Arc::new(AtomicBool::new(true));
+        let added_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let added_healthy =
+            spawn_http_server(added_ok.clone(), added_hits.clone()).await;
+
+        let added_dead_ok = Arc::new(AtomicBool::new(false));
+        let added_dead_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let added_dead =
+            spawn_http_server(added_dead_ok.clone(), added_dead_hits.clone())
+                .await;
+
+        let added_dead2_ok = Arc::new(AtomicBool::new(false));
+        let added_dead2_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let added_dead2 =
+            spawn_http_server(added_dead2_ok.clone(), added_dead2_hits.clone())
+                .await;
+
+        let hc_url = "http://127.0.0.1/?connection_timeout=150ms&read_timeout=150ms&success=2&failure=2".to_string();
+        let mut conf = UpstreamConf {
+            addrs: vec![alive1.clone(), alive2.clone(), slow_dead.clone()],
+            algo: Some("least_conn".to_string()),
+            slow_start: Some(Duration::from_secs(30)),
+            health_check: Some(hc_url.clone()),
+            circuit_break_max_consecutive_failures: Some(2),
+            circuit_break_open_duration: Some(Duration::from_secs(30)),
+            enable_backend_stats: Some(true),
+            enable_tracer: Some(true),
+            ..Default::default()
+        };
+
+        let old_up = Arc::new(
+            Upstream::new("api", &conf, Some(sender.clone())).unwrap(),
+        );
+        old_up.run_health_check().await.unwrap();
+        assert_eq!(1, slow_dead_hits.load(Ordering::Relaxed));
+
+        // Seed runtime state on surviving & departed backends.
+        old_up.processing.store(7, Ordering::Relaxed);
+        let backends_snapshot = old_up.get_backends().unwrap().get_backend();
+        let b_alive1 = backends_snapshot
+            .iter()
+            .find(|b| b.addr.to_string() == alive1)
+            .unwrap()
+            .clone();
+        let b_slow_dead = backends_snapshot
+            .iter()
+            .find(|b| b.addr.to_string() == slow_dead)
+            .unwrap()
+            .clone();
+        assert!(old_up.get_backends().unwrap().ready(&b_alive1));
+        assert!(!old_up.get_backends().unwrap().ready(&b_slow_dead));
+
+        let inflight_guard = old_up
+            .least_conn
+            .as_ref()
+            .unwrap()
+            .of(&b_alive1, &backends_snapshot);
+        inflight_guard.store(3, Ordering::Relaxed);
+        let stats = old_up.backend_stats.as_ref().unwrap();
+        let cb = old_up.circuit_breaker_states.as_ref().unwrap();
+        stats.on_transport_failure(&alive1);
+        cb.update_state_after_request(&alive1, true, stats);
+        stats.on_transport_failure(&alive1);
+        cb.update_state_after_request(&alive1, true, stats);
+        stats.on_transport_failure(&alive2);
+        cb.update_state_after_request(&alive2, true, stats);
+        assert_eq!(1, cb.get_state_code(&alive1));
+        {
+            use pingora::upstreams::peer::Tracing;
+            let tracer = old_up.peer_tracer.as_ref().unwrap();
+            for _ in 0..4 {
+                tracer.on_connected();
+            }
+        }
+
+        let provider = Arc::new(MapProvider(HashMap::from([(
+            "api".to_string(),
+            old_up.clone(),
+        )])));
+        events.lock().unwrap().clear();
+
+        conf.addrs = vec![
+            alive1.clone(),
+            slow_dead.clone(),
+            added_healthy.clone(),
+            added_dead.clone(),
+            added_dead2.clone(),
+        ];
+        let prepared = crate::prepare_upstreams(
+            &HashMap::from([("api".to_string(), conf)]),
+            provider,
+            Some(sender),
+        )
+        .unwrap();
+        let (upstreams, updated) = prepared.activate().await;
+        assert_eq!(vec!["api".to_string()], updated);
+        let new_up = upstreams.get("api").unwrap().clone();
+
+        // Same Arc<Upstream> instance mutated in place.
+        assert!(Arc::ptr_eq(&old_up, &new_up));
+        // Surviving slow/dead backend was NEVER re-probed.
+        assert_eq!(1, slow_dead_hits.load(Ordering::Relaxed));
+
+        // Departed `alive2` removed and pruned immediately.
+        let lb_backends = new_up.get_backends().unwrap();
+        let new_set = lb_backends.get_backend();
+        assert!(!new_set.iter().any(|b| b.addr.to_string() == alive2));
+        assert_eq!(0, stats.get_consecutive_failures(&alive2));
+        assert_eq!(0, cb.get_state_code(&alive2));
+
+        // Surviving `alive1` kept all state and stays warm at 100%.
+        assert_eq!(7, new_up.processing.load(Ordering::Relaxed));
+        assert_eq!(3, new_up.least_conn.as_ref().unwrap().load(&b_alive1));
+        assert_eq!(2, stats.get_consecutive_failures(&alive1));
+        assert_eq!(1, cb.get_state_code(&alive1));
+        assert_eq!(4, new_up.connected().unwrap());
+        let ss = new_up.slow_start.as_ref().unwrap();
+        assert_eq!(super::SLOW_START_FULL_BPS, ss.ramp_bps(&b_alive1.addr));
+
+        // Added healthy backend is ready and ramping via slow_start.
+        let b_added_healthy = new_set
+            .iter()
+            .find(|b| b.addr.to_string() == added_healthy)
+            .unwrap()
+            .clone();
+        assert!(lb_backends.ready(&b_added_healthy));
+        assert!(
+            ss.ramp_bps(&b_added_healthy.addr) < super::SLOW_START_FULL_BPS
+        );
+
+        // Added failing backends start unready and emitted one unhealthy notice each.
+        let b_added_dead = new_set
+            .iter()
+            .find(|b| b.addr.to_string() == added_dead)
+            .unwrap()
+            .clone();
+        let b_added_dead2 = new_set
+            .iter()
+            .find(|b| b.addr.to_string() == added_dead2)
+            .unwrap()
+            .clone();
+        assert!(!lb_backends.ready(&b_added_dead));
+        assert!(!lb_backends.ready(&b_added_dead2));
+        let count_status_msgs = |addr: &str, needle: &str| -> usize {
+            events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, _, msg)| {
+                    msg.contains(needle) && msg.contains(addr)
+                })
+                .count()
+        };
+        assert_eq!(1, count_status_msgs(&added_dead, "becomes unhealthy"));
+        assert_eq!(1, count_status_msgs(&added_dead2, "becomes unhealthy"));
+
+        // `added_dead` recovers after 2 consecutive passes; `added_dead2` fails
+        // twice so Pingora flips Health false WITHOUT a duplicate unhealthy notice.
+        added_dead_ok.store(true, Ordering::Relaxed);
+        new_up.check_backends().await;
+        // Pass #1 of 2: still gated!
+        assert!(!lb_backends.ready(&b_added_dead));
+        assert!(!lb_backends.ready(&b_added_dead2));
+        assert_eq!(0, count_status_msgs(&added_dead, "becomes healthy"));
+
+        new_up.check_backends().await;
+        // Pass #2 of 2: `added_dead` graduates and enters slow_start.
+        assert!(lb_backends.ready(&b_added_dead));
+        assert!(!new_up.gate.is_gated(&b_added_dead.addr));
+        assert!(ss.ramp_bps(&b_added_dead.addr) < super::SLOW_START_FULL_BPS);
+        assert_eq!(1, count_status_msgs(&added_dead, "becomes healthy"));
+        // `added_dead2` failed twice -> handed off to Pingora Health, NO duplicate notice.
+        assert!(!lb_backends.ready(&b_added_dead2));
+        assert!(!new_up.gate.is_gated(&b_added_dead2.addr));
+        assert_eq!(1, count_status_msgs(&added_dead2, "becomes unhealthy"));
+    }
+
+    #[tokio::test]
+    async fn test_endpoint_refresh_weight_change_preserves_health() {
+        let (_listeners, addrs) = listening(1);
+        let dead_port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .to_string();
+        let alive = addrs[0].clone();
+
+        let mut conf = UpstreamConf {
+            addrs: vec![format!("{dead_port} 1"), format!("{alive} 1")],
+            health_check: Some(
+                "tcp://127.0.0.1?connection_timeout=200ms".to_string(),
+            ),
+            ..Default::default()
+        };
+        let up = Arc::new(Upstream::new("weights", &conf, None).unwrap());
+        up.run_health_check().await.unwrap();
+
+        let b_set = up.get_backends().unwrap().get_backend();
+        let b_dead_w1 = b_set
+            .iter()
+            .find(|b| b.addr.to_string() == dead_port)
+            .unwrap()
+            .clone();
+        let b_alive_w1 = b_set
+            .iter()
+            .find(|b| b.addr.to_string() == alive)
+            .unwrap()
+            .clone();
+        assert!(!up.get_backends().unwrap().ready(&b_dead_w1));
+        assert!(up.get_backends().unwrap().ready(&b_alive_w1));
+
+        let provider = Arc::new(MapProvider(HashMap::from([(
+            "weights".to_string(),
+            up.clone(),
+        )])));
+        conf.addrs = vec![format!("{dead_port} 5"), format!("{alive} 2")];
+        let prepared = crate::prepare_upstreams(
+            &HashMap::from([("weights".to_string(), conf)]),
+            provider,
+            None,
+        )
+        .unwrap();
+        let (upstreams, _) = prepared.activate().await;
+        let same_up = upstreams.get("weights").unwrap();
+        assert!(Arc::ptr_eq(&up, same_up));
+
+        let backends = same_up.get_backends().unwrap();
+        let updated_set = backends.get_backend();
+        let b_dead_w5 = updated_set
+            .iter()
+            .find(|b| b.addr.to_string() == dead_port)
+            .unwrap()
+            .clone();
+        let b_alive_w2 = updated_set
+            .iter()
+            .find(|b| b.addr.to_string() == alive)
+            .unwrap()
+            .clone();
+        assert_eq!(5, b_dead_w5.weight);
+        assert_eq!(2, b_alive_w2.weight);
+        assert!(!backends.ready(&b_dead_w5));
+        assert!(backends.ready(&b_alive_w2));
+    }
+
+    #[tokio::test]
+    async fn test_endpoint_refresh_rolling_replacement_avoids_503() {
+        use tokio::io::AsyncWriteExt;
+        let session = request_session().await;
+
+        let listener_b =
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_b = listener_b.local_addr().unwrap().to_string();
+        let probe_started = Arc::new(tokio::sync::Notify::new());
+        let allow_reply = Arc::new(tokio::sync::Notify::new());
+        let probe_started_bg = probe_started.clone();
+        let allow_reply_bg = allow_reply.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener_b.accept().await {
+                probe_started_bg.notify_one();
+                allow_reply_bg.notified().await;
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+                    )
+                    .await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let a_ok = Arc::new(AtomicBool::new(true));
+        let a_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let real_a = spawn_http_server(a_ok, a_hits).await;
+        let hc_url = "http://127.0.0.1/?connection_timeout=1s&read_timeout=1s"
+            .to_string();
+        let mut conf = UpstreamConf {
+            addrs: vec![real_a.clone()],
+            health_check: Some(hc_url),
+            ..Default::default()
+        };
+        let up = Arc::new(Upstream::new("roll", &conf, None).unwrap());
+        up.run_health_check().await.unwrap();
+        assert_eq!(Some(real_a.clone()), peer_after(&up, &session, &[]).await);
+
+        let provider = Arc::new(MapProvider(HashMap::from([(
+            "roll".to_string(),
+            up.clone(),
+        )])));
+        conf.addrs = vec![addr_b.clone()];
+        let prepared = crate::prepare_upstreams(
+            &HashMap::from([("roll".to_string(), conf)]),
+            provider,
+            None,
+        )
+        .unwrap();
+
+        let activate_task =
+            tokio::spawn(async move { prepared.activate().await });
+        probe_started.notified().await;
+        // While B is still being probed, A continues serving with zero 503 gap!
+        assert_eq!(Some(real_a), peer_after(&up, &session, &[]).await);
+
+        allow_reply.notify_waiters();
+        let (upstreams, _) = activate_task.await.unwrap();
+        let updated_up = upstreams.get("roll").unwrap();
+        assert!(Arc::ptr_eq(&up, updated_up));
+        assert_eq!(Some(addr_b), peer_after(updated_up, &session, &[]).await);
+    }
+
+    #[tokio::test]
+    async fn test_endpoint_refresh_no_health_check_enables_slow_start() {
+        let (_listeners, addrs) = listening(2);
+        let mut conf = UpstreamConf {
+            addrs: vec![addrs[0].clone()],
+            slow_start: Some(Duration::from_secs(30)),
+            ..Default::default()
+        };
+        let up = Arc::new(Upstream::new("nohc", &conf, None).unwrap());
+        up.run_health_check().await.unwrap();
+
+        let provider = Arc::new(MapProvider(HashMap::from([(
+            "nohc".to_string(),
+            up.clone(),
+        )])));
+        conf.addrs = vec![addrs[0].clone(), addrs[1].clone()];
+        let prepared = crate::prepare_upstreams(
+            &HashMap::from([("nohc".to_string(), conf)]),
+            provider,
+            None,
+        )
+        .unwrap();
+        let (upstreams, _) = prepared.activate().await;
+        let same_up = upstreams.get("nohc").unwrap();
+        assert!(Arc::ptr_eq(&up, same_up));
+
+        let set = same_up.get_backends().unwrap().get_backend();
+        let b0 = set.iter().find(|b| b.addr.to_string() == addrs[0]).unwrap();
+        let b1 = set.iter().find(|b| b.addr.to_string() == addrs[1]).unwrap();
+        assert!(same_up.get_backends().unwrap().ready(b0));
+        assert!(same_up.get_backends().unwrap().ready(b1));
+
+        let ss = same_up.slow_start.as_ref().unwrap();
+        assert_eq!(super::SLOW_START_FULL_BPS, ss.ramp_bps(&b0.addr));
+        assert!(ss.ramp_bps(&b1.addr) < super::SLOW_START_FULL_BPS);
+    }
+
+    #[tokio::test]
+    async fn test_upstream_rebuild_migrates_state_and_skips_dead_surviving_probes()
+     {
+        let alive_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let alive =
+            spawn_http_server(Arc::new(AtomicBool::new(true)), alive_hits)
+                .await;
+        let slow_dead_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let slow_dead = spawn_stalling_server(slow_dead_hits.clone()).await;
+        let added_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let added_healthy =
+            spawn_http_server(Arc::new(AtomicBool::new(true)), added_hits)
+                .await;
+
+        let hc_url = "http://127.0.0.1/?connection_timeout=150ms&read_timeout=150ms&success=2&failure=2".to_string();
+        let mut conf = UpstreamConf {
+            addrs: vec![alive.clone(), slow_dead.clone()],
+            algo: Some("least_conn".to_string()),
+            slow_start: Some(Duration::from_secs(30)),
+            health_check: Some(hc_url),
+            circuit_break_max_consecutive_failures: Some(2),
+            circuit_break_open_duration: Some(Duration::from_secs(60)),
+            enable_backend_stats: Some(true),
+            enable_tracer: Some(true),
+            read_timeout: Some(Duration::from_secs(5)),
+            ..Default::default()
+        };
+
+        let old_up = Arc::new(Upstream::new("rebuild", &conf, None).unwrap());
+        old_up.run_health_check().await.unwrap();
+        assert_eq!(1, slow_dead_hits.load(Ordering::Relaxed));
+
+        let b_set = old_up.get_backends().unwrap().get_backend();
+        let b_alive = b_set
+            .iter()
+            .find(|b| b.addr.to_string() == alive)
+            .unwrap()
+            .clone();
+        let inflight = old_up.least_conn.as_ref().unwrap().of(&b_alive, &b_set);
+        inflight.store(5, Ordering::Relaxed);
+        let old_stats = old_up.backend_stats.as_ref().unwrap();
+        let old_cb = old_up.circuit_breaker_states.as_ref().unwrap();
+        old_stats.on_transport_failure(&alive);
+        old_cb.update_state_after_request(&alive, true, old_stats);
+        old_stats.on_transport_failure(&alive);
+        old_cb.update_state_after_request(&alive, true, old_stats);
+        assert_eq!(1, old_cb.get_state_code(&alive));
+        {
+            use pingora::upstreams::peer::Tracing;
+            let tracer = old_up.peer_tracer.as_ref().unwrap();
+            for _ in 0..9 {
+                tracer.on_connected();
+            }
+        }
+
+        let provider = Arc::new(MapProvider(HashMap::from([(
+            "rebuild".to_string(),
+            old_up.clone(),
+        )])));
+        conf.read_timeout = Some(Duration::from_secs(12));
+        conf.circuit_break_open_duration = Some(Duration::from_millis(50));
+        conf.addrs =
+            vec![alive.clone(), slow_dead.clone(), added_healthy.clone()];
+
+        let prepared = crate::prepare_upstreams(
+            &HashMap::from([("rebuild".to_string(), conf.clone())]),
+            provider,
+            None,
+        )
+        .unwrap();
+        let (upstreams, updated) = prepared.activate().await;
+        assert_eq!(vec!["rebuild".to_string()], updated);
+        let rebuilt = upstreams.get("rebuild").unwrap().clone();
+        assert!(!Arc::ptr_eq(&old_up, &rebuilt));
+        // Unchanged health probe spec must NOT re-probe dead surviving backends.
+        assert_eq!(1, slow_dead_hits.load(Ordering::Relaxed));
+        assert!(!rebuilt.first_round.is_active());
+
+        // Migrated stats, inflight, peer tracer, and clamped circuit breaker.
+        assert_eq!(
+            2,
+            rebuilt
+                .backend_stats
+                .as_ref()
+                .unwrap()
+                .get_consecutive_failures(&alive)
+        );
+        assert_eq!(5, rebuilt.least_conn.as_ref().unwrap().load(&b_alive));
+        assert_eq!(9, rebuilt.connected().unwrap());
+        let new_cb = rebuilt.circuit_breaker_states.as_ref().unwrap();
+        assert_eq!(1, new_cb.get_state_code(&alive));
+        tokio::time::sleep(Duration::from_millis(65)).await;
+        assert!(new_cb.is_backend_acceptable(&alive));
+
+        // Ready surviving stays warm; dead surviving stays unready; added starts warming.
+        let new_backends = rebuilt.get_backends().unwrap();
+        let new_set = new_backends.get_backend();
+        let new_added = new_set
+            .iter()
+            .find(|b| b.addr.to_string() == added_healthy)
+            .unwrap();
+        let new_slow_dead = new_set
+            .iter()
+            .find(|b| b.addr.to_string() == slow_dead)
+            .unwrap();
+        assert!(new_backends.ready(&b_alive));
+        assert!(!new_backends.ready(new_slow_dead));
+        assert!(new_backends.ready(new_added));
+        let ss = rebuilt.slow_start.as_ref().unwrap();
+        assert_eq!(super::SLOW_START_FULL_BPS, ss.ramp_bps(&b_alive.addr));
+        assert!(ss.ramp_bps(&new_added.addr) < super::SLOW_START_FULL_BPS);
+
+        // Implicit switch from IP literal (`static`) to hostname (`dns`) triggers Rebuild.
+        let (_, port) = alive.rsplit_once(':').unwrap();
+        let dns_provider = Arc::new(MapProvider(HashMap::from([(
+            "rebuild".to_string(),
+            rebuilt.clone(),
+        )])));
+        conf.discovery = None;
+        conf.addrs = vec![format!("localhost:{port}")];
+        let prepared_dns = crate::prepare_upstreams(
+            &HashMap::from([("rebuild".to_string(), conf)]),
+            dns_provider,
+            None,
+        )
+        .unwrap();
+        let (upstreams_dns, _) = prepared_dns.activate().await;
+        let dns_rebuilt = upstreams_dns.get("rebuild").unwrap();
+        assert!(!Arc::ptr_eq(&rebuilt, dns_rebuilt));
+        assert!(!dns_rebuilt.is_static_discovery);
+        assert_eq!(
+            2,
+            dns_rebuilt
+                .backend_stats
+                .as_ref()
+                .unwrap()
+                .get_consecutive_failures(&alive)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_prepare_upstreams_atomic_on_error() {
+        let conf_ok = UpstreamConf {
+            addrs: vec!["127.0.0.1:8101".to_string()],
+            ..Default::default()
+        };
+        let conf_bad_initial = UpstreamConf {
+            addrs: vec!["127.0.0.1:8102".to_string()],
+            ..Default::default()
+        };
+        let up_ok = Arc::new(Upstream::new("ok", &conf_ok, None).unwrap());
+        let up_bad =
+            Arc::new(Upstream::new("bad", &conf_bad_initial, None).unwrap());
+        let initial_key = up_ok.current_key();
+
+        let provider = Arc::new(MapProvider(HashMap::from([
+            ("ok".to_string(), up_ok.clone()),
+            ("bad".to_string(), up_bad.clone()),
+        ])));
+
+        let err = crate::prepare_upstreams(
+            &HashMap::from([
+                (
+                    "ok".to_string(),
+                    UpstreamConf {
+                        addrs: vec!["127.0.0.1:8999".to_string()],
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "bad".to_string(),
+                    UpstreamConf {
+                        addrs: vec!["127.0.0.1:8102".to_string()],
+                        algo: Some("invalid_algo".to_string()),
+                        ..Default::default()
+                    },
+                ),
+            ]),
+            provider,
+            None,
+        )
+        .err()
+        .unwrap();
+        assert!(err.to_string().contains("invalid"));
+
+        // `up_ok` has zero mutations after atomic Phase 1 abort.
+        assert_eq!(initial_key, up_ok.current_key());
+        let set = up_ok.get_backends().unwrap().get_backend();
+        assert_eq!(1, set.len());
+        assert_eq!(
+            "127.0.0.1:8101",
+            set.iter().next().unwrap().addr.to_string()
         );
     }
 }

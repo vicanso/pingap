@@ -15,6 +15,7 @@ path = "src/lib.rs"
 
 
 [dependencies]
+arc-swap = { workspace = true }
 async-trait = { workspace = true }
 bollard = { workspace = true }
 futures = { workspace = true }

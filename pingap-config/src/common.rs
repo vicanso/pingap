@@ -2818,6 +2818,18 @@ pub trait Hashable: Hash {
     }
 }
 impl Hashable for UpstreamConf {}
+
+impl UpstreamConf {
+    /// Returns the hash key of this upstream's policy (`discovery` normalized
+    /// via `guess_discovery`, excluding `addrs` and `remark`).
+    pub fn policy_hash_key(&self) -> String {
+        let mut policy = self.clone();
+        policy.discovery = Some(self.guess_discovery());
+        policy.addrs.clear();
+        policy.remark = None;
+        policy.hash_key()
+    }
+}
 impl Hashable for LocationConf {}
 
 pub type PluginConf = Map<String, Value>;

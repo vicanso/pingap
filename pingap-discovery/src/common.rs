@@ -80,22 +80,10 @@ fn unix_backend(path: &str, weight: usize) -> Result<Backend> {
     }
 }
 
-/// Create a static discovery, execute it only once.
-/// It will resolve the domain to socket address at the beginning stage.
-///
-/// # Arguments
-/// * `discovery` - The discovery configuration
-///
-/// # Returns
-/// * `Result<Backends>` - Configured service discovery backend
-pub fn new_static_discovery(discovery: &Discovery) -> Result<Backends> {
-    let start_time = Instant::now();
-    info!(
-        target: LOG_TARGET,
-        hosts = discovery.addr.join(","),
-        "starting static discovery"
-    );
-
+/// Resolves static discovery addresses into a deduplicated set of Pingora backends.
+pub fn resolve_static_backends(
+    discovery: &Discovery,
+) -> Result<BTreeSet<Backend>> {
     let default_port = if discovery.tls { 443 } else { 80 };
     let mut upstreams = BTreeSet::new();
     for addr in &discovery.addr {
@@ -125,6 +113,26 @@ pub fn new_static_discovery(discovery: &Discovery) -> Result<Backends> {
             },
         }
     }
+    Ok(upstreams)
+}
+
+/// Create a static discovery, execute it only once.
+/// It will resolve the domain to socket address at the beginning stage.
+///
+/// # Arguments
+/// * `discovery` - The discovery configuration
+///
+/// # Returns
+/// * `Result<Backends>` - Configured service discovery backend
+pub fn new_static_discovery(discovery: &Discovery) -> Result<Backends> {
+    let start_time = Instant::now();
+    info!(
+        target: LOG_TARGET,
+        hosts = discovery.addr.join(","),
+        "starting static discovery"
+    );
+
+    let upstreams = resolve_static_backends(discovery)?;
 
     // Generate the log message from the final, deduplicated set of backends.
     let resolved_addrs: Vec<String> =

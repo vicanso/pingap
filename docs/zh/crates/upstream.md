@@ -55,7 +55,9 @@
 - **熔断**：配置了任意熔断规则时会自动开启 `backend_stats`（除非显式设置 `enable_backend_stats = false`），统计每个后端的响应（`backend_failure_status_code` 决定哪些状态码算失败，默认所有 5xx；连接不上的请求总是算失败）。`circuit_break_max_consecutive_failures` 与 `circuit_break_max_failure_percent`（后者要在统计窗口内累计到 `circuit_break_min_requests_threshold` 个请求后才生效；两者填 `0` 即关闭该规则）任一触发即熔断。统计窗口是最近一个 `backend_stats_interval`（不能小于 `1ms`），按滑动窗口估算：当前周期内的请求，加上上一个周期里仍落在窗口内的那部分（按比例折算）。所以规则对正在发生的失败立即起作用（以前只读上一个已结束的周期，熔断最多晚一个周期才触发，第一个周期内永远不触发），后端恢复之后，等坏的那个周期移出窗口，一次失败也不会再把它重新打开。触发后：后端进入**打开**状态，在 `circuit_break_open_duration` 内被跳过，之后进入**半开**，最多放行 `circuit_break_half_open_consecutive_success_threshold` 个探测请求；连续成功这么多次则关闭熔断，失败一次则重新打开。后端接受了连接却没有给出响应的请求（读超时、响应前连接被关闭）和连接被拒绝一样算作失败；连接池里已经被后端关闭的旧连接不算。探测请求如果一直没有报告结果（例如客户端先断开了），再过一个 `circuit_break_open_duration` 就放弃它们并开始新一轮探测，后端不会一直停在半开状态。状态通过 `pingap_upstream_backend_circuit_state` 导出（0 关闭、1 打开、2 半开）。
 
 - **运行时管理**：
-  - 可在运行时动态增删改上游，无服务中断。
+  - 支持通过两阶段重载（`prepare_upstreams` -> `PreparedUpstreams::activate`）在运行期原子校验、解析并无中断更新上游，任意配置错误都会在改动线上实例前中止。
+  - **Endpoint Refresh（就地端点刷新）**：静态上游仅变更 `addrs`（含权重）时，通过 `StaticDiscovery` 就地刷新现有 `Upstream` 实例，保留 `backend_stats`、打开/半开熔断状态、`least_conn` 在途计数、`UpstreamPeerTracer` 连接数、`slow_start` 进度，并在修改权重时按地址等价键维持存活后端健康状态（`HealthRegistry`）。已移除节点在 t=0ms 停止流量并清理状态；配置了显式 `health_check` 时仅探测新增节点（未通过则在 `BackendGate` 中门控直到满足 `consecutive_success`，不会重复发送不健康通知；一对一滚动替换时启用零健康回退，先由旧节点继续服务直到新节点探测完成）；新增健康节点按 `slow_start` 线性爬坡。
+  - **Upstream Rebuild（状态迁移重建）**：当上游策略字段（如 `read_timeout`、`algo`、`health_check`、`slow_start`、熔断规则）变化或服务发现模式切换（如将 IP 字面量改为域名而隐式切换为 `dns`）时，重建出的 `Upstream` 会从旧实例迁移兼容的 `BackendStats`、打开/半开 `BackendCircuitStates`（`open_until` 按新 `circuit_break_open_duration` 收紧）、`least_conn` 在途计数、`UpstreamPeerTracer` 与 `SlowStart` 状态；对于静态发现且健康探针配置未变的重建，会保留存活节点健康态并仅探测新增节点，避免被慢或死掉的存活节点阻塞重载。仅修改 `remark` 时在 0ms 就地更新键，不触发探测或重建。
   - 暴露健康与连接指标，便于监控与可观测。
   - `algo`（`round_robin`、`least_conn`、`sticky:<cookie>`，或 `hash`、`hash:<ip|url|path|header|cookie|query>[:<key>]`）与 `alpn`（`h1`、`h2`、`h2h1`）在构建上游时校验，未知值报错而不是静默用默认值。
 
@@ -68,8 +70,8 @@
 ### `SelectionLb`
 
 表示 `Upstream` 配置的负载均衡策略：
-- `RoundRobin(LoadBalancer<RoundRobin>)`
-- `Consistent { lb: LoadBalancer<Consistent>, hash: HashStrategy }`
+- `RoundRobin(Arc<LoadBalancer<RoundRobin>>)`
+- `Consistent { lb: Arc<LoadBalancer<Consistent>>, hash: HashStrategy }`
 - `Transparent`
 
 透明上游按每个请求的 authority（HTTP/2 的 `:authority`，HTTP/1 的 `Host` 头）构建 peer。其中的端口会被采用（`Host: backend:8080` 连到 8080；没有端口时按 `sni` 取 80 或 443），主机名异步解析（IP 字面量不需要查询；`ipv4_only` 会像其他发现方式一样只取名字的 IPv4 地址），解析不到的主机对该请求返回 `503`，而不是在 peer 构造函数里解析失败——那以前会直接 panic。

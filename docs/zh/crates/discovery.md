@@ -33,6 +33,8 @@ addrs = ["10.0.0.1:8080", "10.0.0.2:8080 5"]
 
 静态地址也可以是 unix socket，写作 `unix:/绝对路径`，权重写法相同（`unix:/var/run/app.sock 2`）。路径必须是绝对路径。`unix:80` 仍然是主机 `unix` 的 80 端口。相对路径、带空格的路径和抽象命名空间（`unix:@name`）会被拒绝。`dns`、`srv` 和 `docker` 发现的是主机，不接受 unix socket。和 unix socket 一起设置 `ipv4_only` 会被拒绝。日志、健康状态通知，以及请求已经失败过的后端列表，显示的是路径本身（`/var/run/app.sock`）。Windows 构建没有 unix socket，同样的写法是配置错误。
 
+静态服务发现还提供了 `StaticDiscovery`（`with_enablement`、`replace` 与 `set_enabled`）、`resolve_static_backends` 和 `backend_hash_key`，用于配置热更新时就地更新静态节点地址与权重，而无需重建整个上游。
+
 ### DNS
 
 ```toml
