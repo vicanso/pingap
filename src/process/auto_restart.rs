@@ -834,6 +834,12 @@ fn merge_server_runtime_fields(
         any_changed = true;
         runtime_changed = true;
     }
+    #[cfg(feature = "tracing")]
+    if target.otlp_exporter != source.otlp_exporter {
+        target.otlp_exporter.clone_from(&source.otlp_exporter);
+        any_changed = true;
+        runtime_changed = true;
+    }
     if target.access_log != source.access_log
         && pingap_proxy::can_hot_reload_server_access_log(
             name,
@@ -865,6 +871,8 @@ fn restore_server_runtime_fields(
     target.tls_client_ca.clone_from(&source.tls_client_ca);
     target.tls_client_auth.clone_from(&source.tls_client_auth);
     target.tls_client_crl.clone_from(&source.tls_client_crl);
+    #[cfg(feature = "tracing")]
+    target.otlp_exporter.clone_from(&source.otlp_exporter);
     target.access_log.clone_from(&source.access_log);
 }
 
@@ -1040,6 +1048,19 @@ async fn apply_config_without_restart(
             .map_err(|e| e.to_string())?;
         validate_dual_certificate_client_auth(&checked.certificates)
             .map_err(|e| e.to_string())?;
+        #[cfg(feature = "tracing")]
+        for (name, server) in checked.servers.iter() {
+            if let Some(otlp_exporter) = server
+                .otlp_exporter
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                pingap_otel::validate_endpoint(otlp_exporter).map_err(|e| {
+                    format!("server \"{name}\" is invalid: {e}")
+                })?;
+            }
+        }
         plugin::validate_plugin_references(&checked).map_err(|e| e.to_string())
     })
     .await
@@ -3467,6 +3488,92 @@ tls_client_auth = "require"
         assert_eq!(
             Some(ca2_path.to_string_lossy().into_owned()),
             manager.get_current_config().servers["web"].tls_client_ca
+        );
+    }
+
+    #[cfg(feature = "tracing")]
+    #[tokio::test]
+    async fn test_apply_config_hot_reloads_otlp_exporter() {
+        let _lock = APPLY_CONFIG_TEST_LOCK.lock().await;
+        let _shutdown_lock =
+            crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
+        let _reset = GlobalTestReset;
+
+        let base = test_pingap_config(
+            r#"
+[upstreams.api]
+addrs = ["127.0.0.1:9000"]
+
+[locations.api]
+upstream = "api"
+path = "/api"
+
+[servers.web]
+addr = "127.0.0.1:18381"
+locations = ["api"]
+"#,
+        );
+        let manager = std::sync::Arc::new(
+            pingap_config::new_memory_config_manager("", None),
+        );
+        manager.set_current_config(base.clone());
+
+        let mut with_otel = base.clone();
+        with_otel.servers.get_mut("web").unwrap().otlp_exporter = Some(
+            "http://127.0.0.1:4318?protocol=http&sampler=always_on".to_string(),
+        );
+        assert_eq!(
+            Vec::<String>::new(),
+            super::preview_left_for_restart(&base, &with_otel)
+        );
+        let restart_requested = super::apply_config_without_restart(
+            manager.clone(),
+            &with_otel,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(false, restart_requested);
+        assert_eq!(
+            with_otel.servers["web"].otlp_exporter,
+            manager.get_current_config().servers["web"].otlp_exporter
+        );
+
+        let mut invalid = with_otel.clone();
+        invalid.servers.get_mut("web").unwrap().otlp_exporter =
+            Some("http://127.0.0.1:4317?sampler=bogus".to_string());
+        assert_eq!(
+            true,
+            super::apply_config_without_restart(
+                manager.clone(),
+                &invalid,
+                false
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(
+            with_otel.servers["web"].otlp_exporter,
+            manager.get_current_config().servers["web"].otlp_exporter
+        );
+
+        let mut cleared = with_otel.clone();
+        cleared.servers.get_mut("web").unwrap().otlp_exporter = None;
+        assert_eq!(
+            Vec::<String>::new(),
+            super::preview_left_for_restart(&with_otel, &cleared)
+        );
+        let restart_requested = super::apply_config_without_restart(
+            manager.clone(),
+            &cleared,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(false, restart_requested);
+        assert_eq!(
+            None,
+            manager.get_current_config().servers["web"].otlp_exporter
         );
     }
 }

@@ -55,7 +55,7 @@ use pingap_logger::{
     new_log_compress_service,
 };
 #[cfg(feature = "tracing")]
-use pingap_otel::TracerService;
+use pingap_otel::OtelService;
 use pingap_performance::new_performance_metrics_log_service;
 #[cfg(feature = "tracing")]
 use pingap_performance::{
@@ -873,6 +873,8 @@ fn run_admin_node(args: Args) -> Result<(), Box<dyn Error>> {
     // runs once more here. This path writes no exit mark.
     my_server.run(server_run_args());
     process::remove_on_clean_exit();
+    #[cfg(feature = "tracing")]
+    pingap_otel::shutdown_all_providers();
     webhook::flush_pending_before_exit();
     pingap_logger::flush_application_log();
     std::process::exit(0);
@@ -1497,20 +1499,29 @@ fn run() -> Result<(), Box<dyn Error>> {
         attributes
     };
     #[cfg(feature = "tracing")]
-    for serve_conf in server_conf_list.iter() {
-        // add otlp service
-        if let Some(otlp_exporter) = &serve_conf.otlp_exporter {
-            // What `--test` refuses is not started with: read as if it
-            // were not there, a sampler with a typo traces everything.
-            pingap_otel::validate_endpoint(otlp_exporter).map_err(|e| {
-                format!("server \"{}\" is invalid: {e}", serve_conf.name)
-            })?;
-            my_server.add_service(background_service(
-                &format!("otlp:{}", serve_conf.name),
-                TracerService::new(&serve_conf.name, otlp_exporter)
-                    .with_attributes(&trace_attributes),
-            ));
+    {
+        pingap_otel::set_resource_attributes(trace_attributes);
+        let mut initial_exporters = Vec::new();
+        for serve_conf in server_conf_list.iter() {
+            if let Some(otlp_exporter) = serve_conf
+                .otlp_exporter
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                // What `--test` refuses is not started with: read as if it
+                // were not there, a sampler with a typo traces everything.
+                pingap_otel::validate_endpoint(otlp_exporter).map_err(|e| {
+                    format!("server \"{}\" is invalid: {e}", serve_conf.name)
+                })?;
+                initial_exporters
+                    .push((serve_conf.name.clone(), otlp_exporter.to_string()));
+            }
         }
+        my_server.add_service(background_service(
+            "otlp",
+            OtelService::new(initial_exporters),
+        ));
     }
     let certificate_provider = new_certificate_provider();
     #[cfg(feature = "tracing")]
@@ -1761,6 +1772,8 @@ fn run() -> Result<(), Box<dyn Error>> {
     // The end of a fast stop (SIGINT), which says nothing as it begins:
     // the mark goes now. A graceful one took it away as it began.
     process::remove_on_clean_exit();
+    #[cfg(feature = "tracing")]
+    pingap_otel::shutdown_all_providers();
     webhook::flush_pending_before_exit();
     // `exit` runs no destructors, so a buffered application log would keep
     // its last lines.

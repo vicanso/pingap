@@ -363,7 +363,10 @@ pub fn parse_from_conf(conf: PingapConfig) -> Vec<ServerConf> {
             tcp_fastopen: item.tcp_fastopen,
             reuse_port: item.reuse_port,
             prometheus_metrics: item.prometheus_metrics,
-            otlp_exporter: item.otlp_exporter.clone(),
+            otlp_exporter: item
+                .otlp_exporter
+                .clone()
+                .filter(|value| !value.trim().is_empty()),
             modules: item.modules.clone(),
             enable_server_timing: item.enable_server_timing.unwrap_or_default(),
             error_template,

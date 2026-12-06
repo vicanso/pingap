@@ -246,6 +246,9 @@ pub struct ServerRuntime {
     pub min_send_rate: Option<usize>,
     /// Maximum total time spent draining a downstream response
     pub total_drain_timeout: Option<Duration>,
+    /// Whether OpenTelemetry request tracing is active on this server
+    #[cfg(feature = "tracing")]
+    pub enabled_otel: bool,
 }
 
 fn parse_server_ip_rules(
@@ -302,6 +305,23 @@ impl ServerRuntime {
             },
             None => None,
         };
+        #[cfg(feature = "tracing")]
+        let enabled_otel = if let Some(otlp_exporter) = conf
+            .otlp_exporter
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            pingap_otel::validate_endpoint(otlp_exporter).map_err(
+                |message| Error::Common {
+                    category: "otel".to_string(),
+                    message,
+                },
+            )?;
+            true
+        } else {
+            false
+        };
         Ok(Self {
             log_parser,
             log_filter,
@@ -324,6 +344,8 @@ impl ServerRuntime {
             )?,
             min_send_rate: conf.min_send_rate,
             total_drain_timeout: conf.total_drain_timeout,
+            #[cfg(feature = "tracing")]
+            enabled_otel,
         })
     }
 }
@@ -379,9 +401,9 @@ fn compile_server_client_auth(
     })
 }
 
-/// Validates and builds a new [`ServerRuntime`] (and updated listener mTLS
-/// policy when `global_certificates` is enabled) from `conf`, swapping them
-/// onto the live registered server `name`.
+/// Validates and builds a new [`ServerRuntime`] (plus listener mTLS policy when
+/// `global_certificates` is enabled, and live `otlp_exporter` tracer provider
+/// on `tracing` builds) from `conf`, swapping them onto live server `name`.
 ///
 /// Returns `Ok(true)` when a registered server's runtime was swapped, and
 /// `Ok(false)` when no live server named `name` is currently registered.
@@ -392,28 +414,41 @@ pub fn try_reload_server_runtime(
     let new_runtime = ServerRuntime::try_from_conf(conf)?;
     let new_client_auth = compile_server_client_auth(conf)?;
     let new_sink_key = access_log_sink_key(conf.access_log.as_ref());
-    let registry = SERVER_REGISTRY.read();
-    let Some(entry) = registry.get(name) else {
-        return Ok(false);
+    let (runtime_handle, global_certificates, tls_handle) = {
+        let registry = SERVER_REGISTRY.read();
+        let Some(entry) = registry.get(name) else {
+            return Ok(false);
+        };
+        if new_sink_key.is_some() && new_sink_key != entry.startup_sink_key {
+            return Err(Error::Common {
+                category: "access_log".to_string(),
+                message: format!(
+                    "server({name}) access_log sink changed and requires restart"
+                ),
+            });
+        }
+        (
+            entry.runtime.clone(),
+            entry.global_certificates,
+            entry.tls.clone(),
+        )
     };
-    if new_sink_key.is_some() && new_sink_key != entry.startup_sink_key {
-        return Err(Error::Common {
-            category: "access_log".to_string(),
-            message: format!(
-                "server({name}) access_log sink changed and requires restart"
-            ),
-        });
-    }
-    entry.runtime.store(Arc::new(new_runtime));
+    #[cfg(feature = "tracing")]
+    pingap_otel::reload_server_tracer(name, conf.otlp_exporter.as_deref())
+        .map_err(|message| Error::Common {
+            category: "otel".to_string(),
+            message,
+        })?;
+    runtime_handle.store(Arc::new(new_runtime));
     if let Some(policy) = new_client_auth
-        && entry.global_certificates
+        && global_certificates
     {
         let new_hash = pingap_config::listener_tls_files_hash(
             Some(true),
             conf.tls_client_ca.as_deref(),
             conf.tls_client_crl.as_deref(),
         );
-        entry.tls.store_policy(policy, new_hash);
+        tls_handle.store_policy(policy, new_hash);
     }
     Ok(true)
 }
@@ -551,10 +586,6 @@ pub struct Server {
     /// Prometheus metrics endpoint path or push gateway URL
     #[cfg(feature = "tracing")]
     prometheus_metrics: String,
-
-    /// Whether OpenTelemetry tracing is enabled
-    #[cfg(feature = "tracing")]
-    enabled_otel: bool,
 
     /// List of enabled modules (e.g. "grpc-web")
     modules: Option<Vec<String>>,
@@ -1067,8 +1098,6 @@ impl Server {
             keepalive_request_limit: conf.keepalive_request_limit,
             tcp_socket_options,
             prometheus_push_mode: prometheus_metrics.contains("://"),
-            #[cfg(feature = "tracing")]
-            enabled_otel: conf.otlp_exporter.is_some(),
             #[cfg(feature = "tracing")]
             prometheus_metrics,
             #[cfg(feature = "tracing")]
@@ -2324,6 +2353,37 @@ impl Server {
     }
 }
 
+fn build_request_recent_event(
+    kind: pingap_core::RecentEventKind,
+    server_name: &str,
+    session: &Session,
+    ctx: &Ctx,
+    status: Option<u16>,
+    category: Option<String>,
+    message: String,
+) -> pingap_core::RecentEvent {
+    let header = session.req_header();
+    let client_ip = ctx
+        .conn
+        .client_ip
+        .clone()
+        .or_else(|| ctx.conn.remote_addr.as_deref().map(str::to_string));
+    pingap_core::RecentEvent {
+        kind,
+        server: Some(server_name.to_string()),
+        location: (!ctx.upstream.location.is_empty())
+            .then(|| ctx.upstream.location.to_string()),
+        status,
+        method: Some(header.method.as_str().to_string()),
+        host: pingap_core::get_host(header).map(str::to_string),
+        uri: Some(header.uri.to_string()),
+        client_ip,
+        category,
+        message,
+        ..Default::default()
+    }
+}
+
 fn record_5xx_recent_event(
     server_name: &str,
     session: &Session,
@@ -2333,28 +2393,61 @@ fn record_5xx_recent_event(
     let Some(status) = ctx.state.status.filter(|s| s.as_u16() >= 500) else {
         return;
     };
-    let header = session.req_header();
-    let client_ip = ctx
-        .conn
-        .client_ip
-        .clone()
-        .or_else(|| ctx.conn.remote_addr.as_deref().map(str::to_string));
     let message = e
         .map(|err| err.to_string())
         .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
-    pingap_core::record_recent_event(pingap_core::RecentEvent {
-        kind: pingap_core::RecentEventKind::Status5xx,
-        server: Some(server_name.to_string()),
-        location: (!ctx.upstream.location.is_empty())
-            .then(|| ctx.upstream.location.to_string()),
-        status: Some(status.as_u16()),
-        method: Some(header.method.as_str().to_string()),
-        host: pingap_core::get_host(header).map(str::to_string),
-        uri: Some(header.uri.to_string()),
-        client_ip,
+    pingap_core::record_recent_event(build_request_recent_event(
+        pingap_core::RecentEventKind::Status5xx,
+        server_name,
+        session,
+        ctx,
+        Some(status.as_u16()),
+        None,
         message,
-        ..Default::default()
-    });
+    ));
+}
+
+fn record_slow_recent_event(
+    server_name: &str,
+    session: &Session,
+    status: StatusCode,
+    header_latency: Option<Duration>,
+    ctx: &Ctx,
+) {
+    if ctx.state.admin || session.subrequest_ctx.is_some() {
+        return;
+    }
+    let Some(latency) = header_latency else {
+        return;
+    };
+    let Some(threshold) = ctx
+        .upstream
+        .upstream_instance
+        .as_ref()
+        .and_then(|upstream| upstream.slow_threshold())
+    else {
+        return;
+    };
+    if latency <= threshold {
+        return;
+    }
+    let category =
+        (!ctx.upstream.name.is_empty()).then(|| ctx.upstream.name.to_string());
+    let message = format!(
+        "upstream backend {} header latency {}ms exceeded threshold {}ms",
+        ctx.upstream.address,
+        latency.as_millis(),
+        threshold.as_millis(),
+    );
+    pingap_core::record_recent_event(build_request_recent_event(
+        pingap_core::RecentEventKind::Slow,
+        server_name,
+        session,
+        ctx,
+        Some(status.as_u16()),
+        category,
+        message,
+    ));
 }
 
 impl Server {
@@ -2474,7 +2567,7 @@ impl ProxyHttp for Server {
             .as_downstream_mut()
             .set_pipelining_enabled(runtime.h1_pipelining);
         #[cfg(feature = "tracing")]
-        if self.enabled_otel {
+        if runtime.enabled_otel {
             initialize_telemetry(&self.name, session, ctx);
         }
         // RFC 9110 §15.5.20: before a location is chosen by `Host`, refuse
@@ -3298,6 +3391,13 @@ impl ProxyHttp for Server {
                 header_latency,
             );
         }
+        record_slow_recent_event(
+            &self.name,
+            session,
+            upstream_response.status,
+            header_latency,
+            ctx,
+        );
         ctx.upstream.status = Some(upstream_response.status);
 
         if should_retry_upstream_status(session, ctx, upstream_response.status)
@@ -7339,6 +7439,8 @@ addr = "127.0.0.1:6188"
                 deny_ips: current.deny_ips.clone(),
                 min_send_rate: current.min_send_rate,
                 total_drain_timeout: current.total_drain_timeout,
+                #[cfg(feature = "tracing")]
+                enabled_otel: current.enabled_otel,
             };
             f(&mut next);
             self.runtime.store(Arc::new(next));
@@ -9986,6 +10088,20 @@ locations = ["lo"]
         assert!(routed_to_fast_after_open >= 2);
         assert_eq!(1, slow_header_hits.load(Ordering::Relaxed));
         assert_eq!(Some(&1), up.stats().circuit_states.get(&slow_addr));
+        let slow_events = pingap_core::recent_events(
+            Some(pingap_core::RecentEventKind::Slow),
+            50,
+        );
+        assert!(
+            slow_events.iter().any(|ev| {
+                ev.category.as_deref() == Some("pool")
+                    && ev.status == Some(200)
+                    && ev.uri.as_deref() == Some("/test")
+                    && ev.message.contains(&slow_addr)
+                    && ev.message.contains("exceeded threshold 80ms")
+            }),
+            "expected Slow RecentEvent for {slow_addr}: {slow_events:?}"
+        );
         proxy_task.abort();
 
         // 2. Fast headers + slow streaming body, slow client upload, and
@@ -10098,6 +10214,140 @@ locations = ["lo"]
                 .unwrap()
                 .failure_rate_percent
         );
+        let stream_up_slow_events: Vec<_> = pingap_core::recent_events(
+            Some(pingap_core::RecentEventKind::Slow),
+            50,
+        )
+        .into_iter()
+        .filter(|ev| ev.category.as_deref() == Some("stream_up"))
+        .collect();
+        assert!(
+            stream_up_slow_events.is_empty(),
+            "streaming body / slow client upload must not emit Slow events: {stream_up_slow_events:?}"
+        );
         proxy_task2.abort();
+    }
+
+    #[cfg(feature = "tracing")]
+    #[tokio::test]
+    async fn test_server_otlp_exporter_hot_reload() {
+        struct Cleanup(&'static str);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                SERVER_REGISTRY.write().remove(self.0);
+                let _ = pingap_otel::remove_server_tracer(self.0);
+            }
+        }
+        const SERVER_NAME: &str = "otlp-live-reload-test";
+        let _cleanup = Cleanup(SERVER_NAME);
+
+        let base_toml = format!(
+            r#"
+[upstreams.charts]
+addrs = ["127.0.0.1:5000"]
+
+[locations.lo]
+upstream = "charts"
+path = "/"
+
+[servers.{SERVER_NAME}]
+addr = "127.0.0.1:0"
+locations = ["lo"]
+"#
+        );
+        let base_pingap_conf =
+            PingapConfig::new(base_toml.as_bytes(), false).unwrap();
+        let server_probe = new_server_from(&base_toml, None);
+        let mut live_conf =
+            parse_from_conf(base_pingap_conf.clone()).pop().unwrap();
+        let server_for_run = Server::new(
+            &live_conf,
+            AppContext {
+                logger: None,
+                config_manager: server_probe.config_manager.clone(),
+                server_locations_provider: server_probe
+                    .server_locations_provider
+                    .clone(),
+                location_provider: server_probe.location_provider.clone(),
+                upstream_provider: server_probe.upstream_provider.clone(),
+                plugin_provider: server_probe.plugin_provider.clone(),
+                certificate_provider: server_probe.certificate_provider.clone(),
+            },
+        )
+        .unwrap();
+        let _services = server_for_run
+            .run(Arc::new(configuration::ServerConf::default()))
+            .unwrap();
+
+        let mut server = server_probe;
+        server.name = SERVER_NAME.to_string();
+        server.runtime = SERVER_REGISTRY
+            .read()
+            .get(SERVER_NAME)
+            .unwrap()
+            .runtime
+            .clone();
+        assert_eq!(false, server.runtime.load().enabled_otel);
+        assert!(pingap_otel::new_http_proxy_tracer(SERVER_NAME).is_none());
+
+        // 1. Enable otlp_exporter live: runtime flips enabled_otel and initializes span tracer.
+        live_conf.otlp_exporter = Some(
+            "http://127.0.0.1:4318?protocol=http&sampler=always_on".to_string(),
+        );
+        assert_eq!(
+            true,
+            try_reload_server_runtime(SERVER_NAME, &live_conf).unwrap()
+        );
+        assert_eq!(true, server.runtime.load().enabled_otel);
+        assert!(pingap_otel::new_http_proxy_tracer(SERVER_NAME).is_some());
+
+        let req = "GET /vicanso/pingap HTTP/1.1\r\nHost: github.com\r\n\r\n";
+        let mut session = Session::new_h1(Box::new(
+            Builder::new().read(req.as_bytes()).build(),
+        ));
+        session.read_request().await.unwrap();
+        let mut ctx = Ctx::default();
+        server
+            .early_request_filter(&mut session, &mut ctx)
+            .await
+            .unwrap();
+        assert_eq!(
+            true,
+            ctx.features
+                .as_ref()
+                .and_then(|f| f.otel_tracer.as_ref())
+                .is_some()
+        );
+
+        // 2. Invalid otlp_exporter query fails without disturbing live tracing.
+        live_conf.otlp_exporter =
+            Some("http://127.0.0.1:4317?sampler=bogus".to_string());
+        assert_eq!(
+            true,
+            try_reload_server_runtime(SERVER_NAME, &live_conf).is_err()
+        );
+        assert_eq!(true, server.runtime.load().enabled_otel);
+        assert!(pingap_otel::new_http_proxy_tracer(SERVER_NAME).is_some());
+
+        // 3. Update to a different protocol & sampler live.
+        live_conf.otlp_exporter = Some(
+            "http://127.0.0.1:4317?protocol=grpc&sampler=always_off"
+                .to_string(),
+        );
+        assert_eq!(
+            true,
+            try_reload_server_runtime(SERVER_NAME, &live_conf).unwrap()
+        );
+        assert_eq!(true, server.runtime.load().enabled_otel);
+        assert!(pingap_otel::new_http_proxy_tracer(SERVER_NAME).is_some());
+
+        // 4. Removing otlp_exporter disables tracing and retires provider.
+        live_conf.otlp_exporter = None;
+        assert_eq!(
+            true,
+            try_reload_server_runtime(SERVER_NAME, &live_conf).unwrap()
+        );
+        assert_eq!(false, server.runtime.load().enabled_otel);
+        assert!(pingap_otel::new_http_proxy_tracer(SERVER_NAME).is_none());
     }
 }

@@ -86,6 +86,14 @@ The exporter is started in any build with the `tracing` feature. It used to be
 started only in a `full` build: one with `tracing` and without `imageoptim`
 had it compiled in and never ran it.
 
+**Live hot reload:** Adding, updating (`endpoint`, `protocol`, `sampler`,
+`sample_ratio`, `header`, propagators), or removing `[servers.*] otlp_exporter`
+applies in place under `--autoreload` and `--autorestart` without restarting
+listeners. Pingap validates and builds the new exporter before swapping the
+server's provider and runtime tracing toggle, and flushes/shuts down the
+previous `SdkTracerProvider` on a background OS thread; an invalid exporter
+keeps the existing tracer live.
+
 ## What is traced
 
 Each request becomes a span carrying the location, upstream, status and the

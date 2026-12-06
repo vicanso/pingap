@@ -257,7 +257,7 @@ A request body is read up to 8 MiB; a larger one is answered `413`.
 | `POST` | `/aes` | AES encrypt/decrypt helper used by the UI for secrets |
 | `POST` | `/convert-config` | Converts an Nginx config or Caddyfile snippet (`{ format, content }`) into Pingap TOML and returns `{ toml, warnings }` for preview before importing |
 | `POST` | `/debug/route-match` | Simulates route selection (`normalize_path`, `HostIndex`, condition headers/query/cookies, `rewrite`) without side effects and returns the matched location, plugin chain, and all evaluated candidates |
-| `GET` | `/debug/events` | Reads up to 200 recent in-memory diagnostic events (`kind=5xx`, `dry_run`, `reload_fail`, `limit=1..200`) |
+| `GET` | `/debug/events` | Reads recent in-memory diagnostic events from per-kind isolated 200-entry rings (`kind=5xx`, `slow`, `stream_error`, `dry_run`, `reload_fail`, `limit=1..200`) |
 | `POST` | `/mcp` | Stateless MCP Streamable HTTP endpoint (JSON-RPC 2.0, `protocolVersion: "2025-03-26"`). Opt-in via `enable_mcp = true` (returns `404` when disabled, `405` with `Allow: POST` for other methods) |
 | `POST` | `/restart` | Trigger a graceful restart. Answered `400` with the reason where none can be made: pingap in the foreground or as the first process of a container, anywhere but on Linux, a new listen address that cannot be bound, a replacement that does not come up |
 
@@ -358,7 +358,7 @@ Configure a read-only (`readonly_tokens`) or read-write (`tokens`) Bearer API to
 ### Tools and resources
 
 - **Read-only tools (9, available to both read-only and read-write credentials):**
-  `get_basic`, `get_config` (accepts optional `name` for single-entry inspection with its `digest` and `include_digests: true` for category digests), `get_traffic`, `list_certificates`, `get_recent_events`, `simulate_route_match`, `convert_config`, `list_snapshots`, `get_config_history`.
+  `get_basic`, `get_config` (accepts optional `name` for single-entry inspection with its `digest` and `include_digests: true` for category digests), `get_traffic`, `list_certificates`, `get_recent_events` (filters `all`, `5xx`, `slow`, `stream_error`, `dry_run`, or `reload_fail` across per-kind isolated 200-entry rings), `simulate_route_match`, `convert_config`, `list_snapshots`, `get_config_history`.
 - **Write-scoped tools (6, read-write credentials only):**
   `preview_config_diff`, `upsert_config` (accepts optional `expected_digest`: digest hex/`ETag`, `""` create-only, or `"*"` existing-only; returns `{ saved, category, name, digest }` or structured conflict payload on mismatch), `delete_config` (accepts optional `expected_digest`), `quick_site`, `apply_plugin_preset`, `restore_snapshot`.
 - **Resources & templates:**

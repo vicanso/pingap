@@ -159,7 +159,7 @@ readonly_tokens = ["monitor:9c2b...7d"]
 | `POST` | `/aes` | UI 用于密钥的 AES 加解密辅助 |
 | `POST` | `/convert-config` | 将 Nginx 配置或 Caddyfile（`{ format, content }`）转换为 Pingap TOML 与转换告警（`{ toml, warnings }`），供导入前预览 |
 | `POST` | `/debug/route-match` | 无副作用仿真请求路由匹配（复用真实 `normalize_path`、`HostIndex`、条件匹配与 `rewrite`），返回命中路由、插件链与各候选规则判定原因 |
-| `GET` | `/debug/events` | 读取内存中最近 200 条诊断事件（支持 `kind=5xx` / `dry_run` / `reload_fail`、`limit=1..200`） |
+| `GET` | `/debug/events` | 从按类别独立隔离（每类最多 200 条）的内存诊断环中读取近期事件（支持 `kind=5xx` / `slow` / `stream_error` / `dry_run` / `reload_fail`、`limit=1..200`） |
 | `POST` | `/mcp` | 无状态 MCP Streamable HTTP 接口（JSON-RPC 2.0，`protocolVersion: "2025-03-26"`）。需配置 `enable_mcp = true` 开启（未启用返回 `404`，非 `POST` 请求返回 `405` 与 `Allow: POST`） |
 | `POST` | `/restart` | 触发优雅重启。做不了重启时返回 `400` 并说明原因：pingap 在前台运行或是容器的第一个进程、不是 Linux、新增的监听地址绑不上、接替的进程起不来 |
 
@@ -218,7 +218,7 @@ curl -H "Authorization: $TOKEN:$TS" http://127.0.0.1:3018/api/basic
 ### 工具与资源概览
 
 - **只读工具（9 个，只读和可写凭证均可调用）：**
-  `get_basic`、`get_config`（支持可选 `name` 查询单个条目及其 `digest`，或 `include_digests: true` 返回分类摘要映射）、`get_traffic`、`list_certificates`、`get_recent_events`、`simulate_route_match`、`convert_config`、`list_snapshots`、`get_config_history`。
+  `get_basic`、`get_config`（支持可选 `name` 查询单个条目及其 `digest`，或 `include_digests: true` 返回分类摘要映射）、`get_traffic`、`list_certificates`、`get_recent_events`（支持按 `all`、`5xx`、`slow`、`stream_error`、`dry_run`、`reload_fail` 在按类型隔离的 200 条诊断环中检索）、`simulate_route_match`、`convert_config`、`list_snapshots`、`get_config_history`。
 - **变更工具（6 个，仅限可写凭证）：**
   `preview_config_diff`、`upsert_config`（支持可选 `expected_digest`：摘要值/`ETag`、`""` 表示仅允许新建、`"*"` 表示仅允许更新；成功返回 `{ saved, category, name, digest }`，冲突返回含 `current_digest` 与 `current_config` 的工具错误）、`delete_config`（支持可选 `expected_digest`）、`quick_site`、`apply_plugin_preset`、`restore_snapshot`。
 - **资源与模板：**

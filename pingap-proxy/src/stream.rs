@@ -40,9 +40,10 @@ use pingap_core::ja4::{
     ClientHelloRef, MAX_CLIENT_HELLO_SIZE, extract_sni, read_client_hello_ref,
 };
 use pingap_core::{
-    AddrStr, ProxyProtocolTlvs, ProxyProtocolVersion, TlsClientCert,
-    TlsHandshakeInfo, UpstreamInstance, is_trusted_proxy,
-    new_proxy_protocol_header, new_tcp_keepalive, now_ms, unix_socket_path,
+    AddrStr, ProxyProtocolTlvs, ProxyProtocolVersion, RecentEvent,
+    RecentEventKind, TlsClientCert, TlsHandshakeInfo, UpstreamInstance,
+    is_trusted_proxy, new_proxy_protocol_header, new_tcp_keepalive, now_ms,
+    record_recent_event, unix_socket_path,
 };
 use pingap_logger::{
     StreamLogContext, StreamLogger, parse_access_log_directive,
@@ -831,12 +832,66 @@ fn write_stream_access_log(
     }
 }
 
+fn is_stream_error_result(result: &str) -> bool {
+    matches!(
+        result,
+        "no_healthy_backend"
+            | "connect_failed"
+            | "upstream_not_found"
+            | "no_route"
+            | "relay_error"
+            | "proxy_protocol_error"
+            | "sni_timeout"
+            | "max_connections"
+    )
+}
+
+fn record_stream_error_recent_event(entry: &StreamSessionLog<'_>) {
+    if !is_stream_error_result(entry.result) {
+        return;
+    }
+    let elapsed_ms = entry.started.elapsed().as_millis();
+    let message = if entry.backend.is_empty() {
+        format!(
+            "stream {}: {} (tx={}B rx={}B {}ms)",
+            entry.stream,
+            entry.result,
+            entry.tx_bytes,
+            entry.rx_bytes,
+            elapsed_ms
+        )
+    } else {
+        format!(
+            "stream {}: {} backend={} (tx={}B rx={}B {}ms)",
+            entry.stream,
+            entry.result,
+            entry.backend,
+            entry.tx_bytes,
+            entry.rx_bytes,
+            elapsed_ms
+        )
+    };
+    record_recent_event(RecentEvent {
+        kind: RecentEventKind::StreamError,
+        server: Some(entry.stream.to_string()),
+        category: (!entry.upstream.is_empty())
+            .then(|| entry.upstream.to_string()),
+        host: entry.sni.filter(|s| !s.is_empty()).map(str::to_string),
+        client_ip: entry
+            .client_addr
+            .map(|addr| addr.ip().to_canonical().to_string()),
+        message,
+        ..Default::default()
+    });
+}
+
 fn finish_stream_session(
     runtime: Option<&StreamRuntime>,
     logger_tx: Option<&Sender<BytesMut>>,
     startup_sink_key: Option<&str>,
     entry: StreamSessionLog<'_>,
 ) {
+    record_stream_error_recent_event(&entry);
     stream_connection_close(
         entry.stream,
         entry.upstream,
@@ -3211,5 +3266,81 @@ mod tests {
         assert_eq!(vec![STREAM_NAME.to_string()], updated);
         assert_eq!(true, errors.is_empty());
         assert_ne!(p_opt, entry.auth.load().policy_id());
+    }
+
+    #[test]
+    fn test_finish_stream_session_records_stream_errors() {
+        let client_addr: SocketAddr = "192.0.2.55:44123".parse().unwrap();
+        let err_stream = "stream-recent-err-test";
+        let non_err_stream = "stream-recent-ok-test";
+
+        for result in
+            ["ok", "client_eof", "ip_denied", "idle_timeout", "shutdown"]
+        {
+            finish_stream_session(
+                None,
+                None,
+                None,
+                StreamSessionLog {
+                    stream: non_err_stream,
+                    started: Instant::now(),
+                    client_addr: Some(client_addr),
+                    sni: Some("ok.example.com"),
+                    upstream: "up_tcp",
+                    backend: "10.0.0.1:9000",
+                    connect_time_ms: Some(1),
+                    tx_bytes: 10,
+                    rx_bytes: 20,
+                    result,
+                    tls_version: None,
+                    tls_cipher: None,
+                    tls_client_cert: None,
+                    proxy_protocol_tlvs: None,
+                },
+            );
+        }
+        assert!(
+            !pingap_core::recent_events(
+                Some(RecentEventKind::StreamError),
+                pingap_core::MAX_RECENT_EVENTS
+            )
+            .into_iter()
+            .any(|ev| ev.server.as_deref() == Some(non_err_stream))
+        );
+
+        finish_stream_session(
+            None,
+            None,
+            None,
+            StreamSessionLog {
+                stream: err_stream,
+                started: Instant::now(),
+                client_addr: Some(client_addr),
+                sni: Some("db.example.com"),
+                upstream: "pg_primary",
+                backend: "10.0.0.9:5432",
+                connect_time_ms: None,
+                tx_bytes: 64,
+                rx_bytes: 0,
+                result: "connect_failed",
+                tls_version: None,
+                tls_cipher: None,
+                tls_client_cert: None,
+                proxy_protocol_tlvs: None,
+            },
+        );
+        let recorded = pingap_core::recent_events(
+            Some(RecentEventKind::StreamError),
+            pingap_core::MAX_RECENT_EVENTS,
+        )
+        .into_iter()
+        .find(|ev| ev.server.as_deref() == Some(err_stream))
+        .expect("StreamError event recorded");
+        assert_eq!(RecentEventKind::StreamError, recorded.kind);
+        assert_eq!(Some("pg_primary"), recorded.category.as_deref());
+        assert_eq!(Some("db.example.com"), recorded.host.as_deref());
+        assert_eq!(Some("192.0.2.55"), recorded.client_ip.as_deref());
+        assert!(recorded.message.contains("connect_failed"));
+        assert!(recorded.message.contains("10.0.0.9:5432"));
     }
 }

@@ -3064,10 +3064,10 @@ impl UpstreamInstance for Upstream {
             }
         }
     }
-    fn has_slow_threshold(&self) -> bool {
+    fn slow_threshold(&self) -> Option<Duration> {
         self.backend_stats
             .as_ref()
-            .is_some_and(|stats| stats.slow_threshold().is_some())
+            .and_then(|stats| stats.slow_threshold())
     }
 }
 

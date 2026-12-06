@@ -3472,6 +3472,8 @@ fn parse_event_kind(
     match raw.trim().to_ascii_lowercase().as_str() {
         "" | "all" => Ok(None),
         "5xx" => Ok(Some(RecentEventKind::Status5xx)),
+        "slow" => Ok(Some(RecentEventKind::Slow)),
+        "stream_error" => Ok(Some(RecentEventKind::StreamError)),
         "dry_run" => Ok(Some(RecentEventKind::DryRun)),
         "reload_fail" => Ok(Some(RecentEventKind::ReloadFail)),
         _ => Err(pingap_core::new_internal_error(
@@ -5461,6 +5463,42 @@ locations = ["items_all", "items_read"]
         let events = resp["events"].as_array().unwrap();
         assert_eq!(false, events.is_empty());
         assert_eq!("dry_run", events[0]["kind"].as_str().unwrap());
+
+        pingap_core::record_recent_event(pingap_core::RecentEvent {
+            kind: pingap_core::RecentEventKind::Slow,
+            server: Some("web".to_string()),
+            category: Some("api".to_string()),
+            status: Some(200),
+            message: "upstream backend 127.0.0.1:9000 header latency 250ms exceeded threshold 100ms".to_string(),
+            ..Default::default()
+        });
+        let (code, body) = answer(
+            &admin,
+            "127.0.0.1:3018",
+            "GET /api/debug/events?kind=slow&limit=10 HTTP/1.1\r\n\r\n",
+        )
+        .await;
+        assert_eq!(200, code, "{body}");
+        let resp: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!("slow", resp["events"][0]["kind"].as_str().unwrap());
+
+        pingap_core::record_recent_event(pingap_core::RecentEvent {
+            kind: pingap_core::RecentEventKind::StreamError,
+            server: Some("pg".to_string()),
+            category: Some("pg_pool".to_string()),
+            message: "stream pg: connect_failed backend=10.0.0.2:5432"
+                .to_string(),
+            ..Default::default()
+        });
+        let (code, body) = answer(
+            &admin,
+            "127.0.0.1:3018",
+            "GET /api/debug/events?kind=stream_error&limit=10 HTTP/1.1\r\n\r\n",
+        )
+        .await;
+        assert_eq!(200, code, "{body}");
+        let resp: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!("stream_error", resp["events"][0]["kind"].as_str().unwrap());
 
         let (bad_code, _) = answer(
             &admin,

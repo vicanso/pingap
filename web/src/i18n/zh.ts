@@ -1781,7 +1781,7 @@ export default {
   diagnostics: {
     title: "诊断工具",
     description:
-      "在线仿真路由匹配优先级与插件链路，并查看近期 5xx、Dry-Run 拦截及重载失败事件。",
+      "在线仿真路由匹配优先级与插件链路，并查看近期 5xx、慢响应、四层异常、Dry-Run 拦截及重载失败事件。",
     tabRouteMatch: "路由匹配仿真器",
     tabRecentEvents: "近期异常与拦截",
     simulatorTitle: "模拟请求参数",

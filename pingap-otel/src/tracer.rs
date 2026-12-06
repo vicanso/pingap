@@ -33,6 +33,7 @@ use opentelemetry_sdk::{
 use pingap_util::parse_duration;
 use pingora::{server::ShutdownWatch, services::background::BackgroundService};
 use std::collections::HashMap;
+use std::sync::{LazyLock, RwLock};
 use std::time::Duration;
 use tracing::{error, info, warn};
 use url::Url;
@@ -46,6 +47,58 @@ const DEFAULT_MAX_QUEUE_SIZE: usize = 2048;
 const DEFAULT_SCHEDULED_DELAY: Duration = Duration::from_secs(5);
 const DEFAULT_MAX_EXPORT_BATCH_SIZE: usize = 512;
 const DEFAULT_MAX_EXPORT_TIMEOUT: Duration = Duration::from_secs(30);
+
+static RESOURCE_ATTRIBUTES: LazyLock<RwLock<Vec<(String, String)>>> =
+    LazyLock::new(|| RwLock::new(Vec::new()));
+
+/// Sets the process-wide deployment resource attributes applied to every
+/// tracer provider created at startup or on hot reload (`basic.labels`,
+/// `service.namespace`, `service.version`).
+pub fn set_resource_attributes(attributes: Vec<(String, String)>) {
+    let mut guard = RESOURCE_ATTRIBUTES
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    *guard = attributes;
+}
+
+fn current_resource_attributes() -> Vec<(String, String)> {
+    RESOURCE_ATTRIBUTES
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+fn shutdown_provider_sync(
+    name: &str,
+    retired: &provider::InstanceTracerProvider,
+) {
+    match retired.shutdown() {
+        Ok(()) => info!(
+            target: LOG_TARGET,
+            name, "opentelemetry shutdown success"
+        ),
+        Err(error) => error!(
+            target: LOG_TARGET,
+            name, error, "opentelemetry shutdown fail"
+        ),
+    }
+}
+
+pub(crate) fn spawn_provider_shutdown(
+    name: String,
+    retired: provider::InstanceTracerProvider,
+) {
+    if let Err(err) = std::thread::Builder::new()
+        .name("otel-shutdown".to_string())
+        .spawn(move || shutdown_provider_sync(&name, &retired))
+    {
+        error!(
+            target: LOG_TARGET,
+            error = %err,
+            "failed to spawn opentelemetry shutdown thread"
+        );
+    }
+}
 
 /// Which requests are traced.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -636,12 +689,16 @@ impl TracerService {
         }
         TextMapCompositePropagator::new(propagators)
     }
-}
-
-#[async_trait]
-impl BackgroundService for TracerService {
-    /// Open telemetry background service, it will schedule export data to server.
-    async fn start(&self, mut shutdown: ShutdownWatch) {
+    fn build_sdk_provider(
+        &self,
+    ) -> Result<
+        (
+            opentelemetry_sdk::trace::SdkTracerProvider,
+            TextMapCompositePropagator,
+        ),
+        String,
+    > {
+        validate_endpoint(&self.endpoint)?;
         if self.config.max_export_timeout_set {
             warn!(
                 target: LOG_TARGET,
@@ -649,22 +706,23 @@ impl BackgroundService for TracerService {
                 "max_export_timeout is not used, the time an export may take is timeout"
             );
         }
-        let result = self.new_exporter().map(|exporter| {
-            let batch =
-                opentelemetry_sdk::trace::BatchSpanProcessor::builder(exporter)
-                    .with_batch_config(
-                        BatchConfigBuilder::default()
-                            .with_max_queue_size(self.config.max_queue_size)
-                            .with_scheduled_delay(self.config.scheduled_delay)
-                            .with_max_export_batch_size(
-                                self.config.max_export_batch_size,
-                            )
-                            // .with_max_export_timeout(
-                            //     self.config.max_export_timeout,
-                            // )
-                            .build(),
-                    )
-                    .build();
+        let exporter = self.new_exporter().map_err(|e| e.to_string())?;
+        let batch =
+            opentelemetry_sdk::trace::BatchSpanProcessor::builder(exporter)
+                .with_batch_config(
+                    BatchConfigBuilder::default()
+                        .with_max_queue_size(self.config.max_queue_size)
+                        .with_scheduled_delay(self.config.scheduled_delay)
+                        .with_max_export_batch_size(
+                            self.config.max_export_batch_size,
+                        )
+                        // .with_max_export_timeout(
+                        //     self.config.max_export_timeout,
+                        // )
+                        .build(),
+                )
+                .build();
+        let tracer_provider =
             opentelemetry_sdk::trace::SdkTracerProvider::builder()
                 .with_span_processor(batch)
                 .with_sampler(
@@ -674,61 +732,182 @@ impl BackgroundService for TracerService {
                 .with_max_attributes_per_span(self.config.max_attributes)
                 .with_max_events_per_span(self.config.max_events)
                 .with_resource(resource_of(&self.name, &self.attributes))
-                .build()
-        });
+                .build();
+        Ok((tracer_provider, self.build_propagator()))
+    }
 
-        match result {
-            Ok(tracer_provider) => {
-                global::set_text_map_propagator(self.build_propagator());
+    fn activate_provider(
+        &self,
+        tracer_provider: opentelemetry_sdk::trace::SdkTracerProvider,
+        propagator: TextMapCompositePropagator,
+        reloaded: bool,
+    ) -> (
+        provider::InstanceTracerProvider,
+        Option<provider::InstanceTracerProvider>,
+    ) {
+        global::set_text_map_propagator(self.build_propagator());
+        let (entry, prev) = provider::upsert_provider(
+            &self.name,
+            Some(self.endpoint.clone()),
+            tracer_provider,
+            propagator,
+        );
+        let msg = if reloaded {
+            "opentelemetry reload success"
+        } else {
+            "opentelemetry init success"
+        };
+        info!(
+            target: LOG_TARGET,
+            name = self.name,
+            // Without its parameters: a header among them is a
+            // credential.
+            endpoint = endpoint_without_query(&self.endpoint),
+            protocol = ?self.config.protocol,
+            sampler = ?self.config.sampler,
+            sample_ratio = self.config.sample_ratio,
+            support_jaeger_propagator = self.config.support_jaeger_propagator,
+            support_baggage_propagator = self.config.support_baggage_propagator,
+            "{msg}"
+        );
+        (entry, prev)
+    }
+}
 
-                // set tracer provider with its own propagator instance
-                provider::add_provider(
-                    &self.name,
-                    tracer_provider.clone(),
-                    self.build_propagator(),
-                );
-                info!(
-                    target: LOG_TARGET,
-                    name = self.name,
-                    // Without its parameters: a header among them is a
-                    // credential.
-                    endpoint = endpoint_without_query(&self.endpoint),
-                    protocol = ?self.config.protocol,
-                    sampler = ?self.config.sampler,
-                    sample_ratio = self.config.sample_ratio,
-                    support_jaeger_propagator =
-                        self.config.support_jaeger_propagator,
-                    support_baggage_propagator =
-                        self.config.support_baggage_propagator,
-                    "opentelemetry init success"
-                );
+/// Validates, builds, and atomically swaps (or removes) the live OpenTelemetry
+/// tracer provider for server `name`, retiring any previous provider on a
+/// dedicated OS thread so hot reloads never block Tokio worker threads.
+///
+/// Returns `Ok(false)` without rebuilding when the active endpoint matches.
+pub fn reload_server_tracer(
+    name: &str,
+    endpoint: Option<&str>,
+) -> Result<bool, String> {
+    let endpoint = endpoint.map(str::trim).filter(|value| !value.is_empty());
+    if provider::provider_endpoint(name).as_deref() == endpoint {
+        return Ok(false);
+    }
+    let Some(endpoint) = endpoint else {
+        return Ok(remove_server_tracer(name));
+    };
+    let attributes = current_resource_attributes();
+    let service =
+        TracerService::new(name, endpoint).with_attributes(&attributes);
+    let (tracer_provider, propagator) = service.build_sdk_provider()?;
+    let (_, prev) =
+        service.activate_provider(tracer_provider, propagator, true);
+    if let Some(prev) = prev {
+        spawn_provider_shutdown(name.to_string(), prev);
+    }
+    Ok(true)
+}
 
-                let _ = shutdown.changed().await;
-                if let Err(e) = tracer_provider.shutdown() {
+/// Removes the live tracer provider for server `name` and flushes/shuts down
+/// its batch exporter on a background OS thread.
+pub fn remove_server_tracer(name: &str) -> bool {
+    let Some(prev) = provider::remove_provider(name) else {
+        return false;
+    };
+    info!(target: LOG_TARGET, name, "opentelemetry exporter removed");
+    spawn_provider_shutdown(name.to_string(), prev);
+    true
+}
+
+/// Synchronously removes and shuts down all currently registered tracer
+/// providers. Safe and idempotent to call from both graceful shutdown and fast
+/// `SIGINT` exit paths.
+pub fn shutdown_all_providers() {
+    for (name, entry) in provider::take_all_providers() {
+        shutdown_provider_sync(&name, &entry);
+    }
+}
+
+/// Process-wide OpenTelemetry background service managing initial exporters
+/// and flushing any startup or hot-reloaded providers upon shutdown.
+#[derive(Debug, Default)]
+pub struct OtelService {
+    initial_exporters: Vec<(String, String)>,
+}
+
+impl OtelService {
+    /// Creates an [`OtelService`] seeded with `(server_name, endpoint)` pairs
+    /// configured at startup.
+    pub fn new(initial_exporters: Vec<(String, String)>) -> Self {
+        Self { initial_exporters }
+    }
+}
+
+#[async_trait]
+impl BackgroundService for OtelService {
+    async fn start(&self, mut shutdown: ShutdownWatch) {
+        let attributes = current_resource_attributes();
+        for (name, endpoint) in &self.initial_exporters {
+            let service =
+                TracerService::new(name, endpoint).with_attributes(&attributes);
+            match service.build_sdk_provider() {
+                Ok((tracer_provider, propagator)) => {
+                    let (_, prev) = service.activate_provider(
+                        tracer_provider,
+                        propagator,
+                        false,
+                    );
+                    if let Some(prev) = prev {
+                        spawn_provider_shutdown(name.clone(), prev);
+                    }
+                },
+                Err(error) => {
                     error!(
                         target: LOG_TARGET,
-                        name = self.name,
-                        error = %e,
-                        "opentelemetry shutdown fail"
+                        name, error, "opentelemetry init fail"
                     );
-                } else {
-                    info!(
-                        target: LOG_TARGET,
-                        name = self.name,
-                        "opentelemetry shutdown success"
-                    );
+                },
+            }
+        }
+        let _ = shutdown.changed().await;
+        shutdown_all_providers();
+    }
+}
+
+#[async_trait]
+impl BackgroundService for TracerService {
+    /// Open telemetry background service, it will schedule export data to server.
+    async fn start(&self, mut shutdown: ShutdownWatch) {
+        match self.build_sdk_provider() {
+            Ok((tracer_provider, propagator)) => {
+                let (entry, prev) =
+                    service_activate(self, tracer_provider, propagator);
+                if let Some(prev) = prev {
+                    spawn_provider_shutdown(self.name.clone(), prev);
+                }
+
+                let _ = shutdown.changed().await;
+                if let Some(current) =
+                    provider::remove_provider_if_same(&self.name, &entry)
+                {
+                    shutdown_provider_sync(&self.name, &current);
                 }
             },
-            Err(e) => {
+            Err(error) => {
                 error!(
                     target: LOG_TARGET,
                     name = self.name,
-                    error = %e,
+                    error,
                     "opentelemetry init fail"
                 );
             },
         }
     }
+}
+
+fn service_activate(
+    service: &TracerService,
+    tracer_provider: opentelemetry_sdk::trace::SdkTracerProvider,
+    propagator: TextMapCompositePropagator,
+) -> (
+    provider::InstanceTracerProvider,
+    Option<provider::InstanceTracerProvider>,
+) {
+    service.activate_provider(tracer_provider, propagator, false)
 }
 
 #[cfg(test)]
@@ -1179,5 +1358,74 @@ mod tests {
                 "{w3c_name} must not inject uber-trace-id"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_reload_server_tracer_lifecycle() {
+        use opentelemetry::trace::{Span, Tracer, TracerProvider};
+
+        const SERVER: &str = "reload-lifecycle-srv";
+        struct Cleanup(&'static str);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = remove_server_tracer(self.0);
+            }
+        }
+        let _cleanup = Cleanup(SERVER);
+        let _ = remove_server_tracer(SERVER);
+        set_resource_attributes(vec![(
+            "cluster".to_string(),
+            "otel-hot-reload".to_string(),
+        )]);
+
+        assert_eq!(Ok(false), reload_server_tracer(SERVER, None));
+        assert!(new_http_proxy_tracer(SERVER).is_none());
+
+        // 1. Enable HTTP exporter with Jaeger + Baggage propagators.
+        let ep1 = "http://127.0.0.1:4318?protocol=http&jaeger=1&baggage=1&sampler=always_on";
+        assert_eq!(Ok(true), reload_server_tracer(SERVER, Some(ep1)));
+        assert!(new_http_proxy_tracer(SERVER).is_some());
+
+        // Unchanged endpoint (even with surrounding whitespace) is a no-op.
+        assert_eq!(
+            Ok(false),
+            reload_server_tracer(SERVER, Some(&format!("  {ep1}  ")))
+        );
+
+        let sdk_provider =
+            opentelemetry_sdk::trace::SdkTracerProvider::builder().build();
+        let sample_span = sdk_provider.tracer("test").start("req");
+        let sample_cx = sample_span.span_context().clone();
+        let mut out_headers: HashMap<String, String> = HashMap::new();
+        inject_span_context_for(SERVER, &sample_cx, None, &mut out_headers);
+        assert!(out_headers.contains_key("uber-trace-id"));
+
+        // 2. Invalid endpoint fails without disturbing the existing live provider.
+        assert!(
+            reload_server_tracer(
+                SERVER,
+                Some("http://127.0.0.1:4317?sampler=bogus")
+            )
+            .is_err()
+        );
+        let mut after_err: HashMap<String, String> = HashMap::new();
+        inject_span_context_for(SERVER, &sample_cx, None, &mut after_err);
+        assert!(after_err.contains_key("uber-trace-id"));
+
+        // 3. Update to gRPC exporter with W3C-only propagator and `always_off` sampler.
+        let ep2 = "http://127.0.0.1:4317?protocol=grpc&sampler=always_off";
+        assert_eq!(Ok(true), reload_server_tracer(SERVER, Some(ep2)));
+        let tracer2 = new_http_proxy_tracer(SERVER).expect("updated tracer");
+        let unsampled = tracer2.start("dropped");
+        assert!(!unsampled.span_context().is_sampled());
+        let mut after_update: HashMap<String, String> = HashMap::new();
+        inject_span_context_for(SERVER, &sample_cx, None, &mut after_update);
+        assert!(after_update.contains_key("traceparent"));
+        assert!(!after_update.contains_key("uber-trace-id"));
+
+        // 4. Disable exporter cleanly removes the provider.
+        assert_eq!(Ok(true), reload_server_tracer(SERVER, None));
+        assert!(new_http_proxy_tracer(SERVER).is_none());
+        assert_eq!(Ok(false), reload_server_tracer(SERVER, Some("   ")));
     }
 }

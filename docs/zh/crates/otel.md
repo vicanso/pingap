@@ -50,6 +50,8 @@ otlp_exporter = "https://otlp.example.com?protocol=http&sampler=parentbased_trac
 
 只要构建时带 `tracing` 特性，导出器就会启动。以前只有 `full` 构建才会启动：带 `tracing` 而不带 `imageoptim` 的构建把它编译进去了，却从不运行。
 
+**就地热更新：** 在 `--autoreload` 与 `--autorestart` 模式下，对 `[servers.*] otlp_exporter` 执行新增、变更（`endpoint`、`protocol`、`sampler`、`sample_ratio`、`header` 或传播格式）或移除，都会在不重启监听器的情况下平滑生效。Pingap 会先校验并构建新导出器，再原子替换对应 server 的 provider 与追踪开关，并在后台独立线程中刷盘并关闭旧的 `SdkTracerProvider`；若新导出器校验或构建失败，会保留原有追踪器继续运行。
+
 ## 追踪内容
 
 每个请求成为一个 span，携带 location、upstream、状态以及 Pingap 已收集的时序分解——上游连接、TLS 握手、上游处理、缓存查找。入站 trace 上下文用 `HeaderExtractor` 读取，因此 Pingap 延续已有 trace，而非新开。

@@ -17,14 +17,16 @@ use arc_swap::ArcSwap;
 use opentelemetry::global::{BoxedTracer, ObjectSafeTracerProvider};
 use opentelemetry::propagation::TextMapCompositePropagator;
 use opentelemetry::{InstrumentationScope, trace};
-use std::sync::Arc;
-use std::sync::LazyLock;
+use opentelemetry_sdk::trace::SdkTracerProvider;
+use std::sync::{Arc, LazyLock, Mutex};
 
 /// A wrapper around a TracerProvider that implements the ObjectSafeTracerProvider trait.
 /// This allows for dynamic dispatch and storage of different tracer provider implementations.
 #[derive(Clone)]
 pub struct InstanceTracerProvider {
     provider: Arc<dyn ObjectSafeTracerProvider + Send + Sync>,
+    sdk_provider: Option<SdkTracerProvider>,
+    endpoint: Option<String>,
     propagator: Arc<TextMapCompositePropagator>,
 }
 
@@ -40,7 +42,12 @@ impl InstanceTracerProvider {
     /// # Arguments
     /// * `provider` - The TracerProvider implementation to wrap
     /// * `propagator` - The composite propagator configured for this instance
-    fn new<P, T, S>(provider: P, propagator: TextMapCompositePropagator) -> Self
+    fn new<P, T, S>(
+        provider: P,
+        propagator: TextMapCompositePropagator,
+        sdk_provider: Option<SdkTracerProvider>,
+        endpoint: Option<String>,
+    ) -> Self
     where
         S: trace::Span + Send + Sync + 'static,
         T: trace::Tracer<Span = S> + Send + Sync + 'static,
@@ -48,14 +55,41 @@ impl InstanceTracerProvider {
     {
         InstanceTracerProvider {
             provider: Arc::new(provider),
+            sdk_provider,
+            endpoint,
             propagator: Arc::new(propagator),
         }
+    }
+
+    pub(crate) fn with_sdk_provider(
+        provider: SdkTracerProvider,
+        propagator: TextMapCompositePropagator,
+        endpoint: Option<String>,
+    ) -> Self {
+        Self::new(provider.clone(), propagator, Some(provider), endpoint)
     }
 
     /// Returns the composite propagator configured for this tracer provider instance.
     #[inline]
     pub fn propagator(&self) -> &TextMapCompositePropagator {
         &self.propagator
+    }
+
+    #[inline]
+    pub(crate) fn endpoint(&self) -> Option<&str> {
+        self.endpoint.as_deref()
+    }
+
+    #[inline]
+    pub(crate) fn same_provider(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.provider, &other.provider)
+    }
+
+    pub(crate) fn shutdown(&self) -> Result<(), String> {
+        let Some(sdk) = &self.sdk_provider else {
+            return Ok(());
+        };
+        sdk.shutdown().map_err(|e| e.to_string())
     }
 }
 
@@ -68,36 +102,91 @@ impl trace::TracerProvider for InstanceTracerProvider {
 }
 
 /// Global storage for tracer providers, mapping names to provider instances.
-/// Uses ArcSwap for atomic updates and AHashMap for efficient lookups.
+/// Uses ArcSwap for lock-free reads and AHashMap for efficient lookups.
 type TracerProviders = AHashMap<String, InstanceTracerProvider>;
 
 static TRACER_PROVIDER_MAP: LazyLock<ArcSwap<TracerProviders>> =
     LazyLock::new(|| ArcSwap::from_pointee(AHashMap::new()));
+static PROVIDER_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
-/// Adds or updates a named tracer provider and its propagator in the global provider map.
-///
-/// # Arguments
-/// * `name` - The unique identifier for the provider
-/// * `provider` - The TracerProvider instance to add
-/// * `propagator` - The composite propagator configured for this instance
-///
-/// The servers of a process start their exporters at the same moment,
-/// each from a runtime of its own. The map used to be read, copied and
-/// stored back: two that read it together each stored a map with
-/// themselves and without the other, and of several servers with an
-/// exporter only the last to store was traced - which one, by chance.
-/// The update is now made over whatever map is current when it lands.
-pub fn add_provider(
+pub(crate) fn upsert_provider(
     name: &str,
-    provider: opentelemetry_sdk::trace::SdkTracerProvider,
+    endpoint: Option<String>,
+    provider: SdkTracerProvider,
+    propagator: TextMapCompositePropagator,
+) -> (InstanceTracerProvider, Option<InstanceTracerProvider>) {
+    let entry = InstanceTracerProvider::with_sdk_provider(
+        provider, propagator, endpoint,
+    );
+    let _guard = PROVIDER_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut providers: TracerProviders =
+        TRACER_PROVIDER_MAP.load().as_ref().clone();
+    let prev = providers.insert(name.to_string(), entry.clone());
+    TRACER_PROVIDER_MAP.store(Arc::new(providers));
+    (entry, prev)
+}
+
+pub(crate) fn provider_endpoint(name: &str) -> Option<String> {
+    TRACER_PROVIDER_MAP
+        .load()
+        .get(name)
+        .and_then(|provider| provider.endpoint().map(str::to_string))
+}
+
+pub(crate) fn remove_provider(name: &str) -> Option<InstanceTracerProvider> {
+    let _guard = PROVIDER_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut providers: TracerProviders =
+        TRACER_PROVIDER_MAP.load().as_ref().clone();
+    let prev = providers.remove(name);
+    TRACER_PROVIDER_MAP.store(Arc::new(providers));
+    prev
+}
+
+pub(crate) fn remove_provider_if_same(
+    name: &str,
+    expected: &InstanceTracerProvider,
+) -> Option<InstanceTracerProvider> {
+    let _guard = PROVIDER_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let current = TRACER_PROVIDER_MAP.load();
+    let matches = current
+        .get(name)
+        .is_some_and(|entry| entry.same_provider(expected));
+    if !matches {
+        return None;
+    }
+    let mut providers: TracerProviders = current.as_ref().clone();
+    let prev = providers.remove(name);
+    TRACER_PROVIDER_MAP.store(Arc::new(providers));
+    prev
+}
+
+pub(crate) fn take_all_providers() -> Vec<(String, InstanceTracerProvider)> {
+    let _guard = PROVIDER_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let previous = TRACER_PROVIDER_MAP.swap(Arc::new(AHashMap::new()));
+    previous
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
+#[cfg(test)]
+pub(crate) fn add_provider(
+    name: &str,
+    provider: SdkTracerProvider,
     propagator: TextMapCompositePropagator,
 ) {
-    let provider = InstanceTracerProvider::new(provider, propagator);
-    TRACER_PROVIDER_MAP.rcu(|current| {
-        let mut providers: TracerProviders = current.as_ref().clone();
-        providers.insert(name.to_string(), provider.clone());
-        providers
-    });
+    let (_, prev) = upsert_provider(name, None, provider, propagator);
+    if let Some(prev) = prev {
+        crate::tracer::spawn_provider_shutdown(name.to_string(), prev);
+    }
 }
 
 /// Retrieves a tracer provider by name from the global provider map.
@@ -132,9 +221,7 @@ mod tests {
                 .map(|name| {
                     let barrier = barrier.clone();
                     std::thread::spawn(move || {
-                        let provider =
-                            opentelemetry_sdk::trace::SdkTracerProvider::builder()
-                                .build();
+                        let provider = SdkTracerProvider::builder().build();
                         barrier.wait();
                         add_provider(
                             &name,
@@ -151,11 +238,9 @@ mod tests {
                 assert!(get_provider(name).is_some(), "{name}");
             }
             // Start over: without them, for the next round.
-            TRACER_PROVIDER_MAP.rcu(|current| {
-                let mut providers: TracerProviders = current.as_ref().clone();
-                providers.retain(|name, _| !name.starts_with("together-"));
-                providers
-            });
+            for name in names.iter() {
+                let _ = remove_provider(name);
+            }
         }
         assert!(get_provider("together-0").is_none());
     }

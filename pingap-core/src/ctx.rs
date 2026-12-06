@@ -544,10 +544,15 @@ pub trait UpstreamInstance: Send + Sync {
         let _ = header_latency;
         self.on_response(address, status);
     }
+    /// Configured `Slow Outlier` response-header latency threshold
+    /// (`backend_slow_threshold`), when active on this upstream.
+    fn slow_threshold(&self) -> Option<Duration> {
+        None
+    }
     /// Whether this upstream evaluates upstream response-header latency against
     /// a configured `Slow Outlier` threshold (`backend_slow_threshold`).
     fn has_slow_threshold(&self) -> bool {
-        false
+        self.slow_threshold().is_some()
     }
     /// Marks the request as finished on this upstream.
     ///

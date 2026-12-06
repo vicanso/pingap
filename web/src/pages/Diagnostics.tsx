@@ -65,12 +65,18 @@ interface RouteMatchResponse {
   candidates: RouteCandidateResult[];
 }
 
-type EventKindFilter = "all" | "5xx" | "dry_run" | "reload_fail";
+type EventKindFilter =
+  | "all"
+  | "5xx"
+  | "slow"
+  | "stream_error"
+  | "dry_run"
+  | "reload_fail";
 
 interface RecentEventItem {
   id: number;
   ts: number;
-  kind: "5xx" | "dry_run" | "reload_fail";
+  kind: "5xx" | "slow" | "stream_error" | "dry_run" | "reload_fail";
   server?: string;
   location?: string;
   status?: number;
@@ -124,7 +130,9 @@ function eventBadgeVariant(
 ): "destructive" | "secondary" | "outline" {
   switch (kind) {
     case "5xx":
+    case "stream_error":
       return "destructive";
+    case "slow":
     case "reload_fail":
       return "secondary";
     default:
@@ -561,8 +569,16 @@ export default function Diagnostics() {
               </div>
               <div className="flex flex-wrap items-center gap-3">
                 <div className="flex flex-wrap items-center gap-1 rounded-md border border-border p-0.5">
-                  {(["all", "5xx", "dry_run", "reload_fail"] as const).map(
-                    (kind) => (
+                  {(
+                    [
+                      "all",
+                      "5xx",
+                      "slow",
+                      "stream_error",
+                      "dry_run",
+                      "reload_fail",
+                    ] as const
+                  ).map((kind) => (
                       <Button
                         key={kind}
                         type="button"

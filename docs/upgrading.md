@@ -104,6 +104,8 @@ What is on `main` and in no release yet.
     `allow_ips`, `deny_ips`, `min_send_rate`, `total_drain_timeout`,
     `tls_client_ca` / `tls_client_auth` / `tls_client_crl` (when
     `global_certificates = true`, including on-disk CA/CRL file rotation),
+    `otlp_exporter` (on `tracing` builds, swapping the per-server OTLP tracer
+    and flushing any retiring `SdkTracerProvider` on a background OS thread),
     `remark`, and sink-compatible `access_log` changes.
   - `[streams.*]`: `upstream`, `sni_routes`, `proxy_protocol`,
     `send_proxy_protocol`, `connect_timeout`, `idle_timeout`,
@@ -203,6 +205,13 @@ What is on `main` and in no release yet.
   `mod_revision` checks on `etcd://` — and return `409 Conflict` with latest
   entry state on mismatch. See
   [admin](../pingap-plugin/docs/admin.md#per-entry-optimistic-concurrency-entry-digest).
+- **Per-kind isolated diagnostic event rings (`/api/debug/events` & MCP
+  `get_recent_events`).** In-memory diagnostic events are now stored in
+  independent `200`-entry rings per category so `5xx`, `dry_run`, or traffic
+  spikes can no longer evict control-plane `reload_fail` events, and two new
+  categories — `slow` (`Slow Outlier` response-header threshold breaches) and
+  `stream_error` (Layer 4 stream routing/connect/relay failures) — are captured
+  and filterable across the API, MCP tool, and Web Admin Diagnostics view.
 
 ### For users of the crates
 
@@ -244,8 +253,10 @@ What is on `main` and in no release yet.
   `get_remote_addr` to avoid per-request `String` allocations,
   `UpstreamInfo.address` is `Arc<str>` (like `location` and `name`),
   `UpstreamInfo` adds `header_wait_started_at: Option<Instant>`,
-  `UpstreamInstance` adds default `on_response_with_latency` and
-  `has_slow_threshold` methods,
+  `UpstreamInstance` adds default `on_response_with_latency`, `slow_threshold`,
+  and `has_slow_threshold` methods,
+  `RecentEventKind` adds `Slow` and `StreamError` with per-kind isolated
+  200-entry ring buffers,
   `OtelTracer::new_upstream_span` takes `impl Into<Cow<'static, str>>`,
   `ConnectionInfo` adds `proxy_protocol_tlvs: Option<Arc<ProxyProtocolTlvs>>`,
   `ConnInfo` and `DigestDetail` add `tls_client_auth_policy_id: u128`,
@@ -267,6 +278,9 @@ What is on `main` and in no release yet.
   `GlobalCertificate::with_listener_auth`,
   `CertificateProvider::has_client_auth_overrides`, `resolve_host_client_auth`,
   `validate_dual_certificate_client_auth`) are added.
+- **pingap-otel**: adds `OtelService`, `set_resource_attributes`,
+  `reload_server_tracer`, `remove_server_tracer`, and `shutdown_all_providers`
+  for live per-server exporter hot reload and graceful flushing.
 
 ## 0.16.0 to 0.16.2
 

@@ -387,13 +387,13 @@ fn read_only_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "get_recent_events",
-            "Read recent in-memory diagnostic events (5xx, dry_run, reload_fail).",
+            "Read recent in-memory diagnostic events (5xx, slow, stream_error, dry_run, reload_fail).",
             json!({
                 "type": "object",
                 "properties": {
                     "kind": {
                         "type": "string",
-                        "enum": ["all", "5xx", "dry_run", "reload_fail"]
+                        "enum": ["all", "5xx", "slow", "stream_error", "dry_run", "reload_fail"]
                     },
                     "limit": {
                         "type": "integer",
@@ -2218,6 +2218,43 @@ enable_mcp = true
             .await,
         );
         assert_eq!(false, events["events"].as_array().unwrap().is_empty());
+
+        pingap_core::record_recent_event(pingap_core::RecentEvent {
+            kind: pingap_core::RecentEventKind::Slow,
+            category: Some("api".to_string()),
+            message: "mcp slow event test".to_string(),
+            ..Default::default()
+        });
+        let slow_events = parse_tool_json(
+            &tool_call(
+                &admin,
+                ro,
+                "get_recent_events",
+                json!({ "kind": "slow", "limit": 5 }),
+            )
+            .await,
+        );
+        assert_eq!(false, slow_events["events"].as_array().unwrap().is_empty());
+
+        pingap_core::record_recent_event(pingap_core::RecentEvent {
+            kind: pingap_core::RecentEventKind::StreamError,
+            server: Some("s1".to_string()),
+            message: "mcp stream error test".to_string(),
+            ..Default::default()
+        });
+        let stream_events = parse_tool_json(
+            &tool_call(
+                &admin,
+                ro,
+                "get_recent_events",
+                json!({ "kind": "stream_error", "limit": 5 }),
+            )
+            .await,
+        );
+        assert_eq!(
+            false,
+            stream_events["events"].as_array().unwrap().is_empty()
+        );
 
         // simulate_route_match (with cookies).
         {

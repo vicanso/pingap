@@ -18,20 +18,39 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 
-/// Maximum number of recent events kept in memory.
+/// Maximum number of recent events kept per [`RecentEventKind`] bucket in memory
+/// (and the upper bound on `limit` returned by [`recent_events`]).
 pub const MAX_RECENT_EVENTS: usize = 200;
 
-/// Category of an event captured in the in-memory ring buffer.
+const KIND_COUNT: usize = 5;
+
+/// Category of an event captured in the in-memory ring buffers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RecentEventKind {
     /// Upstream or proxy response with status >= 500.
     #[serde(rename = "5xx")]
     Status5xx,
+    /// Upstream response whose header latency exceeded `backend_slow_threshold`.
+    Slow,
+    /// Layer 4 stream forwarding, routing, or relay failure.
+    StreamError,
     /// Security or rate-limit rule matched under `dry_run = true`.
     DryRun,
     /// Configuration validation, reload, or restart-required warning.
     ReloadFail,
+}
+
+impl RecentEventKind {
+    const fn bucket_index(self) -> usize {
+        match self {
+            Self::Status5xx => 0,
+            Self::Slow => 1,
+            Self::StreamError => 2,
+            Self::DryRun => 3,
+            Self::ReloadFail => 4,
+        }
+    }
 }
 
 /// An operational error, dry-run match, or reload issue kept in memory for
@@ -92,16 +111,21 @@ impl Default for RecentEvent {
 }
 
 static NEXT_EVENT_ID: AtomicU64 = AtomicU64::new(0);
-static RECENT_EVENTS: LazyLock<Mutex<VecDeque<RecentEvent>>> =
-    LazyLock::new(|| Mutex::new(VecDeque::with_capacity(MAX_RECENT_EVENTS)));
+static RECENT_EVENTS: LazyLock<[Mutex<VecDeque<RecentEvent>>; KIND_COUNT]> =
+    LazyLock::new(|| {
+        std::array::from_fn(|_| {
+            Mutex::new(VecDeque::with_capacity(MAX_RECENT_EVENTS))
+        })
+    });
 
-/// Records an operational event into the fixed-capacity ring buffer.
+/// Records an operational event into its category's fixed-capacity ring buffer.
 pub fn record_recent_event(mut event: RecentEvent) {
     event.id = NEXT_EVENT_ID.fetch_add(1, Ordering::Relaxed) + 1;
     if event.ts == 0 {
         event.ts = now_sec();
     }
-    let mut ring = RECENT_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+    let bucket = &RECENT_EVENTS[event.kind.bucket_index()];
+    let mut ring = bucket.lock().unwrap_or_else(|e| e.into_inner());
     if ring.len() >= MAX_RECENT_EVENTS {
         let _ = ring.pop_front();
     }
@@ -115,13 +139,20 @@ pub fn recent_events(
     limit: usize,
 ) -> Vec<RecentEvent> {
     let limit = limit.clamp(1, MAX_RECENT_EVENTS);
-    let ring = RECENT_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
-    ring.iter()
-        .rev()
-        .filter(|event| kind.is_none_or(|expected| event.kind == expected))
-        .take(limit)
-        .cloned()
-        .collect()
+    if let Some(expected) = kind {
+        let ring = RECENT_EVENTS[expected.bucket_index()]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        return ring.iter().rev().take(limit).cloned().collect();
+    }
+    let mut merged = Vec::with_capacity(limit * KIND_COUNT);
+    for bucket in RECENT_EVENTS.iter() {
+        let ring = bucket.lock().unwrap_or_else(|e| e.into_inner());
+        merged.extend(ring.iter().rev().take(limit).cloned());
+    }
+    merged.sort_unstable_by_key(|event| std::cmp::Reverse(event.id));
+    merged.truncate(limit);
+    merged
 }
 
 #[cfg(test)]
@@ -129,8 +160,11 @@ mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
 
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn test_recent_events_ring_order_and_filter() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for i in 0..210_u64 {
             let kind = if i % 3 == 0 {
                 RecentEventKind::DryRun
@@ -156,5 +190,76 @@ mod tests {
         for item in dry_runs {
             assert_eq!(RecentEventKind::DryRun, item.kind);
         }
+    }
+
+    #[test]
+    fn test_recent_events_per_kind_bucket_isolation() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(
+            "\"slow\"",
+            serde_json::to_string(&RecentEventKind::Slow).unwrap()
+        );
+        assert_eq!(
+            "\"stream_error\"",
+            serde_json::to_string(&RecentEventKind::StreamError).unwrap()
+        );
+
+        let reload_marker = "reload-fail-must-survive-5xx-flood";
+        let slow_marker = "slow-outlier-must-survive-5xx-flood";
+        let stream_marker = "stream-error-must-survive-5xx-flood";
+
+        record_recent_event(RecentEvent {
+            kind: RecentEventKind::ReloadFail,
+            message: reload_marker.to_string(),
+            ..Default::default()
+        });
+        record_recent_event(RecentEvent {
+            kind: RecentEventKind::Slow,
+            message: slow_marker.to_string(),
+            ..Default::default()
+        });
+        record_recent_event(RecentEvent {
+            kind: RecentEventKind::StreamError,
+            message: stream_marker.to_string(),
+            ..Default::default()
+        });
+
+        for i in 0..(MAX_RECENT_EVENTS + 50) {
+            record_recent_event(RecentEvent {
+                kind: RecentEventKind::Status5xx,
+                status: Some(502),
+                message: format!("flood-5xx-{i}"),
+                ..Default::default()
+            });
+            record_recent_event(RecentEvent {
+                kind: RecentEventKind::DryRun,
+                message: format!("flood-dry-run-{i}"),
+                ..Default::default()
+            });
+        }
+
+        assert!(
+            recent_events(Some(RecentEventKind::ReloadFail), MAX_RECENT_EVENTS)
+                .iter()
+                .any(|ev| ev.message == reload_marker)
+        );
+        assert!(
+            recent_events(Some(RecentEventKind::Slow), MAX_RECENT_EVENTS)
+                .iter()
+                .any(|ev| ev.message == slow_marker)
+        );
+        assert!(
+            recent_events(
+                Some(RecentEventKind::StreamError),
+                MAX_RECENT_EVENTS
+            )
+            .iter()
+            .any(|ev| ev.message == stream_marker)
+        );
+        assert_eq!(
+            MAX_RECENT_EVENTS,
+            recent_events(Some(RecentEventKind::Status5xx), MAX_RECENT_EVENTS)
+                .len()
+        );
     }
 }

@@ -1899,7 +1899,7 @@ export default {
   diagnostics: {
     title: "Diagnostics",
     description:
-      "Simulate live route matching and inspect recent 5xx errors, dry-run matches, and reload failures.",
+      "Simulate live route matching and inspect recent 5xx errors, slow outlier responses, stream errors, dry-run matches, and reload failures.",
     tabRouteMatch: "Route Match Simulator",
     tabRecentEvents: "Recent Errors & Interceptions",
     simulatorTitle: "Simulate Incoming Request",
