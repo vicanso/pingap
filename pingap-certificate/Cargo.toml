@@ -14,6 +14,8 @@ name = "pingap_certificate"
 path = "src/lib.rs"
 
 [dependencies]
+parking_lot = { workspace = true }
+sha2 = { workspace = true }
 ahash = { workspace = true }
 arc-swap = { workspace = true }
 dashmap = { workspace = true }
@@ -26,7 +28,7 @@ pingora = { workspace = true }
 rcgen = { workspace = true }
 reqwest = { workspace = true }
 rustls = { workspace = true, optional = true }
-rustls-pki-types = { workspace = true, optional = true }
+rustls-pki-types = { workspace = true }
 serde = { workspace = true }
 sha1 = { workspace = true }
 snafu = { workspace = true }
@@ -40,7 +42,7 @@ x509-parser = { workspace = true }
 # TLS backend, mirrored from the workspace root: exactly one must be on.
 default = ["openssl"]
 openssl = ["pingora/openssl"]
-tls-rustls = ["pingora/rustls", "dep:rustls", "dep:rustls-pki-types"]
+tls-rustls = ["pingora/rustls", "dep:rustls"]
 
 [dev-dependencies]
 pretty_assertions = { workspace = true }

@@ -175,6 +175,23 @@ pub fn validate_certificates_tls_for_backend(
                  use http-01/dns-01 or build with the openssl feature"
             ));
         }
+        let mut client_auth_fields = Vec::new();
+        if non_empty(cert.tls_client_ca.as_deref()) {
+            client_auth_fields.push("tls_client_ca");
+        }
+        if non_empty(cert.tls_client_auth.as_deref()) {
+            client_auth_fields.push("tls_client_auth");
+        }
+        if non_empty(cert.tls_client_crl.as_deref()) {
+            client_auth_fields.push("tls_client_crl");
+        }
+        if !client_auth_fields.is_empty() {
+            problems.push(format!(
+                "certificate `{name}` sets {} which the rustls backend does not support \
+                 (per-SNI client authentication needs OpenSSL; configure mTLS on `[servers.*]`/`[streams.*]` or build with the openssl feature)",
+                client_auth_fields.join(", ")
+            ));
+        }
     }
 
     if problems.is_empty() {
@@ -190,11 +207,11 @@ pub fn validate_certificates_tls_for_backend(
 #[cfg(test)]
 mod tests {
     use super::{
-        install_default_crypto_provider, validate_servers_tls_for_backend,
-        validate_streams_tls_for_backend,
+        install_default_crypto_provider, validate_certificates_tls_for_backend,
+        validate_servers_tls_for_backend, validate_streams_tls_for_backend,
     };
     use crate::TLS_BACKEND;
-    use pingap_config::{ServerConf, StreamConf};
+    use pingap_config::{CertificateConf, ServerConf, StreamConf};
     use pretty_assertions::assert_eq;
     use std::collections::HashMap;
 
@@ -278,6 +295,29 @@ mod tests {
             assert!(err.to_string().contains("tls_alpn_challenge"));
         } else {
             assert_eq!(true, result.is_ok());
+        }
+    }
+
+    #[test]
+    fn validate_certificate_client_auth_matches_backend() {
+        let certs = HashMap::from([(
+            "mtls".to_string(),
+            CertificateConf {
+                tls_client_ca: Some("ca.pem".to_string()),
+                tls_client_auth: Some("require".to_string()),
+                tls_client_crl: Some("crl.pem".to_string()),
+                ..Default::default()
+            },
+        )]);
+        let result = validate_certificates_tls_for_backend(&certs);
+        if TLS_BACKEND == "rustls" {
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains("mtls"), "{err}");
+            assert!(err.contains("tls_client_ca"), "{err}");
+            assert!(err.contains("tls_client_auth"), "{err}");
+            assert!(err.contains("tls_client_crl"), "{err}");
+        } else {
+            assert!(result.is_ok(), "{result:?}");
         }
     }
 

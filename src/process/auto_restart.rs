@@ -28,7 +28,8 @@ use arc_swap::{ArcSwap, ArcSwapOption};
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use pingap_certificate::{
-    validate_certificates_tls_for_backend, validate_servers_tls_for_backend,
+    validate_certificates_tls_for_backend,
+    validate_dual_certificate_client_auth, validate_servers_tls_for_backend,
     validate_streams_tls_for_backend,
 };
 use pingap_config::{
@@ -129,6 +130,63 @@ async fn reload_changed_certificate_files(config_manager: &ConfigManager) {
         try_reload_certificate_files(&config.certificates)
     };
     report_certificate_reload(updated, errors).await;
+}
+
+async fn reload_changed_listener_tls_files(config_manager: &ConfigManager) {
+    let (updated_servers, server_errors, updated_streams, stream_errors) = {
+        let _guard = config_manager.lock_current_config().await;
+        let config = config_manager.get_current_config();
+        let (u_srv, e_srv) =
+            pingap_proxy::try_reload_server_tls_files(&config.servers);
+        let (u_str, e_str) =
+            pingap_proxy::try_reload_stream_tls_files(&config.streams);
+        (u_srv, e_srv, u_str, e_str)
+    };
+    if !updated_servers.is_empty() {
+        info!(
+            target: LOG_TARGET,
+            servers = updated_servers.join(","),
+            "reload server TLS client auth files success"
+        );
+        send_notification(NotificationData {
+            category: "reload_config".to_string(),
+            level: NotificationLevel::Info,
+            message: format_reload_message("Server", &updated_servers),
+            ..Default::default()
+        })
+        .await;
+    }
+    if !updated_streams.is_empty() {
+        info!(
+            target: LOG_TARGET,
+            streams = updated_streams.join(","),
+            "reload stream TLS client auth files success"
+        );
+        send_notification(NotificationData {
+            category: "reload_config".to_string(),
+            level: NotificationLevel::Info,
+            message: format_reload_message("Stream", &updated_streams),
+            ..Default::default()
+        })
+        .await;
+    }
+    let all_errors: Vec<String> =
+        server_errors.into_iter().chain(stream_errors).collect();
+    if !all_errors.is_empty() {
+        let errors = all_errors.join(";");
+        error!(
+            target: LOG_TARGET,
+            error = errors,
+            "reload listener TLS client auth fail"
+        );
+        send_notification(NotificationData {
+            category: "reload_config_fail".to_string(),
+            level: NotificationLevel::Error,
+            message: errors,
+            ..Default::default()
+        })
+        .await;
+    }
 }
 
 /// Logs and notifies what a reload of the certificates did.
@@ -670,6 +728,13 @@ fn merge_stream_runtime_fields(
     target.max_connections = source.max_connections;
     target.allow_ips.clone_from(&source.allow_ips);
     target.deny_ips.clone_from(&source.deny_ips);
+    if target.global_certificates == Some(true)
+        && source.global_certificates == Some(true)
+    {
+        target.tls_client_ca.clone_from(&source.tls_client_ca);
+        target.tls_client_auth.clone_from(&source.tls_client_auth);
+        target.tls_client_crl.clone_from(&source.tls_client_crl);
+    }
     target.remark.clone_from(&source.remark);
     *target != old
 }
@@ -685,6 +750,26 @@ fn merge_hot_reload_streams(
         {
             changed = true;
         }
+    }
+    changed
+}
+
+fn merge_server_client_auth_fields(
+    target: &mut pingap_config::ServerConf,
+    source: &pingap_config::ServerConf,
+) -> bool {
+    if target.global_certificates != Some(true)
+        || source.global_certificates != Some(true)
+    {
+        return false;
+    }
+    let changed = target.tls_client_ca != source.tls_client_ca
+        || target.tls_client_auth != source.tls_client_auth
+        || target.tls_client_crl != source.tls_client_crl;
+    if changed {
+        target.tls_client_ca.clone_from(&source.tls_client_ca);
+        target.tls_client_auth.clone_from(&source.tls_client_auth);
+        target.tls_client_crl.clone_from(&source.tls_client_crl);
     }
     changed
 }
@@ -745,6 +830,10 @@ fn merge_server_runtime_fields(
         any_changed = true;
         runtime_changed = true;
     }
+    if merge_server_client_auth_fields(target, source) {
+        any_changed = true;
+        runtime_changed = true;
+    }
     if target.access_log != source.access_log
         && pingap_proxy::can_hot_reload_server_access_log(
             name,
@@ -773,6 +862,9 @@ fn restore_server_runtime_fields(
     target.deny_ips.clone_from(&source.deny_ips);
     target.min_send_rate = source.min_send_rate;
     target.total_drain_timeout = source.total_drain_timeout;
+    target.tls_client_ca.clone_from(&source.tls_client_ca);
+    target.tls_client_auth.clone_from(&source.tls_client_auth);
+    target.tls_client_crl.clone_from(&source.tls_client_crl);
     target.access_log.clone_from(&source.access_log);
 }
 
@@ -945,6 +1037,8 @@ async fn apply_config_without_restart(
         validate_streams_tls_for_backend(&checked.streams)
             .map_err(|e| e.to_string())?;
         validate_certificates_tls_for_backend(&checked.certificates)
+            .map_err(|e| e.to_string())?;
+        validate_dual_certificate_client_auth(&checked.certificates)
             .map_err(|e| e.to_string())?;
         plugin::validate_plugin_references(&checked).map_err(|e| e.to_string())
     })
@@ -1855,6 +1949,7 @@ async fn run_diff_and_update_config(
         };
     // The document may be as it was while the files it points at are not.
     reload_changed_certificate_files(&config_manager).await;
+    reload_changed_listener_tls_files(&config_manager).await;
     new_config
 }
 
@@ -3263,5 +3358,111 @@ locations = ["api"]
                 updated.certificates["acme"].tls_key
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_apply_config_hot_reloads_server_and_stream_client_auth() {
+        let _lock = APPLY_CONFIG_TEST_LOCK.lock().await;
+        let _shutdown_lock =
+            crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
+        let _reset = GlobalTestReset;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (ca_pem, _) = self_signed_pem("ca.test");
+        let ca_path = dir.path().join("ca.pem");
+        std::fs::write(&ca_path, &ca_pem).unwrap();
+
+        let base = test_pingap_config(&format!(
+            r#"
+[upstreams.api]
+addrs = ["127.0.0.1:9000"]
+
+[locations.api]
+upstream = "api"
+path = "/api"
+
+[servers.web]
+addr = "127.0.0.1:18281"
+locations = ["api"]
+global_certificates = true
+tls_client_ca = "{}"
+tls_client_auth = "require"
+
+[servers.plain]
+addr = "127.0.0.1:18282"
+locations = ["api"]
+
+[streams.tls]
+addr = "127.0.0.1:19281"
+upstream = "api"
+global_certificates = true
+tls_client_ca = "{}"
+tls_client_auth = "require"
+"#,
+            ca_path.display(),
+            ca_path.display()
+        ));
+        let manager = std::sync::Arc::new(
+            pingap_config::new_memory_config_manager("", None),
+        );
+        manager.set_current_config(base.clone());
+
+        // 1. Changing tls_client_auth / tls_client_ca on global_certificates = true server+stream hot-reloads cleanly.
+        let (ca2_pem, _) = self_signed_pem("ca2.test");
+        let ca2_path = dir.path().join("ca2.pem");
+        std::fs::write(&ca2_path, &ca2_pem).unwrap();
+        let mut next = base.clone();
+        if let Some(web) = next.servers.get_mut("web") {
+            web.tls_client_ca = Some(ca2_path.to_string_lossy().into_owned());
+            web.tls_client_auth = Some("optional".to_string());
+        }
+        if let Some(tls_stream) = next.streams.get_mut("tls") {
+            tls_stream.tls_client_ca =
+                Some(ca2_path.to_string_lossy().into_owned());
+            tls_stream.tls_client_auth = Some("optional".to_string());
+        }
+        assert_eq!(
+            Vec::<String>::new(),
+            super::preview_left_for_restart(&base, &next)
+        );
+        let restart_requested =
+            super::apply_config_without_restart(manager.clone(), &next, false)
+                .await
+                .unwrap();
+        assert_eq!(false, restart_requested);
+        let updated = manager.get_current_config();
+        assert_eq!(
+            Some("optional".to_string()),
+            updated.servers["web"].tls_client_auth
+        );
+        assert_eq!(
+            Some("optional".to_string()),
+            updated.streams["tls"].tls_client_auth
+        );
+
+        // 2. Enabling global_certificates from false -> true still requires restart.
+        let mut flip_tls = updated.as_ref().clone();
+        if let Some(plain) = flip_tls.servers.get_mut("plain") {
+            plain.global_certificates = Some(true);
+            plain.tls_client_ca = Some(ca_path.to_string_lossy().into_owned());
+        }
+        let left = super::preview_left_for_restart(&updated, &flip_tls);
+        assert_eq!(false, left.is_empty());
+
+        // 3. Invalid tls_client_ca fails per-server runtime validation and
+        // rolls back `web` fields without disturbing the running config.
+        let mut bad = updated.as_ref().clone();
+        if let Some(web) = bad.servers.get_mut("web") {
+            web.tls_client_ca =
+                Some(dir.path().join("missing.pem").to_string_lossy().into());
+        }
+        let _ =
+            super::apply_config_without_restart(manager.clone(), &bad, false)
+                .await
+                .unwrap();
+        assert_eq!(
+            Some(ca2_path.to_string_lossy().into_owned()),
+            manager.get_current_config().servers["web"].tls_client_ca
+        );
     }
 }

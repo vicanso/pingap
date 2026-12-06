@@ -27,7 +27,8 @@ use crate::plugin;
 use async_trait::async_trait;
 use pingap_certificate::{
     TlsCertificate, validate_certificates_tls_for_backend,
-    validate_servers_tls_for_backend, validate_streams_tls_for_backend,
+    validate_dual_certificate_client_auth, validate_servers_tls_for_backend,
+    validate_streams_tls_for_backend,
 };
 use pingap_config::{
     ConfigManager, MissingReference, PingapConfig, PingapTomlConfig, PluginConf,
@@ -476,6 +477,7 @@ pub fn validate_certificates(
         TlsCertificate::try_from(conf)
             .map_err(|e| format!("certificate \"{name}\" is invalid: {e}"))?;
     }
+    validate_dual_certificate_client_auth(&config.certificates)?;
     Ok(())
 }
 

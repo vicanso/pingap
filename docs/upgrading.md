@@ -88,19 +88,23 @@ What is on `main` and in no release yet.
   - `[servers.*]`: `locations`, `strict_sni`, `enable_server_timing`,
     `downstream_read_timeout`, `downstream_write_timeout`, `h1_pipelining`,
     `allow_ips`, `deny_ips`, `min_send_rate`, `total_drain_timeout`,
+    `tls_client_ca` / `tls_client_auth` / `tls_client_crl` (when
+    `global_certificates = true`, including on-disk CA/CRL file rotation),
     `remark`, and sink-compatible `access_log` changes.
   - `[streams.*]`: `upstream`, `sni_routes`, `proxy_protocol`,
     `send_proxy_protocol`, `connect_timeout`, `idle_timeout`,
     `sni_read_timeout`, `max_connections`, `allow_ips`, `deny_ips`,
-    `remark`, and sink-compatible `access_log` changes.
+    `tls_client_ca` / `tls_client_auth` / `tls_client_crl` (when
+    `global_certificates = true` remains enabled, including on-disk CA/CRL
+    file rotation), `remark`, and sink-compatible `access_log` changes.
   - **Sink-compatible `access_log` changes**: changing the format string,
     switching to application-log output, or updating filter query
     parameters (`skip`, `min_status`, `min_latency`, `sample`) applies live;
     changing the output path or writer parameters (`rolling`, `keep`,
     `channel_buffer`, `flush_timeout`, syslog transport options) still
-    requires a restart. Listener-level settings (`addr`, `threads`,
-    `reuse_port`, TLS settings, added/removed servers or streams) also
-    still require a restart.
+    requires a restart. Structural listener settings (`addr`, `threads`,
+    `reuse_port`, flipping `global_certificates` or changing TLS version/cipher
+    settings, added/removed servers or streams) also still require a restart.
 - **The `health` plugin answers `503` with `"draining":true` during graceful
   shutdown, with opt-in `basic.shutdown_drain_delay` for two-phase draining.**
   Once `SIGTERM` or `SIGQUIT` starts draining, readiness checks immediately
@@ -132,6 +136,20 @@ What is on `main` and in no release yet.
   when built with `tls-rustls` (Pingora's rustls listener does not support
   multi-protocol custom ALPN; use `http-01` / `dns-01` or an `openssl`
   build).
+- **Per-certificate mTLS overrides (`[certificates.*]` `tls_client_ca`,
+  `tls_client_auth`, `tls_client_crl`) and unconditional `421` coalescing
+  guard.** `[certificates.*]` entries can override listener client verification
+  by SNI or opt out with `tls_client_auth = "none"` on `openssl` builds (and
+  are rejected at config validation under `tls-rustls`, where listener-level
+  mTLS hot reload still applies). Dual ECDSA/RSA certificates sharing any
+  domain or `is_default = true` must declare identical client-auth policies
+  (`validate_dual_certificate_client_auth`), active ACME `acme-tls/1`
+  challenge handshakes automatically skip client verification, and any TLS
+  HTTP request whose `Host` resolves to a different client-auth policy than
+  the connection's handshake (or resolves to `require` without a verified
+  client certificate) is rejected with `421 Misdirected Request` even when
+  `strict_sni = false`. See
+  [pingap-certificate](../pingap-certificate/README.md#per-certificate-client-authentication-mtls).
 
 ### Admin
 
@@ -162,9 +180,11 @@ What is on `main` and in no release yet.
   alongside `StreamConf`, `UpstreamConf.slow_start`,
   `LocationConf.retry_status_codes`, `ServerConf` (`allow_ips`, `deny_ips`,
   `min_send_rate`, `total_drain_timeout`, `keepalive_request_limit`),
-  `CertificateConf.tls_alpn_challenge`, and `BasicConf`
+  `CertificateConf` (`tls_alpn_challenge`, `tls_client_ca`,
+  `tls_client_auth`, `tls_client_crl`), `BasicConf`
   (`shutdown_drain_delay`, `docker_labels_enabled`, `docker_labels_server`,
-  `docker_labels_tls_server`).
+  `docker_labels_tls_server`), `listener_tls_files_hash`,
+  `ServerConf::tls_files_hash`, and `StreamConf::tls_files_hash`.
 - **pingap-core**: `ConnectionInfo::remote_addr` and
   `ConnectionInfo::server_addr` changed from `Option<String>` to
   `Option<AddrStr>` (stack-inlined up to 45 bytes with
@@ -173,6 +193,8 @@ What is on `main` and in no release yet.
   `UpstreamInfo.address` is `Arc<str>` (like `location` and `name`),
   `OtelTracer::new_upstream_span` takes `impl Into<Cow<'static, str>>`,
   `ConnectionInfo` adds `proxy_protocol_tlvs: Option<Arc<ProxyProtocolTlvs>>`,
+  `ConnInfo` and `DigestDetail` add `tls_client_auth_policy_id: u128`,
+  `TlsHandshakeInfo` adds `client_auth_policy_id: u128`,
   and `CtxLogField` adds `ProxyProtocol*` variants.
 - **pingap-location**: `LocationHostIndex::candidate_indices` now returns
   `CandidateIndices<'_>` (`Deref<Target = [usize]>` and `IntoIterator`)
@@ -181,9 +203,15 @@ What is on `main` and in no release yet.
 - **pingap-logger**: `Parser` adds `needs_latency`, and `StreamLogContext`,
   `StreamLogParser`, and `StreamLogger` are added.
 - **pingap-certificate**: `TlsSettingParams` adds `client_crl: Option<String>`,
-  and `validate_streams_tls_for_backend` and
+  `tls_handshake_info` takes `client_auth_policy_id: u128`,
+  `validate_streams_tls_for_backend` and
   `validate_certificates_tls_for_backend` are exported alongside
-  `validate_servers_tls_for_backend`.
+  `validate_servers_tls_for_backend`, and per-SNI / live-reload client auth
+  helpers (`ClientAuthMode`, `ClientAuthPolicy`, `CompiledClientAuth`,
+  `ListenerClientAuth`, `DynamicRustlsClientVerifier` on `tls-rustls`,
+  `GlobalCertificate::with_listener_auth`,
+  `CertificateProvider::has_client_auth_overrides`, `resolve_host_client_auth`,
+  `validate_dual_certificate_client_auth`) are added.
 
 ## 0.16.0 to 0.16.2
 

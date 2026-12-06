@@ -82,5 +82,12 @@
 # the issuer after the leaf in `tls_cert`. Default `false`
 # ocsp_stapling = true
 
+# Override listener-level mTLS (`tls_client_ca` / `tls_client_auth` / `tls_client_crl`)
+# for handshakes whose SNI matches this certificate (OpenSSL backend only).
+# Set `tls_client_auth = "none"` to exempt this certificate on an mTLS listener.
+# tls_client_ca = "/etc/pingap/client-ca.pem"
+# tls_client_auth = "require"
+# tls_client_crl = "/etc/pingap/client-crl.pem"
+
 # Description of this certificate
 # remark = ""

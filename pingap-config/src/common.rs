@@ -254,6 +254,18 @@ pub struct CertificateConf {
     /// certificate: the responder the certificate names is asked, and
     /// asked again before its answer runs out. Default `false`.
     pub ocsp_stapling: Option<bool>,
+    /// Client CA certificates (PEM path, base64-encoded PEM, or raw PEM)
+    /// verified during the TLS handshake when the SNI matches this
+    /// certificate, overriding the listener's `tls_client_ca`.
+    pub tls_client_ca: Option<String>,
+    /// Client certificate verification mode for connections matching this
+    /// certificate: `"require"` (default when `tls_client_ca` is set),
+    /// `"optional"`, or `"none"` (opt out of listener-level client auth).
+    pub tls_client_auth: Option<String>,
+    /// Optional X.509 CRL(s) (PEM path, base64-encoded PEM, or raw PEM)
+    /// checked during mTLS verification for this certificate. Requires
+    /// `tls_client_ca`.
+    pub tls_client_crl: Option<String>,
     /// Optional description/notes about this certificate
     pub remark: Option<String>,
 }
@@ -285,15 +297,20 @@ fn validate_cert(value: &str) -> Result<()> {
 }
 
 impl CertificateConf {
-    /// The files the certificate and its key are read from, when they are
-    /// given as paths and not as their content.
+    /// The files the certificate, its key, and any per-certificate mTLS CA/CRL
+    /// are read from, when given as paths rather than inline content.
     fn files(&self) -> impl Iterator<Item = std::path::PathBuf> + '_ {
-        [&self.tls_cert, &self.tls_key]
-            .into_iter()
-            .flatten()
-            .filter(|value| !is_pem(value))
-            .map(|value| std::path::PathBuf::from(resolve_path(value)))
-            .filter(|path| path.is_file())
+        [
+            &self.tls_cert,
+            &self.tls_key,
+            &self.tls_client_ca,
+            &self.tls_client_crl,
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|value| !is_pem(value))
+        .map(|value| std::path::PathBuf::from(resolve_path(value)))
+        .filter(|path| path.is_file())
     }
     /// Whether the certificate or its key comes from a file. Its
     /// [`Hashable::hash_key`] then changes with the content of the file,
@@ -332,35 +349,71 @@ impl Hashable for CertificateConf {
 
         // 2. Iterate through the optional certificate and key file paths.
         for path in self.files() {
-            match File::open(&path) {
-                Ok(file) => {
-                    let mut reader = BufReader::new(file);
-                    let mut buffer = [0; 8192];
-
-                    loop {
-                        match reader.read(&mut buffer) {
-                            Ok(0) => break, // End of file reached successfully.
-                            Ok(bytes_read) => {
-                                // Hash the chunk that was read.
-                                hasher.write(&buffer[..bytes_read]);
-                            },
-                            Err(e) => {
-                                hasher.write(b"Error reading file content:");
-                                hasher.write(e.to_string().as_bytes());
-                                break;
-                            },
-                        }
-                    }
-                },
-                Err(e) => {
-                    hasher.write(b"Error opening file:");
-                    hasher.write(e.to_string().as_bytes());
-                },
-            }
+            hash_file_contents(&path, &mut hasher);
         }
 
         format!("{:x}", hasher.finish())
     }
+}
+
+fn hash_file_contents(path: &std::path::Path, hasher: &mut DefaultHasher) {
+    match File::open(path) {
+        Ok(file) => {
+            let mut reader = BufReader::new(file);
+            let mut buffer = [0; 8192];
+
+            loop {
+                match reader.read(&mut buffer) {
+                    Ok(0) => break, // End of file reached successfully.
+                    Ok(bytes_read) => {
+                        hasher.write(&buffer[..bytes_read]);
+                    },
+                    Err(e) => {
+                        hasher.write(b"Error reading file content:");
+                        hasher.write(e.to_string().as_bytes());
+                        break;
+                    },
+                }
+            }
+        },
+        Err(e) => {
+            hasher.write(b"Error opening file:");
+            hasher.write(e.to_string().as_bytes());
+        },
+    }
+}
+
+pub fn listener_tls_files_hash(
+    global_certificates: Option<bool>,
+    tls_client_ca: Option<&str>,
+    tls_client_crl: Option<&str>,
+) -> Option<u64> {
+    if !global_certificates.unwrap_or_default() {
+        return None;
+    }
+    let mut files = Vec::new();
+    for (label, value) in [("ca", tls_client_ca), ("crl", tls_client_crl)] {
+        let Some(raw) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+            continue;
+        };
+        if is_pem(raw) {
+            continue;
+        }
+        let path = std::path::PathBuf::from(resolve_path(raw));
+        if path.is_file() {
+            files.push((label, path));
+        }
+    }
+    if files.is_empty() {
+        return None;
+    }
+    let mut hasher = DefaultHasher::new();
+    for (label, path) in files {
+        hasher.write(label.as_bytes());
+        hasher.write(path.to_string_lossy().as_bytes());
+        hash_file_contents(&path, &mut hasher);
+    }
+    Some(hasher.finish())
 }
 
 impl Validate for CertificateConf {
@@ -429,11 +482,56 @@ impl Validate for CertificateConf {
             });
         }
 
+        self.validate_client_auth()?;
         self.validate_acme_server()
     }
 }
 
 impl CertificateConf {
+    fn validate_client_auth(&self) -> Result<()> {
+        fn given(value: Option<&str>) -> Option<&str> {
+            value.map(str::trim).filter(|value| !value.is_empty())
+        }
+        let ca = given(self.tls_client_ca.as_deref());
+        let auth = given(self.tls_client_auth.as_deref());
+        let crl = given(self.tls_client_crl.as_deref());
+        let invalid = |message: &str| Error::Invalid {
+            message: message.to_string(),
+        };
+        match auth {
+            None | Some("require") | Some("optional") | Some("none") => {},
+            Some(_) => {
+                return Err(invalid(
+                    "tls_client_auth should be require, optional or none",
+                ));
+            },
+        }
+        if auth == Some("none") {
+            if ca.is_some() || crl.is_some() {
+                return Err(invalid(
+                    "tls_client_auth = \"none\" cannot be combined with tls_client_ca or tls_client_crl",
+                ));
+            }
+            return Ok(());
+        }
+        if auth.is_some() && ca.is_none() {
+            return Err(invalid("tls_client_auth needs tls_client_ca"));
+        }
+        if let Some(ca) = ca
+            && is_pem(ca)
+        {
+            validate_cert(ca)?;
+        }
+        if let Some(crl) = crl {
+            if ca.is_none() {
+                return Err(invalid("tls_client_crl needs tls_client_ca"));
+            }
+            if is_pem(crl) {
+                validate_inline_crl_pem(crl)?;
+            }
+        }
+        Ok(())
+    }
     /// What says where a certificate is ordered and how: each of them is
     /// read when an order is made, which is weeks after the entry was
     /// written, so a slip is reported here.
@@ -1915,6 +2013,16 @@ impl ServerConf {
         )
     }
 
+    /// Hashes the contents of any on-disk `tls_client_ca` or `tls_client_crl`
+    /// files when `global_certificates` is enabled, returning `None` otherwise.
+    pub fn tls_files_hash(&self) -> Option<u64> {
+        listener_tls_files_hash(
+            self.global_certificates,
+            self.tls_client_ca.as_deref(),
+            self.tls_client_crl.as_deref(),
+        )
+    }
+
     /// The HTTP/2 knobs are forwarded to the h2 crate as SETTINGS, which
     /// does not check them itself: a zero or an oversized value would only
     /// surface as a protocol error on the first client connection.
@@ -2272,6 +2380,16 @@ impl StreamConf {
             });
         }
         Ok(())
+    }
+
+    /// Hashes the contents of any on-disk `tls_client_ca` or `tls_client_crl`
+    /// files when `global_certificates` is enabled, returning `None` otherwise.
+    pub fn tls_files_hash(&self) -> Option<u64> {
+        listener_tls_files_hash(
+            self.global_certificates,
+            self.tls_client_ca.as_deref(),
+            self.tls_client_crl.as_deref(),
+        )
     }
 
     /// Validates this stream entry, optionally checking referenced upstreams
@@ -5706,8 +5824,103 @@ ai02RHnemmqJaNepfmCdyec=
         assert_eq!(true, result.is_ok());
 
         // spellchecker:off
-        assert_eq!("250b929b468ebd45", conf.hash_key());
+        assert_eq!("fe777f936b2b17eb", conf.hash_key());
         // spellchecker:on
+    }
+
+    #[test]
+    fn test_certificate_client_auth_validation_and_hash() {
+        let fake_ca = base64_encode(
+            "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----",
+        );
+        let fake_crl = base64_encode(
+            "-----BEGIN X509 CRL-----\nMIIB\n-----END X509 CRL-----",
+        );
+        for mode in [None, Some("require"), Some("optional")] {
+            let conf = CertificateConf {
+                tls_client_ca: Some(fake_ca.clone()),
+                tls_client_auth: mode.map(str::to_string),
+                tls_client_crl: Some(fake_crl.clone()),
+                ..Default::default()
+            };
+            assert_eq!(true, conf.validate().is_ok(), "mode={mode:?}");
+        }
+        let none_conf = CertificateConf {
+            tls_client_auth: Some("none".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(true, none_conf.validate().is_ok());
+
+        for (conf, expected) in [
+            (
+                CertificateConf {
+                    tls_client_ca: Some(fake_ca.clone()),
+                    tls_client_auth: Some("none".to_string()),
+                    ..Default::default()
+                },
+                "tls_client_auth = \"none\" cannot be combined",
+            ),
+            (
+                CertificateConf {
+                    tls_client_crl: Some(fake_crl.clone()),
+                    tls_client_auth: Some("none".to_string()),
+                    ..Default::default()
+                },
+                "tls_client_auth = \"none\" cannot be combined",
+            ),
+            (
+                CertificateConf {
+                    tls_client_auth: Some("require".to_string()),
+                    ..Default::default()
+                },
+                "tls_client_auth needs tls_client_ca",
+            ),
+            (
+                CertificateConf {
+                    tls_client_crl: Some(fake_crl),
+                    ..Default::default()
+                },
+                "tls_client_crl needs tls_client_ca",
+            ),
+            (
+                CertificateConf {
+                    tls_client_ca: Some(fake_ca),
+                    tls_client_auth: Some("verify".to_string()),
+                    ..Default::default()
+                },
+                "tls_client_auth should be require, optional or none",
+            ),
+        ] {
+            let err = conf.validate().unwrap_err().to_string();
+            assert!(err.contains(expected), "{err}");
+        }
+
+        // Hash reflects file contents on disk for tls_client_ca and tls_client_crl.
+        let dir = tempfile::tempdir().unwrap();
+        let ca_path = dir.path().join("ca.pem");
+        let crl_path = dir.path().join("crl.pem");
+        std::fs::write(
+            &ca_path,
+            "-----BEGIN CERTIFICATE-----\nAAA\n-----END CERTIFICATE-----",
+        )
+        .unwrap();
+        std::fs::write(
+            &crl_path,
+            "-----BEGIN X509 CRL-----\nBBB\n-----END X509 CRL-----",
+        )
+        .unwrap();
+        let conf = CertificateConf {
+            tls_client_ca: Some(ca_path.to_string_lossy().into_owned()),
+            tls_client_crl: Some(crl_path.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let initial_hash = conf.hash_key();
+        std::fs::write(
+            &crl_path,
+            "-----BEGIN X509 CRL-----\nCCC\n-----END X509 CRL-----",
+        )
+        .unwrap();
+        assert_ne!(initial_hash, conf.hash_key());
     }
     #[test]
     fn test_includes() {
@@ -5949,5 +6162,43 @@ send_proxy_protocol = "v2"
             .unwrap();
             assert_eq!(true, stream.validate().is_ok(), "{extra}");
         }
+    }
+
+    #[test]
+    fn test_listener_tls_files_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca_path = dir.path().join("ca.pem");
+        let crl_path = dir.path().join("crl.pem");
+        std::fs::write(&ca_path, "ca-v1").unwrap();
+        std::fs::write(&crl_path, "crl-v1").unwrap();
+
+        let empty_server = ServerConf::default();
+        assert_eq!(None, empty_server.tls_files_hash());
+        let empty_stream = StreamConf::default();
+        assert_eq!(None, empty_stream.tls_files_hash());
+
+        let mut server = ServerConf {
+            tls_client_ca: Some(ca_path.to_string_lossy().into_owned()),
+            tls_client_crl: Some(crl_path.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let mut stream = StreamConf {
+            tls_client_ca: Some(ca_path.to_string_lossy().into_owned()),
+            tls_client_crl: Some(crl_path.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        assert_eq!(None, server.tls_files_hash());
+        assert_eq!(None, stream.tls_files_hash());
+
+        server.global_certificates = Some(true);
+        stream.global_certificates = Some(true);
+        let s_hash_1 = server.tls_files_hash();
+        let st_hash_1 = stream.tls_files_hash();
+        assert!(s_hash_1.is_some());
+        assert_eq!(s_hash_1, st_hash_1);
+
+        std::fs::write(&crl_path, "crl-v2").unwrap();
+        assert_ne!(s_hash_1, server.tls_files_hash());
+        assert_ne!(st_hash_1, stream.tls_files_hash());
     }
 }

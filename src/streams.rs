@@ -98,6 +98,7 @@ pub fn try_init_streams(
     let startup_sinks = STREAM_PROVIDER.startup_sink_keys.read();
     let mut new_streams = AHashMap::new();
     let mut updated = Vec::new();
+    let mut pending_tls = Vec::new();
     for (name, conf) in configs.iter() {
         let new_sink_key = access_log_sink_key(conf.access_log.as_ref());
         if let Some(startup_sink_key) = startup_sinks.get(name.as_str())
@@ -117,11 +118,19 @@ pub fn try_init_streams(
             new_streams.insert(name.to_string(), existing.clone());
             continue;
         }
+        if let Some(prepared) =
+            pingap_proxy::prepare_stream_tls_reload(name, conf)?
+        {
+            pending_tls.push(prepared);
+        }
         updated.push(name.clone());
         let runtime = StreamRuntime::try_from_conf(name, conf)?;
         new_streams.insert(name.to_string(), Arc::new(runtime));
     }
     drop(startup_sinks);
+    for tls_update in pending_tls {
+        let _ = tls_update.apply();
+    }
     STREAM_PROVIDER.store(new_streams, configs.clone());
     Ok(updated)
 }

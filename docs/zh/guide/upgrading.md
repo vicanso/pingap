@@ -28,9 +28,9 @@
 
 - **更多配置项支持 `--autoreload` 就地热更新**（在 `--autorestart` 下也不会触发进程重启）：
   - `[basic]`：`log_level`（实时刷新日志过滤级别，etcd watch 变更同样生效）、`trusted_proxies`、`error_template` 与 `shutdown_drain_delay`。
-  - `[servers.*]`：`locations`、`strict_sni`、`enable_server_timing`、`downstream_read_timeout`、`downstream_write_timeout`、`h1_pipelining`、`allow_ips`、`deny_ips`、`min_send_rate`、`total_drain_timeout`、`remark`，以及兼容输出目标的 `access_log` 变更。
-  - `[streams.*]`：`upstream`、`sni_routes`、`proxy_protocol`、`send_proxy_protocol`、`connect_timeout`、`idle_timeout`、`sni_read_timeout`、`max_connections`、`allow_ips`、`deny_ips`、`remark`，以及兼容输出目标的 `access_log` 变更。
-  - **兼容输出目标（sink-compatible）的 `access_log` 变更**：仅调整日志格式、切换为写入应用日志，或修改过滤参数（`skip`、`min_status`、`min_latency`、`sample`）可就地热更新；更换输出文件/目标路径或写入器参数（`rolling`、`keep`、`channel_buffer`、`flush_timeout`、syslog 传输参数）仍需重启进程。监听器级参数（`addr`、`threads`、`reuse_port`、TLS 配置、增删 server 或 stream）同样仍需重启。
+  - `[servers.*]`：`locations`、`strict_sni`、`enable_server_timing`、`downstream_read_timeout`、`downstream_write_timeout`、`h1_pipelining`、`allow_ips`、`deny_ips`、`min_send_rate`、`total_drain_timeout`、`tls_client_ca` / `tls_client_auth` / `tls_client_crl`（启用 `global_certificates = true` 时，含磁盘 CA/CRL 文件更新）、`remark`，以及兼容输出目标的 `access_log` 变更。
+  - `[streams.*]`：`upstream`、`sni_routes`、`proxy_protocol`、`send_proxy_protocol`、`connect_timeout`、`idle_timeout`、`sni_read_timeout`、`max_connections`、`allow_ips`、`deny_ips`、`tls_client_ca` / `tls_client_auth` / `tls_client_crl`（在 `global_certificates = true` 保持开启时，含磁盘 CA/CRL 文件更新）、`remark`，以及兼容输出目标的 `access_log` 变更。
+  - **兼容输出目标（sink-compatible）的 `access_log` 变更**：仅调整日志格式、切换为写入应用日志，或修改过滤参数（`skip`、`min_status`、`min_latency`、`sample`）可就地热更新；更换输出文件/目标路径或写入器参数（`rolling`、`keep`、`channel_buffer`、`flush_timeout`、syslog 传输参数）仍需重启进程。结构性监听器参数（`addr`、`threads`、`reuse_port`、开关 `global_certificates` 或修改 TLS 版本/密码套件配置、增删 server 或 stream）同样仍需重启。
 - **`health` 插件在优雅退出排流期间返回 `503` 与 `"draining":true`，并支持可选的 `basic.shutdown_drain_delay` 两阶段排流。** 一旦收到 `SIGTERM` 或 `SIGQUIT` 进入排流阶段，就绪探针会立即返回 `503 Service Unavailable` 及 `"ready":false,"draining":true`（即使所有上游仍健康；正常服务时不返回 `draining` 字段）。默认情况下（`basic.shutdown_drain_delay` 未设置），收到 `SIGTERM` 仍沿用立即关闭监听的原有行为；若配置如 `shutdown_drain_delay = "10s"`，则在收到 `SIGTERM` 后会在排流延迟期间保持监听开放，同时 `/health` 立即响应 `503`，再次收到 `SIGTERM` 或 `SIGINT` 可提前结束等待，`SIGQUIT`（`-d -u`）则无延迟直接透传交接。见 [health](../plugins/health.md)。
 - **新增配置导入与快速启动持久化命令行参数：**
   - `--from-nginx <FILE>` 与 `--from-caddy <FILE>` 可不带 `-c` 直接将 Nginx 配置或 Caddyfile 转换为 Pingap TOML 输出到标准输出（转换警告打印到标准错误）。
@@ -40,6 +40,7 @@
 
 - **使用 Let's Encrypt staging 环境申请证书会打印警告。** 当 `acme_directory` 为 `https://acme-staging-v02.api.letsencrypt.org/directory` 时，下单会打印警告提示签发的证书不被浏览器信任。
 - **`tls_alpn_challenge = true` 拒绝通配符域名、`dns_challenge` 与 `tls-rustls`。** 开启 RFC 8737 TLS-ALPN-01（见 [pingap-acme](../crates/acme.md)）时，若同时开启 `dns_challenge = true`、域名包含 `*.` 通配符，或运行在 `tls-rustls` 构建下（Pingora 的 rustls 监听器不支持多协议自定义 ALPN），会在配置校验阶段直接拒绝；请改用 `http-01` / `dns-01` 或 `openssl` 构建。
+- **单证书粒度双向 TLS 覆盖（`[certificates.*]` `tls_client_ca`、`tls_client_auth`、`tls_client_crl`）与无条件 `421` 连接复用防护。** `[certificates.*]` 条目可按 SNI 覆盖监听器的客户端校验 CA/模式/CRL，或在 `openssl` 构建下通过 `tls_client_auth = "none"` 显式豁免（`tls-rustls` 构建会在配置校验阶段拒绝单证书级字段，仅支持 `[servers.*]` / `[streams.*]` 监听器级双向 TLS 热更新）。共享同一域名或 `is_default = true` 的 RSA/ECDSA 双证书必须声明一致的客户端校验策略（`validate_dual_certificate_client_auth`）；激活 ACME `acme-tls/1` 挑战握手时会自动跳过客户端证书校验；无论是否开启 `strict_sni`，只要 TLS HTTP 请求的 `Host` 解析出的客户端校验策略与连接握手时的策略不一致（或解析为 `require` 但连接未出示通过校验的客户端证书），均直接返回 `421 Misdirected Request`。见 [pingap-certificate](../crates/certificate.md#按证书-sni-校验客户端证书-双向-tls)。
 
 ### Admin
 
@@ -49,11 +50,11 @@
 ### 使用这些 crate 的开发者
 
 - **tokio 可以回到 1.54。** pingora 0.9.1 不再给连接建容量为 0 的缓冲区，这些 crate 不再要求 `tokio = ">=1.53.3, <1.54"`（[cloudflare/pingora#1059](https://github.com/cloudflare/pingora/issues/1059)）。原先把 tokio 限制在 1.54 以下的项目可以升到 1.54.1。
-- **pingap-config**：`PingapConfig` 新增 `streams: HashMap<String, StreamConf>`，并新增 `StreamConf`；另有 `UpstreamConf.slow_start`、`LocationConf.retry_status_codes`、`ServerConf`（`allow_ips`、`deny_ips`、`min_send_rate`、`total_drain_timeout`、`keepalive_request_limit`）、`CertificateConf.tls_alpn_challenge` 与 `BasicConf`（`shutdown_drain_delay`、`docker_labels_enabled`、`docker_labels_server`、`docker_labels_tls_server`）。
-- **pingap-core**：`ConnectionInfo::remote_addr` 与 `ConnectionInfo::server_addr` 类型从 `Option<String>` 改为 `Option<AddrStr>`（最高 45 字节栈内联存储并实现 `Deref<Target = str>`），新增无堆分配的 `get_remote_addr_str`（与 `get_remote_addr` 并存）；`UpstreamInfo.address` 改为 `Arc<str>`（与 `location`、`name` 一致）；`OtelTracer::new_upstream_span` 接受 `impl Into<Cow<'static, str>>`；`ConnectionInfo` 新增 `proxy_protocol_tlvs: Option<Arc<ProxyProtocolTlvs>>`，`CtxLogField` 新增 `ProxyProtocol*` 变体。
+- **pingap-config**：`PingapConfig` 新增 `streams: HashMap<String, StreamConf>`，并新增 `StreamConf`；另有 `UpstreamConf.slow_start`、`LocationConf.retry_status_codes`、`ServerConf`（`allow_ips`、`deny_ips`、`min_send_rate`、`total_drain_timeout`、`keepalive_request_limit`）、`CertificateConf`（`tls_alpn_challenge`、`tls_client_ca`、`tls_client_auth`、`tls_client_crl`）、`BasicConf`（`shutdown_drain_delay`、`docker_labels_enabled`、`docker_labels_server`、`docker_labels_tls_server`），以及 `listener_tls_files_hash`、`ServerConf::tls_files_hash` 与 `StreamConf::tls_files_hash`。
+- **pingap-core**：`ConnectionInfo::remote_addr` 与 `ConnectionInfo::server_addr` 类型从 `Option<String>` 改为 `Option<AddrStr>`（最高 45 字节栈内联存储并实现 `Deref<Target = str>`），新增无堆分配的 `get_remote_addr_str`（与 `get_remote_addr` 并存）；`UpstreamInfo.address` 改为 `Arc<str>`（与 `location`、`name` 一致）；`OtelTracer::new_upstream_span` 接受 `impl Into<Cow<'static, str>>`；`ConnectionInfo` 新增 `proxy_protocol_tlvs: Option<Arc<ProxyProtocolTlvs>>`，`ConnInfo` 与 `DigestDetail` 新增 `tls_client_auth_policy_id: u128`，`TlsHandshakeInfo` 新增 `client_auth_policy_id: u128`，`CtxLogField` 新增 `ProxyProtocol*` 变体。
 - **pingap-location**：`LocationHostIndex::candidate_indices` 返回类型由 `Vec<usize>` 改为 `CandidateIndices<'_>`（实现 `Deref<Target = [usize]>` 与 `IntoIterator`），在单桶命中时零分配返回借用切片，多桶归并时使用栈内 `SmallVec`。
 - **pingap-logger**：`Parser` 新增 `needs_latency` 字段，并新增 `StreamLogContext`、`StreamLogParser` 与 `StreamLogger`。
-- **pingap-certificate**：`TlsSettingParams` 新增 `client_crl: Option<String>`，同时导出 `validate_streams_tls_for_backend` 与 `validate_certificates_tls_for_backend`（与 `validate_servers_tls_for_backend` 对应）。
+- **pingap-certificate**：`TlsSettingParams` 新增 `client_crl: Option<String>`，`tls_handshake_info` 接收 `client_auth_policy_id: u128`，同时导出 `validate_streams_tls_for_backend` 与 `validate_certificates_tls_for_backend`（与 `validate_servers_tls_for_backend` 对应），并新增按 SNI 与热更新客户端校验相关类型与函数（`ClientAuthMode`、`ClientAuthPolicy`、`CompiledClientAuth`、`ListenerClientAuth`、`tls-rustls` 下的 `DynamicRustlsClientVerifier`、`GlobalCertificate::with_listener_auth`、`CertificateProvider::has_client_auth_overrides`、`resolve_host_client_auth` 与 `validate_dual_certificate_client_auth`）。
 
 ## 0.16.0 升级到 0.16.2
 

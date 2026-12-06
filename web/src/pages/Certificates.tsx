@@ -1,5 +1,6 @@
 import { LoadingPage } from "@/components/loading";
 import { useI18n } from "@/i18n";
+import useBasicState from "@/states/basic";
 import useConfigState, { Certificate, CertificateInfo } from "@/states/config";
 import { ExForm, ExFormItem } from "@/components/ex-form";
 import { z } from "zod";
@@ -124,6 +125,9 @@ export default function Certificates() {
       .then(setInfos)
       .catch(() => setInfos({}));
   }, [initialized, getCertificateInfos, version]);
+
+  const [basicInfo] = useBasicState(useShallow((state) => [state.data]));
+  const rustlsBackend = basicInfo.features.includes("rustls");
 
   const newCertificate = "*";
   const certificates = Object.keys(config.certificates || {});
@@ -262,6 +266,7 @@ export default function Certificates() {
   const sec = {
     basic: certificateI18n("sectionBasic"),
     pem: certificateI18n("sectionPem"),
+    clientTls: certificateI18n("sectionClientTls"),
   };
 
   const items: ExFormItem[] = [
@@ -475,6 +480,55 @@ export default function Certificates() {
       rows: countLines(certificateConfig.tls_key || ""),
       nullAsEmpty: true,
     },
+    {
+      name: "tls_client_auth",
+      section: sec.clientTls,
+      label: certificateI18n("tlsClientAuth"),
+      placeholder: "",
+      defaultValue: certificateConfig.tls_client_auth || "",
+      span: 6,
+      category: ExFormItemCategory.RADIOS,
+      options: [
+        { label: i18n("optionUnset"), option: "unset", value: "" },
+        { label: "require", option: "require", value: "require" },
+        { label: "optional", option: "optional", value: "optional" },
+        { label: "none", option: "none", value: "none" },
+      ],
+      readOnly: rustlsBackend && !certificateConfig.tls_client_auth,
+      tips: rustlsBackend
+        ? certificateI18n("tlsClientRustlsTips")
+        : certificateI18n("tlsClientAuthTips"),
+    },
+    {
+      name: "tls_client_ca",
+      section: sec.clientTls,
+      label: certificateI18n("tlsClientCa"),
+      placeholder: certificateI18n("tlsClientCaPlaceholder"),
+      defaultValue: certificateConfig.tls_client_ca,
+      span: 6,
+      category: ExFormItemCategory.TEXTAREA,
+      rows: countLines(certificateConfig.tls_client_ca || ""),
+      nullAsEmpty: true,
+      readOnly: rustlsBackend && !certificateConfig.tls_client_ca,
+      tips: rustlsBackend
+        ? certificateI18n("tlsClientRustlsTips")
+        : certificateI18n("tlsClientCaTips"),
+    },
+    {
+      name: "tls_client_crl",
+      section: sec.clientTls,
+      label: certificateI18n("tlsClientCrl"),
+      placeholder: certificateI18n("tlsClientCrlPlaceholder"),
+      defaultValue: certificateConfig.tls_client_crl,
+      span: 6,
+      category: ExFormItemCategory.TEXTAREA,
+      rows: countLines(certificateConfig.tls_client_crl || ""),
+      nullAsEmpty: true,
+      readOnly: rustlsBackend && !certificateConfig.tls_client_crl,
+      tips: rustlsBackend
+        ? certificateI18n("tlsClientRustlsTips")
+        : certificateI18n("tlsClientCrlTips"),
+    },
   ];
 
   if (currentCertificate === newCertificate) {
@@ -491,7 +545,7 @@ export default function Certificates() {
 
   const defaultShow = sortIntoSections(
     items,
-    [sec.basic, sec.pem],
+    [sec.basic, sec.pem, sec.clientTls],
     [sec.basic],
   );
 
@@ -596,6 +650,13 @@ export default function Certificates() {
               value: certificateConfig.tls_cert
                 ? certificateI18n("pemConfigured")
                 : undefined,
+            },
+            {
+              label: certificateI18n("tlsClientAuth"),
+              value:
+                certificateConfig.tls_client_auth ||
+                (certificateConfig.tls_client_ca ? "require" : undefined),
+              mono: true,
             },
           ]}
         />

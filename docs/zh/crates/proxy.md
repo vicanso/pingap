@@ -155,7 +155,9 @@ proxy_set_headers = [
 
 - 作为请求头的值时，客户端没有证书的情况下前三项是**空值**，请求头照样会被设置：客户端自己带来的同名头会被替换掉，不会像是代理担保过一样传给上游。这说的是 `proxy_set_headers` 和 `request_headers` 插件的 `set_headers`，凡是上游会读这些头的 location 都要用它们设置。`proxy_add_headers`、`add_headers`、`set_headers_not_exists` 会保留客户端带来的值，这里不能用。
 - 证书属于连接：同一连接上的每个请求、HTTP/2 连接上的每个流，拿到的是同一张。
-- CA 在 server 启动时读取。修改 `tls_client_ca` 或 `tls_client_crl` 属于 server 的变更，需要重启（`--autorestart`），和它的其他 TLS 设置一样。
+- **配置热更新与文件自动重载**：在任意开启了 `global_certificates = true` 的 server 上，修改 `tls_client_ca`、`tls_client_auth`、`tls_client_crl`，或直接修改磁盘上引用的 CA/CRL 文件，在 OpenSSL 与 `tls-rustls` 双后端下均可于 `--autoreload` / `--autorestart` 期间就地热更新，立即对新建 TLS 握手生效而不中断已有连接。（仅开关 `global_certificates` 本身仍需重启。）
+- **按 SNI 覆盖（`openssl` 构建）**：单个 `[certificates.*]` 条目可以覆盖监听器的客户端 CA/模式/CRL，或以 `tls_client_auth = "none"` 显式豁免；见 [pingap-certificate](certificate.md#按证书-sni-校验客户端证书-双向-tls)。
+- **无条件 `421 Misdirected Request` 连接合并与空 SNI 防护**：无论是否启用 `strict_sni`，只要当前 TLS 监听器启用了 mTLS 策略或任意已加载证书覆盖了客户端校验策略，`early_request_filter` 都会把请求 `Host` 解析出的目标策略与当前连接握手实际生效的策略对比（并在目标要求 `require` 时确认连接已实际出示通过校验的客户端证书）。任意不一致——包括跨策略的 HTTP/2 连接复用或客户端省略 SNI 的请求——都会立即返回 `421 Misdirected Request`。
 - **`tls_client_crl`**：支持 PEM 文件路径、base64 编码 PEM 或原始 PEM，包含一条或多条 X.509 证书吊销列表（需配合 `tls_client_ca`）。会在双向 TLS 握手期间检查吊销状态，OpenSSL（`CRL_CHECK`）与 rustls（`WebPkiClientVerifier` 终端证书吊销检查）两种后端均支持；无效或非 CRL 的 PEM 会在校验或启动时报错。
 - 两种 TLS 后端都支持。`pingap -t` 会读取 CA（以及内联 CRL），解析不了时报错。
 
@@ -338,7 +340,7 @@ sni_read_timeout = "5s"
 - **TLS SNI 透传与本地 TLS 终结**：未设置 `global_certificates` 而配置 `sni_routes` 时，Pingap 不持有任何 TLS 证书，仅在 `sni_read_timeout` 内预读客户端首包 TLS `ClientHello`（支持跨多 TLS Record 重组），经 `pingap_core::ja4::extract_sni` 提取 SNI 后按「精确域名（不区分大小写、去除末尾 `.`）> 最长泛域名（`*.domain`，不匹配根域名）> 可选默认 `upstream`」匹配目标上游，并在建连后原封不动重放已预读的字节。设置 `global_certificates = true` 后，监听器会改用 [pingap-certificate](certificate.md) 的动态证书存储本地终结 TLS（同时支持 OpenSSL 与 rustls）再将明文转发给上游，并支持 `tls_cipher_list`、`tls_ciphersuites`、`tls_min_version`、`tls_max_version`（仅 OpenSSL，`tls-rustls` 下校验拒绝）及双向 TLS（`tls_client_ca`、`tls_client_auth`、`tls_client_crl`）。
 - **纯 TCP 与半关闭**：未配置 `sni_routes`（或非 TLS 流量回退到默认 `upstream`）时直接建立双向转发，正确传递 TCP `FIN` 半关闭并在多地址上游间执行建连失败切换。
 - **PROXY protocol**：入站 `proxy_protocol = true` 仅从 `basic.trusted_proxies` 读取 v1/v2 头（含 v2 TLV）并先于 `allow_ips` / `deny_ips` 生效；在 stream（或目标 upstream）上配置 `send_proxy_protocol = "v1"` / `"v2"` 时，Pingap 会在转发流字节前写出携带真实客户端地址的出站 PROXY protocol 头。
-- **热重载边界**：`upstream`、`sni_routes`、`proxy_protocol`、`connect_timeout`、`idle_timeout`、`sni_read_timeout`、`max_connections`、`allow_ips`、`deny_ips`、`remark` 可在 `--autoreload` 下平滑生效且不中断已有长连接；`addr`、`threads`、`reuse_port`、TCP socket 参数、TLS 监听设置（`global_certificates`、`tls_*`、`tls_client_*`）及新增/删除 stream 项需要重启（记录在 `left_for_restart`）。
+- **热重载边界**：`upstream`、`sni_routes`、`proxy_protocol`、`send_proxy_protocol`、`connect_timeout`、`idle_timeout`、`sni_read_timeout`、`max_connections`、`allow_ips`、`deny_ips`、`remark`、兼容输出目标的 `access_log` 变更，以及在 `global_certificates = true` 保持开启时的 `tls_client_ca` / `tls_client_auth` / `tls_client_crl`（含磁盘 CA/CRL 文件更新）均可在 `--autoreload` 下平滑生效且不中断已有长连接；`addr`、`threads`、`reuse_port`、TCP socket 参数、开关 `global_certificates` 或修改 TLS 密码套件/版本设置（`tls_cipher_list`、`tls_ciphersuites`、`tls_min_version`、`tls_max_version`）以及新增/删除 stream 项需要重启（记录在 `left_for_restart`）。
 - **可观测性**：支持可配置的 `access_log`（预设 `combined` / `common` / `short` / `tiny` / `json` 与 `{stream}`、`{client_ip}`、`{client_addr}`、`{sni}`、`{upstream}`、`{backend}`、`{bytes_rx}`、`{bytes_tx}`、`{duration_ms}`、`{latency}`、`{result}`、`{tls_*}`、`{pp_*}` 等标签，见 [pingap-logger](logger.md#四层-stream-访问日志)），同时以 `pingap::stream_access` 输出结构化连接日志，并通过 Prometheus 导出 `pingap_stream_active_connections`、`pingap_stream_connections_total` 与 `pingap_stream_bytes_total` 指标。
 
 ## 每请求上下文

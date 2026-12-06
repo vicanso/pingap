@@ -25,9 +25,10 @@ The crate is built for exactly one of pingora's TLS backends, chosen by the work
 | Two certificates for a name | both installed, each with its chain; OpenSSL picks by the client's signature algorithms and, below TLS 1.3, by the cipher suite it settles on | picked from the ClientHello: the RSA one when the client offers a signature scheme and a cipher suite for it and none for the other, else the ECDSA one |
 | `tls_min_version` / `tls_max_version` | honoured | rejected at config validation (always TLS 1.2 + 1.3) |
 | `tls_cipher_list` / `tls_ciphersuites` | honoured | rejected at config validation (rustls defaults) |
+| Per-certificate `tls_client_*` | honoured per SNI (switched during `ClientHello` before TLS 1.3 PSK evaluation so session tickets stay isolated per policy) | rejected at config validation (`validate_certificates_tls_for_backend`; listener-level `[servers.*]`/`[streams.*]` mTLS still works and hot-reloads) |
 | Crypto provider | OpenSSL | aws-lc-rs via `install_default_crypto_provider()` early in `main` |
 
-`LoadedCertificate` holds a certificate in the active backend's form, and `TLS_BACKEND` names the backend at runtime (`--version` long form, startup log, admin `/basic` features). Under rustls, `validate_servers_tls_for_backend` fails startup / `--test` / auto-restart when any of the unsupported per-server TLS fields are set.
+`LoadedCertificate` holds a certificate in the active backend's form, and `TLS_BACKEND` names the backend at runtime (`--version` long form, startup log, admin `/basic` features). Under rustls, `validate_servers_tls_for_backend`, `validate_streams_tls_for_backend`, and `validate_certificates_tls_for_backend` fail startup / `--test` / auto-restart when any of the unsupported TLS fields are set.
 
 ## How it Works
 
@@ -93,6 +94,38 @@ Domains are compared without regard to case, as DNS does:
 writes the name in capitals. Such an entry used to be a name no handshake
 asked for, and with `acme` its certificate was ordered again at every check,
 since the names in what the CA issued were never the ones written.
+
+### Per-certificate client authentication (mTLS)
+
+On OpenSSL builds, individual `[certificates.*]` entries can override the listener's client certificate policy (`tls_client_ca`, `tls_client_auth`, `tls_client_crl`) or explicitly opt out on a shared mTLS listener:
+
+```toml
+[servers.https]
+addr = "0.0.0.0:443"
+global_certificates = true
+tls_client_ca = "/etc/pingap/default-ca.pem"
+# tls_client_auth = "require"
+
+[certificates.partner]
+domains = "partner.example.com"
+tls_cert = "/etc/pingap/partner.crt"
+tls_key = "/etc/pingap/partner.key"
+tls_client_ca = "/etc/pingap/partner-ca.pem"
+tls_client_auth = "require"
+tls_client_crl = "/etc/pingap/partner.crl"
+
+[certificates.public]
+domains = "www.example.com"
+tls_cert = "/etc/pingap/www.crt"
+tls_key = "/etc/pingap/www.key"
+tls_client_auth = "none" # opt out of the listener's mTLS policy
+```
+
+- **Three-level resolution**: For the certificate selected for an SNI (exact -> wildcard -> default `*`), `tls_client_auth = "none"` disables client verification; setting `tls_client_ca` (with `tls_client_auth` defaulting to `"require"`, or `"optional"`, plus optional `tls_client_crl`) overrides the listener's CA/CRL; leaving all three unset inherits the listener's live `ClientAuthPolicy` (`[servers.*]` / `[streams.*]`).
+- **ACME `acme-tls/1` exemption**: Handshakes presenting the `acme-tls/1` ALPN while a TLS-ALPN-01 challenge is active automatically skip client verification (`SslVerifyMode::NONE`), allowing CA validation servers to connect even on strict mTLS listeners.
+- **Dual certificates on one domain**: ECDSA and RSA entries sharing any domain (or `is_default = true`) must declare identical `tls_client_ca`, `tls_client_auth`, and `tls_client_crl` policies; `validate_dual_certificate_client_auth` rejects mismatches at startup, `--test`, and reload.
+- **Hot reload, file watching, and TLS 1.3 ticket isolation**: Both configuration changes and on-disk `tls_client_ca` / `tls_client_crl` file updates reload cleanly without restarting listeners. Under OpenSSL, Pingap switches to a cached per-policy `SSL_CTX` with a distinct `session_id_context` inside `set_client_hello_callback` (before TLS 1.3 PSK evaluation) so session tickets remain isolated across SNI policies and are invalidated on CA/CRL rotation.
+- **`tls-rustls` support**: Listener-level mTLS (`[servers.*]` / `[streams.*]`) is supported and hot-reloads in place via `DynamicRustlsClientVerifier`; certificate-level `tls_client_*` fields are rejected by `validate_certificates_tls_for_backend`.
 
 ### OCSP stapling
 
@@ -206,8 +239,9 @@ configured ones.
 The crate is organized into several modules, each with a specific responsibility:
 
 - `lib.rs`: The main entry point of the crate. It defines the primary `Certificate` data structure and utility functions for parsing PEM-encoded certificates and keys.
+- `client_auth.rs`: Implements `ClientAuthMode`, `ClientAuthPolicy`, `ListenerClientAuth`, `DynamicRustlsClientVerifier` (`tls-rustls`), and policy resolution/fingerprinting for listener and per-SNI mTLS.
 - `dynamic_certificate.rs`: Contains the core logic for dynamic certificate management and SNI-based selection. It defines the `GlobalCertificate` struct and manages the global certificate store.
-- `tls_backend.rs`: `TLS_BACKEND`, `install_default_crypto_provider`, and `validate_servers_tls_for_backend`.
+- `tls_backend.rs`: `TLS_BACKEND`, `install_default_crypto_provider`, `validate_servers_tls_for_backend`, `validate_streams_tls_for_backend`, and `validate_certificates_tls_for_backend`.
 - `tls_certificate.rs`: Defines the `TlsCertificate` struct, which encapsulates a certificate, private key, and associated metadata. It also contains the logic for generating new certificates signed by a CA.
 - `ocsp.rs`: OCSP stapling: the request for a certificate, the check of a responder's answer, and the background task that keeps the answers current.
 - `self_signed.rs`: Manages the lifecycle of dynamically generated self-signed certificates, including their creation, caching, and periodic cleanup of stale certificates.

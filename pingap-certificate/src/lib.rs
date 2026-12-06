@@ -19,6 +19,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
 mod chain;
+mod client_auth;
 mod dynamic_certificate;
 mod loaded_certificate;
 mod ocsp;
@@ -273,6 +274,11 @@ impl Certificate {
     }
 }
 
+#[cfg(feature = "tls-rustls")]
+pub use client_auth::DynamicRustlsClientVerifier;
+pub use client_auth::{
+    ClientAuthMode, ClientAuthPolicy, CompiledClientAuth, ListenerClientAuth,
+};
 pub use dynamic_certificate::*;
 pub use loaded_certificate::LoadedCertificate;
 pub use ocsp::{Stapling, new_ocsp_stapling_service};
@@ -512,6 +518,118 @@ pub trait CertificateProvider: Send + Sync {
     }
     fn list(&self) -> Arc<DynamicCertificates>;
     fn store(&self, data: DynamicCertificates);
+    /// Returns whether any loaded certificate carries a per-certificate client
+    /// authentication override (`tls_client_ca` or `tls_client_auth = "none"`).
+    fn has_client_auth_overrides(&self) -> bool {
+        self.list().values().any(|cert| cert.client_auth.is_some())
+    }
+}
+
+/// Resolves the effective [`ClientAuthPolicy`] for `host_or_sni` (normalized
+/// lowercase, empty/missing maps to `"*"`) by checking per-certificate overrides
+/// in `provider` first and falling back to `listener_policy`.
+pub fn resolve_host_client_auth(
+    provider: &dyn CertificateProvider,
+    listener_policy: &ClientAuthPolicy,
+    host_or_sni: Option<&str>,
+) -> ClientAuthPolicy {
+    let raw = host_or_sni
+        .map(|s| s.trim().trim_end_matches('.'))
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_SERVER_NAME);
+    let lower;
+    let key = if raw.bytes().any(|b| b.is_ascii_uppercase()) {
+        lower = raw.to_ascii_lowercase();
+        lower.as_str()
+    } else {
+        raw
+    };
+    let pair = provider.get_pair(key);
+    if let Some(cert) = pair.first()
+        && let Some(policy) = &cert.client_auth
+    {
+        return policy.clone();
+    }
+    listener_policy.clone()
+}
+
+fn certificate_domain_keys(
+    conf: &pingap_config::CertificateConf,
+) -> Vec<String> {
+    let mut keys = Vec::new();
+    if let Some(value) = &conf.domains {
+        keys.extend(
+            value
+                .split(',')
+                .map(|s| s.trim().trim_end_matches('.').to_ascii_lowercase())
+                .filter(|s| !s.is_empty()),
+        );
+    } else if let Some(tls_cert) = conf
+        .tls_cert
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && let Some(tls_key) = conf
+            .tls_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        && let Ok((info, _)) = parse_leaf_chain_certificates(tls_cert, tls_key)
+    {
+        keys.extend(
+            info.domains
+                .into_iter()
+                .map(|s| s.trim().trim_end_matches('.').to_ascii_lowercase())
+                .filter(|s| !s.is_empty()),
+        );
+    }
+    if conf.is_default.unwrap_or_default() {
+        keys.push(DEFAULT_SERVER_NAME.to_string());
+    }
+    keys.sort_unstable();
+    keys.dedup();
+    keys
+}
+
+/// Ensures certificates sharing any domain (or the default `*` slot, such as an
+/// ECDSA + RSA dual-certificate pair) declare identical client authentication
+/// overrides (`tls_client_ca`, `tls_client_auth`, `tls_client_crl`).
+pub fn validate_dual_certificate_client_auth(
+    certificates: &std::collections::HashMap<
+        String,
+        pingap_config::CertificateConf,
+    >,
+) -> Result<()> {
+    let mut entries: Vec<(&String, &pingap_config::CertificateConf)> =
+        certificates.iter().collect();
+    entries.sort_by_key(|(a, _)| *a);
+
+    let mut seen: std::collections::HashMap<String, (&str, Option<u128>)> =
+        std::collections::HashMap::new();
+    for (name, conf) in entries {
+        let override_id =
+            client_auth::certificate_client_auth_override_id(name, conf)?;
+        for domain in certificate_domain_keys(conf) {
+            match seen.entry(domain) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert((name.as_str(), override_id));
+                },
+                std::collections::hash_map::Entry::Occupied(slot) => {
+                    let (other_name, other_id) = *slot.get();
+                    if other_id != override_id {
+                        let domain = slot.key();
+                        return Err(Error::Invalid {
+                            category: "client_auth".to_string(),
+                            message: format!(
+                                "certificates `{other_name}` and `{name}` both match `{domain}` with different client authentication policies; dual certificates on one domain must share the same tls_client_ca/tls_client_auth/tls_client_crl"
+                            ),
+                        });
+                    }
+                },
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

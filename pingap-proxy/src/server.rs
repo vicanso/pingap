@@ -31,8 +31,10 @@ use bytes::Bytes;
 use bytes::BytesMut;
 use http::StatusCode;
 use pingap_acme::{handle_lets_encrypt, is_http_challenge_path};
-use pingap_certificate::CertificateProvider;
-use pingap_certificate::{GlobalCertificate, TlsSettingParams};
+use pingap_certificate::{
+    CertificateProvider, ClientAuthPolicy, GlobalCertificate,
+    ListenerClientAuth, TlsSettingParams,
+};
 use pingap_config::ConfigManager;
 use pingap_core::BackgroundTask;
 #[cfg(feature = "tracing")]
@@ -155,6 +157,7 @@ struct KeepaliveReuse;
 struct KeepaliveReuseState {
     ja4: Option<Arc<pingap_core::Ja4Fingerprint>>,
     proxy_protocol_tlvs: Option<Arc<ProxyProtocolTlvs>>,
+    tls_client_auth_policy_id: u128,
 }
 
 /// Request counters for one [`Server`], isolated onto their own cache line
@@ -328,6 +331,8 @@ impl ServerRuntime {
 struct ServerReloadEntry {
     runtime: Arc<ArcSwap<ServerRuntime>>,
     startup_sink_key: Option<String>,
+    global_certificates: bool,
+    tls: Arc<crate::ListenerTlsEntry>,
 }
 
 static SERVER_REGISTRY: LazyLock<
@@ -355,8 +360,28 @@ pub fn can_hot_reload_server_access_log(
         .is_some_and(|entry| entry.startup_sink_key == new_sink_key)
 }
 
-/// Validates and builds a new [`ServerRuntime`] from `conf`, swapping it onto
-/// the live registered server `name` if one is registered.
+fn compile_server_client_auth(
+    conf: &ServerConf,
+) -> Result<Option<ClientAuthPolicy>> {
+    if !conf.global_certificates {
+        return Ok(None);
+    }
+    ClientAuthPolicy::from_listener(
+        &conf.name,
+        conf.tls_client_ca.as_deref(),
+        conf.tls_client_auth_optional,
+        conf.tls_client_crl.as_deref(),
+    )
+    .map(Some)
+    .map_err(|e| Error::Common {
+        category: "tls".to_string(),
+        message: e.to_string(),
+    })
+}
+
+/// Validates and builds a new [`ServerRuntime`] (and updated listener mTLS
+/// policy when `global_certificates` is enabled) from `conf`, swapping them
+/// onto the live registered server `name`.
 ///
 /// Returns `Ok(true)` when a registered server's runtime was swapped, and
 /// `Ok(false)` when no live server named `name` is currently registered.
@@ -365,6 +390,7 @@ pub fn try_reload_server_runtime(
     conf: &ServerConf,
 ) -> Result<bool> {
     let new_runtime = ServerRuntime::try_from_conf(conf)?;
+    let new_client_auth = compile_server_client_auth(conf)?;
     let new_sink_key = access_log_sink_key(conf.access_log.as_ref());
     let registry = SERVER_REGISTRY.read();
     let Some(entry) = registry.get(name) else {
@@ -379,7 +405,61 @@ pub fn try_reload_server_runtime(
         });
     }
     entry.runtime.store(Arc::new(new_runtime));
+    if let Some(policy) = new_client_auth
+        && entry.global_certificates
+    {
+        let new_hash = pingap_config::listener_tls_files_hash(
+            Some(true),
+            conf.tls_client_ca.as_deref(),
+            conf.tls_client_crl.as_deref(),
+        );
+        entry.tls.store_policy(policy, new_hash);
+    }
     Ok(true)
+}
+
+/// Reloads listener client authentication CAs/CRLs for live registered HTTP
+/// servers whose on-disk `tls_client_ca`/`tls_client_crl` file hashes changed.
+pub fn try_reload_server_tls_files(
+    servers: &std::collections::HashMap<String, pingap_config::ServerConf>,
+) -> (Vec<String>, Vec<String>) {
+    let mut updated = Vec::new();
+    let mut errors = Vec::new();
+    let mut names: Vec<&String> = servers.keys().collect();
+    names.sort();
+    for name in names {
+        let Some(conf) = servers.get(name) else {
+            continue;
+        };
+        if !conf.global_certificates.unwrap_or_default() {
+            continue;
+        }
+        let Some(entry_tls) = SERVER_REGISTRY
+            .read()
+            .get(name.as_str())
+            .filter(|e| e.global_certificates)
+            .map(|e| Arc::clone(&e.tls))
+        else {
+            continue;
+        };
+        let optional = conf
+            .tls_client_auth
+            .as_deref()
+            .is_some_and(|mode| mode.trim() == "optional");
+        let owner = format!("server({name})");
+        match entry_tls.reload_if_hash_changed(
+            &owner,
+            conf.tls_client_ca.as_deref(),
+            optional,
+            conf.tls_client_crl.as_deref(),
+            conf.tls_files_hash(),
+        ) {
+            Ok(true) => updated.push(name.clone()),
+            Ok(false) => {},
+            Err(err) => errors.push(err),
+        }
+    }
+    (updated, errors)
 }
 
 pub struct Server {
@@ -425,6 +505,9 @@ pub struct Server {
 
     /// PEM path or inline CRL checked against client certificates.
     tls_client_crl: Option<String>,
+
+    /// Live listener client authentication policy swapped on hot/file reload.
+    listener_client_auth: ListenerClientAuth,
 
     /// Whether HTTP/2 protocol is enabled
     enabled_h2: bool,
@@ -942,6 +1025,10 @@ impl Server {
             })?;
             Some(Arc::new(p))
         };
+        let listener_client_auth = match compile_server_client_auth(conf)? {
+            Some(policy) => ListenerClientAuth::new(policy),
+            None => ListenerClientAuth::disabled(),
+        };
         let s = Server {
             name: conf.name.clone(),
             admin: conf.admin,
@@ -956,6 +1043,7 @@ impl Server {
             tls_client_ca: conf.tls_client_ca.clone(),
             tls_client_auth_optional: conf.tls_client_auth_optional,
             tls_client_crl: conf.tls_client_crl.clone(),
+            listener_client_auth,
             threads: conf.threads,
             lets_encrypt_enabled: false,
             global_certificates: conf.global_certificates,
@@ -1083,9 +1171,19 @@ impl Server {
         conf: Arc<configuration::ServerConf>,
     ) -> Result<ServerServices> {
         let name = self.name.clone();
+        let initial_files_hash = pingap_config::listener_tls_files_hash(
+            Some(self.global_certificates),
+            self.tls_client_ca.as_deref(),
+            self.tls_client_crl.as_deref(),
+        );
         let entry = ServerReloadEntry {
             runtime: self.runtime.clone(),
             startup_sink_key: self.startup_sink_key.clone(),
+            global_certificates: self.global_certificates,
+            tls: Arc::new(crate::ListenerTlsEntry::new(
+                self.listener_client_auth.clone(),
+                initial_files_hash,
+            )),
         };
         let services = self.build(conf, true)?;
         SERVER_REGISTRY.write().insert(name, entry);
@@ -1111,8 +1209,10 @@ impl Server {
         let mut dynamic_cert = None;
         // tls
         if self.global_certificates {
-            dynamic_cert =
-                Some(GlobalCertificate::new(self.certificate_provider.clone()));
+            dynamic_cert = Some(
+                GlobalCertificate::new(self.certificate_provider.clone())
+                    .with_listener_auth(self.listener_client_auth.clone()),
+            );
         }
 
         let is_tls = dynamic_cert.is_some();
@@ -1301,6 +1401,12 @@ impl Server {
                 ctx.conn.tls_version = digest_detail.tls_version;
                 ctx.conn.tls_server_name = digest_detail.tls_server_name;
                 ctx.conn.tls_client_cert = digest_detail.tls_client_cert;
+                if digest_detail.tls_client_auth_policy_id != 0
+                    || !ctx.conn.reused
+                {
+                    ctx.conn.tls_client_auth_policy_id =
+                        digest_detail.tls_client_auth_policy_id;
+                }
                 // The fingerprint was filed under this connection's socket
                 // digest before its handshake. On reused HTTP/1 TLS connections
                 // `on_connection_reuse` has already restored `ctx.conn.ja4`.
@@ -2246,6 +2352,41 @@ fn record_5xx_recent_event(
     });
 }
 
+impl Server {
+    fn check_client_auth_coalescing(
+        &self,
+        session: &Session,
+        ctx: &Ctx,
+    ) -> pingora::Result<()> {
+        if ctx.conn.tls_version.is_none() {
+            return Ok(());
+        }
+        let listener_policy = self.listener_client_auth.load();
+        if ctx.conn.tls_client_auth_policy_id == 0
+            && listener_policy.policy_id() == 0
+            && !self.certificate_provider.has_client_auth_overrides()
+        {
+            return Ok(());
+        }
+        let host =
+            pingap_core::get_host(session.req_header()).unwrap_or_default();
+        let expected = pingap_certificate::resolve_host_client_auth(
+            self.certificate_provider.as_ref(),
+            &listener_policy,
+            (!host.is_empty()).then_some(host),
+        );
+        if expected.policy_id() != ctx.conn.tls_client_auth_policy_id
+            || (expected.is_require() && ctx.conn.tls_client_cert.is_none())
+        {
+            return Err(new_internal_error(
+                421,
+                "request host requires a different TLS client certificate policy",
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl ProxyHttp for Server {
     type CTX = Ctx;
@@ -2334,6 +2475,7 @@ impl ProxyHttp for Server {
         // RFC 9110 §15.5.20: before a location is chosen by `Host`, refuse
         // a request on a TLS connection whose `Host` would have chosen a
         // different certificate than the handshake's SNI did.
+        self.check_client_auth_coalescing(session, ctx)?;
         if runtime.strict_sni && ctx.conn.tls_version.is_some() {
             let host =
                 pingap_core::get_host(session.req_header()).unwrap_or_default();
@@ -2561,10 +2703,14 @@ impl ProxyHttp for Server {
         _session: &Session,
         ctx: &Self::CTX,
     ) -> Option<Box<dyn Any + Send + Sync>> {
-        if ctx.conn.ja4.is_some() || ctx.conn.proxy_protocol_tlvs.is_some() {
+        if ctx.conn.ja4.is_some()
+            || ctx.conn.proxy_protocol_tlvs.is_some()
+            || ctx.conn.tls_client_auth_policy_id != 0
+        {
             return Some(Box::new(KeepaliveReuseState {
                 ja4: ctx.conn.ja4.clone(),
                 proxy_protocol_tlvs: ctx.conn.proxy_protocol_tlvs.clone(),
+                tls_client_auth_policy_id: ctx.conn.tls_client_auth_policy_id,
             }));
         }
         Some(Box::new(KeepaliveReuse))
@@ -2584,6 +2730,8 @@ impl ProxyHttp for Server {
         if let Ok(state) = prev_ctx.downcast::<KeepaliveReuseState>() {
             ctx.conn.ja4 = state.ja4;
             ctx.conn.proxy_protocol_tlvs = state.proxy_protocol_tlvs;
+            ctx.conn.tls_client_auth_policy_id =
+                state.tls_client_auth_policy_id;
         }
     }
 
@@ -9227,5 +9375,403 @@ addr = "127.0.0.1:6188"
             Some(StatusCode::SERVICE_UNAVAILABLE),
             ctx_b.upstream.status
         );
+    }
+
+    fn make_test_ca_and_crl(
+        cn: &str,
+        crl_serial: u64,
+    ) -> (String, String, String, String) {
+        use pingap_certificate::rcgen;
+        let mut ca_params =
+            rcgen::CertificateParams::new(vec![cn.to_string()]).unwrap();
+        ca_params.is_ca =
+            rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::CrlSign,
+        ];
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let issuer =
+            rcgen::Issuer::from_ca_cert_pem(&ca_cert.pem(), &ca_key).unwrap();
+
+        let leaf_params =
+            rcgen::CertificateParams::new(vec![cn.to_string()]).unwrap();
+        let leaf_key = rcgen::KeyPair::generate().unwrap();
+        let leaf_cert = leaf_params.signed_by(&leaf_key, &issuer).unwrap();
+
+        let t1 = rcgen::date_time_ymd(2026, 1, 1);
+        let t2 = rcgen::date_time_ymd(2036, 1, 1);
+        let crl = rcgen::CertificateRevocationListParams {
+            this_update: t1,
+            next_update: t2,
+            crl_number: rcgen::SerialNumber::from(crl_serial),
+            issuing_distribution_point: None,
+            revoked_certs: vec![rcgen::RevokedCertParams {
+                serial_number: rcgen::SerialNumber::from(crl_serial),
+                revocation_time: t1,
+                reason_code: None,
+                invalidity_date: None,
+            }],
+            key_identifier_method: rcgen::KeyIdMethod::Sha256,
+        }
+        .signed_by(&issuer)
+        .unwrap();
+
+        (
+            ca_cert.pem(),
+            crl.pem().unwrap(),
+            leaf_cert.pem(),
+            leaf_key.serialize_pem(),
+        )
+    }
+
+    #[cfg(feature = "openssl")]
+    #[tokio::test]
+    async fn test_client_auth_per_sni_coalescing_421_guard() {
+        use pingap_certificate::parse_certificates;
+        use pingap_config::CertificateConf;
+        use pingap_core::TlsClientCert;
+
+        struct MapCerts(Arc<DynamicCertificates>);
+        impl CertificateProvider for MapCerts {
+            fn get(&self, sni: &str) -> Option<Arc<TlsCertificate>> {
+                self.get_pair(sni).first().cloned()
+            }
+            fn get_pair(
+                &self,
+                sni: &str,
+            ) -> pingap_certificate::CertificatePair {
+                pingap_certificate::lookup_certificates(&self.0, sni)
+            }
+            fn list(&self) -> Arc<DynamicCertificates> {
+                Arc::clone(&self.0)
+            }
+            fn store(&self, _data: DynamicCertificates) {}
+        }
+
+        let (ca_a, _, cert_a, key_a) = make_test_ca_and_crl("mtls-a.test", 1);
+        let (ca_b, _, cert_b, key_b) = make_test_ca_and_crl("mtls-b.test", 2);
+        let (_, _, cert_wild, key_wild) =
+            make_test_ca_and_crl("*.wild.test", 3);
+        let (_, _, cert_pub, key_pub) = make_test_ca_and_crl("public.test", 4);
+
+        let configs = HashMap::from([
+            (
+                "mtls-a".to_string(),
+                CertificateConf {
+                    domains: Some("mtls-a.test".to_string()),
+                    tls_cert: Some(cert_a),
+                    tls_key: Some(key_a),
+                    tls_client_ca: Some(ca_a.clone()),
+                    tls_client_auth: Some("require".to_string()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "mtls-b".to_string(),
+                CertificateConf {
+                    domains: Some("mtls-b.test".to_string()),
+                    tls_cert: Some(cert_b),
+                    tls_key: Some(key_b),
+                    tls_client_ca: Some(ca_b),
+                    tls_client_auth: Some("require".to_string()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "opt".to_string(),
+                CertificateConf {
+                    domains: Some("opt.test".to_string()),
+                    tls_cert: Some(cert_pub.clone()),
+                    tls_key: Some(key_pub.clone()),
+                    tls_client_ca: Some(ca_a.clone()),
+                    tls_client_auth: Some("optional".to_string()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "wild".to_string(),
+                CertificateConf {
+                    domains: Some("*.wild.test".to_string()),
+                    tls_cert: Some(cert_wild),
+                    tls_key: Some(key_wild),
+                    tls_client_ca: Some(ca_a),
+                    tls_client_auth: Some("require".to_string()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "public".to_string(),
+                CertificateConf {
+                    domains: Some("public.test".to_string()),
+                    tls_cert: Some(cert_pub.clone()),
+                    tls_key: Some(key_pub.clone()),
+                    tls_client_auth: Some("none".to_string()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "default".to_string(),
+                CertificateConf {
+                    is_default: Some(true),
+                    tls_cert: Some(cert_pub),
+                    tls_key: Some(key_pub),
+                    tls_client_auth: Some("none".to_string()),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let (parsed, errors) = parse_certificates(&configs);
+        assert_eq!(true, errors.is_empty(), "{errors:?}");
+        let p_a = parsed["mtls-a.test"].client_auth_override_id().unwrap();
+        let p_opt = parsed["opt.test"].client_auth_override_id().unwrap();
+        let p_wild = parsed["*.wild.test"].client_auth_override_id().unwrap();
+        assert_eq!(p_a, p_wild);
+
+        let mut server = new_server();
+        server.certificate_provider = Arc::new(MapCerts(Arc::new(parsed)));
+        server.update_runtime_for_test(|rt| rt.strict_sni = false);
+
+        let dummy_client_cert = Some(Arc::new(TlsClientCert {
+            subject: "CN=cli".to_string(),
+            serial: "01".to_string(),
+            fingerprint: "abcd".to_string(),
+        }));
+
+        let run_req =
+            async |server: &Server,
+                   sni: Option<&str>,
+                   host: &str,
+                   policy_id: u128,
+                   client_cert: Option<Arc<TlsClientCert>>| {
+                let req = format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n");
+                let mock_io = Builder::new().read(req.as_bytes()).build();
+                let mut session = Session::new_h1(Box::new(mock_io));
+                session.read_request().await.unwrap();
+                let mut ctx = Ctx::default();
+                ctx.conn.tls_version = Some("TLSv1.3".into());
+                ctx.conn.tls_server_name = sni.map(Arc::from);
+                ctx.conn.tls_client_auth_policy_id = policy_id;
+                ctx.conn.tls_client_cert = client_cert;
+                server.early_request_filter(&mut session, &mut ctx).await
+            };
+
+        // 1. strict_sni = false: public (`0`) -> Host mtls-a.test (`require`) => 421.
+        let err = run_req(&server, Some("public.test"), "mtls-a.test", 0, None)
+            .await
+            .unwrap_err();
+        assert_eq!(pingora::ErrorType::HTTPStatus(421), *err.etype());
+
+        // 2. mtls-a.test (CA-A) -> Host mtls-b.test (CA-B) => 421.
+        let err = run_req(
+            &server,
+            Some("mtls-a.test"),
+            "mtls-b.test",
+            p_a,
+            dummy_client_cert.clone(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(pingora::ErrorType::HTTPStatus(421), *err.etype());
+
+        // 3. opt.test (`optional`, no client cert) -> Host mtls-a.test (`require`) => 421.
+        let err =
+            run_req(&server, Some("opt.test"), "mtls-a.test", p_opt, None)
+                .await
+                .unwrap_err();
+        assert_eq!(pingora::ErrorType::HTTPStatus(421), *err.etype());
+        // Even if policy_id matched somehow without a client cert, Require rejects.
+        let err = run_req(&server, Some("opt.test"), "mtls-a.test", p_a, None)
+            .await
+            .unwrap_err();
+        assert_eq!(pingora::ErrorType::HTTPStatus(421), *err.etype());
+
+        // 4. Omitted SNI (`None`, `"*"` policy `0`) -> Host mtls-a.test => 421.
+        let err = run_req(&server, None, "mtls-a.test", 0, None)
+            .await
+            .unwrap_err();
+        assert_eq!(pingora::ErrorType::HTTPStatus(421), *err.etype());
+
+        // 5. Same wildcard policy across coalesced hosts => allowed.
+        assert_eq!(
+            true,
+            run_req(
+                &server,
+                Some("a.wild.test"),
+                "b.wild.test:8443",
+                p_wild,
+                dummy_client_cert.clone(),
+            )
+            .await
+            .is_ok()
+        );
+        assert_eq!(
+            true,
+            run_req(&server, Some("public.test"), "public.test", 0, None)
+                .await
+                .is_ok()
+        );
+
+        // 6. Keepalive reuse carries `tls_client_auth_policy_id` onto request 2.
+        let req1 = "GET / HTTP/1.1\r\nHost: mtls-a.test\r\n\r\n";
+        let mut s1 = Session::new_h1(Box::new(
+            Builder::new().read(req1.as_bytes()).build(),
+        ));
+        s1.read_request().await.unwrap();
+        let mut ctx1 = Ctx::default();
+        ctx1.conn.tls_version = Some("TLSv1.3".into());
+        ctx1.conn.tls_client_auth_policy_id = p_a;
+        ctx1.conn.tls_client_cert = dummy_client_cert.clone();
+        let carried = server.persist_connection_context(&s1, &ctx1).unwrap();
+
+        let req2 = "GET / HTTP/1.1\r\nHost: mtls-b.test\r\n\r\n";
+        let mut s2 = Session::new_h1(Box::new(
+            Builder::new().read(req2.as_bytes()).build(),
+        ));
+        s2.read_request().await.unwrap();
+        let mut ctx2 = Ctx::default();
+        server.on_connection_reuse(&mut s2, &mut ctx2, carried);
+        assert_eq!(p_a, ctx2.conn.tls_client_auth_policy_id);
+        ctx2.conn.tls_version = Some("TLSv1.3".into());
+        ctx2.conn.tls_client_cert = dummy_client_cert;
+        let err = server
+            .early_request_filter(&mut s2, &mut ctx2)
+            .await
+            .unwrap_err();
+        assert_eq!(pingora::ErrorType::HTTPStatus(421), *err.etype());
+    }
+
+    #[tokio::test]
+    async fn test_listener_client_auth_reload_and_coalescing() {
+        struct Cleanup(&'static str);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                SERVER_REGISTRY.write().remove(self.0);
+            }
+        }
+        const SERVER_NAME: &str = "listener-mtls-live-test";
+        let _cleanup = Cleanup(SERVER_NAME);
+
+        let dir = tempfile::tempdir().unwrap();
+        let (ca_pem, crl1_pem, _, _) =
+            make_test_ca_and_crl("listener.test", 10);
+        let (_, crl2_pem, _, _) = make_test_ca_and_crl("listener.test", 11);
+        let ca_path = dir.path().join("ca.pem");
+        let crl_path = dir.path().join("crl.pem");
+        std::fs::write(&ca_path, &ca_pem).unwrap();
+        std::fs::write(&crl_path, &crl1_pem).unwrap();
+
+        let base_toml = format!(
+            r#"
+[upstreams.charts]
+addrs = ["127.0.0.1:5000"]
+
+[locations.lo]
+upstream = "charts"
+path = "/"
+
+[servers.{SERVER_NAME}]
+addr = "127.0.0.1:0"
+locations = ["lo"]
+global_certificates = true
+tls_client_ca = "{}"
+tls_client_crl = "{}"
+"#,
+            ca_path.display(),
+            crl_path.display()
+        );
+        let base_pingap_conf =
+            PingapConfig::new(base_toml.as_bytes(), false).unwrap();
+        let server_probe = new_server_from(&base_toml, None);
+        let mut live_conf =
+            parse_from_conf(base_pingap_conf.clone()).pop().unwrap();
+        let server_for_run = Server::new(
+            &live_conf,
+            AppContext {
+                logger: None,
+                config_manager: server_probe.config_manager.clone(),
+                server_locations_provider: server_probe
+                    .server_locations_provider
+                    .clone(),
+                location_provider: server_probe.location_provider.clone(),
+                upstream_provider: server_probe.upstream_provider.clone(),
+                plugin_provider: server_probe.plugin_provider.clone(),
+                certificate_provider: server_probe.certificate_provider.clone(),
+            },
+        )
+        .unwrap();
+        let _services = server_for_run
+            .run(Arc::new(configuration::ServerConf::default()))
+            .unwrap();
+
+        let mut server = server_probe;
+        server.listener_client_auth = SERVER_REGISTRY
+            .read()
+            .get(SERVER_NAME)
+            .unwrap()
+            .tls
+            .auth
+            .clone();
+        let p_initial = server.listener_client_auth.load().policy_id();
+        assert_ne!(0, p_initial);
+        assert_eq!(true, server.listener_client_auth.load().is_require());
+
+        // 1. Hot-reload runtime from `require` -> `optional`.
+        live_conf.tls_client_auth_optional = true;
+        assert_eq!(
+            true,
+            try_reload_server_runtime(SERVER_NAME, &live_conf).unwrap()
+        );
+        let p_opt = server.listener_client_auth.load().policy_id();
+        assert_ne!(p_initial, p_opt);
+        assert_eq!(false, server.listener_client_auth.load().is_require());
+
+        // Invalid CA refuses runtime reload without touching live policy.
+        let mut bad_conf = live_conf;
+        bad_conf.tls_client_ca =
+            Some(dir.path().join("missing-ca.pem").to_string_lossy().into());
+        assert_eq!(
+            true,
+            try_reload_server_runtime(SERVER_NAME, &bad_conf).is_err()
+        );
+        assert_eq!(p_opt, server.listener_client_auth.load().policy_id());
+
+        // 2. File-watch reload picks up CRL update on disk and retries cleanly on transient invalid PEM.
+        std::fs::write(&crl_path, "corrupt crl").unwrap();
+        let (updated, errors) =
+            try_reload_server_tls_files(&base_pingap_conf.servers);
+        assert_eq!(true, updated.is_empty());
+        assert_eq!(1, errors.len());
+        assert_eq!(p_opt, server.listener_client_auth.load().policy_id());
+
+        std::fs::write(&crl_path, &crl2_pem).unwrap();
+        let (updated, errors) =
+            try_reload_server_tls_files(&base_pingap_conf.servers);
+        assert_eq!(vec![SERVER_NAME.to_string()], updated);
+        assert_eq!(true, errors.is_empty());
+        let p_reloaded = server.listener_client_auth.load().policy_id();
+        assert_ne!(p_opt, p_reloaded);
+
+        // Unchanged second pass is a no-op.
+        let (updated, errors) =
+            try_reload_server_tls_files(&base_pingap_conf.servers);
+        assert_eq!(true, updated.is_empty());
+        assert_eq!(true, errors.is_empty());
+
+        // 3. Hot-reloaded listener policy enforces 421 even when `strict_sni = false`.
+        let req = "GET / HTTP/1.1\r\nHost: inherit.test\r\n\r\n";
+        let mut session = Session::new_h1(Box::new(
+            Builder::new().read(req.as_bytes()).build(),
+        ));
+        session.read_request().await.unwrap();
+        let mut ctx = Ctx::default();
+        ctx.conn.tls_version = Some("TLSv1.3".into());
+        ctx.conn.tls_client_auth_policy_id = 0;
+        let err = server
+            .early_request_filter(&mut session, &mut ctx)
+            .await
+            .unwrap_err();
+        assert_eq!(pingora::ErrorType::HTTPStatus(421), *err.etype());
     }
 }

@@ -208,6 +208,9 @@ export interface Certificate {
   tls_cert?: string;
   tls_key?: string;
   certificate_file?: string;
+  tls_client_ca?: string;
+  tls_client_auth?: string;
+  tls_client_crl?: string;
   acme?: string;
   is_default?: boolean;
   dns_challenge?: boolean;

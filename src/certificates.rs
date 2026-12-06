@@ -24,13 +24,19 @@ use pingap_config::{CertificateConf, Hashable};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 struct Provider {
     certificates: ArcSwap<DynamicCertificates>,
+    has_client_auth_overrides: AtomicBool,
 }
 
 impl CertificateProvider for Provider {
     fn store(&self, data: DynamicCertificates) {
+        let has_overrides =
+            data.values().any(|cert| cert.client_auth.is_some());
+        self.has_client_auth_overrides
+            .store(has_overrides, Ordering::Release);
         self.certificates.store(Arc::new(data));
     }
     fn get(
@@ -47,11 +53,15 @@ impl CertificateProvider for Provider {
     fn list(&self) -> Arc<DynamicCertificates> {
         self.certificates.load().clone()
     }
+    fn has_client_auth_overrides(&self) -> bool {
+        self.has_client_auth_overrides.load(Ordering::Acquire)
+    }
 }
 
 static CERTIFICATE_PROVIDER: LazyLock<Arc<Provider>> = LazyLock::new(|| {
     Arc::new(Provider {
         certificates: ArcSwap::from_pointee(AHashMap::new()),
+        has_client_auth_overrides: AtomicBool::new(false),
     })
 });
 

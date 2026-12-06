@@ -731,7 +731,7 @@ export default {
     tlsClientCaPlaceholder:
       "Input the CA that clients' certificates are verified against (PEM, base64 or a PEM file path)",
     tlsClientCaTips:
-      "With a CA here the server asks every client for a certificate (mutual TLS). Needs Using Global Certificates. $tls_client_subject, $tls_client_fingerprint, $tls_client_serial and $tls_client_verified say what the certificate is.",
+      "With a CA here the server asks every client for a certificate (mutual TLS). Needs Using Global Certificates. Hot-reloads in place (including on-disk file updates). $tls_client_subject, $tls_client_fingerprint, $tls_client_serial and $tls_client_verified say what the certificate is.",
     tlsClientAuth: "Client Certificate",
     tlsClientAuthTips:
       "Require (the default with a client CA) ends the handshake of a client without a certificate; optional lets it in. A certificate that does not verify is refused in both.",
@@ -739,7 +739,7 @@ export default {
     tlsClientCrlPlaceholder:
       "Input X.509 CRL(s) to reject revoked client certificates (PEM, base64 or a PEM file path)",
     tlsClientCrlTips:
-      "Revocation list(s) checked during mTLS verification on both OpenSSL and rustls builds. Needs Client CA.",
+      "Revocation list(s) checked during mTLS verification on both OpenSSL and rustls builds. Needs Client CA. Hot-reloads in place (including on-disk file updates).",
     tlsSettingsRustlsTips:
       "Not supported by this rustls build: TLS is fixed to 1.2/1.3 with rustls default cipher suites. Remove the value or use an openssl build.",
     tcpFastOpen: "Tcp Fast Open",
@@ -818,7 +818,7 @@ export default {
     tlsClientCaPlaceholder:
       "Input the CA that clients' certificates are verified against (PEM, base64 or a PEM file path)",
     tlsClientCaTips:
-      "Ask every client for a certificate during stream TLS handshake (mutual TLS). Needs Terminate TLS enabled.",
+      "Ask every client for a certificate during stream TLS handshake (mutual TLS). Needs Terminate TLS enabled. Hot-reloads in place (including on-disk file updates).",
     tlsClientAuth: "Client Certificate",
     tlsClientAuthTips:
       "Require (the default with a client CA) ends the handshake of a client without a certificate; optional lets it in. Invalid certificates are refused in both.",
@@ -826,7 +826,7 @@ export default {
     tlsClientCrlPlaceholder:
       "Input X.509 CRL(s) to reject revoked client certificates (PEM, base64 or a PEM file path)",
     tlsClientCrlTips:
-      "Revocation list(s) checked during stream mTLS verification on both OpenSSL and rustls builds. Needs Client CA.",
+      "Revocation list(s) checked during stream mTLS verification on both OpenSSL and rustls builds. Needs Client CA. Hot-reloads in place (including on-disk file updates).",
     connectTimeout: "Connect Timeout",
     connectTimeoutPlaceholder:
       "Override upstream TCP connect timeout (e.g. 5s)",
@@ -1100,6 +1100,7 @@ export default {
     empty: "No certificate configured yet",
     sectionBasic: "Basic",
     sectionPem: "PEM material",
+    sectionClientTls: "Client TLS (mTLS)",
     name: "Name",
     namePlaceholder: "Input the name of certificate",
     certificate: "Certificate",
@@ -1154,6 +1155,21 @@ export default {
       "Ask the OCSP responder the certificate names and send its answer along with the certificate, so clients do not have to ask the CA. Needs the issuer's certificate in the chain. Off by default.",
     dnsProviderTips:
       "Unset works the same as Manual: the TXT record is only logged and has to be added by hand.",
+    tlsClientCa: "Client CA",
+    tlsClientCaPlaceholder:
+      "Input the CA that clients' certificates are verified against for this certificate's SNI (PEM, base64 or a PEM file path)",
+    tlsClientCaTips:
+      "Overrides the listener's Client CA for this certificate's domains (OpenSSL only). On-disk file updates reload automatically without restarting.",
+    tlsClientAuth: "Client Certificate",
+    tlsClientAuthTips:
+      "Unset inherits the listener's client auth policy. require demands a client certificate; optional verifies if presented; none disables client certificate verification on an mTLS listener. ACME acme-tls/1 handshakes automatically skip client verification, and dual ECDSA/RSA certificates sharing a domain must use identical policies.",
+    tlsClientCrl: "Client Certificate CRL",
+    tlsClientCrlPlaceholder:
+      "Input X.509 CRL(s) to reject revoked client certificates (PEM, base64 or a PEM file path)",
+    tlsClientCrlTips:
+      "Revocation list(s) checked during mTLS verification for this certificate (requires Client CA on this entry). On-disk file updates reload automatically.",
+    tlsClientRustlsTips:
+      "Per-certificate mTLS settings require an openssl build and are rejected under tls-rustls. Clear this value or configure listener-level client auth on the server or stream.",
     remark: "Remark",
     issuer: "Issuer",
     validFrom: "Valid From",

@@ -49,3 +49,54 @@ pub trait ServerLocationsProvider: Send + Sync {
     fn get(&self, name: &str) -> Option<Arc<ServerLocationRoute>>;
 }
 pub type ServerLocations = AHashMap<String, Arc<ServerLocationRoute>>;
+
+pub(crate) struct ListenerTlsEntry {
+    pub auth: pingap_certificate::ListenerClientAuth,
+    pub files_hash: parking_lot::Mutex<Option<u64>>,
+}
+
+impl ListenerTlsEntry {
+    pub fn new(
+        auth: pingap_certificate::ListenerClientAuth,
+        initial_hash: Option<u64>,
+    ) -> Self {
+        Self {
+            auth,
+            files_hash: parking_lot::Mutex::new(initial_hash),
+        }
+    }
+
+    pub fn store_policy(
+        &self,
+        policy: pingap_certificate::ClientAuthPolicy,
+        new_hash: Option<u64>,
+    ) {
+        *self.files_hash.lock() = new_hash;
+        self.auth.store(policy);
+    }
+
+    pub fn reload_if_hash_changed(
+        &self,
+        owner: &str,
+        client_ca: Option<&str>,
+        client_auth_optional: bool,
+        client_crl: Option<&str>,
+        new_hash: Option<u64>,
+    ) -> std::result::Result<bool, String> {
+        let unchanged = *self.files_hash.lock() == new_hash;
+        if unchanged {
+            return Ok(false);
+        }
+        let policy = pingap_certificate::ClientAuthPolicy::from_listener(
+            owner,
+            client_ca,
+            client_auth_optional,
+            client_crl,
+        )
+        .map_err(|e| format!("{owner} TLS client auth reload fail: {e}"))?;
+        // Only update the cached hash once compilation succeeds so transient
+        // partial writes to CA/CRL files retry on the next tick.
+        self.store_policy(policy, new_hash);
+        Ok(true)
+    }
+}

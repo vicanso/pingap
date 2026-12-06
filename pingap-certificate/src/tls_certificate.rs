@@ -14,6 +14,7 @@
 
 use super::LoadedCertificate;
 use super::chain::get_lets_encrypt_chain_certificate;
+use super::client_auth::ClientAuthPolicy;
 use super::ocsp::Stapling;
 use super::self_signed::{
     SelfSignedCertificate, add_self_signed_certificate,
@@ -55,6 +56,9 @@ pub struct TlsCertificate {
     // What to ask the OCSP responder of the certificate, where its
     // handshakes are to carry the answer (`ocsp_stapling`)
     pub ocsp: Option<Arc<Stapling>>,
+    /// Per-certificate client TLS authentication override, if configured.
+    /// `None` inherits the listener's client auth policy.
+    pub client_auth: Option<ClientAuthPolicy>,
 }
 
 impl TryFrom<&CertificateConf> for TlsCertificate {
@@ -119,10 +123,13 @@ impl TryFrom<&CertificateConf> for TlsCertificate {
         } else {
             None
         };
+        let client_auth =
+            ClientAuthPolicy::from_certificate_conf("certificate", value)?;
         Ok(TlsCertificate {
             hash_key,
             chain_certificates,
             ocsp,
+            client_auth,
             domains: info.domains.clone(),
             certificate: Some(Arc::new(certificate)),
             info: Some(info),
@@ -248,6 +255,12 @@ fn new_certificate_with_ca(
 }
 
 impl TlsCertificate {
+    /// Returns the per-certificate client authentication override ID (`None` if
+    /// unset/inheriting listener, `Some(0)` for `"none"`, or `Some(id)`).
+    pub fn client_auth_override_id(&self) -> Option<u128> {
+        self.client_auth.as_ref().map(ClientAuthPolicy::policy_id)
+    }
+
     /// Whether what this serves has an RSA key. A domain can have one
     /// certificate of that kind and one of the other.
     ///

@@ -42,7 +42,8 @@ use pingap_cache::new_storage_clear_service;
 use pingap_certificate::{
     install_default_crypto_provider, new_certificate_validity_service,
     new_ocsp_stapling_service, new_self_signed_certificate_validity_service,
-    validate_certificates_tls_for_backend, validate_servers_tls_for_backend,
+    validate_certificates_tls_for_backend,
+    validate_dual_certificate_client_auth, validate_servers_tls_for_backend,
     validate_streams_tls_for_backend,
 };
 use pingap_config::PingapConfig;
@@ -1212,6 +1213,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     validate_servers_tls_for_backend(&config.servers)?;
     validate_streams_tls_for_backend(&config.streams)?;
     validate_certificates_tls_for_backend(&config.certificates)?;
+    validate_dual_certificate_client_auth(&config.certificates)?;
     plugin::validate_plugin_references(&config)?;
     // Install aws-lc-rs before ACME / any other rustls user can race to install
     // a different CryptoProvider. No-op for the OpenSSL backend.

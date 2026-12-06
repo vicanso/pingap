@@ -12,11 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::CertificateProvider;
-use super::DynamicCertificates;
+#[cfg(feature = "openssl")]
+use super::client_auth::ClientAuthMode;
+use super::client_auth::{ClientAuthPolicy, ListenerClientAuth};
 use super::{
-    Error, LOG_TARGET, LoadedCertificate, TlsCertificate, certificate_key,
-    split_certificate_key, unused_certificate_key,
+    CertificateProvider, DynamicCertificates, Error, LOG_TARGET,
+    LoadedCertificate, TlsCertificate, certificate_key, split_certificate_key,
+    unused_certificate_key,
 };
 use ahash::AHashMap;
 use async_trait::async_trait;
@@ -25,7 +27,10 @@ use pingap_config::Hashable;
 use pingap_core::{TlsClientCert, TlsHandshakeInfo};
 use pingora::listeners::tls::TlsSettings;
 #[cfg(feature = "openssl")]
-use pingora::tls::ssl::{NameType, Ssl, SslContextBuilder, SslRef, SslVersion};
+use pingora::tls::ssl::{
+    ClientHelloResponse, NameType, Ssl, SslAcceptor, SslContext,
+    SslContextBuilder, SslMethod, SslRef, SslVerifyMode, SslVersion,
+};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
@@ -109,6 +114,8 @@ fn select_alpn_protocol<'a>(
             .and_then(get_acme_alpn_cert)
             .is_some()
     {
+        ssl.set_verify(SslVerifyMode::NONE);
+        set_applied_policy(ssl, 0, false);
         return Ok(proto);
     }
     if !enabled_h2 {
@@ -308,23 +315,40 @@ pub struct TlsSettingParams {
     pub client_auth_optional: bool,
 }
 
-fn client_ca_error(server: &str, message: impl fmt::Display) -> Error {
-    Error::Invalid {
-        category: "tls_client_ca".to_string(),
-        message: format!("server {server}: {message}"),
+fn format_owner_error(owner: &str, message: impl fmt::Display) -> String {
+    if owner.starts_with("certificate ") || owner.starts_with("server ") {
+        format!("{owner}: {message}")
+    } else {
+        format!("server {owner}: {message}")
     }
 }
 
-fn client_crl_error(server: &str, message: impl fmt::Display) -> Error {
+pub(crate) fn client_ca_error(
+    server: &str,
+    message: impl fmt::Display,
+) -> Error {
+    Error::Invalid {
+        category: "tls_client_ca".to_string(),
+        message: format_owner_error(server, message),
+    }
+}
+
+pub(crate) fn client_crl_error(
+    server: &str,
+    message: impl fmt::Display,
+) -> Error {
     Error::Invalid {
         category: "tls_client_crl".to_string(),
-        message: format!("server {server}: {message}"),
+        message: format_owner_error(server, message),
     }
 }
 
 /// The certificates of `tls_client_ca` as PEM blocks; an error when
 /// there is none in it.
-fn client_ca_pems(server: &str, value: &str) -> Result<Vec<Vec<u8>>> {
+pub(crate) fn client_ca_pems(
+    server: &str,
+    value: &str,
+) -> Result<Vec<Vec<u8>>> {
     let pems = pingap_util::convert_pem(value)
         .map_err(|e| client_ca_error(server, e))?;
     if pems.is_empty() {
@@ -335,7 +359,7 @@ fn client_ca_pems(server: &str, value: &str) -> Result<Vec<Vec<u8>>> {
 
 /// Parses `tls_client_crl` (inline PEM, file path, or base64-encoded PEM)
 /// into individual `X509 CRL` PEM blocks. Rejects empty input or non-CRL PEMs.
-fn load_crl_pems(server: &str, value: &str) -> Result<Vec<Vec<u8>>> {
+pub(crate) fn load_crl_pems(server: &str, value: &str) -> Result<Vec<Vec<u8>>> {
     let pems = pingap_util::convert_pem(value)
         .map_err(|e| client_crl_error(server, e))?;
     if pems.is_empty() {
@@ -407,7 +431,7 @@ impl Drop for TempCrlFile {
 }
 
 #[cfg(feature = "openssl")]
-fn add_client_crls_to_store(
+pub(crate) fn add_client_crls_to_store(
     server: &str,
     store: &mut pingora::tls::x509::store::X509StoreBuilder,
     client_crl: &str,
@@ -440,7 +464,7 @@ fn add_client_crls_to_store(
 }
 
 #[cfg(feature = "tls-rustls")]
-fn collect_client_crls(
+pub(crate) fn collect_client_crls(
     server: &str,
     client_crl: &str,
 ) -> Result<Vec<rustls_pki_types::CertificateRevocationListDer<'static>>> {
@@ -500,16 +524,21 @@ fn tls_client_cert(
 fn tls_handshake_info(
     server_name: Option<&str>,
     client_cert: Option<Arc<TlsClientCert>>,
+    client_auth_policy_id: u128,
 ) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
     let server_name = server_name
         .filter(|name| !name.is_empty())
         .map(Arc::<str>::from);
-    if server_name.is_none() && client_cert.is_none() {
+    if server_name.is_none()
+        && client_cert.is_none()
+        && client_auth_policy_id == 0
+    {
         return None;
     }
     Some(Arc::new(TlsHandshakeInfo {
         server_name,
         client_cert,
+        client_auth_policy_id,
     }))
 }
 
@@ -666,6 +695,343 @@ fn convert_tls_version(version: Option<&str>) -> Result<Option<SslVersion>> {
     Ok(Some(ssl_version))
 }
 
+#[cfg(feature = "openssl")]
+#[derive(Clone, Copy)]
+struct AppliedPolicy {
+    policy_id: u128,
+    is_require: bool,
+}
+
+#[cfg(feature = "openssl")]
+type SetAppliedPolicyFn = Box<dyn Fn(&mut SslRef, AppliedPolicy) + Send + Sync>;
+
+#[cfg(feature = "openssl")]
+type GetAppliedPolicyFn =
+    Box<dyn Fn(&SslRef) -> Option<AppliedPolicy> + Send + Sync>;
+
+#[cfg(feature = "openssl")]
+struct AppliedPolicyData {
+    set: SetAppliedPolicyFn,
+    get: GetAppliedPolicyFn,
+}
+
+#[cfg(feature = "openssl")]
+static APPLIED_POLICY: std::sync::LazyLock<Option<AppliedPolicyData>> =
+    std::sync::LazyLock::new(|| {
+        let index = Ssl::new_ex_index::<AppliedPolicy>().ok()?;
+        Some(AppliedPolicyData {
+            set: Box::new(move |ssl, applied| ssl.set_ex_data(index, applied)),
+            get: Box::new(move |ssl| ssl.ex_data(index).copied()),
+        })
+    });
+
+#[cfg(feature = "openssl")]
+fn set_applied_policy(ssl: &mut SslRef, policy_id: u128, is_require: bool) {
+    if let Some(data) = APPLIED_POLICY.as_ref() {
+        (data.set)(
+            ssl,
+            AppliedPolicy {
+                policy_id,
+                is_require,
+            },
+        );
+    }
+}
+
+#[cfg(feature = "openssl")]
+fn get_applied_policy(ssl: &SslRef) -> (u128, bool) {
+    APPLIED_POLICY
+        .as_ref()
+        .and_then(|data| (data.get)(ssl))
+        .map_or((0, false), |p| (p.policy_id, p.is_require))
+}
+
+#[cfg(feature = "openssl")]
+struct BaseTlsConfig {
+    server_name: String,
+    enabled_h2: bool,
+    cipher_list: Option<String>,
+    cipher_suites: Option<String>,
+    min_version: Option<SslVersion>,
+    max_version: Option<SslVersion>,
+}
+
+#[cfg(feature = "openssl")]
+fn apply_base_tls_settings(
+    builder: &mut SslContextBuilder,
+    base: &BaseTlsConfig,
+) -> Result<()> {
+    let name = base.server_name.as_str();
+    let invalid = |what: &str, e: &dyn std::fmt::Display| Error::Invalid {
+        category: "new_tls_settings".to_string(),
+        message: format!("server {name}: {what} fail: {e}"),
+    };
+    let enabled_h2 = base.enabled_h2;
+    builder.set_alpn_select_callback(move |ssl, alpn_in| {
+        select_alpn_protocol(ssl, alpn_in, enabled_h2)
+    });
+    if let Some(cipher_list) = &base.cipher_list {
+        builder
+            .set_cipher_list(cipher_list)
+            .map_err(|e| invalid("set cipher list", &e))?;
+    }
+    if let Some(cipher_suites) = &base.cipher_suites {
+        builder
+            .set_ciphersuites(cipher_suites)
+            .map_err(|e| invalid("set cipher suites", &e))?;
+    }
+    if let Some(version) = base.min_version {
+        builder
+            .set_min_proto_version(Some(version))
+            .map_err(|e| invalid("set tls min proto version", &e))?;
+        if version == SslVersion::TLS1_1 {
+            builder.set_security_level(0);
+            builder.clear_options(pingora::tls::ssl::SslOptions::NO_TLSV1_1);
+        }
+    }
+    builder
+        .set_max_proto_version(base.max_version)
+        .map_err(|e| invalid("set tls max proto version", &e))?;
+    set_status_callback(builder)
+        .map_err(|e| invalid("set status callback", &e))?;
+    Ok(())
+}
+
+#[cfg(feature = "openssl")]
+const MAX_POLICY_CONTEXTS: usize = 64;
+
+#[cfg(feature = "openssl")]
+struct PolicyContextCache {
+    base: BaseTlsConfig,
+    contexts: parking_lot::Mutex<AHashMap<u128, SslContext>>,
+}
+
+#[cfg(feature = "openssl")]
+impl PolicyContextCache {
+    fn new(base: BaseTlsConfig) -> Self {
+        Self {
+            base,
+            contexts: parking_lot::Mutex::new(AHashMap::new()),
+        }
+    }
+
+    fn build_context(&self, policy: &ClientAuthPolicy) -> Result<SslContext> {
+        let name = self.base.server_name.as_str();
+        let invalid = |what: &str, e: &dyn std::fmt::Display| Error::Invalid {
+            category: "new_tls_settings".to_string(),
+            message: format!("server {name}: {what} fail: {e}"),
+        };
+        let mut acceptor =
+            SslAcceptor::mozilla_intermediate_v5(SslMethod::tls())
+                .map_err(|e| invalid("new tls settings", &e))?;
+        apply_base_tls_settings(&mut acceptor, &self.base)?;
+        let sid_ctx: &[u8] = match policy {
+            ClientAuthPolicy::Disabled => b"pingap:none",
+            ClientAuthPolicy::Verify(auth) => &auth.session_id_context,
+        };
+        acceptor
+            .set_session_id_context(sid_ctx)
+            .map_err(|e| client_ca_error(name, e))?;
+        Ok(acceptor.build().into_context())
+    }
+
+    fn get_or_try_build(
+        &self,
+        policy: &ClientAuthPolicy,
+    ) -> Result<SslContext> {
+        let key = policy.policy_id();
+        if let Some(existing) = self.contexts.lock().get(&key) {
+            return Ok(existing.clone());
+        }
+        let ctx = self.build_context(policy)?;
+        let mut cache = self.contexts.lock();
+        if cache.len() >= MAX_POLICY_CONTEXTS && !cache.contains_key(&key) {
+            cache.clear();
+        }
+        cache.insert(key, ctx.clone());
+        Ok(ctx)
+    }
+}
+
+#[cfg(feature = "openssl")]
+fn apply_ssl_verify_policy(
+    ssl: &mut SslRef,
+    policy: &ClientAuthPolicy,
+) -> std::result::Result<(), pingora::tls::error::ErrorStack> {
+    match policy {
+        ClientAuthPolicy::Disabled => {
+            ssl.set_verify(SslVerifyMode::NONE);
+            set_applied_policy(ssl, 0, false);
+        },
+        ClientAuthPolicy::Verify(auth) => {
+            pingora::tls::ext::ssl_set_verify_cert_store(ssl, &auth.store)?;
+            for ca in &auth.ca_certs {
+                ssl.add_client_ca(ca)?;
+            }
+            ssl.set_verify(auth.verify_mode);
+            set_applied_policy(
+                ssl,
+                auth.policy_id,
+                auth.mode == ClientAuthMode::Require,
+            );
+        },
+    }
+    Ok(())
+}
+
+#[cfg(feature = "openssl")]
+fn parse_sni_extension(ext: &[u8]) -> Option<&str> {
+    let list_len =
+        usize::from(u16::from_be_bytes([*ext.first()?, *ext.get(1)?]));
+    let mut rest = ext.get(2..2_usize.checked_add(list_len)?)?;
+    while let [name_type, len_hi, len_lo, tail @ ..] = rest {
+        let name_len = usize::from(u16::from_be_bytes([*len_hi, *len_lo]));
+        let name = tail.get(..name_len)?;
+        if *name_type == 0 {
+            return std::str::from_utf8(name).ok();
+        }
+        rest = tail.get(name_len..)?;
+    }
+    None
+}
+
+#[cfg(feature = "openssl")]
+fn client_hello_sni(ssl: &SslRef) -> Option<&str> {
+    const TLSEXT_TYPE_SERVER_NAME: std::ffi::c_uint = 0;
+    let mut ext_ptr: *const std::ffi::c_uchar = std::ptr::null();
+    let mut ext_len: usize = 0;
+    let raw_ssl = std::ptr::from_ref(ssl)
+        .cast::<pingora::tls::ssl_sys::SSL>()
+        .cast_mut();
+    // SAFETY: `SslRef` is a `foreign_types::ForeignTypeRef` whose address is
+    // the live `SSL *` passed by OpenSSL into `client_hello_callback`. When
+    // `SSL_client_hello_get0_ext` returns 1 with non-null/non-zero bounds, the
+    // slice stays valid in OpenSSL's ClientHello buffer for the borrow of `ssl`.
+    let ext = unsafe {
+        if pingora::tls::ssl_sys::SSL_client_hello_get0_ext(
+            raw_ssl,
+            TLSEXT_TYPE_SERVER_NAME,
+            &mut ext_ptr,
+            &mut ext_len,
+        ) != 1
+            || ext_ptr.is_null()
+            || ext_len == 0
+        {
+            return None;
+        }
+        std::slice::from_raw_parts(ext_ptr, ext_len)
+    };
+    parse_sni_extension(ext)
+}
+
+#[cfg(feature = "openssl")]
+fn apply_sni_client_auth(
+    provider: &dyn CertificateProvider,
+    listener_auth: &ListenerClientAuth,
+    cache: &PolicyContextCache,
+    ssl: &mut SslRef,
+) -> bool {
+    let policy = {
+        let sni = client_hello_sni(ssl);
+        let listener_policy = listener_auth.load();
+        crate::resolve_host_client_auth(provider, &listener_policy, sni)
+    };
+    let policy_ctx = match cache.get_or_try_build(&policy) {
+        Ok(ctx) => ctx,
+        Err(err) => {
+            error!(target: LOG_TARGET, error = %err, "build SNI policy context fail");
+            return false;
+        },
+    };
+    let had_cert = ssl.certificate().is_some();
+    if let Err(err) = ssl.set_ssl_context(&policy_ctx) {
+        error!(target: LOG_TARGET, error = %err, "switch SNI SSL context fail");
+        return false;
+    }
+    if let Err(err) = apply_ssl_verify_policy(ssl, &policy) {
+        error!(target: LOG_TARGET, error = %err, "apply SNI client auth policy fail");
+        return false;
+    }
+    if had_cert {
+        apply_selected_certificates(provider, ssl);
+    } else {
+        // `SSL_set_SSL_CTX` resets `ssl->cert`, clearing Pingora's
+        // `raw_cert_block` suspension hook installed by `start_accept`.
+        pingora::tls::ext::suspend_when_need_ssl_cert(ssl);
+    }
+    true
+}
+
+fn select_provider_certificates(
+    provider: &dyn CertificateProvider,
+    sni: &str,
+) -> [Option<Arc<LoadedCertificate>>; 2] {
+    let lower;
+    let sni = if sni.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        lower = sni.to_ascii_lowercase();
+        lower.as_str()
+    } else {
+        sni
+    };
+    let pair = provider.get_pair(sni);
+    if pair.is_empty() {
+        error!(target: LOG_TARGET, sni, "no match certificate");
+    }
+    [pair.other, pair.rsa].map(|d| {
+        let d = d?;
+        if d.is_ca {
+            return match d.get_self_signed_certificate(sni) {
+                Ok(cert) => Some(cert.certificate.clone()),
+                Err(err) => {
+                    error!(target: LOG_TARGET, error = %err, "get self signed cert fail");
+                    None
+                },
+            };
+        }
+        d.certificate.clone()
+    })
+}
+
+#[cfg(feature = "openssl")]
+fn apply_selected_certificates(
+    provider: &dyn CertificateProvider,
+    ssl: &mut SslRef,
+) {
+    let sni = ssl
+        .servername(NameType::HOST_NAME)
+        .unwrap_or(DEFAULT_SERVER_NAME);
+    if ssl.selected_alpn_protocol() == Some(ACME_TLS_ALPN_PROTOCOL)
+        && let Some(challenge_cert) = get_acme_alpn_cert(sni)
+    {
+        debug!(
+            target: LOG_TARGET,
+            server_name = sni,
+            "serving ACME TLS-ALPN-01 challenge certificate"
+        );
+        ssl.set_verify(SslVerifyMode::NONE);
+        set_applied_policy(ssl, 0, false);
+        challenge_cert.apply(ssl);
+        return;
+    }
+    debug!(
+        target: LOG_TARGET,
+        ssl = format!("{ssl:?}"),
+        server_name = sni
+    );
+    // Both of them where the name has two: OpenSSL keeps one
+    // certificate for each kind of key, each with its own chain, and
+    // signs with the one the client can verify.
+    let certificates = select_provider_certificates(provider, sni);
+    for certificate in certificates.iter().flatten() {
+        certificate.apply(ssl);
+    }
+    // For the status callback, which comes when OpenSSL has settled
+    // on one of them and the client asks for its OCSP answer.
+    if let Some(data) = APPLIED.as_ref() {
+        (data.set)(ssl, certificates);
+    }
+}
+
 /// Serves certificates to pingora's listener: exact, wildcard and default
 /// SNI matches come from the provider, CA entries issue certificates on the
 /// fly. The selection is shared by both TLS backends; only the hand-over
@@ -673,6 +1039,7 @@ fn convert_tls_version(version: Option<&str>) -> Result<Option<SslVersion>> {
 #[derive(Clone)]
 pub struct GlobalCertificate {
     provider: Arc<dyn CertificateProvider>,
+    listener_auth: Option<ListenerClientAuth>,
 }
 
 impl fmt::Debug for GlobalCertificate {
@@ -683,45 +1050,37 @@ impl fmt::Debug for GlobalCertificate {
 
 impl GlobalCertificate {
     pub fn new(provider: Arc<dyn CertificateProvider>) -> Self {
-        Self { provider }
+        Self {
+            provider,
+            listener_auth: None,
+        }
     }
 
-    /// Picks the certificates to present for `sni`: one, or where the
-    /// name has one for each kind of key, the two of them - first the one
-    /// that is not RSA, then the RSA one.
-    fn select(&self, sni: &str) -> [Option<Arc<LoadedCertificate>>; 2] {
-        // Certificate selection process:
-        // 1. Try exact domain match (example.com)
-        // 2. Try wildcard domain match (*.example.com)
-        // 3. Fall back to default certificate (DEFAULT_SERVER_NAME)
-        // 4. Handle special case for CA certificates (self-signed)
-        // In lower case, as the store has it: OpenSSL hands the name over
-        // as the client wrote it, and a CA entry would issue - and keep -
-        // a certificate for every way of writing one name.
-        let lower;
-        let sni = if sni.bytes().any(|byte| byte.is_ascii_uppercase()) {
-            lower = sni.to_ascii_lowercase();
-            lower.as_str()
-        } else {
-            sni
-        };
-        let pair = self.provider.get_pair(sni);
-        if pair.is_empty() {
-            error!(target: LOG_TARGET, sni, "no match certificate");
+    /// Attaches a live [`ListenerClientAuth`] updated when server/stream
+    /// `tls_client_*` config or CA/CRL files reload.
+    #[must_use]
+    pub fn with_listener_auth(mut self, auth: ListenerClientAuth) -> Self {
+        self.listener_auth = Some(auth);
+        self
+    }
+
+    fn resolve_listener_auth(
+        &self,
+        params: &TlsSettingParams,
+    ) -> Result<ListenerClientAuth> {
+        let initial = ClientAuthPolicy::from_listener(
+            &params.server_name,
+            params.client_ca.as_deref(),
+            params.client_auth_optional,
+            params.client_crl.as_deref(),
+        )?;
+        match &self.listener_auth {
+            Some(existing) => {
+                existing.store(initial);
+                Ok(existing.clone())
+            },
+            None => Ok(ListenerClientAuth::new(initial)),
         }
-        [pair.other, pair.rsa].map(|d| {
-            let d = d?;
-            if d.is_ca {
-                return match d.get_self_signed_certificate(sni) {
-                    Ok(cert) => Some(cert.certificate.clone()),
-                    Err(err) => {
-                        error!(target: LOG_TARGET, error = %err, "get self signed cert fail");
-                        None
-                    },
-                };
-            }
-            d.certificate.clone()
-        })
     }
 }
 
@@ -740,102 +1099,51 @@ impl GlobalCertificate {
             category: "new_tls_settings".to_string(),
             message: format!("server {name}: {what} fail: {e}"),
         };
-        let mut tls_settings =
-            TlsSettings::with_callbacks(Box::new(self.clone()))
-                .map_err(|e| invalid("new tls settings", &e))?;
-        let enabled_h2 = params.enabled_h2;
-        tls_settings.set_alpn_select_callback(move |ssl, alpn_in| {
-            select_alpn_protocol(ssl, alpn_in, enabled_h2)
-        });
-        if let Some(cipher_list) = &params.cipher_list {
-            tls_settings
-                .set_cipher_list(cipher_list)
-                .map_err(|e| invalid("set cipher list", &e))?;
-        }
-        if let Some(cipher_suites) = &params.cipher_suites {
-            tls_settings
-                .set_ciphersuites(cipher_suites)
-                .map_err(|e| invalid("set cipher suites", &e))?;
-        }
-        if let Some(version) =
-            convert_tls_version(params.tls_min_version.as_deref())?
-        {
-            tls_settings
-                .set_min_proto_version(Some(version))
-                .map_err(|e| invalid("set tls min proto version", &e))?;
-            if version == pingora::tls::ssl::SslVersion::TLS1_1 {
-                tls_settings.set_security_level(0);
-                tls_settings
-                    .clear_options(pingora::tls::ssl::SslOptions::NO_TLSV1_1);
-            }
-        }
+        let listener_auth = self.resolve_listener_auth(params)?;
+        let mut cb_cert = self.clone();
+        cb_cert.listener_auth = Some(listener_auth.clone());
+        let mut tls_settings = TlsSettings::with_callbacks(Box::new(cb_cert))
+            .map_err(|e| invalid("new tls settings", &e))?;
+
+        let min_version =
+            convert_tls_version(params.tls_min_version.as_deref())?;
+        let max_version =
+            convert_tls_version(params.tls_max_version.as_deref())?;
+        let base = BaseTlsConfig {
+            server_name: params.server_name.clone(),
+            enabled_h2: params.enabled_h2,
+            cipher_list: params.cipher_list.clone(),
+            cipher_suites: params.cipher_suites.clone(),
+            min_version,
+            max_version,
+        };
+        apply_base_tls_settings(&mut tls_settings, &base)?;
         tls_settings
-            .set_max_proto_version(convert_tls_version(
-                params.tls_max_version.as_deref(),
-            )?)
-            .map_err(|e| invalid("set tls max proto version", &e))?;
+            .set_session_id_context(b"pingap:init")
+            .map_err(|e| client_ca_error(name, e))?;
 
-        let client_crl = params
-            .client_crl
-            .as_deref()
-            .map(str::trim)
-            .filter(|v| !v.is_empty());
-        let has_client_ca = params
-            .client_ca
-            .as_deref()
-            .is_some_and(|v| !v.trim().is_empty());
-        if client_crl.is_some() && !has_client_ca {
-            return Err(client_crl_error(
-                name,
-                "tls_client_crl needs tls_client_ca",
-            ));
-        }
+        let cache = Arc::new(PolicyContextCache::new(base));
+        // Eagerly build the initial policy context so any OpenSSL error is
+        // surfaced at startup/config check rather than on the first client.
+        let _ = cache.get_or_try_build(&listener_auth.load())?;
 
-        if let Some(client_ca) = &params.client_ca {
-            use pingora::tls::ssl::SslVerifyMode;
-            use pingora::tls::x509::X509;
-            use pingora::tls::x509::store::X509StoreBuilder;
-            let invalid = |e: &dyn fmt::Display| client_ca_error(name, e);
-            let mut store = X509StoreBuilder::new().map_err(|e| invalid(&e))?;
-            let mut count = 0;
-            for pem in client_ca_pems(name, client_ca)? {
-                for cert in
-                    X509::stack_from_pem(&pem).map_err(|e| invalid(&e))?
-                {
-                    // The names of the CA are sent to the client, which
-                    // picks the certificate to show by them.
-                    tls_settings
-                        .add_client_ca(&cert)
-                        .map_err(|e| invalid(&e))?;
-                    store.add_cert(cert).map_err(|e| invalid(&e))?;
-                    count += 1;
-                }
+        let cb_provider = self.provider.clone();
+        let cb_listener_auth = listener_auth;
+        let cb_cache = cache;
+        // Run before OpenSSL's PSK extension check (`tls_parse_ctos_psk`) so
+        // `SSL_set_SSL_CTX` updates `sid_ctx` before TLS 1.3 ticket lookup.
+        tls_settings.set_client_hello_callback(move |ssl, _alert| {
+            if apply_sni_client_auth(
+                cb_provider.as_ref(),
+                &cb_listener_auth,
+                &cb_cache,
+                ssl,
+            ) {
+                Ok(ClientHelloResponse::SUCCESS)
+            } else {
+                Err(pingora::tls::error::ErrorStack::get())
             }
-            if count == 0 {
-                return Err(client_ca_error(name, "no certificate found"));
-            }
-            if let Some(client_crl) = client_crl {
-                add_client_crls_to_store(name, &mut store, client_crl)?;
-            }
-            tls_settings
-                .set_verify_cert_store(store.build())
-                .map_err(|e| invalid(&e))?;
-            let mut mode = SslVerifyMode::PEER;
-            if !params.client_auth_optional {
-                mode |= SslVerifyMode::FAIL_IF_NO_PEER_CERT;
-            }
-            tls_settings.set_verify(mode);
-            // A session that is resumed is one whose client was verified
-            // under this context. Without a context OpenSSL refuses to
-            // resume a session of a server that verifies its clients, and
-            // the second connection of every client failed.
-            tls_settings
-                .set_session_id_context(b"pingap")
-                .map_err(|e| invalid(&e))?;
-        }
-
-        set_status_callback(&mut tls_settings)
-            .map_err(|e| invalid("set status callback", &e))?;
+        });
 
         if let Some(min_version) = tls_settings.min_proto_version() {
             info!(
@@ -865,71 +1173,19 @@ impl GlobalCertificate {
         params: &TlsSettingParams,
     ) -> Result<TlsSettings> {
         let name = params.server_name.clone();
-        // No certificate files: the resolver below supplies every certificate.
-        // The callbacks record the SNI (and the client's certificate when
-        // `client_ca` is set) once the handshake finishes.
-        let mut tls_settings = TlsSettings::with_callbacks(Box::new(
-            self.clone(),
-        ))
-        .map_err(|e| Error::Invalid {
+        crate::install_default_crypto_provider();
+        let listener_auth = self.resolve_listener_auth(params)?;
+        let mut cb_cert = self.clone();
+        cb_cert.listener_auth = Some(listener_auth.clone());
+        let mut tls_settings = TlsSettings::with_callbacks(Box::new(cb_cert))
+            .map_err(|e| Error::Invalid {
             category: "new_tls_settings".to_string(),
             message: e.to_string(),
         })?;
         tls_settings.set_cert_resolver(Arc::new(self.clone()));
-        let client_crl = params
-            .client_crl
-            .as_deref()
-            .map(str::trim)
-            .filter(|v| !v.is_empty());
-        let has_client_ca = params
-            .client_ca
-            .as_deref()
-            .is_some_and(|v| !v.trim().is_empty());
-        if client_crl.is_some() && !has_client_ca {
-            return Err(client_crl_error(
-                &name,
-                "tls_client_crl needs tls_client_ca",
-            ));
-        }
-
-        if let Some(client_ca) = &params.client_ca {
-            use pingora::tls::{CertificateDer, WebPkiClientVerifier};
-            use rustls_pki_types::pem::PemObject;
-            let invalid = |e: &dyn fmt::Display| client_ca_error(&name, e);
-            let mut roots = rustls::RootCertStore::empty();
-            for pem in client_ca_pems(&name, client_ca)? {
-                for cert in CertificateDer::pem_slice_iter(&pem) {
-                    roots
-                        .add(cert.map_err(|e| invalid(&e))?)
-                        .map_err(|e| invalid(&e))?;
-                }
-            }
-            if roots.is_empty() {
-                return Err(client_ca_error(&name, "no certificate found"));
-            }
-            // The verifier takes the provider of the process, and there
-            // has to be one by now: without it making the verifier does
-            // not fail, it panics.
-            crate::install_default_crypto_provider();
-            let mut builder = WebPkiClientVerifier::builder(Arc::new(roots));
-            if let Some(client_crl) = client_crl {
-                let crls = collect_client_crls(&name, client_crl)?;
-                builder =
-                    builder.with_crls(crls).only_check_end_entity_revocation();
-            }
-            let builder = if params.client_auth_optional {
-                builder.allow_unauthenticated()
-            } else {
-                builder
-            };
-            let verifier = builder.build().map_err(|e| match e {
-                rustls::server::VerifierBuilderError::InvalidCrl(_) => {
-                    client_crl_error(&name, e)
-                },
-                other => invalid(&other),
-            })?;
-            tls_settings.set_client_cert_verifier(verifier);
-        }
+        tls_settings.set_client_cert_verifier(Arc::new(
+            super::client_auth::DynamicRustlsClientVerifier::new(listener_auth),
+        ));
         if params.enabled_h2 {
             tls_settings.enable_h2();
         }
@@ -958,37 +1214,7 @@ impl GlobalCertificate {
 #[async_trait]
 impl pingora::listeners::TlsAccept for GlobalCertificate {
     async fn certificate_callback(&self, ssl: &mut SslRef) {
-        let sni = ssl
-            .servername(NameType::HOST_NAME)
-            .unwrap_or(DEFAULT_SERVER_NAME);
-        if ssl.selected_alpn_protocol() == Some(ACME_TLS_ALPN_PROTOCOL)
-            && let Some(challenge_cert) = get_acme_alpn_cert(sni)
-        {
-            debug!(
-                target: LOG_TARGET,
-                server_name = sni,
-                "serving ACME TLS-ALPN-01 challenge certificate"
-            );
-            challenge_cert.apply(ssl);
-            return;
-        }
-        debug!(
-            target: LOG_TARGET,
-            ssl = format!("{ssl:?}"),
-            server_name = sni
-        );
-        // Both of them where the name has two: OpenSSL keeps one
-        // certificate for each kind of key, each with its own chain, and
-        // signs with the one the client can verify.
-        let certificates = self.select(sni);
-        for certificate in certificates.iter().flatten() {
-            certificate.apply(ssl);
-        }
-        // For the status callback, which comes when OpenSSL has settled
-        // on one of them and the client asks for its OCSP answer.
-        if let Some(data) = APPLIED.as_ref() {
-            (data.set)(ssl, certificates);
-        }
+        apply_selected_certificates(self.provider.as_ref(), ssl);
     }
 
     /// Keeps the server name (SNI) and what a request is told of the
@@ -1005,7 +1231,13 @@ impl pingora::listeners::TlsAccept for GlobalCertificate {
                 .ok()?;
             tls_client_cert(&der, &fingerprint)
         });
-        tls_handshake_info(server_name, client_cert)
+        let (policy_id, is_require) = get_applied_policy(ssl);
+        let effective_policy_id = if is_require && client_cert.is_none() {
+            0
+        } else {
+            policy_id
+        };
+        tls_handshake_info(server_name, client_cert, effective_policy_id)
     }
 }
 
@@ -1026,7 +1258,21 @@ impl pingora::listeners::TlsAccept for GlobalCertificate {
             );
             tls_client_cert(der, &fingerprint)
         });
-        tls_handshake_info(server_name, client_cert)
+        let policy_id = match &self.listener_auth {
+            Some(auth) => {
+                let policy = auth.load();
+                if policy.is_require() && client_cert.is_none() {
+                    // A resumed TLS 1.3 session created before reloading to
+                    // `Require` carries no peer certificate; record 0 so the
+                    // HTTP layer rejects it with 421 Misdirected Request.
+                    0
+                } else {
+                    policy.policy_id()
+                }
+            },
+            None => 0,
+        };
+        tls_handshake_info(server_name, client_cert, policy_id)
     }
 }
 
@@ -1065,9 +1311,9 @@ impl pingora::tls::ResolvesServerCert for GlobalCertificate {
     ) -> Option<Arc<pingora::tls::sign::CertifiedKey>> {
         let sni = client_hello.server_name().unwrap_or(DEFAULT_SERVER_NAME);
         debug!(target: LOG_TARGET, server_name = sni);
-        let [other, rsa] = self
-            .select(sni)
-            .map(|certificate| Some(certificate?.certified_key()));
+        let [other, rsa] =
+            select_provider_certificates(self.provider.as_ref(), sni)
+                .map(|certificate| Some(certificate?.certified_key()));
         // Where the name has one of each kind of key: the one that is not
         // RSA for every client that can verify it, which is the cheaper
         // signature, and the RSA one for the rest. A client that can
@@ -1228,14 +1474,23 @@ aqcrKJfS+xaKWxXPiNlpBMG5
         // What is no certificate gives nothing.
         assert_eq!(true, tls_client_cert(b"junk", &[1]).is_none());
 
-        assert_eq!(true, tls_handshake_info(None, None).is_none());
-        assert_eq!(true, tls_handshake_info(Some(""), None).is_none());
+        assert_eq!(true, tls_handshake_info(None, None, 0).is_none());
+        assert_eq!(true, tls_handshake_info(Some(""), None, 0).is_none());
+        let policy_only = tls_handshake_info(None, None, 42).unwrap();
+        assert_eq!(
+            42,
+            policy_only
+                .downcast_ref::<TlsHandshakeInfo>()
+                .unwrap()
+                .client_auth_policy_id
+        );
         let extension =
-            tls_handshake_info(Some("a.example.com"), Some(cert.clone()))
+            tls_handshake_info(Some("a.example.com"), Some(cert.clone()), 7)
                 .unwrap();
         let info = extension.downcast_ref::<TlsHandshakeInfo>().unwrap();
         assert_eq!(Some("a.example.com"), info.server_name.as_deref());
         assert_eq!(Some(&cert), info.client_cert.as_ref());
+        assert_eq!(7, info.client_auth_policy_id);
 
         // A value can not pass for more parts of the name than it is, nor
         // for the start of another line.
@@ -2805,5 +3060,665 @@ aqcrKJfS+xaKWxXPiNlpBMG5
                 Some((&fixture.revoked_cert_pem, &fixture.revoked_key_pem))
             )
         );
+    }
+
+    #[cfg(feature = "openssl")]
+    #[test]
+    fn test_parse_sni_extension() {
+        // Valid ServerNameList: len=16, type=0, name_len=13, "a.example.com".
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&16_u16.to_be_bytes());
+        wire.push(0);
+        wire.extend_from_slice(&13_u16.to_be_bytes());
+        wire.extend_from_slice(b"a.example.com");
+        assert_eq!(Some("a.example.com"), parse_sni_extension(&wire));
+
+        assert_eq!(None, parse_sni_extension(&[]));
+        assert_eq!(None, parse_sni_extension(&[0, 5, 0]));
+        assert_eq!(None, parse_sni_extension(&[0, 2, 0, 5]));
+        // Unknown name_type=1 only -> returns None cleanly.
+        assert_eq!(None, parse_sni_extension(&[0, 4, 1, 0, 1, b'x']));
+        // Invalid UTF-8 returns None.
+        assert_eq!(None, parse_sni_extension(&[0, 4, 0, 0, 1, 0xff]));
+    }
+
+    #[cfg(feature = "openssl")]
+    #[test]
+    fn test_openssl_per_sni_client_auth_resumption_acme_and_hot_reload() {
+        use crate::{ClientAuthPolicy, ListenerClientAuth};
+        use arc_swap::ArcSwap;
+        use pingora::protocols::l4::stream::Stream as L4Stream;
+        use pingora::protocols::tls::server::handshake_with_callback;
+        use pingora::tls::pkey::PKey;
+        use pingora::tls::ssl::{
+            SslAcceptor, SslConnector, SslMethod, SslSession,
+            SslSessionCacheMode, SslVerifyMode, SslVersion,
+        };
+        use pingora::tls::x509::X509;
+        use tokio::io::AsyncWriteExt;
+
+        struct LiveStore(ArcSwap<DynamicCertificates>);
+        impl CertificateProvider for LiveStore {
+            fn get(&self, sni: &str) -> Option<Arc<TlsCertificate>> {
+                self.0.load().get(sni).cloned()
+            }
+            fn list(&self) -> Arc<DynamicCertificates> {
+                self.0.load_full()
+            }
+            fn store(&self, data: DynamicCertificates) {
+                self.0.store(Arc::new(data));
+            }
+        }
+
+        let (ca_a, ca_a_key) = build_test_ca("ca-a.test");
+        let issuer_a =
+            rcgen::Issuer::from_ca_cert_pem(&ca_a, &ca_a_key).unwrap();
+        let (client_a_valid, client_a_valid_key) =
+            sign_test_client(&issuer_a, "client-a-valid", 1001);
+        let now = time::OffsetDateTime::now_utc();
+        let crl_a = rcgen::CertificateRevocationListParams {
+            this_update: now - time::Duration::hours(1),
+            next_update: now + time::Duration::hours(24),
+            crl_number: rcgen::SerialNumber::from(1u64),
+            issuing_distribution_point: None,
+            revoked_certs: vec![rcgen::RevokedCertParams {
+                serial_number: rcgen::SerialNumber::from(1001u64),
+                revocation_time: now - time::Duration::minutes(5),
+                reason_code: Some(rcgen::RevocationReason::KeyCompromise),
+                invalidity_date: None,
+            }],
+            key_identifier_method: rcgen::KeyIdMethod::Sha256,
+        }
+        .signed_by(&issuer_a)
+        .unwrap()
+        .pem()
+        .unwrap();
+
+        let (ca_b, ca_b_key) = build_test_ca("ca-b.test");
+        let issuer_b =
+            rcgen::Issuer::from_ca_cert_pem(&ca_b, &ca_b_key).unwrap();
+        let (client_b_valid, client_b_valid_key) =
+            sign_test_client(&issuer_b, "client-b-valid", 2001);
+
+        let leaf_conf = |domain: &str,
+                         is_default: bool,
+                         ca: Option<&str>,
+                         auth: Option<&str>,
+                         crl: Option<&str>| {
+            let (cert, key, _) = generate_self_signed_leaf(domain, 10);
+            CertificateConf {
+                domains: (!is_default).then(|| domain.to_string()),
+                is_default: is_default.then_some(true),
+                tls_cert: Some(cert),
+                tls_key: Some(key),
+                tls_client_ca: ca.map(str::to_string),
+                tls_client_auth: auth.map(str::to_string),
+                tls_client_crl: crl.map(str::to_string),
+                ..Default::default()
+            }
+        };
+
+        let mut configs = HashMap::from([
+            (
+                "mtls-a".to_string(),
+                leaf_conf(
+                    "mtls-a.test",
+                    false,
+                    Some(&ca_a),
+                    Some("require"),
+                    None,
+                ),
+            ),
+            (
+                "mtls-b".to_string(),
+                leaf_conf(
+                    "mtls-b.test",
+                    false,
+                    Some(&ca_b),
+                    Some("require"),
+                    None,
+                ),
+            ),
+            (
+                "opt".to_string(),
+                leaf_conf(
+                    "opt.test",
+                    false,
+                    Some(&ca_a),
+                    Some("optional"),
+                    None,
+                ),
+            ),
+            (
+                "public".to_string(),
+                leaf_conf("public.test", false, None, Some("none"), None),
+            ),
+            (
+                "inherit".to_string(),
+                leaf_conf("inherit.test", false, None, None, None),
+            ),
+            (
+                "default".to_string(),
+                leaf_conf("default.test", true, None, Some("none"), None),
+            ),
+        ]);
+        let (initial_certs, errors) = parse_certificates(&configs);
+        assert_eq!(true, errors.is_empty(), "{errors:?}");
+        let p_a = initial_certs["mtls-a.test"]
+            .client_auth_override_id()
+            .unwrap();
+        let p_b = initial_certs["mtls-b.test"]
+            .client_auth_override_id()
+            .unwrap();
+        let p_opt =
+            initial_certs["opt.test"].client_auth_override_id().unwrap();
+        assert_ne!(0, p_a);
+        assert_ne!(0, p_b);
+        assert_ne!(p_a, p_b);
+        assert_ne!(p_a, p_opt);
+
+        let provider =
+            Arc::new(LiveStore(ArcSwap::from_pointee(initial_certs)));
+        let listener_auth = ListenerClientAuth::new(
+            ClientAuthPolicy::from_listener("web", Some(&ca_a), false, None)
+                .unwrap(),
+        );
+        let p_listener = listener_auth.load().policy_id();
+        assert_ne!(0, p_listener);
+
+        let certificates = GlobalCertificate::new(provider.clone())
+            .with_listener_auth(listener_auth.clone());
+        let mut tls_settings = certificates
+            .new_tls_settings(&TlsSettingParams {
+                server_name: "web".to_string(),
+                client_ca: Some(ca_a.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        let acceptor = std::mem::replace(
+            &mut *tls_settings,
+            SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap(),
+        )
+        .build();
+
+        let make_connector = |client_auth: Option<(&str, &str)>| {
+            let mut builder = SslConnector::builder(SslMethod::tls()).unwrap();
+            builder.set_verify(SslVerifyMode::NONE);
+            builder
+                .set_min_proto_version(Some(SslVersion::TLS1_3))
+                .unwrap();
+            builder
+                .set_max_proto_version(Some(SslVersion::TLS1_3))
+                .unwrap();
+            if let Some((cert_pem, key_pem)) = client_auth {
+                let cert = X509::from_pem(cert_pem.as_bytes()).unwrap();
+                let key =
+                    PKey::private_key_from_pem(key_pem.as_bytes()).unwrap();
+                builder.set_certificate(&cert).unwrap();
+                builder.set_private_key(&key).unwrap();
+            }
+            let captured = Arc::new(parking_lot::Mutex::new(None));
+            builder.set_session_cache_mode(SslSessionCacheMode::CLIENT);
+            let slot = Arc::clone(&captured);
+            builder.set_new_session_callback(move |_, sess| {
+                *slot.lock() = Some(sess);
+            });
+            (builder.build(), captured)
+        };
+        let (no_cert_connector, no_cert_slot) = make_connector(None);
+        let (ca_a_connector, ca_a_slot) =
+            make_connector(Some((&client_a_valid, &client_a_valid_key)));
+        let (ca_b_connector, ca_b_slot) =
+            make_connector(Some((&client_b_valid, &client_b_valid_key)));
+
+        let connect = async |sni: Option<String>,
+                             alpn: Option<&'static [u8]>,
+                             client_pair: &(
+            SslConnector,
+            Arc<parking_lot::Mutex<Option<SslSession>>>,
+        ),
+                             resume_from: Option<SslSession>|
+               -> (
+            bool,
+            Option<TlsHandshakeInfo>,
+            Option<SslSession>,
+            bool,
+        ) {
+            use std::io::Read;
+
+            let listener =
+                tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let acceptor_srv = acceptor.clone();
+            let certs_cb = certificates.clone();
+            let server = tokio::spawn(async move {
+                let (tcp_stream, _) = listener.accept().await.unwrap();
+                match handshake_with_callback(
+                    &acceptor_srv,
+                    L4Stream::from(tcp_stream),
+                    &certs_cb,
+                )
+                .await
+                {
+                    Ok(mut tls) => {
+                        let srv_reused = tls.ssl().session_reused();
+                        let info = tls.ssl_digest().and_then(|d| {
+                            d.extension.get::<TlsHandshakeInfo>().cloned()
+                        });
+                        let _ = tls.write_all(b"ok").await;
+                        let _ = tls.flush().await;
+                        let _ = tls.shutdown().await;
+                        tokio::time::sleep(std::time::Duration::from_millis(
+                            10,
+                        ))
+                        .await;
+                        (true, info, srv_reused)
+                    },
+                    Err(_) => (false, None, false),
+                }
+            });
+
+            let connector = client_pair.0.clone();
+            let slot = Arc::clone(&client_pair.1);
+            *slot.lock() = None;
+            let client_task = tokio::task::spawn_blocking(move || {
+                let mut config = connector.configure().unwrap();
+                if sni.is_none() {
+                    config.set_use_server_name_indication(false);
+                }
+                let mut ssl = config
+                    .into_ssl(sni.as_deref().unwrap_or("localhost"))
+                    .unwrap();
+                if let Some(proto) = alpn {
+                    ssl.set_alpn_protos(proto).unwrap();
+                }
+                if let Some(sess) = resume_from {
+                    // SAFETY: `sess` was produced by the same client SslConnector format.
+                    unsafe {
+                        ssl.set_session(&sess).unwrap();
+                    }
+                }
+                let tcp = std::net::TcpStream::connect(addr).unwrap();
+                let (client_ok, reused) = match ssl.connect(tcp) {
+                    Ok(mut tls) => {
+                        let reused = tls.ssl().session_reused();
+                        let mut buf = [0u8; 2];
+                        let ok =
+                            tls.read_exact(&mut buf).is_ok() && &buf == b"ok";
+                        let _ = tls.shutdown();
+                        (ok, reused)
+                    },
+                    Err(_) => (false, false),
+                };
+                let sess = slot.lock().take();
+                (client_ok, sess, reused)
+            });
+
+            let (srv_ok, info, srv_reused) = server.await.unwrap();
+            let (cli_ok, sess, cli_reused) = client_task.await.unwrap();
+            (srv_ok && cli_ok, info, sess, srv_reused && cli_reused)
+        };
+
+        let no_cert_client = (no_cert_connector, no_cert_slot);
+        let ca_a_client = (ca_a_connector, ca_a_slot);
+        let ca_b_client = (ca_b_connector, ca_b_slot);
+
+        tokio_test::block_on(async {
+            // 1. Per-SNI mTLS isolation on one live Acceptor.
+            let (ok, info, _, _) =
+                connect(Some("mtls-a.test".into()), None, &ca_a_client, None)
+                    .await;
+            assert_eq!(true, ok);
+            assert_eq!(p_a, info.unwrap().client_auth_policy_id);
+            let (ok, _, _, _) =
+                connect(Some("mtls-a.test".into()), None, &ca_b_client, None)
+                    .await;
+            assert_eq!(false, ok);
+            let (ok, _, _, _) = connect(
+                Some("mtls-a.test".into()),
+                None,
+                &no_cert_client,
+                None,
+            )
+            .await;
+            assert_eq!(false, ok);
+
+            let (ok, info, _, _) =
+                connect(Some("mtls-b.test".into()), None, &ca_b_client, None)
+                    .await;
+            assert_eq!(true, ok);
+            assert_eq!(p_b, info.unwrap().client_auth_policy_id);
+            let (ok, _, _, _) =
+                connect(Some("mtls-b.test".into()), None, &ca_a_client, None)
+                    .await;
+            assert_eq!(false, ok);
+
+            // `optional`: accepts client with valid CA or no client cert, rejects wrong CA.
+            let (ok, info, _, _) =
+                connect(Some("opt.test".into()), None, &no_cert_client, None)
+                    .await;
+            assert_eq!(true, ok);
+            let info = info.unwrap();
+            assert_eq!(p_opt, info.client_auth_policy_id);
+            assert_eq!(true, info.client_cert.is_none());
+            let (ok, info, _, _) =
+                connect(Some("opt.test".into()), None, &ca_a_client, None)
+                    .await;
+            assert_eq!(true, ok);
+            let info = info.unwrap();
+            assert_eq!(p_opt, info.client_auth_policy_id);
+            assert_eq!(true, info.client_cert.is_some());
+            let (ok, _, _, _) =
+                connect(Some("opt.test".into()), None, &ca_b_client, None)
+                    .await;
+            assert_eq!(false, ok);
+
+            // `public.test` (`"none"`) opts out of listener CA-A; omitted SNI hits `"*"` (`"none"`).
+            let (ok, info, public_ticket, _) = connect(
+                Some("public.test".into()),
+                None,
+                &no_cert_client,
+                None,
+            )
+            .await;
+            assert_eq!(true, ok);
+            assert_eq!(0, info.map_or(0, |i| i.client_auth_policy_id));
+            let public_ticket = public_ticket.expect("public TLS 1.3 ticket");
+            let (pub_ok, _, _, pub_reused) = connect(
+                Some("public.test".into()),
+                None,
+                &no_cert_client,
+                Some(public_ticket.clone()),
+            )
+            .await;
+            assert_eq!((true, true), (pub_ok, pub_reused));
+
+            let (ok, info, _, _) =
+                connect(None, None, &no_cert_client, None).await;
+            assert_eq!(true, ok);
+            assert_eq!(0, info.map_or(0, |i| i.client_auth_policy_id));
+
+            // `inherit.test` inherits listener CA-A.
+            let (ok, info, _, _) =
+                connect(Some("inherit.test".into()), None, &ca_a_client, None)
+                    .await;
+            assert_eq!(true, ok);
+            assert_eq!(p_listener, info.unwrap().client_auth_policy_id);
+            let (ok, _, _, _) =
+                connect(Some("inherit.test".into()), None, &ca_b_client, None)
+                    .await;
+            assert_eq!(false, ok);
+
+            // 2. TLS 1.3 session ticket isolation across SNI policies and CRL update.
+            let (ok, _, _, _) = connect(
+                Some("mtls-a.test".into()),
+                None,
+                &no_cert_client,
+                Some(public_ticket),
+            )
+            .await;
+            assert_eq!(false, ok);
+
+            let (ok, _, mtls_ticket, _) =
+                connect(Some("mtls-a.test".into()), None, &ca_a_client, None)
+                    .await;
+            assert_eq!(true, ok);
+            let mtls_ticket = mtls_ticket.expect("mtls TLS 1.3 ticket");
+            let (ok, _, _, reused) = connect(
+                Some("mtls-a.test".into()),
+                None,
+                &ca_a_client,
+                Some(mtls_ticket.clone()),
+            )
+            .await;
+            assert_eq!((true, true), (ok, reused));
+
+            // Update `mtls-a.test` with CRL revoking `client_a_valid`; old ticket is rejected!
+            configs.insert(
+                "mtls-a".to_string(),
+                leaf_conf(
+                    "mtls-a.test",
+                    false,
+                    Some(&ca_a),
+                    Some("require"),
+                    Some(&crl_a),
+                ),
+            );
+            let (reloaded_certs, errors) = parse_certificates(&configs);
+            assert_eq!(true, errors.is_empty(), "{errors:?}");
+            provider.store(reloaded_certs);
+            let (ok, _, _, _) = connect(
+                Some("mtls-a.test".into()),
+                None,
+                &ca_a_client,
+                Some(mtls_ticket),
+            )
+            .await;
+            assert_eq!(false, ok);
+
+            // 3. ACME `acme-tls/1` challenge succeeds without client cert under `require`.
+            let (acme_cert, acme_key, _) =
+                generate_self_signed_leaf("mtls-a.test", 99);
+            set_acme_alpn_cert(
+                "mtls-a.test",
+                acme_cert.as_bytes(),
+                acme_key.as_bytes(),
+            )
+            .unwrap();
+            let (ok, info, _, _) = connect(
+                Some("mtls-a.test".into()),
+                Some(b"\x0aacme-tls/1"),
+                &no_cert_client,
+                None,
+            )
+            .await;
+            remove_acme_alpn_cert("mtls-a.test");
+            assert_eq!(true, ok);
+            assert_eq!(0, info.map_or(0, |i| i.client_auth_policy_id));
+
+            // 4. Live listener hot reload (`Require` -> `Optional` -> `CRL` -> `Disabled`).
+            let opt_policy =
+                ClientAuthPolicy::from_listener("web", Some(&ca_a), true, None)
+                    .unwrap();
+            let opt_id = opt_policy.policy_id();
+            listener_auth.store(opt_policy);
+            let (ok, info, _, _) = connect(
+                Some("inherit.test".into()),
+                None,
+                &no_cert_client,
+                None,
+            )
+            .await;
+            assert_eq!(true, ok);
+            assert_eq!(opt_id, info.unwrap().client_auth_policy_id);
+
+            let crl_policy = ClientAuthPolicy::from_listener(
+                "web",
+                Some(&ca_a),
+                false,
+                Some(&crl_a),
+            )
+            .unwrap();
+            listener_auth.store(crl_policy);
+            let (ok, _, _, _) =
+                connect(Some("inherit.test".into()), None, &ca_a_client, None)
+                    .await;
+            assert_eq!(false, ok);
+
+            listener_auth.store(ClientAuthPolicy::Disabled);
+            let (ok, info, _, _) = connect(
+                Some("inherit.test".into()),
+                None,
+                &no_cert_client,
+                None,
+            )
+            .await;
+            assert_eq!(true, ok);
+            assert_eq!(0, info.map_or(0, |i| i.client_auth_policy_id));
+        });
+    }
+
+    #[cfg(feature = "tls-rustls")]
+    #[test]
+    fn test_rustls_listener_client_auth_hot_reload() {
+        use crate::{ClientAuthPolicy, ListenerClientAuth};
+        use pingora::protocols::l4::stream::Stream as L4Stream;
+        use pingora::tls::{ClientConfig, RootCertStore, TlsConnector};
+        use rustls_pki_types::pem::PemObject;
+        use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let fixture = build_mtls_crl_fixture();
+        let configs = HashMap::from([(
+            "server".to_string(),
+            CertificateConf {
+                is_default: Some(true),
+                tls_cert: Some(fixture.server_cert_pem.clone()),
+                tls_key: Some(fixture.server_key_pem.clone()),
+                ..Default::default()
+            },
+        )]);
+        let (certs, errors) = parse_certificates(&configs);
+        assert_eq!(true, errors.is_empty(), "{errors:?}");
+        let listener_auth = ListenerClientAuth::disabled();
+        let certificates = GlobalCertificate::new(Arc::new(Store(certs)))
+            .with_listener_auth(listener_auth.clone());
+        let tls_settings = certificates
+            .new_tls_settings(&TlsSettingParams {
+                server_name: "web".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        let acceptor = Arc::new(tls_settings.build());
+
+        tokio_test::block_on(async {
+            let connect =
+                async |client_auth: Option<(String, String)>| -> (bool, u128) {
+                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                        .await
+                        .unwrap();
+                    let addr = listener.local_addr().unwrap();
+                    let acceptor = Arc::clone(&acceptor);
+                    let server = tokio::spawn(async move {
+                        let (tcp_stream, _) = listener.accept().await.unwrap();
+                        match acceptor
+                            .tls_handshake(L4Stream::from(tcp_stream))
+                            .await
+                        {
+                            Ok(mut tls) => {
+                                let policy_id =
+                                    tls.ssl_digest().map_or(0, |d| {
+                                        d.extension
+                                            .get::<TlsHandshakeInfo>()
+                                            .map_or(0, |i| {
+                                                i.client_auth_policy_id
+                                            })
+                                    });
+                                let _ = tls.write_all(b"ok").await;
+                                let _ = tls.flush().await;
+                                (true, policy_id)
+                            },
+                            Err(_) => (false, 0),
+                        }
+                    });
+
+                    let mut roots = RootCertStore::empty();
+                    for cert in CertificateDer::pem_slice_iter(
+                        fixture.ca_pem.as_bytes(),
+                    ) {
+                        roots.add(cert.unwrap()).unwrap();
+                    }
+                    let builder =
+                        ClientConfig::builder().with_root_certificates(roots);
+                    let client_config = match client_auth {
+                        Some((cert_pem, key_pem)) => {
+                            let certs: Vec<CertificateDer<'static>> =
+                                CertificateDer::pem_slice_iter(
+                                    cert_pem.as_bytes(),
+                                )
+                                .map(|c| c.unwrap())
+                                .collect();
+                            let key = PrivateKeyDer::from_pem_slice(
+                                key_pem.as_bytes(),
+                            )
+                            .unwrap();
+                            builder.with_client_auth_cert(certs, key).unwrap()
+                        },
+                        None => builder.with_no_client_auth(),
+                    };
+                    let connector = TlsConnector::from(Arc::new(client_config));
+                    let stream =
+                        tokio::net::TcpStream::connect(addr).await.unwrap();
+                    let server_name =
+                        ServerName::try_from("server.test").unwrap();
+                    let client_ok =
+                        match connector.connect(server_name, stream).await {
+                            Ok(mut tls) => {
+                                let mut buf = [0u8; 2];
+                                tls.read_exact(&mut buf).await.is_ok()
+                                    && &buf == b"ok"
+                            },
+                            Err(_) => false,
+                        };
+                    let (srv_ok, policy_id) = server.await.unwrap();
+                    (client_ok && srv_ok, policy_id)
+                };
+
+            let valid = Some((
+                fixture.valid_cert_pem.clone(),
+                fixture.valid_key_pem.clone(),
+            ));
+            let revoked = Some((
+                fixture.revoked_cert_pem.clone(),
+                fixture.revoked_key_pem.clone(),
+            ));
+
+            // 1. Starts Disabled -> allows unauthenticated client, policy_id = 0.
+            let (ok, pid) = connect(None).await;
+            assert_eq!((true, 0), (ok, pid));
+
+            // 2. Reload -> Require(CA).
+            let req_policy = ClientAuthPolicy::from_listener(
+                "web",
+                Some(&fixture.ca_pem),
+                false,
+                None,
+            )
+            .unwrap();
+            let req_pid = req_policy.policy_id();
+            listener_auth.store(req_policy);
+            assert_eq!(false, connect(None).await.0);
+            assert_eq!((true, req_pid), connect(valid.clone()).await);
+
+            // 3. Reload -> Optional(CA).
+            let opt_policy = ClientAuthPolicy::from_listener(
+                "web",
+                Some(&fixture.ca_pem),
+                true,
+                None,
+            )
+            .unwrap();
+            let opt_pid = opt_policy.policy_id();
+            listener_auth.store(opt_policy);
+            assert_eq!((true, opt_pid), connect(None).await);
+            assert_eq!((true, opt_pid), connect(valid.clone()).await);
+
+            // 4. Reload -> Require(CA + CRL).
+            let crl_policy = ClientAuthPolicy::from_listener(
+                "web",
+                Some(&fixture.ca_pem),
+                false,
+                Some(&fixture.crl_pem),
+            )
+            .unwrap();
+            let crl_pid = crl_policy.policy_id();
+            listener_auth.store(crl_policy);
+            assert_eq!(false, connect(revoked).await.0);
+            assert_eq!((true, crl_pid), connect(valid).await);
+
+            // 5. Reload -> Disabled.
+            listener_auth.store(ClientAuthPolicy::Disabled);
+            assert_eq!((true, 0), connect(None).await);
+        });
     }
 }

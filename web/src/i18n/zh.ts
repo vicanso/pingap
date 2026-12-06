@@ -689,7 +689,7 @@ export default {
     tlsClientCaPlaceholder:
       "输入用于校验客户端证书的 CA（PEM、base64 或 PEM 文件路径）",
     tlsClientCaTips:
-      "配置后 server 会向每个客户端要证书（双向 TLS）。需要启用全局证书。证书内容可通过 $tls_client_subject、$tls_client_fingerprint、$tls_client_serial、$tls_client_verified 获取。",
+      "配置后 server 会向每个客户端要证书（双向 TLS）。需要启用全局证书，并支持配置热重载与磁盘文件变更自动重载。证书内容可通过 $tls_client_subject、$tls_client_fingerprint、$tls_client_serial、$tls_client_verified 获取。",
     tlsClientAuth: "客户端证书",
     tlsClientAuthTips:
       "require（配了客户端 CA 时的默认值）：没有证书的客户端握手失败；optional：放行。校验不通过的证书在两种模式下都会被拒绝。",
@@ -697,7 +697,7 @@ export default {
     tlsClientCrlPlaceholder:
       "输入用于校验已吊销客户端证书的 X.509 CRL（PEM、base64 或 PEM 文件路径）",
     tlsClientCrlTips:
-      "在双向 TLS 校验时检查证书吊销列表，OpenSSL 与 rustls 构建均支持。需要配置客户端 CA。",
+      "在双向 TLS 校验时检查证书吊销列表，OpenSSL 与 rustls 构建均支持。需要配置客户端 CA，支持配置热重载与磁盘文件变更自动重载。",
     tlsSettingsRustlsTips:
       "当前 rustls 构建不支持这些选项：固定提供 TLS 1.2/1.3 与 rustls 默认密码套件。请清空该值，或改用 openssl 构建。",
     tcpFastOpen: "tcp快速打开",
@@ -772,7 +772,7 @@ export default {
     tlsClientCaPlaceholder:
       "输入用于校验客户端证书的 CA（PEM、base64 或 PEM 文件路径）",
     tlsClientCaTips:
-      "在四层 TLS 握手时要求客户端出示证书（双向 TLS）。需要开启终结 TLS。",
+      "在四层 TLS 握手时要求客户端出示证书（双向 TLS）。需要开启终结 TLS，支持配置热重载与磁盘文件变更自动重载。",
     tlsClientAuth: "客户端证书",
     tlsClientAuthTips:
       "require（配了客户端 CA 时的默认值）：没有证书的客户端握手失败；optional：放行。校验不通过的证书在两种模式下都会被拒绝。",
@@ -780,7 +780,7 @@ export default {
     tlsClientCrlPlaceholder:
       "输入用于校验已吊销客户端证书的 X.509 CRL（PEM、base64 或 PEM 文件路径）",
     tlsClientCrlTips:
-      "在四层双向 TLS 校验时检查证书吊销列表，OpenSSL 与 rustls 构建均支持。需要配置客户端 CA。",
+      "在四层双向 TLS 校验时检查证书吊销列表，OpenSSL 与 rustls 构建均支持。需要配置客户端 CA，支持配置热重载与磁盘文件变更自动重载。",
     connectTimeout: "建连超时",
     connectTimeoutPlaceholder: "覆盖上游默认 TCP 建连超时(如 5s)",
     idleTimeout: "空闲超时",
@@ -1018,6 +1018,7 @@ export default {
     empty: "还没有配置证书",
     sectionBasic: "基础",
     sectionPem: "PEM 材料",
+    sectionClientTls: "客户端证书校验 (mTLS)",
     name: "名称",
     namePlaceholder: "输入证书名称",
     certificate: "证书",
@@ -1071,6 +1072,21 @@ export default {
       "向证书里写明的 OCSP 响应服务查询，并在握手时把它的应答随证书一起发给客户端，客户端不必再去问 CA。证书链里需要有签发者的证书。默认关闭。",
     dnsProviderTips:
       "未设置与 Manual 效果相同：TXT 记录只会打印到日志，需要手动添加。",
+    tlsClientCa: "客户端 CA",
+    tlsClientCaPlaceholder:
+      "输入用于校验该证书 SNI 客户端证书的 CA（PEM、base64 或 PEM 文件路径）",
+    tlsClientCaTips:
+      "为该证书的域名覆盖监听器上的客户端 CA（仅支持 OpenSSL 构建）。磁盘上的 CA 文件变更会自动热重载。",
+    tlsClientAuth: "客户端证书",
+    tlsClientAuthTips:
+      "未设置时继承监听器策略；require 要求提供有效客户端证书；optional 为提供证书则校验、未提供也放行；none 可在开启双向 TLS 的监听器上为当前证书域名显式关闭客户端校验。ACME acme-tls/1 验证握手会自动豁免客户端校验；同一域名的 RSA/ECDSA 双证书必须配置一致的客户端校验策略。",
+    tlsClientCrl: "客户端证书吊销列表 (CRL)",
+    tlsClientCrlPlaceholder:
+      "输入用于校验已吊销客户端证书的 X.509 CRL（PEM、base64 或 PEM 文件路径）",
+    tlsClientCrlTips:
+      "校验证书级双向 TLS 的证书吊销列表（需同时在本证书条目配置客户端 CA）。磁盘上的 CRL 文件变更会自动热重载。",
+    tlsClientRustlsTips:
+      "单证书粒度的双向 TLS 仅支持 openssl 构建，tls-rustls 构建会在配置校验时拒绝。请清空当前值，或改在 Server / Stream 监听器层面配置客户端校验。",
     remark: "备注",
     issuer: "签发机构",
     validFrom: "生效时间",

@@ -398,6 +398,10 @@ pub struct ConnectionInfo {
     /// against that CA: a certificate that does not verify ends the
     /// handshake. Shared by every request on the connection.
     pub tls_client_cert: Option<Arc<TlsClientCert>>,
+    /// Identifier of the client-certificate authentication policy negotiated
+    /// during the TLS handshake (`0` when client auth was disabled). Shared by
+    /// every request on the connection.
+    pub tls_client_auth_policy_id: u128,
     /// TLVs extracted from an inbound PROXY protocol v2 header, if any.
     /// Shared by every request on the connection.
     pub proxy_protocol_tlvs: Option<Arc<ProxyProtocolTlvs>>,
@@ -428,6 +432,9 @@ pub struct TlsHandshakeInfo {
     pub server_name: Option<Arc<str>>,
     /// The verified client certificate, on a server with `tls_client_ca`.
     pub client_cert: Option<Arc<TlsClientCert>>,
+    /// Identifier of the client authentication policy negotiated during the
+    /// TLS handshake (`0` when client auth was disabled).
+    pub client_auth_policy_id: u128,
 }
 
 /// All timing-related metrics for the request lifecycle.
@@ -1525,6 +1532,9 @@ pub struct DigestDetail {
     /// The certificate of the peer, where the listener's handshake kept
     /// one for the connection.
     pub tls_client_cert: Option<Arc<TlsClientCert>>,
+    /// Identifier of the client authentication policy negotiated during the
+    /// TLS handshake (`0` when client auth was disabled).
+    pub tls_client_auth_policy_id: u128,
 }
 
 #[inline]
@@ -1585,6 +1595,8 @@ pub fn get_digest_detail(digest: &Digest) -> DigestDetail {
         tls_client_cert: handshake.and_then(|h| h.client_cert.clone()).or_else(
             || ssl_digest.extension.get::<Arc<TlsClientCert>>().cloned(),
         ),
+        tls_client_auth_policy_id: handshake
+            .map_or(0, |h| h.client_auth_policy_id),
     }
 }
 
