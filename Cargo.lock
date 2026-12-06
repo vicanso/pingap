@@ -4085,6 +4085,7 @@ dependencies = [
  "etcd-client",
  "glob",
  "hcl-rs",
+ "http",
  "kdl",
  "nanoid",
  "pingap-core",

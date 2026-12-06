@@ -82,10 +82,13 @@ upstream = "charts"
 # Default `false`
 # enable_reverse_proxy_headers = true
 
-# Further conditions on the request, each "name:value" for an exact value or
-# "name" for presence. The location matches when host and path match and
-# every condition listed holds.
+# Further conditions on the request: HTTP methods (`match_methods`, case-insensitive)
+# and request metadata (`match_headers`, `match_query`, `match_cookies`), each
+# "name:value" for an exact value or "name" for presence. The location matches
+# when host and path match and every condition listed holds (falling through to
+# lower-priority locations otherwise).
 # Default `none`
+# match_methods = ["GET", "HEAD"]
 # match_headers = ["X-Canary:1"]
 # match_query = ["version:2"]
 # match_cookies = ["beta"]

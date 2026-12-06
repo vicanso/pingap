@@ -32,6 +32,13 @@ What is on `main` and in no release yet.
   `--strict`.
 - **New retry, slow-start, and cache controls are opt-in** (except
   `cluster_purge`, which defaults to `true` when running against `etcd://`):
+  - `[locations.*]` adds `match_methods` (case-insensitive HTTP method
+    predicate list, falling through when unmatched), and server route sorting
+    now breaks equal-weight ties by active `match_*` predicate dimensions
+    (`match_methods`, `match_headers`, `match_query`, `match_cookies`) so
+    conditional routes precede unconditional routes sharing the same weight
+    regardless of `server.locations` order; set an explicit `weight` if manual
+    precedence is required. See [pingap-location](../pingap-location/README.md).
   - `[locations.*]` adds `retry_status_codes` (comma-separated `400..=599`
     codes) for idempotent cross-backend retries before response headers are
     sent downstream (defaulting `max_retries` to `1` when unset while
@@ -189,7 +196,9 @@ What is on `main` and in no release yet.
   A project that pins tokio below 1.54 can move to 1.54.1.
 - **pingap-config**: `PingapConfig` adds `streams: HashMap<String, StreamConf>`,
   alongside `StreamConf`, `UpstreamConf.slow_start`,
-  `UpstreamConf::policy_hash_key`, `LocationConf.retry_status_codes`,
+  `UpstreamConf::policy_hash_key`, `LocationConf.match_methods`,
+  `LocationConf::predicate_count`, `LocationConf::priority_key`,
+  `LocationConf.retry_status_codes`,
   `ServerConf` (`allow_ips`, `deny_ips`, `min_send_rate`, `total_drain_timeout`,
   `keepalive_request_limit`), `CertificateConf` (`tls_alpn_challenge`,
   `tls_client_ca`, `tls_client_auth`, `tls_client_crl`), `BasicConf`

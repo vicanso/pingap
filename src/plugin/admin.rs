@@ -2979,15 +2979,11 @@ fn build_fallback_route(
     config: &PingapConfig,
 ) -> Option<ServerLocationRoute> {
     let server = config.servers.get(server_name)?;
-    let mut items = server.locations.clone().unwrap_or_default();
-    items.sort_by_key(|name| {
-        let weight = config
-            .locations
-            .get(name.as_str())
-            .map(LocationConf::get_weight)
-            .unwrap_or_default();
-        std::cmp::Reverse(weight)
-    });
+    let raw_items = server.locations.as_deref().unwrap_or_default();
+    let items = crate::server_locations::order_location_names(
+        raw_items,
+        &config.locations,
+    );
     Some(ServerLocationRoute::build(items, |loc_name| {
         let conf = config.locations.get(loc_name)?;
         Location::new(loc_name, conf).ok().map(Arc::new)
@@ -5111,6 +5107,91 @@ locations = ["api_canary", "api_default"]
         assert_eq!(
             "shadowed_by_higher_priority",
             resp["candidates"][1]["reason"].as_str().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_debug_route_match_simulator_method_predicate_tie_breaking() {
+        let dir = tempfile::tempdir().unwrap();
+        let toml = r#"
+[upstreams.writer_up]
+addrs = ["127.0.0.1:9001"]
+
+[upstreams.reader_up]
+addrs = ["127.0.0.1:9002"]
+
+[locations.items_all]
+upstream = "writer_up"
+host = "api.example.com"
+path = "/v1/items"
+
+[locations.items_read]
+upstream = "reader_up"
+host = "api.example.com"
+path = "/v1/items"
+match_methods = ["GET", "HEAD"]
+
+[servers.edge]
+addr = "0.0.0.0:8080"
+locations = ["items_all", "items_read"]
+"#;
+        let file = dir.path().join("pingap.toml");
+        std::fs::write(&file, toml).unwrap();
+        let (admin, manager) = new_admin_on(&file, "");
+        let cfg = manager
+            .load_all()
+            .await
+            .unwrap()
+            .to_pingap_config(false)
+            .unwrap();
+        manager.set_current_config(cfg.clone());
+        crate::locations::try_init_locations(&cfg.locations).unwrap();
+        crate::server_locations::try_init_server_locations(
+            &cfg.servers,
+            &cfg.locations,
+        )
+        .unwrap();
+
+        let (code, get_body) = post(
+            &admin,
+            "/api/debug/route-match",
+            &serde_json::json!({
+                "server": "edge",
+                "method": "GET",
+                "host": "api.example.com",
+                "path": "/v1/items/42"
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(200, code, "{get_body}");
+        let get_resp: serde_json::Value =
+            serde_json::from_str(&get_body).unwrap();
+        assert_eq!("items_read", get_resp["matched"]["name"].as_str().unwrap());
+        assert_eq!(
+            "shadowed_by_higher_priority",
+            get_resp["candidates"][1]["reason"].as_str().unwrap()
+        );
+
+        let (code, post_body) = post(
+            &admin,
+            "/api/debug/route-match",
+            &serde_json::json!({
+                "server": "edge",
+                "method": "POST",
+                "host": "api.example.com",
+                "path": "/v1/items/42"
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(200, code, "{post_body}");
+        let post_resp: serde_json::Value =
+            serde_json::from_str(&post_body).unwrap();
+        assert_eq!("items_all", post_resp["matched"]["name"].as_str().unwrap());
+        assert_eq!(
+            "conditions_mismatch",
+            post_resp["candidates"][0]["reason"].as_str().unwrap()
         );
     }
 

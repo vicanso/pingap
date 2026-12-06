@@ -55,29 +55,33 @@ pub fn new_server_locations_provider() -> Arc<dyn ServerLocationsProvider> {
     SERVER_LOCATIONS_PROVIDER.clone()
 }
 
+/// Sorts `items` by `(weight, predicate_count)` descending so conditional routes
+/// beat same-weight unconditional routes while preserving list order on ties.
+pub(crate) fn order_location_names(
+    items: &[String],
+    locations: &HashMap<String, pingap_config::LocationConf>,
+) -> Vec<String> {
+    let mut ordered = items.to_vec();
+    ordered.sort_by_key(|name| {
+        let priority = locations
+            .get(name.as_str())
+            .map(pingap_config::LocationConf::priority_key)
+            .unwrap_or_default();
+        std::cmp::Reverse(priority)
+    });
+    ordered
+}
+
 pub fn try_init_server_locations(
     servers: &HashMap<String, pingap_config::ServerConf>,
     locations: &HashMap<String, pingap_config::LocationConf>,
 ) -> Result<Vec<String>> {
-    // get the location weight
-    let mut location_weights = HashMap::new();
-    for (name, item) in locations.iter() {
-        location_weights.insert(name.to_string(), item.get_weight());
-    }
     let location_provider = new_location_provider();
     let mut server_locations = AHashMap::new();
     let mut updated_servers = vec![];
     for (name, server) in servers.iter() {
         if let Some(items) = &server.locations {
-            let mut items = items.clone();
-            // sort the location by weight
-            items.sort_by_key(|item| {
-                let weight = location_weights
-                    .get(item.as_str())
-                    .map(|value| value.to_owned())
-                    .unwrap_or_default();
-                std::cmp::Reverse(weight)
-            });
+            let items = order_location_names(items, locations);
             let mut not_modified = false;
             if let Some(current) = SERVER_LOCATIONS_PROVIDER.get(name)
                 && current.ordered.as_slice() == items.as_slice()
@@ -96,4 +100,97 @@ pub fn try_init_server_locations(
     }
     SERVER_LOCATIONS_PROVIDER.store(server_locations);
     Ok(updated_servers)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::order_location_names;
+    use pingap_config::LocationConf;
+    use pretty_assertions::assert_eq;
+    use std::collections::HashMap;
+
+    #[test]
+    fn test_order_location_names_breaks_ties_by_predicate_count() {
+        let locations = HashMap::from([
+            (
+                "items_all".to_string(),
+                LocationConf {
+                    host: Some("api.example.com".to_string()),
+                    path: Some("/v1/items".to_string()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "items_read".to_string(),
+                LocationConf {
+                    host: Some("api.example.com".to_string()),
+                    path: Some("/v1/items".to_string()),
+                    match_methods: Some(vec![
+                        "GET".to_string(),
+                        "HEAD".to_string(),
+                    ]),
+                    ..Default::default()
+                },
+            ),
+            (
+                "items_canary_read".to_string(),
+                LocationConf {
+                    host: Some("api.example.com".to_string()),
+                    path: Some("/v1/items".to_string()),
+                    match_methods: Some(vec!["GET".to_string()]),
+                    match_headers: Some(vec!["x-canary:yes".to_string()]),
+                    ..Default::default()
+                },
+            ),
+            (
+                "items_post".to_string(),
+                LocationConf {
+                    host: Some("api.example.com".to_string()),
+                    path: Some("/v1/items".to_string()),
+                    match_methods: Some(vec!["POST".to_string()]),
+                    ..Default::default()
+                },
+            ),
+            (
+                "longer_unconditional".to_string(),
+                LocationConf {
+                    host: Some("api.example.com".to_string()),
+                    path: Some("/v1/items/export".to_string()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "explicit_higher".to_string(),
+                LocationConf {
+                    host: Some("api.example.com".to_string()),
+                    path: Some("/v1".to_string()),
+                    weight: Some(2000),
+                    ..Default::default()
+                },
+            ),
+        ]);
+
+        let ordered = order_location_names(
+            &[
+                "items_all".to_string(),
+                "items_read".to_string(),
+                "longer_unconditional".to_string(),
+                "items_post".to_string(),
+                "items_canary_read".to_string(),
+                "explicit_higher".to_string(),
+            ],
+            &locations,
+        );
+        assert_eq!(
+            vec![
+                "explicit_higher",
+                "longer_unconditional",
+                "items_canary_read",
+                "items_read",
+                "items_post",
+                "items_all",
+            ],
+            ordered
+        );
+    }
 }

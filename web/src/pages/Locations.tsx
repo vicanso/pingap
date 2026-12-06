@@ -333,6 +333,16 @@ export default function Locations() {
       category: ExFormItemCategory.NUMBER,
     },
     {
+      name: "match_methods",
+      section: sec.match,
+      label: locationI18n("matchMethods"),
+      placeholder: locationI18n("matchMethodsPlaceholder"),
+      tips: locationI18n("matchMethodsTips"),
+      defaultValue: locationConfig.match_methods,
+      span: 3,
+      category: ExFormItemCategory.TEXTS,
+    },
+    {
       name: "match_headers",
       section: sec.match,
       label: locationI18n("matchHeaders"),
@@ -359,7 +369,7 @@ export default function Locations() {
       placeholder: locationI18n("matchCookiesPlaceholder"),
       tips: locationI18n("matchConditionTips"),
       defaultValue: locationConfig.match_cookies,
-      span: 6,
+      span: 3,
       category: ExFormItemCategory.TEXTS,
     },
     {

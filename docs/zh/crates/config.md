@@ -206,7 +206,7 @@ server "https" {
 }
 ```
 
-KDL 里只有一个值的节点就是这个值，有多个值的节点是列表。固定为列表的字段（`addrs`、`locations`、`plugins`、`includes`、`modules`、`proxy_set_headers`、`proxy_add_headers`、`match_headers`、`match_query`、`match_cookies`、`trusted_proxies`、`webhook_notifications`、`webhook_headers`、`labels`）只有一个值时也是列表。其他字段（例如插件的字段）要表示只有一个元素的列表时，用 `item` 子节点，`--to-kdl` 输出的也是这种写法：
+KDL 里只有一个值的节点就是这个值，有多个值的节点是列表。固定为列表的字段（`addrs`、`locations`、`plugins`、`includes`、`modules`、`proxy_set_headers`、`proxy_add_headers`、`match_methods`、`match_headers`、`match_query`、`match_cookies`、`trusted_proxies`、`webhook_notifications`、`webhook_headers`、`labels`）只有一个值时也是列表。其他字段（例如插件的字段）要表示只有一个元素的列表时，用 `item` 子节点，`--to-kdl` 输出的也是这种写法：
 
 ```text
 plugin "blockList" {

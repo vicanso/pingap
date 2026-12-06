@@ -845,6 +845,10 @@ export default {
       "上游没有可用后端（都不健康、熔断打开），或者连不上且没有剩余重试时，请求改发到这里。上游返回的响应永远不会转过来。",
     rewrite: "路径重写",
     rewritePlaceholder: "输入路径重写规则(如^/api/ /)",
+    matchMethods: "匹配请求方法",
+    matchMethodsPlaceholder: "输入 HTTP 方法（如 GET 或 HEAD）",
+    matchMethodsTips:
+      "可选的 HTTP 方法列表（不区分大小写，如 GET、HEAD、PURGE）。方法不匹配时继续向下匹配更低优先级的 location；权重相同时激活条件数更多者优先。",
     matchHeaders: "匹配请求头",
     matchHeadersPlaceholder: "输入请求头条件(如X-Env:prod或X-Env)",
     matchQuery: "匹配查询参数",

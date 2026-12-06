@@ -23,6 +23,7 @@ crc32fast = { workspace = true }
 diff = { workspace = true }
 etcd-client = { workspace = true }
 glob = { workspace = true }
+http = { workspace = true }
 pingap-core = { workspace = true }
 pingap-discovery = { workspace = true }
 pingap-util = { workspace = true }

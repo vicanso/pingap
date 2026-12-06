@@ -1,6 +1,9 @@
 import { LoadingPage } from "@/components/loading";
 import useBasicState from "@/states/basic";
-import useConfigState, { getLocationWeight, Server } from "@/states/config";
+import useConfigState, {
+  compareLocationsByPriority,
+  Server,
+} from "@/states/config";
 import { ExForm, ExFormItem } from "@/components/ex-form";
 import { sortIntoSections } from "@/components/ex-form-sections";
 import { z } from "zod";
@@ -116,17 +119,11 @@ export default function Servers() {
     );
   }
 
-  const locations = Object.keys(config.locations || {});
-  const getWeight = (name: string) => {
-    const lo = (config.locations || {})[name];
-    if (lo) {
-      return getLocationWeight(lo);
-    }
-    return -1;
-  };
-  locations.sort((a, b) => {
-    return getWeight(b) - getWeight(a);
-  });
+  const locationsMap = config.locations || {};
+  const locations = Object.keys(locationsMap);
+  locations.sort((a, b) =>
+    compareLocationsByPriority(locationsMap[a], locationsMap[b]),
+  );
 
   const handleSelectServer = (name: string) => {
     searchParams.set("name", name);

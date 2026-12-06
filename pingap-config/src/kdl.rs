@@ -34,6 +34,7 @@ fn is_always_list(field: &str) -> bool {
             | "proxy_add_headers"
             | "webhook_notifications"
             | "webhook_headers"
+            | "match_methods"
             | "match_headers"
             | "match_query"
             | "match_cookies"
@@ -1089,6 +1090,7 @@ labels = ["cluster:sh-prod"]
 trusted_proxies = ["10.0.0.0/8"]
 
 [locations.app]
+match_methods = ["GET"]
 match_headers = ["X-Env=prod"]
 plugins = ["deny"]
 
@@ -1129,6 +1131,7 @@ basic {
     labels "cluster:$ENV:CLUSTER"
 }
 location "app" {
+    match_methods "GET"
     match_headers "X-Env=prod"
     match_query "debug=1"
     match_cookies "beta=1"
@@ -1146,7 +1149,12 @@ location "app" {
         };
         assert_eq!(Some(1), list("basic", None, "trusted_proxies"));
         assert_eq!(Some(1), list("basic", None, "labels"));
-        for key in ["match_headers", "match_query", "match_cookies"] {
+        for key in [
+            "match_methods",
+            "match_headers",
+            "match_query",
+            "match_cookies",
+        ] {
             assert_eq!(Some(1), list("locations", Some("app"), key), "{key}");
         }
     }

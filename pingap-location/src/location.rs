@@ -387,6 +387,34 @@ fn interpolate_variables<'a>(
     }
 }
 
+/// Parses `match_methods` tokens into deduplicated uppercase HTTP methods.
+fn parse_match_methods(list: Option<&[String]>) -> Result<Vec<http::Method>> {
+    let Some(items) = list else {
+        return Ok(Vec::new());
+    };
+    let mut methods = Vec::with_capacity(items.len());
+    for item in items {
+        let trimmed = item.trim();
+        let valid_token = !trimmed.is_empty()
+            && !trimmed
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || b == b',');
+        let method = if valid_token {
+            http::Method::from_bytes(trimmed.to_ascii_uppercase().as_bytes())
+                .ok()
+        } else {
+            None
+        }
+        .ok_or_else(|| Error::Invalid {
+            message: format!("match_methods {item:?} is invalid HTTP method"),
+        })?;
+        if !methods.contains(&method) {
+            methods.push(method);
+        }
+    }
+    Ok(methods)
+}
+
 /// Parses `["name:value", "name", ...]` match conditions into `(name, value)`
 /// pairs, where a missing value means a presence-only check.
 fn parse_match_conditions(
@@ -485,6 +513,9 @@ pub struct Location {
     /// List of host patterns to match against request Host header
     /// Empty list means match all hosts
     hosts: Vec<HostSelector>,
+
+    /// Optional HTTP-method match predicate (empty matches all methods).
+    method_conditions: Vec<http::Method>,
 
     /// Optional request-header match conditions. A location matches only when
     /// every condition holds: a `(name, Some(value))` requires that exact
@@ -674,8 +705,11 @@ impl Location {
             .map(HostSelector::new)
             .collect::<Result<Vec<_>>>()?;
 
-        // Parse optional match conditions ("name:value" for an exact value, or
-        // "name" for a presence check) on headers, query params and cookies.
+        // Parse optional HTTP method predicate and match conditions ("name:value"
+        // for an exact value, or "name" for presence) on headers, query params,
+        // and cookies.
+        let method_conditions =
+            parse_match_methods(conf.match_methods.as_deref())?;
         let header_conditions =
             parse_match_conditions(conf.match_headers.as_deref());
         let query_conditions =
@@ -717,6 +751,7 @@ impl Location {
                 conf.path.as_deref().unwrap_or_default(),
             )?,
             hosts,
+            method_conditions,
             header_conditions,
             query_conditions,
             cookie_conditions,
@@ -917,27 +952,41 @@ impl Location {
         (matched, capture_values)
     }
 
+    /// Returns true when `method` satisfies `method_conditions` (or when none
+    /// are configured).
+    #[inline]
+    fn match_method(&self, method: &http::Method) -> bool {
+        self.method_conditions.is_empty()
+            || self.method_conditions.iter().any(|expected| {
+                expected == method
+                    || expected.as_str().eq_ignore_ascii_case(method.as_str())
+            })
+    }
+
     /// Returns true when the request satisfies this location's optional
-    /// header / query / cookie match conditions. With none configured this is a
-    /// cheap `true`, so non-conditional locations pay nothing.
+    /// method / header / query / cookie match conditions. With none configured
+    /// this is a cheap `true`, so non-conditional locations pay nothing.
     #[inline]
     pub fn match_conditions(&self, req_header: &RequestHeader) -> bool {
-        self.header_conditions.iter().all(|(name, expected)| {
-            condition_met(
-                pingap_core::get_req_header_value(req_header, name),
-                expected.as_deref(),
-            )
-        }) && self.query_conditions.iter().all(|(name, expected)| {
-            query_condition_met(
-                pingap_core::get_query_value(req_header, name),
-                expected.as_deref(),
-            )
-        }) && self.cookie_conditions.iter().all(|(name, expected)| {
-            condition_met(
-                pingap_core::get_cookie_value(req_header, name),
-                expected.as_deref(),
-            )
-        })
+        self.match_method(&req_header.method)
+            && self.header_conditions.iter().all(|(name, expected)| {
+                condition_met(
+                    pingap_core::get_req_header_value(req_header, name),
+                    expected.as_deref(),
+                )
+            })
+            && self.query_conditions.iter().all(|(name, expected)| {
+                query_condition_met(
+                    pingap_core::get_query_value(req_header, name),
+                    expected.as_deref(),
+                )
+            })
+            && self.cookie_conditions.iter().all(|(name, expected)| {
+                condition_met(
+                    pingap_core::get_cookie_value(req_header, name),
+                    expected.as_deref(),
+                )
+            })
     }
 
     pub fn stats(&self) -> LocationStats {
@@ -2127,6 +2176,77 @@ mod tests {
             .unwrap_err()
             .to_string();
             assert!(err.contains("retry_status_codes"), "{bad:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn test_match_methods_predicate() {
+        let read_only = Location::new(
+            "read_only",
+            &LocationConf {
+                upstream: Some("charts".to_string()),
+                path: Some("/v1".to_string()),
+                match_methods: Some(vec![
+                    "get".to_string(),
+                    "HEAD".to_string(),
+                    "purge".to_string(),
+                ]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let get_req = RequestHeader::build("GET", b"/v1", None).unwrap();
+        let head_req = RequestHeader::build("HEAD", b"/v1", None).unwrap();
+        let purge_upper = RequestHeader::build("PURGE", b"/v1", None).unwrap();
+        let purge_lower =
+            RequestHeader::build(b"purge".as_slice(), b"/v1", None).unwrap();
+        let post_req = RequestHeader::build("POST", b"/v1", None).unwrap();
+        let delete_req = RequestHeader::build("DELETE", b"/v1", None).unwrap();
+
+        assert!(read_only.match_conditions(&get_req));
+        assert!(read_only.match_conditions(&head_req));
+        assert!(read_only.match_conditions(&purge_upper));
+        assert!(read_only.match_conditions(&purge_lower));
+        assert!(!read_only.match_conditions(&post_req));
+        assert!(!read_only.match_conditions(&delete_req));
+
+        let combined = Location::new(
+            "combined",
+            &LocationConf {
+                upstream: Some("charts".to_string()),
+                path: Some("/v1".to_string()),
+                match_methods: Some(vec!["GET".to_string()]),
+                match_headers: Some(vec!["x-canary:yes".to_string()]),
+                match_query: Some(vec!["v:2".to_string()]),
+                match_cookies: Some(vec!["beta".to_string()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let mut ok_req = RequestHeader::build("GET", b"/v1?v=2", None).unwrap();
+        ok_req.insert_header("x-canary", "yes").unwrap();
+        ok_req.insert_header("cookie", "beta=1").unwrap();
+        assert!(combined.match_conditions(&ok_req));
+
+        let mut wrong_method =
+            RequestHeader::build("POST", b"/v1?v=2", None).unwrap();
+        wrong_method.insert_header("x-canary", "yes").unwrap();
+        wrong_method.insert_header("cookie", "beta=1").unwrap();
+        assert!(!combined.match_conditions(&wrong_method));
+
+        for bad in ["", "GET,HEAD", "GET HEAD"] {
+            let err = Location::new(
+                "bad",
+                &LocationConf {
+                    match_methods: Some(vec![bad.to_string()]),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("match_methods"), "{bad:?}: {err}");
         }
     }
 }

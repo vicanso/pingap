@@ -1351,6 +1351,10 @@ pub struct LocationConf {
     /// Host/domain name to match requests against
     pub host: Option<String>,
 
+    /// Optional HTTP methods (e.g. `["GET", "HEAD"]`, case-insensitive) that
+    /// this location matches; unmatched methods fall through to lower-priority
+    /// locations.
+    pub match_methods: Option<Vec<String>>,
     /// Optional request match conditions ("name:value" for an exact value, or
     /// "name" for presence) on headers / query params / cookies respectively.
     /// The location matches only when path/host match AND every listed
@@ -1524,7 +1528,30 @@ impl LocationConf {
         }
 
         self.validate_retry_status_codes()?;
+        self.validate_match_methods()?;
 
+        Ok(())
+    }
+
+    fn validate_match_methods(&self) -> Result<()> {
+        let Some(methods) = self.match_methods.as_deref() else {
+            return Ok(());
+        };
+        for entry in methods {
+            let trimmed = entry.trim();
+            let valid = !trimmed.is_empty()
+                && !trimmed
+                    .bytes()
+                    .any(|b| b.is_ascii_whitespace() || b == b',')
+                && http::Method::from_bytes(trimmed.as_bytes()).is_ok();
+            if !valid {
+                return Err(Error::Invalid {
+                    message: format!(
+                        "match_methods {entry:?} is invalid HTTP method"
+                    ),
+                });
+            }
+        }
         Ok(())
     }
 
@@ -1596,6 +1623,26 @@ impl LocationConf {
         }
 
         weight
+    }
+
+    /// Returns the number of active route-predicate dimensions (`0..=4`) across
+    /// `match_methods`, `match_headers`, `match_query`, and `match_cookies`.
+    pub fn predicate_count(&self) -> u8 {
+        let has_items = |opt: Option<&[String]>| {
+            opt.is_some_and(|items| {
+                items.iter().any(|item| !item.trim().is_empty())
+            })
+        };
+        u8::from(has_items(self.match_methods.as_deref()))
+            + u8::from(has_items(self.match_headers.as_deref()))
+            + u8::from(has_items(self.match_query.as_deref()))
+            + u8::from(has_items(self.match_cookies.as_deref()))
+    }
+
+    /// Returns the `(weight, predicate_count)` priority key used when ordering
+    /// a server's locations (higher sorts first).
+    pub fn priority_key(&self) -> (u16, u8) {
+        (self.get_weight(), self.predicate_count())
     }
 }
 
@@ -4831,6 +4878,61 @@ write_timeout = "1m"
 
         conf.host = Some("".to_string());
         assert_eq!(0, conf.get_weight());
+    }
+
+    #[test]
+    fn test_location_match_methods_validation_and_priority_key() {
+        let upstream_names = vec!["upstream1".to_string()];
+        for ok in [
+            vec![],
+            vec!["GET".to_string(), "head".to_string(), "PURGE".to_string()],
+        ] {
+            let conf = LocationConf {
+                upstream: Some("upstream1".to_string()),
+                match_methods: Some(ok.clone()),
+                ..Default::default()
+            };
+            assert!(
+                conf.validate_with_upstream(Some(&upstream_names)).is_ok(),
+                "{ok:?}"
+            );
+        }
+
+        for bad in ["", "   ", "GET,POST", "GET POST", "G:T"] {
+            let conf = LocationConf {
+                upstream: Some("upstream1".to_string()),
+                match_methods: Some(vec![bad.to_string()]),
+                ..Default::default()
+            };
+            let err = conf
+                .validate_with_upstream(Some(&upstream_names))
+                .expect_err(bad)
+                .to_string();
+            assert!(err.contains("match_methods"), "{bad}: {err}");
+        }
+
+        let base = LocationConf {
+            path: Some("/v1/items".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(0, base.predicate_count());
+        assert_eq!((521, 0), base.priority_key());
+
+        let with_methods = LocationConf {
+            match_methods: Some(vec!["GET".to_string(), "HEAD".to_string()]),
+            ..base.clone()
+        };
+        assert_eq!(1, with_methods.predicate_count());
+        assert_eq!((521, 1), with_methods.priority_key());
+
+        let with_all = LocationConf {
+            match_headers: Some(vec!["x-canary:1".to_string()]),
+            match_query: Some(vec!["v:2".to_string()]),
+            match_cookies: Some(vec!["beta".to_string()]),
+            ..with_methods
+        };
+        assert_eq!(4, with_all.predicate_count());
+        assert_eq!((521, 4), with_all.priority_key());
     }
 
     #[test]

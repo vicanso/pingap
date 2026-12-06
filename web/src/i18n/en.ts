@@ -901,6 +901,10 @@ export default {
       "Where a request goes when the upstream has no backend for it (none healthy, circuits open), or could not be connected to and no retry is left. Never for a response the upstream sent.",
     rewrite: "Path Rewrite",
     rewritePlaceholder: "Input the rewrite for path(e.g. ^/api/ /)",
+    matchMethods: "Match Methods",
+    matchMethodsPlaceholder: "Input HTTP method (e.g. GET or HEAD)",
+    matchMethodsTips:
+      "Optional HTTP methods matched case-insensitively (e.g. GET, HEAD, PURGE). Requests using other methods fall through to lower-priority locations; equal-weight locations with more active predicates match first.",
     matchHeaders: "Match Headers",
     matchHeadersPlaceholder: "Input header condition(e.g. X-Env:prod or X-Env)",
     matchQuery: "Match Query",

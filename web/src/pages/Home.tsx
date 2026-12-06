@@ -1,4 +1,4 @@
-import useConfigState, { getLocationWeight } from "@/states/config";
+import useConfigState, { compareLocationsByPriority } from "@/states/config";
 import { CheckCircle2, ChevronRight, Plus } from "lucide-react";
 import { Link } from "react-router-dom";
 import { cn } from "@/lib/utils";
@@ -151,10 +151,9 @@ export default function Home() {
   streamSummary.sort((a, b) => a.name.localeCompare(b.name));
 
   const locationSummary: Summary[] = [];
-  const locationSummaryWeight: Record<string, number> = {};
   if (config.locations) {
-    listify(config.locations, (name, value) => {
-      locationSummaryWeight[name] = getLocationWeight(value);
+    const locationsMap = config.locations;
+    listify(locationsMap, (name, value) => {
       const match = [value.host, value.path || "/"].filter(Boolean).join(" ");
       locationSummary.push({
         name,
@@ -162,10 +161,8 @@ export default function Home() {
         value: match,
       });
     });
-    locationSummary.sort(
-      (a, b) =>
-        (locationSummaryWeight[b.name] || 0) -
-        (locationSummaryWeight[a.name] || 0),
+    locationSummary.sort((a, b) =>
+      compareLocationsByPriority(locationsMap[a.name], locationsMap[b.name]),
     );
   }
 

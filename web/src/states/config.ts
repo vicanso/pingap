@@ -118,6 +118,7 @@ export interface Location {
   includes?: string[];
   grpc_web?: boolean;
   remark?: string;
+  match_methods?: string[];
   match_headers?: string[];
   match_query?: string[];
   match_cookies?: string[];
@@ -153,6 +154,28 @@ export function getLocationWeight(location: Location) {
     }
   }
   return weight;
+}
+
+export function getLocationPredicateCount(location: Location) {
+  const hasItems = (items?: string[]) =>
+    Array.isArray(items) && items.some((item) => item.trim().length > 0);
+  return (
+    Number(hasItems(location.match_methods)) +
+    Number(hasItems(location.match_headers)) +
+    Number(hasItems(location.match_query)) +
+    Number(hasItems(location.match_cookies))
+  );
+}
+
+export function compareLocationsByPriority(a?: Location, b?: Location) {
+  const weightDiff =
+    (b ? getLocationWeight(b) : -1) - (a ? getLocationWeight(a) : -1);
+  if (weightDiff !== 0) {
+    return weightDiff;
+  }
+  const countA = a ? getLocationPredicateCount(a) : 0;
+  const countB = b ? getLocationPredicateCount(b) : 0;
+  return countB - countA;
 }
 
 export interface Server {

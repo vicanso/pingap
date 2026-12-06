@@ -370,9 +370,9 @@ server "https" {
 
 In KDL a node with one value is that value and a node with several is a list.
 The fields that are always lists (`addrs`, `locations`, `plugins`, `includes`,
-`modules`, `proxy_set_headers`, `proxy_add_headers`, `match_headers`,
-`match_query`, `match_cookies`, `trusted_proxies`, `webhook_notifications`,
-`webhook_headers`, `labels`) are lists with one value too. For any other field, a plugin's for example, a
+`modules`, `proxy_set_headers`, `proxy_add_headers`, `match_methods`,
+`match_headers`, `match_query`, `match_cookies`, `trusted_proxies`,
+`webhook_notifications`, `webhook_headers`, `labels`) are lists with one value too. For any other field, a plugin's for example, a
 list of one is written with `item` children, which is also what `--to-kdl`
 produces:
 
