@@ -771,7 +771,11 @@ fn migrate_backend_stats(
     allowed_addrs: &HashSet<String>,
     is_new_static: bool,
 ) -> Result<MigratedBackendStats> {
-    if !conf.enable_backend_stats.unwrap_or(has_circuit_breaker) {
+    let slow_threshold = conf.backend_slow_threshold.filter(|d| !d.is_zero());
+    if !conf
+        .enable_backend_stats
+        .unwrap_or(has_circuit_breaker || slow_threshold.is_some())
+    {
         return Ok(MigratedBackendStats {
             stats: None,
             prune_target: None,
@@ -783,11 +787,14 @@ fn migrate_backend_stats(
     let failure_codes = parse_failure_status_codes(conf)?;
     let Some(prev_stats) = &previous.backend_stats else {
         return Ok(MigratedBackendStats {
-            stats: Some(Arc::new(BackendStats::new(interval, failure_codes))),
+            stats: Some(Arc::new(
+                BackendStats::new(interval, failure_codes)
+                    .with_slow_threshold(slow_threshold),
+            )),
             prune_target: None,
         });
     };
-    if prev_stats.matches_config(interval, &failure_codes) {
+    if prev_stats.matches_config(interval, &failure_codes, slow_threshold) {
         let prune =
             is_new_static.then(|| (prev_stats.clone(), allowed_addrs.clone()));
         return Ok(MigratedBackendStats {
@@ -795,7 +802,10 @@ fn migrate_backend_stats(
             prune_target: prune,
         });
     }
-    let new_stats = Arc::new(BackendStats::new(interval, failure_codes));
+    let new_stats = Arc::new(
+        BackendStats::new(interval, failure_codes)
+            .with_slow_threshold(slow_threshold),
+    );
     new_stats.copy_consecutive_from(prev_stats, allowed_addrs);
     Ok(MigratedBackendStats {
         stats: Some(new_stats),

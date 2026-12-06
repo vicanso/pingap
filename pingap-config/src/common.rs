@@ -758,6 +758,13 @@ pub struct UpstreamConf {
     #[serde(with = "pingap_util::duration_serde")]
     pub backend_stats_interval: Option<Duration>,
 
+    /// Upstream response-header latency threshold above which a response is
+    /// counted as a Slow Outlier failure in `backend_stats` / circuit breaking,
+    /// without aborting the response or penalizing body streaming.
+    #[serde(default)]
+    #[serde(with = "pingap_util::duration_serde")]
+    pub backend_slow_threshold: Option<Duration>,
+
     /// Application Layer Protocol Negotiation for TLS
     pub alpn: Option<String>,
 
@@ -818,6 +825,12 @@ pub struct UpstreamConf {
     /// 2 GiB - 1; pingora defaults to 8 MiB.
     #[serde(default, serialize_with = "serialize_byte_size")]
     pub h2_connection_window_size: Option<ByteSize>,
+
+    /// Interval for sending HTTP/2 PING frames on upstream HTTP/2 connections
+    /// (`alpn = "H2"` or `"H2H1"`) to detect and evict unresponsive connections.
+    #[serde(default)]
+    #[serde(with = "pingap_util::duration_serde")]
+    pub h2_ping_interval: Option<Duration>,
 
     /// Timeout for establishing new connections
     #[serde(default)]
@@ -972,6 +985,20 @@ impl Validate for UpstreamConf {
         if self.slow_start.is_some_and(|d| d.is_zero()) {
             return Err(Error::Invalid {
                 message: "slow_start must be greater than zero".to_string(),
+            });
+        }
+
+        if self.backend_slow_threshold.is_some_and(|d| d.is_zero()) {
+            return Err(Error::Invalid {
+                message: "backend_slow_threshold must be greater than zero"
+                    .to_string(),
+            });
+        }
+
+        if self.h2_ping_interval.is_some_and(|d| d.is_zero()) {
+            return Err(Error::Invalid {
+                message: "h2_ping_interval must be greater than zero"
+                    .to_string(),
             });
         }
 
@@ -4547,6 +4574,74 @@ h2_connection_window_size = "16mib"
             true,
             err.contains("h2 connection window size should be between"),
             "{err}"
+        );
+    }
+
+    #[test]
+    fn test_upstream_slow_threshold_and_h2_ping_interval() {
+        let conf: UpstreamConf = toml::from_str(
+            r#"
+addrs = ["127.0.0.1:8080"]
+alpn = "H2"
+backend_slow_threshold = "500ms"
+h2_ping_interval = "15s"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            Some(Duration::from_millis(500)),
+            conf.backend_slow_threshold
+        );
+        assert_eq!(Some(Duration::from_secs(15)), conf.h2_ping_interval);
+        assert_eq!(true, conf.validate().is_ok());
+
+        let toml = toml::to_string(&conf).unwrap();
+        assert_eq!(true, toml.contains("backend_slow_threshold = \"500ms\""));
+        assert_eq!(true, toml.contains("h2_ping_interval = \"15s\""));
+        let restored: UpstreamConf = toml::from_str(&toml).unwrap();
+        assert_eq!(
+            conf.backend_slow_threshold,
+            restored.backend_slow_threshold
+        );
+        assert_eq!(conf.h2_ping_interval, restored.h2_ping_interval);
+
+        // Absent by default.
+        let base = UpstreamConf {
+            addrs: vec!["127.0.0.1:8080".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(None, base.backend_slow_threshold);
+        assert_eq!(None, base.h2_ping_interval);
+        assert_eq!(true, base.validate().is_ok());
+
+        // Policy hash key reflects both fields so hot reload triggers rebuild.
+        let mut with_slow = base.clone();
+        with_slow.backend_slow_threshold = Some(Duration::from_millis(500));
+        assert_ne!(base.policy_hash_key(), with_slow.policy_hash_key());
+
+        let mut with_ping = base.clone();
+        with_ping.h2_ping_interval = Some(Duration::from_secs(15));
+        assert_ne!(base.policy_hash_key(), with_ping.policy_hash_key());
+
+        // Zero duration is rejected for both fields.
+        let zero_slow = UpstreamConf {
+            addrs: vec!["127.0.0.1:8080".to_string()],
+            backend_slow_threshold: Some(Duration::ZERO),
+            ..Default::default()
+        };
+        assert_eq!(
+            "Invalid error backend_slow_threshold must be greater than zero",
+            zero_slow.validate().unwrap_err().to_string()
+        );
+
+        let zero_ping = UpstreamConf {
+            addrs: vec!["127.0.0.1:8080".to_string()],
+            h2_ping_interval: Some(Duration::ZERO),
+            ..Default::default()
+        };
+        assert_eq!(
+            "Invalid error h2_ping_interval must be greater than zero",
+            zero_ping.validate().unwrap_err().to_string()
         );
     }
 

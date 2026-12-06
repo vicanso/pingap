@@ -2951,6 +2951,8 @@ min_send_rate = "4096B"
     #[tokio::test]
     async fn test_reload_streams_runtime_forgets_removed_stream_metrics() {
         let _lock = APPLY_CONFIG_TEST_LOCK.lock().await;
+        let _shutdown_lock =
+            crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
         let _reset = GlobalTestReset;
 
         let pid = std::process::id();
@@ -2988,6 +2990,8 @@ min_send_rate = "4096B"
     #[tokio::test]
     async fn test_preview_left_for_restart_is_pure_and_accurate() {
         let _lock = APPLY_CONFIG_TEST_LOCK.lock().await;
+        let _shutdown_lock =
+            crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
         let _reset = GlobalTestReset;
         super::set_acme_here(true, false);
 

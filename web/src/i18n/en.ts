@@ -1061,6 +1061,9 @@ export default {
     h2ConnectionWindowSize: "H2 Connection Window Size",
     h2ConnectionWindowSizePlaceholder:
       "Input the HTTP/2 connection-level flow-control window, e.g. 8mib",
+    h2PingInterval: "H2 Ping Interval",
+    h2PingIntervalPlaceholder:
+      "Input HTTP/2 PING keep-alive interval for H2/H2H1 upstreams, e.g. 15s",
     sni: "Sni",
     sniPlaceholder:
       "Input server name indication (e.g. api.example.com or $host)",
@@ -1078,6 +1081,11 @@ export default {
     backendStatsInterval: "Backend Stats Interval",
     backendStatsIntervalPlaceholder:
       "Input the backend stats interval(e.g. 60s)",
+    backendSlowThreshold: "Slow Outlier Threshold",
+    backendSlowThresholdPlaceholder:
+      "Input upstream header latency threshold (e.g. 500ms)",
+    backendSlowThresholdTips:
+      "Responses whose upstream response headers exceed this wait time count as failures toward circuit breaking without aborting the response or penalizing streaming bodies.",
     circuitBreakMaxConsecutiveFailures:
       "Circuit Break Max Consecutive Failures",
     circuitBreakMaxConsecutiveFailuresPlaceholder:

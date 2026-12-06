@@ -154,6 +154,11 @@ addrs = ["127.0.0.1:5000", "127.0.0.1:5001 10"]
 # shared by every stream on the connection, between 1 and 2GiB - 1.
 # Default `8mib` (pingora default)
 # h2_connection_window_size = "8mib"
+#
+# Interval for sending HTTP/2 PING frames on upstream HTTP/2 connections
+# (`alpn = "h2"` or `"h2h1"`) to detect and evict unresponsive connections.
+# Default `none`
+# h2_ping_interval = "15s"
 
 # How long to wait before giving up establishing a TCP connection
 # Default `none`
@@ -245,6 +250,12 @@ addrs = ["127.0.0.1:5000", "127.0.0.1:5001 10"]
 # A connection that could not be made always counts.
 # Default `none` (every 5xx)
 # backend_failure_status_code = "500,502,503,504"
+
+# Upstream response-header latency threshold above which a response counts as a
+# Slow Outlier failure in backend_stats / circuit breaking without aborting the
+# response or penalizing subsequent body streaming.
+# Default `none`
+# backend_slow_threshold = "5s"
 
 # The window the requests and failures of a backend are counted over.
 # At least `1ms`. Default `1m`

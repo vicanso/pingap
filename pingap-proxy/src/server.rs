@@ -915,6 +915,11 @@ fn classify_proxy_error(e: &pingora::Error) -> (u16, bool) {
                 pingora::ErrorSource::Upstream => match e.etype() {
                     ConnectTimedout | ReadTimedout | WriteTimedout
                     | TLSHandshakeTimedout => (504, false),
+                    t if *t
+                        == pingora::protocols::http::v2::client::PING_TIMEDOUT =>
+                    {
+                        (504, false)
+                    },
                     _ => (502, false),
                 },
                 pingora::ErrorSource::Downstream => match e.etype() {
@@ -2834,6 +2839,7 @@ impl ProxyHttp for Server {
         );
         if e.retry() {
             ctx.upstream.status = None;
+            ctx.upstream.header_wait_started_at = None;
             if !connection_only {
                 remember_failed_backend(ctx);
             }
@@ -2917,6 +2923,12 @@ impl ProxyHttp for Server {
                 "the query of the request can not be sent to the upstream",
             ));
         }
+        ctx.upstream.header_wait_started_at = ctx
+            .upstream
+            .upstream_instance
+            .as_ref()
+            .is_some_and(|u| u.has_slow_threshold())
+            .then(Instant::now);
         Ok(())
     }
     /// Filters request body chunks before sending upstream.
@@ -2957,6 +2969,11 @@ impl ProxyHttp for Server {
         // keep. Not what comes after a 101, which is no body.
         if session.was_upgraded() {
             return Ok(());
+        }
+        if ctx.upstream.header_wait_started_at.is_some()
+            && ctx.upstream.status.is_none()
+        {
+            ctx.upstream.header_wait_started_at = Some(Instant::now());
         }
         if let Some(handlers) = ctx
             .features
@@ -3269,9 +3286,17 @@ impl ProxyHttp for Server {
         if is_interim_response(upstream_response.status) {
             return Ok(());
         }
+        let header_latency = ctx
+            .upstream
+            .header_wait_started_at
+            .take()
+            .map(|started_at| started_at.elapsed());
         if let Some(upstream_instance) = &ctx.upstream.upstream_instance {
-            upstream_instance
-                .on_response(&ctx.upstream.address, upstream_response.status);
+            upstream_instance.on_response_with_latency(
+                &ctx.upstream.address,
+                upstream_response.status,
+                header_latency,
+            );
         }
         ctx.upstream.status = Some(upstream_response.status);
 
@@ -6910,6 +6935,7 @@ addr = "127.0.0.1:6188"
             ReadTimedout,
             WriteTimedout,
             TLSHandshakeTimedout,
+            pingora::protocols::http::v2::client::PING_TIMEDOUT,
         ] {
             assert_eq!((504, false), classify_proxy_error(&up(timeout)));
         }
@@ -9773,5 +9799,305 @@ tls_client_crl = "{}"
             .await
             .unwrap_err();
         assert_eq!(pingora::ErrorType::HTTPStatus(421), *err.etype());
+    }
+
+    #[tokio::test]
+    async fn test_slow_outlier_header_latency_ejection_end_to_end() {
+        use pingora::apps::ServerApp;
+        use pingora::protocols::GetSocketDigest;
+        use pingora::protocols::l4::stream::Stream as L4Stream;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn spawn_backend<F, Fut>(handler: F) -> String
+        where
+            F: Fn(tokio::net::TcpStream) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = ()> + Send,
+        {
+            let listener =
+                tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let handler = Arc::new(handler);
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let h = handler.clone();
+                    tokio::spawn(async move {
+                        h(stream).await;
+                    });
+                }
+            });
+            addr
+        }
+
+        async fn read_http_request_end(stream: &mut tokio::net::TcpStream) {
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 512];
+            let mut body_expected: Option<usize> = None;
+            let mut header_end = 0usize;
+            loop {
+                let n = stream.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if body_expected.is_none()
+                    && let Some(pos) =
+                        buf.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    header_end = pos + 4;
+                    let head = String::from_utf8_lossy(&buf[..pos]);
+                    let len = head
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    body_expected = Some(len);
+                }
+                if let Some(len) = body_expected
+                    && buf.len() >= header_end + len
+                {
+                    break;
+                }
+            }
+        }
+
+        async fn send_raw_and_read(
+            proxy_addr: std::net::SocketAddr,
+            raw_req: Vec<u8>,
+            slow_second_half: Option<Vec<u8>>,
+        ) -> String {
+            let mut client =
+                tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+            client.write_all(&raw_req).await.unwrap();
+            if let Some(rest) = slow_second_half {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                client.write_all(&rest).await.unwrap();
+            }
+            let mut out = Vec::new();
+            let mut tmp = [0u8; 1024];
+            loop {
+                let n = client.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                out.extend_from_slice(&tmp[..n]);
+            }
+            String::from_utf8_lossy(&out).into_owned()
+        }
+
+        // 1. Slow response headers (> 80ms) still serve full body to the client,
+        //    and trip the consecutive-failure breaker so subsequent requests
+        //    route only to the healthy peer.
+        let slow_header_hits = Arc::new(AtomicU64::new(0));
+        let slow_hits_clone = slow_header_hits.clone();
+        let slow_addr = spawn_backend(move |mut stream| {
+            let hits = slow_hits_clone.clone();
+            async move {
+                read_http_request_end(&mut stream).await;
+                hits.fetch_add(1, Ordering::Relaxed);
+                tokio::time::sleep(Duration::from_millis(130)).await;
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nslow-head",
+                    )
+                    .await;
+            }
+        })
+        .await;
+
+        let fast_addr = spawn_backend(move |mut stream| async move {
+            read_http_request_end(&mut stream).await;
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nfast-peer",
+                )
+                .await;
+        })
+        .await;
+
+        let toml_ejection = format!(
+            r#"
+[upstreams.pool]
+addrs = ["{slow_addr}", "{fast_addr}"]
+backend_slow_threshold = "80ms"
+circuit_break_max_consecutive_failures = 1
+circuit_break_open_duration = "30s"
+
+[locations.lo]
+upstream = "pool"
+path = "/"
+
+[servers.test]
+addr = "127.0.0.1:0"
+locations = ["lo"]
+"#,
+        );
+        let server = new_server_from(&toml_ejection, None);
+        let up = server.upstream_provider.get("pool").unwrap();
+        let conf = Arc::new(configuration::ServerConf::default());
+        let mut http_logic = http_proxy(&conf, server);
+        http_logic.server_options = Some(HttpServerOptions::default());
+        let app = Arc::new(http_logic);
+        let listener =
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let proxy_task = tokio::spawn(async move {
+            while let Ok((accepted, _)) = listener.accept().await {
+                let app = app.clone();
+                let rx = rx.clone();
+                tokio::spawn(async move {
+                    let mut stream = L4Stream::from(accepted);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::io::AsRawFd;
+                        let fd = stream.as_raw_fd();
+                        stream.set_socket_digest(
+                            pingora::protocols::SocketDigest::from_raw_fd(fd),
+                        );
+                    }
+                    let _ = app.process_new(Box::new(stream), &rx).await;
+                });
+            }
+        });
+
+        let get_req =
+            b"GET /test HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"
+                .to_vec();
+        let mut saw_slow_ok = false;
+        let mut routed_to_fast_after_open = 0u32;
+        for _ in 0..5 {
+            let resp =
+                send_raw_and_read(proxy_addr, get_req.clone(), None).await;
+            assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+            if resp.ends_with("slow-head") {
+                saw_slow_ok = true;
+            } else if saw_slow_ok && resp.ends_with("fast-peer") {
+                routed_to_fast_after_open += 1;
+            }
+        }
+        assert!(
+            saw_slow_ok,
+            "slow backend response should still succeed for caller"
+        );
+        assert!(routed_to_fast_after_open >= 2);
+        assert_eq!(1, slow_header_hits.load(Ordering::Relaxed));
+        assert_eq!(Some(&1), up.stats().circuit_states.get(&slow_addr));
+        proxy_task.abort();
+
+        // 2. Fast headers + slow streaming body, slow client upload, and
+        //    103 Early Hints + fast final 200 OK must NOT trip circuit breaker.
+        let stream_addr = spawn_backend(move |mut stream| async move {
+            read_http_request_end(&mut stream).await;
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\n",
+                )
+                .await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n6\r\nhello \r\n",
+                )
+                .await;
+            tokio::time::sleep(Duration::from_millis(130)).await;
+            let _ = stream.write_all(b"6\r\nstream\r\n0\r\n\r\n").await;
+        })
+        .await;
+
+        let toml_stream = format!(
+            r#"
+[upstreams.stream_up]
+addrs = ["{stream_addr}"]
+backend_slow_threshold = "80ms"
+circuit_break_max_consecutive_failures = 1
+circuit_break_open_duration = "30s"
+
+[locations.lo]
+upstream = "stream_up"
+path = "/"
+
+[servers.test]
+addr = "127.0.0.1:0"
+locations = ["lo"]
+"#,
+        );
+        let server2 = new_server_from(&toml_stream, None);
+        let up2 = server2.upstream_provider.get("stream_up").unwrap();
+        let mut http_logic2 = http_proxy(&conf, server2);
+        http_logic2.server_options = Some(HttpServerOptions::default());
+        let app2 = Arc::new(http_logic2);
+        let listener2 =
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr2 = listener2.local_addr().unwrap();
+        let (_tx2, rx2) = tokio::sync::watch::channel(false);
+        let proxy_task2 = tokio::spawn(async move {
+            while let Ok((accepted, _)) = listener2.accept().await {
+                let app = app2.clone();
+                let rx = rx2.clone();
+                tokio::spawn(async move {
+                    let mut stream = L4Stream::from(accepted);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::io::AsRawFd;
+                        let fd = stream.as_raw_fd();
+                        stream.set_socket_digest(
+                            pingora::protocols::SocketDigest::from_raw_fd(fd),
+                        );
+                    }
+                    let _ = app.process_new(Box::new(stream), &rx).await;
+                });
+            }
+        });
+
+        // Streaming response with 103 Early Hints and 130ms body gap.
+        let resp_stream = send_raw_and_read(proxy_addr2, get_req, None).await;
+        assert!(resp_stream.contains("hello "), "{resp_stream}");
+        assert!(resp_stream.contains("stream"), "{resp_stream}");
+        assert_ne!(Some(&1), up2.stats().circuit_states.get(&stream_addr));
+        assert_eq!(
+            1,
+            up2.stats()
+                .backend_stats
+                .get(&stream_addr)
+                .unwrap()
+                .total_requests
+        );
+        assert_eq!(
+            0.0,
+            up2.stats()
+                .backend_stats
+                .get(&stream_addr)
+                .unwrap()
+                .failure_rate_percent
+        );
+
+        // Slow client upload (120ms pause before second chunk of POST body).
+        let post_head = b"POST /upload HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\nConnection: close\r\n\r\nhello".to_vec();
+        let post_tail = b"world".to_vec();
+        let resp_post =
+            send_raw_and_read(proxy_addr2, post_head, Some(post_tail)).await;
+        assert!(resp_post.contains("hello "), "{resp_post}");
+        assert_ne!(Some(&1), up2.stats().circuit_states.get(&stream_addr));
+        assert_eq!(
+            2,
+            up2.stats()
+                .backend_stats
+                .get(&stream_addr)
+                .unwrap()
+                .total_requests
+        );
+        assert_eq!(
+            0.0,
+            up2.stats()
+                .backend_stats
+                .get(&stream_addr)
+                .unwrap()
+                .failure_rate_percent
+        );
+        proxy_task2.abort();
     }
 }

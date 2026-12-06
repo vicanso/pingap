@@ -16,14 +16,15 @@ What is on `main` and in no release yet.
   `100` concurrent HTTP/2 streams per upstream connection instead of
   pingora's default of `1`. Set `max_h2_streams = 1` explicitly if a backend
   requires a single stream per connection.
-- **`backend_stats` is enabled automatically for circuit breakers.** When
-  `circuit_break_max_consecutive_failures` or
-  `circuit_break_max_failure_percent` is configured and `enable_backend_stats`
-  is unset, backend stats collection turns on automatically so circuit
-  breaking works without a separate `enable_backend_stats = true`. Setting
+- **`backend_stats` is enabled automatically for circuit breakers and
+  Slow Outliers.** When `circuit_break_max_consecutive_failures`,
+  `circuit_break_max_failure_percent`, or `backend_slow_threshold` is
+  configured and `enable_backend_stats` is unset, backend stats collection
+  turns on automatically so circuit breaking and `Slow Outlier` tracking work
+  without a separate `enable_backend_stats = true`. Setting
   `enable_backend_stats = false` explicitly still disables stats (and
-  therefore circuit breaking) and emits a validation warning at startup,
-  `pingap -t`, and reload.
+  therefore circuit breaking / slow outlier tracking) and emits a validation
+  warning at startup, `pingap -t`, and reload.
 - **Upstreams targeting port `443` without `sni` log a warning.** Pingap
   only opens TLS to an upstream when `sni` is set; omitting `sni` sends
   plain HTTP to `:443`. Startup, `pingap -t`, and reloads now warn once per
@@ -50,6 +51,12 @@ What is on `main` and in no release yet.
     health-check recovery, circuit-breaker closure, or post-startup
     discovery (`round_robin`, `least_conn`, and new `sticky` sessions).
     Unset keeps full weight immediately. See
+    [pingap-upstream](../pingap-upstream/README.md).
+  - `[upstreams.*]` adds `backend_slow_threshold` (`Slow Outlier` ejection when
+    upstream response-header latency exceeds the threshold, without aborting the
+    response or penalizing streaming bodies / slow client uploads) and
+    `h2_ping_interval` (periodic HTTP/2 `PING` keep-alive frames on `h2`/`h2h1`
+    upstream connections, classifying ping timeouts as `504`). See
     [pingap-upstream](../pingap-upstream/README.md).
   - The [`cache`](../pingap-plugin/docs/cache.md) plugin adds `use_stale`,
     `stale_if_error`, `stale_while_revalidate`, `lock_age`, `lock_timeout`,
@@ -206,6 +213,7 @@ What is on `main` and in no release yet.
   A project that pins tokio below 1.54 can move to 1.54.1.
 - **pingap-config**: `PingapConfig` adds `streams: HashMap<String, StreamConf>`,
   alongside `StreamConf`, `UpstreamConf.slow_start`,
+  `UpstreamConf.backend_slow_threshold`, `UpstreamConf.h2_ping_interval`,
   `UpstreamConf::policy_hash_key`, `LocationConf.match_methods`,
   `LocationConf::predicate_count`, `LocationConf::priority_key`,
   `LocationConf.retry_status_codes`,
@@ -225,14 +233,19 @@ What is on `main` and in no release yet.
   [pingap-discovery](../pingap-discovery/README.md).
 - **pingap-upstream**: adds `prepare_upstreams` and `PreparedUpstreams` for
   two-phase live upstream reloads (in-place Endpoint Refresh and
-  state-migrating Upstream Rebuild), and replaces the public `Upstream.key`
-  field with `Upstream::key(&self) -> String`.
+  state-migrating Upstream Rebuild), adds `BackendStats::with_slow_threshold`,
+  `BackendStats::slow_threshold`, `BackendStats::on_response_with_latency`,
+  and a `slow_threshold` parameter to `BackendStats::matches_config`, and
+  replaces the public `Upstream.key` field with `Upstream::key(&self) -> String`.
 - **pingap-core**: `ConnectionInfo::remote_addr` and
   `ConnectionInfo::server_addr` changed from `Option<String>` to
   `Option<AddrStr>` (stack-inlined up to 45 bytes with
   `Deref<Target = str>`), `get_remote_addr_str` is available alongside
   `get_remote_addr` to avoid per-request `String` allocations,
   `UpstreamInfo.address` is `Arc<str>` (like `location` and `name`),
+  `UpstreamInfo` adds `header_wait_started_at: Option<Instant>`,
+  `UpstreamInstance` adds default `on_response_with_latency` and
+  `has_slow_threshold` methods,
   `OtelTracer::new_upstream_span` takes `impl Into<Cow<'static, str>>`,
   `ConnectionInfo` adds `proxy_protocol_tlvs: Option<Arc<ProxyProtocolTlvs>>`,
   `ConnInfo` and `DigestDetail` add `tls_client_auth_policy_id: u128`,

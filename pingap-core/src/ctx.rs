@@ -530,6 +530,25 @@ pub trait UpstreamInstance: Send + Sync {
     /// Nothing happens for an upstream that keeps no stats of its
     /// backends.
     fn on_response(&self, address: &str, status: StatusCode);
+    /// The backend at `address` answered with `status` after waiting
+    /// `header_latency` for its response headers. Defaults to
+    /// [`Self::on_response`]; implementations with `backend_slow_threshold`
+    /// also count responses whose `header_latency` exceeds that threshold as a
+    /// failure.
+    fn on_response_with_latency(
+        &self,
+        address: &str,
+        status: StatusCode,
+        header_latency: Option<Duration>,
+    ) {
+        let _ = header_latency;
+        self.on_response(address, status);
+    }
+    /// Whether this upstream evaluates upstream response-header latency against
+    /// a configured `Slow Outlier` threshold (`backend_slow_threshold`).
+    fn has_slow_threshold(&self) -> bool {
+        false
+    }
     /// Marks the request as finished on this upstream.
     ///
     /// Returns the number of in-flight requests still being processed *after*
@@ -660,6 +679,11 @@ pub struct UpstreamInfo {
     /// Whether an upstream HTTP response status triggered a retry under
     /// `retry_status_codes`.
     pub status_retried: bool,
+    /// Timestamp when the current upstream attempt started waiting for
+    /// response headers (refreshed as request-body chunks arrive prior to
+    /// response headers); `None` when `backend_slow_threshold` is not active
+    /// or once the final response headers have arrived.
+    pub header_wait_started_at: Option<Instant>,
 }
 
 impl Default for UpstreamInfo {
@@ -685,6 +709,7 @@ impl Default for UpstreamInfo {
             backend_inflight: None,
             sticky_cookie: None,
             status_retried: false,
+            header_wait_started_at: None,
         }
     }
 }

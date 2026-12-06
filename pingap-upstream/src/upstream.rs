@@ -776,6 +776,10 @@ pub struct Upstream {
     /// upstream; `None` keeps pingora's default.
     h2_connection_window_size: Option<u32>,
 
+    /// Interval for sending HTTP/2 PING frames on upstream HTTP/2 connections;
+    /// `None` keeps pingora's default (disabled).
+    h2_ping_interval: Option<Duration>,
+
     /// Maximum number of concurrent HTTP/2 streams per connection.
     /// When unset, Pingora's default (1) is used.
     max_h2_streams: Option<usize>,
@@ -1887,17 +1891,21 @@ impl Upstream {
         let circuit_breaker_states = opts
             .circuit_breaker_override
             .or_else(|| new_circuit_breaker_states(conf));
+        let slow_threshold =
+            conf.backend_slow_threshold.filter(|d| !d.is_zero());
         let backend_stats = if let Some(stats) = opts.backend_stats_override {
             Some(stats)
-        } else if conf
-            .enable_backend_stats
-            .unwrap_or(circuit_breaker_states.is_some())
-        {
-            Some(Arc::new(BackendStats::new(
-                conf.backend_stats_interval
-                    .unwrap_or_else(|| Duration::from_secs(60)),
-                failure_status_codes,
-            )))
+        } else if conf.enable_backend_stats.unwrap_or(
+            circuit_breaker_states.is_some() || slow_threshold.is_some(),
+        ) {
+            Some(Arc::new(
+                BackendStats::new(
+                    conf.backend_stats_interval
+                        .unwrap_or_else(|| Duration::from_secs(60)),
+                    failure_status_codes,
+                )
+                .with_slow_threshold(slow_threshold),
+            ))
         } else {
             None
         };
@@ -1945,6 +1953,7 @@ impl Upstream {
             h2_connection_window_size: h2_window_size(
                 conf.h2_connection_window_size,
             ),
+            h2_ping_interval: conf.h2_ping_interval.filter(|d| !d.is_zero()),
             max_h2_streams: conf.max_h2_streams,
             connection_timeout: conf.connection_timeout,
             total_connection_timeout: conf.total_connection_timeout,
@@ -2691,9 +2700,10 @@ impl Upstream {
         // What this side shows of itself, where the backend asks. A part
         // of what pingora keeps connections apart by.
         p.client_cert_key.clone_from(&self.client_cert_key);
-        // HTTP/2 flow-control windows advertised to this upstream
+        // HTTP/2 flow-control windows and PING keep-alive advertised to this upstream
         p.options.h2_stream_window_size = self.h2_stream_window_size;
         p.options.h2_connection_window_size = self.h2_connection_window_size;
+        p.options.h2_ping_interval = self.h2_ping_interval;
         // Default to 100 concurrent HTTP/2 streams per connection instead
         // of Pingora's default of 1 so H2/H2H1 upstreams multiplex out of
         // the box; an explicit `max_h2_streams = 1` restores single-stream.
@@ -3011,11 +3021,29 @@ impl UpstreamInstance for Upstream {
         }
     }
     fn on_response(&self, address: &str, status: StatusCode) {
+        self.on_response_with_latency(address, status, None);
+    }
+    fn on_response_with_latency(
+        &self,
+        address: &str,
+        status: StatusCode,
+        header_latency: Option<Duration>,
+    ) {
         let Some(backend_stats) = &self.backend_stats else {
             return;
         };
-        debug!(target: LOG_TARGET, address, status = status.to_string(), "on_response");
-        let is_request_failure = backend_stats.on_response(address, status);
+        debug!(
+            target: LOG_TARGET,
+            address,
+            status = status.to_string(),
+            header_latency = ?header_latency,
+            "on_response"
+        );
+        let is_request_failure = backend_stats.on_response_with_latency(
+            address,
+            status,
+            header_latency,
+        );
         if let Some(circuit_breaker_states) = &self.circuit_breaker_states {
             let prev_state = self
                 .slow_start
@@ -3035,6 +3063,11 @@ impl UpstreamInstance for Upstream {
                 slow_start.note_recovered(&addr);
             }
         }
+    }
+    fn has_slow_threshold(&self) -> bool {
+        self.backend_stats
+            .as_ref()
+            .is_some_and(|stats| stats.slow_threshold().is_some())
     }
 }
 
@@ -3620,6 +3653,29 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(DEFAULT_MAX_H2_STREAMS, peer.options.max_h2_streams);
+        assert_eq!(None, peer.options.h2_ping_interval);
+
+        // Configured `h2_ping_interval` reaches PeerOptions.
+        let up = Upstream::new(
+            "h2ping",
+            &UpstreamConf {
+                addrs: vec!["192.168.1.1:8001".to_string()],
+                alpn: Some("H2".to_string()),
+                h2_ping_interval: Some(Duration::from_secs(15)),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        let mut client_ip = None;
+        let peer = up
+            .new_http_peer(&session, &mut client_ip, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            Some(Duration::from_secs(15)),
+            peer.options.h2_ping_interval
+        );
     }
 
     #[tokio::test]
@@ -6056,7 +6112,7 @@ mod tests {
         let mut light_w3_hits = 0usize;
         let mut skewed_w3_hits = 0usize;
         let mut skewed_w1_hits = 0usize;
-        for _ in 0..300 {
+        for _ in 0..2_000 {
             let mut slot = None;
             let peer = up
                 .new_http_peer_for(
@@ -6082,10 +6138,11 @@ mod tests {
             }
             drop(slot);
         }
-        // Under WRR alone light_w3 and skewed_w3 have identical weights (4 * 3 = 12 each).
-        // P2C weighted_load must strongly prefer light_w3 over skewed_w3 and skewed_w1.
+        // Under WRR alone light_w3 and skewed_w3 have identical weights (4 * 3 = 12 each,
+        // 21.4% share). With 44/56 weight overloaded at load=12, two-choice P2C yields
+        // P(light_w3)=38.75% (~775/2000) vs P(skewed_w3)=16.58% (~332/2000, 2.34x ratio).
         assert!(
-            light_w3_hits > skewed_w3_hits * 2 && light_w3_hits >= 100,
+            light_w3_hits * 2 > skewed_w3_hits * 3 && light_w3_hits >= 600,
             "P2C should avoid skewed weight=3 backends: light_w3={light_w3_hits}, skewed_w3={skewed_w3_hits}, skewed_w1={skewed_w1_hits}"
         );
 
@@ -6946,5 +7003,171 @@ mod tests {
             "127.0.0.1:8101",
             set.iter().next().unwrap().addr.to_string()
         );
+    }
+
+    #[tokio::test]
+    async fn test_slow_outlier_circuit_breaker_and_rebuild_migration() {
+        use http::StatusCode;
+        use pingap_core::UpstreamInstance;
+
+        let addr_slow = "127.0.0.1:8201";
+        let addr_fast = "127.0.0.1:8202";
+        let mut conf = UpstreamConf {
+            addrs: vec![addr_slow.to_string(), addr_fast.to_string()],
+            backend_slow_threshold: Some(Duration::from_millis(100)),
+            circuit_break_max_consecutive_failures: Some(2),
+            circuit_break_open_duration: Some(Duration::from_millis(60)),
+            circuit_break_half_open_consecutive_success_threshold: Some(2),
+            slow_start: Some(Duration::from_secs(5)),
+            ..Default::default()
+        };
+        let up = Arc::new(Upstream::new("slow_cb", &conf, None).unwrap());
+        assert!(up.has_slow_threshold());
+        assert!(up.backend_stats.is_some());
+
+        // Response within threshold does not trip consecutive failures.
+        up.on_response_with_latency(
+            addr_slow,
+            StatusCode::OK,
+            Some(Duration::from_millis(100)),
+        );
+        assert_eq!(
+            0,
+            up.backend_stats
+                .as_ref()
+                .unwrap()
+                .get_consecutive_failures(addr_slow)
+        );
+
+        // Two slow 200 OK headers trip consecutive-failure breaker -> Open.
+        up.on_response_with_latency(
+            addr_slow,
+            StatusCode::OK,
+            Some(Duration::from_millis(150)),
+        );
+        up.on_response_with_latency(
+            addr_slow,
+            StatusCode::OK,
+            Some(Duration::from_millis(150)),
+        );
+        let cb = up.circuit_breaker_states.as_ref().unwrap();
+        assert_eq!(1, cb.get_state_code(addr_slow));
+
+        // After open duration, HalfOpen lets probes through; a slow probe reopens.
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        assert!(cb.is_backend_acceptable_str(addr_slow));
+        assert_eq!(2, cb.get_state_code(addr_slow));
+        up.on_response_with_latency(
+            addr_slow,
+            StatusCode::OK,
+            Some(Duration::from_millis(150)),
+        );
+        assert_eq!(1, cb.get_state_code(addr_slow));
+
+        // After another open duration, fast probes close the breaker and trigger slow_start.
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        assert!(cb.is_backend_acceptable_str(addr_slow));
+        up.on_response_with_latency(
+            addr_slow,
+            StatusCode::OK,
+            Some(Duration::from_millis(20)),
+        );
+        assert!(cb.is_backend_acceptable_str(addr_slow));
+        up.on_response_with_latency(
+            addr_slow,
+            StatusCode::OK,
+            Some(Duration::from_millis(20)),
+        );
+        assert_eq!(0, cb.get_state_code(addr_slow));
+
+        // Failure-rate circuit breaking also triggers on Slow Outliers.
+        let rate_up = Upstream::new(
+            "slow_rate",
+            &UpstreamConf {
+                addrs: vec![addr_slow.to_string()],
+                backend_slow_threshold: Some(Duration::from_millis(100)),
+                circuit_break_max_consecutive_failures: Some(100),
+                circuit_break_max_failure_percent: Some(50),
+                circuit_break_min_requests_threshold: Some(4),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        rate_up.on_response_with_latency(
+            addr_slow,
+            StatusCode::OK,
+            Some(Duration::from_millis(20)),
+        );
+        rate_up.on_response_with_latency(
+            addr_slow,
+            StatusCode::OK,
+            Some(Duration::from_millis(20)),
+        );
+        rate_up.on_response_with_latency(
+            addr_slow,
+            StatusCode::OK,
+            Some(Duration::from_millis(150)),
+        );
+        rate_up.on_response_with_latency(
+            addr_slow,
+            StatusCode::OK,
+            Some(Duration::from_millis(150)),
+        );
+        assert_eq!(
+            1,
+            rate_up
+                .circuit_breaker_states
+                .as_ref()
+                .unwrap()
+                .get_state_code(addr_slow)
+        );
+
+        // Rebuild migration: changing `h2_ping_interval` (same `backend_slow_threshold`)
+        // reuses the exact `Arc<BackendStats>`.
+        up.on_response_with_latency(
+            addr_fast,
+            StatusCode::OK,
+            Some(Duration::from_millis(200)),
+        );
+        let stats_before = Arc::clone(up.backend_stats.as_ref().unwrap());
+        conf.h2_ping_interval = Some(Duration::from_secs(15));
+        let provider =
+            Arc::new(MapProvider(HashMap::from([("slow_cb".to_string(), up)])));
+        let prepared = crate::prepare_upstreams(
+            &HashMap::from([("slow_cb".to_string(), conf.clone())]),
+            provider,
+            None,
+        )
+        .unwrap();
+        let (rebuilt_map, _) = prepared.activate().await;
+        let rebuilt_same_slow = rebuilt_map.get("slow_cb").unwrap();
+        assert!(Arc::ptr_eq(
+            &stats_before,
+            rebuilt_same_slow.backend_stats.as_ref().unwrap()
+        ));
+
+        // Rebuild migration: changing `backend_slow_threshold` constructs fresh
+        // `BackendStats` while preserving consecutive failure counters.
+        conf.backend_slow_threshold = Some(Duration::from_millis(250));
+        let provider2 = Arc::new(MapProvider(HashMap::from([(
+            "slow_cb".to_string(),
+            rebuilt_same_slow.clone(),
+        )])));
+        let prepared2 = crate::prepare_upstreams(
+            &HashMap::from([("slow_cb".to_string(), conf)]),
+            provider2,
+            None,
+        )
+        .unwrap();
+        let (rebuilt_map2, _) = prepared2.activate().await;
+        let rebuilt_changed_slow = rebuilt_map2.get("slow_cb").unwrap();
+        let stats_after = rebuilt_changed_slow.backend_stats.as_ref().unwrap();
+        assert!(!Arc::ptr_eq(&stats_before, stats_after));
+        assert_eq!(
+            Some(Duration::from_millis(250)),
+            stats_after.slow_threshold()
+        );
+        assert_eq!(1, stats_after.get_consecutive_failures(addr_fast));
     }
 }

@@ -414,6 +414,15 @@ export default function Upstreams() {
       span: 3,
       category: ExFormItemCategory.TEXT,
     },
+    {
+      name: "h2_ping_interval",
+      section: sec.tls,
+      label: upstreamI18n("h2PingInterval"),
+      placeholder: upstreamI18n("h2PingIntervalPlaceholder"),
+      defaultValue: upstreamConfig.h2_ping_interval,
+      span: 6,
+      category: ExFormItemCategory.TEXT,
+    },
     // Request-header policy towards the upstream. Unset means pingora's
     // standards-oriented default; each switch is an escape hatch for a
     // backend that still depends on the old passthrough behaviour.
@@ -593,6 +602,16 @@ export default function Upstreams() {
       category: ExFormItemCategory.TEXT,
     },
     {
+      name: "backend_slow_threshold",
+      section: sec.resilience,
+      label: upstreamI18n("backendSlowThreshold"),
+      placeholder: upstreamI18n("backendSlowThresholdPlaceholder"),
+      tips: upstreamI18n("backendSlowThresholdTips"),
+      defaultValue: upstreamConfig.backend_slow_threshold,
+      span: 6,
+      category: ExFormItemCategory.TEXT,
+    },
+    {
       name: "circuit_break_max_consecutive_failures",
       section: sec.resilience,
       label: upstreamI18n("circuitBreakMaxConsecutiveFailures"),
@@ -760,6 +779,8 @@ export default function Upstreams() {
     tcp_recv_buf: newZodBytes().optional(),
     h2_stream_window_size: newZodBytes().optional(),
     h2_connection_window_size: newZodBytes().optional(),
+    h2_ping_interval: newZodDuration().optional(),
+    backend_slow_threshold: newZodDuration().optional(),
   });
 
   const onRemove = async () => {

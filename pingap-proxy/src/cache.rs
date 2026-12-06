@@ -86,6 +86,11 @@ pub(crate) fn error_matches_use_stale(
                 pingora::ErrorType::ConnectTimedout
                 | pingora::ErrorType::ReadTimedout
                 | pingora::ErrorType::WriteTimedout => mask.allows_timeout(),
+                t if *t
+                    == pingora::protocols::http::v2::client::PING_TIMEDOUT =>
+                {
+                    mask.allows_timeout()
+                },
                 _ => mask.allows_error(),
             }
         },
@@ -633,6 +638,13 @@ mod tests {
         assert!(error_matches_use_stale(
             Some(CacheUseStale::TIMEOUT),
             Some(&Error::new_up(ErrorType::WriteTimedout)),
+            false
+        ));
+        assert!(error_matches_use_stale(
+            Some(CacheUseStale::TIMEOUT),
+            Some(&Error::new_up(
+                pingora::protocols::http::v2::client::PING_TIMEDOUT
+            )),
             false
         ));
         assert!(!error_matches_use_stale(

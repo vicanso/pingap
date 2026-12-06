@@ -988,6 +988,9 @@ export default {
       "输入 HTTP/2 每个流的流控窗口，如 8mib（1 至 2GiB - 1）",
     h2ConnectionWindowSize: "H2 连接窗口大小",
     h2ConnectionWindowSizePlaceholder: "输入 HTTP/2 连接级流控窗口，如 8mib",
+    h2PingInterval: "H2 心跳探活间隔",
+    h2PingIntervalPlaceholder:
+      "输入上游 HTTP/2 PING 心跳探测间隔（如 15s），仅 H2/H2H1 有效",
     sni: "Sni",
     sniPlaceholder: "输入sni的名称（如 api.example.com 或 $host）",
     sniTips:
@@ -1003,6 +1006,10 @@ export default {
       "输入后端失败状态码(如400,500,502,503,504)",
     backendStatsInterval: "后端统计间隔",
     backendStatsIntervalPlaceholder: "输入后端统计间隔(如60s)",
+    backendSlowThreshold: "慢响应头熔断阈值",
+    backendSlowThresholdPlaceholder: "输入上游响应头耗时阈值(如500ms)",
+    backendSlowThresholdTips:
+      "仅统计等待上游响应头的时间（不含流式或大文件传输）；超时仍会完成当前响应，并作为慢故障计入后端统计与熔断状态机。",
     circuitBreakMaxConsecutiveFailures: "熔断最大连续失败次数(只可填写整数)",
     circuitBreakMaxConsecutiveFailuresPlaceholder: "输入熔断最大连续失败次数",
     circuitBreakMaxFailurePercent: "熔断最大失败百分比",

@@ -102,6 +102,7 @@ export interface Upstream {
   client_key?: string;
   h2_stream_window_size?: string;
   h2_connection_window_size?: string;
+  h2_ping_interval?: string;
   health_check?: string;
   ipv4_only?: boolean;
   enable_tracer?: boolean;
@@ -113,6 +114,7 @@ export interface Upstream {
   circuit_break_half_open_consecutive_success_threshold?: number;
   circuit_break_open_duration?: string;
   backend_stats_interval?: string;
+  backend_slow_threshold?: string;
   connection_timeout?: string;
   total_connection_timeout?: string;
   read_timeout?: string;
