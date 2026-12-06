@@ -351,13 +351,21 @@ fn read_only_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "get_config",
-            "Read Pingap configuration for one category or 'full' (rendered TOML/HCL/KDL). Secrets are masked for read-only credentials.",
+            "Read Pingap configuration for one category, a single named entry (with its Entry Digest), or 'full' (rendered TOML/HCL/KDL). Secrets are masked for read-only credentials.",
             json!({
                 "type": "object",
                 "properties": {
                     "category": {
                         "type": "string",
                         "enum": ["basic", "server", "stream", "location", "upstream", "plugin", "certificate", "storage", "full"]
+                    },
+                    "name": {
+                        "type": "string",
+                        "description": "Optional single entry name to inspect along with its canonical Entry Digest."
+                    },
+                    "include_digests": {
+                        "type": "boolean",
+                        "description": "When true (and name is omitted), wraps the category config with per-entry digests as { config, digests }."
                     }
                 },
                 "required": ["category"],
@@ -479,7 +487,7 @@ fn write_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "upsert_config",
-            "Create or update a configuration entry. Pass dry_run: true to preview diff without saving. Cannot create or modify admin plugins.",
+            "Create or update a configuration entry. Pass dry_run: true to preview diff without saving, or optional expected_digest ('<digest>', '' for create-only, '*' for update-only) for Entry Digest optimistic concurrency. Cannot create or modify admin plugins.",
             json!({
                 "type": "object",
                 "properties": {
@@ -489,7 +497,8 @@ fn write_tool_definitions() -> Vec<Value> {
                     },
                     "name": { "type": "string" },
                     "config": { "type": "object" },
-                    "dry_run": { "type": "boolean" }
+                    "dry_run": { "type": "boolean" },
+                    "expected_digest": { "type": "string" }
                 },
                 "required": ["category", "name", "config"],
                 "additionalProperties": false
@@ -498,7 +507,7 @@ fn write_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "delete_config",
-            "Delete a configuration entry after checking references. Pass dry_run: true to validate without saving. Cannot delete admin plugins.",
+            "Delete a configuration entry after checking references. Pass dry_run: true to validate without saving, or optional expected_digest for Entry Digest optimistic concurrency. Cannot delete admin plugins.",
             json!({
                 "type": "object",
                 "properties": {
@@ -507,7 +516,8 @@ fn write_tool_definitions() -> Vec<Value> {
                         "enum": CONFIG_CATEGORIES
                     },
                     "name": { "type": "string" },
-                    "dry_run": { "type": "boolean" }
+                    "dry_run": { "type": "boolean" },
+                    "expected_digest": { "type": "string" }
                 },
                 "required": ["category", "name"],
                 "additionalProperties": false
@@ -849,6 +859,29 @@ fn error_to_jsonrpc(id: &Value, err: &pingora::Error) -> JsonRpcFailure {
     JsonRpcFailure::ok(id.clone(), -32603, response_error_message(&resp))
 }
 
+fn category_section_key(category: &str) -> &str {
+    match category {
+        "basic" => "basic",
+        "server" => "servers",
+        "stream" => "streams",
+        "location" => "locations",
+        "upstream" => "upstreams",
+        "plugin" => "plugins",
+        "certificate" => "certificates",
+        "storage" => "storages",
+        other => other,
+    }
+}
+
+fn response_etag(resp: &HttpResponse) -> Option<String> {
+    resp.headers.as_ref()?.iter().find_map(|(k, v)| {
+        k.as_str()
+            .eq_ignore_ascii_case(header::ETAG.as_str())
+            .then(|| v.to_str().ok().map(|s| s.trim_matches('"').to_string()))
+            .flatten()
+    })
+}
+
 async fn tool_get_config(
     plugin: &AdminServe,
     read_only: bool,
@@ -857,6 +890,71 @@ async fn tool_get_config(
 ) -> std::result::Result<Value, JsonRpcFailure> {
     let raw_cat = req_str(args, "category", id)?;
     let category = validate_config_category(&raw_cat, true, id)?;
+    let name = opt_str(args, "name", id)?;
+    let include_digests = opt_bool(args, "include_digests", id)?;
+    if let Some(entry_name) = name {
+        if category == "full" {
+            return Err(JsonRpcFailure::ok(
+                id.clone(),
+                -32602,
+                "Invalid params: 'name' is not supported when category is 'full'",
+            ));
+        }
+        if category != "basic" && entry_name.trim().is_empty() {
+            return Err(JsonRpcFailure::ok(
+                id.clone(),
+                -32602,
+                "Invalid params: 'name' must not be empty",
+            ));
+        }
+        let query_name = if category == "basic" && entry_name.trim().is_empty()
+        {
+            "basic"
+        } else {
+            entry_name.as_str()
+        };
+        let resp = match plugin
+            .get_config_entry(&category, query_name, read_only)
+            .await
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                let err_resp = config_error_response(&err);
+                return Ok(tool_error_text(response_error_message(&err_resp)));
+            },
+        };
+        if resp.status == StatusCode::NOT_FOUND {
+            return Ok(tool_ok_json(&json!({
+                "category": category,
+                "name": entry_name,
+                "exists": false,
+                "config": Value::Null,
+                "digest": Value::Null,
+            })));
+        }
+        return Ok(tool_ok_json(&json!({
+            "category": category,
+            "name": query_name,
+            "exists": true,
+            "config": parse_response_json(&resp),
+            "digest": response_etag(&resp),
+        })));
+    }
+    if include_digests && category != "full" {
+        let resp = match plugin.get_config("toml", read_only).await {
+            Ok(resp) => resp,
+            Err(err) => {
+                let err_resp = config_error_response(&err);
+                return Ok(tool_error_text(response_error_message(&err_resp)));
+            },
+        };
+        let full = parse_response_json(&resp);
+        let section = category_section_key(&category);
+        return Ok(tool_ok_json(&json!({
+            "config": full.get(section).cloned().unwrap_or_else(|| json!({})),
+            "digests": full["digests"].get(section).cloned().unwrap_or(Value::Null),
+        })));
+    }
     let resp = match plugin.get_config(&category, read_only).await {
         Ok(resp) => resp,
         Err(err) => {
@@ -1077,6 +1175,19 @@ fn audit_and_map_write_result(
     ok_payload: Option<Value>,
 ) -> Value {
     match res {
+        Ok(resp) if resp.status == StatusCode::CONFLICT => {
+            audit(
+                identity,
+                ip,
+                &Method::POST,
+                &format!("/mcp/{tool_name}"),
+                resp.status,
+            );
+            let conflict = parse_response_json(&resp);
+            let text = serde_json::to_string_pretty(&conflict)
+                .unwrap_or_else(|_| "{}".to_string());
+            tool_error_text(text)
+        },
         Ok(resp) => {
             audit(
                 identity,
@@ -1101,6 +1212,25 @@ fn audit_and_map_write_result(
             tool_error_text(response_error_message(&err_resp))
         },
     }
+}
+
+fn parse_expected_digest(
+    args: &Map<String, Value>,
+    id: &Value,
+) -> std::result::Result<Option<pingap_config::EntryCondition>, JsonRpcFailure>
+{
+    let Some(raw) = opt_str(args, "expected_digest", id)? else {
+        return Ok(None);
+    };
+    pingap_config::EntryCondition::from_expected_digest(&raw)
+        .map(Some)
+        .map_err(|e| {
+            JsonRpcFailure::ok(
+                id.clone(),
+                -32602,
+                format!("Invalid params: {e}"),
+            )
+        })
 }
 
 async fn tool_preview_config_diff(
@@ -1161,14 +1291,23 @@ async fn tool_upsert_config(
     let buf = serde_json::to_vec(config_val).map_err(|e| {
         JsonRpcFailure::ok(id.clone(), -32602, format!("Invalid params: {e}"))
     })?;
+    let condition = parse_expected_digest(args, id)?;
     let res = plugin
-        .update_config_from_bytes(&category, &name, &buf, dry_run)
+        .update_config_from_bytes_with_condition(
+            &category,
+            &name,
+            &buf,
+            dry_run,
+            condition.as_ref(),
+        )
         .await;
+    let digest = res.as_ref().ok().and_then(response_etag);
     let ok_payload = (!dry_run).then(|| {
         json!({
             "saved": true,
             "category": category,
             "name": name,
+            "digest": digest,
         })
     });
     Ok(audit_and_map_write_result(
@@ -1207,8 +1346,19 @@ async fn tool_delete_config(
             "Forbidden: admin plugins cannot be deleted via MCP",
         ));
     }
+    let condition = parse_expected_digest(args, id)?;
+    let effective_name = if category == "basic" && name == "basic" {
+        ""
+    } else {
+        name.as_str()
+    };
     let res = plugin
-        .remove_config_with_dry_run(&category, &name, dry_run)
+        .remove_config_with_condition(
+            &category,
+            effective_name,
+            dry_run,
+            condition.as_ref(),
+        )
         .await;
     let ok_payload = (!dry_run).then(|| {
         json!({
@@ -1860,12 +2010,6 @@ enable_mcp = true
             .to_pingap_config(true)
             .unwrap();
         manager.set_current_config(cfg.clone());
-        crate::locations::try_init_locations(&cfg.locations).unwrap();
-        crate::server_locations::try_init_server_locations(
-            &cfg.servers,
-            &cfg.locations,
-        )
-        .unwrap();
 
         // Create history entry for u1.
         let history_dir = file.parent().unwrap().join("pingap.toml-history");
@@ -2076,20 +2220,30 @@ enable_mcp = true
         assert_eq!(false, events["events"].as_array().unwrap().is_empty());
 
         // simulate_route_match (with cookies).
-        let sim = parse_tool_json(
-            &tool_call(
-                &admin,
-                ro,
-                "simulate_route_match",
-                json!({
-                    "server": "web",
-                    "path": "/api/users",
-                    "cookies": "session=1"
-                }),
+        {
+            let _sim_lock =
+                crate::plugin::admin::ROUTE_SIM_TEST_LOCK.lock().await;
+            crate::locations::try_init_locations(&cfg.locations).unwrap();
+            crate::server_locations::try_init_server_locations(
+                &cfg.servers,
+                &cfg.locations,
             )
-            .await,
-        );
-        assert_eq!("l1", sim["matched"]["name"]);
+            .unwrap();
+            let sim = parse_tool_json(
+                &tool_call(
+                    &admin,
+                    ro,
+                    "simulate_route_match",
+                    json!({
+                        "server": "web",
+                        "path": "/api/users",
+                        "cookies": "session=1"
+                    }),
+                )
+                .await,
+            );
+            assert_eq!("l1", sim["matched"]["name"]);
+        }
 
         // convert_config.
         let conv = parse_tool_json(
@@ -2522,5 +2676,151 @@ enable_mcp = true
             -32003, blocked_restore3["error"]["code"],
             "{blocked_restore3}"
         );
+
+        // 7. Entry Digest via MCP get_config / upsert_config / delete_config.
+        let entry_rw = parse_tool_json(
+            &tool_call(
+                &admin,
+                rw,
+                "get_config",
+                json!({ "category": "upstream", "name": "u1" }),
+            )
+            .await,
+        );
+        assert_eq!(true, entry_rw["exists"].as_bool().unwrap());
+        let u1_digest = entry_rw["digest"].as_str().unwrap().to_string();
+        assert_eq!(64, u1_digest.len());
+
+        // RO get_config(name) + include_digests compute digests over masked secrets.
+        let jwt_rw = parse_tool_json(
+            &tool_call(
+                &admin,
+                rw,
+                "get_config",
+                json!({ "category": "plugin", "name": "jwt_auth" }),
+            )
+            .await,
+        );
+        let jwt_ro = parse_tool_json(
+            &tool_call(
+                &admin,
+                ro,
+                "get_config",
+                json!({ "category": "plugin", "name": "jwt_auth" }),
+            )
+            .await,
+        );
+        assert_ne!(jwt_rw["digest"], jwt_ro["digest"]);
+
+        let cat_with_digests = parse_tool_json(
+            &tool_call(
+                &admin,
+                ro,
+                "get_config",
+                json!({ "category": "upstream", "include_digests": true }),
+            )
+            .await,
+        );
+        assert_eq!(u1_digest, cat_with_digests["digests"]["u1"]);
+
+        // Create-only expected_digest = "" succeeds on absent u_cas, conflicts once present.
+        let cas_create = parse_tool_json(
+            &tool_call(
+                &admin,
+                rw,
+                "upsert_config",
+                json!({
+                    "category": "upstream",
+                    "name": "u_cas",
+                    "config": { "addrs": ["127.0.0.1:9101"] },
+                    "expected_digest": ""
+                }),
+            )
+            .await,
+        );
+        assert_eq!(true, cas_create["saved"].as_bool().unwrap());
+        let cas_d1 = cas_create["digest"].as_str().unwrap().to_string();
+
+        let dup_create = tool_call(
+            &admin,
+            rw,
+            "upsert_config",
+            json!({
+                "category": "upstream",
+                "name": "u_cas",
+                "config": { "addrs": ["127.0.0.1:9102"] },
+                "expected_digest": ""
+            }),
+        )
+        .await;
+        assert_eq!(true, dup_create["result"]["isError"].as_bool().unwrap());
+        let conflict_json: Value = serde_json::from_str(
+            dup_create["result"]["content"][0]["text"].as_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!("conflict", conflict_json["code"]);
+        assert_eq!(cas_d1, conflict_json["current_digest"]);
+
+        // Matching expected_digest succeeds and rotates digest.
+        let cas_upd = parse_tool_json(
+            &tool_call(
+                &admin,
+                rw,
+                "upsert_config",
+                json!({
+                    "category": "upstream",
+                    "name": "u_cas",
+                    "config": { "addrs": ["127.0.0.1:9102"] },
+                    "expected_digest": cas_d1
+                }),
+            )
+            .await,
+        );
+        let cas_d2 = cas_upd["digest"].as_str().unwrap().to_string();
+        assert_ne!(cas_d1, cas_d2);
+
+        // Stale delete fails with conflict, matching delete succeeds.
+        let stale_del = tool_call(
+            &admin,
+            rw,
+            "delete_config",
+            json!({
+                "category": "upstream",
+                "name": "u_cas",
+                "expected_digest": cas_d1
+            }),
+        )
+        .await;
+        assert_eq!(true, stale_del["result"]["isError"].as_bool().unwrap());
+
+        let ok_del = parse_tool_json(
+            &tool_call(
+                &admin,
+                rw,
+                "delete_config",
+                json!({
+                    "category": "upstream",
+                    "name": "u_cas",
+                    "expected_digest": cas_d2
+                }),
+            )
+            .await,
+        );
+        assert_eq!(true, ok_del["deleted"].as_bool().unwrap());
+
+        // Admin plugin protection still returns -32003 before checking expected_digest.
+        let admin_stale = tool_call(
+            &admin,
+            rw,
+            "upsert_config",
+            json!({
+                "category": "plugin",
+                "name": "my_admin",
+                "config": { "category": "admin", "path": "/x" },
+                "expected_digest": "wrong"
+            }),
+        )
+        .await;
+        assert_eq!(-32003, admin_stale["error"]["code"], "{admin_stale}");
     }
 }

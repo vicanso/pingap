@@ -96,6 +96,13 @@ request.interceptors.response.use(
       he.category = "timeout";
       he.message = "Request timeout";
     } else if (response) {
+      he.data = response.data;
+      if (response.data && typeof response.data === "object") {
+        const body = response.data as Record<string, unknown>;
+        if (typeof body.code === "string") {
+          he.code = body.code;
+        }
+      }
       if (response.data && response.data.message) {
         he.message = response.data.message;
         he.category = response.data.category;

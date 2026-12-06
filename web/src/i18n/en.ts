@@ -141,6 +141,24 @@ export default {
     restartItemsLabel: "Changes requiring restart",
     previewFail: "Dry-Run Preview Fail",
   },
+  conflictDialog: {
+    title: "Configuration Conflict Detected",
+    description:
+      "The stored entry ({{target}}) was modified by another session since you opened it.",
+    expectedDigest: "Expected Digest",
+    currentDigest: "Current Digest",
+    absent: "Absent (new)",
+    deleted: "Deleted",
+    latestStored: "Latest Stored Config",
+    yourChanges: "Your Pending Changes",
+    deletedNotice: "This entry was deleted on the server.",
+    reloadLatest: "Reload Latest",
+    forceOverwrite: "Force Overwrite",
+    forceRemove: "Force Remove",
+    reloadedToast: "Reloaded latest configuration from storage",
+    historyConflictToast:
+      "The entry changed concurrently; reloaded the latest version before restoring.",
+  },
   quickSite: {
     trigger: "Quick Site",
     title: "Quick Site Wizard",

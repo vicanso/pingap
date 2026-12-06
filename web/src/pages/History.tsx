@@ -2,6 +2,7 @@ import useBasicState from "@/states/basic";
 import useConfigState, {
   type ConfigDiffResult,
   type History,
+  isConfigConflictError,
 } from "@/states/config";
 import { useShallow } from "zustand/react/shallow";
 import { useI18n } from "@/i18n";
@@ -112,6 +113,13 @@ export default function HistoryPage(props: {
       setPendingItem(null);
       setOpen(false);
     } catch (err) {
+      if (isConfigConflictError(err)) {
+        setDiffOpen(false);
+        setFallbackConfirmOpen(false);
+        void useConfigState.getState().reloadLatest();
+        toast.error(t("conflictDialog.historyConflictToast"));
+        return;
+      }
       toast.error(formatError(err));
     } finally {
       setRestoring(false);
@@ -133,6 +141,11 @@ export default function HistoryPage(props: {
         setFallbackConfirmOpen(true);
       }
     } catch (err) {
+      if (isConfigConflictError(err)) {
+        void useConfigState.getState().reloadLatest();
+        toast.error(t("conflictDialog.historyConflictToast"));
+        return;
+      }
       toast.error(t("diffDialog.previewFail"), {
         description: formatError(err),
       });

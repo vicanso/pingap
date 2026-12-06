@@ -144,6 +144,8 @@ pub trait Storage: Send + Sync {
 
 在 `Single` 模式下，更新与删除都是读-改-写后一次 `save`，因此后端只需实现 `fetch` 与 `save`。`ConfigManager` 用互斥锁串行这些读改写，避免并发 admin 与 ACME 写入互相覆盖。
 
+针对跨会话或多实例并发编辑，`ConfigManager` 提供了单条目 **Entry Digest** 乐观并发接口（`EntryCondition`、`update_checked_with_condition`、`delete_with_condition`，冲突时返回携带 `ConflictDetail` 的 `Error::Conflict`）。在 `etcd://` 的 `MultiByItem` 布局下，`EtcdStorage` 通过 `fetch_entry`、`save_if_revision` 与 `delete_if_revision` 将前置条件映射到底层原子 `Txn`（比较 `mod_revision` / `create_revision`），消除多控制面节点之间的 TOCTOU 竞态。
+
 ## 配置格式
 
 同一配置可写为 TOML（规范）、HCL 或 KDL。加载目录时优先 `.toml`；没有则试 `.hcl`，再试 `.kdl`。HCL 与 KDL 在内存中转为 TOML，下游一律看到 TOML。

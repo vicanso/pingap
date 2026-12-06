@@ -352,6 +352,90 @@ struct FullConfigJson {
     pub kdl: String,
     pub full: String,
     pub original: String,
+    pub digests: pingap_config::ConfigDigests,
+}
+
+#[derive(Serialize)]
+struct ConfigsResponse<'a> {
+    #[serde(flatten)]
+    config: &'a PingapConfig,
+    digests: pingap_config::ConfigDigests,
+}
+
+#[derive(Serialize)]
+struct ConflictResponse {
+    code: &'static str,
+    message: String,
+    category: String,
+    name: String,
+    expected_digest: String,
+    current_digest: Option<String>,
+    current_config: Option<serde_json::Value>,
+}
+
+fn with_etag(mut resp: HttpResponse, digest: &str) -> HttpResponse {
+    if let Ok(val) = HeaderValue::from_str(&format!("\"{digest}\"")) {
+        resp.headers
+            .get_or_insert_default()
+            .push((header::ETAG, val));
+    }
+    resp
+}
+
+pub(super) fn conflict_http_response(
+    detail: &pingap_config::ConflictDetail,
+) -> HttpResponse {
+    let name = if detail.category == Category::Basic && detail.name.is_empty() {
+        "basic".to_string()
+    } else {
+        detail.name.clone()
+    };
+    let payload = ConflictResponse {
+        code: "conflict",
+        message: detail.to_string(),
+        category: detail.category.to_string(),
+        name,
+        expected_digest: detail.expected_digest.clone(),
+        current_digest: detail.current_digest.clone(),
+        current_config: pingap_config::normalize_entry_json(
+            &detail.category,
+            detail.current_value.as_ref(),
+        ),
+    };
+    let resp =
+        HttpResponse::try_from_json_status(&payload, StatusCode::CONFLICT)
+            .unwrap_or_else(|_| HttpResponse::unknown_error("Json serde fail"));
+    match &detail.current_digest {
+        Some(current) => with_etag(resp, current),
+        None => resp,
+    }
+}
+
+fn parse_request_entry_condition(
+    req_header: &RequestHeader,
+) -> pingora::Result<Option<pingap_config::EntryCondition>> {
+    let if_match = pingap_core::get_req_header_value(req_header, "if-match")
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    let if_none_match =
+        pingap_core::get_req_header_value(req_header, "if-none-match")
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+    match (if_match, if_none_match) {
+        (Some(_), Some(_)) => Err(pingap_core::new_internal_error(
+            400,
+            "cannot specify both If-Match and If-None-Match",
+        )),
+        (Some(val), None) => pingap_config::EntryCondition::parse_if_match(val)
+            .map(Some)
+            .map_err(|e| pingap_core::new_internal_error(400, e)),
+        (None, Some(val)) => {
+            pingap_config::EntryCondition::parse_if_none_match(val)
+                .map(Some)
+                .map_err(|e| pingap_core::new_internal_error(400, e))
+        },
+        (None, None) => Ok(None),
+    }
 }
 
 impl TryFrom<&PluginConf> for AdminServe {
@@ -1064,6 +1148,7 @@ impl AdminServe {
         } else {
             conf
         };
+        let digests = pingap_config::ConfigDigests::from_pingap_config(&conf);
         if category == "full" {
             let full_conf = self.load_config(true).await?;
             let full_conf = if read_only {
@@ -1092,6 +1177,7 @@ impl AdminServe {
                 kdl,
                 full: full_toml,
                 original: original_toml,
+                digests,
             });
         }
         let resp = match category {
@@ -1103,31 +1189,105 @@ impl AdminServe {
             CATEGORY_CERTIFICATE => {
                 HttpResponse::try_from_json(&conf.certificates)?
             },
-            _ => HttpResponse::try_from_json(&conf)?,
+            _ => HttpResponse::try_from_json(&ConfigsResponse {
+                config: &conf,
+                digests,
+            })?,
         };
         Ok(resp)
+    }
+
+    pub(super) async fn get_config_entry(
+        &self,
+        category: &str,
+        name: &str,
+        read_only: bool,
+    ) -> pingora::Result<HttpResponse> {
+        let cat = if matches!(category, CATEGORY_BASIC | "pingap") {
+            Category::Basic
+        } else if let Ok(cat) = Category::from_str(category) {
+            cat
+        } else {
+            return Ok(HttpResponse::not_found("Not Found"));
+        };
+        let conf = self.load_config(false).await?;
+        let conf = if read_only {
+            pingap_config::mask_pingap_config(&conf)
+        } else {
+            conf
+        };
+        let digests = pingap_config::ConfigDigests::from_pingap_config(&conf);
+        let entry = match &cat {
+            Category::Basic => serde_json::to_value(&conf.basic).ok(),
+            Category::Server => conf
+                .servers
+                .get(name)
+                .and_then(|v| serde_json::to_value(v).ok()),
+            Category::Stream => conf
+                .streams
+                .get(name)
+                .and_then(|v| serde_json::to_value(v).ok()),
+            Category::Location => conf
+                .locations
+                .get(name)
+                .and_then(|v| serde_json::to_value(v).ok()),
+            Category::Upstream => conf
+                .upstreams
+                .get(name)
+                .and_then(|v| serde_json::to_value(v).ok()),
+            Category::Plugin => conf
+                .plugins
+                .get(name)
+                .and_then(|v| serde_json::to_value(v).ok()),
+            Category::Certificate => conf
+                .certificates
+                .get(name)
+                .and_then(|v| serde_json::to_value(v).ok()),
+            Category::Storage => conf
+                .storages
+                .get(name)
+                .and_then(|v| serde_json::to_value(v).ok()),
+        };
+        let Some(entry) = entry else {
+            return Ok(HttpResponse::not_found("Not Found"));
+        };
+        let resp = HttpResponse::try_from_json(&entry)?;
+        Ok(match digests.get(&cat, name) {
+            Some(digest) => with_etag(resp, digest),
+            None => resp,
+        })
     }
 
     async fn preview_delete_diff(
         &self,
         category: &Category,
         name: &str,
+        condition: Option<&pingap_config::EntryCondition>,
     ) -> pingora::Result<HttpResponse> {
         let stored = self.manager.load_all().await.map_err(|e| {
             error!(target: LOG_TARGET, error = e.to_string(), "load config fail");
             pingap_core::new_internal_error(400, e)
         })?;
+        if let Some(cond) = condition
+            && let Err(pingap_config::Error::Conflict { detail }) =
+                pingap_config::check_entry_condition(
+                    &stored, category, name, cond,
+                )
+        {
+            return Ok(conflict_http_response(&detail));
+        }
         check_delete_references(&stored, category, name)?;
         let mut candidate = stored.clone();
         candidate.delete(category, name);
         self.preview_config_diff(stored, candidate).await
     }
 
-    pub(super) async fn remove_config_with_dry_run(
+    pub(super) async fn remove_config_with_condition(
         &self,
         category: &str,
         name: &str,
         dry_run: bool,
+        condition: Option<&pingap_config::EntryCondition>,
     ) -> pingora::Result<HttpResponse> {
         let category = Category::from_str(category)
             .map_err(|e| pingap_core::new_internal_error(400, e))?;
@@ -1137,21 +1297,34 @@ impl AdminServe {
                 format!("invalid config name: {name:?}"),
             ));
         }
-        if dry_run {
-            return self.preview_delete_diff(&category, name).await;
-        }
         let basic = category == Category::Basic;
+        let effective_name = if basic { "" } else { name };
+        if dry_run {
+            return self
+                .preview_delete_diff(&category, effective_name, condition)
+                .await;
+        }
         let cat_section = format_category(&category).to_string();
         let pre_snapshot = self.manager.load_all().await.ok();
-        self.manager.delete(category, name).await.map_err(|e| {
-            error!(target: LOG_TARGET, error = e.to_string(), "delete config fail");
-            pingap_core::new_internal_error(400, e)
-        })?;
+        match self
+            .manager
+            .delete_with_condition(category, effective_name, condition)
+            .await
+        {
+            Ok(()) => {},
+            Err(pingap_config::Error::Conflict { detail }) => {
+                return Ok(conflict_http_response(&detail));
+            },
+            Err(e) => {
+                error!(target: LOG_TARGET, error = e.to_string(), "delete config fail");
+                return Err(pingap_core::new_internal_error(400, e));
+            },
+        }
         if let Some(stored) = pre_snapshot {
-            let remark = if name.is_empty() {
+            let remark = if effective_name.is_empty() {
                 cat_section
             } else {
-                format!("{cat_section}/{name}")
+                format!("{cat_section}/{effective_name}")
             };
             self.record_snapshot_from_toml(
                 &stored,
@@ -1171,6 +1344,7 @@ impl AdminServe {
         buf: &[u8],
         category: Category,
         dry_run: bool,
+        condition: Option<&pingap_config::EntryCondition>,
     ) -> pingora::Result<Option<HttpResponse>>
     where
         T: DeserializeOwned + Serialize + Send + Sync + Validate,
@@ -1204,6 +1378,14 @@ impl AdminServe {
                 error!(target: LOG_TARGET, error = e.to_string(), "load config fail");
                 pingap_core::new_internal_error(400, e)
             })?;
+            if let Some(cond) = condition
+                && let Err(pingap_config::Error::Conflict { detail }) =
+                    pingap_config::check_entry_condition(
+                        &stored, &category, name, cond,
+                    )
+            {
+                return Ok(Some(conflict_http_response(&detail)));
+            }
             let value = toml::Value::try_from(&conf)
                 .map_err(|e| pingap_core::new_internal_error(400, e))?;
             let mut candidate = stored.clone();
@@ -1223,18 +1405,26 @@ impl AdminServe {
         } else {
             format!("{}/{}", format_category(&category), name)
         };
-        self.manager
-            .update_checked(
+        let digest = match self
+            .manager
+            .update_checked_with_condition(
                 category,
                 name,
                 &conf,
                 Some(crate::validate::check_change),
+                condition,
             )
             .await
-            .map_err(|e| {
+        {
+            Ok(digest) => digest,
+            Err(pingap_config::Error::Conflict { detail }) => {
+                return Ok(Some(conflict_http_response(&detail)));
+            },
+            Err(e) => {
                 error!(target: LOG_TARGET, error = e.to_string(), "update config fail");
-                pingap_core::new_internal_error(400, e)
-            })?;
+                return Err(pingap_core::new_internal_error(400, e));
+            },
+        };
         if let Some(stored) = pre_snapshot {
             self.record_snapshot_from_toml(
                 &stored,
@@ -1244,7 +1434,7 @@ impl AdminServe {
             );
         }
 
-        Ok(None)
+        Ok(Some(with_etag(HttpResponse::no_content(), &digest)))
     }
 
     async fn preview_config_diff(
@@ -1312,12 +1502,13 @@ impl AdminServe {
         })
     }
 
-    pub(super) async fn update_config_from_bytes(
+    pub(super) async fn update_config_from_bytes_with_condition(
         &self,
         category: &str,
         name: &str,
         buf: &[u8],
         dry_run: bool,
+        condition: Option<&pingap_config::EntryCondition>,
     ) -> pingora::Result<HttpResponse> {
         if name.is_empty() && !matches!(category, CATEGORY_BASIC | "pingap") {
             return Err(pingap_core::new_internal_error(
@@ -1333,6 +1524,7 @@ impl AdminServe {
                     buf,
                     Category::Upstream,
                     dry_run,
+                    condition,
                 )
                 .await?
             },
@@ -1342,6 +1534,7 @@ impl AdminServe {
                     buf,
                     Category::Location,
                     dry_run,
+                    condition,
                 )
                 .await?
             },
@@ -1351,6 +1544,7 @@ impl AdminServe {
                     buf,
                     Category::Server,
                     dry_run,
+                    condition,
                 )
                 .await?
             },
@@ -1360,6 +1554,7 @@ impl AdminServe {
                     buf,
                     Category::Stream,
                     dry_run,
+                    condition,
                 )
                 .await?
             },
@@ -1369,6 +1564,7 @@ impl AdminServe {
                     buf,
                     Category::Plugin,
                     dry_run,
+                    condition,
                 )
                 .await?
             },
@@ -1378,6 +1574,7 @@ impl AdminServe {
                     buf,
                     Category::Certificate,
                     dry_run,
+                    condition,
                 )
                 .await?
             },
@@ -1387,6 +1584,7 @@ impl AdminServe {
                     buf,
                     Category::Storage,
                     dry_run,
+                    condition,
                 )
                 .await?
             },
@@ -1398,9 +1596,13 @@ impl AdminServe {
                         buf,
                         Category::Basic,
                         dry_run,
+                        condition,
                     )
                     .await?;
-                if preview.is_none() {
+                if preview
+                    .as_ref()
+                    .is_none_or(|resp| resp.status == StatusCode::NO_CONTENT)
+                {
                     // A control panel node runs with this one setting of
                     // what it stores.
                     crate::validate::apply_stored_trusted_proxies(
@@ -1436,10 +1638,17 @@ impl AdminServe {
                 "name is empty".to_string(),
             ));
         }
+        let condition = parse_request_entry_condition(session.req_header())?;
         let dry_run = is_dry_run_query(session.req_header().uri.query());
         let buf = get_request_body(session).await?;
-        self.update_config_from_bytes(category, name, &buf, dry_run)
-            .await
+        self.update_config_from_bytes_with_condition(
+            category,
+            name,
+            &buf,
+            dry_run,
+            condition.as_ref(),
+        )
+        .await
     }
 
     pub(super) async fn import_config_from_toml(
@@ -2826,12 +3035,40 @@ pub(super) async fn handle_request_admin(
                         "Url is invalid(no name)",
                     ))
                 } else {
-                    plugin
-                        .remove_config_with_dry_run(category, &params[3], false)
-                        .await
+                    match parse_request_entry_condition(session.req_header()) {
+                        Ok(condition) => {
+                            let dry_run = is_dry_run_query(
+                                session.req_header().uri.query(),
+                            );
+                            plugin
+                                .remove_config_with_condition(
+                                    category,
+                                    &params[3],
+                                    dry_run,
+                                    condition.as_ref(),
+                                )
+                                .await
+                        },
+                        Err(e) => Err(e),
+                    }
                 }
             },
-            _ => plugin.get_config(category, identity.read_only).await,
+            _ => {
+                if params.len() >= 4
+                    && (!params[3].is_empty()
+                        || matches!(category, CATEGORY_BASIC | "pingap"))
+                {
+                    plugin
+                        .get_config_entry(
+                            category,
+                            &params[3],
+                            identity.read_only,
+                        )
+                        .await
+                } else {
+                    plugin.get_config(category, identity.read_only).await
+                }
+            },
         }
         .unwrap_or_else(|err| config_error_response(&err))
     } else if path.starts_with("/config-history") {
@@ -3418,6 +3655,10 @@ pub(super) fn register() {
         .register("admin", |params| Ok(Arc::new(AdminServe::new(params)?)))
         .expect("plugin category is registered once");
 }
+
+#[cfg(test)]
+pub(super) static ROUTE_SIM_TEST_LOCK: LazyLock<tokio::sync::Mutex<()>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(()));
 
 #[cfg(test)]
 mod tests {
@@ -5073,6 +5314,7 @@ locations = ["api_canary", "api_default"]
             .to_pingap_config(false)
             .unwrap();
         manager.set_current_config(cfg.clone());
+        let _sim_lock = super::ROUTE_SIM_TEST_LOCK.lock().await;
         crate::locations::try_init_locations(&cfg.locations).unwrap();
         crate::server_locations::try_init_server_locations(
             &cfg.servers,
@@ -5145,6 +5387,7 @@ locations = ["items_all", "items_read"]
             .to_pingap_config(false)
             .unwrap();
         manager.set_current_config(cfg.clone());
+        let _sim_lock = super::ROUTE_SIM_TEST_LOCK.lock().await;
         crate::locations::try_init_locations(&cfg.locations).unwrap();
         crate::server_locations::try_init_server_locations(
             &cfg.servers,
@@ -6502,5 +6745,180 @@ secret = "jwt-broken-secret"
         assert_eq!(false, snap_toml.contains("wh-include-secret"));
         assert_eq!(false, snap_toml.contains("jwt-include-secret"));
         assert_eq!(true, snap_toml.contains("crc32:"));
+    }
+
+    #[tokio::test]
+    async fn test_entry_digest_if_match_and_conflict() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("pingap.toml");
+        std::fs::write(&file, STORED).unwrap();
+        let b64 = pingap_util::base64_encode;
+        let (admin, _) = new_admin_on(
+            &file,
+            &format!(
+                "authorizations = [\"{}\"]\nreadonly_authorizations = [\"{}\"]",
+                b64("alice:pw-a"),
+                b64("bob:pw-b"),
+            ),
+        );
+        let rw_auth = signed("alice", "pw-a");
+        let ro_auth = signed("bob", "pw-b");
+
+        let send = async |raw: &str| {
+            let mut session = new_admin_session(raw).await;
+            handle_request_admin(&admin, &mut session, &mut Ctx::default())
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        let header_of = |resp: &HttpResponse, key: &str| -> Option<String> {
+            resp.headers.as_ref()?.iter().find_map(|(k, v)| {
+                k.as_str()
+                    .eq_ignore_ascii_case(key)
+                    .then(|| v.to_str().unwrap().to_string())
+            })
+        };
+
+        // 1. GET /api/configs returns digests; read-only computes digests over masked secrets.
+        let rw_resp = send(&format!(
+            "GET /api/configs HTTP/1.1\r\nAuthorization: {rw_auth}\r\n\r\n"
+        ))
+        .await;
+        assert_eq!(200, rw_resp.status.as_u16());
+        let rw_json: serde_json::Value =
+            serde_json::from_slice(&rw_resp.body).unwrap();
+        let l1_digest = rw_json["digests"]["locations"]["l1"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(64, l1_digest.len());
+
+        // Single-entry GET returns ETag matching digests map.
+        let entry_resp = send(&format!(
+            "GET /api/configs/location/l1 HTTP/1.1\r\nAuthorization: {rw_auth}\r\n\r\n"
+        ))
+        .await;
+        assert_eq!(200, entry_resp.status.as_u16());
+        assert_eq!(
+            Some(format!("\"{l1_digest}\"")),
+            header_of(&entry_resp, "etag")
+        );
+
+        let missing_resp = send(&format!(
+            "GET /api/configs/location/missing HTTP/1.1\r\nAuthorization: {rw_auth}\r\n\r\n"
+        ))
+        .await;
+        assert_eq!(404, missing_resp.status.as_u16());
+
+        // Add a secret plugin so RO vs RW digest isolation is verified.
+        let jwt_body = r#"{"category":"jwt","secret":"top-secret-value","header":"Authorization"}"#;
+        let create_jwt = send(&format!(
+            "POST /api/configs/plugin/jwt1 HTTP/1.1\r\nAuthorization: {rw_auth}\r\nIf-None-Match: *\r\nContent-Length: {}\r\n\r\n{jwt_body}",
+            jwt_body.len()
+        ))
+        .await;
+        assert_eq!(204, create_jwt.status.as_u16());
+        let rw_all: serde_json::Value = serde_json::from_slice(
+            &send(&format!(
+                "GET /api/configs HTTP/1.1\r\nAuthorization: {rw_auth}\r\n\r\n"
+            ))
+            .await
+            .body,
+        )
+        .unwrap();
+        let ro_all: serde_json::Value = serde_json::from_slice(
+            &send(&format!(
+                "GET /api/configs HTTP/1.1\r\nAuthorization: {ro_auth}\r\n\r\n"
+            ))
+            .await
+            .body,
+        )
+        .unwrap();
+        assert_ne!(
+            rw_all["digests"]["plugins"]["jwt1"],
+            ro_all["digests"]["plugins"]["jwt1"]
+        );
+
+        // 2. Editing an unrelated upstream must NOT invalidate location l1's digest.
+        let u1_body = r#"{"addrs":["127.0.0.1:5009"]}"#;
+        let u1_resp = send(&format!(
+            "POST /api/configs/upstream/u1 HTTP/1.1\r\nAuthorization: {rw_auth}\r\nContent-Length: {}\r\n\r\n{u1_body}",
+            u1_body.len()
+        ))
+        .await;
+        assert_eq!(204, u1_resp.status.as_u16());
+
+        // Conditional write to l1 with original l1_digest still succeeds and returns updated ETag.
+        let l1_v2 = r#"{"upstream":"u1","path":"/v2"}"#;
+        let l1_ok = send(&format!(
+            "POST /api/configs/location/l1 HTTP/1.1\r\nAuthorization: {rw_auth}\r\nIf-Match: W/\"{l1_digest}\"\r\nContent-Length: {}\r\n\r\n{l1_v2}",
+            l1_v2.len()
+        ))
+        .await;
+        assert_eq!(204, l1_ok.status.as_u16());
+        let l1_digest_v2 = header_of(&l1_ok, "etag")
+            .unwrap()
+            .trim_matches('"')
+            .to_string();
+        assert_ne!(l1_digest, l1_digest_v2);
+
+        // 3. Stale If-Match returns 409 Conflict with structured payload (including ?dry_run=1).
+        let l1_v3 = r#"{"upstream":"u1","path":"/v3"}"#;
+        for path in [
+            "/api/configs/location/l1",
+            "/api/configs/location/l1?dry_run=1",
+        ] {
+            let conflict = send(&format!(
+                "POST {path} HTTP/1.1\r\nAuthorization: {rw_auth}\r\nIf-Match: \"{l1_digest}\"\r\nContent-Length: {}\r\n\r\n{l1_v3}",
+                l1_v3.len()
+            ))
+            .await;
+            assert_eq!(409, conflict.status.as_u16(), "{path}");
+            let body: serde_json::Value =
+                serde_json::from_slice(&conflict.body).unwrap();
+            assert_eq!("conflict", body["code"]);
+            assert_eq!("location", body["category"]);
+            assert_eq!("l1", body["name"]);
+            assert_eq!(l1_digest_v2, body["current_digest"]);
+            assert_eq!("/v2", body["current_config"]["path"]);
+        }
+
+        // 4. Create-only If-None-Match: * fails on existing l1 and succeeds on new l2.
+        let dup = send(&format!(
+            "POST /api/configs/location/l1 HTTP/1.1\r\nAuthorization: {rw_auth}\r\nIf-None-Match: *\r\nContent-Length: {}\r\n\r\n{l1_v3}",
+            l1_v3.len()
+        ))
+        .await;
+        assert_eq!(409, dup.status.as_u16());
+
+        let l2_body = r#"{"upstream":"u1","path":"/l2"}"#;
+        let create_l2 = send(&format!(
+            "POST /api/configs/location/l2 HTTP/1.1\r\nAuthorization: {rw_auth}\r\nIf-None-Match: *\r\nContent-Length: {}\r\n\r\n{l2_body}",
+            l2_body.len()
+        ))
+        .await;
+        assert_eq!(204, create_l2.status.as_u16());
+        let l2_digest = header_of(&create_l2, "etag").unwrap();
+
+        // 5. Conditional DELETE rejects stale ETag and accepts current ETag.
+        let stale_del = send(&format!(
+            "DELETE /api/configs/location/l2 HTTP/1.1\r\nAuthorization: {rw_auth}\r\nIf-Match: \"{l1_digest}\"\r\n\r\n"
+        ))
+        .await;
+        assert_eq!(409, stale_del.status.as_u16());
+
+        let ok_del = send(&format!(
+            "DELETE /api/configs/location/l2 HTTP/1.1\r\nAuthorization: {rw_auth}\r\nIf-Match: {l2_digest}\r\n\r\n"
+        ))
+        .await;
+        assert_eq!(204, ok_del.status.as_u16());
+
+        // 6. Writing without If-Match remains unconditional (backward compatible).
+        let uncond = send(&format!(
+            "POST /api/configs/location/l1 HTTP/1.1\r\nAuthorization: {rw_auth}\r\nContent-Length: {}\r\n\r\n{l1_v3}",
+            l1_v3.len()
+        ))
+        .await;
+        assert_eq!(204, uncond.status.as_u16());
     }
 }

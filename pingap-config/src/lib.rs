@@ -24,6 +24,7 @@ use tracing::debug;
 
 mod common;
 mod config_convert;
+mod digest;
 mod etcd_storage;
 mod file_storage;
 pub mod hcl;
@@ -73,6 +74,8 @@ pub enum Error {
     Regex { source: regex::Error },
     #[snafu(display("Etcd error {source}"))]
     Etcd { source: Box<etcd_client::Error> },
+    #[snafu(display("Config conflict: {detail}"))]
+    Conflict { detail: Box<ConflictDetail> },
 }
 type Result<T, E = Error> = std::result::Result<T, E>;
 
@@ -452,6 +455,10 @@ pub async fn sync_to_path(
 }
 
 pub use common::*;
+pub use digest::{
+    ConfigDigests, ConflictDetail, EntryCondition, entry_digest_from_toml,
+    entry_digest_serializable, normalize_entry_json,
+};
 pub use etcd_storage::ETCD_PROTOCOL;
 pub use manager::*;
 pub use memory_storage::MemoryStorage;

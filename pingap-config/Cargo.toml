@@ -23,6 +23,7 @@ crc32fast = { workspace = true }
 diff = { workspace = true }
 etcd-client = { workspace = true }
 glob = { workspace = true }
+hex = { workspace = true }
 http = { workspace = true }
 pingap-core = { workspace = true }
 pingap-discovery = { workspace = true }
@@ -33,6 +34,7 @@ rustls-pki-types = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_qs = { workspace = true }
+sha2 = { workspace = true }
 snafu = { workspace = true }
 strum = { workspace = true }
 tempfile = { workspace = true }

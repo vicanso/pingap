@@ -1,3 +1,4 @@
+import HTTPError from "@/helpers/http-error";
 import request from "@/helpers/request";
 import { random } from "@/helpers/util";
 import { create } from "zustand";
@@ -25,6 +26,37 @@ export interface ConfigDiffResult {
   restart_unsupported: string;
 }
 
+export interface ConfigDigests {
+  basic?: string;
+  servers?: Record<string, string>;
+  streams?: Record<string, string>;
+  locations?: Record<string, string>;
+  upstreams?: Record<string, string>;
+  plugins?: Record<string, string>;
+  certificates?: Record<string, string>;
+  storages?: Record<string, string>;
+}
+
+export interface ConfigConflictDetail {
+  code: string;
+  message: string;
+  category: string;
+  name: string;
+  expected_digest: string;
+  current_digest?: string | null;
+  current_config?: Record<string, unknown> | null;
+}
+
+export function isConfigConflictError(
+  err: unknown,
+): err is HTTPError & { data: ConfigConflictDetail } {
+  if (!(err instanceof HTTPError) || err.status !== 409) {
+    return false;
+  }
+  const data = err.data as Partial<ConfigConflictDetail> | undefined;
+  return Boolean(data && data.code === "conflict" && data.category);
+}
+
 export interface ConfigSnapshotItem {
   id: string;
   created_at: number;
@@ -45,6 +77,8 @@ class DryRunCaptured extends Error {
 }
 
 let dryRunActive = false;
+let forceWriteActive = false;
+let createOnlyActive = false;
 
 export interface Upstream {
   addrs: string[];
@@ -405,6 +439,7 @@ export interface ApplyPluginPresetResult {
 
 interface ConfigState {
   data: Config;
+  digests: ConfigDigests;
   certificateInfos: Record<string, CertificateInfo>;
   originalToml: string;
   fullToml: string;
@@ -413,12 +448,16 @@ interface ConfigState {
   initialized: boolean;
   version: string;
   fetch: () => Promise<Config>;
+  reloadLatest: () => Promise<Config>;
+  getEntryDigest: (category: string, name: string) => string | undefined;
   fetchFullConfig: () => Promise<void>;
   update: (
     category: string,
     name: string,
     data: Record<string, unknown>,
   ) => Promise<void>;
+  runForceWrite: (runSave: () => Promise<void>) => Promise<void>;
+  runCreateOnly: (runSave: () => Promise<void>) => Promise<void>;
   captureDryRun: (
     runSave: () => Promise<void>,
   ) => Promise<ConfigDiffResult | null>;
@@ -439,10 +478,39 @@ interface ConfigState {
   getHistory: (category: string, name: string) => Promise<History[]>;
 }
 
+function lookupEntryDigest(
+  digests: ConfigDigests,
+  category: string,
+  name: string,
+): string | undefined {
+  switch (category) {
+    case "basic":
+    case "pingap":
+      return digests.basic;
+    case "server":
+      return digests.servers?.[name];
+    case "stream":
+      return digests.streams?.[name];
+    case "location":
+      return digests.locations?.[name];
+    case "upstream":
+      return digests.upstreams?.[name];
+    case "plugin":
+      return digests.plugins?.[name];
+    case "certificate":
+      return digests.certificates?.[name];
+    case "storage":
+      return digests.storages?.[name];
+    default:
+      return undefined;
+  }
+}
+
 const useConfigState = create<ConfigState>()((set, get) => ({
   data: {
     basic: {} as Basic,
   },
+  digests: {},
   certificateInfos: {},
   fullToml: "",
   originalToml: "",
@@ -451,12 +519,26 @@ const useConfigState = create<ConfigState>()((set, get) => ({
   version: random(),
   initialized: false,
   fetch: async () => {
-    const { data } = await request.get<Config>("/configs");
+    const { data } = await request.get<Config & { digests?: ConfigDigests }>(
+      "/configs",
+    );
+    const { digests, ...configData } = data;
     set({
       initialized: true,
-      data,
+      data: configData as Config,
+      digests: digests || {},
     });
-    return data;
+    return configData as Config;
+  },
+  reloadLatest: async () => {
+    const configData = await get().fetch();
+    set({
+      version: random(),
+    });
+    return configData;
+  },
+  getEntryDigest: (category: string, name: string) => {
+    return lookupEntryDigest(get().digests, category, name);
   },
   fetchFullConfig: async () => {
     const { data } = await request.get<{
@@ -487,21 +569,52 @@ const useConfigState = create<ConfigState>()((set, get) => ({
     });
     const encodedCategory = encodeURIComponent(category);
     const encodedName = encodeURIComponent(name);
+    const headers: Record<string, string> = {};
+    if (!forceWriteActive && get().initialized) {
+      if (createOnlyActive && category !== "basic" && category !== "pingap") {
+        headers["If-None-Match"] = "*";
+      } else {
+        const digest = get().getEntryDigest(category, name);
+        if (digest) {
+          headers["If-Match"] = `"${digest}"`;
+        } else if (category !== "basic" && category !== "pingap") {
+          headers["If-None-Match"] = "*";
+        }
+      }
+    }
     if (dryRunActive) {
       const { data: diffResult } = await request.post<ConfigDiffResult>(
         `/configs/${encodedCategory}/${encodedName}?dry_run=1`,
         updateData,
+        { headers },
       );
       throw new DryRunCaptured(diffResult);
     }
     await request.post(
       `/configs/${encodedCategory}/${encodedName}`,
       updateData,
+      { headers },
     );
     await get().fetch();
     set({
       version: random(),
     });
+  },
+  runForceWrite: async (runSave: () => Promise<void>) => {
+    forceWriteActive = true;
+    try {
+      await runSave();
+    } finally {
+      forceWriteActive = false;
+    }
+  },
+  runCreateOnly: async (runSave: () => Promise<void>) => {
+    createOnlyActive = true;
+    try {
+      await runSave();
+    } finally {
+      createOnlyActive = false;
+    }
   },
   captureDryRun: async (runSave: () => Promise<void>) => {
     dryRunActive = true;
@@ -574,8 +687,16 @@ const useConfigState = create<ConfigState>()((set, get) => ({
     return data;
   },
   remove: async (category: string, name: string) => {
+    const headers: Record<string, string> = {};
+    if (!forceWriteActive && get().initialized) {
+      const digest = get().getEntryDigest(category, name);
+      if (digest) {
+        headers["If-Match"] = `"${digest}"`;
+      }
+    }
     await request.delete(
       `/configs/${encodeURIComponent(category)}/${encodeURIComponent(name)}`,
+      { headers },
     );
     await get().fetch();
     set({

@@ -186,6 +186,16 @@ What is on `main` and in no release yet.
   read-only tools and receive `crc32:` masked secrets; MCP never exposes server
   restarts and refuses creating, modifying, or deleting `admin` plugins. See
   [admin](../pingap-plugin/docs/admin.md#mcp-server).
+- **Per-entry optimistic concurrency (`Entry Digest`) across Admin API, Web UI,
+  and MCP.** `GET /api/configs` (and `/api/configs/full`) now includes canonical
+  per-entry SHA-256 `digests` (and `GET /api/configs/{category}/{name}` /
+  successful `POST` writes emit `ETag`). Writes omitting `If-Match` /
+  `If-None-Match` remain unconditional for script compatibility, while conditional
+  writes (sent automatically by the Web Admin UI and optionally via MCP
+  `expected_digest`) enforce per-entry CAS — using atomic etcd `Txn`
+  `mod_revision` checks on `etcd://` — and return `409 Conflict` with latest
+  entry state on mismatch. See
+  [admin](../pingap-plugin/docs/admin.md#per-entry-optimistic-concurrency-entry-digest).
 
 ### For users of the crates
 
@@ -204,7 +214,11 @@ What is on `main` and in no release yet.
   `tls_client_ca`, `tls_client_auth`, `tls_client_crl`), `BasicConf`
   (`shutdown_drain_delay`, `docker_labels_enabled`, `docker_labels_server`,
   `docker_labels_tls_server`), `listener_tls_files_hash`,
-  `ServerConf::tls_files_hash`, and `StreamConf::tls_files_hash`.
+  `ServerConf::tls_files_hash`, and `StreamConf::tls_files_hash`, plus per-entry
+  optimistic concurrency (`ConfigDigests`, `ConflictDetail`, `EntryCondition`,
+  `Error::Conflict`, `StoredEntry`, `check_entry_condition`,
+  `ConfigManager::update_checked_with_condition`,
+  `ConfigManager::delete_with_condition`, and `Storage` CAS methods).
 - **pingap-discovery**: adds `StaticDiscovery` (`with_enablement`, `replace`,
   `set_enabled`), `resolve_static_backends`, and `backend_hash_key` for
   live static endpoint updates; see

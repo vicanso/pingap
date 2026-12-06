@@ -76,6 +76,14 @@ pub struct History {
     pub created_at: u64,
 }
 
+/// A single stored configuration item together with an optional backend
+/// optimistic-concurrency revision token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredEntry {
+    pub value: Option<String>,
+    pub revision: Option<u64>,
+}
+
 #[async_trait]
 pub trait Storage: Send + Sync {
     /// fetch from storage
@@ -86,6 +94,40 @@ pub trait Storage: Send + Sync {
 
     /// delete from storage
     async fn delete(&self, key: &str) -> Result<()>;
+
+    /// Fetches a single entry along with a backend-specific revision token when
+    /// supported (`Some(0)` means the key currently does not exist).
+    async fn fetch_entry(&self, key: &str) -> Result<StoredEntry> {
+        let data = self.fetch(key).await?;
+        Ok(StoredEntry {
+            value: (!data.is_empty()).then_some(data),
+            revision: None,
+        })
+    }
+
+    /// Saves `key` only if the backend revision still matches `expected_revision`
+    /// (`Some(0)` means absent). Returns `Ok(false)` on concurrent modification.
+    async fn save_if_revision(
+        &self,
+        key: &str,
+        value: &str,
+        _expected_revision: Option<u64>,
+    ) -> Result<bool> {
+        self.save(key, value).await?;
+        Ok(true)
+    }
+
+    /// Deletes `key` only if the backend revision still matches
+    /// `expected_revision` (`Some(0)` succeeds if absent). Returns `Ok(false)` on
+    /// concurrent modification.
+    async fn delete_if_revision(
+        &self,
+        key: &str,
+        _expected_revision: Option<u64>,
+    ) -> Result<bool> {
+        self.delete(key).await?;
+        Ok(true)
+    }
 
     /// Lists every key under `prefix`, recursively, as paths relative to the
     /// storage root.

@@ -4,6 +4,8 @@ class HTTPError extends Error {
   status?: number;
   exception?: boolean;
   category?: string;
+  code?: string;
+  data?: unknown;
   constructor(message: string) {
     super(message);
     this.message = message;

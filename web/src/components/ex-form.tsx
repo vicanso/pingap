@@ -6,8 +6,13 @@ import {
   RotateCcw,
   GitCompare,
 } from "lucide-react";
+import { ConfigConflictDialog } from "@/components/config-conflict-dialog";
 import { ConfigDiffDialog } from "@/components/config-diff-dialog";
-import useConfigState, { type ConfigDiffResult } from "@/states/config";
+import useConfigState, {
+  type ConfigConflictDetail,
+  type ConfigDiffResult,
+  isConfigConflictError,
+} from "@/states/config";
 import { PluginCategoryPicker } from "@/components/plugin-category-picker";
 import { Input } from "@/components/ui/input";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
@@ -205,7 +210,18 @@ export function ExForm({
   const [diffResult, setDiffResult] = React.useState<ConfigDiffResult | null>(
     null,
   );
+  const [conflictOpen, setConflictOpen] = React.useState(false);
+  const [conflictBusy, setConflictBusy] = React.useState(false);
+  const [conflictState, setConflictState] = React.useState<{
+    detail: ConfigConflictDetail;
+    action: "save" | "remove";
+    localPayload?: Record<string, unknown>;
+  } | null>(null);
   const captureDryRun = useConfigState((state) => state.captureDryRun);
+  const reloadLatest = useConfigState((state) => state.reloadLatest);
+  const runForceWrite = useConfigState((state) => state.runForceWrite);
+  const runCreateOnly = useConfigState((state) => state.runCreateOnly);
+  const isCreateForm = Boolean(category && category !== "basic" && !onRemove);
   const [updatedValues, setUpdatedValues] = React.useState(
     {} as Record<string, unknown>,
   );
@@ -292,6 +308,17 @@ export function ExForm({
     return Object.assign({}, updatedValues);
   };
 
+  const invokeSave = async (payload: Record<string, unknown>) => {
+    if (!onSave) {
+      return;
+    }
+    if (isCreateForm) {
+      await runCreateOnly(() => onSave(payload));
+    } else {
+      await onSave(payload);
+    }
+  };
+
   // 2. Define a submit handler.
   async function onSubmit(): Promise<boolean> {
     if (!onSave || processing) {
@@ -301,7 +328,7 @@ export function ExForm({
     setProcessing(true);
     leavingOnPurpose.current = true;
     try {
-      await onSave(data);
+      await invokeSave(data);
       updatedValuesRef.current = {};
       setUpdatedValues({});
       setUpdatedCount(0);
@@ -310,6 +337,16 @@ export function ExForm({
       });
       return true;
     } catch (err) {
+      if (isConfigConflictError(err)) {
+        setDiffOpen(false);
+        setConflictState({
+          detail: err.data,
+          action: "save",
+          localPayload: data,
+        });
+        setConflictOpen(true);
+        return false;
+      }
       toast(t("saveConfigFail"), {
         description: formatError(err),
       });
@@ -331,7 +368,7 @@ export function ExForm({
     const data = buildPayload();
     setPreviewing(true);
     try {
-      const result = await captureDryRun(() => onSave(data));
+      const result = await captureDryRun(() => invokeSave(data));
       if (result) {
         setDiffResult(result);
         setDiffOpen(true);
@@ -339,6 +376,15 @@ export function ExForm({
         await onSubmit();
       }
     } catch (err) {
+      if (isConfigConflictError(err)) {
+        setConflictState({
+          detail: err.data,
+          action: "save",
+          localPayload: data,
+        });
+        setConflictOpen(true);
+        return;
+      }
       toast(t("diffDialog.previewFail"), {
         description: formatError(err),
       });
@@ -359,12 +405,84 @@ export function ExForm({
         description: t("removeSuccessDescription"),
       });
     } catch (err) {
+      if (isConfigConflictError(err)) {
+        setConflictState({
+          detail: err.data,
+          action: "remove",
+        });
+        setConflictOpen(true);
+        return;
+      }
       toast(t("removeFailTitle"), {
         description: formatError(err),
       });
     } finally {
       leavingOnPurpose.current = false;
       setProcessing(false);
+    }
+  }
+
+  async function handleReloadConflict() {
+    if (conflictBusy) {
+      return;
+    }
+    setConflictBusy(true);
+    leavingOnPurpose.current = true;
+    try {
+      updatedValuesRef.current = {};
+      setUpdatedValues({});
+      setUpdatedCount(0);
+      await reloadLatest();
+      setConflictOpen(false);
+      setConflictState(null);
+      toast.success(t("conflictDialog.reloadedToast"));
+    } catch (err) {
+      toast.error(t("fetchFail"), {
+        description: formatError(err),
+      });
+    } finally {
+      leavingOnPurpose.current = false;
+      setConflictBusy(false);
+    }
+  }
+
+  async function handleForceConflict() {
+    if (!conflictState || conflictBusy) {
+      return;
+    }
+    setConflictBusy(true);
+    leavingOnPurpose.current = true;
+    try {
+      await runForceWrite(async () => {
+        if (conflictState.action === "save" && onSave) {
+          await onSave(conflictState.localPayload || {});
+          updatedValuesRef.current = {};
+          setUpdatedValues({});
+          setUpdatedCount(0);
+          toast(t("saveSuccessTitle"), {
+            description: t("saveSuccessDescription"),
+          });
+        } else if (conflictState.action === "remove" && onRemove) {
+          await onRemove();
+          toast(t("removeSuccessTitle"), {
+            description: t("removeSuccessDescription"),
+          });
+        }
+      });
+      setConflictOpen(false);
+      setConflictState(null);
+    } catch (err) {
+      toast(
+        conflictState.action === "remove"
+          ? t("removeFailTitle")
+          : t("saveConfigFail"),
+        {
+          description: formatError(err),
+        },
+      );
+    } finally {
+      leavingOnPurpose.current = false;
+      setConflictBusy(false);
     }
   }
 
@@ -987,6 +1105,21 @@ export function ExForm({
               setDiffOpen(false);
             }
           }}
+        />
+
+        <ConfigConflictDialog
+          open={conflictOpen}
+          onOpenChange={(open) => {
+            if (!conflictBusy) {
+              setConflictOpen(open);
+            }
+          }}
+          conflict={conflictState?.detail || null}
+          action={conflictState?.action || "save"}
+          pendingPayload={conflictState?.localPayload}
+          busy={conflictBusy}
+          onReload={handleReloadConflict}
+          onForce={handleForceConflict}
         />
       </Form>
     </TooltipProvider>

@@ -20,7 +20,10 @@ use crate::file_storage::{FileStorage, is_config_dir};
 use crate::memory_storage::MemoryStorage;
 use crate::reference::MissingReference;
 use crate::storage::{History, Storage};
-use crate::{Category, Error, EventObserver, Observer};
+use crate::{
+    Category, ConflictDetail, EntryCondition, Error, EventObserver, Observer,
+    entry_digest_from_toml, entry_digest_serializable,
+};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use pingap_util::resolve_path;
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
@@ -278,7 +281,11 @@ impl PingapTomlConfig {
             Some((kind, by.as_str()))
         })
     }
-    fn get(&self, category: &Category, name: &str) -> Option<&Value> {
+    pub(crate) fn get(
+        &self,
+        category: &Category,
+        name: &str,
+    ) -> Option<&Value> {
         let section = match category {
             Category::Basic => return self.basic.as_ref(),
             Category::Server => &self.servers,
@@ -431,6 +438,70 @@ pub fn new_etcd_config_manager(path: &str) -> Result<ConfigManager> {
 /// check that builds what the configuration describes resolves names and
 /// reads files, which is not work for the thread that serves requests.
 pub type ChangeCheck = fn(&PingapTomlConfig, &PingapTomlConfig) -> Result<()>;
+
+fn entry_conflict_error(
+    stored: &PingapTomlConfig,
+    category: &Category,
+    name: &str,
+    condition: &EntryCondition,
+) -> Error {
+    let raw = stored.get(category, name);
+    Error::Conflict {
+        detail: Box::new(ConflictDetail {
+            category: category.clone(),
+            name: name.to_string(),
+            expected_digest: condition.expected_label(),
+            current_digest: entry_digest_from_toml(category, raw),
+            current_value: raw.cloned(),
+        }),
+    }
+}
+
+/// Verifies an entry-level optimistic-concurrency precondition against a loaded
+/// TOML document, returning [`Error::Conflict`] with current entry state when
+/// unmet.
+pub fn check_entry_condition(
+    stored: &PingapTomlConfig,
+    category: &Category,
+    name: &str,
+    condition: &EntryCondition,
+) -> Result<()> {
+    let raw = stored.get(category, name);
+    let current_digest = entry_digest_from_toml(category, raw);
+    if !condition.matches(category, current_digest.as_deref(), raw.is_some()) {
+        return Err(Error::Conflict {
+            detail: Box::new(ConflictDetail {
+                category: category.clone(),
+                name: name.to_string(),
+                expected_digest: condition.expected_label(),
+                current_digest,
+                current_value: raw.cloned(),
+            }),
+        });
+    }
+    Ok(())
+}
+
+fn check_removable_in_doc(
+    stored: &PingapTomlConfig,
+    category: &Category,
+    name: &str,
+) -> Result<()> {
+    if *category == Category::Storage
+        && let Some((kind, by)) = stored.including(name)
+    {
+        return Err(Error::Invalid {
+            message: format!("storage({name}) is in used by {kind}({by})"),
+        });
+    }
+    let category = category.to_string();
+    for replace_include in [true, false] {
+        if let Ok(config) = stored.to_pingap_config(replace_include) {
+            config.check_removable(&category, name)?;
+        }
+    }
+    Ok(())
+}
 
 /// Runs `check` on the blocking pool and gives `candidate` back with its
 /// answer. A check that panics refuses the change.
@@ -965,8 +1036,24 @@ impl ConfigManager {
         value: &T,
         check: Option<ChangeCheck>,
     ) -> Result<()> {
+        self.update_checked_with_condition(category, name, value, check, None)
+            .await
+            .map(|_| ())
+    }
+    /// Conditional [`ConfigManager::update_checked`] that enforces an
+    /// optional [`EntryCondition`] atomically (using revision CAS on etcd in
+    /// [`ConfigMode::MultiByItem`]) and returns the written entry digest.
+    pub async fn update_checked_with_condition<T: Serialize + Send + Sync>(
+        &self,
+        category: Category,
+        name: &str,
+        value: &T,
+        check: Option<ChangeCheck>,
+        condition: Option<&EntryCondition>,
+    ) -> Result<String> {
         let _guard = self.write_lock.lock().await;
-        self.update_locked(category, name, value, check).await
+        self.update_locked(category, name, value, check, condition)
+            .await
     }
     /// Changes the entry `name` of `category` as it is stored now: `change`
     /// is given the entry, read under the write lock, and what it makes of
@@ -999,24 +1086,70 @@ impl ConfigManager {
         if !change(&mut value) {
             return Ok(false);
         }
-        self.update_locked(category, name, &value, None).await?;
+        self.update_locked(category, name, &value, None, None)
+            .await?;
         Ok(true)
     }
-    /// [`ConfigManager::update_checked`], by who holds the write lock.
+    async fn save_item_with_condition(
+        &self,
+        key: &str,
+        category: &Category,
+        name: &str,
+        value: &Value,
+        check: Option<ChangeCheck>,
+        condition: &EntryCondition,
+    ) -> Result<()> {
+        let current = self.storage.fetch_entry(key).await?;
+        let current_doc = PingapTomlConfig::from_toml(
+            current.value.as_deref().unwrap_or(""),
+        )?;
+        check_entry_condition(&current_doc, category, name, condition)?;
+        if let Some(check) = check
+            && let Ok(stored) = self.load_all().await
+        {
+            let mut candidate = stored.clone();
+            candidate.update(category, name, value.clone());
+            run_check(check, stored, candidate).await?;
+        }
+        let encoded = format_item_toml_config(value, category, name)?;
+        if self
+            .storage
+            .save_if_revision(key, &encoded, current.revision)
+            .await?
+        {
+            return Ok(());
+        }
+        let latest = self.storage.fetch_entry(key).await?;
+        let latest_doc =
+            PingapTomlConfig::from_toml(latest.value.as_deref().unwrap_or(""))
+                .unwrap_or_default();
+        Err(entry_conflict_error(&latest_doc, category, name, condition))
+    }
+    /// [`ConfigManager::update_checked_with_condition`], by who holds the write lock.
     async fn update_locked<T: Serialize + Send + Sync>(
         &self,
         category: Category,
         name: &str,
         value: &T,
         check: Option<ChangeCheck>,
-    ) -> Result<()> {
+        condition: Option<&EntryCondition>,
+    ) -> Result<String> {
         let key = self.get_key(&category, name)?;
         self.refuse_duplicating_write(Some(&category), Some(name))
             .await?;
-        let value =
+        let raw_value =
             Value::try_from(value).map_err(|e| Error::Ser { source: e })?;
+        let new_digest = entry_digest_from_toml(&category, Some(&raw_value))
+            .unwrap_or_else(|| entry_digest_serializable(value));
         // update by item
         if self.mode == ConfigMode::MultiByItem {
+            if let Some(cond) = condition {
+                self.save_item_with_condition(
+                    &key, &category, name, &raw_value, check, cond,
+                )
+                .await?;
+                return Ok(new_digest);
+            }
             // An item is a file of its own and is written without reading
             // the others. A check needs them; when they do not load there
             // is nothing to compare with, and the item is written as
@@ -1025,30 +1158,34 @@ impl ConfigManager {
                 && let Ok(stored) = self.load_all().await
             {
                 let mut candidate = stored.clone();
-                candidate.update(&category, name, value.clone());
+                candidate.update(&category, name, raw_value.clone());
                 run_check(check, stored, candidate).await?;
             }
-            let value = format_item_toml_config(&value, &category, name)?;
-            return self.storage.save(&key, &value).await;
+            let encoded = format_item_toml_config(&raw_value, &category, name)?;
+            self.storage.save(&key, &encoded).await?;
+            return Ok(new_digest);
         }
         // load all config
         let mut config = self.load_all().await?;
+        if let Some(cond) = condition {
+            check_entry_condition(&config, &category, name, cond)?;
+        }
         if let Some(check) = check {
             let stored = config.clone();
-            config.update(&category, name, value);
+            config.update(&category, name, raw_value);
             config = run_check(check, stored, config).await?;
         } else {
-            config.update(&category, name, value);
+            config.update(&category, name, raw_value);
         }
         // update by type
-        let value = if self.mode == ConfigMode::MultiByType {
+        let encoded = if self.mode == ConfigMode::MultiByType {
             config.get_category_toml(&category)?
         } else {
             to_string_pretty(&config)?
         };
 
-        self.storage.save(&key, &value).await?;
-        Ok(())
+        self.storage.save(&key, &encoded).await?;
+        Ok(new_digest)
     }
     /// Every entry of `category` as the storage holds it.
     ///
@@ -1089,7 +1226,45 @@ impl ConfigManager {
             None => Ok(None),
         }
     }
+    async fn delete_item_with_condition(
+        &self,
+        key: &str,
+        category: &Category,
+        name: &str,
+        condition: &EntryCondition,
+    ) -> Result<()> {
+        let current = self.storage.fetch_entry(key).await?;
+        let current_doc = PingapTomlConfig::from_toml(
+            current.value.as_deref().unwrap_or(""),
+        )?;
+        check_entry_condition(&current_doc, category, name, condition)?;
+        if let Ok(stored) = self.load_all().await {
+            check_removable_in_doc(&stored, category, name)?;
+        }
+        if self
+            .storage
+            .delete_if_revision(key, current.revision)
+            .await?
+        {
+            return Ok(());
+        }
+        let latest = self.storage.fetch_entry(key).await?;
+        let latest_doc =
+            PingapTomlConfig::from_toml(latest.value.as_deref().unwrap_or(""))
+                .unwrap_or_default();
+        Err(entry_conflict_error(&latest_doc, category, name, condition))
+    }
     pub async fn delete(&self, category: Category, name: &str) -> Result<()> {
+        self.delete_with_condition(category, name, None).await
+    }
+    /// Conditional [`ConfigManager::delete`] enforcing an optional
+    /// [`EntryCondition`] before removing the item.
+    pub async fn delete_with_condition(
+        &self,
+        category: Category,
+        name: &str,
+        condition: Option<&EntryCondition>,
+    ) -> Result<()> {
         let _guard = self.write_lock.lock().await;
         let key = self.get_key(&category, name)?;
         // Also for the entry that is to go: where it is defined in a file
@@ -1097,6 +1272,18 @@ impl ConfigManager {
         // removes nothing.
         self.refuse_duplicating_write(Some(&category), Some(name))
             .await?;
+
+        if self.mode == ConfigMode::MultiByItem {
+            if let Some(cond) = condition {
+                return self
+                    .delete_item_with_condition(&key, &category, name, cond)
+                    .await;
+            }
+            if let Ok(stored) = self.load_all().await {
+                check_removable_in_doc(&stored, &category, name)?;
+            }
+            return self.storage.delete(&key).await;
+        }
 
         // Refuse to remove something still referenced - in the storage,
         // read here under the write lock. The config this process runs
@@ -1109,30 +1296,20 @@ impl ConfigManager {
         // fragment (its `upstream`, its `plugins`), and as written, for
         // the `includes` themselves. A storage that does not load cannot
         // be asked, and removing an entry may be what repairs it.
-        if let Ok(stored) = self.load_all().await {
-            // The includes are also looked for in the document itself: an
-            // entry that takes a required field from its fragment does not
-            // read as an entry until the fragment is put in, and then the
-            // `includes` are gone.
-            if category == Category::Storage
-                && let Some((kind, by)) = stored.including(name)
-            {
-                return Err(Error::Invalid {
-                    message: format!(
-                        "storage({name}) is in used by {kind}({by})"
-                    ),
-                });
-            }
-            let category = category.to_string();
-            for replace_include in [true, false] {
-                if let Ok(config) = stored.to_pingap_config(replace_include) {
-                    config.check_removable(&category, name)?;
-                }
-            }
+        if let Some(cond) = condition {
+            let mut config = self.load_all().await?;
+            check_entry_condition(&config, &category, name, cond)?;
+            check_removable_in_doc(&config, &category, name)?;
+            config.delete(&category, name);
+            let value = if self.mode == ConfigMode::MultiByType {
+                config.get_category_toml(&category)?
+            } else {
+                to_string_pretty(&config)?
+            };
+            return self.storage.save(&key, &value).await;
         }
-
-        if self.mode == ConfigMode::MultiByItem {
-            return self.storage.delete(&key).await;
+        if let Ok(stored) = self.load_all().await {
+            check_removable_in_doc(&stored, &category, name)?;
         }
         let mut config = self.load_all().await?;
         config.delete(&category, name);
@@ -2915,6 +3092,232 @@ addrs = ["127.0.0.1:7080"]
                 items.to_string_lossy()
             ))
             .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_entry_digest_optimistic_concurrency_across_layouts() {
+        let up = |addr: &str| crate::UpstreamConf {
+            addrs: vec![addr.to_string()],
+            ..Default::default()
+        };
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("pingap.toml");
+        let by_type = dir.path().join("by-type");
+        let by_item = dir.path().join("by-item");
+        std::fs::create_dir(&by_type).unwrap();
+        std::fs::create_dir(&by_item).unwrap();
+
+        let managers = vec![
+            ("memory", new_memory_config_manager("", None)),
+            (
+                "file",
+                new_file_config_manager(&file.to_string_lossy()).unwrap(),
+            ),
+            (
+                "by-type",
+                new_file_config_manager(&by_type.to_string_lossy()).unwrap(),
+            ),
+            (
+                "by-item",
+                new_file_config_manager(&format!(
+                    "{}?separation=true",
+                    by_item.to_string_lossy()
+                ))
+                .unwrap(),
+            ),
+        ];
+
+        for (label, manager) in managers {
+            let api_v1 = manager
+                .update_checked_with_condition(
+                    Category::Upstream,
+                    "api",
+                    &up("127.0.0.1:8080"),
+                    None,
+                    Some(&EntryCondition::Absent),
+                )
+                .await
+                .unwrap_or_else(|e| panic!("{label} create failed: {e}"));
+
+            // Creating again with `Absent` conflicts and returns current state.
+            let create_again = manager
+                .update_checked_with_condition(
+                    Category::Upstream,
+                    "api",
+                    &up("127.0.0.1:8081"),
+                    None,
+                    Some(&EntryCondition::Absent),
+                )
+                .await;
+            match create_again {
+                Err(Error::Conflict { detail }) => {
+                    assert_eq!(
+                        Some(api_v1.clone()),
+                        detail.current_digest,
+                        "{label}"
+                    );
+                },
+                other => panic!("{label}: expected conflict, got {other:?}"),
+            }
+
+            // Updating a different item does not affect `api`'s digest.
+            let _ = manager
+                .update_checked_with_condition(
+                    Category::Upstream,
+                    "other",
+                    &up("127.0.0.1:9000"),
+                    None,
+                    Some(&EntryCondition::Absent),
+                )
+                .await
+                .unwrap();
+
+            let api_v2 = manager
+                .update_checked_with_condition(
+                    Category::Upstream,
+                    "api",
+                    &up("127.0.0.1:8081"),
+                    None,
+                    Some(&EntryCondition::Match(vec![api_v1.clone()])),
+                )
+                .await
+                .unwrap();
+            assert_ne!(api_v1, api_v2, "{label}");
+
+            // Stale digest update fails cleanly.
+            let stale = manager
+                .update_checked_with_condition(
+                    Category::Upstream,
+                    "api",
+                    &up("127.0.0.1:8082"),
+                    None,
+                    Some(&EntryCondition::Match(vec![api_v1.clone()])),
+                )
+                .await;
+            assert_eq!(true, matches!(stale, Err(Error::Conflict { .. })));
+
+            // Stale digest delete fails cleanly, current digest succeeds.
+            let stale_del = manager
+                .delete_with_condition(
+                    Category::Upstream,
+                    "api",
+                    Some(&EntryCondition::Match(vec![api_v1])),
+                )
+                .await;
+            assert_eq!(true, matches!(stale_del, Err(Error::Conflict { .. })));
+            manager
+                .delete_with_condition(
+                    Category::Upstream,
+                    "api",
+                    Some(&EntryCondition::Match(vec![api_v2])),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                true,
+                manager
+                    .get::<crate::UpstreamConf>(Category::Upstream, "api")
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_etcd_atomic_revision_cas() {
+        let prefix = format!("cas-{}", nanoid!(10));
+        let url = format!("etcd://127.0.0.1:2379/{prefix}?timeout=2s");
+        let storage_a = EtcdStorage::new(&url).unwrap();
+        let storage_b = EtcdStorage::new(&url).unwrap();
+        let manager_a = new_etcd_config_manager(&url).unwrap();
+
+        let up = |addr: &str| crate::UpstreamConf {
+            addrs: vec![addr.to_string()],
+            ..Default::default()
+        };
+
+        // 1. High-level ConfigManager CAS works against etcd.
+        let d1 = manager_a
+            .update_checked_with_condition(
+                Category::Upstream,
+                "api",
+                &up("127.0.0.1:7001"),
+                None,
+                Some(&EntryCondition::Absent),
+            )
+            .await
+            .unwrap();
+        let d2 = manager_a
+            .update_checked_with_condition(
+                Category::Upstream,
+                "api",
+                &up("127.0.0.1:7002"),
+                None,
+                Some(&EntryCondition::Match(vec![d1.clone()])),
+            )
+            .await
+            .unwrap();
+        assert_ne!(d1, d2);
+
+        // Stale condition returns Error::Conflict with latest etcd value.
+        let conflict = manager_a
+            .update_checked_with_condition(
+                Category::Upstream,
+                "api",
+                &up("127.0.0.1:7003"),
+                None,
+                Some(&EntryCondition::Match(vec![d1])),
+            )
+            .await;
+        match conflict {
+            Err(Error::Conflict { detail }) => {
+                assert_eq!(Some(d2.clone()), detail.current_digest);
+            },
+            other => panic!("expected etcd conflict, got {other:?}"),
+        }
+
+        // 2. Storage-level atomic revision CAS catches concurrent TOCTOU write.
+        let entry_a =
+            storage_a.fetch_entry("upstreams/api.toml").await.unwrap();
+        assert_eq!(true, entry_a.revision.is_some_and(|r| r > 0));
+        // Concurrent node B writes between node A's fetch and commit.
+        storage_b
+            .save(
+                "upstreams/api.toml",
+                "[upstreams.api]\naddrs = [\"127.0.0.1:7999\"]\n",
+            )
+            .await
+            .unwrap();
+        // Node A's stale mod_revision Txn must fail without overwriting B!
+        let won = storage_a
+            .save_if_revision(
+                "upstreams/api.toml",
+                "[upstreams.api]\naddrs = [\"127.0.0.1:7004\"]\n",
+                entry_a.revision,
+            )
+            .await
+            .unwrap();
+        assert_eq!(false, won);
+        let latest = storage_b.fetch("upstreams/api.toml").await.unwrap();
+        assert_eq!(true, latest.contains("127.0.0.1:7999"), "{latest}");
+
+        // Stale delete_if_revision also refuses to delete B's newer write.
+        let deleted = storage_a
+            .delete_if_revision("upstreams/api.toml", entry_a.revision)
+            .await
+            .unwrap();
+        assert_eq!(false, deleted);
+
+        let entry_latest =
+            storage_b.fetch_entry("upstreams/api.toml").await.unwrap();
+        assert_eq!(
+            true,
+            storage_b
+                .delete_if_revision("upstreams/api.toml", entry_latest.revision)
+                .await
+                .unwrap()
         );
     }
 }

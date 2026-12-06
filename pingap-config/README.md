@@ -299,6 +299,15 @@ In `Single` mode both updates and deletes are read-modify-write followed by one
 `ConfigManager` serializes those read-modify-write cycles behind a mutex so
 concurrent admin and ACME writes cannot clobber each other.
 
+For cross-process or multi-editor optimistic concurrency, `ConfigManager`
+provides per-item **Entry Digest** checks (`EntryCondition`,
+`update_checked_with_condition`, `delete_with_condition`, returning
+`Error::Conflict` with `ConflictDetail` on mismatch). On `etcd://` in
+`MultiByItem` mode, `EtcdStorage` implements `fetch_entry`, `save_if_revision`,
+and `delete_if_revision` via atomic etcd `Txn` `mod_revision` /
+`create_revision` compare-and-swap so concurrent control-plane writers cannot
+suffer a TOCTOU race.
+
 ## Configuration formats
 
 The same configuration can be written as TOML (canonical), HCL or KDL. When

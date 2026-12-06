@@ -138,6 +138,23 @@ export default {
     restartItemsLabel: "需重启生效的变更项",
     previewFail: "Dry-Run 预览失败",
   },
+  conflictDialog: {
+    title: "检测到配置并发冲突",
+    description:
+      "存储中的条目（{{target}}）在你打开后已被其他会话或自动化流程修改。",
+    expectedDigest: "预期摘要",
+    currentDigest: "当前摘要",
+    absent: "原不存在（新建）",
+    deleted: "已被删除",
+    latestStored: "存储中的最新配置",
+    yourChanges: "你当前待保存的修改",
+    deletedNotice: "该条目在存储中已被删除。",
+    reloadLatest: "刷新最新配置",
+    forceOverwrite: "强制覆盖保存",
+    forceRemove: "强制删除",
+    reloadedToast: "已刷新存储中的最新配置",
+    historyConflictToast: "该条目在恢复前已被并发修改，已刷新最新配置，请重新确认后再恢复。",
+  },
   quickSite: {
     trigger: "快速建站",
     title: "快速建站向导",

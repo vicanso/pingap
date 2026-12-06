@@ -240,15 +240,16 @@ A request body is read up to 8 MiB; a larger one is answered `413`.
 
 | Method | Route | Purpose |
 | --- | --- | --- |
-| `GET` | `/configs/{category}` | Read configuration for a category |
-| `POST` | `/configs/{category}/{name}` | Create or update one entry. Pass `?dry_run=1` (or `true`) to validate without saving and return `{ valid, updated_categories, diff, restart_required, left_for_restart, restart_unsupported }` |
+| `GET` | `/configs/{category}` | Read configuration for a category (when `{category}` is `toml`, or `/configs`, includes per-entry SHA-256 `digests`) |
+| `GET` | `/configs/{category}/{name}` | Read a single configuration entry with its `ETag` (`404` when missing) |
+| `POST` | `/configs/{category}/{name}` | Create or update one entry (returns new `ETag`). Accepts optional `If-Match` / `If-None-Match: *` for **Entry Digest** optimistic concurrency (`409 Conflict` with latest entry on mismatch). Pass `?dry_run=1` (or `true`) to validate without saving and return `{ valid, updated_categories, diff, restart_required, left_for_restart, restart_unsupported }` |
 | `POST` | `/configs/import` | Import a whole configuration (TOML, HCL, or KDL). Pass `?dry_run=1` (or `true`) to validate and return the diff preview without saving |
 | `POST` | `/configs/diff` | Validate a candidate configuration (TOML, HCL, or KDL) without saving and return `{ valid, updated_categories, diff, restart_required, left_for_restart, restart_unsupported }` |
 | `GET` | `/configs/snapshots` | List up to 20 recent in-memory full-config snapshots (`{ snapshots: [{ id, created_at, source, remark, hash, lines, toml }] }`); secrets in `toml` are masked as `crc32:` for read-only accounts and tokens |
 | `POST` | `/configs/snapshots` | Manually capture an in-memory snapshot of the current stored configuration (optional JSON body `{ remark }`) |
 | `POST` | `/configs/quick-site` | Atomically create a full site (upstream, location, optional TLS cert/plugins, server binding) |
 | `POST` | `/configs/apply-plugin-preset` | Atomically create/reuse preset plugins, optionally save a reusable `plugin_preset` template in `storages`, and prepend/append plugins to target locations |
-| `DELETE` | `/configs/{category}/{name}` | Delete one entry |
+| `DELETE` | `/configs/{category}/{name}` | Delete one entry (accepts optional `If-Match` / `If-None-Match: *`, returning `409 Conflict` on mismatch) |
 | `GET` | `/config-history/{category}/{name}` | Previous versions, when the storage backend supports history |
 | `GET` | `/basic` | Process info, enabled features (includes the TLS backend name `openssl` / `rustls`), supported plugins, upstream health, `mcp_enabled`, and `restart_unsupported`: why this process cannot be restarted from here (`container`, `foreground`, `platform`), empty where it can |
 | `GET` | `/traffic` | Read the last 15 minutes of in-memory 10-second traffic buckets (`interval`, `time`, `requests`, `status_2xx`–`status_5xx`, latency stats, per-upstream buckets, L4 `streams` summaries, and `cache_memory_evictions`) |
@@ -270,6 +271,25 @@ storage on each request, and `config_hash` is that of an empty configuration.
 `certificate`, `storage`. A `POST` to any other category is answered `400`
 (`pingap`, the name the UI posts the basic config under, is accepted as
 `basic`).
+
+### Per-entry optimistic concurrency (`Entry Digest`)
+
+- `GET /api/configs` (and `/api/configs/full`) includes a `digests` map keyed by
+  category and entry name (SHA-256 hex of the canonical TOML entry; computed over
+  masked secrets for read-only accounts/tokens). `GET /api/configs/{category}/{name}`
+  returns that digest in its `ETag` response header, and successful `POST`
+  saves return the updated `ETag`.
+- **Backward-compatible enforcement:** Custom scripts that omit `If-Match` /
+  `If-None-Match` continue to write unconditionally. Clients that send `If-Match`
+  (strong/weak `ETag`, comma-separated list, or `*`) or `If-None-Match: *` on
+  `POST` or `DELETE` are checked against that single entry's current digest —
+  edits to other items never conflict.
+- On mismatch (or when the backend etcd revision changed between read and CAS
+  commit), the API returns `409 Conflict` with the current `ETag` and a JSON body
+  `{ code: "conflict", message, category, name, expected_digest, current_digest, current_config }`.
+  The Web Admin UI automatically sends `If-Match` / `If-None-Match: *` and opens
+  a conflict resolution dialog offering **Reload Latest** or **Force Overwrite /
+  Force Remove**.
 
 ### What a write is checked against
 
@@ -338,9 +358,9 @@ Configure a read-only (`readonly_tokens`) or read-write (`tokens`) Bearer API to
 ### Tools and resources
 
 - **Read-only tools (9, available to both read-only and read-write credentials):**
-  `get_basic`, `get_config`, `get_traffic`, `list_certificates`, `get_recent_events`, `simulate_route_match`, `convert_config`, `list_snapshots`, `get_config_history`.
+  `get_basic`, `get_config` (accepts optional `name` for single-entry inspection with its `digest` and `include_digests: true` for category digests), `get_traffic`, `list_certificates`, `get_recent_events`, `simulate_route_match`, `convert_config`, `list_snapshots`, `get_config_history`.
 - **Write-scoped tools (6, read-write credentials only):**
-  `preview_config_diff`, `upsert_config`, `delete_config`, `quick_site`, `apply_plugin_preset`, `restore_snapshot`.
+  `preview_config_diff`, `upsert_config` (accepts optional `expected_digest`: digest hex/`ETag`, `""` create-only, or `"*"` existing-only; returns `{ saved, category, name, digest }` or structured conflict payload on mismatch), `delete_config` (accepts optional `expected_digest`), `quick_site`, `apply_plugin_preset`, `restore_snapshot`.
 - **Resources & templates:**
   - `pingap://basic` (`application/json`)
   - `pingap://config/full` (`application/toml`, secrets masked as `crc32:` for read-only credentials)
