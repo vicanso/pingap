@@ -2209,14 +2209,18 @@ fn validate_sni_route_pattern(raw: &str) -> Result<()> {
     Ok(())
 }
 
-/// Configuration for a Layer 4 TCP / TLS SNI passthrough stream listener.
+/// Configuration for a Layer 4 TCP / TLS SNI passthrough or UDP stream listener.
 #[derive(Debug, Default, Deserialize, Clone, Serialize, PartialEq, Hash)]
 pub struct StreamConf {
     /// Address to listen on: `host:port`, several separated by commas, or
-    /// `unix:/absolute/path`.
+    /// `unix:/absolute/path` (TCP only).
     pub addr: String,
 
-    /// Default upstream used for plain TCP forwarding or when a TLS SNI does
+    /// Transport protocol for this listener: `"tcp"` (default when omitted) or
+    /// `"udp"`.
+    pub protocol: Option<String>,
+
+    /// Default upstream used for plain TCP/UDP forwarding or when a TLS SNI does
     /// not match `sni_routes` (or non-TLS traffic arrives on an SNI listener).
     pub upstream: Option<String>,
 
@@ -2284,8 +2288,15 @@ pub struct StreamConf {
     #[serde(with = "pingap_util::duration_serde")]
     pub sni_read_timeout: Option<Duration>,
 
-    /// Maximum concurrent active connections accepted by this stream listener.
+    /// Maximum concurrent active connections (or ephemeral UDP sessions)
+    /// accepted by this stream listener.
     pub max_connections: Option<usize>,
+
+    /// Expected backend reply datagrams per ephemeral `UDP Session`
+    /// (`protocol = "udp"` only). Unset keeps sessions alive until
+    /// `idle_timeout`; `0` reclaims immediately after forwarding; `N` reclaims
+    /// immediately once `N` reply datagrams are relayed.
+    pub udp_responses: Option<u32>,
 
     /// Client IP/CIDR allowlist checked after optional inbound PROXY protocol.
     pub allow_ips: Option<Vec<String>>,
@@ -2328,6 +2339,131 @@ pub struct StreamConf {
 }
 
 impl StreamConf {
+    /// Returns `true` when `protocol` selects connectionless UDP datagram
+    /// forwarding (`"udp"`, case-insensitive).
+    pub fn is_udp(&self) -> bool {
+        self.protocol
+            .as_deref()
+            .is_some_and(|p| p.trim().eq_ignore_ascii_case("udp"))
+    }
+
+    /// Returns the effective `SO_REUSEPORT` setting for this stream listener.
+    ///
+    /// UDP listeners default to `Some(true)` so graceful restarts can bind the
+    /// replacement listener concurrently; explicit `reuse_port` always wins.
+    pub fn effective_reuse_port(&self) -> Option<bool> {
+        if self.is_udp() {
+            Some(self.reuse_port.unwrap_or(true))
+        } else {
+            self.reuse_port
+        }
+    }
+
+    fn has_any_tls_field(&self) -> bool {
+        self.global_certificates == Some(true)
+            || [
+                self.tls_cipher_list.as_deref(),
+                self.tls_ciphersuites.as_deref(),
+                self.tls_min_version.as_deref(),
+                self.tls_max_version.as_deref(),
+                self.tls_client_ca.as_deref(),
+                self.tls_client_crl.as_deref(),
+                self.tls_client_auth.as_deref(),
+            ]
+            .into_iter()
+            .any(|v| v.is_some_and(|s| !s.trim().is_empty()))
+    }
+
+    fn validate_udp_options(&self) -> Result<()> {
+        for raw in self
+            .addr
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if matches!(pingap_core::unix_socket_path(raw), Ok(Some(_))) {
+                return Err(Error::Invalid {
+                    message:
+                        "UDP stream does not support unix socket addresses"
+                            .to_string(),
+                });
+            }
+        }
+        if self.sni_routes.as_ref().is_some_and(|r| !r.is_empty()) {
+            return Err(Error::Invalid {
+                message: "UDP stream does not support sni_routes".to_string(),
+            });
+        }
+        if self.proxy_protocol == Some(true) {
+            return Err(Error::Invalid {
+                message: "UDP stream does not support inbound proxy_protocol"
+                    .to_string(),
+            });
+        }
+        if let Some(ver) = &self.send_proxy_protocol
+            && !ver.trim().is_empty()
+            && !is_reference(ver)
+            && pingap_core::ProxyProtocolVersion::parse(ver)
+                == Some(pingap_core::ProxyProtocolVersion::V1)
+        {
+            return Err(Error::Invalid {
+                message:
+                    "UDP stream only supports send_proxy_protocol = \"v2\""
+                        .to_string(),
+            });
+        }
+        if self.has_any_tls_field() {
+            return Err(Error::Invalid {
+                message: "UDP stream does not support TLS options".to_string(),
+            });
+        }
+        for (name, present) in [
+            ("connect_timeout", self.connect_timeout.is_some()),
+            ("sni_read_timeout", self.sni_read_timeout.is_some()),
+            ("tcp_fastopen", self.tcp_fastopen.is_some()),
+            ("tcp_idle", self.tcp_idle.is_some()),
+            ("tcp_interval", self.tcp_interval.is_some()),
+            ("tcp_user_timeout", self.tcp_user_timeout.is_some()),
+            ("tcp_probe_count", self.tcp_probe_count.is_some()),
+        ] {
+            if present {
+                return Err(Error::Invalid {
+                    message: format!(
+                        "UDP stream does not support TCP-only option {name}"
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_protocol(&self) -> Result<()> {
+        if let Some(proto) = self
+            .protocol
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty() && !is_reference(p))
+            && !proto.eq_ignore_ascii_case("tcp")
+            && !proto.eq_ignore_ascii_case("udp")
+        {
+            return Err(Error::Invalid {
+                message: format!(
+                    "protocol {proto:?} should be one of tcp, udp"
+                ),
+            });
+        }
+        if !self.is_udp() {
+            if self.udp_responses.is_some() {
+                return Err(Error::Invalid {
+                    message: "udp_responses is only supported when protocol = \"udp\""
+                        .to_string(),
+                });
+            }
+            return Ok(());
+        }
+        self.validate_udp_options()
+    }
+
     fn uses_upstream(&self, name: &str) -> bool {
         if self.upstream.as_deref() == Some(name) {
             return true;
@@ -2351,8 +2487,11 @@ impl StreamConf {
             .is_some_and(|routes| !routes.is_empty());
         if !has_default && !has_sni {
             return Err(Error::Invalid {
-                message: "one of upstream or sni_routes is required"
-                    .to_string(),
+                message: if self.is_udp() {
+                    "UDP stream requires upstream".to_string()
+                } else {
+                    "one of upstream or sni_routes is required".to_string()
+                },
             });
         }
         if let Some(routes) = &self.sni_routes {
@@ -2477,6 +2616,7 @@ impl StreamConf {
         upstream_names: Option<&[String]>,
     ) -> Result<()> {
         validate_stream_listen_addrs(&self.addr)?;
+        self.validate_protocol()?;
         self.validate_targets(upstream_names)?;
         self.validate_tls_and_logging()?;
         self.validate_limits()
@@ -3327,7 +3467,7 @@ impl PingapConfig {
             }
             location.validate_with_upstream(Some(&upstream_names))?;
         }
-        let mut listen_addr_list = vec![];
+        let mut listen_addr_list: Vec<(&'static str, String)> = vec![];
         for (name, server) in self.servers.iter() {
             // Whoever may send the header says who the client is. With
             // nobody named, the choice was between everybody and nobody,
@@ -3349,12 +3489,13 @@ impl PingapConfig {
                 continue;
             }
             for addr in server.addr.split(',') {
-                if listen_addr_list.contains(&addr.to_string()) {
+                let key = ("tcp", addr.to_string());
+                if listen_addr_list.contains(&key) {
                     return Err(Error::Invalid {
                         message: format!("{addr} is inused by other server"),
                     });
                 }
-                listen_addr_list.push(addr.to_string());
+                listen_addr_list.push(key);
             }
             server.validate_with_locations(&location_names)?;
         }
@@ -3412,7 +3553,7 @@ impl PingapConfig {
     fn validate_streams(
         &self,
         upstream_names: &[String],
-        listen_addr_list: &mut Vec<String>,
+        listen_addr_list: &mut Vec<(&'static str, String)>,
     ) -> Result<()> {
         for (name, stream) in &self.streams {
             if stream.proxy_protocol.unwrap_or_default()
@@ -3431,20 +3572,26 @@ impl PingapConfig {
             if entry_has_reference(stream) {
                 continue;
             }
+            let proto = if stream.is_udp() { "udp" } else { "tcp" };
             for addr in stream
                 .addr
                 .split(',')
                 .map(str::trim)
                 .filter(|v| !v.is_empty())
             {
-                if listen_addr_list.iter().any(|item| item == addr) {
+                let key = (proto, addr.to_string());
+                if listen_addr_list.contains(&key) {
                     return Err(Error::Invalid {
-                        message: format!(
-                            "{addr} is inused by other server or stream"
-                        ),
+                        message: if stream.is_udp() {
+                            format!("{addr} (udp) is inused by other stream")
+                        } else {
+                            format!(
+                                "{addr} is inused by other server or stream"
+                            )
+                        },
                     });
                 }
-                listen_addr_list.push(addr.to_string());
+                listen_addr_list.push(key);
             }
             stream
                 .validate_with_upstreams(Some(upstream_names))
@@ -6413,5 +6560,111 @@ send_proxy_protocol = "v2"
         std::fs::write(&crl_path, "crl-v2").unwrap();
         assert_ne!(s_hash_1, server.tls_files_hash());
         assert_ne!(st_hash_1, stream.tls_files_hash());
+    }
+
+    #[test]
+    fn test_udp_stream_config_validation_and_port_sharing() {
+        let ok_cfg = convert_pingap_config(
+            br#"
+[upstreams.dns]
+addrs = ["127.0.0.1:5353"]
+
+[streams.dns_tcp]
+addr = "127.0.0.1:5353"
+protocol = "tcp"
+upstream = "dns"
+
+[streams.dns_udp]
+addr = "127.0.0.1:5353"
+protocol = "udp"
+upstream = "dns"
+udp_responses = 1
+send_proxy_protocol = "v2"
+idle_timeout = "5s"
+max_connections = 100
+allow_ips = ["127.0.0.1"]
+deny_ips = ["10.0.0.5"]
+access_log = "tiny"
+"#,
+            false,
+        )
+        .unwrap();
+        ok_cfg.validate().unwrap();
+        let udp_stream = &ok_cfg.streams["dns_udp"];
+        assert_eq!(true, udp_stream.is_udp());
+        assert_eq!(Some(true), udp_stream.effective_reuse_port());
+        let tcp_stream = &ok_cfg.streams["dns_tcp"];
+        assert_eq!(false, tcp_stream.is_udp());
+        assert_eq!(None, tcp_stream.effective_reuse_port());
+
+        // HTTP server and UDP stream can also share the same host:port.
+        let shared_http_udp = convert_pingap_config(
+            br#"
+[upstreams.u]
+addrs = ["127.0.0.1:1"]
+[servers.web]
+addr = "127.0.0.1:8053"
+[streams.udp]
+addr = "127.0.0.1:8053"
+protocol = "udp"
+upstream = "u"
+"#,
+            false,
+        )
+        .unwrap();
+        shared_http_udp.validate().unwrap();
+
+        for (toml_str, expected_substr) in [
+            (
+                "[upstreams.u]\naddrs = [\"127.0.0.1:1\"]\n[streams.s]\naddr = \"127.0.0.1:7000\"\nprotocol = \"sctp\"\nupstream = \"u\"",
+                "should be one of tcp, udp",
+            ),
+            (
+                "[upstreams.u]\naddrs = [\"127.0.0.1:1\"]\n[streams.s]\naddr = \"127.0.0.1:7000\"\nupstream = \"u\"\nudp_responses = 1",
+                "udp_responses is only supported when protocol = \"udp\"",
+            ),
+            (
+                "[streams.s]\naddr = \"127.0.0.1:7000\"\nprotocol = \"udp\"",
+                "UDP stream requires upstream",
+            ),
+            (
+                "[upstreams.u]\naddrs = [\"127.0.0.1:1\"]\n[streams.s]\naddr = \"unix:/tmp/udp.sock\"\nprotocol = \"udp\"\nupstream = \"u\"",
+                "UDP stream does not support unix socket addresses",
+            ),
+            (
+                "[upstreams.u]\naddrs = [\"127.0.0.1:1\"]\n[streams.s]\naddr = \"127.0.0.1:7000\"\nprotocol = \"udp\"\nupstream = \"u\"\n[streams.s.sni_routes]\n\"a.test\" = \"u\"",
+                "UDP stream does not support sni_routes",
+            ),
+            (
+                "[basic]\ntrusted_proxies = [\"127.0.0.1\"]\n[upstreams.u]\naddrs = [\"127.0.0.1:1\"]\n[streams.s]\naddr = \"127.0.0.1:7000\"\nprotocol = \"udp\"\nupstream = \"u\"\nproxy_protocol = true",
+                "UDP stream does not support inbound proxy_protocol",
+            ),
+            (
+                "[upstreams.u]\naddrs = [\"127.0.0.1:1\"]\n[streams.s]\naddr = \"127.0.0.1:7000\"\nprotocol = \"udp\"\nupstream = \"u\"\nsend_proxy_protocol = \"v1\"",
+                "UDP stream only supports send_proxy_protocol = \"v2\"",
+            ),
+            (
+                "[upstreams.u]\naddrs = [\"127.0.0.1:1\"]\n[streams.s]\naddr = \"127.0.0.1:7000\"\nprotocol = \"udp\"\nupstream = \"u\"\nglobal_certificates = true",
+                "UDP stream does not support TLS options",
+            ),
+            (
+                "[upstreams.u]\naddrs = [\"127.0.0.1:1\"]\n[streams.s]\naddr = \"127.0.0.1:7000\"\nprotocol = \"udp\"\nupstream = \"u\"\nconnect_timeout = \"1s\"",
+                "UDP stream does not support TCP-only option connect_timeout",
+            ),
+            (
+                "[upstreams.u]\naddrs = [\"127.0.0.1:1\"]\n[streams.s1]\naddr = \"127.0.0.1:5353\"\nprotocol = \"udp\"\nupstream = \"u\"\n[streams.s2]\naddr = \"127.0.0.1:5353\"\nprotocol = \"udp\"\nupstream = \"u\"",
+                "127.0.0.1:5353 (udp) is inused by other stream",
+            ),
+        ] {
+            let err = convert_pingap_config(toml_str.as_bytes(), false)
+                .unwrap()
+                .validate()
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains(expected_substr),
+                "expected {expected_substr:?} in {err:?}"
+            );
+        }
     }
 }

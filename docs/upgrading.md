@@ -79,18 +79,22 @@ What is on `main` and in no release yet.
 
 ### Servers & Streams
 
-- **Native Layer 4 TCP and TLS proxy (`[streams.*]`) plus new server and
+- **Native Layer 4 TCP, UDP, and TLS proxy (`[streams.*]`) plus new server and
   PROXY protocol options are opt-in.** Existing configurations behave
   unchanged when unset:
   - `[streams.*]` adds Layer 4 listeners isolated from the L7 HTTP proxy
-    for plain TCP forwarding (`upstream`), TLS SNI passthrough
-    (`sni_routes`, `sni_read_timeout`), and local TLS termination / mTLS
-    (`global_certificates`, `tls_cipher_list`, `tls_ciphersuites`,
+    for plain TCP forwarding (`upstream`), connectionless UDP datagram forwarding
+    (`protocol = "udp"`, bounded ephemeral `UDP Session` reclamation via
+    `udp_responses` / `idle_timeout` / `max_connections`, default Unix
+    `SO_REUSEPORT` handover + drain on restart, and `(protocol, addr)` listener
+    uniqueness so TCP/HTTP and UDP can share ports such as `:53`), TLS SNI
+    passthrough (`sni_routes`, `sni_read_timeout`), and local TLS termination /
+    mTLS (`global_certificates`, `tls_cipher_list`, `tls_ciphersuites`,
     `tls_min_version`, `tls_max_version`, `tls_client_ca`,
     `tls_client_auth`, `tls_client_crl`), along with `access_log` (presets
     `combined`/`common`/`short`/`tiny`/`json` and `{stream}`, `{tls_*}`,
-    `{pp_*}`, etc.), `proxy_protocol`, and `send_proxy_protocol` (`v1`/`v2`).
-    Under `tls-rustls`, stream `tls_cipher_list` / `tls_ciphersuites` /
+    `{pp_*}`, etc.), `proxy_protocol` (TCP), and `send_proxy_protocol` (`v1`/`v2`
+    on TCP; `v2` `DGRAM` header `0x12`/`0x22` on UDP). Under `tls-rustls`, stream `tls_cipher_list` / `tls_ciphersuites` /
     `tls_min_version` / `tls_max_version` are rejected at config validation,
     matching `[servers.*]`. See [pingap-proxy](../pingap-proxy/README.md).
   - `[servers.*]` adds `tls_client_crl` (mTLS CRL verification across OpenSSL
@@ -119,7 +123,7 @@ What is on `main` and in no release yet.
     `remark`, and sink-compatible `access_log` changes.
   - `[streams.*]`: `upstream`, `sni_routes`, `proxy_protocol`,
     `send_proxy_protocol`, `connect_timeout`, `idle_timeout`,
-    `sni_read_timeout`, `max_connections`, `allow_ips`, `deny_ips`,
+    `sni_read_timeout`, `max_connections`, `udp_responses`, `allow_ips`, `deny_ips`,
     `tls_client_ca` / `tls_client_auth` / `tls_client_crl` (when
     `global_certificates = true` remains enabled, including on-disk CA/CRL
     file rotation), `remark`, and sink-compatible `access_log` changes.
@@ -128,9 +132,10 @@ What is on `main` and in no release yet.
     parameters (`skip`, `min_status`, `min_latency`, `sample`) applies live;
     changing the output path or writer parameters (`rolling`, `keep`,
     `channel_buffer`, `flush_timeout`, syslog transport options) still
-    requires a restart. Structural listener settings (`addr`, `threads`,
-    `reuse_port`, flipping `global_certificates` or changing TLS version/cipher
-    settings, added/removed servers or streams) also still require a restart.
+    requires a restart. Structural listener settings (`addr`, `protocol`,
+    `threads`, `reuse_port`, flipping `global_certificates` or changing TLS
+    version/cipher settings, added/removed servers or streams) also still require
+    a restart.
 - **The `health` plugin answers `503` with `"draining":true` during graceful
   shutdown, with opt-in `basic.shutdown_drain_delay` for two-phase draining.**
   Once `SIGTERM` or `SIGQUIT` starts draining, readiness checks immediately
@@ -267,6 +272,7 @@ What is on `main` and in no release yet.
   `Option<AddrStr>` (stack-inlined up to 45 bytes with
   `Deref<Target = str>`), `get_remote_addr_str` is available alongside
   `get_remote_addr` to avoid per-request `String` allocations,
+  `new_udp_proxy_protocol_v2_header` is added,
   `UpstreamInfo.address` is `Arc<str>` (like `location` and `name`),
   `UpstreamInfo` adds `header_wait_started_at: Option<Instant>`,
   `UpstreamInstance` adds default `on_response_with_latency`, `slow_threshold`,
@@ -313,6 +319,11 @@ What is on `main` and in no release yet.
 - **pingap-otel**: adds `OtelService`, `set_resource_attributes`,
   `reload_server_tracer`, `remove_server_tracer`, and `shutdown_all_providers`
   for live per-server exporter hot reload and graceful flushing.
+- **pingap** (root crate library entry point `src/lib.rs`): exposes
+  `register_plugin`, `plugin_factory`, `run`, `run_with_args`, and re-exported
+  plugin authoring types (`Plugin`, `PluginConf`, `Ctx`, `HttpResponse`,
+  `Session`, config getters) so downstream Rust binaries can compile custom
+  plugins alongside Pingap in a single executable.
 
 ## 0.16.0 to 0.16.2
 

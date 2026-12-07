@@ -26,6 +26,7 @@ mod slice;
 mod stream;
 #[cfg(feature = "tracing")]
 mod tracing;
+mod udp_stream;
 static LOG_TARGET: &str = "pingap::proxy";
 
 pub use error_template::ErrorTemplate;

@@ -726,6 +726,7 @@ fn merge_stream_runtime_fields(
     target.idle_timeout = source.idle_timeout;
     target.sni_read_timeout = source.sni_read_timeout;
     target.max_connections = source.max_connections;
+    target.udp_responses = source.udp_responses;
     target.allow_ips.clone_from(&source.allow_ips);
     target.deny_ips.clone_from(&source.deny_ips);
     if target.global_certificates == Some(true)
@@ -3038,6 +3039,12 @@ locations = ["api"]
 [streams.tcp]
 addr = "127.0.0.1:19000"
 upstream = "api"
+
+[streams.dns]
+addr = "127.0.0.1:19053"
+protocol = "udp"
+upstream = "api"
+udp_responses = 1
 "#,
         );
 
@@ -3062,16 +3069,22 @@ upstream = "api"
             tcp.remark = Some("hot stream".to_string());
             tcp.idle_timeout = Some(std::time::Duration::from_secs(30));
         }
+        if let Some(dns) = hot.streams.get_mut("dns") {
+            dns.udp_responses = Some(2);
+            dns.idle_timeout = Some(std::time::Duration::from_secs(10));
+        }
         let left = super::preview_left_for_restart(&base, &hot);
         assert_eq!(Vec::<String>::new(), left);
 
-        // Listener addr, threads, and unanswered ACME http-01 certs require restart.
+        // Listener addr, stream protocol, threads, and unanswered ACME http-01 certs require restart.
         let mut restart_needed = hot.clone();
         restart_needed.basic.threads = Some(4);
         restart_needed.servers.get_mut("web").unwrap().addr =
             "127.0.0.1:18081".to_string();
         restart_needed.streams.get_mut("tcp").unwrap().addr =
             "127.0.0.1:19001".to_string();
+        restart_needed.streams.get_mut("dns").unwrap().protocol =
+            Some("tcp".to_string());
         restart_needed.certificates.insert(
             "acme_http".to_string(),
             CertificateConf {
@@ -3085,6 +3098,7 @@ upstream = "api"
         assert_eq!(true, joined.contains("threads = 4"), "{joined}");
         assert_eq!(true, joined.contains("127.0.0.1:18081"), "{joined}");
         assert_eq!(true, joined.contains("127.0.0.1:19001"), "{joined}");
+        assert_eq!(true, joined.contains("protocol"), "{joined}");
         assert_eq!(
             true,
             joined.contains("certificate(acme_http): HTTP-01 challenge requires a port 80 listener"),

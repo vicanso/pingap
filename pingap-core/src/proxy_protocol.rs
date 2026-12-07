@@ -60,9 +60,11 @@ const V2_SIGNATURE: &[u8] = b"\r\n\r\n\0\r\nQUIT\n";
 /// own, `PROXY` for one that is passed on.
 const V2_LOCAL: u8 = 0x20;
 const V2_PROXY: u8 = 0x21;
-/// The address family and the transport: TCP over IPv4, TCP over IPv6.
+/// The address family and the transport: TCP/UDP over IPv4, TCP/UDP over IPv6.
 const V2_TCP4: u8 = 0x11;
+const V2_UDP4: u8 = 0x12;
 const V2_TCP6: u8 = 0x21;
+const V2_UDP6: u8 = 0x22;
 
 /// PROXY protocol v2 TLV type: ALPN protocol negotiated on the connection.
 pub const PP2_TYPE_ALPN: u8 = 0x01;
@@ -467,22 +469,24 @@ fn new_v1_header(
     header
 }
 
-fn new_v2_header(
+fn new_v2_header_with_proto(
     source: SocketAddr,
     destination: SocketAddr,
+    v4_proto: u8,
+    v6_proto: u8,
 ) -> ProxyProtocolHeader {
     let mut header = ProxyProtocolHeader::from_slice(V2_SIGNATURE);
     header.push_byte(V2_PROXY);
     match (source.ip(), destination.ip()) {
         (IpAddr::V4(src_ip), IpAddr::V4(dst_ip)) => {
-            header.push_byte(V2_TCP4);
+            header.push_byte(v4_proto);
             header.push_slice(&12u16.to_be_bytes());
             header.push_slice(&src_ip.octets());
             header.push_slice(&dst_ip.octets());
         },
         (src_ip, dst_ip) => {
             // of one family by now: neither is IPv4
-            header.push_byte(V2_TCP6);
+            header.push_byte(v6_proto);
             header.push_slice(&36u16.to_be_bytes());
             for ip in [src_ip, dst_ip] {
                 if let IpAddr::V6(v6) = ip {
@@ -493,6 +497,30 @@ fn new_v2_header(
     }
     header.push_slice(&source.port().to_be_bytes());
     header.push_slice(&destination.port().to_be_bytes());
+    header
+}
+
+fn new_v2_header(
+    source: SocketAddr,
+    destination: SocketAddr,
+) -> ProxyProtocolHeader {
+    new_v2_header_with_proto(source, destination, V2_TCP4, V2_TCP6)
+}
+
+/// The header a connection starts with, formatted inline without heap allocation.
+///
+/// `addresses` are where the client comes from and what of this proxy it
+/// came to. `None` is for a connection that is made for nobody, a health
+/// check: the backend is told to go by the connection itself (`LOCAL` in
+/// version 2; version 1 has `UNKNOWN` for it).
+///
+/// A client that is passed on without an address to give would be
+/// `PROXY` with no family in version 2, which is not written here: every
+/// listener of this proxy is a TCP one, and its clients have addresses.
+fn new_v2_local_header() -> ProxyProtocolHeader {
+    let mut header = ProxyProtocolHeader::from_slice(V2_SIGNATURE);
+    // LOCAL, no family, nothing that follows
+    header.push_slice(&[V2_LOCAL, 0, 0, 0]);
     header
 }
 
@@ -519,14 +547,29 @@ pub fn new_proxy_protocol_header(
         (ProxyProtocolVersion::V1, Some((source, destination))) => {
             new_v1_header(source, destination)
         },
-        (ProxyProtocolVersion::V2, None) => {
-            let mut header = ProxyProtocolHeader::from_slice(V2_SIGNATURE);
-            // LOCAL, no family, nothing that follows
-            header.push_slice(&[V2_LOCAL, 0, 0, 0]);
-            header
-        },
+        (ProxyProtocolVersion::V2, None) => new_v2_local_header(),
         (ProxyProtocolVersion::V2, Some((source, destination))) => {
             new_v2_header(source, destination)
+        },
+    }
+}
+
+/// Formats a PROXY protocol v2 `DGRAM` header (`UDP4` / `UDP6`) inline without
+/// heap allocation for outbound UDP stream datagrams.
+///
+/// When `addresses` is `Some((source, destination))`, emits a `PROXY` header
+/// with `V2_UDP4` (`0x12`) or `V2_UDP6` (`0x22`), normalising mixed
+/// IPv4/IPv6 pairs to IPv4-mapped IPv6 via [`same_family`]. When `None`,
+/// emits a version 2 `LOCAL` header.
+pub fn new_udp_proxy_protocol_v2_header(
+    addresses: Option<(SocketAddr, SocketAddr)>,
+) -> ProxyProtocolHeader {
+    match addresses
+        .map(|(source, destination)| same_family(source, destination))
+    {
+        None => new_v2_local_header(),
+        Some((source, destination)) => {
+            new_v2_header_with_proto(source, destination, V2_UDP4, V2_UDP6)
         },
     }
 }
@@ -825,6 +868,52 @@ mod tests {
             local,
             new_proxy_protocol_header(ProxyProtocolVersion::V2, None)
         );
+    }
+
+    #[test]
+    fn test_udp_header_v2() {
+        let mut udp4 = V2_SIGNATURE.to_vec();
+        udp4.extend_from_slice(&[0x21, V2_UDP4, 0, 12]);
+        udp4.extend_from_slice(&[192, 0, 2, 1, 198, 51, 100, 1]);
+        udp4.extend_from_slice(&53000u16.to_be_bytes());
+        udp4.extend_from_slice(&53u16.to_be_bytes());
+        assert_eq!(28, udp4.len());
+        assert_eq!(
+            udp4,
+            new_udp_proxy_protocol_v2_header(Some((
+                addr("192.0.2.1:53000"),
+                addr("198.51.100.1:53")
+            )))
+        );
+
+        let mut udp6 = V2_SIGNATURE.to_vec();
+        udp6.extend_from_slice(&[0x21, V2_UDP6, 0, 36]);
+        udp6.extend_from_slice(
+            &"2001:db8::1"
+                .parse::<std::net::Ipv6Addr>()
+                .unwrap()
+                .octets(),
+        );
+        udp6.extend_from_slice(
+            &"::ffff:198.51.100.1"
+                .parse::<std::net::Ipv6Addr>()
+                .unwrap()
+                .octets(),
+        );
+        udp6.extend_from_slice(&53000u16.to_be_bytes());
+        udp6.extend_from_slice(&53u16.to_be_bytes());
+        assert_eq!(52, udp6.len());
+        assert_eq!(
+            udp6,
+            new_udp_proxy_protocol_v2_header(Some((
+                addr("[2001:db8::1]:53000"),
+                addr("198.51.100.1:53")
+            )))
+        );
+
+        let mut local = V2_SIGNATURE.to_vec();
+        local.extend_from_slice(&[V2_LOCAL, 0, 0, 0]);
+        assert_eq!(local, new_udp_proxy_protocol_v2_header(None));
     }
 
     /// The header is on the connection before anything the caller writes,

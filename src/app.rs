@@ -1,0 +1,2091 @@
+// Copyright 2024-2025 Tree xie.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use crate::certificates::{new_certificate_provider, try_update_certificates};
+use crate::config_manager::{
+    get_config_manager, try_init_config_manager, try_init_memory_config_manager,
+};
+use crate::locations::new_location_provider;
+use crate::locations::try_init_locations;
+use crate::plugin::new_plugin_provider;
+use crate::process::{
+    get_admin_addr, get_start_time, new_auto_restart_service,
+    new_observer_service, set_admin_addr,
+};
+use crate::server_locations::new_server_locations_provider;
+use crate::server_locations::try_init_server_locations;
+use crate::streams::new_stream_provider;
+use crate::streams::try_init_streams;
+use crate::upstreams::new_upstream_provider;
+use crate::upstreams::try_init_upstreams;
+use crate::{plugin, process, quick_start, streams, validate, webhook};
+use bytes::BytesMut;
+use clap::Parser;
+use crossbeam_channel::Receiver;
+use pingap_acme::new_lets_encrypt_service;
+use pingap_cache::new_storage_clear_service;
+use pingap_certificate::{
+    install_default_crypto_provider, new_certificate_validity_service,
+    new_ocsp_stapling_service, new_self_signed_certificate_validity_service,
+    validate_certificates_tls_for_backend,
+    validate_dual_certificate_client_auth, validate_servers_tls_for_backend,
+    validate_streams_tls_for_backend,
+};
+use pingap_config::PingapConfig;
+use pingap_config::{ConfigManager, ETCD_PROTOCOL};
+use pingap_core::BackgroundTaskService;
+use pingap_logger::parse_access_log_directive;
+use pingap_logger::{
+    AsyncLoggerTask, LogCompressParams, new_async_logger,
+    new_log_compress_service,
+};
+#[cfg(feature = "tracing")]
+use pingap_otel::OtelService;
+use pingap_performance::new_performance_metrics_log_service;
+#[cfg(feature = "tracing")]
+use pingap_performance::{
+    set_metrics_certificate_provider, set_metrics_location_provider,
+    set_metrics_upstream_provider,
+};
+use pingap_proxy::{AppContext, Server, ServerConf, parse_from_conf};
+use pingap_upstream::new_upstream_health_check_task;
+use pingora::server;
+use pingora::server::configuration::Opt;
+use pingora::services::background::background_service;
+use std::collections::HashMap;
+use std::error::Error;
+use std::ffi::OsString;
+use std::str::FromStr;
+use std::sync::Arc;
+use std::time::Duration;
+use sysinfo::System;
+
+use tracing::{error, info, warn};
+
+static TEMPLATE_CONFIG: &str = r###"
+[basic]
+log_level = "INFO"
+name = "pingap"
+pid_file = "/run/pingap.pid"
+
+[locations.httpLocation]
+path = "/"
+upstream = "httpUpstream"
+
+[servers.httpServer]
+access_log = "combined"
+addr = "0.0.0.0:80"
+locations = ["httpLocation"]
+
+[upstreams.httpUpstream]
+addrs = ["127.0.0.1:5000"]
+"###;
+
+use std::sync::LazyLock;
+
+static LOG_TARGET: &str = "main";
+
+/// The commit this binary was built from, or "unknown" when the tree had no
+/// git metadata (a source export or a crates.io tarball; see build.rs).
+pub(crate) fn git_hash() -> &'static str {
+    match env!("VERGEN_GIT_SHA") {
+        "VERGEN_IDEMPOTENT_OUTPUT" => "unknown",
+        sha => sha,
+    }
+}
+
+static LONG_VERSION: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "{} ({}, tls={})",
+        env!("CARGO_PKG_VERSION"),
+        git_hash(),
+        pingap_certificate::TLS_BACKEND,
+    )
+});
+
+/// Command line arguments structure for the pingap.
+/// A reverse proxy like nginx.
+#[derive(Parser, Debug, Default)]
+#[command(author, version, about, long_version = LONG_VERSION.as_str(), long_about = None)]
+struct Args {
+    /// The config file or directory path
+    #[arg(
+        short,
+        long,
+        required_unless_present_any = ["upstream", "from_nginx", "from_caddy"]
+    )]
+    conf: Option<String>,
+    /// Upstream addresses ("host:port", comma separated). Starts a proxy
+    /// straight from the command line, without a config file
+    #[arg(long, conflicts_with = "conf")]
+    upstream: Option<String>,
+    /// Domains served by the command line proxy (comma separated)
+    #[arg(long, requires = "upstream", conflicts_with = "conf")]
+    domain: Option<String>,
+    /// TLS certificate for the command line proxy: a PEM file, or a directory
+    /// containing one (fullchain.pem, cert.pem, tls.crt, ...)
+    #[arg(long, requires = "upstream", conflicts_with = "conf")]
+    cert: Option<String>,
+    /// TLS private key for the command line proxy, defaults to the key found
+    /// next to the certificate
+    #[arg(long, requires = "cert", conflicts_with = "conf")]
+    key: Option<String>,
+    /// Listen address of the command line proxy, defaults to 0.0.0.0:443 with
+    /// a certificate and 0.0.0.0:80 without
+    #[arg(long, requires = "upstream", conflicts_with = "conf")]
+    addr: Option<String>,
+    /// Persist the generated quick-start configuration to a file, directory,
+    /// or etcd URL, then run Pingap backed by that storage
+    #[arg(
+        long,
+        requires = "upstream",
+        conflicts_with = "conf",
+        conflicts_with = "sync"
+    )]
+    save_conf: Option<String>,
+    /// Run server in background mode
+    #[arg(short, long)]
+    daemon: bool,
+    /// Enable hot upgrade from a running old server instance
+    #[arg(short, long)]
+    upgrade: bool,
+    /// Validate configuration without starting the server
+    #[arg(short, long)]
+    test: bool,
+    /// Application log: a file path (with `?rolling=...` etc.), `stdout`,
+    /// `stderr` (the default) or a `syslog://` URL
+    #[arg(long)]
+    log: Option<String>,
+    /// Admin server address for management interface
+    #[arg(long)]
+    admin: Option<String>,
+    /// Enable control panel mode (admin-only, no service running)
+    #[arg(long, conflicts_with = "upstream")]
+    cp: bool,
+    /// Enable automatic server restart capability
+    #[arg(short, long)]
+    autorestart: bool,
+    /// Enable automatic config reload capability
+    #[arg(long)]
+    autoreload: bool,
+    /// Fail on config keys that are not known, or that this build has no
+    /// feature for, instead of warning: at start, with --test, and for a
+    /// reload
+    #[arg(long)]
+    strict: bool,
+    /// Sync configuration to specified storage location
+    #[arg(long)]
+    sync: Option<String>,
+    /// Output template configuration
+    #[arg(long)]
+    template: bool,
+    /// Convert configuration to HCL format and output
+    #[arg(long)]
+    to_hcl: bool,
+    /// Convert configuration to KDL format and output
+    #[arg(long)]
+    to_kdl: bool,
+    /// Import an Nginx configuration file and output Pingap TOML
+    #[arg(long, value_name = "FILE", conflicts_with = "from_caddy")]
+    from_nginx: Option<String>,
+    /// Import a Caddyfile and output Pingap TOML
+    #[arg(long, value_name = "FILE", conflicts_with = "from_nginx")]
+    from_caddy: Option<String>,
+    /// Print what would change if the configuration at this address
+    /// replaced the one of --conf, and exit
+    #[arg(long, conflicts_with = "upstream")]
+    diff: Option<String>,
+    /// Default threads for each server
+    #[arg(long)]
+    threads: Option<usize>,
+    /// Whether `conf` and `admin` were taken from the environment
+    /// (`PINGAP_CONF`, `PINGAP_ADMIN_*`) and not from the command line.
+    #[arg(skip)]
+    conf_from_env: bool,
+    #[arg(skip)]
+    admin_from_env: bool,
+}
+
+const DEFAULT_UPGRADE_SOCK: &str = "/tmp/pingap_upgrade.sock";
+
+/// pingora's upgrade socket as the configuration has it:
+/// `basic.upgrade_sock`, or the path pingap has always defaulted to.
+fn configured_upgrade_sock(basic_conf: &pingap_config::BasicConf) -> String {
+    basic_conf
+        .upgrade_sock
+        .clone()
+        .unwrap_or_else(|| DEFAULT_UPGRADE_SOCK.to_string())
+}
+
+/// pingora's upgrade socket for this process: the configured one, unless
+/// this process takes over from the one that started it (`-u`, with
+/// `handed_over` the path that one sends its sockets to).
+///
+/// The two halves of a hand-over meet on that path, and the running
+/// process sends to the one it was started with. A replacement that went
+/// by a `basic.upgrade_sock` changed since then waited on another path:
+/// it had reported ready by then, the running process had signalled
+/// itself, and both were gone. So the path in use is kept from one
+/// process to its replacement, and a changed one applies when pingap is
+/// stopped and started.
+fn upgrade_sock_path(
+    configured: String,
+    handed_over: Option<String>,
+    upgrade: bool,
+) -> String {
+    handed_over
+        .filter(|path| upgrade && !path.is_empty())
+        .unwrap_or(configured)
+}
+
+/// Every server a process on `config` listens with: the ones of the
+/// configuration, the admin where it has an address of its own, and the
+/// one that is added on port 80 for the http-01 challenge when no other
+/// server is there. In one place, because a restart asks it of the stored
+/// configuration before it starts a replacement (`process::restart_now`).
+fn servers_to_run(
+    config: &PingapConfig,
+    admin_addr: Option<&str>,
+) -> Result<Vec<ServerConf>, Box<dyn Error>> {
+    let mut servers: Vec<ServerConf> = parse_from_conf(config.clone());
+    if let Some(addr) = admin_addr {
+        let (admin, _, _) = plugin::parse_admin_plugin(addr)?;
+        if let Some(server) =
+            servers.iter_mut().find(|item| item.addr == admin.addr)
+        {
+            server.admin = true;
+        } else {
+            servers.push(admin);
+        }
+    }
+    let http_challenge = config
+        .certificates
+        .values()
+        .any(|certificate| certificate.is_acme_http_challenge());
+    // no server listen 80 and lets encrypt domains is not empty
+    if http_challenge
+        && !servers.iter().any(|item| listens_on_port_80(&item.addr))
+    {
+        servers.push(ServerConf {
+            name: "lets encrypt".to_string(),
+            addr: "0.0.0.0:80".to_string(),
+            ..Default::default()
+        });
+    }
+    Ok(servers)
+}
+
+/// The addresses `servers` listen on, each as pingora is given it and
+/// with what its socket is bound with.
+fn listen_addresses(servers: &[ServerConf]) -> Vec<process::ListenAddress> {
+    servers
+        .iter()
+        .flat_map(|server| {
+            server
+                .addr
+                .split(',')
+                .map(str::trim)
+                .filter(|addr| !addr.is_empty())
+                .map(|addr| process::ListenAddress {
+                    protocol: process::ListenProtocol::Tcp,
+                    addr: addr.to_string(),
+                    reuse_port: server.reuse_port,
+                })
+        })
+        .collect()
+}
+
+/// What a process on `config` would listen on, for a restart to go by.
+fn append_stream_listen_addresses(
+    streams: &std::collections::HashMap<String, pingap_config::StreamConf>,
+    out: &mut Vec<process::ListenAddress>,
+) {
+    for stream in streams.values() {
+        let protocol = if stream.is_udp() {
+            process::ListenProtocol::Udp
+        } else {
+            process::ListenProtocol::Tcp
+        };
+        let reuse_port = stream.effective_reuse_port();
+        for addr in stream
+            .addr
+            .split(',')
+            .map(str::trim)
+            .filter(|addr| !addr.is_empty())
+        {
+            out.push(process::ListenAddress {
+                protocol,
+                addr: addr.to_string(),
+                reuse_port,
+            });
+        }
+    }
+}
+
+fn planned_listen_addresses(
+    config: &PingapConfig,
+) -> Result<Vec<process::ListenAddress>, Box<dyn Error>> {
+    let servers = servers_to_run(config, get_admin_addr().as_deref())?;
+    let mut addrs = listen_addresses(&servers);
+    append_stream_listen_addresses(&config.streams, &mut addrs);
+    Ok(addrs)
+}
+
+fn server_run_args() -> server::RunArgs {
+    #[cfg(unix)]
+    {
+        server::RunArgs {
+            shutdown_signal: Box::new(process::DrainShutdownSignalWatch),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        server::RunArgs::default()
+    }
+}
+
+fn new_server_config(
+    args: &Args,
+    conf: &PingapConfig,
+    upgrade_sock: &str,
+) -> server::configuration::ServerConf {
+    let basic_conf = &conf.basic;
+    let mut server_conf = server::configuration::ServerConf {
+        pid_file: basic_conf.get_pid_file(),
+        upgrade_sock: upgrade_sock.to_string(),
+        user: basic_conf.user.clone(),
+        group: basic_conf.group.clone(),
+        daemon: args.daemon,
+        // Pingora only redirects the daemon's stderr when this is set;
+        // otherwise it keeps the inherited one, which is `/dev/null` for a
+        // process started by an auto restart.
+        error_log: basic_conf.error_log.clone(),
+        ..Default::default()
+    };
+    if let Some(value) = basic_conf.grace_period {
+        server_conf.grace_period_seconds = Some(value.as_secs());
+    }
+    if let Some(value) = basic_conf.graceful_shutdown_timeout {
+        server_conf.graceful_shutdown_timeout_seconds = Some(value.as_secs());
+    }
+    if let Some(upstream_keepalive_pool_size) =
+        basic_conf.upstream_keepalive_pool_size
+    {
+        server_conf.upstream_keepalive_pool_size = upstream_keepalive_pool_size;
+    }
+    // `0` is one thread per core, as the sample config says and as it is
+    // for a server's own `threads`. Here it used to become 1.
+    let resolve_threads = |threads: usize| match threads {
+        0 => std::thread::available_parallelism().map_or(1, |n| n.get()),
+        _ => threads,
+    };
+    if let Some(threads) = basic_conf.threads {
+        server_conf.threads = resolve_threads(threads);
+    }
+    if let Some(threads) = args.threads {
+        server_conf.threads = resolve_threads(threads);
+    }
+    if let Some(max_blocking_threads) = basic_conf.max_blocking_threads {
+        server_conf.max_blocking_threads = Some(max_blocking_threads);
+    }
+    if let Some(work_stealing) = basic_conf.work_stealing {
+        server_conf.work_stealing = work_stealing
+    }
+    if let Some(listener_tasks_per_fd) = basic_conf.listener_tasks_per_fd {
+        server_conf.listener_tasks_per_fd = listener_tasks_per_fd;
+    }
+    // Downstream TLS handshake offload. pingora reads the pair back from this
+    // conf when each TLS listener calls
+    // `TlsSettings::set_offload_threadpool_from_server_conf`, so copying the
+    // values is all that is needed here.
+    server_conf.downstream_tls_offload_threadpools =
+        basic_conf.downstream_tls_offload_threadpools;
+    server_conf.downstream_tls_offload_thread_per_pool =
+        basic_conf.downstream_tls_offload_thread_per_pool;
+    // Upstream connect offload needs nothing on pingap's side beyond this:
+    // pingora-proxy builds its connector with
+    // `ConnectorOptions::from_server_conf`, which reads the pair back.
+    server_conf.upstream_connect_offload_threadpools =
+        basic_conf.upstream_connect_offload_threadpools;
+    server_conf.upstream_connect_offload_thread_per_pool =
+        basic_conf.upstream_connect_offload_thread_per_pool;
+    if let Some(dir) = &basic_conf.working_directory {
+        server_conf.working_directory = Some(std::path::PathBuf::from(dir));
+    }
+    // pingora's own `daemon_wait_for_ready` stays off on purpose. Its parent
+    // side waits on a tokio SIGUSR1 listener, and tokio's signal wake-up pipe
+    // is process-global: pingap has already created it before the fork (the
+    // config is loaded on a tokio runtime), so the daemon inherits the same
+    // pipe, its runtimes drain the wake-up, and the parent never sees the
+    // signal - it waits the full timeout and exits 1 while the daemon runs
+    // fine. The readiness hand-over pingap needs lives in
+    // `process::restart_now` instead, over a unix socket of its own.
+
+    server_conf
+}
+
+async fn migrate_config_layout(config_manager: &ConfigManager) {
+    match config_manager.migrate_layout().await {
+        Ok(retired) => {
+            for item in retired {
+                // use println because log is not init during normal startup
+                println!("config layout migrated: {item}");
+            }
+        },
+        Err(e) => {
+            println!("config layout migration fail, {e}");
+        },
+    }
+}
+
+/// Loads the config on a runtime of its own. `migrate_layout` is for a
+/// process that is going to run with it; a command that only reads the
+/// config (`--test`, `--to-hcl`, `--to-kdl`, `--sync`) must leave the
+/// storage as it found it.
+///
+/// Gives the config with every `includes` replaced by what it names and
+/// every `$ENV:` or `$FILE:` reference by what it stands for, which is the
+/// one to run with, and the document it was read from, which is the one
+/// to print (`--to-hcl`, `--to-kdl`). Only the first has to read
+/// as a config: an entry may take a required field, the `addrs` of an
+/// upstream, from its include.
+fn get_config(
+    config_manager: Arc<ConfigManager>,
+    migrate_layout: bool,
+    missing: pingap_config::MissingReference,
+) -> Receiver<
+    Result<
+        (PingapConfig, pingap_config::PingapTomlConfig),
+        pingap_config::Error,
+    >,
+> {
+    let (s, r) = crossbeam_channel::bounded(0);
+    std::thread::spawn(move || {
+        match tokio::runtime::Runtime::new() {
+            Ok(rt) => {
+                let send = async move {
+                    // Before the first read, and before anything can write:
+                    // fold any layout left over from a previous `ConfigMode`
+                    // into the current one. Failing here must not be fatal - a
+                    // read only config directory holding a single old layout
+                    // loads perfectly well, and used to.
+                    if migrate_layout {
+                        migrate_config_layout(&config_manager).await;
+                    }
+                    match config_manager.load_all().await {
+                        Ok(config) => {
+                            let result = config
+                                .to_running_config(missing)
+                                .map(|resolved| (resolved, config));
+                            if let Err(e) = s.send(result) {
+                                println!("sender fail, {e}");
+                            }
+                        },
+                        Err(e) => {
+                            if let Err(e) = s.send(Err(e)) {
+                                println!("sender fail, {e}");
+                            }
+                        },
+                    }
+                };
+                rt.block_on(send);
+            },
+            Err(e) => {
+                if let Err(e) = s.send(Err(pingap_config::Error::Invalid {
+                    message: e.to_string(),
+                })) {
+                    // use println because log is not init
+                    println!("sender fail, {e}");
+                }
+            },
+        };
+    });
+    r
+}
+
+/// The arguments the replacement process of a restart is started with.
+fn restart_arguments(args: &Args) -> Vec<String> {
+    // What came from the environment stays there: the replacement
+    // inherits it, and reads it the same way. Written out as
+    // arguments, the password of the admin and the one in an etcd
+    // address were in the process list for anyone on the machine,
+    // which is what giving them through the environment avoids.
+    let mut new_args = vec!["-d".to_string(), "-u".to_string()];
+    if let Some(conf) = args.conf.as_ref().filter(|_| !args.conf_from_env) {
+        let conf_path = if conf.starts_with(ETCD_PROTOCOL) {
+            conf.clone()
+        } else {
+            pingap_util::resolve_path(conf)
+        };
+        new_args.push(format!("-c={conf_path}"));
+    } else if let Some(save_conf) = &args.save_conf {
+        // Quick-start config was already persisted to `save_conf`; reload from
+        // that storage on restart so any Admin edits survive.
+        let conf_path = if save_conf.starts_with(ETCD_PROTOCOL) {
+            save_conf.clone()
+        } else {
+            pingap_util::resolve_path(save_conf)
+        };
+        new_args.push(format!("-c={conf_path}"));
+    }
+    // The command line proxy without `--save-conf` has no config file to point
+    // the new process at, so pass the arguments it was built from instead.
+    if args.save_conf.is_none() {
+        for (name, value) in [
+            ("upstream", &args.upstream),
+            ("domain", &args.domain),
+            ("cert", &args.cert),
+            ("key", &args.key),
+            ("addr", &args.addr),
+        ] {
+            if let Some(value) = value {
+                new_args.push(format!("--{name}={value}"));
+            }
+        }
+    }
+    if let Some(log) = &args.log {
+        new_args.push(format!("--log={log}"));
+    }
+    if let Some(admin) = args.admin.as_ref().filter(|_| !args.admin_from_env) {
+        new_args.push(format!("--admin={admin}"));
+    }
+    // Only on the command line: it overrides `basic.threads`, so leaving it
+    // out silently drops the replacement process back to the configured
+    // value, or to one thread.
+    if let Some(threads) = args.threads {
+        new_args.push(format!("--threads={threads}"));
+    }
+    // `--autorestart` implies `--autoreload`. Started with the latter
+    // alone, a process restarted from the admin used to come back with
+    // neither, and no longer followed its config.
+    if args.autorestart {
+        new_args.push("--autorestart".to_string());
+    } else if args.autoreload {
+        new_args.push("--autoreload".to_string());
+    }
+    // From the command line or the environment alike: the replacement
+    // holds the configuration to what this process held it to.
+    if args.strict {
+        new_args.push("--strict".to_string());
+    }
+    new_args
+}
+
+/// The config as it is written, includes left in place, for `--to-hcl`
+/// and `--to-kdl`. Through the typed config where the document reads as
+/// one, which is the form these commands have always printed; an entry
+/// that is only complete with its include does not, and then the document
+/// is printed as it is stored.
+fn as_written_toml(
+    stored: &pingap_config::PingapTomlConfig,
+) -> Result<String, Box<dyn Error>> {
+    match stored.to_pingap_config(false) {
+        Ok(config) => Ok(toml::to_string_pretty(&config)?),
+        Err(_) => Ok(stored.to_toml()?),
+    }
+}
+
+/// The difference between `config` and the configuration at `other`, as
+/// [`PingapConfig::diff`] writes it: what `other` adds, removes and
+/// changes. Only reads `other`: its layout is left as it is.
+fn diff_config(
+    config: PingapConfig,
+    other: String,
+) -> Receiver<Result<Vec<String>, pingap_config::Error>> {
+    let (s, r) = crossbeam_channel::bounded(0);
+    std::thread::spawn(move || {
+        let result = tokio::runtime::Runtime::new()
+            .map_err(|e| pingap_config::Error::Invalid {
+                message: e.to_string(),
+            })
+            .and_then(|rt| {
+                rt.block_on(async {
+                    // A path that is not there reads as a configuration
+                    // with nothing in it, and the difference to that is
+                    // every entry removed.
+                    let path = other.split_once('?').map_or(&*other, |v| v.0);
+                    if !other.starts_with(ETCD_PROTOCOL)
+                        && !std::path::Path::new(&pingap_util::resolve_path(
+                            path,
+                        ))
+                        .exists()
+                    {
+                        return Err(pingap_config::Error::Invalid {
+                            message: format!("{path} does not exist"),
+                        });
+                    }
+                    // A directory is opened without the parameters of
+                    // its address: they say how it is written to, and
+                    // `enable_history` makes the directory of the
+                    // history. Reading takes any layout as it is.
+                    let address = if other.starts_with(ETCD_PROTOCOL) {
+                        other.as_str()
+                    } else {
+                        path
+                    };
+                    let manager = pingap_config::new_config_manager(address)?;
+                    let raw = manager.load_all_raw().await?;
+                    // An etcd prefix with a slip in it is there, and has
+                    // nothing under it.
+                    if raw.trim().is_empty() {
+                        return Err(pingap_config::Error::Invalid {
+                            message: format!(
+                                "{path} has no configuration in it"
+                            ),
+                        });
+                    }
+                    let other_config =
+                        pingap_config::PingapTomlConfig::from_toml(&raw)?
+                            .to_running_config(
+                                pingap_config::MissingReference::Keep,
+                            )?;
+                    Ok(config.diff(&other_config).1)
+                })
+            });
+        if let Err(e) = s.send(result) {
+            println!("sender fail, {e}");
+        }
+    });
+    r
+}
+
+fn sync_config(
+    config_manager: Arc<ConfigManager>,
+    path: String,
+) -> Receiver<Result<(), pingap_config::Error>> {
+    let (s, r) = crossbeam_channel::bounded(0);
+    std::thread::spawn(move || {
+        match tokio::runtime::Runtime::new() {
+            Ok(rt) => {
+                let send = async move {
+                    let result =
+                        pingap_config::sync_to_path(config_manager, &path)
+                            .await;
+                    if let Err(e) = s.send(result) {
+                        // use println because log is not init
+                        println!("sender fail, {e}");
+                    }
+                };
+                rt.block_on(send);
+            },
+            Err(e) => {
+                if let Err(e) = s.send(Err(pingap_config::Error::Invalid {
+                    message: e.to_string(),
+                })) {
+                    // use println because log is not init
+                    println!("sender fail, {e}");
+                }
+            },
+        };
+    });
+    r
+}
+
+fn new_access_logger(
+    path: &str,
+) -> Receiver<
+    Result<
+        (tokio::sync::mpsc::Sender<BytesMut>, AsyncLoggerTask),
+        pingap_core::Error,
+    >,
+> {
+    let file = path.to_string();
+    let (s, r) = crossbeam_channel::bounded(0);
+    std::thread::spawn(move || {
+        match tokio::runtime::Runtime::new() {
+            Ok(rt) => {
+                let send = async move {
+                    let result = new_async_logger(&file).await;
+                    if let Err(e) = s.send(result) {
+                        // use println because log is not init
+                        println!("sender fail, {e}");
+                    }
+                };
+                rt.block_on(send);
+            },
+            Err(e) => {
+                if let Err(e) = s.send(Err(pingap_core::Error::Invalid {
+                    message: e.to_string(),
+                })) {
+                    // use println because log is not init
+                    println!("sender fail, {e}");
+                }
+            },
+        };
+    });
+    r
+}
+
+/// The memory the caches may plan with: what the machine has available,
+/// and no more than the container is allowed.
+///
+/// The machine's figure alone is the host's. In a container limited to
+/// less than a quarter of that the memory cache was sized by the host,
+/// up to its cap of 1 GB, and the kernel ended the process once it had
+/// filled a part of it.
+///
+/// The limit, not what is left of it: that counts the page cache and,
+/// during an upgrade, the process this one replaces, and is nothing at all
+/// in a container that is full - where it was needed most.
+fn available_memory(machine: u64, cgroup_limit: Option<u64>) -> u64 {
+    match cgroup_limit {
+        Some(limit) if limit > 0 => machine.min(limit),
+        _ => machine,
+    }
+}
+
+/// Whether a server with this `addr` listens on port 80, where a CA comes
+/// for the answer to an http-01 challenge.
+///
+/// `addr` may list several addresses. Only the last one used to be looked
+/// at: a server on `0.0.0.0:80,[::]:8080` was not taken for one on port
+/// 80, so it did not answer the challenge, and the server that is added
+/// for the challenge when there is none was added on the same address.
+/// The two then shared the socket, and each got a part of the connections:
+/// the challenge was answered now and then, and so was everything else.
+fn listens_on_port_80(addr: &str) -> bool {
+    addr.split(',').any(|addr| {
+        let addr = addr.trim();
+        // `unix:/tmp/app.sock:80` is a path, not port 80.
+        !addr.starts_with("unix:/") && addr.ends_with(":80")
+    })
+}
+
+/// The process settings a control-panel node runs with.
+///
+/// Not the `basic` of the configuration it stores: that is for the machines
+/// that proxy, and this node applies only `basic.trusted_proxies` of it.
+/// `daemon` is how this process was started. The upgrade socket is pingap's
+/// own default, the one `new_with_opt_and_conf` snapshots, rather than
+/// pingora's. The node does not take part in a hot upgrade.
+fn control_panel_server_conf(
+    daemon: bool,
+) -> server::configuration::ServerConf {
+    server::configuration::ServerConf {
+        daemon,
+        upgrade_sock: DEFAULT_UPGRADE_SOCK.to_string(),
+        ..Default::default()
+    }
+}
+
+fn run_admin_node(args: Args) -> Result<(), Box<dyn Error>> {
+    pingap_logger::logger_try_init(pingap_logger::LoggerParams {
+        ..Default::default()
+    })?;
+    let (server_conf, name, proxy_plugin_info) =
+        plugin::parse_admin_plugin(&args.admin.unwrap_or_default())?;
+    plugin::warn_if_admin_has_no_credentials(
+        &proxy_plugin_info,
+        &server_conf.addr,
+    );
+    // What this node stores is run elsewhere.
+    validate::set_control_panel();
+
+    // The admin plugin takes the config manager when it is built, so the
+    // manager comes first. The other way round the plugin was never created
+    // and this node answered 404 to everything.
+    let config_manager =
+        try_init_config_manager(&args.conf.clone().unwrap_or_default())?;
+    let (_, error) =
+        plugin::try_init_plugins(&HashMap::from([(name, proxy_plugin_info)]));
+    if !error.is_empty() {
+        return Err(format!("init plugins fail: {error}").into());
+    }
+    tokio::runtime::Runtime::new()?
+        .block_on(migrate_config_layout(&config_manager));
+    // `upgrade` stays false: this node does not take over listeners.
+    // The configuration goes in at construction. `Server::new` would
+    // snapshot pingora's own upgrade socket into `Bootstrap`, and a later
+    // assignment would never reach the receiving half of an upgrade.
+    let opt = Opt {
+        daemon: args.daemon,
+        ..Default::default()
+    };
+    // config::set_config_path(&args.conf);
+    let mut my_server = server::Server::new_with_opt_and_conf(
+        Some(opt),
+        control_panel_server_conf(args.daemon),
+    );
+    // The one setting of what it stores that this node runs with: who
+    // the proxies in front of it are, for the address a failed login is
+    // counted by.
+    let trusted_proxies =
+        validate::new_trusted_proxies_service(config_manager.clone());
+    let service_name = trusted_proxies.name().to_string();
+    my_server.add_service(background_service(&service_name, trusted_proxies));
+    let ctx = AppContext {
+        server_locations_provider: new_server_locations_provider(),
+        location_provider: new_location_provider(),
+        upstream_provider: new_upstream_provider(),
+        plugin_provider: new_plugin_provider(),
+        certificate_provider: new_certificate_provider(),
+        config_manager,
+        logger: None,
+    };
+    let ps = Server::new(&server_conf, ctx)?;
+    let services = ps.run(my_server.configuration.clone())?;
+    // See run(): bootstrap as a service, with the listener depending on it so
+    // it waits for the inherited sockets instead of binding fresh ones.
+    let bootstrap_handle = my_server.bootstrap_as_a_service();
+    my_server
+        .add_boxed_service(services.lb)
+        .add_dependency(&bootstrap_handle);
+    // Same shutdown as `run`. This service flushes while the runtimes are
+    // still up (SIGTERM, SIGQUIT). Nothing here reads `basic.webhook`.
+    my_server.add_service(background_service(
+        "webhook_flush",
+        webhook::WebhookFlushService,
+    ));
+    info!(target: LOG_TARGET, "Admin node server is running");
+    let _ = get_start_time();
+
+    // `run`, not `run_forever`: it returns once the runtimes have exited.
+    // A fast stop (SIGINT) never runs the flush service, so the same flush
+    // runs once more here. This path writes no exit mark.
+    my_server.run(server_run_args());
+    process::remove_on_clean_exit();
+    #[cfg(feature = "tracing")]
+    pingap_otel::shutdown_all_providers();
+    webhook::flush_pending_before_exit();
+    pingap_logger::flush_application_log();
+    std::process::exit(0);
+}
+
+fn parse_arguments_from<I, T>(input: I) -> Args
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString>,
+{
+    let get_from_env = |key: &str| -> String {
+        let k = format!("PINGAP_{key}").to_uppercase();
+        if let Ok(value) = std::env::var(k) {
+            value
+        } else {
+            "".to_string()
+        }
+    };
+    let mut arr = vec![];
+    let mut exist_config_argument = false;
+    for arg in input.into_iter().map(Into::into) {
+        // `--upstream` builds the config from the command line, it conflicts
+        // with `-c`, so the PINGAP_CONF fallback must not be applied either.
+        for item in
+            ["-c", "--conf", "--upstream", "--from-nginx", "--from-caddy"]
+        {
+            if arg == item
+                || arg.to_string_lossy().starts_with(&format!("{item}="))
+            {
+                exist_config_argument = true;
+            }
+        }
+        arr.push(arg);
+    }
+    let mut conf_from_env = false;
+    if !exist_config_argument {
+        let conf = get_from_env("conf");
+        if !conf.is_empty() {
+            arr.push(format!("-c={conf}").into());
+            conf_from_env = true;
+        }
+    }
+
+    if arr.contains(&OsString::from_str("--template").unwrap_or_default()) {
+        return Args {
+            template: true,
+            ..Default::default()
+        };
+    }
+    let mut args = Args::parse_from(arr);
+    args.conf_from_env = conf_from_env;
+
+    if !args.daemon && !get_from_env("daemon").is_empty() {
+        args.daemon = true;
+    }
+    if !args.upgrade && !get_from_env("upgrade").is_empty() {
+        args.upgrade = true;
+    }
+    if args.log.is_none() {
+        let log = get_from_env("log");
+        if !log.is_empty() {
+            args.log = Some(log);
+        }
+    }
+    let mut addr = get_from_env("admin_addr");
+    if args.admin.is_none() && !addr.is_empty() {
+        let user = get_from_env("admin_user");
+        let password = get_from_env("admin_password");
+        if !user.is_empty() && !password.is_empty() {
+            addr = plugin::admin_addr_with_credentials(&addr, &user, &password);
+        }
+        args.admin = Some(addr);
+        args.admin_from_env = true;
+    }
+    if !args.cp && !get_from_env("cp").is_empty() {
+        args.cp = true;
+    }
+
+    if args.log.is_none() {
+        let log = get_from_env("log");
+        if !log.is_empty() {
+            args.log = Some(log);
+        }
+    }
+
+    if !args.autorestart && !get_from_env("autorestart").is_empty() {
+        args.autorestart = true;
+    }
+    if !args.autoreload && !get_from_env("autoreload").is_empty() {
+        args.autoreload = true;
+    }
+    if !args.strict && !get_from_env("strict").is_empty() {
+        args.strict = true;
+    }
+
+    args
+}
+
+fn handle_import_args(args: &Args) -> Result<bool, Box<dyn Error>> {
+    let (path, is_nginx) = if let Some(path) = args.from_nginx.as_deref() {
+        (path, true)
+    } else if let Some(path) = args.from_caddy.as_deref() {
+        (path, false)
+    } else {
+        return Ok(false);
+    };
+    let content = std::fs::read_to_string(path)
+        .map_err(|e| format!("read {path} failed: {e}"))?;
+    let converted = if is_nginx {
+        pingap_config::import::convert_nginx_to_toml(&content)
+    } else {
+        pingap_config::import::convert_caddy_to_toml(&content)
+    }?;
+    for warning in &converted.warnings {
+        eprintln!("warning: {warning}");
+    }
+    print!("{}", converted.toml);
+    Ok(true)
+}
+
+fn start_access_logger(
+    access_log: Option<&String>,
+    my_server: &mut pingora::server::Server,
+    application_log_paths: &mut Vec<pingap_logger::LogFiles>,
+) -> Result<Option<tokio::sync::mpsc::Sender<BytesMut>>, Box<dyn Error>> {
+    let (log_format, log_path) = parse_access_log_directive(access_log);
+    if let Some(log_path) = log_path {
+        let r = new_access_logger(&log_path);
+        let (tx, task) = r.recv()??;
+        if let Some(files) = task.get_log_files() {
+            application_log_paths.push(files);
+        }
+        my_server.add_service(background_service("access_logger", task));
+        Ok(Some(tx))
+    } else if log_format.is_some() {
+        // No destination: the lines go to the application log, and
+        // through a task as well, so that the thread a request ends
+        // on does not write them there itself.
+        let (tx, task) = pingap_logger::new_application_logger();
+        my_server.add_service(background_service("access_logger", task));
+        Ok(Some(tx))
+    } else {
+        Ok(None)
+    }
+}
+
+pub(crate) fn run() -> Result<(), Box<dyn Error>> {
+    run_with_args(std::env::args_os())
+}
+
+pub(crate) fn run_with_args<I, T>(input: I) -> Result<(), Box<dyn Error>>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString>,
+{
+    pingap_util::set_pkg_version(env!("CARGO_PKG_VERSION"));
+    run_with_parsed_args(parse_arguments_from(input))
+}
+
+fn run_with_parsed_args(args: Args) -> Result<(), Box<dyn Error>> {
+    // Handle template output request
+    if args.template {
+        println!("{TEMPLATE_CONFIG}");
+        return Ok(());
+    }
+    if handle_import_args(&args)? {
+        return Ok(());
+    }
+
+    // Set up admin node if specified
+    if let Some(admin) = &args.admin {
+        set_admin_addr(admin);
+    }
+    if args.cp && args.admin.is_some() {
+        return run_admin_node(args);
+    }
+
+    let memory = match System::new() {
+        Ok(mut sys) => {
+            sys.refresh_memory();
+            available_memory(
+                sys.available_memory(),
+                sys.cgroup_limits().map(|limits| limits.total_memory),
+            )
+        },
+        // The cache then uses its own fallback budget.
+        Err(_) => 0,
+    };
+    pingap_cache::update_available_memory(memory);
+
+    // Initialize configuration. With `--upstream` the whole config is built
+    // from the command line and kept in memory, so no config file is needed.
+    let config_manager = if let Some(upstream) = &args.upstream {
+        let mut config =
+            quick_start::build_config(&quick_start::QuickStartParams {
+                domains: args.domain.clone(),
+                upstreams: upstream.clone(),
+                cert: args.cert.clone(),
+                key: args.key.clone(),
+                addr: args.addr.clone(),
+            })?;
+        // Without a certificate the generated config asks let's encrypt for
+        // one, and that has to survive a restart: issuing is rate limited.
+        let acme_state_path = quick_start::acme_state_path(&config);
+        if let Some(path) = &acme_state_path {
+            let restored =
+                quick_start::restore_acme_certificate(&mut config, path);
+            // The logger is not initialized yet, but the operator needs to know
+            // where the certificate is kept.
+            println!(
+                "acme state: {} ({})",
+                path.to_string_lossy(),
+                if restored {
+                    "certificate restored"
+                } else {
+                    "no certificate yet, one will be requested"
+                }
+            );
+        }
+        if let Some(save_path) = &args.save_conf
+            && !args.test
+        {
+            quick_start::save_config_blocking(&config, save_path)?;
+            println!("saved quick-start config to: {save_path}");
+            try_init_config_manager(save_path)?
+        } else {
+            try_init_memory_config_manager(
+                &toml::to_string_pretty(&config)?,
+                acme_state_path,
+            )?
+        }
+    } else {
+        try_init_config_manager(&args.conf.clone().unwrap_or_default())?
+    };
+
+    // Checking or converting a config is not the moment to rewrite it:
+    // `pingap -t` on a directory used to split its combined file into one
+    // file per category and rename the original.
+    let read_only = args.test
+        || args.to_hcl
+        || args.to_kdl
+        || args.sync.is_some()
+        || args.diff.is_some();
+    // A configuration that is to run needs every `$ENV:` and `$FILE:` it
+    // names, and `--test` says whether it has them. One that is only
+    // printed, compared or copied may be looked at on a machine that has
+    // none of them, as it could before there were references.
+    let missing_reference = if read_only && !args.test {
+        pingap_config::MissingReference::Keep
+    } else {
+        pingap_config::MissingReference::Refuse
+    };
+    let r = get_config(get_config_manager()?, !read_only, missing_reference);
+    // A broken config is fatal on its own, but not with `--admin`: the admin
+    // server has to come up so the configuration can be repaired through it.
+    // Starting on an empty config is indistinguishable from a healthy server
+    // that simply has nothing configured, though, so the reason has to be
+    // reported. This runs before the logger exists, hence stderr.
+    //
+    // Not for a process that is to replace a running one: that one is
+    // serving the config it loaded, and handing its listeners to a process
+    // with nothing configured - because the storage could not be read just
+    // now - would answer every request with a 404.
+    //
+    // Nor for a command that only reads the config. It starts no admin
+    // server to repair anything with, and the admin address is often there
+    // all the same, from the environment of a container: `--test` then
+    // called a config that does not parse valid, and `--sync` wrote the
+    // empty one over its target.
+    let empty_config = |e: Box<dyn Error>| -> Result<
+        (PingapConfig, pingap_config::PingapTomlConfig),
+        Box<dyn Error>,
+    > {
+        if args.admin.is_none() || args.upgrade || read_only {
+            return Err(e);
+        }
+        eprintln!(
+            "load config fail, starting with an empty config so it can be fixed through the admin server: {e}"
+        );
+        Ok((PingapConfig::default(), Default::default()))
+    };
+    let (config, config_as_stored) = match r.recv() {
+        Ok(Ok(conf)) => conf,
+        Ok(Err(e)) => empty_config(e.into())?,
+        Err(e) => empty_config(e.into())?,
+    };
+
+    config_manager.set_current_config(config.clone());
+    process::set_static_base_config(&config);
+
+    // Convert config to HCL and output. As it is written: with the
+    // includes replaced, the output kept the shared fragments and no entry
+    // that referred to them.
+    if args.to_hcl {
+        let toml_str = as_written_toml(&config_as_stored)?;
+        let hcl_str = pingap_config::hcl::convert_toml_to_hcl(&toml_str)?;
+        println!("{hcl_str}");
+        return Ok(());
+    }
+
+    // Convert config to KDL and output
+    if args.to_kdl {
+        let toml_str = as_written_toml(&config_as_stored)?;
+        let kdl_str = pingap_config::kdl::convert_toml_to_kdl(&toml_str)?;
+        println!("{kdl_str}");
+        return Ok(());
+    }
+
+    // What would change if the other configuration replaced this one, the
+    // way a reload reports it: credentials as checksums, and both sides
+    // with their includes and references replaced.
+    if let Some(other) = args.diff {
+        let lines = diff_config(config.clone(), other).recv()??;
+        if lines.is_empty() {
+            println!("no difference");
+        } else {
+            println!("{}", lines.join("\n").trim_end());
+        }
+        return Ok(());
+    }
+
+    let mut application_log_paths = vec![];
+
+    // Initialize logging system
+    let (reload_handle, log_path) =
+        pingap_logger::logger_try_init(pingap_logger::LoggerParams {
+            capacity: config
+                .basic
+                .log_buffered_size
+                .unwrap_or_default()
+                .as_u64(),
+            log: args.log.clone().unwrap_or_default(),
+            level: config.basic.log_level.clone().unwrap_or_default(),
+            json: config.basic.log_format_json.unwrap_or_default(),
+        })?;
+    if let Some(log_path) = log_path {
+        application_log_paths.push(log_path);
+    }
+    // After the logger is there, so that `--test` shows it like a start
+    // does: the document is valid, and says something pingap does not read.
+    validate::set_strict(args.strict);
+    validate::check_unknown_keys(&config_as_stored)?;
+    validate::check_build_keys(&config)?;
+    validate::check_settings_without_effect(&config, &config);
+
+    // TODO a better way
+    // since the cache will be initialized in validate function
+    // so set the current conf first
+    // pingap_config::set_current_config(&conf);
+    config.validate()?;
+    // Reject per-server TLS version/cipher settings the active backend cannot
+    // apply (rustls fixes 1.2/1.3 + default suites). Must run for `--test` too.
+    validate_servers_tls_for_backend(&config.servers)?;
+    validate_streams_tls_for_backend(&config.streams)?;
+    validate_certificates_tls_for_backend(&config.certificates)?;
+    validate_dual_certificate_client_auth(&config.certificates)?;
+    plugin::validate_plugin_references(&config)?;
+    // Install aws-lc-rs before ACME / any other rustls user can race to install
+    // a different CryptoProvider. No-op for the OpenSSL backend.
+    install_default_crypto_provider();
+
+    // sync config to other storage
+    if let Some(sync_path) = args.sync {
+        let r = sync_config(config_manager.clone(), sync_path);
+        r.recv()??;
+        info!(target: LOG_TARGET, "sync config success");
+        return Ok(());
+    }
+
+    let basic_conf = &config.basic;
+
+    webhook::set_webhook_notification_sender(basic_conf);
+    process::set_shutdown_drain_delay(basic_conf.shutdown_drain_delay);
+
+    // return if test mode
+    if args.test {
+        validate::validate_built(&config)?;
+        info!(target: LOG_TARGET, "Validate config success");
+        return Ok(());
+    }
+
+    let auto_restart_check_interval = basic_conf
+        .auto_restart_check_interval
+        .unwrap_or(Duration::from_secs(90));
+
+    let configured_sock = configured_upgrade_sock(basic_conf);
+    let upgrade_sock = upgrade_sock_path(
+        configured_sock.clone(),
+        process::handed_over_upgrade_sock(),
+        args.upgrade,
+    );
+    if upgrade_sock != configured_sock {
+        warn!(
+            target: LOG_TARGET,
+            configured = configured_sock,
+            in_use = upgrade_sock,
+            "basic.upgrade_sock is not the one the running process hands its sockets over on, which is kept: stop and start pingap to apply the new one"
+        );
+    }
+
+    #[cfg(feature = "perf")]
+    info!(target: LOG_TARGET, "Enable feature perf");
+
+    // Who this process is, for what it says about itself: the name and
+    // the labels of the deployment go into notifications, the access log
+    // and the traces. The validation above has taken the labels.
+    pingap_core::set_identity(pingap_core::Identity::new(
+        basic_conf.name.as_deref(),
+        pingap_core::parse_labels(
+            basic_conf.labels.as_deref().unwrap_or_default(),
+        )?,
+    ));
+
+    // Whether a restart is something this process can do: what the admin
+    // and `--autorestart` go by.
+    process::set_restart_mode(args.daemon);
+
+    if let Ok(exec_path) = std::env::current_exe() {
+        let mut cmd = process::RestartProcessCommand {
+            exec_path,
+            // Read here, before the server daemonizes and moves to `/`.
+            current_dir: std::env::current_dir().ok(),
+            ..Default::default()
+        };
+        if let Ok(env) = std::env::var("RUST_LOG") {
+            cmd.log_level = env;
+        }
+        let new_args = restart_arguments(&args);
+        // The readiness channel for the hand-over: a unix socket next to the
+        // upgrade socket, plus the pid file both generations share so that a
+        // daemon dying before it reports is noticed.
+        cmd.ready_sock =
+            std::path::PathBuf::from(format!("{upgrade_sock}.ready"));
+        // And the upgrade socket itself, which the replacement is to wait
+        // on whatever the configuration says by then.
+        cmd.upgrade_sock.clone_from(&upgrade_sock);
+        cmd.ready_timeout = config
+            .basic
+            .restart_ready_timeout
+            .unwrap_or(process::DEFAULT_RESTART_READY_TIMEOUT);
+        cmd.pid_file = config.basic.get_pid_file();
+        cmd.args = new_args;
+        process::set_restart_process_command(cmd);
+    }
+
+    try_init_upstreams(&config.upstreams, webhook::get_webhook_sender())?;
+    // Wire upstreams into Prometheus scrapes for per-backend gauges.
+    #[cfg(feature = "tracing")]
+    set_metrics_upstream_provider(new_upstream_provider());
+    try_init_locations(&config.locations)?;
+    // And the locations, for the series of the ones that are gone.
+    #[cfg(feature = "tracing")]
+    set_metrics_location_provider(new_location_provider());
+    try_init_server_locations(&config.servers, &config.locations)?;
+    try_init_streams(&config.streams)?;
+    let certificates = config.certificates.clone();
+
+    let opt = Opt {
+        upgrade: args.upgrade,
+        daemon: args.daemon,
+        nocapture: false,
+        test: false,
+        conf: None,
+    };
+    let server_conf = new_server_config(&args, &config, &upgrade_sock);
+    // The configuration has to be handed to the constructor, not assigned to
+    // `my_server.configuration` afterwards. `Server::new` snapshots the
+    // configuration it builds into a `Bootstrap`, and `Bootstrap` is what the
+    // *receiving* half of a hot upgrade reads `upgrade_sock` from - a later
+    // assignment never reaches it. The *sending* half reads
+    // `Server::configuration` instead, so the two halves ended up looking for
+    // each other on different sockets: the old process sent to our
+    // `/tmp/pingap_upgrade.sock` while the new one listened on pingora's
+    // default `/tmp/pingora_upgrade.sock`. Both then gave up, and the old
+    // process shut down anyway because it had already signalled itself.
+    let mut my_server =
+        server::Server::new_with_opt_and_conf(Some(opt), server_conf);
+    let server_conf = my_server.configuration.as_ref();
+    info!(
+        target: LOG_TARGET,
+        tls_backend = pingap_certificate::TLS_BACKEND,
+        pid_file = server_conf.pid_file,
+        error_log = server_conf.error_log,
+        upgrade_sock = server_conf.upgrade_sock,
+        user = server_conf.user,
+        group = server_conf.group,
+        threads = server_conf.threads,
+        work_stealing = server_conf.work_stealing,
+        grace_period_seconds = server_conf.grace_period_seconds,
+        graceful_shutdown_timeout_seconds =
+            server_conf.graceful_shutdown_timeout_seconds,
+        shutdown_drain_delay = {
+            let delay = process::shutdown_drain_delay();
+            (!delay.is_zero())
+                .then(|| pingap_util::format_duration(delay).to_string())
+        },
+        upstream_keepalive_pool_size = server_conf.upstream_keepalive_pool_size,
+        listener_tasks_per_fd = server_conf.listener_tasks_per_fd,
+        "server configuration"
+    );
+    // With `tracing`, as the READMEs of both say, and not only with `full`:
+    // a build with tracing and without image optimization had the two
+    // compiled in and neither started.
+    #[cfg(feature = "tracing")]
+    {
+        let sentry_dsn = basic_conf.sentry.clone().unwrap_or_default();
+        if !sentry_dsn.is_empty() {
+            match pingap_sentry::new_sentry_options(&sentry_dsn) {
+                Ok(opts) => {
+                    my_server.set_sentry_config(opts);
+                },
+                Err(e) => {
+                    error!(error = e.to_string(), "sentry init fail");
+                },
+            }
+        }
+    }
+    // Bootstrap runs as a service rather than up front so that a restart's
+    // readiness report (next) can be ordered *before* it: bootstrap is where
+    // the new process asks the old one for the listening sockets, and the
+    // old one only hands them over after that report. Every listener below
+    // declares a dependency on this handle: a listening service builds its
+    // sockets from the inherited fds when it starts, and would bind fresh
+    // ones if it ran first.
+    let bootstrap_handle = my_server.bootstrap_as_a_service();
+    // Started by `--autorestart`? Report readiness to the process that
+    // spawned us right before bootstrap asks it for the listening sockets;
+    // that report is what lets it send itself SIGQUIT.
+    if let Some(service) = process::new_ready_notify_service() {
+        let notify_handle =
+            my_server.add_service(background_service("ready_notify", service));
+        bootstrap_handle.add_dependency(&notify_handle);
+    }
+    // Whether the run before ended cleanly, and the mark of this one: once
+    // the process has its sockets, a daemon after the fork that gives it
+    // its pid. Where it is is worked out here, before the daemon changes
+    // its directory.
+    process::install_panic_hook();
+    let exit_mark = process::ExitMark::new(
+        &args.conf.clone().unwrap_or_default(),
+        &config.basic.get_pid_file(),
+    );
+    my_server
+        .add_service(background_service(
+            "exit_mark",
+            process::ExitMarkService {
+                mark: exit_mark,
+                upgrade: args.upgrade,
+            },
+        ))
+        .add_dependency(&bootstrap_handle);
+
+    #[cfg(feature = "pyro")]
+    if let Some(url) = &config.basic.pyroscope {
+        my_server.add_service(background_service(
+            "pyro_agent",
+            pingap_pyroscope::new_agent_service(url),
+        ));
+    }
+
+    info!(
+        target: LOG_TARGET,
+        plugins = plugin::plugin_factory().supported_plugins().join(","),
+        "plugins are registered"
+    );
+    let (_, error) = plugin::try_init_plugins(&config.plugins);
+    if !error.is_empty() {
+        // A plugin that does not build is fatal: logging it and going on
+        // served its locations without it. With the admin server up a
+        // fresh start stays, so the config can be repaired through it -
+        // the locations naming the plugin reject their requests meanwhile.
+        let admin_ready = get_admin_addr().is_some()
+            && new_plugin_provider()
+                .get(plugin::ADMIN_SERVER_PLUGIN)
+                .is_some();
+        // Not when this process is to replace a running one. That one is
+        // serving, with the plugins it had built: exiting here leaves it
+        // in place, while taking over would trade a working site for
+        // locations that answer 500.
+        if !admin_ready || args.upgrade {
+            return Err(format!("init plugins fail: {error}").into());
+        }
+        error!(target: LOG_TARGET, error, "init plugins fail",);
+    }
+
+    let server_conf_list =
+        servers_to_run(&config, get_admin_addr().as_deref())?;
+    let mut current_listen_addresses = listen_addresses(&server_conf_list);
+    append_stream_listen_addresses(
+        &config.streams,
+        &mut current_listen_addresses,
+    );
+    // What a restart compares the stored configuration with.
+    process::set_listen_addresses(
+        current_listen_addresses,
+        planned_listen_addresses,
+    );
+
+    if let Some(addr) = &get_admin_addr() {
+        let (server_conf, _, plugin_conf) = plugin::parse_admin_plugin(addr)?;
+        let path = if let Some(path) = plugin_conf.get("path") {
+            path.to_string()
+        } else {
+            "".to_string()
+        };
+        info!(
+            target: LOG_TARGET,
+            admin_addr = server_conf.addr,
+            path, "admin plugin is created"
+        );
+        plugin::warn_if_admin_has_no_credentials(
+            &plugin_conf,
+            &server_conf.addr,
+        );
+    }
+
+    // One of them listens on port 80, where a CA asks for the answer to
+    // an http-01 challenge: a server of the configuration, or the one
+    // that was added for it.
+    let exits_80_server = server_conf_list
+        .iter()
+        .any(|item| listens_on_port_80(&item.addr));
+    // What every span is from besides its service: the labels of the
+    // deployment, its name where it has one of its own, and the version.
+    #[cfg(feature = "tracing")]
+    let trace_attributes = {
+        let identity = pingap_core::get_identity();
+        let mut attributes = identity.labels.clone();
+        if identity.is_named() {
+            attributes
+                .push(("service.namespace".to_string(), identity.name.clone()));
+        }
+        attributes.push((
+            "service.version".to_string(),
+            env!("CARGO_PKG_VERSION").to_string(),
+        ));
+        attributes
+    };
+    #[cfg(feature = "tracing")]
+    {
+        pingap_otel::set_resource_attributes(trace_attributes);
+        let mut initial_exporters = Vec::new();
+        for serve_conf in server_conf_list.iter() {
+            if let Some(otlp_exporter) = serve_conf
+                .otlp_exporter
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                // What `--test` refuses is not started with: read as if it
+                // were not there, a sampler with a typo traces everything.
+                pingap_otel::validate_endpoint(otlp_exporter).map_err(|e| {
+                    format!("server \"{}\" is invalid: {e}", serve_conf.name)
+                })?;
+                initial_exporters
+                    .push((serve_conf.name.clone(), otlp_exporter.to_string()));
+            }
+        }
+        my_server.add_service(background_service(
+            "otlp",
+            OtelService::new(initial_exporters),
+        ));
+    }
+    let certificate_provider = new_certificate_provider();
+    #[cfg(feature = "tracing")]
+    set_metrics_certificate_provider(certificate_provider.clone());
+
+    let mut simple_background_service = BackgroundTaskService::new(
+        "simple_background_service",
+        Duration::from_secs(60),
+        vec![
+            (
+                "validity_checker".to_string(),
+                new_certificate_validity_service(
+                    certificate_provider.clone(),
+                    webhook::get_webhook_sender(),
+                ),
+            ),
+            (
+                "self_signed_certificate_stale".to_string(),
+                new_self_signed_certificate_validity_service(),
+            ),
+            (
+                "ocsp_stapling".to_string(),
+                new_ocsp_stapling_service(certificate_provider.clone()),
+            ),
+            (
+                "performance_metrics".to_string(),
+                new_performance_metrics_log_service(
+                    new_location_provider(),
+                    new_upstream_provider(),
+                ),
+            ),
+        ],
+    );
+    simple_background_service.set_immediately(true);
+    simple_background_service.set_initial_delay(Some(Duration::from_secs(3)));
+
+    if let Some(task) = new_storage_clear_service() {
+        simple_background_service.add_task("storage_clear", task);
+    }
+
+    let acme_enabled = std::env::var("PINGAP_DISABLE_ACME")
+        .unwrap_or_default()
+        .is_empty();
+    if acme_enabled {
+        simple_background_service.add_task(
+            "lets_encrypt",
+            new_lets_encrypt_service(
+                config_manager.clone(),
+                certificate_provider.clone(),
+                webhook::get_webhook_sender(),
+            ),
+        );
+    }
+
+    let (updated_certificates, errors) = try_update_certificates(&certificates);
+    if !updated_certificates.is_empty() {
+        info!(
+            target: LOG_TARGET,
+            updated_certificates = updated_certificates.join(","),
+            "init certificates success"
+        );
+    }
+    if !errors.is_empty() {
+        error!(target: LOG_TARGET, error = errors, "parse certificate fail");
+    }
+
+    // What a reload goes by when it is given a certificate of ACME:
+    // whether the service above is there to hand it to, and whether a
+    // server is there for the http-01 challenge - it cannot add one.
+    process::set_acme_here(acme_enabled, exits_80_server);
+
+    for server_conf in server_conf_list {
+        let listen_80_port = listens_on_port_80(&server_conf.addr);
+        let access_logger = start_access_logger(
+            server_conf.access_log.as_ref(),
+            &mut my_server,
+            &mut application_log_paths,
+        )?;
+        let ctx = AppContext {
+            server_locations_provider: new_server_locations_provider(),
+            location_provider: new_location_provider(),
+            upstream_provider: new_upstream_provider(),
+            plugin_provider: new_plugin_provider(),
+            certificate_provider: certificate_provider.clone(),
+            config_manager: config_manager.clone(),
+            logger: access_logger,
+        };
+        let mut ps = Server::new(&server_conf, ctx)?;
+        // Every server on port 80, whether or not a certificate is
+        // ordered with the http-01 challenge now: one may be after the
+        // next reload, and a request is only taken as a challenge while
+        // there is one.
+        if listen_80_port {
+            ps.enable_lets_encrypt();
+        }
+        if let Some(service) = ps.get_prometheus_push_service() {
+            simple_background_service.add_task("prometheus_push", service);
+        }
+        let services = ps.run(my_server.configuration.clone())?;
+        my_server
+            .add_boxed_service(services.lb)
+            .add_dependency(&bootstrap_handle);
+    }
+
+    for (name, stream_conf) in config.streams.iter() {
+        let stream_logger = start_access_logger(
+            stream_conf.access_log.as_ref(),
+            &mut my_server,
+            &mut application_log_paths,
+        )?;
+        streams::record_stream_startup_sink(
+            name,
+            stream_conf.access_log.as_ref(),
+        );
+        let ctx = pingap_proxy::StreamContext {
+            stream_provider: new_stream_provider(),
+            upstream_provider: new_upstream_provider(),
+            certificate_provider: certificate_provider.clone(),
+            server_conf: my_server.configuration.clone(),
+            logger: stream_logger,
+        };
+        let stream_server = pingap_proxy::StreamServer::new(
+            name.clone(),
+            stream_conf.clone(),
+            ctx,
+        )?;
+        my_server
+            .add_boxed_service(stream_server.build_service()?)
+            .add_dependency(&bootstrap_handle);
+    }
+
+    let basic_config = &config.basic;
+    if !application_log_paths.is_empty()
+        && basic_config.log_compress_algorithm.is_some()
+    {
+        let mut params = LogCompressParams::new(application_log_paths);
+        params.set_compression(
+            basic_config
+                .log_compress_algorithm
+                .clone()
+                .unwrap_or_default(),
+        );
+        params.set_level(basic_config.log_compress_level.unwrap_or_default());
+        params.set_days_ago(
+            basic_config.log_compress_days_ago.unwrap_or_default(),
+        );
+        params.set_time_point_hour(
+            basic_config
+                .log_compress_time_point_hour
+                .unwrap_or_default(),
+        );
+
+        simple_background_service
+            .add_task("log_compress", new_log_compress_service(params));
+    }
+    // A buffered application log is otherwise only written when the buffer
+    // fills; this bounds the delay to one tick.
+    if let Some(task) = pingap_logger::new_log_flush_service() {
+        simple_background_service.add_task("log_flush", task);
+    }
+
+    if args.autorestart || args.autoreload {
+        // `--autorestart` where no restart can be made is `--autoreload`:
+        // what only a restart applies is said, and waits for one. Tried
+        // all the same, it ended the container this process is the first
+        // one of, the replacement included.
+        let no_restart = process::no_restart().filter(|_| args.autorestart);
+        if let Some(obstacle) = no_restart {
+            warn!(
+                target: LOG_TARGET,
+                reason = obstacle.reason(),
+                "--autorestart only reloads here: what a reload cannot apply is reported, and waits"
+            );
+        }
+        let only_hot_reload = !args.autorestart || no_restart.is_some();
+        if config_manager.support_observer() {
+            my_server.add_service(background_service(
+                "observer",
+                new_observer_service(
+                    config_manager.clone(),
+                    reload_handle,
+                    auto_restart_check_interval,
+                    only_hot_reload,
+                ),
+            ));
+        } else {
+            let auto_restart_task = new_auto_restart_service(
+                config_manager.clone(),
+                reload_handle,
+                auto_restart_check_interval,
+                only_hot_reload,
+            );
+            let name = auto_restart_task.name().to_string();
+            my_server.add_service(background_service(&name, auto_restart_task));
+        }
+    }
+
+    let name = simple_background_service.name().to_string();
+
+    my_server.add_service(background_service(&name, simple_background_service));
+
+    let upstream_health_check_task = new_upstream_health_check_task(
+        new_upstream_provider(),
+        Duration::from_secs(10),
+        webhook::get_webhook_sender(),
+    );
+    let name = upstream_health_check_task.name().to_string();
+    my_server
+        .add_service(background_service(&name, upstream_health_check_task));
+
+    my_server.add_service(background_service(
+        "webhook_flush",
+        webhook::WebhookFlushService,
+    ));
+
+    if config.basic.docker_labels_enabled.unwrap_or_default() && !args.cp {
+        my_server.add_service(background_service(
+            "docker_labels",
+            process::new_docker_label_service(config_manager.clone()),
+        ));
+    }
+    if config_manager.support_events() && !args.cp {
+        my_server.add_service(background_service(
+            "cache_purge",
+            process::new_cache_purge_service(config_manager.clone()),
+        ));
+        my_server.add_service(background_service(
+            "cluster_quota",
+            process::new_cluster_quota_service(config_manager.clone()),
+        ));
+    }
+
+    // What it does, which is not what it was asked for where no restart
+    // can be made.
+    let only_reloads = args.autorestart && process::no_restart().is_some();
+    info!(
+        target: LOG_TARGET,
+        daemon = args.daemon,
+        upgrade = args.upgrade,
+        auto_restart = args.autorestart && !only_reloads,
+        auto_reload = args.autoreload || only_reloads,
+        control_plane = args.cp,
+        "server is running"
+    );
+    let _ = get_start_time();
+
+    // `run`, not `run_forever`: it returns once the runtimes have exited, and
+    // a fast shutdown (SIGINT) takes them down without running the flush
+    // service, so the webhook gets one more chance to post its last batch
+    // before the process goes.
+    my_server.run(server_run_args());
+    // The end of a fast stop (SIGINT), which says nothing as it begins:
+    // the mark goes now. A graceful one took it away as it began.
+    process::remove_on_clean_exit();
+    #[cfg(feature = "tracing")]
+    pingap_otel::shutdown_all_providers();
+    webhook::flush_pending_before_exit();
+    // `exit` runs no destructors, so a buffered application log would keep
+    // its last lines.
+    pingap_logger::flush_application_log();
+    std::process::exit(0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pretty_assertions::assert_eq;
+
+    /// Regression: a `basic.upgrade_sock` changed while pingap ran took
+    /// the service down at the next restart.
+    #[test]
+    fn test_upgrade_sock_path() {
+        let path = |handed_over: Option<&str>, upgrade: bool| {
+            upgrade_sock_path(
+                "/run/new.sock".to_string(),
+                handed_over.map(str::to_string),
+                upgrade,
+            )
+        };
+        // A start by itself goes by the configuration.
+        assert_eq!("/run/new.sock", path(None, false));
+        assert_eq!("/run/new.sock", path(None, true));
+        // A replacement waits where the running process sends to.
+        assert_eq!("/run/old.sock", path(Some("/run/old.sock"), true));
+        // Not a process that takes over from nobody, with the variable
+        // left in its environment.
+        assert_eq!("/run/new.sock", path(Some("/run/old.sock"), false));
+        assert_eq!("/run/new.sock", path(Some(""), true));
+    }
+
+    /// A control-panel node does not take the process settings of the
+    /// configuration it stores. Only whether it daemonizes, and pingap's
+    /// own upgrade socket, differ from pingora's defaults.
+    #[test]
+    fn test_control_panel_server_conf() {
+        let defaults = server::configuration::ServerConf::default();
+        assert_eq!("/tmp/pingora_upgrade.sock", defaults.upgrade_sock);
+        for daemon in [false, true] {
+            let conf = control_panel_server_conf(daemon);
+            assert_eq!(daemon, conf.daemon);
+            assert_eq!(DEFAULT_UPGRADE_SOCK, conf.upgrade_sock);
+            assert_eq!(defaults.pid_file, conf.pid_file);
+            assert_eq!(defaults.error_log, conf.error_log);
+            assert_eq!(defaults.user, conf.user);
+            assert_eq!(defaults.group, conf.group);
+            assert_eq!(defaults.working_directory, conf.working_directory);
+            assert_eq!(defaults.threads, conf.threads);
+            assert_eq!(defaults.work_stealing, conf.work_stealing);
+            assert_eq!(
+                defaults.listener_tasks_per_fd,
+                conf.listener_tasks_per_fd
+            );
+            assert_eq!(
+                defaults.grace_period_seconds,
+                conf.grace_period_seconds
+            );
+            assert_eq!(
+                defaults.graceful_shutdown_timeout_seconds,
+                conf.graceful_shutdown_timeout_seconds
+            );
+            assert_eq!(
+                defaults.upstream_keepalive_pool_size,
+                conf.upstream_keepalive_pool_size
+            );
+            assert_eq!(
+                defaults.max_blocking_threads,
+                conf.max_blocking_threads
+            );
+            assert_eq!(
+                defaults.daemon_wait_for_ready,
+                conf.daemon_wait_for_ready
+            );
+        }
+    }
+
+    /// The servers a process listens with, which a restart compares with
+    /// the ones of the stored configuration.
+    #[test]
+    fn test_servers_to_run() {
+        let config = |text: &str| {
+            pingap_config::PingapTomlConfig::from_toml(text)
+                .unwrap()
+                .to_running_config(pingap_config::MissingReference::Refuse)
+                .unwrap()
+        };
+        let addrs = |text: &str, admin: Option<&str>| {
+            let mut addrs: Vec<String> = listen_addresses(
+                &servers_to_run(&config(text), admin).unwrap(),
+            )
+            .into_iter()
+            .map(|item| format!("{}/{:?}", item.addr, item.reuse_port))
+            .collect();
+            addrs.sort();
+            addrs
+        };
+        let servers = r#"
+[servers.web]
+addr = "127.0.0.1:6118, [::1]:6118"
+reuse_port = true
+
+[servers.api]
+addr = "127.0.0.1:6119"
+"#;
+        assert_eq!(
+            vec![
+                "127.0.0.1:6118/Some(true)",
+                "127.0.0.1:6119/None",
+                "[::1]:6118/Some(true)",
+            ],
+            addrs(servers, None)
+        );
+        // The admin has an address of its own, or shares a server's.
+        assert_eq!(4, addrs(servers, Some("127.0.0.1:3018")).len());
+        assert_eq!(3, addrs(servers, Some("127.0.0.1:6119")).len());
+
+        // A certificate ordered over http-01 adds a server on port 80,
+        // unless one is there.
+        let acme = r#"
+[certificates.site]
+acme = "lets_encrypt"
+domains = "example.com"
+"#;
+        assert_eq!(
+            true,
+            addrs(&format!("{servers}{acme}"), None)
+                .contains(&"0.0.0.0:80/None".to_string())
+        );
+        let on_80 = r#"
+[servers.http]
+addr = "127.0.0.1:80"
+"#;
+        assert_eq!(
+            false,
+            addrs(&format!("{servers}{on_80}{acme}"), None)
+                .contains(&"0.0.0.0:80/None".to_string())
+        );
+    }
+
+    #[test]
+    fn test_append_stream_listen_addresses() {
+        let cfg = pingap_config::PingapTomlConfig::from_toml(
+            r#"
+[upstreams.u]
+addrs = ["127.0.0.1:1"]
+
+[streams.tcp_s]
+addr = "127.0.0.1:5300"
+upstream = "u"
+
+[streams.udp_s]
+addr = "127.0.0.1:5300"
+protocol = "udp"
+upstream = "u"
+"#,
+        )
+        .unwrap()
+        .to_running_config(pingap_config::MissingReference::Refuse)
+        .unwrap();
+        let mut addrs = Vec::new();
+        append_stream_listen_addresses(&cfg.streams, &mut addrs);
+        assert_eq!(2, addrs.len());
+        let udp = addrs
+            .iter()
+            .find(|item| item.protocol == process::ListenProtocol::Udp)
+            .unwrap();
+        assert_eq!("127.0.0.1:5300", udp.addr);
+        assert_eq!(Some(true), udp.reuse_port);
+        let tcp = addrs
+            .iter()
+            .find(|item| item.protocol == process::ListenProtocol::Tcp)
+            .unwrap();
+        assert_eq!("127.0.0.1:5300", tcp.addr);
+        assert_eq!(None, tcp.reuse_port);
+    }
+
+    #[test]
+    fn test_listens_on_port_80() {
+        for addr in [
+            "0.0.0.0:80",
+            "[::]:80",
+            "0.0.0.0:80,[::]:8080",
+            "127.0.0.1:8080, 0.0.0.0:80",
+            "0.0.0.0:443 , [::]:80 ,127.0.0.1:8080",
+            // The host `unix`, not a socket path.
+            "unix:80",
+        ] {
+            assert_eq!(true, listens_on_port_80(addr), "{addr}");
+        }
+        for addr in [
+            "0.0.0.0:8080",
+            "0.0.0.0:443,[::]:8080",
+            "127.0.0.1:180",
+            "",
+            "unix:/tmp/app.sock",
+            "unix:/tmp/app.sock:80",
+            "127.0.0.1:8080,unix:/tmp/app.sock",
+        ] {
+            assert_eq!(false, listens_on_port_80(addr), "{addr}");
+        }
+        assert_eq!(true, listens_on_port_80("unix:/tmp/app.sock,127.0.0.1:80"));
+    }
+
+    #[test]
+    fn test_available_memory_keeps_to_the_container() {
+        let gb = 1024 * 1024 * 1024;
+        assert_eq!(64 * gb, available_memory(64 * gb, None));
+        assert_eq!(64 * gb, available_memory(64 * gb, Some(0)));
+        assert_eq!(gb / 4, available_memory(64 * gb, Some(gb / 4)));
+        // A limit above what there is changes nothing.
+        assert_eq!(2 * gb, available_memory(2 * gb, Some(8 * gb)));
+    }
+
+    /// Regression: a restart handed the admin credentials and the config
+    /// address to the new process as arguments, also when this process had
+    /// been given them through the environment - which is done to keep
+    /// them out of the process list.
+    #[test]
+    fn test_restart_arguments_leave_the_environment_alone() {
+        let args = Args {
+            conf: Some("etcd://user:pass@127.0.0.1:2379/pingap".to_string()),
+            admin: Some("YWRtaW46MTIzMTIz@127.0.0.1:3018".to_string()),
+            autoreload: true,
+            ..Default::default()
+        };
+        // Given on the command line: passed on as they were.
+        assert_eq!(
+            vec![
+                "-d",
+                "-u",
+                "-c=etcd://user:pass@127.0.0.1:2379/pingap",
+                "--admin=YWRtaW46MTIzMTIz@127.0.0.1:3018",
+                "--autoreload",
+            ],
+            restart_arguments(&args)
+        );
+        // Taken from the environment: the new process finds them there.
+        let args = Args {
+            conf_from_env: true,
+            admin_from_env: true,
+            ..args
+        };
+        assert_eq!(vec!["-d", "-u", "--autoreload"], restart_arguments(&args));
+        // What the configuration is held to goes with the process.
+        let args = Args {
+            strict: true,
+            ..args
+        };
+        assert_eq!(
+            vec!["-d", "-u", "--autoreload", "--strict"],
+            restart_arguments(&args)
+        );
+    }
+
+    #[test]
+    fn test_restart_arguments_use_saved_conf() {
+        let args = Args {
+            upstream: Some("127.0.0.1:3000".to_string()),
+            domain: Some("app.example.com".to_string()),
+            save_conf: Some("/tmp/pingap-quick-conf".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            vec!["-d", "-u", "-c=/tmp/pingap-quick-conf"],
+            restart_arguments(&args)
+        );
+    }
+
+    /// An entry may take a required field from its include, the `addrs`
+    /// of an upstream for one. Such a config only reads as a whole with
+    /// the includes put in, which is all a start may ask of it; printed,
+    /// it keeps them.
+    #[test]
+    fn test_config_that_is_complete_only_with_its_include() {
+        let file = tempfile::NamedTempFile::with_suffix(".toml").unwrap();
+        std::fs::write(
+            file.path(),
+            r#"
+[upstreams.api]
+includes = ["pool"]
+
+[storages.pool]
+category = "config"
+value = 'addrs = ["127.0.0.1:9001"]'
+"#,
+        )
+        .unwrap();
+        let manager = Arc::new(
+            pingap_config::new_config_manager(&file.path().to_string_lossy())
+                .unwrap(),
+        );
+        let (config, stored) =
+            get_config(manager, false, pingap_config::MissingReference::Refuse)
+                .recv()
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            vec!["127.0.0.1:9001".to_string()],
+            config.upstreams["api"].addrs
+        );
+        assert_eq!(true, stored.to_pingap_config(false).is_err());
+
+        let text = as_written_toml(&stored).unwrap();
+        assert_eq!(true, text.contains(r#"includes = ["pool"]"#), "{text}");
+        let kdl = pingap_config::kdl::convert_toml_to_kdl(&text).unwrap();
+        assert_eq!(true, kdl.contains(r#"includes "pool""#), "{kdl}");
+        assert_eq!(false, kdl.contains("addrs \"127"), "{kdl}");
+        let hcl = pingap_config::hcl::convert_toml_to_hcl(&text).unwrap();
+        assert_eq!(true, hcl.contains("includes"), "{hcl}");
+    }
+}

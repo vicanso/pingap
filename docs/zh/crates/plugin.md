@@ -31,6 +31,49 @@ plugins = ["pingPath"]
 | `upstream_response` | 上游响应头到达时 | 改写上游头、响应体变换 |
 | `response` | 响应头即将发往下游时 | 添加响应头、正文替换 |
 
+## 通过 `pingap` 库入口编译自定义插件
+
+外部 Rust 二进制工程可将根 crate `pingap` 作为库依赖引入，利用 `src/lib.rs` 暴露的稳定入口实现 `pingap::Plugin` 并与内置插件一起编译进单一二进制，无需复制启动与重载逻辑：
+
+```rust
+use pingap::{async_trait, Ctx, Plugin, PluginConf, PluginStep, RequestPluginResult, Session};
+use std::borrow::Cow;
+use std::sync::Arc;
+
+struct MyCustomPlugin {
+    hash_key: String,
+}
+
+#[async_trait]
+impl Plugin for MyCustomPlugin {
+    fn config_key(&self) -> Cow<'_, str> {
+        Cow::Borrowed(&self.hash_key)
+    }
+
+    async fn handle_request(
+        &self,
+        _step: PluginStep,
+        _session: &mut Session,
+        _ctx: &mut Ctx,
+    ) -> pingora::Result<RequestPluginResult> {
+        Ok(RequestPluginResult::Continue)
+    }
+}
+
+fn main() {
+    pingap::register_plugin("my_custom", |conf: &PluginConf| {
+        Ok(Arc::new(MyCustomPlugin {
+            hash_key: pingap::get_hash_key(conf),
+        }))
+    })
+    .expect("register custom plugin");
+    if let Err(err) = pingap::run() {
+        eprintln!("{err}");
+        std::process::exit(1);
+    }
+}
+```
+
 ## Features
 
 - `geo` — 启用 `geo_restriction` 插件（内嵌 Tor GeoIP 数据库）。

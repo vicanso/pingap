@@ -2,10 +2,13 @@
 # commented out by default; uncomment and adjust to enable `[streams.*]`.
 
 # [streams.demo]
-# Listen address(es): host:port, comma-separated list, or unix:/absolute/path
+# Listen address(es): host:port, comma-separated list, or unix:/absolute/path (TCP only)
 # addr = "0.0.0.0:9443"
 
-# Default upstream used for plain TCP passthrough or as fallback when a client's
+# Transport protocol: "tcp" (default) or "udp".
+# protocol = "tcp"
+
+# Default upstream used for plain TCP/UDP passthrough or as fallback when a client's
 # TLS ClientHello SNI is absent or does not match `sni_routes`.
 # upstream = "charts"
 
@@ -48,8 +51,12 @@
 # Maximum wait time for the initial TLS ClientHello when `sni_routes` is set.
 # sni_read_timeout = "5s"
 
-# Maximum concurrent active connections accepted by this listener.
+# Maximum concurrent active connections (or ephemeral UDP sessions) accepted by this listener.
 # max_connections = 10000
+
+# Expected backend reply datagrams per UDP session (protocol = "udp" only):
+# 0 means fire-and-forget, N reclaims immediately after N replies, unset waits for idle_timeout.
+# udp_responses = 1
 
 # Client IP/CIDR allowlist and denylist (evaluated after optional PROXY protocol).
 # allow_ips = ["10.0.0.0/8", "192.168.0.0/16"]

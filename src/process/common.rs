@@ -249,12 +249,21 @@ pub fn handed_over_upgrade_sock() -> Option<String> {
 /// Default for `basic.restart_ready_timeout`.
 pub const DEFAULT_RESTART_READY_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Transport protocol for a [`ListenAddress`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ListenProtocol {
+    #[default]
+    Tcp,
+    Udp,
+}
+
 /// An address a server listens on, as pingora is given it, and what
 /// decides whether its socket can be bound.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ListenAddress {
+    pub protocol: ListenProtocol,
     pub addr: String,
-    /// `SO_REUSEPORT`, as the server sets it.
+    /// `SO_REUSEPORT`, as the listener sets it.
     pub reuse_port: Option<bool>,
 }
 
@@ -302,6 +311,23 @@ fn try_bind(
         socket.set_reuseport(reuse_port)?;
     }
     socket.bind(addr)
+}
+
+#[cfg(unix)]
+fn try_bind_udp(
+    addr: std::net::SocketAddr,
+    reuse_port: Option<bool>,
+) -> io::Result<()> {
+    let socket = socket2::Socket::new(
+        socket2::Domain::for_address(addr),
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )?;
+    socket.set_reuse_address(true)?;
+    if reuse_port.unwrap_or(true) {
+        socket.set_reuse_port(true)?;
+    }
+    socket.bind(&addr.into())
 }
 
 /// Whether a socket on `released` can be what keeps `wanted` from being
@@ -361,29 +387,47 @@ fn unbindable(held: &[ListenAddress], wanted: &[ListenAddress]) -> Vec<String> {
     // The first one a name resolves to, which is the one pingora binds.
     let resolve =
         |name: &str| name.to_socket_addrs().map(|mut addrs| addrs.next());
-    let kept = |addr: &str| wanted.iter().any(|item| item.addr == addr);
+    let kept = |protocol: ListenProtocol, addr: &str| {
+        wanted
+            .iter()
+            .any(|item| item.protocol == protocol && item.addr == addr)
+    };
     // A unix path is not a name. `to_socket_addrs` must not see it.
-    let tcp = |addr: &str| {
+    let inet = |addr: &str| {
         pingap_core::unix_socket_path(addr.trim())
             .ok()
             .flatten()
             .is_none()
     };
-    let released: Vec<std::net::SocketAddr> = held
+    let released: Vec<(ListenProtocol, std::net::SocketAddr)> = held
         .iter()
-        .filter(|item| !kept(&item.addr))
-        .filter(|item| tcp(&item.addr))
-        .filter_map(|item| resolve(&item.addr).ok().flatten())
+        .filter(|item| !kept(item.protocol, &item.addr))
+        .filter(|item| item.protocol == ListenProtocol::Udp || inet(&item.addr))
+        .filter_map(|item| {
+            resolve(&item.addr)
+                .ok()
+                .flatten()
+                .map(|addr| (item.protocol, addr))
+        })
         .collect();
-    let mut tried: Vec<&str> = vec![];
+    let mut tried: Vec<(ListenProtocol, &str)> = vec![];
     let mut failed = vec![];
     for listen in wanted {
         let name = listen.addr.as_str();
-        if held.iter().any(|item| item.addr == name) || tried.contains(&name) {
+        // TCP listeners are handed over via Pingora's upgrade socket; UDP
+        // listeners bind fresh via SO_REUSEPORT so we still probe them.
+        if (listen.protocol == ListenProtocol::Tcp
+            && held.iter().any(|item| {
+                item.protocol == ListenProtocol::Tcp && item.addr == name
+            }))
+            || tried.contains(&(listen.protocol, name))
+        {
             continue;
         }
-        tried.push(name);
-        if let Some(probed) = probe_unix(name) {
+        tried.push((listen.protocol, name));
+        if listen.protocol == ListenProtocol::Tcp
+            && let Some(probed) = probe_unix(name)
+        {
             if let Err(e) = probed {
                 failed.push(format!("{name} ({e})"));
             }
@@ -400,11 +444,16 @@ fn unbindable(held: &[ListenAddress], wanted: &[ListenAddress]) -> Vec<String> {
                 continue;
             },
         };
-        let Err(e) = try_bind(addr, listen.reuse_port) else {
+        let Err(e) = (match listen.protocol {
+            ListenProtocol::Tcp => try_bind(addr, listen.reuse_port),
+            ListenProtocol::Udp => try_bind_udp(addr, listen.reuse_port),
+        }) else {
             continue;
         };
         let ours = e.kind() == io::ErrorKind::AddrInUse
-            && released.iter().any(|item| overlaps(item, &addr));
+            && released.iter().any(|(r_proto, r_addr)| {
+                *r_proto == listen.protocol && overlaps(r_addr, &addr)
+            });
         if !ours {
             failed.push(format!("{name} ({e})"));
         }
@@ -950,6 +999,7 @@ mod tests {
     #[test]
     fn test_unbindable() {
         let listen = |addr: &str| ListenAddress {
+            protocol: ListenProtocol::Tcp,
             addr: addr.to_string(),
             reuse_port: None,
         };
@@ -1029,6 +1079,7 @@ mod tests {
         let path = sock_path("bind");
         let _gone = DeleteFile(path.clone());
         let listen = |addr: &str| ListenAddress {
+            protocol: ListenProtocol::Tcp,
             addr: addr.to_string(),
             reuse_port: None,
         };
@@ -1048,6 +1099,61 @@ mod tests {
         assert_eq!(none, unbindable(&[listen(&addr)], &[listen(&addr)]));
         assert!(path.exists());
         drop(live);
+    }
+
+    #[test]
+    fn test_unbindable_udp_and_shared_tcp_port() {
+        let listen_tcp = |addr: &str| ListenAddress {
+            protocol: ListenProtocol::Tcp,
+            addr: addr.to_string(),
+            reuse_port: None,
+        };
+        let listen_udp = |addr: &str, reuse_port: Option<bool>| ListenAddress {
+            protocol: ListenProtocol::Udp,
+            addr: addr.to_string(),
+            reuse_port,
+        };
+        let none = Vec::<String>::new();
+
+        // A TCP listener on a port does not block a UDP stream on the same port.
+        let tcp_taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp_addr = tcp_taken.local_addr().unwrap().to_string();
+        assert_eq!(
+            none,
+            unbindable(
+                &[listen_tcp(&tcp_addr)],
+                &[listen_tcp(&tcp_addr), listen_udp(&tcp_addr, Some(true))],
+            )
+        );
+
+        // An occupied non-reuseport UDP socket rejects a concurrent bind.
+        let udp_no_reuse = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let udp_busy_addr = udp_no_reuse.local_addr().unwrap().to_string();
+        let failed =
+            unbindable(&[], &[listen_udp(&udp_busy_addr, Some(false))]);
+        assert_eq!(1, failed.len(), "{failed:?}");
+
+        // A held SO_REUSEPORT UDP socket allows the replacement to bind concurrently.
+        let reuse_sock = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        )
+        .unwrap();
+        reuse_sock.set_reuse_address(true).unwrap();
+        reuse_sock.set_reuse_port(true).unwrap();
+        let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let reuse_addr = probe.local_addr().unwrap();
+        drop(probe);
+        reuse_sock.bind(&reuse_addr.into()).unwrap();
+        let reuse_str = reuse_addr.to_string();
+        assert_eq!(
+            none,
+            unbindable(
+                &[listen_udp(&reuse_str, Some(true))],
+                &[listen_udp(&reuse_str, Some(true))],
+            )
+        );
     }
 
     #[test]

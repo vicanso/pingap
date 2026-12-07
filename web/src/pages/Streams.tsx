@@ -130,6 +130,13 @@ export default function Streams() {
             render: (value) => <EntityText value={value?.addr} />,
           },
           {
+            key: "protocol",
+            label: streamI18n("protocol"),
+            render: (value) => (
+              <EntityText value={(value?.protocol || "tcp").toUpperCase()} />
+            ),
+          },
+          {
             key: "upstream",
             label: streamI18n("upstream"),
             render: (value) => <EntityText value={value?.upstream} />,
@@ -236,8 +243,19 @@ export default function Streams() {
       placeholder: streamI18n("addrPlaceholder"),
       tips: streamI18n("addrTips"),
       defaultValue: streamConfig.addr,
-      span: 6,
+      span: 4,
       category: ExFormItemCategory.TEXT,
+    },
+    {
+      name: "protocol",
+      section: sec.basic,
+      label: streamI18n("protocol"),
+      placeholder: "",
+      tips: streamI18n("protocolTips"),
+      defaultValue: streamConfig.protocol || "",
+      span: 2,
+      category: ExFormItemCategory.RADIOS,
+      options: newStringOptions(["tcp", "udp"], false, true),
     },
     {
       name: "upstream",
@@ -426,7 +444,7 @@ export default function Streams() {
       placeholder: streamI18n("sniReadTimeoutPlaceholder"),
       tips: streamI18n("sniReadTimeoutTips"),
       defaultValue: streamConfig.sni_read_timeout,
-      span: 3,
+      span: 2,
       category: ExFormItemCategory.TEXT,
     },
     {
@@ -435,7 +453,17 @@ export default function Streams() {
       label: streamI18n("maxConnections"),
       placeholder: streamI18n("maxConnectionsPlaceholder"),
       defaultValue: streamConfig.max_connections,
-      span: 3,
+      span: 2,
+      category: ExFormItemCategory.NUMBER,
+    },
+    {
+      name: "udp_responses",
+      section: sec.limits,
+      label: streamI18n("udpResponses"),
+      placeholder: streamI18n("udpResponsesPlaceholder"),
+      tips: streamI18n("udpResponsesTips"),
+      defaultValue: streamConfig.udp_responses,
+      span: 2,
       category: ExFormItemCategory.NUMBER,
     },
     {
@@ -597,6 +625,10 @@ export default function Streams() {
           fields={[
             { label: streamI18n("addr"), value: streamConfig.addr, mono: true },
             {
+              label: streamI18n("protocol"),
+              value: (streamConfig.protocol || "tcp").toUpperCase(),
+            },
+            {
               label: streamI18n("upstream"),
               value: streamConfig.upstream || undefined,
             },
@@ -670,6 +702,9 @@ export default function Streams() {
           }
           if (data.upstream === "") {
             data.upstream = null;
+          }
+          if (data.protocol === "") {
+            data.protocol = null;
           }
           if (data.send_proxy_protocol === "") {
             data.send_proxy_protocol = null;

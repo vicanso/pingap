@@ -533,9 +533,9 @@ How it works:
 - The cost is one ClientHello parse and two SHA-256 hashes per new TLS
   connection, plus one lookup per request. It is off by default.
 
-## Layer 4 TCP & TLS SNI Passthrough (`[streams.*]`)
+## Layer 4 TCP, UDP & TLS SNI Passthrough (`[streams.*]`)
 
-`StreamServer` and `StreamApp` (`stream.rs`) implement native Layer 4 proxying alongside Pingora's HTTP pipeline without touching L7 request handling:
+`StreamServer`, `StreamApp` (`stream.rs`), and `UdpStreamService` (`udp_stream.rs`) implement native Layer 4 proxying alongside Pingora's HTTP pipeline without touching L7 request handling:
 
 ```toml
 [basic]
@@ -548,6 +548,9 @@ send_proxy_protocol = "v2"
 
 [upstreams.tls_a]
 addrs = ["10.1.0.20:8443"]
+
+[upstreams.dns_backend]
+addrs = ["10.1.0.30:53"]
 
 [streams.pg]
 addr = "0.0.0.0:5432"
@@ -564,12 +567,22 @@ sni_read_timeout = "5s"
 # global_certificates = true   # enable local TLS termination & optional mTLS
 # access_log = "combined"      # configurable stream access log
 # send_proxy_protocol = "v2"   # write outbound PROXY protocol header
+
+[streams.dns_udp]
+addr = "0.0.0.0:53"
+protocol = "udp"
+upstream = "dns_backend"
+udp_responses = 1              # reclaim UDP Session immediately after 1 reply
+idle_timeout = "5s"
+max_connections = 10000
+# send_proxy_protocol = "v2"   # prepend PROXY v2 DGRAM header to forwarded packets
 ```
 
 - **TLS SNI passthrough vs. local TLS termination**: When `sni_routes` is configured without `global_certificates`, Pingap peeks the TLS `ClientHello` up to `sni_read_timeout`, extracts SNI via `pingap_core::ja4::extract_sni` (supporting multi-record ClientHello reassembly), selects an upstream (exact case-insensitive match with trailing dot stripped > longest `*.domain` single-label wildcard > optional `upstream` fallback), and forwards all peeked bytes verbatim. Wildcard rules never match the bare apex domain. Setting `global_certificates = true` switches the listener to terminate TLS locally using [pingap-certificate](../pingap-certificate/README.md) (both OpenSSL and rustls), forwarding plaintext to the selected upstream; it supports `tls_cipher_list`, `tls_ciphersuites`, `tls_min_version`, `tls_max_version` (OpenSSL only; rejected on `tls-rustls`), and mTLS (`tls_client_ca`, `tls_client_auth`, `tls_client_crl`).
 - **Plain TCP & half-close**: When no `sni_routes` are set (or when peeking non-TLS bytes with a fallback `upstream`), traffic streams directly via `tokio::io::copy`-style bidirectional relay with TCP `FIN` half-close propagation and multi-address connect failover.
-- **PROXY protocol**: Inbound `proxy_protocol = true` parses HAProxy v1/v2 only from `basic.trusted_proxies` (including v2 TLVs) before evaluating `allow_ips` / `deny_ips`; outbound `send_proxy_protocol = "v1"` / `"v2"` on the stream (or on the target upstream) writes a fresh header carrying the resolved client address ahead of forwarded stream bytes.
-- **Hot reload boundary**: `upstream`, `sni_routes`, `proxy_protocol`, `send_proxy_protocol`, `connect_timeout`, `idle_timeout`, `sni_read_timeout`, `max_connections`, `allow_ips`, `deny_ips`, `remark`, sink-compatible `access_log` changes, and `tls_client_ca` / `tls_client_auth` / `tls_client_crl` (when `global_certificates = true` remains enabled, including on-disk CA/CRL file changes) update live on `--autoreload` without interrupting established connections; `addr`, `threads`, `reuse_port`, socket tuning, flipping `global_certificates` or changing TLS cipher/version settings (`tls_cipher_list`, `tls_ciphersuites`, `tls_min_version`, `tls_max_version`), and added/removed streams require a restart (`left_for_restart`).
+- **Layer 4 UDP forwarding & `UDP Session` lifecycle**: Setting `protocol = "udp"` starts a bounded, ephemeral `UDP Session` datagram relay keyed by client socket address. `udp_responses` controls early session reclamation: `0` forwards and reclaims immediately (fire-and-forget), `N` reclaims immediately after forwarding `N` backend reply datagrams (e.g. `1` for DNS), and leaving it unset waits for `idle_timeout` (`30s` default); active sessions are bounded by `max_connections` (`65536` default). UDP listeners enable `SO_REUSEPORT` on Unix by default so replacement processes bind the same port during `--autorestart` / `-u` while the old process stops reading new client datagrams and drains in-flight reply tasks. Port uniqueness is tracked by `(protocol, addr)` so TCP/HTTP listeners and UDP streams can share ports such as `:53`. UDP streams do not support `sni_routes`, TLS options, inbound `proxy_protocol`, `send_proxy_protocol = "v1"`, TCP socket options, or `unix:` addresses.
+- **PROXY protocol**: Inbound `proxy_protocol = true` (TCP streams) parses HAProxy v1/v2 only from `basic.trusted_proxies` (including v2 TLVs) before evaluating `allow_ips` / `deny_ips`; outbound `send_proxy_protocol = "v1"` / `"v2"` on TCP streams or `"v2"` on UDP streams (`V2_UDP4 = 0x12` / `V2_UDP6 = 0x22` via `new_udp_proxy_protocol_v2_header`) writes a header carrying the resolved client address ahead of forwarded traffic.
+- **Hot reload boundary**: `upstream`, `sni_routes`, `proxy_protocol`, `send_proxy_protocol`, `connect_timeout`, `idle_timeout`, `sni_read_timeout`, `max_connections`, `udp_responses`, `allow_ips`, `deny_ips`, `remark`, sink-compatible `access_log` changes, and `tls_client_ca` / `tls_client_auth` / `tls_client_crl` (when `global_certificates = true` remains enabled, including on-disk CA/CRL file changes) update live on `--autoreload` without interrupting established connections; `addr`, `protocol`, `threads`, `reuse_port`, socket tuning, flipping `global_certificates` or changing TLS cipher/version settings (`tls_cipher_list`, `tls_ciphersuites`, `tls_min_version`, `tls_max_version`), and added/removed streams require a restart (`left_for_restart`).
 - **Observability**: Supports configurable `access_log` (presets `combined` / `common` / `short` / `tiny` / `json` and tags `{stream}`, `{client_ip}`, `{client_addr}`, `{sni}`, `{upstream}`, `{backend}`, `{bytes_rx}`, `{bytes_tx}`, `{duration_ms}`, `{latency}`, `{result}`, `{tls_*}`, `{pp_*}`; see [pingap-logger](../pingap-logger/README.md#layer-4-stream-access-logging)), emits structured `tracing` events on target `pingap::stream_access`, and exports `pingap_stream_active_connections`, `pingap_stream_connections_total`, and `pingap_stream_bytes_total` Prometheus metrics.
 
 ## Per-request context

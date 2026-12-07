@@ -298,6 +298,7 @@ export interface Storage {
 
 export interface Stream {
   addr: string;
+  protocol?: string;
   upstream?: string;
   sni_routes?: Record<string, string>;
   proxy_protocol?: boolean;
@@ -315,6 +316,7 @@ export interface Stream {
   idle_timeout?: string;
   sni_read_timeout?: string;
   max_connections?: number;
+  udp_responses?: number;
   allow_ips?: string[];
   deny_ips?: string[];
   threads?: number;

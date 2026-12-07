@@ -77,7 +77,7 @@ use tracing::{debug, info, warn};
 static STREAM_ACCESS_TARGET: &str = "pingap::stream_access";
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_SNI_READ_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_CONNECT_ATTEMPTS: usize = 3;
+pub(crate) const MAX_CONNECT_ATTEMPTS: usize = 3;
 const MAX_PEEK_BYTES: usize = MAX_CLIENT_HELLO_SIZE + 2048;
 const RELAY_BUF_SIZE: usize = 16 * 1024;
 
@@ -87,6 +87,8 @@ type WildcardSniRoutes = Vec<(String, String)>;
 #[derive(Debug, Clone)]
 pub struct StreamRuntime {
     pub name: String,
+    pub is_udp: bool,
+    pub udp_responses: Option<u32>,
     pub default_upstream: Option<String>,
     sni_exact: AHashMap<String, String>,
     /// `(suffix_without_wildcard_dot, upstream)`, sorted descending by suffix
@@ -190,6 +192,8 @@ impl StreamRuntime {
             parse_stream_access_logger(name, conf.access_log.as_ref())?;
         Ok(Self {
             name: name.to_string(),
+            is_udp: conf.is_udp(),
+            udp_responses: conf.udp_responses,
             default_upstream: conf
                 .upstream
                 .as_deref()
@@ -278,7 +282,7 @@ pub trait StreamProvider: Send + Sync {
 
 /// Decrements `counter` automatically on drop so every early exit releases its
 /// slot cleanly. `counter` is `None` when `max_connections` is unlimited.
-struct ActiveConnectionGuard {
+pub(crate) struct ActiveConnectionGuard {
     counter: Option<Arc<AtomicUsize>>,
 }
 
@@ -290,7 +294,7 @@ impl Drop for ActiveConnectionGuard {
     }
 }
 
-fn try_acquire_connection(
+pub(crate) fn try_acquire_connection(
     counter: &Arc<AtomicUsize>,
     max: Option<usize>,
 ) -> Option<ActiveConnectionGuard> {
@@ -320,12 +324,16 @@ fn try_acquire_connection(
 
 /// Ensures `upstream.completed()` runs once when a dial attempt incremented
 /// `Upstream::processing`.
-struct UpstreamProcessingGuard {
-    upstream: Option<Arc<Upstream>>,
+pub(crate) struct UpstreamProcessingGuard {
+    pub(crate) upstream: Option<Arc<Upstream>>,
 }
 
 impl UpstreamProcessingGuard {
-    fn arm(&mut self, upstream: Arc<Upstream>) {
+    pub(crate) fn new() -> Self {
+        Self { upstream: None }
+    }
+
+    pub(crate) fn arm(&mut self, upstream: Arc<Upstream>) {
         if self.upstream.is_none() {
             self.upstream = Some(upstream);
         }
@@ -566,7 +574,7 @@ async fn dial_upstream(
     let client_ip = client_addr.map(|addr| AddrStr::from(addr.ip()));
     let attempts = upstream.backend_count().clamp(1, MAX_CONNECT_ATTEMPTS);
     let mut failed = Vec::with_capacity(attempts);
-    let mut processing = UpstreamProcessingGuard { upstream: None };
+    let mut processing = UpstreamProcessingGuard::new();
 
     for attempt in 0..attempts {
         if *shutdown.borrow() {
@@ -793,21 +801,21 @@ where
     classify_relay_result(tokio::try_join!(c2u, u2c).map(|_| ()))
 }
 
-struct StreamSessionLog<'a> {
-    stream: &'a str,
-    started: Instant,
-    client_addr: Option<SocketAddr>,
-    sni: Option<&'a str>,
-    upstream: &'a str,
-    backend: &'a str,
-    connect_time_ms: Option<u64>,
-    tx_bytes: u64,
-    rx_bytes: u64,
-    result: &'a str,
-    tls_version: Option<&'a str>,
-    tls_cipher: Option<&'a str>,
-    tls_client_cert: Option<&'a TlsClientCert>,
-    proxy_protocol_tlvs: Option<&'a ProxyProtocolTlvs>,
+pub(crate) struct StreamSessionLog<'a> {
+    pub stream: &'a str,
+    pub started: Instant,
+    pub client_addr: Option<SocketAddr>,
+    pub sni: Option<&'a str>,
+    pub upstream: &'a str,
+    pub backend: &'a str,
+    pub connect_time_ms: Option<u64>,
+    pub tx_bytes: u64,
+    pub rx_bytes: u64,
+    pub result: &'a str,
+    pub tls_version: Option<&'a str>,
+    pub tls_cipher: Option<&'a str>,
+    pub tls_client_cert: Option<&'a TlsClientCert>,
+    pub proxy_protocol_tlvs: Option<&'a ProxyProtocolTlvs>,
 }
 
 fn write_stream_access_log(
@@ -841,6 +849,9 @@ fn is_stream_error_result(result: &str) -> bool {
             | "no_route"
             | "relay_error"
             | "proxy_protocol_error"
+            | "proxy_protocol_unsupported"
+            | "datagram_too_large"
+            | "upstream_error"
             | "sni_timeout"
             | "max_connections"
     )
@@ -885,7 +896,7 @@ fn record_stream_error_recent_event(entry: &StreamSessionLog<'_>) {
     });
 }
 
-fn finish_stream_session(
+pub(crate) fn finish_stream_session(
     runtime: Option<&StreamRuntime>,
     logger_tx: Option<&Sender<BytesMut>>,
     startup_sink_key: Option<&str>,
@@ -1611,11 +1622,24 @@ impl StreamServer {
 
     /// Validates listener configuration without binding or starting sockets.
     pub fn check(self) -> Result<()> {
+        if self.conf.is_udp() {
+            return crate::udp_stream::check_udp_stream(&self.name, &self.conf);
+        }
         self.build_internal(false).map(|_| ())
     }
 
     /// Builds the Pingora listening [`Service`] ready to register on the server.
     pub fn build_service(self) -> Result<Box<dyn ServiceWithDependents>> {
+        if self.conf.is_udp() {
+            return crate::udp_stream::build_udp_stream_service(
+                self.name,
+                self.conf,
+                self.app.stream_provider,
+                self.app.upstream_provider,
+                self.app.access_logger,
+                self.app.startup_sink_key,
+            );
+        }
         self.build_internal(true)
             .map(|service| Box::new(service) as Box<dyn ServiceWithDependents>)
     }

@@ -223,6 +223,49 @@ register_plugin!("my_plugin", MyPlugin);
 //     my_plugin::register(factory);
 ```
 
+### Compile-time custom plugin binaries (`pingap` crate library API)
+
+External Rust crates can depend on `pingap` as a library (`src/lib.rs`), implement `pingap::Plugin`, register custom categories via `pingap::register_plugin(...)`, and start the full Pingap proxy via `pingap::run()` (or `pingap::run_with_args(...)`) without copying `src/main.rs`:
+
+```rust
+use pingap::{async_trait, Ctx, Plugin, PluginConf, PluginStep, RequestPluginResult, Session};
+use std::borrow::Cow;
+use std::sync::Arc;
+
+struct MyCustomPlugin {
+    hash_key: String,
+}
+
+#[async_trait]
+impl Plugin for MyCustomPlugin {
+    fn config_key(&self) -> Cow<'_, str> {
+        Cow::Borrowed(&self.hash_key)
+    }
+
+    async fn handle_request(
+        &self,
+        _step: PluginStep,
+        _session: &mut Session,
+        _ctx: &mut Ctx,
+    ) -> pingora::Result<RequestPluginResult> {
+        Ok(RequestPluginResult::Continue)
+    }
+}
+
+fn main() {
+    pingap::register_plugin("my_custom", |conf: &PluginConf| {
+        Ok(Arc::new(MyCustomPlugin {
+            hash_key: pingap::get_hash_key(conf),
+        }))
+    })
+    .expect("register custom plugin");
+    if let Err(err) = pingap::run() {
+        eprintln!("{err}");
+        std::process::exit(1);
+    }
+}
+```
+
 ## Features
 
 - `geo` — enables the `geo_restriction` plugin (embedded Tor GeoIP database, and the reader for MaxMind DB files).

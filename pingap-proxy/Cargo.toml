@@ -36,6 +36,7 @@ pingora = { workspace = true }
 scopeguard = { workspace = true }
 smallvec = { workspace = true }
 snafu = { workspace = true }
+socket2 = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "net", "sync", "time"] }
 tracing = { workspace = true }
 

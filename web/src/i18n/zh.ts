@@ -737,7 +737,7 @@ export default {
   stream: {
     title: "四层代理 (Stream)",
     description:
-      "配置原生四层 TCP、基于 ClientHello SNI 的 TLS 透传与本地 TLS 终结监听器",
+      "配置原生四层 TCP、UDP、基于 ClientHello SNI 的 TLS 透传与本地 TLS 终结监听器",
     add: "新增四层代理",
     summary_one: "已配置 {{count}} 个四层代理",
     summary_other: "已配置 {{count}} 个四层代理",
@@ -754,7 +754,10 @@ export default {
     addr: "监听地址",
     addrPlaceholder: "输入监听地址，多个以`,`分隔，或 unix:/绝对路径",
     addrTips:
-      "例如 0.0.0.0:9443, [::]:9443, unix:/var/run/stream.sock —— 不能与 L7 Server 端口冲突。",
+      "例如 0.0.0.0:9443, [::]:9443, unix:/var/run/stream.sock（仅 TCP）—— TCP 与 UDP 可共享同一端口。",
+    protocol: "传输协议",
+    protocolTips:
+      "留空默认为 TCP；UDP 默认开启 SO_REUSEPORT，不支持 TLS、SNI 路由、入站 PROXY protocol 与 unix 套接字。",
     upstream: "默认上游",
     upstreamPlaceholder: "选择默认/兜底上游服务（可选）",
     upstreamTips:
@@ -808,6 +811,10 @@ export default {
       "仅在配置了 SNI 路由时生效；超时且无数据的空连接将关闭，非 TLS 明文数据会无损回退到默认上游。",
     maxConnections: "最大并发连接数",
     maxConnectionsPlaceholder: "单监听器并发连接上限（留空不限制）",
+    udpResponses: "UDP 预期回包数",
+    udpResponsesPlaceholder: "每个 UDP 会话等待的后端回包数（仅 UDP）",
+    udpResponsesTips:
+      "仅 UDP 生效：0 表示发后即忘、N 表示收到 N 个后端回包后立即回收会话，留空则等待 idle_timeout。",
     allowIps: "允许 IP / CIDR",
     allowIpsPlaceholder: "输入允许访问的 IP 或 CIDR(如 10.0.0.0/8)",
     denyIps: "拒绝 IP / CIDR",

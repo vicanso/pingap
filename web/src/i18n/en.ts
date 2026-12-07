@@ -781,7 +781,7 @@ export default {
   stream: {
     title: "L4 Stream",
     description:
-      "Configure native L4 TCP, TLS SNI passthrough, and local TLS termination stream listeners",
+      "Configure native L4 TCP, UDP, TLS SNI passthrough, and local TLS termination stream listeners",
     add: "New Stream",
     summary_one: "{{count}} stream configured",
     summary_other: "{{count}} streams configured",
@@ -799,7 +799,10 @@ export default {
     addrPlaceholder:
       "Input listen addresses, separated by comma, or unix:/absolute/path",
     addrTips:
-      "e.g. 0.0.0.0:9443, [::]:9443, unix:/var/run/stream.sock — must not collide with L7 server ports.",
+      "e.g. 0.0.0.0:9443, [::]:9443, unix:/var/run/stream.sock (TCP) — TCP and UDP can share the same port.",
+    protocol: "Protocol",
+    protocolTips:
+      "Defaults to TCP when unset. UDP uses SO_REUSEPORT by default and does not support TLS, SNI routing, inbound PROXY protocol, or unix sockets.",
     upstream: "Default Upstream",
     upstreamPlaceholder: "Select default / fallback upstream (optional)",
     upstreamTips:
@@ -859,6 +862,10 @@ export default {
     maxConnections: "Max Connections",
     maxConnectionsPlaceholder:
       "Max concurrent connections (unlimited when unset)",
+    udpResponses: "UDP Responses",
+    udpResponsesPlaceholder: "Expected backend reply datagrams (UDP only)",
+    udpResponsesTips:
+      "UDP only: 0 = fire-and-forget, N = reclaim session immediately after N replies, unset = keep until idle_timeout.",
     allowIps: "Allow IP / CIDR",
     allowIpsPlaceholder: "Input allowed IP or CIDR(e.g. 10.0.0.0/8)",
     denyIps: "Deny IP / CIDR",

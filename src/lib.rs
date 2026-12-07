@@ -1,0 +1,137 @@
+// Copyright 2024-2026 Tree xie.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Pingap reverse proxy library entry point (`#79`).
+//!
+//! Downstream Rust binaries can register compile-time custom [`Plugin`]
+//! implementations before invoking [`run`] or [`run_with_args`] so custom
+//! plugins and built-in plugins run inside a single compiled binary:
+//!
+//! ```rust,no_run
+//! use pingap::{
+//!     async_trait, Ctx, HttpResponse, Plugin, PluginConf, PluginError,
+//!     PluginStep, RequestPluginResult, Session,
+//! };
+//! use std::borrow::Cow;
+//! use std::sync::Arc;
+//!
+//! struct CustomPlugin {
+//!     hash_key: String,
+//! }
+//!
+//! #[async_trait]
+//! impl Plugin for CustomPlugin {
+//!     fn config_key(&self) -> Cow<'_, str> {
+//!         Cow::Borrowed(&self.hash_key)
+//!     }
+//!
+//!     async fn handle_request(
+//!         &self,
+//!         _step: PluginStep,
+//!         _session: &mut Session,
+//!         _ctx: &mut Ctx,
+//!     ) -> pingora::Result<RequestPluginResult> {
+//!         Ok(RequestPluginResult::Continue)
+//!     }
+//! }
+//!
+//! fn main() {
+//!     pingap::register_plugin("custom_example", |conf: &PluginConf| {
+//!         Ok(Arc::new(CustomPlugin {
+//!             hash_key: pingap::get_hash_key(conf),
+//!         }))
+//!     })
+//!     .expect("register custom plugin");
+//!     if let Err(err) = pingap::run() {
+//!         eprintln!("{err}");
+//!         std::process::exit(1);
+//!     }
+//! }
+//! ```
+
+#[cfg(all(feature = "openssl", feature = "tls-rustls"))]
+compile_error!(
+    "the `openssl` and `tls-rustls` features are mutually exclusive; build rustls with `--no-default-features --features tls-rustls[,full]`"
+);
+#[cfg(not(any(feature = "openssl", feature = "tls-rustls")))]
+compile_error!(
+    "pingap needs a TLS backend: enable `openssl` (default) or build with `--no-default-features --features tls-rustls`"
+);
+
+use std::ffi::OsString;
+use std::sync::Arc;
+
+pub use async_trait::async_trait;
+pub use pingap_config::PluginConf;
+pub use pingap_core::{
+    Ctx, HttpResponse, Plugin, PluginStep, RequestPluginResult,
+    ResponsePluginResult,
+};
+pub use pingap_plugin::{
+    Error as PluginError, PluginFactory, get_bool_conf, get_hash_key,
+    get_int_conf, get_step_conf, get_str_conf, get_str_slice_conf,
+};
+pub use pingora::proxy::Session;
+
+mod app;
+mod certificates;
+mod config_manager;
+mod locations;
+mod plugin;
+mod process;
+mod quick_start;
+mod server_locations;
+mod streams;
+mod upstreams;
+mod validate;
+mod webhook;
+
+pub(crate) use app::git_hash;
+
+/// Returns the global plugin factory initialized with built-in and binary
+/// plugins.
+pub fn plugin_factory() -> &'static PluginFactory {
+    plugin::plugin_factory()
+}
+
+/// Registers a custom [`Plugin`] builder under `category` on Pingap's global
+/// [`PluginFactory`].
+///
+/// Register custom plugins before calling [`run`] or [`run_with_args`]. Fails
+/// if `category` is empty or already registered.
+pub fn register_plugin<F>(category: &str, creator: F) -> Result<(), PluginError>
+where
+    F: Fn(&PluginConf) -> Result<Arc<dyn Plugin>, PluginError>
+        + Send
+        + Sync
+        + 'static,
+{
+    plugin_factory().register(category, creator)
+}
+
+/// Runs Pingap reading CLI flags and `PINGAP_*` environment variables from the
+/// current process.
+pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+    app::run()
+}
+
+/// Runs Pingap with explicit CLI arguments (overlaid with `PINGAP_*` environment
+/// variables).
+pub fn run_with_args<I, T>(args: I) -> Result<(), Box<dyn std::error::Error>>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString>,
+{
+    app::run_with_args(args)
+}
