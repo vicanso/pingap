@@ -228,7 +228,10 @@ register_plugin!("my_plugin", MyPlugin);
 External Rust crates can depend on `pingap` as a library (`src/lib.rs`), implement `pingap::Plugin`, register custom categories via `pingap::register_plugin(...)`, and start the full Pingap proxy via `pingap::run()` (or `pingap::run_with_args(...)`) without copying `src/main.rs`:
 
 ```rust
-use pingap::{async_trait, Ctx, Plugin, PluginConf, PluginStep, RequestPluginResult, Session};
+use pingap::{
+    async_trait, Ctx, PingoraResult, Plugin, PluginConf, PluginStep,
+    RequestPluginResult, Session,
+};
 use std::borrow::Cow;
 use std::sync::Arc;
 
@@ -247,7 +250,7 @@ impl Plugin for MyCustomPlugin {
         _step: PluginStep,
         _session: &mut Session,
         _ctx: &mut Ctx,
-    ) -> pingora::Result<RequestPluginResult> {
+    ) -> PingoraResult<RequestPluginResult> {
         Ok(RequestPluginResult::Continue)
     }
 }
@@ -265,6 +268,12 @@ fn main() {
     }
 }
 ```
+
+Runtime notes when embedding `pingap`:
+- If you depend on `pingap` via `git` or local path rather than crates.io, run `make build-web` in the repository first so `dist/` exists for the admin UI assets.
+- `pingap::run_with_args` expects `argv[0]` (the program name) as its first element, e.g. `pingap::run_with_args(["my-gw", "-c", "/etc/gw.toml"])`; invalid CLI arguments return `Err`, while `--help`/`--version` print usage/version and return `Ok(())`.
+- Serving branches (`pingap::run()` / `run_with_args` running the proxy) call `std::process::exit(0)` on shutdown after flushing telemetry/webhooks.
+- `pingap` re-exports common plugin types (`Bytes`, `http`, `RequestHeader`, `ResponseHeader`, `ResponseBodyPluginResult`, `BError`, `PingoraError`, `PingoraResult`, and `pingora`), and tolerates a preinstalled global `tracing` subscriber (logging a warning and bridging `log` records where possible).
 
 ## Features
 

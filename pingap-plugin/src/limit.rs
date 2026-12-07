@@ -412,6 +412,14 @@ pub(crate) fn unread_keys(value: &PluginConf) -> Vec<String> {
             "sync_interval is only read when cluster_sync = true".to_string(),
         );
     }
+    let is_inflight = get_str_conf(value, "type") == "inflight";
+    if !is_inflight && get_str_conf(value, "mode") == "exact" {
+        crate::check_cluster_sync_interval_unread(
+            value,
+            Duration::from_secs(10),
+            &mut found,
+        );
+    }
     if value.contains_key("weight") {
         found.push(
             "weight is no longer used: max is the number of requests in any one interval"
@@ -1949,5 +1957,16 @@ interval = "1s"
         let deltas = rate.drain_local_deltas();
         assert_eq!(1, deltas.len());
         assert_eq!(1, deltas[0].delta);
+
+        let too_slow_sync = toml::from_str::<PluginConf>(
+            "mode = \"exact\"\ncluster_sync = true\ninterval = \"1s\"\nmax = 10",
+        )
+        .unwrap();
+        assert_eq!(
+            vec![
+                "sync_interval should be shorter than interval when cluster_sync = true, or most remote deltas expire before arriving".to_string()
+            ],
+            super::unread_keys(&too_slow_sync)
+        );
     }
 }

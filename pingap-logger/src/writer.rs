@@ -488,11 +488,18 @@ pub fn logger_try_init(
     };
     let subscriber: Box<dyn Subscriber + Send + Sync> =
         Box::new(registry.with(fmt_layer));
-    tracing::subscriber::set_global_default(subscriber).map_err(|e| {
-        Error::Invalid {
-            message: e.to_string(),
-        }
-    })?;
+    if let Err(e) = tracing::subscriber::set_global_default(subscriber) {
+        // Host binaries embedding `pingap` as a library or sequential
+        // `run_with_args` calls in the same process may already have installed
+        // a global dispatcher; keep running with the active subscriber.
+        let _ = LogTracer::init();
+        warn!(
+            target: LOG_TARGET,
+            error = %e,
+            "global tracing subscriber is already set, keeping existing subscriber"
+        );
+        return Ok((reload_handle, log_path));
+    }
 
     // Pingora and a few other dependencies emit through the `log` crate, not
     // `tracing`. Without this bridge nothing installs a `log::Log`

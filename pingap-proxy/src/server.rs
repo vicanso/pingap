@@ -2492,6 +2492,17 @@ impl Server {
         if ctx.conn.tls_version.is_none() {
             return Ok(());
         }
+        if session
+            .digest()
+            .and_then(|d| d.ssl_digest.as_ref())
+            .and_then(|s| s.extension.get::<pingap_core::TlsHandshakeInfo>())
+            .is_some_and(|h| h.acme_alpn)
+        {
+            return Err(new_internal_error(
+                421,
+                "acme-tls/1 handshake cannot serve application traffic",
+            ));
+        }
         let listener_policy = self.listener_client_auth.load();
         if ctx.conn.tls_client_auth_policy_id == 0
             && listener_policy.policy_id() == 0

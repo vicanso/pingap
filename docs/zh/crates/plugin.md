@@ -36,7 +36,10 @@ plugins = ["pingPath"]
 外部 Rust 二进制工程可将根 crate `pingap` 作为库依赖引入，利用 `src/lib.rs` 暴露的稳定入口实现 `pingap::Plugin` 并与内置插件一起编译进单一二进制，无需复制启动与重载逻辑：
 
 ```rust
-use pingap::{async_trait, Ctx, Plugin, PluginConf, PluginStep, RequestPluginResult, Session};
+use pingap::{
+    async_trait, Ctx, PingoraResult, Plugin, PluginConf, PluginStep,
+    RequestPluginResult, Session,
+};
 use std::borrow::Cow;
 use std::sync::Arc;
 
@@ -55,7 +58,7 @@ impl Plugin for MyCustomPlugin {
         _step: PluginStep,
         _session: &mut Session,
         _ctx: &mut Ctx,
-    ) -> pingora::Result<RequestPluginResult> {
+    ) -> PingoraResult<RequestPluginResult> {
         Ok(RequestPluginResult::Continue)
     }
 }
@@ -73,6 +76,12 @@ fn main() {
     }
 }
 ```
+
+嵌入 `pingap` 时的注意事项：
+- 若通过 `git` 或本地路径依赖 `pingap`（非 crates.io 发布包），请先在仓库目录执行 `make build-web` 生成 `dist/` 管理界面静态资源。
+- `pingap::run_with_args` 的首个元素按 `argv[0]`（程序名）约定解析，例如 `pingap::run_with_args(["my-gw", "-c", "/etc/gw.toml"])`；非法 CLI 参数会返回 `Err`，而 `--help`/`--version` 在打印信息后返回 `Ok(())`。
+- 进入服务运行分支并优雅退出（刷新遥测/Webhook）后，函数会直接调用 `std::process::exit(0)`，其后的主函数收尾代码不会继续执行。
+- 根 crate 已重导出编写自定义插件所需的常用类型（`Bytes`、`http`、`RequestHeader`、`ResponseHeader`、`ResponseBodyPluginResult`、`BError`、`PingoraError`、`PingoraResult`、`pingora`），且当宿主二进制已提前注册全局 `tracing` subscriber 时兼容跳过全局初始化而不会报错退出。
 
 ## Features
 

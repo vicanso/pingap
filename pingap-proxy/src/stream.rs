@@ -997,6 +997,7 @@ pub struct StreamApp {
     active_connections: Arc<AtomicUsize>,
     is_trusted_proxy: fn(IpAddr) -> bool,
     terminated_tls: bool,
+    tls_client_auth: Option<(Arc<dyn CertificateProvider>, ListenerClientAuth)>,
     proxy_protocol_tlvs: Option<Arc<ProxyProtocolTlvStore>>,
     access_logger: Option<Sender<BytesMut>>,
     startup_sink_key: Option<String>,
@@ -1046,6 +1047,7 @@ impl StreamApp {
             active_connections: Arc::new(AtomicUsize::new(0)),
             is_trusted_proxy,
             terminated_tls: false,
+            tls_client_auth: None,
             proxy_protocol_tlvs: None,
             access_logger: None,
             startup_sink_key: None,
@@ -1055,6 +1057,18 @@ impl StreamApp {
     #[must_use]
     pub(crate) fn with_terminated_tls(mut self, enabled: bool) -> Self {
         self.terminated_tls = enabled;
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn with_tls_client_auth(
+        mut self,
+        tls_client_auth: Option<(
+            Arc<dyn CertificateProvider>,
+            ListenerClientAuth,
+        )>,
+    ) -> Self {
+        self.tls_client_auth = tls_client_auth;
         self
     }
 
@@ -1094,6 +1108,8 @@ impl StreamApp {
             if let Some(info) = ssl.extension.get::<TlsHandshakeInfo>() {
                 state.sni = info.server_name.as_deref().map(str::to_string);
                 state.tls_client_cert = info.client_cert.clone();
+                state.tls_client_auth_policy_id = info.client_auth_policy_id;
+                state.acme_alpn = info.acme_alpn;
             }
         }
         if state.sni.is_none() {
@@ -1218,6 +1234,9 @@ impl StreamApp {
     ) -> &'static str {
         if self.terminated_tls {
             self.populate_terminated_tls_state(&*stream, state);
+            if let Err(reason) = self.check_terminated_tls_access(state) {
+                return reason;
+            }
             if let Some(peer) = *client_addr
                 && !runtime.is_ip_allowed(peer.ip())
             {
@@ -1365,7 +1384,41 @@ struct StreamRunState {
     tls_version: Option<String>,
     tls_cipher: Option<String>,
     tls_client_cert: Option<Arc<TlsClientCert>>,
+    tls_client_auth_policy_id: u128,
+    acme_alpn: bool,
     pp_tlvs: Option<Arc<ProxyProtocolTlvs>>,
+}
+
+impl StreamApp {
+    fn check_terminated_tls_access(
+        &self,
+        state: &StreamRunState,
+    ) -> std::result::Result<(), &'static str> {
+        if state.acme_alpn {
+            return Err("acme_challenge");
+        }
+        let Some((provider, listener_auth)) = &self.tls_client_auth else {
+            return Ok(());
+        };
+        let listener_policy = listener_auth.load();
+        if state.tls_client_auth_policy_id == 0
+            && listener_policy.policy_id() == 0
+            && !provider.has_client_auth_overrides()
+        {
+            return Ok(());
+        }
+        let expected = pingap_certificate::resolve_host_client_auth(
+            provider.as_ref(),
+            &listener_policy,
+            state.sni.as_deref(),
+        );
+        if expected.policy_id() != state.tls_client_auth_policy_id
+            || (expected.is_require() && state.tls_client_cert.is_none())
+        {
+            return Err("client_auth_rejected");
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -1705,8 +1758,16 @@ impl StreamServer {
         let stream_provider_for_acl = self.app.stream_provider.clone();
         let tlvs_for_pre_tls = self.app.proxy_protocol_tlvs.clone();
         let name_for_acl = self.name.clone();
+        let app = if let Some(auth) = &listener_auth {
+            self.app.with_tls_client_auth(Some((
+                self.certificate_provider.clone(),
+                auth.clone(),
+            )))
+        } else {
+            self.app
+        };
         let mut service =
-            Service::new(format!("Pingap Stream {}", self.name), self.app);
+            Service::new(format!("Pingap Stream {}", self.name), app);
         service.threads = threads;
         if terminated_tls {
             let ip_checker: IpAllowCheck = Arc::new(move |ip| {
@@ -3366,5 +3427,89 @@ mod tests {
         assert_eq!(Some("192.0.2.55"), recorded.client_ip.as_deref());
         assert!(recorded.message.contains("connect_failed"));
         assert!(recorded.message.contains("10.0.0.9:5432"));
+    }
+
+    #[test]
+    fn test_check_terminated_tls_access_enforces_acme_and_client_auth() {
+        use pingap_certificate::rcgen;
+
+        struct EmptyCerts;
+        impl CertificateProvider for EmptyCerts {
+            fn get(
+                &self,
+                _sni: &str,
+            ) -> Option<Arc<pingap_certificate::TlsCertificate>> {
+                None
+            }
+            fn list(&self) -> Arc<pingap_certificate::DynamicCertificates> {
+                Arc::new(AHashMap::new())
+            }
+            fn store(&self, _data: pingap_certificate::DynamicCertificates) {}
+        }
+
+        let mut ca_params =
+            rcgen::CertificateParams::new(vec!["ca.test".to_string()]).unwrap();
+        ca_params.is_ca =
+            rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let ca_pem = ca_params.self_signed(&ca_key).unwrap().pem();
+
+        let provider: Arc<dyn CertificateProvider> = Arc::new(EmptyCerts);
+        let policy = ClientAuthPolicy::from_listener(
+            "tls-stream",
+            Some(&ca_pem),
+            false,
+            None,
+        )
+        .unwrap();
+        let pid = policy.policy_id();
+        let auth = ListenerClientAuth::new(policy);
+        let app = StreamApp::new(
+            "tls-stream".to_string(),
+            Arc::new(StaticStreams(RwLock::new(AHashMap::new()))),
+            Arc::new(StaticUpstreams(AHashMap::new())),
+        )
+        .with_terminated_tls(true)
+        .with_tls_client_auth(Some((provider, auth)));
+
+        let acme_state = StreamRunState {
+            acme_alpn: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            Err("acme_challenge"),
+            app.check_terminated_tls_access(&acme_state)
+        );
+
+        let missing_cert = StreamRunState {
+            tls_client_auth_policy_id: pid,
+            tls_client_cert: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            Err("client_auth_rejected"),
+            app.check_terminated_tls_access(&missing_cert)
+        );
+
+        let wrong_policy = StreamRunState {
+            tls_client_auth_policy_id: 0,
+            tls_client_cert: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            Err("client_auth_rejected"),
+            app.check_terminated_tls_access(&wrong_policy)
+        );
+
+        let valid = StreamRunState {
+            tls_client_auth_policy_id: pid,
+            tls_client_cert: Some(Arc::new(TlsClientCert {
+                subject: "CN=ok".to_string(),
+                serial: "01".to_string(),
+                fingerprint: "ab".to_string(),
+            })),
+            ..Default::default()
+        };
+        assert_eq!(Ok(()), app.check_terminated_tls_access(&valid));
     }
 }

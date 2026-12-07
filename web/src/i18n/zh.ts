@@ -812,9 +812,9 @@ export default {
     maxConnections: "最大并发连接数",
     maxConnectionsPlaceholder: "单监听器并发连接上限（留空不限制）",
     udpResponses: "UDP 预期回包数",
-    udpResponsesPlaceholder: "每个 UDP 会话等待的后端回包数（仅 UDP）",
+    udpResponsesPlaceholder: "每次客户端请求的预期后端回包数（仅 UDP）",
     udpResponsesTips:
-      "仅 UDP 生效：0 表示发后即忘、N 表示收到 N 个后端回包后立即回收会话，留空则等待 idle_timeout。",
+      "仅 UDP 生效：0 表示发后即忘、N 表示在累计回包数达到 N × 客户端请求数时提前回收会话，留空则等待 idle_timeout。",
     allowIps: "允许 IP / CIDR",
     allowIpsPlaceholder: "输入允许访问的 IP 或 CIDR(如 10.0.0.0/8)",
     denyIps: "拒绝 IP / CIDR",

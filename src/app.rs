@@ -28,7 +28,7 @@ use crate::server_locations::try_init_server_locations;
 use crate::streams::new_stream_provider;
 use crate::streams::try_init_streams;
 use crate::upstreams::new_upstream_provider;
-use crate::upstreams::try_init_upstreams;
+use crate::upstreams::{effective_upstreams_for_config, try_init_upstreams};
 use crate::{plugin, process, quick_start, streams, validate, webhook};
 use bytes::BytesMut;
 use clap::Parser;
@@ -862,19 +862,55 @@ fn run_admin_node(args: Args) -> Result<(), Box<dyn Error>> {
     std::process::exit(0);
 }
 
-fn parse_arguments_from<I, T>(input: I) -> Args
+fn apply_env_overlays<F>(args: &mut Args, get_from_env: &F)
+where
+    F: Fn(&str) -> String,
+{
+    if !args.daemon && !get_from_env("daemon").is_empty() {
+        args.daemon = true;
+    }
+    if !args.upgrade && !get_from_env("upgrade").is_empty() {
+        args.upgrade = true;
+    }
+    if args.log.is_none() {
+        let log = get_from_env("log");
+        if !log.is_empty() {
+            args.log = Some(log);
+        }
+    }
+    let mut addr = get_from_env("admin_addr");
+    if args.admin.is_none() && !addr.is_empty() {
+        let user = get_from_env("admin_user");
+        let password = get_from_env("admin_password");
+        if !user.is_empty() && !password.is_empty() {
+            addr = plugin::admin_addr_with_credentials(&addr, &user, &password);
+        }
+        args.admin = Some(addr);
+        args.admin_from_env = true;
+    }
+    if !args.cp && !get_from_env("cp").is_empty() {
+        args.cp = true;
+    }
+    if !args.autorestart && !get_from_env("autorestart").is_empty() {
+        args.autorestart = true;
+    }
+    if !args.autoreload && !get_from_env("autoreload").is_empty() {
+        args.autoreload = true;
+    }
+    if !args.strict && !get_from_env("strict").is_empty() {
+        args.strict = true;
+    }
+}
+
+fn try_parse_arguments_from_with_env<I, T, F>(
+    input: I,
+    get_from_env: F,
+) -> Result<Option<Args>, clap::Error>
 where
     I: IntoIterator<Item = T>,
     T: Into<OsString>,
+    F: Fn(&str) -> String,
 {
-    let get_from_env = |key: &str| -> String {
-        let k = format!("PINGAP_{key}").to_uppercase();
-        if let Ok(value) = std::env::var(k) {
-            value
-        } else {
-            "".to_string()
-        }
-    };
     let mut arr = vec![];
     let mut exist_config_argument = false;
     for arg in input.into_iter().map(Into::into) {
@@ -901,58 +937,39 @@ where
     }
 
     if arr.contains(&OsString::from_str("--template").unwrap_or_default()) {
-        return Args {
+        return Ok(Some(Args {
             template: true,
             ..Default::default()
-        };
+        }));
     }
-    let mut args = Args::parse_from(arr);
+    let mut args = match Args::try_parse_from(arr) {
+        Ok(args) => args,
+        Err(err)
+            if matches!(
+                err.kind(),
+                clap::error::ErrorKind::DisplayHelp
+                    | clap::error::ErrorKind::DisplayVersion
+            ) =>
+        {
+            let _ = err.print();
+            return Ok(None);
+        },
+        Err(err) => return Err(err),
+    };
     args.conf_from_env = conf_from_env;
+    apply_env_overlays(&mut args, &get_from_env);
+    Ok(Some(args))
+}
 
-    if !args.daemon && !get_from_env("daemon").is_empty() {
-        args.daemon = true;
-    }
-    if !args.upgrade && !get_from_env("upgrade").is_empty() {
-        args.upgrade = true;
-    }
-    if args.log.is_none() {
-        let log = get_from_env("log");
-        if !log.is_empty() {
-            args.log = Some(log);
-        }
-    }
-    let mut addr = get_from_env("admin_addr");
-    if args.admin.is_none() && !addr.is_empty() {
-        let user = get_from_env("admin_user");
-        let password = get_from_env("admin_password");
-        if !user.is_empty() && !password.is_empty() {
-            addr = plugin::admin_addr_with_credentials(&addr, &user, &password);
-        }
-        args.admin = Some(addr);
-        args.admin_from_env = true;
-    }
-    if !args.cp && !get_from_env("cp").is_empty() {
-        args.cp = true;
-    }
-
-    if args.log.is_none() {
-        let log = get_from_env("log");
-        if !log.is_empty() {
-            args.log = Some(log);
-        }
-    }
-
-    if !args.autorestart && !get_from_env("autorestart").is_empty() {
-        args.autorestart = true;
-    }
-    if !args.autoreload && !get_from_env("autoreload").is_empty() {
-        args.autoreload = true;
-    }
-    if !args.strict && !get_from_env("strict").is_empty() {
-        args.strict = true;
-    }
-
-    args
+fn parse_arguments_from<I, T>(input: I) -> Result<Option<Args>, clap::Error>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString>,
+{
+    try_parse_arguments_from_with_env(input, |key| {
+        let k = format!("PINGAP_{key}").to_uppercase();
+        std::env::var(k).unwrap_or_default()
+    })
 }
 
 fn handle_import_args(args: &Args) -> Result<bool, Box<dyn Error>> {
@@ -1013,7 +1030,10 @@ where
     T: Into<OsString>,
 {
     pingap_util::set_pkg_version(env!("CARGO_PKG_VERSION"));
-    run_with_parsed_args(parse_arguments_from(input))
+    let Some(args) = parse_arguments_from(input)? else {
+        return Ok(());
+    };
+    run_with_parsed_args(args)
 }
 
 fn run_with_parsed_args(args: Args) -> Result<(), Box<dyn Error>> {
@@ -1302,7 +1322,8 @@ fn run_with_parsed_args(args: Args) -> Result<(), Box<dyn Error>> {
         process::set_restart_process_command(cmd);
     }
 
-    try_init_upstreams(&config.upstreams, webhook::get_webhook_sender())?;
+    let effective_upstreams = effective_upstreams_for_config(&config);
+    try_init_upstreams(&effective_upstreams, webhook::get_webhook_sender())?;
     // Wire upstreams into Prometheus scrapes for per-backend gauges.
     #[cfg(feature = "tracing")]
     set_metrics_upstream_provider(new_upstream_provider());
@@ -2087,5 +2108,30 @@ value = 'addrs = ["127.0.0.1:9001"]'
         assert_eq!(false, kdl.contains("addrs \"127"), "{kdl}");
         let hcl = pingap_config::hcl::convert_toml_to_hcl(&text).unwrap();
         assert_eq!(true, hcl.contains("includes"), "{hcl}");
+    }
+
+    #[test]
+    fn test_run_with_args_returns_err_on_invalid_flag_and_ok_on_version() {
+        assert_eq!(
+            true,
+            super::run_with_args(["pingap", "--no-such-flag"]).is_err()
+        );
+        assert_eq!(true, super::run_with_args(["pingap", "--version"]).is_ok());
+    }
+
+    #[test]
+    fn test_parse_arguments_overlays_daemon_and_upgrade_env() {
+        let parsed = try_parse_arguments_from_with_env(
+            ["my-gw", "-c=/tmp/x.toml"],
+            |key| match key {
+                "daemon" | "upgrade" => "1".to_string(),
+                _ => String::new(),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(true, parsed.daemon);
+        assert_eq!(true, parsed.upgrade);
+        assert_eq!(Some("/tmp/x.toml".to_string()), parsed.conf);
     }
 }

@@ -27,7 +27,7 @@ use serde::Serialize;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use tracing::debug;
+use tracing::{debug, warn};
 
 static LOG_TARGET: &str = "main::health";
 
@@ -234,9 +234,11 @@ impl Plugin for Health {
 /// Puts the `health` plugin into the plugin factory: see
 /// [`super::plugin_factory`].
 pub(super) fn register() {
-    get_plugin_factory()
+    if let Err(err) = get_plugin_factory()
         .register("health", |params| Ok(Arc::new(Health::new(params)?)))
-        .expect("plugin category is registered once");
+    {
+        warn!(target: LOG_TARGET, error = %err, "register builtin plugin fail");
+    }
 }
 
 #[cfg(test)]

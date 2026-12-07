@@ -80,9 +80,10 @@ impl OutboundPublishState {
         }
     }
 
-    fn is_cooling_down(&self) -> bool {
-        self.next_attempt_after
-            .is_some_and(|deadline| Instant::now() < deadline)
+    fn remaining_cooldown(&self) -> Option<Duration> {
+        self.next_attempt_after.and_then(|deadline| {
+            deadline.checked_duration_since(Instant::now())
+        })
     }
 
     fn record_success(&mut self) {
@@ -107,15 +108,18 @@ async fn flush_due_quotas(
     origin: &str,
     publish_state: &mut OutboundPublishState,
 ) -> Duration {
+    if let Some(wait) = publish_state.remaining_cooldown() {
+        return wait.min(IDLE_FLUSH_SLEEP);
+    }
     let (events, next_wait) = registry.drain_due(origin, MAX_DELTAS_PER_EVENT);
     let sleep_for = next_wait.unwrap_or(IDLE_FLUSH_SLEEP);
-    if events.is_empty() || publish_state.is_cooling_down() {
+    if events.is_empty() {
         return sleep_for;
     }
 
-    for event in events {
+    for (idx, event) in events.iter().enumerate() {
         let ttl = event_ttl_for(event.interval_ms);
-        let payload = match serde_json::to_string(&event) {
+        let payload = match serde_json::to_string(event) {
             Ok(payload) => payload,
             Err(err) => {
                 warn!(
@@ -132,6 +136,7 @@ async fn flush_due_quotas(
             .await
         {
             publish_state.record_failure();
+            registry.requeue_events(&events[idx..]);
             warn!(
                 target: LOG_TARGET,
                 error = %err,
@@ -139,7 +144,7 @@ async fn flush_due_quotas(
                 backoff_ms = publish_state.backoff_ms,
                 "publish cluster quota delta fail"
             );
-            return sleep_for;
+            return Duration::from_millis(publish_state.backoff_ms);
         }
         publish_state.record_success();
     }
@@ -252,6 +257,14 @@ fn handle_watch_outcome(
 impl BackgroundService for ClusterQuotaService {
     async fn start(&self, mut shutdown: ShutdownWatch) {
         if !self.config_manager.support_events() {
+            let active_buckets = self.registry.active_buckets();
+            if active_buckets > 0 {
+                warn!(
+                    target: LOG_TARGET,
+                    active_buckets,
+                    "cluster_sync is enabled on quota plugins, but the active config backend does not support cluster events; enforcement remains node-local"
+                );
+            }
             return;
         }
         let origin = format!("{}-{}", std::process::id(), nanoid::nanoid!(8));
@@ -260,11 +273,13 @@ impl BackgroundService for ClusterQuotaService {
         let mut backoff_ms = 0_u64;
         let mut watching_since: Option<Instant> = None;
         let mut publish_state = OutboundPublishState::new();
-        let initial_wait = self
-            .registry
-            .drain_due(&origin, MAX_DELTAS_PER_EVENT)
-            .1
-            .unwrap_or(IDLE_FLUSH_SLEEP);
+        let initial_wait = flush_due_quotas(
+            &self.config_manager,
+            &self.registry,
+            &origin,
+            &mut publish_state,
+        )
+        .await;
         let flush_sleep = tokio::time::sleep(initial_wait);
         tokio::pin!(flush_sleep);
         let next = poll_event_batch(&self.config_manager, None, 0);
@@ -345,6 +360,7 @@ mod tests {
         // Self-origin event is ignored cleanly.
         let self_payload = serde_json::to_string(&ClusterQuotaEvent {
             origin: "node-self".to_string(),
+            event_id: 1,
             bucket: "limit:api".to_string(),
             interval_ms: 60_000,
             deltas: deltas.clone(),
@@ -356,6 +372,7 @@ mod tests {
         // Mismatched interval_ms is ignored cleanly.
         let bad_interval = serde_json::to_string(&ClusterQuotaEvent {
             origin: "node-peer".to_string(),
+            event_id: 2,
             bucket: "limit:api".to_string(),
             interval_ms: 10_000,
             deltas: deltas.clone(),
@@ -367,6 +384,7 @@ mod tests {
         // Peer event applies deltas without re-enqueuing outbound local deltas.
         let peer_payload = serde_json::to_string(&ClusterQuotaEvent {
             origin: "node-peer".to_string(),
+            event_id: 3,
             bucket: "limit:api".to_string(),
             interval_ms: 60_000,
             deltas,
@@ -554,5 +572,165 @@ mod tests {
             .await
             .expect("service shutdown timed out")
             .unwrap();
+    }
+
+    #[test]
+    fn test_duplicate_event_delivery_is_applied_once() {
+        let reg = ClusterQuotaRegistry::new();
+        let rate = Arc::new(ExactRate::new_clustered(
+            64,
+            Duration::from_secs(60),
+            "limit:api",
+        ));
+        reg.register("limit:api", Duration::from_secs(1), &rate);
+
+        let peer =
+            ExactRate::new_clustered(64, Duration::from_secs(60), "limit:api");
+        peer.add_tokens("tenant-1", 4);
+        let deltas = peer.drain_local_deltas();
+        let peer_payload = serde_json::to_string(&ClusterQuotaEvent {
+            origin: "node-peer".to_string(),
+            event_id: 1,
+            bucket: "limit:api".to_string(),
+            interval_ms: 60_000,
+            deltas: deltas.clone(),
+        })
+        .unwrap();
+
+        handle_incoming_payload(&reg, &peer_payload, "node-self");
+        handle_incoming_payload(&reg, &peer_payload, "node-self");
+        assert_eq!(4.0, rate.current_rate("tenant-1").0);
+
+        // Distinct event_id applies normally.
+        let next_payload = serde_json::to_string(&ClusterQuotaEvent {
+            origin: "node-peer".to_string(),
+            event_id: 2,
+            bucket: "limit:api".to_string(),
+            interval_ms: 60_000,
+            deltas,
+        })
+        .unwrap();
+        handle_incoming_payload(&reg, &next_payload, "node-self");
+        assert_eq!(8.0, rate.current_rate("tenant-1").0);
+    }
+
+    #[tokio::test]
+    async fn test_flush_due_quotas_keeps_deltas_while_cooling_down() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let url =
+            format!("etcd://127.0.0.1:{closed_port}/quota-cool?timeout=100ms");
+        let manager = new_etcd_config_manager(&url).unwrap();
+        let reg = ClusterQuotaRegistry::new();
+        let rate = Arc::new(ExactRate::new_clustered(
+            64,
+            Duration::from_secs(60),
+            "limit:cool",
+        ));
+        reg.register("limit:cool", Duration::from_millis(10), &rate);
+
+        let mut publish_state = OutboundPublishState::new();
+        publish_state.record_failure();
+        rate.add_tokens("k", 5);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let _ = flush_due_quotas(&manager, &reg, "node-a", &mut publish_state)
+            .await;
+        assert_eq!(1, rate.drain_local_deltas().len());
+
+        // Publish failure without prior cooldown also requeues unsent deltas.
+        let mut fresh_state = OutboundPublishState::new();
+        rate.add_tokens("k", 3);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let _ =
+            flush_due_quotas(&manager, &reg, "node-a", &mut fresh_state).await;
+        let drained = rate.drain_local_deltas();
+        assert_eq!(1, drained.len());
+        assert_eq!(3, drained[0].delta);
+    }
+
+    #[tokio::test]
+    async fn test_service_publishes_deltas_recorded_before_start() {
+        let prefix = format!("quota-prestart-{}", nanoid::nanoid!(12));
+        let url = format!("etcd://127.0.0.1:2379/{prefix}?timeout=2s");
+        let manager = Arc::new(new_etcd_config_manager(&url).unwrap());
+        let reg_b = Arc::new(ClusterQuotaRegistry::new());
+        let rate_b = Arc::new(ExactRate::new_clustered(
+            64,
+            Duration::from_secs(60),
+            "token_quota:pre",
+        ));
+        let warm_b = Arc::new(ExactRate::new_clustered(
+            16,
+            Duration::from_secs(60),
+            "limit:warm",
+        ));
+        reg_b.register("token_quota:pre", Duration::from_millis(50), &rate_b);
+        reg_b.register("limit:warm", Duration::from_millis(50), &warm_b);
+
+        let (shutdown_tx_b, shutdown_rx_b) = watch::channel(false);
+        let svc_b =
+            ClusterQuotaService::with_registry(manager.clone(), reg_b.clone());
+        let task_b =
+            tokio::spawn(async move { svc_b.start(shutdown_rx_b).await });
+
+        let warm_peer =
+            ExactRate::new_clustered(16, Duration::from_secs(60), "limit:warm");
+        warm_peer.add_tokens("probe", 1);
+        let warm_deltas = warm_peer.drain_local_deltas();
+        let warm_deadline =
+            tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut seq = 1_u64;
+        while tokio::time::Instant::now() < warm_deadline
+            && warm_b.current_rate("probe").0 < 1.0
+        {
+            let warm_payload = serde_json::to_string(&ClusterQuotaEvent {
+                origin: "warmup-peer".to_string(),
+                event_id: seq,
+                bucket: "limit:warm".to_string(),
+                interval_ms: 60_000,
+                deltas: warm_deltas.clone(),
+            })
+            .unwrap();
+            seq += 1;
+            let _ = manager
+                .publish_event(
+                    CLUSTER_QUOTA_CHANNEL,
+                    &warm_payload,
+                    Duration::from_secs(15),
+                )
+                .await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(true, warm_b.current_rate("probe").0 >= 1.0);
+
+        let reg_a = Arc::new(ClusterQuotaRegistry::new());
+        let rate_a = Arc::new(ExactRate::new_clustered(
+            64,
+            Duration::from_secs(60),
+            "token_quota:pre",
+        ));
+        reg_a.register("token_quota:pre", Duration::from_millis(50), &rate_a);
+        rate_a.add_tokens("t", 7);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let (shutdown_tx_a, shutdown_rx_a) = watch::channel(false);
+        let svc_a = ClusterQuotaService::with_registry(manager, reg_a);
+        let task_a =
+            tokio::spawn(async move { svc_a.start(shutdown_rx_a).await });
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline
+            && rate_b.current_rate("t").0 < 7.0
+        {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        let observed = rate_b.current_rate("t").0;
+
+        let _ = shutdown_tx_a.send(true);
+        let _ = shutdown_tx_b.send(true);
+        let _ = tokio::join!(task_a, task_b);
+        assert_eq!(7.0, observed);
     }
 }

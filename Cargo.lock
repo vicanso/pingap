@@ -4389,6 +4389,8 @@ dependencies = [
  "criterion",
  "http",
  "itoa",
+ "libc",
+ "nix",
  "num_cpus",
  "parking_lot 0.13.0",
  "pingap-acme",

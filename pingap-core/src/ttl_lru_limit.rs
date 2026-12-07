@@ -268,6 +268,8 @@ impl PendingDeltaTracker {
 struct ClusterSyncState {
     bucket: String,
     pending: PendingDeltaTracker,
+    registry:
+        std::sync::Mutex<Option<std::sync::Weak<super::ClusterQuotaRegistry>>>,
 }
 
 fn clustered_key_hash(bucket: &str, key: &str) -> u64 {
@@ -286,6 +288,7 @@ fn clustered_key_hash(bucket: &str, key: &str) -> u64 {
 /// cache, eliminating the hash collisions of fixed-size Count-Min Sketches
 /// on high-cardinality key sets while keeping memory strictly bounded.
 pub struct ExactRate {
+    max_keys: usize,
     interval_ms: u64,
     interval: Duration,
     ufo: TinyUfo<u64, Arc<std::sync::Mutex<ExactRateWindow>>>,
@@ -343,6 +346,7 @@ impl ExactRate {
             Some(ClusterSyncState {
                 bucket: bucket.into(),
                 pending: PendingDeltaTracker::new(max_keys),
+                registry: std::sync::Mutex::new(None),
             }),
         )
     }
@@ -357,12 +361,30 @@ impl ExactRate {
             .unwrap_or(u64::MAX)
             .max(1);
         Self {
+            max_keys: cap,
             interval_ms,
             interval,
             ufo: TinyUfo::new(cap, cap),
             init_locks: std::array::from_fn(|_| std::sync::Mutex::new(())),
             hasher: RandomState::new(),
             cluster_sync,
+        }
+    }
+
+    /// Returns the configured maximum key capacity for this tracker.
+    #[inline]
+    pub fn max_keys(&self) -> usize {
+        self.max_keys
+    }
+
+    pub(crate) fn attach_registry(
+        &self,
+        registry: &Arc<super::ClusterQuotaRegistry>,
+    ) {
+        if let Some(sync) = &self.cluster_sync {
+            let mut guard =
+                sync.registry.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(Arc::downgrade(registry));
         }
     }
 
@@ -503,6 +525,20 @@ impl ExactRate {
         sync.pending.drain(local_epoch.saturating_sub(1))
     }
 
+    /// Re-enqueues unsent local deltas that remain within the active
+    /// two-window span so failed publish attempts do not drop quota state.
+    pub fn requeue_local_deltas(&self, deltas: &[QuotaDelta]) {
+        let Some(sync) = &self.cluster_sync else {
+            return;
+        };
+        let min_epoch = (now_ms() / self.interval_ms).saturating_sub(1);
+        for item in deltas {
+            if item.epoch >= min_epoch && item.delta > 0 {
+                sync.pending.record(item.epoch, item.key_hash, item.delta);
+            }
+        }
+    }
+
     fn apply_remote_delta(&self, local_epoch: u64, item: &QuotaDelta) -> bool {
         if item.delta == 0 {
             return false;
@@ -542,6 +578,28 @@ impl ExactRate {
             }
         }
         applied
+    }
+}
+
+impl Drop for ExactRate {
+    fn drop(&mut self) {
+        let Some(sync) = &self.cluster_sync else {
+            return;
+        };
+        let reg = sync
+            .registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade);
+        let Some(reg) = reg else {
+            return;
+        };
+        let min_epoch = (now_ms() / self.interval_ms).saturating_sub(1);
+        let deltas = sync.pending.drain(min_epoch);
+        if !deltas.is_empty() {
+            reg.record_retired_deltas(&sync.bucket, self.interval_ms, deltas);
+        }
     }
 }
 
@@ -1025,5 +1083,34 @@ mod test {
         }
         let drained = rate.drain_local_deltas();
         assert_eq!(true, drained.len() <= 16 * super::MIN_PENDING_PER_SHARD);
+    }
+
+    #[test]
+    fn test_exact_rate_remote_flood_eviction_check() {
+        let rate = super::ExactRate::new_clustered(
+            16,
+            Duration::from_secs(60),
+            "limit:evict",
+        );
+        // Local key exceeds max = 2.0 and is rejected.
+        assert_eq!(true, rate.observe_and_check("local-hot", 2.0).0 <= 2.0);
+        assert_eq!(true, rate.observe_and_check("local-hot", 2.0).0 <= 2.0);
+        assert_eq!(true, rate.observe_and_check("local-hot", 2.0).0 > 2.0);
+
+        let local_epoch = super::now_ms() / rate.interval_ms();
+        let remote_deltas: Vec<super::QuotaDelta> = (0..2_000)
+            .map(|i| super::QuotaDelta {
+                key_hash: rate.hash_key(&format!("remote-{i}")),
+                epoch: local_epoch,
+                delta: 1,
+            })
+            .collect();
+        rate.merge_remote_deltas(&remote_deltas);
+
+        assert_eq!(
+            true,
+            rate.observe_and_check("local-hot", 2.0).0 > 2.0,
+            "local over-limit key was evicted by remote flood"
+        );
     }
 }

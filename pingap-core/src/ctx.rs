@@ -437,6 +437,8 @@ pub struct TlsHandshakeInfo {
     /// Identifier of the client authentication policy negotiated during the
     /// TLS handshake (`0` when client auth was disabled).
     pub client_auth_policy_id: u128,
+    /// True when this handshake selected the `acme-tls/1` ALPN protocol.
+    pub acme_alpn: bool,
 }
 
 /// All timing-related metrics for the request lifecycle.

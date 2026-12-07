@@ -54,8 +54,9 @@
 # Maximum concurrent active connections (or ephemeral UDP sessions) accepted by this listener.
 # max_connections = 10000
 
-# Expected backend reply datagrams per UDP session (protocol = "udp" only):
-# 0 means fire-and-forget, N reclaims immediately after N replies, unset waits for idle_timeout.
+# Expected backend reply datagrams per forwarded client request (protocol = "udp" only):
+# 0 means fire-and-forget, N reclaims once responses >= N * requests, unset waits for idle_timeout.
+# UDP-only upstreams without an explicit `health_check` default to "none" (or use `udp://host?send=...&expect=...`).
 # udp_responses = 1
 
 # Client IP/CIDR allowlist and denylist (evaluated after optional PROXY protocol).

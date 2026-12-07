@@ -322,6 +322,8 @@ addrs = ["10.1.0.20:8443"]
 
 [upstreams.dns_backend]
 addrs = ["10.1.0.30:53"]
+# health_check = "none"        # 可选；仅由 UDP stream 引用且未显式配置时自动设为 "none"
+# health_check = "udp://dns_backend?send=ping&expect=pong"
 
 [streams.pg]
 addr = "0.0.0.0:5432"
@@ -343,15 +345,15 @@ sni_read_timeout = "5s"
 addr = "0.0.0.0:53"
 protocol = "udp"
 upstream = "dns_backend"
-udp_responses = 1              # 收到 1 个回包后立即回收 UDP Session
+udp_responses = 1              # 当累计回包数 >= 1 × 请求数时回收 UDP Session
 idle_timeout = "5s"
 max_connections = 10000
 # send_proxy_protocol = "v2"   # 为每个转发报文前置 PROXY v2 DGRAM 头
 ```
 
-- **TLS SNI 透传与本地 TLS 终结**：未设置 `global_certificates` 而配置 `sni_routes` 时，Pingap 不持有任何 TLS 证书，仅在 `sni_read_timeout` 内预读客户端首包 TLS `ClientHello`（支持跨多 TLS Record 重组），经 `pingap_core::ja4::extract_sni` 提取 SNI 后按「精确域名（不区分大小写、去除末尾 `.`）> 最长泛域名（`*.domain`，不匹配根域名）> 可选默认 `upstream`」匹配目标上游，并在建连后原封不动重放已预读的字节。设置 `global_certificates = true` 后，监听器会改用 [pingap-certificate](certificate.md) 的动态证书存储本地终结 TLS（同时支持 OpenSSL 与 rustls）再将明文转发给上游，并支持 `tls_cipher_list`、`tls_ciphersuites`、`tls_min_version`、`tls_max_version`（仅 OpenSSL，`tls-rustls` 下校验拒绝）及双向 TLS（`tls_client_ca`、`tls_client_auth`、`tls_client_crl`）。
+- **TLS SNI 透传与本地 TLS 终结**：未设置 `global_certificates` 而配置 `sni_routes` 时，Pingap 不持有任何 TLS 证书，仅在 `sni_read_timeout` 内预读客户端首包 TLS `ClientHello`（支持跨多 TLS Record 重组），经 `pingap_core::ja4::extract_sni` 提取 SNI 后按「精确域名（不区分大小写、去除末尾 `.`）> 最长泛域名（`*.domain`，不匹配根域名）> 可选默认 `upstream`」匹配目标上游，并在建连后原封不动重放已预读的字节。设置 `global_certificates = true` 后，监听器会改用 [pingap-certificate](certificate.md) 的动态证书存储本地终结 TLS（同时支持 OpenSSL 与 rustls）再将明文转发给上游，并支持 `tls_cipher_list`、`tls_ciphersuites`、`tls_min_version`、`tls_max_version`（仅 OpenSSL，`tls-rustls` 下校验拒绝）及双向 TLS（`tls_client_ca`、`tls_client_auth`、`tls_client_crl`，并在转发前拒绝策略不匹配的连接及 `acme-tls/1` 挑战会话）。
 - **纯 TCP 与半关闭**：未配置 `sni_routes`（或非 TLS 流量回退到默认 `upstream`）时直接建立双向转发，正确传递 TCP `FIN` 半关闭并在多地址上游间执行建连失败切换。
-- **四层 UDP 转发与 `UDP Session` 生命周期**：设置 `protocol = "udp"` 后，按客户端 `SocketAddr` 维护有界临时 `UDP Session` 表。`udp_responses` 控制会话提前回收：`0` 表示发送即回收（发后即忘），`N` 表示转回 `N` 个后端应答报文后立即回收（如 DNS 设为 `1`），留空则等待 `idle_timeout`（默认 `30s`）；并发活跃会话受 `max_connections`（默认 `65536`）限制。UDP 监听器在 Unix 上默认开启 `SO_REUSEPORT`，在 `--autorestart` / `-u` 重启期间新进程可直接绑定同一地址，旧进程随即停止接收新客户端报文并排流在途响应。监听端口按 `(protocol, addr)` 判重，使 TCP/HTTP 服务与 UDP stream 可安全共享同一端口（如 `:53`）。UDP 模式不支持 `sni_routes`、TLS 配置、入站 `proxy_protocol`、`send_proxy_protocol = "v1"`、TCP socket 调优参数及 `unix:` 地址。
+- **四层 UDP 转发与 `UDP Session` 生命周期**：设置 `protocol = "udp"` 后，按客户端 `SocketAddr` 维护带单调空闲计时的有界临时 `UDP Session` 表。`udp_responses` 按请求数控制提前回收：`0` 表示发送即回收（发后即忘），`N` 表示在累计回包数 `responses >= N × requests` 时回收（如 DNS 设为 `1` 可安全并发查询），留空则等待 `idle_timeout`（默认 `30s`）；并发活跃会话受 `max_connections`（默认 `65536`）限制。仅被 UDP stream 引用且未显式配置 `health_check` 的上游自动设为 `"none"`（也支持 `udp://` 主动探测）。在 Linux 与 macOS 上，通配监听地址通过 `IP_PKTINFO` / `IPV6_RECVPKTINFO` 获取真实目的 IP 写入出站 PROXY v2 头并以匹配本机源地址回包。UDP 监听器在 `reuse_port` 未禁用时于 Unix 默认开启 `SO_REUSEPORT`，重启时旧进程先排空已入队请求并立即释放监听套接字以退出 `SO_REUSEPORT` 组，同时继续排流在途响应。配置校验会对 UDP 地址与通配范围做规范化重叠检查，同时按 `(protocol, addr)` 与 TCP 区分以便共享如 `:53` 端口。UDP 模式不支持 `sni_routes`、TLS 配置、入站 `proxy_protocol`、上游或流级别的 `send_proxy_protocol = "v1"`、TCP socket 调优参数及 `unix:` 地址。
 - **PROXY protocol**：TCP stream 的入站 `proxy_protocol = true` 仅从 `basic.trusted_proxies` 读取 v1/v2 头（含 v2 TLV）并先于 `allow_ips` / `deny_ips` 生效；TCP stream 上的 `send_proxy_protocol = "v1"` / `"v2"` 或 UDP stream 上的 `send_proxy_protocol = "v2"`（经 `new_udp_proxy_protocol_v2_header` 编码 `V2_UDP4 = 0x12` / `V2_UDP6 = 0x22`）会在转发报文前写出真实客户端地址。
 - **热重载边界**：`upstream`、`sni_routes`、`proxy_protocol`、`send_proxy_protocol`、`connect_timeout`、`idle_timeout`、`sni_read_timeout`、`max_connections`、`udp_responses`、`allow_ips`、`deny_ips`、`remark`、兼容输出目标的 `access_log` 变更，以及在 `global_certificates = true` 保持开启时的 `tls_client_ca` / `tls_client_auth` / `tls_client_crl`（含磁盘 CA/CRL 文件更新）均可在 `--autoreload` 下平滑生效且不中断已有会话；`addr`、`protocol`、`threads`、`reuse_port`、TCP socket 参数、开关 `global_certificates` 或修改 TLS 密码套件/版本设置（`tls_cipher_list`、`tls_ciphersuites`、`tls_min_version`、`tls_max_version`）以及新增/删除 stream 项需要重启（记录在 `left_for_restart`）。
 - **可观测性**：支持可配置的 `access_log`（预设 `combined` / `common` / `short` / `tiny` / `json` 与 `{stream}`、`{client_ip}`、`{client_addr}`、`{sni}`、`{upstream}`、`{backend}`、`{bytes_rx}`、`{bytes_tx}`、`{duration_ms}`、`{latency}`、`{result}`、`{tls_*}`、`{pp_*}` 等标签，见 [pingap-logger](logger.md#四层-stream-访问日志)），同时以 `pingap::stream_access` 输出结构化连接日志，并通过 Prometheus 导出 `pingap_stream_active_connections`、`pingap_stream_connections_total` 与 `pingap_stream_bytes_total` 指标。

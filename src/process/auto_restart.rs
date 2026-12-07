@@ -20,7 +20,10 @@ use crate::locations::try_init_locations;
 use crate::plugin;
 use crate::server_locations::try_init_server_locations;
 use crate::streams::try_init_streams;
-use crate::upstreams::{remove_unconfigured_upstreams, try_update_upstreams};
+use crate::upstreams::{
+    effective_upstreams_for_config, remove_unconfigured_upstreams,
+    try_update_upstreams,
+};
 use crate::webhook::{
     get_webhook_sender, reload_webhook_notification_sender, send_notification,
 };
@@ -706,37 +709,47 @@ fn merge_stream_runtime_fields(
     target: &mut StreamConf,
     source: &StreamConf,
 ) -> bool {
+    if target.is_udp() != source.is_udp() {
+        return false;
+    }
     let old = target.clone();
-    target.upstream.clone_from(&source.upstream);
-    target.sni_routes.clone_from(&source.sni_routes);
-    target.proxy_protocol = source.proxy_protocol;
-    target
+    let mut candidate = target.clone();
+    candidate.upstream.clone_from(&source.upstream);
+    candidate.sni_routes.clone_from(&source.sni_routes);
+    candidate.proxy_protocol = source.proxy_protocol;
+    candidate
         .send_proxy_protocol
         .clone_from(&source.send_proxy_protocol);
-    if target.access_log != source.access_log
+    if candidate.access_log != source.access_log
         && crate::streams::can_hot_reload_stream_access_log(
             name,
-            target.access_log.as_ref(),
+            candidate.access_log.as_ref(),
             source.access_log.as_ref(),
         )
     {
-        target.access_log.clone_from(&source.access_log);
+        candidate.access_log.clone_from(&source.access_log);
     }
-    target.connect_timeout = source.connect_timeout;
-    target.idle_timeout = source.idle_timeout;
-    target.sni_read_timeout = source.sni_read_timeout;
-    target.max_connections = source.max_connections;
-    target.udp_responses = source.udp_responses;
-    target.allow_ips.clone_from(&source.allow_ips);
-    target.deny_ips.clone_from(&source.deny_ips);
-    if target.global_certificates == Some(true)
+    candidate.connect_timeout = source.connect_timeout;
+    candidate.idle_timeout = source.idle_timeout;
+    candidate.sni_read_timeout = source.sni_read_timeout;
+    candidate.max_connections = source.max_connections;
+    candidate.udp_responses = source.udp_responses;
+    candidate.allow_ips.clone_from(&source.allow_ips);
+    candidate.deny_ips.clone_from(&source.deny_ips);
+    if candidate.global_certificates == Some(true)
         && source.global_certificates == Some(true)
     {
-        target.tls_client_ca.clone_from(&source.tls_client_ca);
-        target.tls_client_auth.clone_from(&source.tls_client_auth);
-        target.tls_client_crl.clone_from(&source.tls_client_crl);
+        candidate.tls_client_ca.clone_from(&source.tls_client_ca);
+        candidate
+            .tls_client_auth
+            .clone_from(&source.tls_client_auth);
+        candidate.tls_client_crl.clone_from(&source.tls_client_crl);
     }
-    target.remark.clone_from(&source.remark);
+    candidate.remark.clone_from(&source.remark);
+    if candidate.validate_with_upstreams(None).is_err() {
+        return false;
+    }
+    *target = candidate;
     *target != old
 }
 
@@ -1297,8 +1310,10 @@ async fn apply_config_without_restart(
         };
 
         if should_reload_upstream {
+            let effective_upstreams =
+                effective_upstreams_for_config(new_config);
             match try_update_upstreams(
-                &new_config.upstreams,
+                &effective_upstreams,
                 get_webhook_sender(),
             )
             .await
@@ -3589,5 +3604,33 @@ locations = ["api"]
             None,
             manager.get_current_config().servers["web"].otlp_exporter
         );
+    }
+
+    #[test]
+    fn test_merge_hot_reload_streams_skips_protocol_change() {
+        let udp_stream = pingap_config::StreamConf {
+            addr: "127.0.0.1:5353".to_string(),
+            protocol: Some("udp".to_string()),
+            upstream: Some("dns_up".to_string()),
+            udp_responses: Some(1),
+            ..Default::default()
+        };
+        let mut hot_streams =
+            HashMap::from([("s".to_string(), udp_stream.clone())]);
+        let new_streams = HashMap::from([(
+            "s".to_string(),
+            pingap_config::StreamConf {
+                addr: "127.0.0.1:5353".to_string(),
+                protocol: Some("tcp".to_string()),
+                upstream: Some("tcp_up".to_string()),
+                send_proxy_protocol: Some("v1".to_string()),
+                ..Default::default()
+            },
+        )]);
+
+        let changed =
+            super::merge_hot_reload_streams(&mut hot_streams, &new_streams);
+        assert_eq!(false, changed);
+        assert_eq!(udp_stream, hot_streams["s"]);
     }
 }

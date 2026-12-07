@@ -51,7 +51,9 @@ use pingap_discovery::{
     new_dns_discover_backends, new_docker_discover_backends,
     new_srv_discover_backends, resolve_static_backends,
 };
-use pingap_health::{HealthCheckPeer, new_health_check_with_peer};
+use pingap_health::{
+    HealthCheckPeer, HealthCheckSchema, new_health_check_with_peer,
+};
 use pingora::lb::health_check::{
     HealthCheck, HealthObserve, HealthObserveCallback,
 };
@@ -1056,7 +1058,9 @@ where
     let parallel = lb.parallel_health_check;
     lb.set_health_check(wrapped);
     lb.update_frequency = update_frequency;
-    lb.health_check_frequency = Some(health_check_conf.check_frequency);
+    lb.health_check_frequency = (health_check_conf.schema
+        != HealthCheckSchema::None)
+        .then_some(health_check_conf.check_frequency);
     Ok((lb, raw_hc, parallel))
 }
 
@@ -1847,10 +1851,14 @@ impl Upstream {
         let key = conf.hash_key();
         let policy_key = conf.policy_hash_key();
         let is_static = is_static_discovery(&conf.guess_discovery());
-        let explicit_health_check = conf
-            .health_check
-            .as_deref()
-            .is_some_and(|item| !item.trim().is_empty());
+        let explicit_health_check =
+            conf.health_check.as_deref().is_some_and(|item| {
+                let trimmed = item.trim();
+                !trimmed.is_empty()
+                    && !trimmed.eq_ignore_ascii_case("none")
+                    && !trimmed.eq_ignore_ascii_case("off")
+                    && !trimmed.to_ascii_lowercase().starts_with("none://")
+            });
         let sni = conf.sni.clone().unwrap_or_default();
         let tls = !sni.is_empty();
         let invalid = |message: String| Error::Common {
@@ -2109,12 +2117,36 @@ impl Upstream {
         S: BackendSelection + 'static,
         S::Iter: BackendIter,
     {
+        self.select_backend_with_fail_open(
+            lb,
+            key,
+            max_steps,
+            failed,
+            by_key,
+            self.fail_open,
+        )
+    }
+
+    #[inline]
+    fn select_backend_with_fail_open<S>(
+        &self,
+        lb: &LoadBalancer<S>,
+        key: &[u8],
+        max_steps: impl Fn(usize) -> usize,
+        failed: &[String],
+        by_key: bool,
+        fail_open: bool,
+    ) -> Option<Backend>
+    where
+        S: BackendSelection + 'static,
+        S::Iter: BackendIter,
+    {
         if let Some(backend) =
             self.select_able(lb, key, &max_steps, failed, !by_key)
         {
             return Some(backend);
         }
-        if !self.fail_open {
+        if !fail_open {
             return None;
         }
         self.select_any(lb, key, max_steps, failed, by_key)
@@ -2425,6 +2457,7 @@ impl Upstream {
         counts: &InflightCounts,
         set: &BTreeSet<Backend>,
         failed: &[String],
+        fail_open: bool,
     ) -> Option<Backend> {
         let backends = lb.backends();
         let slow_start = self.slow_start.as_deref();
@@ -2506,7 +2539,7 @@ impl Upstream {
             .flatten()
             .or_else(|| choose(&healthy))
             .or_else(|| {
-                if !self.fail_open {
+                if !fail_open {
                     return None;
                 }
                 pick(&|backend| {
@@ -2526,6 +2559,21 @@ impl Upstream {
         counts: &InflightCounts,
         failed: &[String],
     ) -> Option<(Backend, Arc<AtomicU32>)> {
+        self.select_least_conn_with_fail_open(
+            lb,
+            counts,
+            failed,
+            self.fail_open,
+        )
+    }
+
+    fn select_least_conn_with_fail_open(
+        &self,
+        lb: &LoadBalancer<RoundRobin>,
+        counts: &InflightCounts,
+        failed: &[String],
+        fail_open: bool,
+    ) -> Option<(Backend, Arc<AtomicU32>)> {
         let set = lb.backends().get_backend();
         if set.is_empty() {
             return None;
@@ -2538,7 +2586,8 @@ impl Upstream {
             let count = counts.of(&chosen, &set);
             return Some((chosen, count));
         }
-        let chosen = self.select_least_conn_exact(lb, counts, &set, failed)?;
+        let chosen =
+            self.select_least_conn_exact(lb, counts, &set, failed, fail_open)?;
         let count = counts.of(&chosen, &set);
         Some((chosen, count))
     }
@@ -2880,39 +2929,37 @@ impl Upstream {
             .map_or(0, |backends| backends.get_backend().len())
     }
 
-    /// Selects a backend for a Layer 4 TCP connection using this upstream's
-    /// configured load-balancing strategy, health state, and circuit breakers.
-    ///
-    /// Pass `count_processing = true` only on the first dial attempt of a
-    /// connection; callers pair that with `UpstreamInstance::completed()` when
-    /// the connection finishes.
-    pub fn select_tcp_peer(
+    fn select_l4_peer(
         &self,
         client_ip: Option<&str>,
         failed: &[String],
         count_processing: bool,
+        fail_open: bool,
     ) -> Option<TcpPeer> {
         let mut counted = None;
         let backend = match &self.lb {
             SelectionLb::RoundRobin(lb) => {
                 if let Some(counts) = &self.least_conn {
-                    let (backend, count) =
-                        self.select_least_conn(lb, counts, failed)?;
+                    let (backend, count) = self
+                        .select_least_conn_with_fail_open(
+                            lb, counts, failed, fail_open,
+                        )?;
                     counted = Some(count);
                     backend
                 } else {
-                    self.select_backend(
+                    self.select_backend_with_fail_open(
                         lb,
                         b"",
                         |count| count + 1,
                         failed,
                         false,
+                        fail_open,
                     )?
                 }
             },
             SelectionLb::Consistent { lb, .. } => {
                 let key = client_ip.unwrap_or_default().as_bytes();
-                self.select_backend(
+                self.select_backend_with_fail_open(
                     lb,
                     key,
                     |count| {
@@ -2921,6 +2968,7 @@ impl Upstream {
                     },
                     failed,
                     true,
+                    fail_open,
                 )?
             },
             SelectionLb::Transparent => return None,
@@ -2937,6 +2985,40 @@ impl Upstream {
             send_proxy_protocol: self.send_proxy_protocol,
             inflight: counted.map(InflightGuard::new),
         })
+    }
+
+    /// Selects a backend for a Layer 4 TCP connection using this upstream's
+    /// configured load-balancing strategy, health state, and circuit breakers.
+    ///
+    /// Pass `count_processing = true` only on the first dial attempt of a
+    /// connection; callers pair that with `UpstreamInstance::completed()` when
+    /// the connection finishes.
+    pub fn select_tcp_peer(
+        &self,
+        client_ip: Option<&str>,
+        failed: &[String],
+        count_processing: bool,
+    ) -> Option<TcpPeer> {
+        self.select_l4_peer(client_ip, failed, count_processing, self.fail_open)
+    }
+
+    /// Selects a backend for a Layer 4 UDP session.
+    ///
+    /// When no active `health_check` was configured explicitly (`"none"` or
+    /// omitted), falls back to configured backends even if default TCP probes
+    /// failed, whereas explicit checks (`udp://...`) still enforce `fail_open`.
+    pub fn select_udp_peer(
+        &self,
+        client_ip: Option<&str>,
+        failed: &[String],
+        count_processing: bool,
+    ) -> Option<TcpPeer> {
+        self.select_l4_peer(
+            client_ip,
+            failed,
+            count_processing,
+            self.fail_open || !self.explicit_health_check,
+        )
     }
 
     /// Records the outcome of a Layer 4 TCP dial attempt against `address` so
@@ -3171,7 +3253,9 @@ impl BackgroundTask for HealthCheckTask {
                 }
 
                 // health check
-                if !check_frequency_matched(health_check_frequency) {
+                if health_check_frequency.is_zero()
+                    || !check_frequency_matched(health_check_frequency)
+                {
                     return;
                 }
                 let health_check_start_time = Instant::now();
@@ -7169,5 +7253,60 @@ mod tests {
             stats_after.slow_threshold()
         );
         assert_eq!(1, stats_after.get_consecutive_failures(addr_fast));
+    }
+
+    #[tokio::test]
+    async fn test_udp_health_check_none_and_select_udp_peer_behavior() {
+        let udp_sock =
+            tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_addr = udp_sock.local_addr().unwrap().to_string();
+
+        // 1. `health_check = "none"` disables background check frequency.
+        let none_up = Upstream::new(
+            "udp_none",
+            &UpstreamConf {
+                addrs: vec![udp_addr.clone()],
+                health_check: Some("none".to_string()),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(Duration::ZERO, none_up.lb.get_health_frequency().1);
+        assert_eq!(false, none_up.explicit_health_check);
+
+        // 2. Omitted health check: TCP check fails on UDP-only backend, yet
+        //    `select_udp_peer` still returns the backend while `select_tcp_peer` does not.
+        let implicit_up = Upstream::new(
+            "udp_implicit",
+            &UpstreamConf {
+                addrs: vec![udp_addr.clone()],
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        implicit_up.run_health_check().await.unwrap();
+        assert!(implicit_up.select_tcp_peer(None, &[], false).is_none());
+        assert!(implicit_up.select_udp_peer(None, &[], false).is_some());
+
+        // 3. Explicit `udp://` check expecting unmatched response marks backend
+        //    unhealthy and `select_udp_peer` obeys `fail_open = false`.
+        let explicit_up = Upstream::new(
+            "udp_explicit",
+            &UpstreamConf {
+                addrs: vec![udp_addr],
+                health_check: Some(
+                    "udp://udp_explicit?send=ping&expect=pong&read_timeout=60ms&failure=1"
+                        .to_string(),
+                ),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(true, explicit_up.explicit_health_check);
+        explicit_up.run_health_check().await.unwrap();
+        assert!(explicit_up.select_udp_peer(None, &[], false).is_none());
     }
 }

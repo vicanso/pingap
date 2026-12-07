@@ -388,10 +388,10 @@ fn build_openssl_auth(
 }
 
 #[cfg(feature = "tls-rustls")]
-const MAX_INTERNED_HINT_POLICIES: usize = 64;
+const MAX_INTERNED_HINT_SUBJECT_SETS: usize = 4_096;
 
 #[cfg(feature = "tls-rustls")]
-type InternedHintSubjects = Vec<(u128, &'static [rustls::DistinguishedName])>;
+type InternedHintSubjects = Vec<(u64, &'static [rustls::DistinguishedName])>;
 
 #[cfg(feature = "tls-rustls")]
 static INTERNED_HINT_SUBJECTS: LazyLock<
@@ -399,23 +399,45 @@ static INTERNED_HINT_SUBJECTS: LazyLock<
 > = LazyLock::new(|| parking_lot::Mutex::new(Vec::new()));
 
 #[cfg(feature = "tls-rustls")]
+fn hash_hint_subjects(subjects: &[rustls::DistinguishedName]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    subjects.len().hash(&mut hasher);
+    for dn in subjects {
+        dn.as_ref().hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+#[cfg(feature = "tls-rustls")]
 fn intern_root_hint_subjects(
-    policy_id: u128,
     subjects: &[rustls::DistinguishedName],
 ) -> &'static [rustls::DistinguishedName] {
     if subjects.is_empty() {
         return &[];
     }
+    let digest = hash_hint_subjects(subjects);
     let mut table = INTERNED_HINT_SUBJECTS.lock();
-    if let Some((_, existing)) = table.iter().find(|(id, _)| *id == policy_id) {
+    if let Some((_, existing)) = table.iter().find(|(h, existing)| {
+        *h == digest
+            && existing.len() == subjects.len()
+            && existing
+                .iter()
+                .zip(subjects)
+                .all(|(a, b)| a.as_ref() == b.as_ref())
+    }) {
         return existing;
     }
-    if table.len() >= MAX_INTERNED_HINT_POLICIES {
+    if table.len() >= MAX_INTERNED_HINT_SUBJECT_SETS {
+        tracing::warn!(
+            limit = MAX_INTERNED_HINT_SUBJECT_SETS,
+            "rustls client CA hint subject interning table is full; omitting hints"
+        );
         return &[];
     }
     let leaked: &'static [rustls::DistinguishedName] =
         Box::leak(subjects.to_vec().into_boxed_slice());
-    table.push((policy_id, leaked));
+    table.push((digest, leaked));
     leaked
 }
 
@@ -454,7 +476,7 @@ fn build_rustls_auth(
         other => client_ca_error(owner, other),
     })?;
     let root_hint_subjects =
-        intern_root_hint_subjects(policy_id, verifier.root_hint_subjects());
+        intern_root_hint_subjects(verifier.root_hint_subjects());
     Ok(CompiledClientAuth {
         mode,
         policy_id,
@@ -912,6 +934,55 @@ mod tests {
             .unwrap_err()
             .to_string();
             assert!(err.contains("rustls backend does not support"), "{err}");
+        }
+    }
+
+    #[cfg(feature = "tls-rustls")]
+    #[test]
+    fn test_rustls_hint_subjects_survive_many_policies() {
+        let mut last = ClientAuthPolicy::Disabled;
+        for i in 0..80 {
+            let (ca, _, _, _) = build_ca_and_leaf(&format!("hint-{i}.test"));
+            last =
+                ClientAuthPolicy::from_listener("web", Some(&ca), false, None)
+                    .unwrap();
+        }
+        if let ClientAuthPolicy::Verify(auth) = last {
+            assert_eq!(
+                false,
+                auth.root_hint_subjects.is_empty(),
+                "root_hint_subjects became empty after 64 policies"
+            );
+        } else {
+            panic!("expected verify policy");
+        }
+
+        // Reloading the same CA (e.g. toggling optional/require) must reuse the
+        // existing interned hint slice rather than consuming a new slot.
+        let (reused_ca, _, _, _) = build_ca_and_leaf("hint-reuse.test");
+        let p1 = ClientAuthPolicy::from_listener(
+            "web",
+            Some(&reused_ca),
+            false,
+            None,
+        )
+        .unwrap();
+        let p2 = ClientAuthPolicy::from_listener(
+            "web",
+            Some(&reused_ca),
+            true,
+            None,
+        )
+        .unwrap();
+        match (p1, p2) {
+            (ClientAuthPolicy::Verify(a1), ClientAuthPolicy::Verify(a2)) => {
+                assert_ne!(a1.policy_id, a2.policy_id);
+                assert_eq!(
+                    true,
+                    std::ptr::eq(a1.root_hint_subjects, a2.root_hint_subjects)
+                );
+            },
+            _ => panic!("expected verify policies"),
         }
     }
 }

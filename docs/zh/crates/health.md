@@ -24,6 +24,8 @@ let (conf, hc): (HealthCheckConf, Box<dyn HealthCheck + Send + Sync + 'static>) 
 - `grpc://<host>`：gRPC 健康检查。
 - `ws://<host>/<path>`：WebSocket 健康检查，发起升级握手，后端必须回 `101 Switching Protocols` 且 `Sec-WebSocket-Accept` 正确。
 - `wss://<host>/<path>`：同上，走 TLS。
+- `udp://<host>`：UDP 数据报探测；发送 `send`（默认空包），若指定 `expect` 则要求回包以此为前缀，未指定时仅检测是否收到 ICMP Port Unreachable，静默超时视为健康。
+- `none` / `off`：禁用该上游的主动健康检查（当上游仅被 UDP `[streams.*]` 引用且未显式填写 `health_check` 时会自动设为 `"none"`）。
 
 可用查询参数：
 
@@ -39,8 +41,10 @@ let (conf, hc): (HealthCheckConf, Box<dyn HealthCheck + Send + Sync + 'static>) 
 - `expect_status`：HTTP/S 检查认为健康的状态码，替代默认的只认 `200`：单个状态码或闭区间，用逗号分隔（`200-399`、`200,204,301-302`）。
 - `check_port`：HTTP/S 检查访问的端口，用于后端在另一个端口上提供健康检查的情况。地址仍然是后端自己的地址。
 - `expect_body`：HTTP/S 检查的响应体里必须包含的文本，用于后端总是返回 `200`、在响应体里说明自身状态的情况：要求包含 `"status":"ok"` 时写 `expect_body=%22status%22%3A%22ok%22`。按原样匹配（区分大小写），不是正则；它是 URL 的参数，在 URL 里有特殊含义的字符要用百分号编码，`+` 表示空格（加号写成 `%2B`）。只看响应体的前 64 KiB。
+- `send`：`udp://` 探测发出的负载内容（留空默认发送 0 字节空数据报）。
+- `expect`：`udp://` 探测要求后端回包匹配的文本前缀；未配置时仅检测 ICMP Port Unreachable，无报错且未收包也视作健康。
 
-HTTP/S 检查只认状态码 `200`，除非用 `expect_status` 另行指定：`204`、重定向、需要凭据的路径返回的 `401` 都算失败。只看状态码，不看响应内容，除非设置了 `expect_body`：这时状态码要对，响应体里还要有指定的文本。各类检查的连接都发往后端自己的地址和端口（取自 `addrs`）；URL 里的主机名只用作 `Host`（TLS 下也用作 SNI），写在它后面的端口会被忽略——要让 HTTP/S 检查访问另一个端口，用 `check_port`。unix socket 后端的检查发往那个套接字。`check_port` 对它不适用，upstream 的任一地址是 unix socket 时写上它就是配置错误。这三个参数只用于 HTTP/S 检查，写在 `tcp://`、`grpc://`、`ws://` 的检查上是配置错误。URL 上的其他参数和以前一样，会作为请求的一部分发给后端。
+HTTP/S 检查只认状态码 `200`，除非用 `expect_status` 另行指定：`204`、重定向、需要凭据的路径返回的 `401` 都算失败。只看状态码，不看响应内容，除非设置了 `expect_body`：这时状态码要对，响应体里还要有指定的文本。各类检查的连接都发往后端自己的地址和端口（取自 `addrs`）；URL 里的主机名只用作 `Host`（TLS 下也用作 SNI），写在它后面的端口会被忽略——要让 HTTP/S 检查访问另一个端口，用 `check_port`。unix socket 后端的检查发往那个套接字。`check_port` 对它不适用，upstream 的任一地址是 unix socket 时写上它就是配置错误。`expect_status`、`check_port` 与 `expect_body` 仅用于 HTTP/S 检查，`send` 与 `expect` 仅用于 `udp://` 检查；URL 上的其他参数仍会作为请求的一部分发给后端。
 
 无法解析的值是配置错误，不会静默回退到默认值：没有单位的时长（`check_frequency=5`）、为零的时长、`success=0` 或 `failure=0` 都会在创建 upstream 时被拒绝，`pingap -t` 会报告出来。
 

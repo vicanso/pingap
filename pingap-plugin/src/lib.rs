@@ -511,6 +511,37 @@ pub(crate) fn parse_cluster_sync(
     Ok((cluster_sync, sync_interval))
 }
 
+pub(crate) fn check_cluster_sync_interval_unread(
+    value: &PluginConf,
+    default_interval: Duration,
+    found: &mut Vec<String>,
+) {
+    if !get_bool_conf(value, "cluster_sync") {
+        return;
+    }
+    let interval_raw = get_str_conf(value, "interval");
+    let interval = if interval_raw.is_empty() {
+        default_interval
+    } else if let Ok(parsed) = parse_duration(&interval_raw) {
+        parsed
+    } else {
+        return;
+    };
+    let sync_raw = get_str_conf(value, "sync_interval");
+    let sync_interval = if sync_raw.is_empty() {
+        DEFAULT_CLUSTER_SYNC_INTERVAL
+    } else if let Ok(parsed) = parse_duration(&sync_raw) {
+        parsed
+    } else {
+        return;
+    };
+    if sync_interval >= interval {
+        found.push(
+            "sync_interval should be shorter than interval when cluster_sync = true, or most remote deltas expire before arriving".to_string(),
+        );
+    }
+}
+
 pub(crate) fn build_cluster_exact_rate(
     category: &str,
     hash_value: &str,
@@ -529,15 +560,17 @@ pub(crate) fn build_cluster_exact_rate(
         || format!("{category}:{hash_value}"),
         |name| format!("{category}:{name}"),
     );
-    let rate = std::sync::Arc::new(pingap_core::ExactRate::new_clustered(
-        max_keys,
-        interval,
-        bucket.clone(),
-    ));
     if !pingap_cache::is_dry_run() && wrong_types_error(category).is_none() {
-        pingap_core::register_cluster_quota(bucket, sync_interval, &rate);
+        return pingap_core::global_cluster_quota_registry().register_or_get(
+            bucket,
+            sync_interval,
+            max_keys,
+            interval,
+        );
     }
-    rate
+    std::sync::Arc::new(pingap_core::ExactRate::new_clustered(
+        max_keys, interval, bucket,
+    ))
 }
 
 /// Whether the response is a part of a body and not the body: a `206`, or

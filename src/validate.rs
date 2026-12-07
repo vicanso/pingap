@@ -761,10 +761,71 @@ static PORT_443_WITHOUT_SNI_REPORTED: AtomicU64 = AtomicU64::new(0);
 /// And of upstreams disabling `enable_backend_stats` while configuring circuit breaking.
 static CIRCUIT_BREAKER_WITHOUT_STATS_REPORTED: AtomicU64 = AtomicU64::new(0);
 
+/// And of `cluster_sync = true` plugins when no cluster event bus is active.
+static CLUSTER_SYNC_WITHOUT_BUS_REPORTED: AtomicU64 = AtomicU64::new(0);
+
+fn has_effective_cluster_sync(conf: &PluginConf) -> bool {
+    let cluster_sync = conf
+        .get("cluster_sync")
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(false);
+    if !cluster_sync {
+        return false;
+    }
+    let category = conf
+        .get("category")
+        .and_then(toml::Value::as_str)
+        .unwrap_or("");
+    match category {
+        "limit" => {
+            let kind =
+                conf.get("type").and_then(toml::Value::as_str).unwrap_or("");
+            let mode =
+                conf.get("mode").and_then(toml::Value::as_str).unwrap_or("");
+            kind != "inflight" && mode == "exact"
+        },
+        "token_quota" => conf
+            .get("max")
+            .and_then(toml::Value::as_integer)
+            .is_none_or(|m| m > 0),
+        _ => false,
+    }
+}
+
+fn plugins_cluster_sync_without_event_bus_for(
+    config: &PingapConfig,
+    has_event_bus: bool,
+) -> Vec<String> {
+    if has_event_bus {
+        return vec![];
+    }
+    let mut names: Vec<&String> = config.plugins.keys().collect();
+    names.sort();
+    let mut found = vec![];
+    for name in names {
+        if has_effective_cluster_sync(&config.plugins[name]) {
+            found.push(format!(
+                "plugin({name}): `cluster_sync = true` requires an etcd:// config backend and has no effect in standalone/control-panel mode"
+            ));
+        }
+    }
+    found
+}
+
+fn plugins_cluster_sync_without_event_bus(
+    config: &PingapConfig,
+) -> Vec<String> {
+    let has_event_bus = !CONTROL_PANEL.load(Ordering::Relaxed)
+        && crate::config_manager::get_config_manager()
+            .is_ok_and(|m| m.support_events());
+    plugins_cluster_sync_without_event_bus_for(config, has_event_bus)
+}
+
 /// Warns about the settings of `config` that have no effect - what
 /// [`ja4_without_fingerprint`], [`unread_plugin_keys`],
-/// [`upstreams_port_443_without_sni`], and
-/// [`upstreams_circuit_breaker_without_stats`] find - once for
+/// [`upstreams_port_443_without_sni`],
+/// [`upstreams_circuit_breaker_without_stats`], and
+/// [`plugins_cluster_sync_without_event_bus`] find - once for
 /// the same findings, at the places of [`check_build_keys`]: `running` is
 /// `config` itself at a start, the configuration in use at a reload. Said
 /// there and not where a plugin is built, which is every reload and every
@@ -784,6 +845,10 @@ pub fn check_settings_without_effect(
     warn_once(
         &CIRCUIT_BREAKER_WITHOUT_STATS_REPORTED,
         &upstreams_circuit_breaker_without_stats(config),
+    );
+    warn_once(
+        &CLUSTER_SYNC_WITHOUT_BUS_REPORTED,
+        &plugins_cluster_sync_without_event_bus(config),
     );
 }
 
@@ -1399,6 +1464,43 @@ backend_slow_threshold = "500ms"
         assert_ne!(
             0,
             CIRCUIT_BREAKER_WITHOUT_STATS_REPORTED.load(Ordering::Relaxed)
+        );
+    }
+
+    #[test]
+    fn test_plugins_cluster_sync_without_event_bus() {
+        let cfg = toml_config(
+            r#"
+[plugins.rate_sync]
+category = "limit"
+mode = "exact"
+cluster_sync = true
+max = 10
+
+[plugins.tok_sync]
+category = "token_quota"
+cluster_sync = true
+max = 100
+
+[plugins.tok_telemetry]
+category = "token_quota"
+cluster_sync = true
+max = 0
+"#,
+        )
+        .to_pingap_config(false)
+        .unwrap();
+        let warnings = plugins_cluster_sync_without_event_bus_for(&cfg, false);
+        assert_eq!(
+            vec![
+                "plugin(rate_sync): `cluster_sync = true` requires an etcd:// config backend and has no effect in standalone/control-panel mode".to_string(),
+                "plugin(tok_sync): `cluster_sync = true` requires an etcd:// config backend and has no effect in standalone/control-panel mode".to_string(),
+            ],
+            warnings
+        );
+        assert_eq!(
+            Vec::<String>::new(),
+            plugins_cluster_sync_without_event_bus_for(&cfg, true)
         );
     }
 }

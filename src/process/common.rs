@@ -125,6 +125,10 @@ impl RestartProcessCommand {
         if !self.upgrade_sock.is_empty() {
             command.env(UPGRADE_SOCK_ENV, &self.upgrade_sock);
         }
+        // Always propagate daemon/upgrade via env too so external library
+        // binaries calling `run_with_args` with fixed arguments still take over
+        // the listening sockets and daemonize across restarts.
+        command.env("PINGAP_DAEMON", "1").env("PINGAP_UPGRADE", "1");
         // A directory that is gone by now cannot be started in; the
         // replacement then starts where this process is, as before.
         if let Some(dir) = self.current_dir.as_ref().filter(|dir| dir.is_dir())
@@ -317,15 +321,19 @@ fn try_bind(
 fn try_bind_udp(
     addr: std::net::SocketAddr,
     reuse_port: Option<bool>,
+    ipv6_only: bool,
 ) -> io::Result<()> {
     let socket = socket2::Socket::new(
         socket2::Domain::for_address(addr),
         socket2::Type::DGRAM,
         Some(socket2::Protocol::UDP),
     )?;
-    socket.set_reuse_address(true)?;
     if reuse_port.unwrap_or(true) {
+        socket.set_reuse_address(true)?;
         socket.set_reuse_port(true)?;
+    }
+    if addr.is_ipv6() && ipv6_only {
+        socket.set_only_v6(true)?;
     }
     socket.bind(&addr.into())
 }
@@ -362,6 +370,74 @@ fn probe_unix(name: &str) -> Option<io::Result<()>> {
         Ok(None) => None,
         Err(message) => {
             Some(Err(io::Error::new(io::ErrorKind::InvalidInput, message)))
+        },
+    }
+}
+
+/// Resolves the ports bound by IPv4 UDP listeners in `items`.
+#[cfg(unix)]
+fn collect_udp_v4_ports<F>(
+    items: &[ListenAddress],
+    resolve: &F,
+) -> std::collections::HashSet<u16>
+where
+    F: Fn(&str) -> io::Result<Option<std::net::SocketAddr>>,
+{
+    items
+        .iter()
+        .filter(|item| item.protocol == ListenProtocol::Udp)
+        .filter_map(|item| resolve(&item.addr).ok().flatten())
+        .filter(|addr| addr.is_ipv4())
+        .map(|addr| addr.port())
+        .collect()
+}
+
+/// Resolves the `(addr, ipv6_only)` set of UDP listeners this process already
+/// holds with `SO_REUSEPORT` enabled.
+#[cfg(unix)]
+fn held_reuseport_udp_set<F>(
+    held: &[ListenAddress],
+    resolve: &F,
+) -> std::collections::HashSet<(std::net::SocketAddr, bool)>
+where
+    F: Fn(&str) -> io::Result<Option<std::net::SocketAddr>>,
+{
+    let v4_ports = collect_udp_v4_ports(held, resolve);
+    held.iter()
+        .filter(|item| {
+            item.protocol == ListenProtocol::Udp
+                && item.reuse_port.unwrap_or(true)
+        })
+        .filter_map(|item| {
+            let addr = resolve(&item.addr).ok().flatten()?;
+            Some((addr, addr.is_ipv6() && v4_ports.contains(&addr.port())))
+        })
+        .collect()
+}
+
+/// Probes whether `addr` can be bound by the replacement process.
+#[cfg(unix)]
+fn probe_listen_socket(
+    listen: &ListenAddress,
+    addr: std::net::SocketAddr,
+    wanted_udp_v4_ports: &std::collections::HashSet<u16>,
+    held_reuse_udp: &std::collections::HashSet<(std::net::SocketAddr, bool)>,
+) -> io::Result<()> {
+    match listen.protocol {
+        ListenProtocol::Tcp => try_bind(addr, listen.reuse_port),
+        ListenProtocol::Udp => {
+            let ipv6_only =
+                addr.is_ipv6() && wanted_udp_v4_ports.contains(&addr.port());
+            // Avoid probing a UDP address this process already holds with
+            // SO_REUSEPORT and matching socket options: UDP has no separate
+            // `listen()` step, so a probe socket joins the live SO_REUSEPORT
+            // fan-out group until dropped and could black-hole a datagram.
+            if listen.reuse_port.unwrap_or(true)
+                && held_reuse_udp.contains(&(addr, ipv6_only))
+            {
+                return Ok(());
+            }
+            try_bind_udp(addr, listen.reuse_port, ipv6_only)
         },
     }
 }
@@ -410,12 +486,15 @@ fn unbindable(held: &[ListenAddress], wanted: &[ListenAddress]) -> Vec<String> {
                 .map(|addr| (item.protocol, addr))
         })
         .collect();
+    let wanted_udp_v4_ports = collect_udp_v4_ports(wanted, &resolve);
+    let held_reuse_udp = held_reuseport_udp_set(held, &resolve);
     let mut tried: Vec<(ListenProtocol, &str)> = vec![];
     let mut failed = vec![];
     for listen in wanted {
         let name = listen.addr.as_str();
-        // TCP listeners are handed over via Pingora's upgrade socket; UDP
-        // listeners bind fresh via SO_REUSEPORT so we still probe them.
+        // TCP listeners matched by name are handed over via `upgrade_sock`;
+        // UDP listeners are resolved first and skip `try_bind_udp` only when
+        // already held with `SO_REUSEPORT` and matching `ipv6_only`.
         if (listen.protocol == ListenProtocol::Tcp
             && held.iter().any(|item| {
                 item.protocol == ListenProtocol::Tcp && item.addr == name
@@ -444,13 +523,18 @@ fn unbindable(held: &[ListenAddress], wanted: &[ListenAddress]) -> Vec<String> {
                 continue;
             },
         };
-        let Err(e) = (match listen.protocol {
-            ListenProtocol::Tcp => try_bind(addr, listen.reuse_port),
-            ListenProtocol::Udp => try_bind_udp(addr, listen.reuse_port),
-        }) else {
+        let Err(e) = probe_listen_socket(
+            listen,
+            addr,
+            &wanted_udp_v4_ports,
+            &held_reuse_udp,
+        ) else {
             continue;
         };
-        let ours = e.kind() == io::ErrorKind::AddrInUse
+        // Only TCP sockets are transferred across upgrade_sock; UDP listeners
+        // rebind from scratch and must not be excused by a releasing overlap.
+        let ours = listen.protocol == ListenProtocol::Tcp
+            && e.kind() == io::ErrorKind::AddrInUse
             && released.iter().any(|(r_proto, r_addr)| {
                 *r_proto == listen.protocol && overlaps(r_addr, &addr)
             });
@@ -1142,11 +1226,14 @@ mod tests {
         .unwrap();
         reuse_sock.set_reuse_address(true).unwrap();
         reuse_sock.set_reuse_port(true).unwrap();
-        let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let reuse_addr = probe.local_addr().unwrap();
-        drop(probe);
-        reuse_sock.bind(&reuse_addr.into()).unwrap();
+        let bind_addr: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+        reuse_sock.bind(&bind_addr.into()).unwrap();
+        let reuse_addr = reuse_sock.local_addr().unwrap().as_socket().unwrap();
         let reuse_str = reuse_addr.to_string();
+        assert_eq!(
+            none,
+            unbindable(&[], &[listen_udp(&reuse_str, Some(true))])
+        );
         assert_eq!(
             none,
             unbindable(
@@ -1154,6 +1241,56 @@ mod tests {
                 &[listen_udp(&reuse_str, Some(true))],
             )
         );
+    }
+
+    #[test]
+    fn test_unbindable_skips_probe_for_already_held_reuseport_udp() {
+        let listen_udp = |addr: &str, reuse_port: Option<bool>| ListenAddress {
+            protocol: ListenProtocol::Udp,
+            addr: addr.to_string(),
+            reuse_port,
+        };
+        let none = Vec::<String>::new();
+
+        // Non-reuseport socket: a real try_bind_udp probe would fail AddrInUse,
+        // so returning empty proves the probe is skipped when held & wanted
+        // both use SO_REUSEPORT.
+        let busy_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let busy_addr = busy_sock.local_addr().unwrap().to_string();
+        assert_eq!(
+            none,
+            unbindable(
+                &[listen_udp(&busy_addr, Some(true))],
+                &[listen_udp(&busy_addr, Some(true))],
+            )
+        );
+
+        // Flipping reuse_port from false -> true still probes and fails.
+        let failed = unbindable(
+            &[listen_udp(&busy_addr, Some(false))],
+            &[listen_udp(&busy_addr, Some(true))],
+        );
+        assert_eq!(1, failed.len(), "{failed:?}");
+
+        // Flipping reuse_port from true -> false still probes and fails against
+        // a live SO_REUSEPORT socket.
+        let reuse_sock = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        )
+        .unwrap();
+        reuse_sock.set_reuse_address(true).unwrap();
+        reuse_sock.set_reuse_port(true).unwrap();
+        let bind_addr: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+        reuse_sock.bind(&bind_addr.into()).unwrap();
+        let reuse_addr = reuse_sock.local_addr().unwrap().as_socket().unwrap();
+        let reuse_str = reuse_addr.to_string();
+        let failed_disable = unbindable(
+            &[listen_udp(&reuse_str, Some(true))],
+            &[listen_udp(&reuse_str, Some(false))],
+        );
+        assert_eq!(1, failed_disable.len(), "{failed_disable:?}");
     }
 
     #[test]
@@ -1270,5 +1407,62 @@ mod tests {
     fn test_new_ready_notify_service_needs_the_env() {
         // The variable is never set in the test process.
         assert_eq!(true, new_ready_notify_service().is_none());
+    }
+
+    #[test]
+    fn test_restart_command_carries_daemon_and_upgrade_in_env() {
+        let cmd = RestartProcessCommand {
+            exec_path: PathBuf::from("/bin/true"),
+            ready_sock: sock_path("env-check"),
+            upgrade_sock: "/tmp/pingap_upgrade.sock".to_string(),
+            args: vec![
+                "-d".to_string(),
+                "-u".to_string(),
+                "-c=/tmp/pingap.toml".to_string(),
+            ],
+            ..Default::default()
+        };
+        let command = cmd.command();
+        let envs: Vec<(String, String)> = command
+            .get_envs()
+            .filter_map(|(k, v)| {
+                Some((
+                    k.to_string_lossy().into_owned(),
+                    v?.to_string_lossy().into_owned(),
+                ))
+            })
+            .collect();
+        assert_eq!(
+            true,
+            envs.iter()
+                .any(|(k, v)| k == "PINGAP_DAEMON" && !v.is_empty()),
+            "expected PINGAP_DAEMON in restart env, got {envs:?}"
+        );
+        assert_eq!(
+            true,
+            envs.iter()
+                .any(|(k, v)| k == "PINGAP_UPGRADE" && !v.is_empty()),
+            "expected PINGAP_UPGRADE in restart env, got {envs:?}"
+        );
+    }
+
+    #[test]
+    fn test_unbindable_udp_released_overlap_is_refused() {
+        let listen_udp = |addr: &str, reuse_port: Option<bool>| ListenAddress {
+            protocol: ListenProtocol::Udp,
+            addr: addr.to_string(),
+            reuse_port,
+        };
+        let held_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = held_sock.local_addr().unwrap().port();
+        let failed = unbindable(
+            &[listen_udp(&format!("0.0.0.0:{port}"), Some(false))],
+            &[listen_udp(&format!("127.0.0.1:{port}"), Some(false))],
+        );
+        assert_eq!(
+            1,
+            failed.len(),
+            "UDP does not hand over sockets, so released overlap must not excuse AddrInUse"
+        );
     }
 }

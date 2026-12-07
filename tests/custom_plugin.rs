@@ -13,9 +13,10 @@
 // limitations under the License.
 
 use pingap::{
-    Ctx, HttpResponse, Plugin, PluginConf, PluginStep, RequestPluginResult,
-    Session, async_trait, get_hash_key, get_str_conf, plugin_factory,
-    register_plugin, run_with_args,
+    Bytes, Ctx, HttpResponse, PingoraResult, Plugin, PluginConf, PluginStep,
+    RequestPluginResult, ResponseBodyPluginResult, ResponseHeader, Session,
+    async_trait, get_hash_key, get_str_conf, plugin_factory, register_plugin,
+    run_with_args,
 };
 use pretty_assertions::assert_eq;
 use std::borrow::Cow;
@@ -37,10 +38,20 @@ impl Plugin for CustomBannerPlugin {
         _step: PluginStep,
         _session: &mut Session,
         _ctx: &mut Ctx,
-    ) -> pingora::Result<RequestPluginResult> {
+    ) -> PingoraResult<RequestPluginResult> {
         Ok(RequestPluginResult::Respond(HttpResponse::text(
             self.banner.clone(),
         )))
+    }
+
+    fn handle_response_body(
+        &self,
+        _session: &mut Session,
+        _ctx: &mut Ctx,
+        _body: &mut Option<Bytes>,
+        _end_of_stream: bool,
+    ) -> PingoraResult<ResponseBodyPluginResult> {
+        Ok(ResponseBodyPluginResult::Unchanged)
     }
 }
 
@@ -61,23 +72,20 @@ fn test_compile_time_custom_plugin_registration_and_validation() {
     })
     .expect("custom plugin should register once");
 
-    // Re-registering built-in or already-registered categories fails.
-    assert_eq!(
-        true,
-        register_plugin("mock", |_| Err(pingap::PluginError::NotFound {
-            category: "mock".to_string()
-        }))
-        .is_err()
-    );
-    assert_eq!(
-        true,
-        register_plugin("custom_test_banner", |_| Err(
-            pingap::PluginError::NotFound {
-                category: "custom_test_banner".to_string()
-            }
-        ))
-        .is_err()
-    );
+    // Re-registering built-in, binary, or already-registered categories fails safely.
+    for reserved in ["mock", "admin", "stats", "health", "custom_test_banner"] {
+        assert_eq!(
+            true,
+            register_plugin(reserved, |_| Err(pingap::PluginError::NotFound {
+                category: reserved.to_string()
+            }))
+            .is_err(),
+            "expected duplicate registration error for {reserved}"
+        );
+    }
+    let _header =
+        ResponseHeader::build(200, None).expect("build response header");
+    let _body_bytes = Bytes::from_static(b"ok");
 
     let mut valid_conf = PluginConf::new();
     valid_conf.insert("category".to_string(), "custom_test_banner".into());

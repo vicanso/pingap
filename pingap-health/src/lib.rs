@@ -28,10 +28,51 @@ static LOG_TARGET: &str = "pingap::health";
 
 mod grpc;
 mod http;
+mod udp;
 mod websocket;
 pub use grpc::GrpcHealthCheck;
 pub use http::HealthCheckConf;
+pub use udp::UdpHealthCheck;
 pub use websocket::WebSocketHealthCheck;
+
+struct DisabledHealthCheck {
+    name: String,
+    consecutive_success: usize,
+    consecutive_failure: usize,
+    health_changed_callback: Option<HealthObserveCallback>,
+}
+
+#[async_trait::async_trait]
+impl HealthCheck for DisabledHealthCheck {
+    async fn check(
+        &self,
+        _target: &pingora::lb::Backend,
+    ) -> pingora::Result<()> {
+        Ok(())
+    }
+
+    async fn health_status_change(
+        &self,
+        target: &pingora::lb::Backend,
+        healthy: bool,
+    ) {
+        if let Some(callback) = &self.health_changed_callback {
+            callback.observe(target, healthy).await;
+        }
+    }
+
+    fn backend_summary(&self, target: &pingora::lb::Backend) -> String {
+        format!("{}: {}", self.name, target.addr)
+    }
+
+    fn health_threshold(&self, success: bool) -> usize {
+        if success {
+            self.consecutive_success
+        } else {
+            self.consecutive_failure
+        }
+    }
+}
 
 /// Creates a new internal error
 fn new_internal_error(status: u16, message: impl ToString) -> pingora::BError {
@@ -259,6 +300,17 @@ pub fn new_health_check_with_peer(
                 check.peer_template.options.custom_l4 = connector;
                 Box::new(check)
             },
+            HealthCheckSchema::Udp => Box::new(UdpHealthCheck::new(
+                name,
+                &health_check_conf,
+                health_changed_callback,
+            )),
+            HealthCheckSchema::None => Box::new(DisabledHealthCheck {
+                name: name.to_string(),
+                consecutive_success: health_check_conf.consecutive_success,
+                consecutive_failure: health_check_conf.consecutive_failure,
+                health_changed_callback,
+            }),
         };
     Ok((health_check_conf, hc))
 }
@@ -275,6 +327,10 @@ pub enum HealthCheckSchema {
     Ws,
     /// WebSocket upgrade handshake over TLS
     Wss,
+    /// UDP datagram probe
+    Udp,
+    /// Disable active health checks
+    None,
 }
 
 #[cfg(test)]
@@ -290,7 +346,7 @@ mod tests {
                 .try_into()
                 .unwrap();
         assert_eq!(
-            r###"HealthCheckConf { schema: Tcp, host: "upstreamname", path: "", connection_timeout: 3s, read_timeout: 3s, check_frequency: 10s, reuse_connection: false, consecutive_success: 2, consecutive_failure: 1, service: "", tls: false, parallel_check: false, expect_status: [], check_port: None, expect_body: None }"###,
+            r###"HealthCheckConf { schema: Tcp, host: "upstreamname", path: "", connection_timeout: 3s, read_timeout: 3s, check_frequency: 10s, reuse_connection: false, consecutive_success: 2, consecutive_failure: 1, service: "", tls: false, parallel_check: false, expect_status: [], check_port: None, expect_body: None, udp_send: [], udp_expect: None }"###,
             format!("{tcp_check:?}")
         );
         let tcp_check = new_tcp_health_check("", &tcp_check, None);
@@ -315,6 +371,81 @@ mod tests {
                 .starts_with("Invalid health check schema: ftp"),
             "{err}"
         );
+
+        let (none_conf, _) = new_health_check("udp_up", "none", None).unwrap();
+        assert_eq!(HealthCheckSchema::None, none_conf.schema);
+        let (off_conf, _) = new_health_check("udp_up", "OFF", None).unwrap();
+        assert_eq!(HealthCheckSchema::None, off_conf.schema);
+        let (udp_conf, _) = new_health_check(
+            "udp_up",
+            "udp://udp_up?send=ping&expect=pong&read_timeout=200ms",
+            None,
+        )
+        .unwrap();
+        assert_eq!(HealthCheckSchema::Udp, udp_conf.schema);
+        assert_eq!(b"ping", udp_conf.udp_send.as_slice());
+        assert_eq!(Some(b"pong".to_vec()), udp_conf.udp_expect);
+    }
+
+    #[tokio::test]
+    async fn test_udp_and_disabled_health_checks() {
+        use pingora::lb::Backend;
+
+        let live = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let live_addr = live.local_addr().unwrap();
+        let (_, disabled_hc) =
+            new_health_check("udp_disabled", "none", None).unwrap();
+        let live_backend = Backend::new(&live_addr.to_string()).unwrap();
+        assert_eq!(true, disabled_hc.check(&live_backend).await.is_ok());
+
+        let (_, bare_udp_hc) = new_health_check(
+            "udp_bare",
+            "udp://udp_bare?read_timeout=150ms",
+            None,
+        )
+        .unwrap();
+        assert_eq!(true, bare_udp_hc.check(&live_backend).await.is_ok());
+
+        // Closed UDP port elicits ICMP Port Unreachable on loopback.
+        let closed_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let closed_addr = closed_sock.local_addr().unwrap();
+        drop(closed_sock);
+        let closed_backend = Backend::new(&closed_addr.to_string()).unwrap();
+        assert_eq!(true, bare_udp_hc.check(&closed_backend).await.is_err());
+
+        // UDP send/expect probe validates matching and mismatching responses.
+        let responder =
+            tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let resp_addr = responder.local_addr().unwrap();
+        let resp_task = tokio::spawn(async move {
+            let mut buf = [0u8; 32];
+            for _ in 0..2 {
+                let (n, peer) = responder.recv_from(&mut buf).await.unwrap();
+                if &buf[..n] == b"ping" {
+                    responder.send_to(b"pong", peer).await.unwrap();
+                } else {
+                    responder.send_to(b"nope", peer).await.unwrap();
+                }
+            }
+        });
+
+        let resp_backend = Backend::new(&resp_addr.to_string()).unwrap();
+        let (_, match_hc) = new_health_check(
+            "udp_echo",
+            "udp://udp_echo?send=ping&expect=pong&read_timeout=300ms",
+            None,
+        )
+        .unwrap();
+        assert_eq!(true, match_hc.check(&resp_backend).await.is_ok());
+
+        let (_, mismatch_hc) = new_health_check(
+            "udp_mismatch",
+            "udp://udp_mismatch?send=other&expect=pong&read_timeout=300ms",
+            None,
+        )
+        .unwrap();
+        assert_eq!(true, mismatch_hc.check(&resp_backend).await.is_err());
+        resp_task.await.unwrap();
     }
 
     /// No `health_check` at all is `tcp://` with the documented defaults,

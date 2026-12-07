@@ -18,10 +18,19 @@
 //! implementations before invoking [`run`] or [`run_with_args`] so custom
 //! plugins and built-in plugins run inside a single compiled binary:
 //!
+//! - When depending on `pingap` via `git` (instead of crates.io), run
+//!   `make build-web` in the repository first so `dist/` exists for the
+//!   embedded Admin UI assets.
+//! - Pass `argv[0]` (the program name) as the first element when calling
+//!   [`run_with_args`], e.g. `pingap::run_with_args(["my-gw", "-c", "/etc/gw.toml"])`.
+//! - One-shot commands (`-t`, `--template`, `--version`, `--help`, imports)
+//!   return `Ok(())`; entering the proxy serving loop terminates via
+//!   `std::process::exit(0)` after flushing logs and webhooks on shutdown.
+//!
 //! ```rust,no_run
 //! use pingap::{
-//!     async_trait, Ctx, HttpResponse, Plugin, PluginConf, PluginError,
-//!     PluginStep, RequestPluginResult, Session,
+//!     async_trait, Ctx, HttpResponse, PingoraResult, Plugin, PluginConf,
+//!     PluginError, PluginStep, RequestPluginResult, Session,
 //! };
 //! use std::borrow::Cow;
 //! use std::sync::Arc;
@@ -41,7 +50,7 @@
 //!         _step: PluginStep,
 //!         _session: &mut Session,
 //!         _ctx: &mut Ctx,
-//!     ) -> pingora::Result<RequestPluginResult> {
+//!     ) -> PingoraResult<RequestPluginResult> {
 //!         Ok(RequestPluginResult::Continue)
 //!     }
 //! }
@@ -73,16 +82,21 @@ use std::ffi::OsString;
 use std::sync::Arc;
 
 pub use async_trait::async_trait;
+pub use bytes::Bytes;
+pub use http;
 pub use pingap_config::PluginConf;
 pub use pingap_core::{
     Ctx, HttpResponse, Plugin, PluginStep, RequestPluginResult,
-    ResponsePluginResult,
+    ResponseBodyPluginResult, ResponsePluginResult,
 };
 pub use pingap_plugin::{
     Error as PluginError, PluginFactory, get_bool_conf, get_hash_key,
     get_int_conf, get_step_conf, get_str_conf, get_str_slice_conf,
 };
+pub use pingora;
+pub use pingora::http::{RequestHeader, ResponseHeader};
 pub use pingora::proxy::Session;
+pub use pingora::{BError, Error as PingoraError, Result as PingoraResult};
 
 mod app;
 mod certificates;
@@ -122,12 +136,22 @@ where
 
 /// Runs Pingap reading CLI flags and `PINGAP_*` environment variables from the
 /// current process.
+///
+/// One-shot commands (`-t`, `--template`, `--version`, `--help`, imports)
+/// return `Ok(())`; once the proxy serving loop starts, shutdown terminates
+/// the process via `std::process::exit(0)` after flushing logs and webhooks.
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     app::run()
 }
 
-/// Runs Pingap with explicit CLI arguments (overlaid with `PINGAP_*` environment
-/// variables).
+/// Runs Pingap with explicit CLI arguments (overlaid with `PINGAP_*`
+/// environment variables).
+///
+/// `args` follows `argv` convention: the first element (`args[0]`) is the
+/// program name, e.g. `run_with_args(["my-gw", "-c", "/etc/gw.toml"])`.
+/// Returns `Err` on invalid flags or startup failure; `--help` / `--version`
+/// and `-t` return `Ok(())`; entering the proxy serving loop terminates via
+/// `std::process::exit(0)` after flushing logs and webhooks on shutdown.
 pub fn run_with_args<I, T>(args: I) -> Result<(), Box<dyn std::error::Error>>
 where
     I: IntoIterator<Item = T>,

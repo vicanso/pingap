@@ -3653,9 +3653,11 @@ impl Plugin for AdminServe {
 /// Puts the `admin` plugin into the plugin factory: see
 /// [`super::plugin_factory`].
 pub(super) fn register() {
-    get_plugin_factory()
+    if let Err(err) = get_plugin_factory()
         .register("admin", |params| Ok(Arc::new(AdminServe::new(params)?)))
-        .expect("plugin category is registered once");
+    {
+        warn!(target: LOG_TARGET, error = %err, "register builtin plugin fail");
+    }
 }
 
 #[cfg(test)]

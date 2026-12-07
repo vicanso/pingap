@@ -564,19 +564,6 @@ pub(crate) fn unread_keys(value: &PluginConf) -> Vec<String> {
     if matches!(tag.as_str(), "" | "ip")
         && !get_str_conf(value, "key").is_empty()
     {
-        if value.contains_key("sync_interval")
-            && !get_bool_conf(value, "cluster_sync")
-        {
-            found.push(
-                "sync_interval is only read when cluster_sync = true"
-                    .to_string(),
-            );
-        }
-        if get_bool_conf(value, "cluster_sync")
-            && get_int_conf(value, "max") == 0
-        {
-            found.push("cluster_sync has no effect when max = 0".to_string());
-        }
         found.push(
             "key is only read with a header, cookie or query tag, not with tag ip"
                 .to_string(),
@@ -589,8 +576,16 @@ pub(crate) fn unread_keys(value: &PluginConf) -> Vec<String> {
             "sync_interval is only read when cluster_sync = true".to_string(),
         );
     }
-    if get_bool_conf(value, "cluster_sync") && get_int_conf(value, "max") == 0 {
-        found.push("cluster_sync has no effect when max = 0".to_string());
+    if get_bool_conf(value, "cluster_sync") {
+        if get_int_conf(value, "max") == 0 {
+            found.push("cluster_sync has no effect when max = 0".to_string());
+        } else {
+            crate::check_cluster_sync_interval_unread(
+                value,
+                Duration::from_secs(60),
+                &mut found,
+            );
+        }
     }
     found
 }
@@ -1239,5 +1234,18 @@ sync_interval = "500ms""#,
         let deltas = plugin.rate.drain_local_deltas();
         assert_eq!(1, deltas.len());
         assert_eq!(123, deltas[0].delta);
+
+        assert_eq!(
+            vec![
+                "sync_interval should be shorter than interval when cluster_sync = true, or most remote deltas expire before arriving".to_string()
+            ],
+            unread_keys(&parse_conf(
+                r#"category = "token_quota"
+max = 100
+cluster_sync = true
+interval = "1s"
+sync_interval = "1s""#,
+            ))
+        );
     }
 }

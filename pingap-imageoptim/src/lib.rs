@@ -599,11 +599,11 @@ impl Plugin for ImageOptim {
 /// first used; a program of its own that uses this crate calls it before it
 /// creates the plugin.
 pub fn register() {
-    get_plugin_factory()
-        .register("image_optim", |params| {
-            Ok(Arc::new(ImageOptim::new(params)?))
-        })
-        .expect("plugin category is registered once");
+    if let Err(err) = get_plugin_factory().register("image_optim", |params| {
+        Ok(Arc::new(ImageOptim::new(params)?))
+    }) {
+        warn!(error = %err, "register image_optim plugin fail");
+    }
 }
 
 #[cfg(test)]

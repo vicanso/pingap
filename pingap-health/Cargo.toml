@@ -22,12 +22,13 @@ rand = { workspace = true }
 sha1 = { workspace = true }
 snafu = { workspace = true }
 strum = { workspace = true }
+tokio = { workspace = true, features = ["net", "io-util", "time"] }
 tracing = { workspace = true }
 url = { workspace = true }
 
 [dev-dependencies]
 pretty_assertions = { workspace = true }
-tokio = { workspace = true, features = ["net", "io-util", "rt", "macros"] }
+tokio = { workspace = true, features = ["rt", "macros"] }
 # A real gRPC health server for the gRPC check's tests; the check itself
 # speaks the protocol over pingora and needs neither.
 tonic = { workspace = true }

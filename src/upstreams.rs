@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use arc_swap::ArcSwap;
-use pingap_config::UpstreamConf;
+use pingap_config::{PingapConfig, UpstreamConf};
 use pingap_core::{Error, NotificationSender};
 use pingap_upstream::{
     Upstream, UpstreamProvider, Upstreams, new_ahash_upstreams,
@@ -48,6 +48,51 @@ impl UpstreamProvider for Provider {
             .map(|(k, v)| (k.to_string(), v.clone()))
             .collect()
     }
+}
+
+/// Returns a cloned upstream map where upstreams used exclusively by UDP
+/// streams and lacking an explicit `health_check` default to `"none"`,
+/// avoiding spurious TCP connect checks against UDP-only backends.
+pub fn effective_upstreams_for_config(
+    config: &PingapConfig,
+) -> HashMap<String, UpstreamConf> {
+    let mut non_udp_refs = AHashSet::new();
+    for loc in config.locations.values() {
+        if let Some(up) = loc.upstream.as_deref() {
+            non_udp_refs.insert(up);
+        }
+    }
+    let mut udp_refs = AHashSet::new();
+    for stream in config.streams.values() {
+        if stream.is_udp() {
+            if let Some(up) = stream.upstream.as_deref() {
+                udp_refs.insert(up);
+            }
+            continue;
+        }
+        if let Some(up) = stream.upstream.as_deref() {
+            non_udp_refs.insert(up);
+        }
+        if let Some(routes) = &stream.sni_routes {
+            for upstream in routes.values() {
+                non_udp_refs.insert(upstream.as_str());
+            }
+        }
+    }
+    let mut upstreams = config.upstreams.clone();
+    for (name, up) in &mut upstreams {
+        let is_udp_only = udp_refs.contains(name.as_str())
+            && !non_udp_refs.contains(name.as_str());
+        if is_udp_only
+            && up
+                .health_check
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+        {
+            up.health_check = Some("none".to_string());
+        }
+    }
+    upstreams
 }
 
 static UPSTREAM_PROVIDER: LazyLock<Arc<Provider>> = LazyLock::new(|| {
@@ -221,5 +266,76 @@ mod tests {
         assert!(provider.get("up_reload_test").is_some());
         remove_unconfigured_upstreams(&empty);
         assert!(provider.get("up_reload_test").is_none());
+    }
+
+    #[test]
+    fn test_effective_upstreams_for_config_disables_check_for_udp_only() {
+        use pingap_config::{LocationConf, StreamConf};
+
+        let mut cfg = PingapConfig::default();
+        cfg.upstreams.insert(
+            "udp_only".to_string(),
+            UpstreamConf {
+                addrs: vec!["127.0.0.1:5353".to_string()],
+                ..Default::default()
+            },
+        );
+        cfg.upstreams.insert(
+            "udp_explicit".to_string(),
+            UpstreamConf {
+                addrs: vec!["127.0.0.1:5354".to_string()],
+                health_check: Some("udp://udp_explicit".to_string()),
+                ..Default::default()
+            },
+        );
+        cfg.upstreams.insert(
+            "shared".to_string(),
+            UpstreamConf {
+                addrs: vec!["127.0.0.1:5355".to_string()],
+                ..Default::default()
+            },
+        );
+        cfg.streams.insert(
+            "s_udp_only".to_string(),
+            StreamConf {
+                addr: "127.0.0.1:15353".to_string(),
+                protocol: Some("udp".to_string()),
+                upstream: Some("udp_only".to_string()),
+                ..Default::default()
+            },
+        );
+        cfg.streams.insert(
+            "s_udp_explicit".to_string(),
+            StreamConf {
+                addr: "127.0.0.1:15354".to_string(),
+                protocol: Some("udp".to_string()),
+                upstream: Some("udp_explicit".to_string()),
+                ..Default::default()
+            },
+        );
+        cfg.streams.insert(
+            "s_udp_shared".to_string(),
+            StreamConf {
+                addr: "127.0.0.1:15355".to_string(),
+                protocol: Some("udp".to_string()),
+                upstream: Some("shared".to_string()),
+                ..Default::default()
+            },
+        );
+        cfg.locations.insert(
+            "http_shared".to_string(),
+            LocationConf {
+                upstream: Some("shared".to_string()),
+                ..Default::default()
+            },
+        );
+
+        let effective = effective_upstreams_for_config(&cfg);
+        assert_eq!(Some("none"), effective["udp_only"].health_check.as_deref());
+        assert_eq!(
+            Some("udp://udp_explicit"),
+            effective["udp_explicit"].health_check.as_deref()
+        );
+        assert_eq!(None, effective["shared"].health_check.as_deref());
     }
 }

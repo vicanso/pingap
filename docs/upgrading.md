@@ -84,14 +84,19 @@ What is on `main` and in no release yet.
   unchanged when unset:
   - `[streams.*]` adds Layer 4 listeners isolated from the L7 HTTP proxy
     for plain TCP forwarding (`upstream`), connectionless UDP datagram forwarding
-    (`protocol = "udp"`, bounded ephemeral `UDP Session` reclamation via
-    `udp_responses` / `idle_timeout` / `max_connections`, default Unix
-    `SO_REUSEPORT` handover + drain on restart, and `(protocol, addr)` listener
+    (`protocol = "udp"`, bounded ephemeral `UDP Session` reclamation per
+    forwarded request where `responses >= udp_responses * requests`, monotonic
+    `idle_timeout`, `max_connections`, automatic `"none"` health check default
+    for UDP-only upstreams when unset alongside optional `udp://` probes,
+    wildcard `IP_PKTINFO`/`IPV6_RECVPKTINFO` source/destination fidelity,
+    normalized UDP overlap checks, default Unix `SO_REUSEPORT` handover with
+    immediate listener close on shutdown drain, and `(protocol, addr)` listener
     uniqueness so TCP/HTTP and UDP can share ports such as `:53`), TLS SNI
     passthrough (`sni_routes`, `sni_read_timeout`), and local TLS termination /
     mTLS (`global_certificates`, `tls_cipher_list`, `tls_ciphersuites`,
     `tls_min_version`, `tls_max_version`, `tls_client_ca`,
-    `tls_client_auth`, `tls_client_crl`), along with `access_log` (presets
+    `tls_client_auth`, `tls_client_crl`, rejecting mismatched policies and
+    `acme-tls/1` challenge sessions), along with `access_log` (presets
     `combined`/`common`/`short`/`tiny`/`json` and `{stream}`, `{tls_*}`,
     `{pp_*}`, etc.), `proxy_protocol` (TCP), and `send_proxy_protocol` (`v1`/`v2`
     on TCP; `v2` `DGRAM` header `0x12`/`0x22` on UDP). Under `tls-rustls`, stream `tls_cipher_list` / `tls_ciphersuites` /
@@ -261,9 +266,13 @@ What is on `main` and in no release yet.
   `set_enabled`), `resolve_static_backends`, and `backend_hash_key` for
   live static endpoint updates; see
   [pingap-discovery](../pingap-discovery/README.md).
+- **pingap-health**: adds `HealthCheckSchema::{Udp, None}`, `UdpHealthCheck`
+  (`udp://host?send=...&expect=...`), and `"none"` / `"off"` active health check
+  opt-out.
 - **pingap-upstream**: adds `prepare_upstreams` and `PreparedUpstreams` for
   two-phase live upstream reloads (in-place Endpoint Refresh and
-  state-migrating Upstream Rebuild), adds `BackendStats::with_slow_threshold`,
+  state-migrating Upstream Rebuild), adds `Upstream::select_udp_peer`, adds
+  `BackendStats::with_slow_threshold`,
   `BackendStats::slow_threshold`, `BackendStats::on_response_with_latency`,
   and a `slow_threshold` parameter to `BackendStats::matches_config`, and
   replaces the public `Upstream.key` field with `Upstream::key(&self) -> String`.
@@ -282,7 +291,7 @@ What is on `main` and in no release yet.
   `OtelTracer::new_upstream_span` takes `impl Into<Cow<'static, str>>`,
   `ConnectionInfo` adds `proxy_protocol_tlvs: Option<Arc<ProxyProtocolTlvs>>`,
   `ConnInfo` and `DigestDetail` add `tls_client_auth_policy_id: u128`,
-  `TlsHandshakeInfo` adds `client_auth_policy_id: u128`,
+  `TlsHandshakeInfo` adds `client_auth_policy_id: u128` and `acme_alpn: bool`,
   `CtxLogField` adds `ProxyProtocol*` and `LlmPromptTokens` /
   `LlmCompletionTokens` / `LlmTotalTokens`,
   `LlmTokenUsage`, `UpstreamAttemptAction`, and `UpstreamAttemptHook` are
@@ -291,7 +300,9 @@ What is on `main` and in no release yet.
   `QuotaDelta`, `ClusterQuotaEvent`, `ClusterQuotaRegistry`, and the
   process-wide registry helpers (`global_cluster_quota_registry`,
   `register_cluster_quota`, `drain_due_cluster_quota_events`,
-  `apply_cluster_quota_event`), and `RequestState` /
+  `apply_cluster_quota_event`), `ClusterQuotaEvent::event_id`,
+  `ClusterQuotaRegistry::register_or_get`, and `requeue_events`, and
+  `RequestState` /
   `CacheInfo` add `internal_subrequest`, `CacheSliceConfig`, `slice`, and
   `plain_base_keys` for segmented range caching.
   (`PluginCategory` in `pingap-config` adds `TokenQuota` and `CredentialPool`,
@@ -307,7 +318,7 @@ What is on `main` and in no release yet.
 - **pingap-logger**: `Parser` adds `needs_latency`, and `StreamLogContext`,
   `StreamLogParser`, and `StreamLogger` are added.
 - **pingap-certificate**: `TlsSettingParams` adds `client_crl: Option<String>`,
-  `tls_handshake_info` takes `client_auth_policy_id: u128`,
+  `tls_handshake_info` takes `client_auth_policy_id: u128` and `acme_alpn: bool`,
   `validate_streams_tls_for_backend` and
   `validate_certificates_tls_for_backend` are exported alongside
   `validate_servers_tls_for_backend`, and per-SNI / live-reload client auth
@@ -322,7 +333,9 @@ What is on `main` and in no release yet.
 - **pingap** (root crate library entry point `src/lib.rs`): exposes
   `register_plugin`, `plugin_factory`, `run`, `run_with_args`, and re-exported
   plugin authoring types (`Plugin`, `PluginConf`, `Ctx`, `HttpResponse`,
-  `Session`, config getters) so downstream Rust binaries can compile custom
+  `Session`, `Bytes`, `http`, `RequestHeader`, `ResponseHeader`,
+  `ResponseBodyPluginResult`, `BError`, `PingoraError`, `PingoraResult`,
+  `pingora`, config getters) so downstream Rust binaries can compile custom
   plugins alongside Pingap in a single executable.
 
 ## 0.16.0 to 0.16.2

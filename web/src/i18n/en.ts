@@ -863,9 +863,9 @@ export default {
     maxConnectionsPlaceholder:
       "Max concurrent connections (unlimited when unset)",
     udpResponses: "UDP Responses",
-    udpResponsesPlaceholder: "Expected backend reply datagrams (UDP only)",
+    udpResponsesPlaceholder: "Expected backend replies per request (UDP only)",
     udpResponsesTips:
-      "UDP only: 0 = fire-and-forget, N = reclaim session immediately after N replies, unset = keep until idle_timeout.",
+      "UDP only: 0 = fire-and-forget, N = reclaim session once received replies >= N * client requests, unset = keep until idle_timeout.",
     allowIps: "Allow IP / CIDR",
     allowIpsPlaceholder: "Input allowed IP or CIDR(e.g. 10.0.0.0/8)",
     denyIps: "Deny IP / CIDR",

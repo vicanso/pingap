@@ -3555,7 +3555,8 @@ impl PingapConfig {
         upstream_names: &[String],
         listen_addr_list: &mut Vec<(&'static str, String)>,
     ) -> Result<()> {
-        for (name, stream) in &self.streams {
+        let mut udp_bound: Vec<UdpBoundAddr> = Vec::new();
+        for (stream_idx, (name, stream)) in self.streams.iter().enumerate() {
             if stream.proxy_protocol.unwrap_or_default()
                 && self
                     .basic
@@ -3572,27 +3573,13 @@ impl PingapConfig {
             if entry_has_reference(stream) {
                 continue;
             }
-            let proto = if stream.is_udp() { "udp" } else { "tcp" };
-            for addr in stream
-                .addr
-                .split(',')
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-            {
-                let key = (proto, addr.to_string());
-                if listen_addr_list.contains(&key) {
-                    return Err(Error::Invalid {
-                        message: if stream.is_udp() {
-                            format!("{addr} (udp) is inused by other stream")
-                        } else {
-                            format!(
-                                "{addr} is inused by other server or stream"
-                            )
-                        },
-                    });
-                }
-                listen_addr_list.push(key);
-            }
+            self.validate_stream_addrs(
+                stream_idx,
+                stream,
+                listen_addr_list,
+                &mut udp_bound,
+            )?;
+            self.validate_udp_upstream_proxy_protocol(name, stream)?;
             stream
                 .validate_with_upstreams(Some(upstream_names))
                 .map_err(|e| Error::Invalid {
@@ -3603,6 +3590,109 @@ impl PingapConfig {
                         other => format!("stream({name}): {other}"),
                     },
                 })?;
+        }
+        Ok(())
+    }
+
+    fn validate_stream_addrs(
+        &self,
+        stream_idx: usize,
+        stream: &StreamConf,
+        listen_addr_list: &mut Vec<(&'static str, String)>,
+        udp_bound: &mut Vec<UdpBoundAddr>,
+    ) -> Result<()> {
+        let proto = if stream.is_udp() { "udp" } else { "tcp" };
+        let raw_addrs: Vec<&str> = stream
+            .addr
+            .split(',')
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .collect();
+        let parsed_udp: Vec<Option<(std::net::IpAddr, u16)>> =
+            if stream.is_udp() {
+                raw_addrs
+                    .iter()
+                    .map(|raw| parse_normalized_udp_addr(raw))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        let has_paired_v4 =
+            parsed_udp.iter().flatten().any(|(ip, _)| ip.is_ipv4());
+        for (addr_idx, &addr) in raw_addrs.iter().enumerate() {
+            let key = (proto, addr.to_string());
+            if listen_addr_list.contains(&key) {
+                return Err(Error::Invalid {
+                    message: if stream.is_udp() {
+                        format!("{addr} (udp) is inused by other stream")
+                    } else {
+                        format!("{addr} is inused by other server or stream")
+                    },
+                });
+            }
+            if let Some((ip, port)) =
+                parsed_udp.get(addr_idx).copied().flatten()
+            {
+                let candidate = UdpBoundAddr {
+                    stream_idx,
+                    ip,
+                    port,
+                    has_paired_v4,
+                    raw: addr.to_string(),
+                };
+                if let Some(conflict) = udp_bound
+                    .iter()
+                    .find(|existing| udp_addrs_overlap(existing, &candidate))
+                {
+                    return Err(Error::Invalid {
+                        message: if conflict.stream_idx == stream_idx {
+                            format!("{addr} (udp) is duplicated in stream")
+                        } else {
+                            format!(
+                                "{addr} (udp) overlaps with other stream {}",
+                                conflict.raw
+                            )
+                        },
+                    });
+                }
+                udp_bound.push(candidate);
+            }
+            listen_addr_list.push(key);
+        }
+        Ok(())
+    }
+
+    fn validate_udp_upstream_proxy_protocol(
+        &self,
+        name: &str,
+        stream: &StreamConf,
+    ) -> Result<()> {
+        if !stream.is_udp() {
+            return Ok(());
+        }
+        let Some(up_name) = stream.upstream.as_deref() else {
+            return Ok(());
+        };
+        let Some(up_conf) = self.upstreams.get(up_name) else {
+            return Ok(());
+        };
+        let upstream_is_v1 =
+            up_conf.send_proxy_protocol.as_deref().is_some_and(|v| {
+                !v.trim().is_empty()
+                    && !is_reference(v)
+                    && pingap_core::ProxyProtocolVersion::parse(v)
+                        == Some(pingap_core::ProxyProtocolVersion::V1)
+            });
+        let overridden = stream
+            .send_proxy_protocol
+            .as_deref()
+            .is_some_and(|v| !v.trim().is_empty());
+        if upstream_is_v1 && !overridden {
+            return Err(Error::Invalid {
+                message: format!(
+                    "stream({name}): UDP stream does not support upstream({up_name}) with send_proxy_protocol = \"v1\""
+                ),
+            });
         }
         Ok(())
     }
@@ -3962,6 +4052,57 @@ impl PingapConfig {
         // 将 HashSet 转换为 Vec 并返回结果
         (affected_categories.into_iter().collect(), final_diff)
     }
+}
+
+struct UdpBoundAddr {
+    stream_idx: usize,
+    ip: std::net::IpAddr,
+    port: u16,
+    has_paired_v4: bool,
+    raw: String,
+}
+
+fn parse_normalized_udp_addr(raw: &str) -> Option<(std::net::IpAddr, u16)> {
+    let trimmed = raw.trim();
+    if let Ok(sa) = trimmed.parse::<std::net::SocketAddr>() {
+        return Some((sa.ip(), sa.port()));
+    }
+    let (host, port_str) = trimmed.rsplit_once(':')?;
+    if host.eq_ignore_ascii_case("localhost")
+        && let Ok(port) = port_str.parse::<u16>()
+    {
+        return Some((
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            port,
+        ));
+    }
+    None
+}
+
+fn udp_binder_covers(
+    binder: &UdpBoundAddr,
+    other_ip: std::net::IpAddr,
+) -> bool {
+    if binder.ip == other_ip {
+        return true;
+    }
+    match binder.ip {
+        std::net::IpAddr::V4(v4) if v4.is_unspecified() => other_ip.is_ipv4(),
+        std::net::IpAddr::V6(v6) if v6.is_unspecified() => {
+            other_ip.is_ipv6() || (!binder.has_paired_v4 && other_ip.is_ipv4())
+        },
+        _ => false,
+    }
+}
+
+fn udp_addrs_overlap(a: &UdpBoundAddr, b: &UdpBoundAddr) -> bool {
+    if a.port != b.port {
+        return false;
+    }
+    if a.stream_idx == b.stream_idx {
+        return a.ip == b.ip;
+    }
+    udp_binder_covers(a, b.ip) || udp_binder_covers(b, a.ip)
 }
 
 #[cfg(test)]
@@ -6666,5 +6807,78 @@ upstream = "u"
                 "expected {expected_substr:?} in {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_udp_stream_rejects_v1_upstream() {
+        let cfg = convert_pingap_config(
+            br#"
+[upstreams.u]
+addrs = ["127.0.0.1:1"]
+send_proxy_protocol = "v1"
+
+[streams.s]
+addr = "127.0.0.1:7000"
+protocol = "udp"
+upstream = "u"
+"#,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            true,
+            cfg.validate().is_err(),
+            "UDP stream must reject upstream with send_proxy_protocol = \"v1\""
+        );
+
+        // Overriding send_proxy_protocol = "v2" on the UDP stream itself is valid.
+        let cfg_v2 = convert_pingap_config(
+            br#"
+[upstreams.u]
+addrs = ["127.0.0.1:1"]
+send_proxy_protocol = "v1"
+
+[streams.s]
+addr = "127.0.0.1:7000"
+protocol = "udp"
+upstream = "u"
+send_proxy_protocol = "v2"
+"#,
+            false,
+        )
+        .unwrap();
+        assert_eq!(true, cfg_v2.validate().is_ok());
+    }
+
+    #[test]
+    fn test_udp_stream_rejects_normalized_and_wildcard_overlaps() {
+        for toml_str in [
+            "[upstreams.u]\naddrs = [\"127.0.0.1:1\"]\n[streams.s1]\naddr = \"localhost:5353\"\nprotocol = \"udp\"\nupstream = \"u\"\n[streams.s2]\naddr = \"127.0.0.1:5353\"\nprotocol = \"udp\"\nupstream = \"u\"",
+            "[upstreams.u]\naddrs = [\"127.0.0.1:1\"]\n[streams.s1]\naddr = \"[::]:5353\"\nprotocol = \"udp\"\nupstream = \"u\"\n[streams.s2]\naddr = \"0.0.0.0:5353\"\nprotocol = \"udp\"\nupstream = \"u\"",
+            "[upstreams.u]\naddrs = [\"127.0.0.1:1\"]\n[streams.s1]\naddr = \"0.0.0.0:5353,[::]:5353\"\nprotocol = \"udp\"\nupstream = \"u\"\n[streams.s2]\naddr = \"127.0.0.1:5353\"\nprotocol = \"udp\"\nupstream = \"u\"",
+        ] {
+            let err = convert_pingap_config(toml_str.as_bytes(), false)
+                .unwrap()
+                .validate()
+                .unwrap_err()
+                .to_string();
+            assert_eq!(true, err.contains("overlaps with"), "{err}");
+        }
+
+        // Single dual-stack stream pairing 0.0.0.0 and [::] on one port is valid.
+        let paired = convert_pingap_config(
+            br#"
+[upstreams.u]
+addrs = ["127.0.0.1:1"]
+
+[streams.dns]
+addr = "0.0.0.0:5353,[::]:5353"
+protocol = "udp"
+upstream = "u"
+"#,
+            false,
+        )
+        .unwrap();
+        assert_eq!(true, paired.validate().is_ok());
     }
 }

@@ -229,6 +229,36 @@ pub struct HealthCheckConf {
     pub check_port: Option<u16>,
     /// What the body of the answer to an HTTP check has to have in it.
     pub expect_body: Option<String>,
+    /// Optional datagram payload sent on a `udp://` probe.
+    pub udp_send: Vec<u8>,
+    /// Optional expected response prefix on a `udp://` probe.
+    pub udp_expect: Option<Vec<u8>>,
+}
+
+fn validate_health_check_schema_params(
+    schema: &HealthCheckSchema,
+    has_http_only: bool,
+    has_udp_only: bool,
+) -> Result<()> {
+    if has_http_only
+        && !matches!(schema, HealthCheckSchema::Http | HealthCheckSchema::Https)
+    {
+        return Err(Error::InvalidParam {
+            key: "http".to_string(),
+            value: String::new(),
+            message: "expect_status/check_port/expect_body are for http and https checks only"
+                .to_string(),
+        });
+    }
+    if has_udp_only && !matches!(schema, HealthCheckSchema::Udp) {
+        return Err(Error::InvalidParam {
+            key: "udp".to_string(),
+            value: String::new(),
+            message: "send/expect parameters are for udp checks only"
+                .to_string(),
+        });
+    }
+    Ok(())
 }
 
 /// `200-399,401` as ranges, both ends included.
@@ -264,7 +294,21 @@ fn parse_expect_status(
 impl TryFrom<&str> for HealthCheckConf {
     type Error = Error;
     fn try_from(value: &str) -> Result<Self> {
-        let value = Url::parse(value).map_err(|e| Error::UrlParse {
+        let trimmed = value.trim();
+        if trimmed.eq_ignore_ascii_case("none")
+            || trimmed.eq_ignore_ascii_case("off")
+        {
+            return Ok(HealthCheckConf {
+                schema: HealthCheckSchema::None,
+                connection_timeout: DEFAULT_CONNECTION_TIMEOUT,
+                read_timeout: DEFAULT_READ_TIMEOUT,
+                check_frequency: DEFAULT_CHECK_FREQUENCY,
+                consecutive_success: DEFAULT_CONSECUTIVE_SUCCESS,
+                consecutive_failure: DEFAULT_CONSECUTIVE_FAILURE,
+                ..Default::default()
+            });
+        }
+        let value = Url::parse(trimmed).map_err(|e| Error::UrlParse {
             source: e,
             url: value.to_string(),
         })?;
@@ -282,6 +326,9 @@ impl TryFrom<&str> for HealthCheckConf {
         let mut expect_status = vec![];
         let mut check_port = None;
         let mut expect_body = None;
+        let mut udp_send = Vec::new();
+        let mut has_udp_send = false;
+        let mut udp_expect = None;
         // A value that does not parse is an error, not the default: with a
         // silent fallback `failure=three` or `check_frequency=5` (no unit)
         // ran the check with settings the operator never asked for.
@@ -371,6 +418,21 @@ impl TryFrom<&str> for HealthCheckConf {
                     }
                     expect_body = Some(value.to_string());
                 },
+                "send" => {
+                    has_udp_send = true;
+                    udp_send = value.into_owned().into_bytes();
+                },
+                "expect" => {
+                    if value.is_empty() {
+                        return Err(invalid(
+                            &key,
+                            &value,
+                            "is empty: every expectation has nothing in it"
+                                .to_string(),
+                        ));
+                    }
+                    udp_expect = Some(value.into_owned().into_bytes());
+                },
                 _ => {
                     if value.is_empty() {
                         query_list.push(key.to_string());
@@ -396,24 +458,15 @@ impl TryFrom<&str> for HealthCheckConf {
                     message: e.to_string(),
                 }
             })?;
-        // These are read by the HTTP check alone. On another kind of
-        // check they would be settings that look like they do something.
-        if !matches!(schema, HealthCheckSchema::Http | HealthCheckSchema::Https)
-        {
-            for (key, given) in [
-                ("expect_status", !expect_status.is_empty()),
-                ("check_port", check_port.is_some()),
-                ("expect_body", expect_body.is_some()),
-            ] {
-                if given {
-                    return Err(invalid(
-                        key,
-                        "",
-                        "is for http and https checks only".to_string(),
-                    ));
-                }
-            }
-        }
+        let has_http_only = !expect_status.is_empty()
+            || check_port.is_some()
+            || expect_body.is_some();
+        let has_udp_only = has_udp_send || udp_expect.is_some();
+        validate_health_check_schema_params(
+            &schema,
+            has_http_only,
+            has_udp_only,
+        )?;
         Ok(HealthCheckConf {
             schema,
             host,
@@ -430,6 +483,8 @@ impl TryFrom<&str> for HealthCheckConf {
             expect_status,
             check_port,
             expect_body,
+            udp_send,
+            udp_expect,
         })
     }
 }
@@ -444,7 +499,7 @@ mod tests {
     fn test_http_health_check_conf() {
         let http_check: HealthCheckConf = "https://upstreamname/ping?connection_timeout=3s&read_timeout=1s&success=2&failure=1&check_frequency=10s&from=nginx&reuse&tls&service=grpc".try_into().unwrap();
         assert_eq!(
-            r###"HealthCheckConf { schema: Https, host: "upstreamname", path: "/ping?from=nginx", connection_timeout: 3s, read_timeout: 1s, check_frequency: 10s, reuse_connection: true, consecutive_success: 2, consecutive_failure: 1, service: "grpc", tls: true, parallel_check: false, expect_status: [], check_port: None, expect_body: None }"###,
+            r###"HealthCheckConf { schema: Https, host: "upstreamname", path: "/ping?from=nginx", connection_timeout: 3s, read_timeout: 1s, check_frequency: 10s, reuse_connection: true, consecutive_success: 2, consecutive_failure: 1, service: "grpc", tls: true, parallel_check: false, expect_status: [], check_port: None, expect_body: None, udp_send: [], udp_expect: None }"###,
             format!("{http_check:?}")
         );
         let http_check = new_http_health_check("", &http_check, None);
