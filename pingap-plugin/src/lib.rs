@@ -456,7 +456,9 @@ impl DryRun {
 /// of a configuration, which says it once.
 pub fn unread_keys(conf: &PluginConf) -> Vec<String> {
     match get_str_conf(conf, "category").as_str() {
+        "credential_pool" => credential_pool::unread_keys(conf),
         "limit" => limit::unread_keys(conf),
+        "token_quota" => token_quota::unread_keys(conf),
         _ => vec![],
     }
 }
@@ -599,6 +601,7 @@ mod cache;
 mod combined_auth;
 mod compression;
 mod cors;
+mod credential_pool;
 mod csrf;
 mod directory;
 mod error_page;
@@ -622,6 +625,7 @@ mod request_headers;
 mod request_id;
 mod response_headers;
 mod sub_filter;
+mod token_quota;
 mod traffic_splitting;
 mod ua_restriction;
 mod uri_block;
@@ -642,6 +646,7 @@ fn register_builtin_plugins(factory: &plugin::PluginFactory) {
     combined_auth::register(factory);
     compression::register(factory);
     cors::register(factory);
+    credential_pool::register(factory);
     csrf::register(factory);
     directory::register(factory);
     error_page::register(factory);
@@ -665,6 +670,7 @@ fn register_builtin_plugins(factory: &plugin::PluginFactory) {
     request_id::register(factory);
     response_headers::register(factory);
     sub_filter::register(factory);
+    token_quota::register(factory);
     traffic_splitting::register(factory);
     ua_restriction::register(factory);
     uri_block::register(factory);
@@ -690,6 +696,7 @@ mod tests {
             "combined_auth",
             "compression",
             "cors",
+            "credential_pool",
             "csrf",
             "directory",
             "error_page",
@@ -711,6 +718,7 @@ mod tests {
             "request_id",
             "response_headers",
             "sub_filter",
+            "token_quota",
             "traffic_splitting",
             "ua_restriction",
             "uri_block",
@@ -790,6 +798,10 @@ mod tests {
             ),
             ("category = \"uri_block\"\npaths = [\"^/admin\"]", ""),
             ("category = \"limit\"\nmax = 0", ""),
+            (
+                "category = \"token_quota\"\ntag = \"header\"\nkey = \"x-api-key\"\nmissing_key = \"reject\"\nmax = 100",
+                "",
+            ),
             // an allow list, and a plain http request: no fingerprint
             ("category = \"ja4_restriction\"\nja4_list = [\"^t13\"]", ""),
         ];
@@ -884,6 +896,10 @@ mod tests {
             (
                 format!("{key_auth}keys = [\"a\", 123]"),
                 "keys must be a list of strings, got integer",
+            ),
+            (
+                "category = \"credential_pool\"\ncredentials = [\"sk-secret\", 123]".to_string(),
+                "credentials must be a list of strings, got integer",
             ),
             (
                 format!("{key_auth}keys = [\"a\"]\nhide_credentials = \"true\""),

@@ -49,6 +49,8 @@ export function getPluginSteps(category: string) {
   pluginSupportSteps[PluginCategory.MIRROR] = [0, 1];
   pluginSupportSteps[PluginCategory.OIDC] = [0];
   pluginSupportSteps[PluginCategory.HEALTH] = [0];
+  pluginSupportSteps[PluginCategory.TOKEN_QUOTA] = [0, 1];
+  pluginSupportSteps[PluginCategory.CREDENTIAL_POOL] = [0, 1];
 
   const steps = pluginSupportSteps[category];
   if (steps) {
@@ -168,4 +170,6 @@ export enum PluginCategory {
   MIRROR = "mirror",
   OIDC = "oidc",
   HEALTH = "health",
+  TOKEN_QUOTA = "token_quota",
+  CREDENTIAL_POOL = "credential_pool",
 }

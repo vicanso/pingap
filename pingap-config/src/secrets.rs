@@ -47,6 +47,7 @@ pub fn is_secret_key(key: &str) -> bool {
                 | "private_key"
                 | "tls_key"
                 | "client_key"
+                | "credentials"
                 | "acme_eab_hmac"
                 // `Authorization: Bearer ...` for the receiver.
                 | "webhook_headers"
@@ -176,8 +177,8 @@ fn mask_whole(value: &Value) -> Value {
 }
 
 fn mask_value(key: &str, value: &Value, is_limit: bool) -> Value {
-    // The `key` of a `limit` plugin is the name of the header, cookie or
-    // query parameter it counts by.
+    // The `key` of a `limit` or `token_quota` plugin is the name of the
+    // header, cookie or query parameter it counts by.
     let secret = is_secret_key(key) && !(is_limit && key == "key");
     match value {
         Value::Table(table) => Value::Table(mask_secrets(table)),
@@ -215,8 +216,10 @@ fn mask_value(key: &str, value: &Value, is_limit: bool) -> Value {
 /// `table` - an entry of the configuration, the settings of a plugin - with
 /// its credentials replaced by their checksums.
 pub fn mask_secrets(table: &Table) -> Table {
-    let is_limit =
-        table.get("category").and_then(Value::as_str) == Some("limit");
+    let is_limit = matches!(
+        table.get("category").and_then(Value::as_str),
+        Some("limit" | "token_quota")
+    );
     table
         .iter()
         .map(|(key, value)| (key.clone(), mask_value(key, value, is_limit)))
@@ -706,5 +709,32 @@ value = "raw-secret-token"
         assert_eq!(false, p.contains("custom-ref-val"), "{p}");
         assert_eq!(true, p.contains("X-Key"), "{p}");
         assert_eq!(true, p.contains("crc32:"), "{p}");
+
+        let pool_entry: Value = toml::from_str(
+            "category = \"credential_pool\"\ncredentials = [\"sk-live-secret 3\", \"sk-backup 1\"]\nheader = \"Authorization\"",
+        )
+        .unwrap();
+        let masked_pool = mask_category_toml_value(
+            Category::Plugin,
+            &pool_entry,
+            &referenced,
+        );
+        let pool_str = masked_pool.to_string();
+        assert_eq!(false, pool_str.contains("sk-live-secret"), "{pool_str}");
+        assert_eq!(false, pool_str.contains("sk-backup"), "{pool_str}");
+        assert_eq!(true, pool_str.contains("crc32:"), "{pool_str}");
+
+        let quota_entry: Value = toml::from_str(
+            "category = \"token_quota\"\ntag = \"header\"\nkey = \"X-Api-Key\"\nmax = 1000\nsecret = \"nope\"",
+        )
+        .unwrap();
+        let masked_quota = mask_category_toml_value(
+            Category::Plugin,
+            &quota_entry,
+            &referenced,
+        );
+        let quota_str = masked_quota.to_string();
+        assert_eq!(true, quota_str.contains("X-Api-Key"), "{quota_str}");
+        assert_eq!(false, quota_str.contains("nope"), "{quota_str}");
     }
 }

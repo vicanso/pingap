@@ -1,0 +1,59 @@
+# token_quota
+
+Sliding-window LLM token budget and zero-buffering usage telemetry plugin.
+
+Before forwarding a request, `token_quota` checks the key's accumulated token consumption in the current sliding window (`pre-flight check`). While streaming the response body downstream chunk-by-chunk without buffering (`0 ms` added TTFT), it extracts prompt, completion, and total token counts across OpenAI Chat Completions, OpenAI Responses, Anthropic Messages, and Google Gemini payloads, populates `{:llm_prompt_tokens}` / `{:llm_completion_tokens}` / `{:llm_total_tokens}` access log fields (and OpenTelemetry `gen_ai.usage.*` attributes under `tracing`), and debits the actual tokens at completion (`post-debit`).
+
+- **Step:** `request` (default) or `proxy_upstream` — configurable
+- **Registered as:** `token_quota`
+
+## Configuration
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `category` | string | — | Must be `token_quota`. |
+| `tag` | string | `ip` | `ip`, `header`, `cookie`, or `query`. `ip` uses the verified client address (`basic.trusted_proxies` when configured). |
+| `key` | string | — | Name of the header, cookie, or query parameter. **Required** for `tag = "header"`, `"cookie"`, and `"query"`; ignored for `tag = "ip"` with a config warning. |
+| `max` | int | — | **Required.** Maximum tokens allowed per sliding `interval`. Set `0` for **telemetry-only mode** (never rejects by quota, still extracts tokens for logs and OTel). Negative values fail validation. |
+| `interval` | duration | `1m` | Sliding window duration, at least `1ms`. |
+| `max_keys` | int | `100000` | Maximum distinct tenant keys held in the bounded `TinyUFO` exact counter (`>= 1`). |
+| `step` | string | `request` | `request` or `proxy_upstream`. |
+| `headers` | bool | `false` | Emit `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and `X-RateLimit-Reset` when `max > 0`. |
+| `status` | int | `429` | HTTP status code returned when the token budget is exhausted (`400..599`). |
+| `message` | string | — | Custom response body when exceeded, replacing `Plugin token_quota, exceed limit <value>/<max>`. |
+| `missing_key` | string | `pass` | `pass` lets requests without the key through uncounted; `reject` responds with `400 Bad Request`. |
+| `dry_run` | bool | `false` | Allow requests over budget through, log a warning / `dry_run` event, and skip post-debit accounting. |
+
+## Cross-dialect usage extraction
+
+- **No chunk buffering**: Always returns `ResponseBodyPluginResult::Unchanged` and asks upstream compression to keep `application/json` and `text/event-stream` payloads plain so response chunks stay readable without delaying SSE delivery.
+- **Only `2xx` JSON & SSE responses are inspected**: Error bodies and non-JSON/SSE responses are untouched.
+- **Automatic dialect support**:
+  - **OpenAI Chat Completions**: `usage.prompt_tokens`, `usage.completion_tokens`, `usage.total_tokens` (both JSON and `stream_options: {"include_usage": true}` SSE).
+  - **OpenAI Responses API**: `response.usage.input_tokens`, `output_tokens`, `total_tokens` (and top-level `usage`).
+  - **Anthropic Messages**: merges `input_tokens` from `message_start` (`message.usage`) with `output_tokens` from `message_delta` (`usage`) across SSE events.
+  - **Google Gemini**: `usageMetadata.promptTokenCount`, `candidatesTokenCount`, `totalTokenCount`.
+- **Bounded memory on huge JSON**: Non-streaming JSON responses up to `256 KiB` are parsed directly; larger JSON bodies scan only a rolling `16 KiB` tail window for the trailing `usage` / `usageMetadata` object.
+- **Mid-stream disconnect safety**: If a client closes the stream after receiving usage metadata, the debited count is still committed once when the request context drops.
+
+## Examples
+
+Enforce 100k tokens/min per tenant header and emit quota headers:
+
+```toml
+[plugins.tenant_tokens]
+category = "token_quota"
+tag = "header"
+key = "x-tenant-id"
+max = 100000
+interval = "1m"
+headers = true
+```
+
+Telemetry-only mode (record `{:llm_total_tokens}` and OTel attributes without blocking):
+
+```toml
+[plugins.llm_usage_log]
+category = "token_quota"
+max = 0
+```

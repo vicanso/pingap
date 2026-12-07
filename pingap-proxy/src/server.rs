@@ -822,6 +822,39 @@ fn should_retry_upstream_status(
         && ctx.upstream.retries < ctx.upstream.max_retries.unwrap_or(1)
 }
 
+/// Evaluates all [`pingap_core::UpstreamAttemptHook`]s against `status` (even
+/// on a final attempt or truncated body so cooldown still records), returning
+/// whether the proxy may retry with a fresh credential.
+fn should_retry_credential(
+    session: &Session,
+    ctx: &mut Ctx,
+    status: StatusCode,
+) -> bool {
+    let mut wants_retry = false;
+    if let Some(hooks) = ctx
+        .features
+        .as_mut()
+        .and_then(|f| f.upstream_attempt_hooks.as_mut())
+    {
+        for hook in hooks.iter_mut() {
+            if hook.on_upstream_status(status)
+                == pingap_core::UpstreamAttemptAction::RetryWithFreshCredential
+            {
+                wants_retry = true;
+            }
+        }
+    }
+    wants_retry
+        && session.subrequest_ctx.is_none()
+        && session.response_written().is_none()
+        && !session.as_ref().retry_buffer_truncated()
+        && ctx
+            .upstream
+            .max_retry_window
+            .is_none_or(|w| ctx.timing.created_at.elapsed() <= w)
+        && ctx.upstream.retries < ctx.upstream.max_retries.unwrap_or(1)
+}
+
 /// Returns an upstream HTTP status error (without retry) when a non-`5xx`
 /// response should be replaced by a cached stale entry under `use_stale`.
 fn stale_error_for_non_5xx(
@@ -2889,12 +2922,15 @@ impl ProxyHttp for Server {
         ctx.upstream.sticky_cookie = None;
         let retrying_status =
             std::mem::replace(&mut ctx.state.retrying_status, false);
+        let retrying_credential =
+            std::mem::replace(&mut ctx.state.retrying_credential, false);
         // A pooled connection the backend had already closed. That says
         // nothing about its health, whether the request is retried (a GET)
         // or not (a POST), so it is read before the retry is decided.
         let stale_connection =
             client_reused && matches!(e.retry, pingora::RetryType::ReusedOnly);
-        if !session.req_header().method.is_idempotent()
+        if (!retrying_credential
+            && !session.req_header().method.is_idempotent())
             || session.as_ref().retry_buffer_truncated()
         {
             e.set_retry(false);
@@ -2933,7 +2969,7 @@ impl ProxyHttp for Server {
         if e.retry() {
             ctx.upstream.status = None;
             ctx.upstream.header_wait_started_at = None;
-            if !connection_only {
+            if !connection_only && !retrying_credential {
                 remember_failed_backend(ctx);
             }
         }
@@ -3015,6 +3051,15 @@ impl ProxyHttp for Server {
                 400,
                 "the query of the request can not be sent to the upstream",
             ));
+        }
+        if let Some(hooks) = ctx
+            .features
+            .as_mut()
+            .and_then(|f| f.upstream_attempt_hooks.as_mut())
+        {
+            for hook in hooks.iter_mut() {
+                hook.prepare_upstream_request(upstream_response)?;
+            }
         }
         ctx.upstream.header_wait_started_at = ctx
             .upstream
@@ -3400,8 +3445,16 @@ impl ProxyHttp for Server {
         );
         ctx.upstream.status = Some(upstream_response.status);
 
-        if should_retry_upstream_status(session, ctx, upstream_response.status)
+        let retry_cred =
+            should_retry_credential(session, ctx, upstream_response.status);
+        if retry_cred
+            || should_retry_upstream_status(
+                session,
+                ctx,
+                upstream_response.status,
+            )
         {
+            ctx.state.retrying_credential = retry_cred;
             ctx.upstream.status_retried = true;
             ctx.state.retrying_status = true;
             #[cfg(feature = "tracing")]
@@ -10349,5 +10402,87 @@ locations = ["lo"]
         );
         assert_eq!(false, server.runtime.load().enabled_otel);
         assert!(pingap_otel::new_http_proxy_tracer(SERVER_NAME).is_none());
+    }
+
+    #[tokio::test]
+    async fn test_upstream_attempt_hook_retries_post_without_penalizing_backend()
+     {
+        struct MockCredHook {
+            attempt: usize,
+        }
+        impl pingap_core::UpstreamAttemptHook for MockCredHook {
+            fn prepare_upstream_request(
+                &mut self,
+                upstream_request: &mut RequestHeader,
+            ) -> pingora::Result<()> {
+                self.attempt += 1;
+                let value = if self.attempt == 1 {
+                    "Bearer k1"
+                } else {
+                    "Bearer k2"
+                };
+                let _ = upstream_request.insert_header("authorization", value);
+                Ok(())
+            }
+
+            fn on_upstream_status(
+                &mut self,
+                status: StatusCode,
+            ) -> pingap_core::UpstreamAttemptAction {
+                if status == StatusCode::TOO_MANY_REQUESTS && self.attempt == 1
+                {
+                    pingap_core::UpstreamAttemptAction::RetryWithFreshCredential
+                } else {
+                    pingap_core::UpstreamAttemptAction::None
+                }
+            }
+        }
+
+        let server = new_server();
+        let req = "POST /v1/chat/completions HTTP/1.1\r\nHost: api.example\r\nContent-Length: 2\r\n\r\n{}";
+        let mock_io = Builder::new().read(req.as_bytes()).build();
+        let mut session = Session::new_h1(Box::new(mock_io));
+        session.read_request().await.unwrap();
+
+        let mut ctx = Ctx::default();
+        ctx.upstream.address = "127.0.0.1:9000".into();
+        ctx.push_upstream_attempt_hook(Box::new(MockCredHook { attempt: 0 }));
+
+        // Attempt 1 header mutation sets `Bearer k1`.
+        let mut up_req1 =
+            RequestHeader::build("POST", b"/v1/chat/completions", None)
+                .unwrap();
+        server
+            .upstream_request_filter(&mut session, &mut up_req1, &mut ctx)
+            .await
+            .unwrap();
+        assert_eq!("Bearer k1", up_req1.headers.get("authorization").unwrap());
+
+        // Attempt 1 receives 429 -> hook triggers retryable status error.
+        let mut resp429 = ResponseHeader::build(429, None).unwrap();
+        let err = server
+            .upstream_response_filter(&mut session, &mut resp429, &mut ctx)
+            .await
+            .unwrap_err();
+        assert_eq!(true, ctx.state.retrying_credential);
+
+        // `error_while_proxy` allows retrying POST and does not blame backend IP.
+        let peer = HttpPeer::new(("127.0.0.1", 9000), false, String::new());
+        let err =
+            server.error_while_proxy(&peer, &mut session, err, &mut ctx, false);
+        assert_eq!(true, err.retry());
+        assert_eq!(1, ctx.upstream.retries);
+        assert_eq!(false, ctx.state.retrying_credential);
+        assert_eq!(true, ctx.upstream.failed_addresses.is_empty());
+
+        // Attempt 2 header mutation injects `Bearer k2`.
+        let mut up_req2 =
+            RequestHeader::build("POST", b"/v1/chat/completions", None)
+                .unwrap();
+        server
+            .upstream_request_filter(&mut session, &mut up_req2, &mut ctx)
+            .await
+            .unwrap();
+        assert_eq!("Bearer k2", up_req2.headers.get("authorization").unwrap());
     }
 }

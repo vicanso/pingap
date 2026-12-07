@@ -165,6 +165,9 @@ let parser = Parser::from(format);
 | `cache_lookup_time` | 缓存查找耗时 |
 | `cache_lock_time` | 等待缓存锁的耗时 |
 | `service_time` | 从请求开始到写日志 |
+| `llm_prompt_tokens` | `token_quota` 从上游大模型响应或 SSE 流提取的输入/提示词 Token 数 |
+| `llm_completion_tokens` | `token_quota` 提取的输出/补全 Token 数 |
+| `llm_total_tokens` | `token_quota` 提取的总 Token 数 |
 
 时间单位为毫秒。每个以 `_time` 结尾的键都有对应的 `_human` 版本，以可读形式输出同一时间，例如 `{:upstream_response_time_human}` 输出 `12ms` 或 `1.2s`。从未记录过的值不输出任何内容，比如未走缓存的请求的缓存耗时，或明文 HTTP 连接上的 `ja4`。
 

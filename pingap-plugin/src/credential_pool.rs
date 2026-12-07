@@ -1,0 +1,760 @@
+// Copyright 2024-2025 Tree xie.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use super::{
+    Error, get_duration_conf, get_hash_key, get_step_conf_in, get_str_conf,
+    get_str_slice_conf,
+};
+use async_trait::async_trait;
+use http::{HeaderName, HeaderValue, StatusCode};
+use pingap_config::{PluginCategory, PluginConf};
+use pingap_core::{
+    Ctx, Plugin, PluginStep, RequestPluginResult, UpstreamAttemptAction,
+    UpstreamAttemptHook, now_ms,
+};
+use pingora::http::RequestHeader;
+use pingora::proxy::Session;
+use rand::{RngExt, rng};
+use smallvec::SmallVec;
+use std::borrow::Cow;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::Duration;
+use tracing::debug;
+
+type Result<T, E = Error> = std::result::Result<T, E>;
+
+const DEFAULT_COOLDOWN: Duration = Duration::from_secs(30);
+const DEFAULT_COOLDOWN_STATUSES: [u16; 3] = [429, 401, 403];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RotationMode {
+    RoundRobin,
+    Random,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CredentialTarget {
+    Header { name: HeaderName },
+    Query { param: String },
+}
+
+#[derive(Debug)]
+struct CredentialEntry {
+    weight: u32,
+    cooled_until_ms: AtomicU64,
+    header_value: Option<HeaderValue>,
+    query_pair: Option<String>,
+}
+
+struct PoolState {
+    entries: Vec<CredentialEntry>,
+    mode: RotationMode,
+    target: CredentialTarget,
+    cooldown_ms: u64,
+    cooldown_statuses: Vec<u16>,
+    rr_cursor: AtomicUsize,
+}
+
+/// Weighted upstream API credential rotation plugin with temporary status-driven
+/// cooldown and transparent per-attempt retry support (including buffered `POST`).
+pub struct CredentialPool {
+    plugin_step: PluginStep,
+    hash_value: String,
+    pool: Arc<PoolState>,
+}
+
+impl std::fmt::Debug for CredentialPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CredentialPool")
+            .field("step", &self.plugin_step)
+            .field("mode", &self.pool.mode)
+            .field("target", &self.pool.target)
+            .field("entries", &self.pool.entries.len())
+            .field("cooldown_ms", &self.pool.cooldown_ms)
+            .finish()
+    }
+}
+
+fn invalid_error(message: impl Into<String>) -> Error {
+    Error::Invalid {
+        category: PluginCategory::CredentialPool.to_string(),
+        message: message.into(),
+    }
+}
+
+fn parse_credential_spec(raw: &str) -> Result<(String, u32)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(invalid_error("credential entry must not be empty"));
+    }
+    if let Some((head, tail)) =
+        trimmed.rsplit_once(|c: char| c.is_ascii_whitespace())
+    {
+        let tail = tail.trim();
+        if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) {
+            let weight =
+                tail.parse::<u32>().ok().filter(|w| *w >= 1).ok_or_else(
+                    || invalid_error("credential weight must be at least 1"),
+                )?;
+            let secret = head.trim_end();
+            if secret.is_empty() {
+                return Err(invalid_error(
+                    "credential secret must not be empty",
+                ));
+            }
+            return Ok((secret.to_string(), weight));
+        }
+    }
+    Ok((trimmed.to_string(), 1))
+}
+
+fn parse_mode(value: &PluginConf) -> Result<RotationMode> {
+    match get_str_conf(value, "mode").as_str() {
+        "" | "round_robin" => Ok(RotationMode::RoundRobin),
+        "random" => Ok(RotationMode::Random),
+        other => Err(invalid_error(format!(
+            "Invalid mode({other}), expect round_robin or random"
+        ))),
+    }
+}
+
+fn parse_target_and_header(
+    value: &PluginConf,
+) -> Result<(CredentialTarget, String)> {
+    match get_str_conf(value, "target").as_str() {
+        "" | "header" => {
+            let raw_header = get_str_conf(value, "header");
+            let header_name = if raw_header.is_empty() {
+                http::header::AUTHORIZATION
+            } else {
+                HeaderName::from_bytes(raw_header.trim().as_bytes()).map_err(
+                    |e| invalid_error(format!("invalid header: {e}")),
+                )?
+            };
+            let prefix = if value.contains_key("prefix") {
+                get_str_conf(value, "prefix")
+            } else if header_name == http::header::AUTHORIZATION {
+                "Bearer ".to_string()
+            } else {
+                String::new()
+            };
+            Ok((CredentialTarget::Header { name: header_name }, prefix))
+        },
+        "query" => {
+            let param = get_str_conf(value, "query_param");
+            let param = param.trim().to_string();
+            if param.is_empty() {
+                return Err(invalid_error(
+                    "query_param is required when target = \"query\"",
+                ));
+            }
+            if param.bytes().any(|b| {
+                matches!(b, b'&' | b'=' | b'#' | b'?')
+                    || b.is_ascii_whitespace()
+                    || b.is_ascii_control()
+            }) {
+                return Err(invalid_error(
+                    "query_param contains invalid characters",
+                ));
+            }
+            Ok((CredentialTarget::Query { param }, String::new()))
+        },
+        other => Err(invalid_error(format!(
+            "Invalid target({other}), expect header or query"
+        ))),
+    }
+}
+
+fn parse_cooldown_ms(value: &PluginConf) -> Result<u64> {
+    if !value.contains_key("cooldown") {
+        return Ok(DEFAULT_COOLDOWN.as_millis() as u64);
+    }
+    let Some(raw) = value.get("cooldown") else {
+        return Ok(DEFAULT_COOLDOWN.as_millis() as u64);
+    };
+    if let Some(s) = raw.as_str()
+        && s.is_empty()
+    {
+        return Ok(DEFAULT_COOLDOWN.as_millis() as u64);
+    }
+    let duration = get_duration_conf(value, "cooldown")
+        .ok_or_else(|| invalid_error("cooldown must be a valid duration"))?;
+    Ok(u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
+}
+
+fn parse_cooldown_statuses(value: &PluginConf) -> Result<Vec<u16>> {
+    if !value.contains_key("cooldown_status_codes") {
+        return Ok(DEFAULT_COOLDOWN_STATUSES.to_vec());
+    }
+    let items = get_str_slice_conf(value, "cooldown_status_codes");
+    let mut codes = Vec::new();
+    for item in items {
+        for token in item
+            .split(|c: char| c == ',' || c.is_ascii_whitespace())
+            .filter(|t| !t.is_empty())
+        {
+            let code = token
+                .parse::<u16>()
+                .ok()
+                .filter(|c| (400..600).contains(c))
+                .ok_or_else(|| {
+                    invalid_error(format!(
+                        "invalid cooldown_status_codes entry ({token}), expect 400..599"
+                    ))
+                })?;
+            if !codes.contains(&code) {
+                codes.push(code);
+            }
+        }
+    }
+    Ok(codes)
+}
+
+fn build_entries(
+    raw_creds: Vec<String>,
+    target: &CredentialTarget,
+    prefix: &str,
+) -> Result<Vec<CredentialEntry>> {
+    if raw_creds.is_empty() {
+        return Err(invalid_error("credentials is required"));
+    }
+    let mut entries = Vec::with_capacity(raw_creds.len());
+    for (idx, raw) in raw_creds.iter().enumerate() {
+        let (secret, weight) = parse_credential_spec(raw)?;
+        let (header_value, query_pair) = match target {
+            CredentialTarget::Header { .. } => {
+                let full = format!("{prefix}{secret}");
+                let val = HeaderValue::from_str(&full).map_err(|_| {
+                    invalid_error(format!(
+                        "credential {idx} produces an invalid header value"
+                    ))
+                })?;
+                (Some(val), None)
+            },
+            CredentialTarget::Query { param } => {
+                let pair = format!(
+                    "{}={}",
+                    urlencoding::encode(param),
+                    urlencoding::encode(&secret)
+                );
+                (None, Some(pair))
+            },
+        };
+        entries.push(CredentialEntry {
+            weight,
+            cooled_until_ms: AtomicU64::new(0),
+            header_value,
+            query_pair,
+        });
+    }
+    Ok(entries)
+}
+
+impl TryFrom<&PluginConf> for CredentialPool {
+    type Error = Error;
+    fn try_from(value: &PluginConf) -> Result<Self> {
+        let hash_value = get_hash_key(value);
+        let category = PluginCategory::CredentialPool.to_string();
+        let plugin_step = get_step_conf_in(
+            value,
+            &category,
+            PluginStep::Request,
+            &[PluginStep::Request, PluginStep::ProxyUpstream],
+        )?;
+        let mode = parse_mode(value)?;
+        let (target, prefix) = parse_target_and_header(value)?;
+        let cooldown_ms = parse_cooldown_ms(value)?;
+        let cooldown_statuses = parse_cooldown_statuses(value)?;
+        let raw_creds = get_str_slice_conf(value, "credentials");
+        let entries = build_entries(raw_creds, &target, &prefix)?;
+
+        Ok(Self {
+            plugin_step,
+            hash_value,
+            pool: Arc::new(PoolState {
+                entries,
+                mode,
+                target,
+                cooldown_ms,
+                cooldown_statuses,
+                rr_cursor: AtomicUsize::new(0),
+            }),
+        })
+    }
+}
+
+/// Reports configuration keys ignored for the current `target`.
+pub(crate) fn unread_keys(value: &PluginConf) -> Vec<String> {
+    let mut found = vec![];
+    match get_str_conf(value, "target").as_str() {
+        "query" => {
+            if value.contains_key("header") {
+                found.push(
+                    "header is only read when target = \"header\"".to_string(),
+                );
+            }
+            if value.contains_key("prefix") {
+                found.push(
+                    "prefix is only read when target = \"header\"".to_string(),
+                );
+            }
+        },
+        "" | "header" if value.contains_key("query_param") => {
+            found.push(
+                "query_param is only read when target = \"query\"".to_string(),
+            );
+        },
+        _ => {},
+    }
+    found
+}
+
+impl PoolState {
+    fn is_healthy(&self, idx: usize, now: u64) -> bool {
+        self.entries[idx].cooled_until_ms.load(Ordering::Relaxed) <= now
+    }
+
+    fn is_cooldown_status(&self, status: u16) -> bool {
+        self.cooldown_statuses.contains(&status)
+    }
+
+    fn has_healthy_unattempted(&self, attempted: &[usize], now: u64) -> bool {
+        (0..self.entries.len())
+            .any(|idx| !attempted.contains(&idx) && self.is_healthy(idx, now))
+    }
+
+    fn select_weighted(
+        &self,
+        candidates: &[usize],
+        total_weight: u64,
+    ) -> usize {
+        let slot = match self.mode {
+            RotationMode::RoundRobin => {
+                (self.rr_cursor.fetch_add(1, Ordering::Relaxed) as u64)
+                    % total_weight
+            },
+            RotationMode::Random => rng().random_range(0..total_weight),
+        };
+        let mut acc = 0u64;
+        for &idx in candidates {
+            acc = acc.saturating_add(u64::from(self.entries[idx].weight));
+            if slot < acc {
+                return idx;
+            }
+        }
+        candidates[0]
+    }
+
+    fn select_next(&self, attempted: &[usize], now: u64) -> usize {
+        let mut healthy: SmallVec<[usize; 8]> = SmallVec::new();
+        let mut total_weight = 0u64;
+        for (idx, entry) in self.entries.iter().enumerate() {
+            if !attempted.contains(&idx) && self.is_healthy(idx, now) {
+                healthy.push(idx);
+                total_weight =
+                    total_weight.saturating_add(u64::from(entry.weight));
+            }
+        }
+        if total_weight > 0 {
+            return self.select_weighted(&healthy, total_weight);
+        }
+        // No healthy unattempted credential remains; pick an unattempted one
+        // first if available, preferring whichever exits cooldown earliest.
+        let unattempted = (0..self.entries.len())
+            .filter(|idx| !attempted.contains(idx))
+            .min_by_key(|&idx| {
+                self.entries[idx].cooled_until_ms.load(Ordering::Relaxed)
+            });
+        unattempted.unwrap_or_else(|| {
+            (0..self.entries.len())
+                .min_by_key(|&idx| {
+                    self.entries[idx].cooled_until_ms.load(Ordering::Relaxed)
+                })
+                .unwrap_or(0)
+        })
+    }
+}
+
+fn rewrite_query_param(
+    header: &mut RequestHeader,
+    param: &str,
+    encoded_pair: &str,
+) -> pingora::Result<()> {
+    let mut parts_out: SmallVec<[String; 8]> = SmallVec::new();
+    if let Some(existing) = header.uri.query() {
+        for pair in existing.split('&').filter(|p| !p.is_empty()) {
+            let raw_name = pair.split('=').next().unwrap_or(pair);
+            let matches_param = raw_name == param
+                || urlencoding::decode(raw_name)
+                    .is_ok_and(|decoded| decoded == param);
+            if !matches_param {
+                parts_out.push(pair.to_string());
+            }
+        }
+    }
+    parts_out.push(encoded_pair.to_string());
+    let path_and_query =
+        format!("{}?{}", header.uri.path(), parts_out.join("&"));
+    let mut parts = header.uri.clone().into_parts();
+    parts.path_and_query =
+        Some(path_and_query.parse().map_err(|_| {
+            pingap_core::new_internal_error(500, "invalid uri")
+        })?);
+    let uri = http::Uri::from_parts(parts)
+        .map_err(|_| pingap_core::new_internal_error(500, "invalid uri"))?;
+    header.set_uri(uri);
+    Ok(())
+}
+
+struct CredentialAttemptHook {
+    pool: Arc<PoolState>,
+    current: Option<usize>,
+    attempted: SmallVec<[usize; 4]>,
+}
+
+impl UpstreamAttemptHook for CredentialAttemptHook {
+    fn prepare_upstream_request(
+        &mut self,
+        upstream_request: &mut RequestHeader,
+    ) -> pingora::Result<()> {
+        let idx = self.pool.select_next(&self.attempted, now_ms());
+        self.current = Some(idx);
+        if !self.attempted.contains(&idx) {
+            self.attempted.push(idx);
+        }
+        let entry = &self.pool.entries[idx];
+        match &self.pool.target {
+            CredentialTarget::Header { name } => {
+                if let Some(value) = &entry.header_value {
+                    let _ = upstream_request
+                        .insert_header(name.clone(), value.clone());
+                }
+            },
+            CredentialTarget::Query { param } => {
+                if let Some(pair) = &entry.query_pair {
+                    rewrite_query_param(upstream_request, param, pair)?;
+                }
+            },
+        }
+        Ok(())
+    }
+
+    fn on_upstream_status(
+        &mut self,
+        status: StatusCode,
+    ) -> UpstreamAttemptAction {
+        if !self.pool.is_cooldown_status(status.as_u16()) {
+            return UpstreamAttemptAction::None;
+        }
+        let now = now_ms();
+        if let Some(idx) = self.current
+            && self.pool.cooldown_ms > 0
+        {
+            self.pool.entries[idx].cooled_until_ms.store(
+                now.saturating_add(self.pool.cooldown_ms),
+                Ordering::Relaxed,
+            );
+        }
+        if self.pool.has_healthy_unattempted(&self.attempted, now) {
+            UpstreamAttemptAction::RetryWithFreshCredential
+        } else {
+            UpstreamAttemptAction::None
+        }
+    }
+}
+
+impl CredentialPool {
+    /// Creates a new `CredentialPool` plugin instance.
+    pub fn new(params: &PluginConf) -> Result<Self> {
+        debug!(
+            params = pingap_config::masked_toml(params),
+            "new credential pool plugin"
+        );
+        Self::try_from(params)
+    }
+}
+
+#[async_trait]
+impl Plugin for CredentialPool {
+    #[inline]
+    fn config_key(&self) -> Cow<'_, str> {
+        Cow::Borrowed(&self.hash_value)
+    }
+
+    #[inline]
+    fn step(&self) -> PluginStep {
+        self.plugin_step
+    }
+
+    #[inline]
+    async fn handle_request(
+        &self,
+        step: PluginStep,
+        _session: &mut Session,
+        ctx: &mut Ctx,
+    ) -> pingora::Result<RequestPluginResult> {
+        if step != self.plugin_step {
+            return Ok(RequestPluginResult::Skipped);
+        }
+        ctx.push_upstream_attempt_hook(Box::new(CredentialAttemptHook {
+            pool: Arc::clone(&self.pool),
+            current: None,
+            attempted: SmallVec::new(),
+        }));
+        Ok(RequestPluginResult::Continue)
+    }
+}
+
+register_plugin!("credential_pool", CredentialPool);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pingora::http::RequestHeader;
+    use pingora::proxy::Session;
+    use pretty_assertions::assert_eq;
+    use tokio_test::io::Builder;
+
+    fn parse_conf(toml_str: &str) -> PluginConf {
+        toml::from_str(toml_str).unwrap()
+    }
+
+    #[test]
+    fn test_credential_pool_config_validation() {
+        assert_eq!(
+            true,
+            CredentialPool::new(&parse_conf(r#"category = "credential_pool""#))
+                .is_err()
+        );
+        assert_eq!(
+            true,
+            CredentialPool::new(&parse_conf(
+                r#"category = "credential_pool"
+credentials = ["sk-1 0"]"#
+            ))
+            .is_err()
+        );
+        assert_eq!(
+            true,
+            CredentialPool::new(&parse_conf(
+                r#"category = "credential_pool"
+target = "query"
+credentials = ["sk-1"]"#
+            ))
+            .is_err()
+        );
+        assert_eq!(
+            true,
+            CredentialPool::new(&parse_conf(
+                r#"category = "credential_pool"
+cooldown_status_codes = ["999"]
+credentials = ["sk-1"]"#
+            ))
+            .is_err()
+        );
+        // Secret containing invalid header control byte must not be echoed in the error.
+        let err = CredentialPool::new(&parse_conf(
+            "category = \"credential_pool\"\ncredentials = [\"sk-bad\\nsecret\"]",
+        ))
+        .unwrap_err()
+        .to_string();
+        assert_eq!(false, err.contains("secret"), "{err}");
+
+        assert_eq!(
+            vec![
+                "query_param is only read when target = \"query\"".to_string()
+            ],
+            unread_keys(&parse_conf(
+                r#"category = "credential_pool"
+target = "header"
+query_param = "key"
+credentials = ["sk-1"]"#
+            ))
+        );
+        assert_eq!(
+            vec![
+                "header is only read when target = \"header\"".to_string(),
+                "prefix is only read when target = \"header\"".to_string(),
+            ],
+            unread_keys(&parse_conf(
+                r#"category = "credential_pool"
+target = "query"
+header = "Authorization"
+prefix = "Bearer "
+query_param = "key"
+credentials = ["sk-1"]"#
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_weighted_rotation_and_prefixes() {
+        let pool = CredentialPool::new(&parse_conf(
+            r#"category = "credential_pool"
+credentials = ["sk-primary 3", "sk-secondary 1"]"#,
+        ))
+        .unwrap();
+
+        let mut picked = Vec::new();
+        for _ in 0..8 {
+            let input = b"POST /v1/chat/completions HTTP/1.1\r\nHost: api.example\r\n\r\n";
+            let mock_io = Builder::new().read(input).build();
+            let mut session = Session::new_h1(Box::new(mock_io));
+            session.read_request().await.unwrap();
+            let mut ctx = Ctx::default();
+            let res = pool
+                .handle_request(PluginStep::Request, &mut session, &mut ctx)
+                .await
+                .unwrap();
+            assert_eq!(RequestPluginResult::Continue, res);
+
+            let mut upstream_req =
+                RequestHeader::build("POST", b"/v1/chat/completions", None)
+                    .unwrap();
+            let hooks = ctx
+                .features
+                .as_mut()
+                .unwrap()
+                .upstream_attempt_hooks
+                .as_mut()
+                .unwrap();
+            hooks[0]
+                .prepare_upstream_request(&mut upstream_req)
+                .unwrap();
+            picked.push(
+                upstream_req
+                    .headers
+                    .get("authorization")
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_string(),
+            );
+        }
+        let primary_count =
+            picked.iter().filter(|v| *v == "Bearer sk-primary").count();
+        let secondary_count = picked
+            .iter()
+            .filter(|v| *v == "Bearer sk-secondary")
+            .count();
+        assert_eq!(6, primary_count);
+        assert_eq!(2, secondary_count);
+
+        // Non-Authorization header defaults to empty prefix; explicit prefix = "" overrides Authorization.
+        let anthropic = CredentialPool::new(&parse_conf(
+            r#"category = "credential_pool"
+header = "x-api-key"
+credentials = ["ant-key-1"]"#,
+        ))
+        .unwrap();
+        let mock_io = Builder::new()
+            .read(b"POST /v1/messages HTTP/1.1\r\nHost: a\r\n\r\n")
+            .build();
+        let mut session = Session::new_h1(Box::new(mock_io));
+        session.read_request().await.unwrap();
+        let mut ctx = Ctx::default();
+        anthropic
+            .handle_request(PluginStep::Request, &mut session, &mut ctx)
+            .await
+            .unwrap();
+        let mut up_req =
+            RequestHeader::build("POST", b"/v1/messages", None).unwrap();
+        ctx.features
+            .as_mut()
+            .unwrap()
+            .upstream_attempt_hooks
+            .as_mut()
+            .unwrap()[0]
+            .prepare_upstream_request(&mut up_req)
+            .unwrap();
+        assert_eq!(
+            "ant-key-1",
+            up_req.headers.get("x-api-key").unwrap().to_str().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_query_injection_cooldown_and_retry_signal() {
+        let pool = CredentialPool::new(&parse_conf(
+            r#"category = "credential_pool"
+target = "query"
+query_param = "key"
+cooldown = "30s"
+cooldown_status_codes = ["429", "401"]
+credentials = ["k1 100", "k2 1"]"#,
+        ))
+        .unwrap();
+
+        let mock_io = Builder::new()
+            .read(b"POST /models/gemini:generateContent?alt=sse&key=stale HTTP/1.1\r\nHost: a\r\n\r\n")
+            .build();
+        let mut session = Session::new_h1(Box::new(mock_io));
+        session.read_request().await.unwrap();
+        let mut ctx = Ctx::default();
+        pool.handle_request(PluginStep::Request, &mut session, &mut ctx)
+            .await
+            .unwrap();
+
+        let mut up_req = RequestHeader::build(
+            "POST",
+            b"/models/gemini:generateContent?alt=sse&key=stale",
+            None,
+        )
+        .unwrap();
+        let hook = &mut ctx
+            .features
+            .as_mut()
+            .unwrap()
+            .upstream_attempt_hooks
+            .as_mut()
+            .unwrap()[0];
+        hook.prepare_upstream_request(&mut up_req).unwrap();
+        assert_eq!(
+            "/models/gemini:generateContent?alt=sse&key=k1",
+            up_req.uri.path_and_query().unwrap().as_str()
+        );
+
+        // Attempt 1 hits 429 -> cools k1 down and asks proxy to retry with k2.
+        assert_eq!(
+            UpstreamAttemptAction::RetryWithFreshCredential,
+            hook.on_upstream_status(StatusCode::TOO_MANY_REQUESTS)
+        );
+        // Second attempt selects k2 and replaces k1 cleanly.
+        let mut retry_req = RequestHeader::build(
+            "POST",
+            b"/models/gemini:generateContent?alt=sse&key=stale",
+            None,
+        )
+        .unwrap();
+        hook.prepare_upstream_request(&mut retry_req).unwrap();
+        assert_eq!(
+            "/models/gemini:generateContent?alt=sse&key=k2",
+            retry_req.uri.path_and_query().unwrap().as_str()
+        );
+
+        // If k2 also returns 401, no healthy unattempted credentials remain -> stop retrying.
+        assert_eq!(
+            UpstreamAttemptAction::None,
+            hook.on_upstream_status(StatusCode::UNAUTHORIZED)
+        );
+
+        // Once cooldown expires, k1 becomes healthy again.
+        let past = now_ms().saturating_sub(1);
+        pool.pool.entries[0]
+            .cooled_until_ms
+            .store(past, Ordering::Relaxed);
+        assert_eq!(0, pool.pool.select_next(&[], now_ms()));
+    }
+}

@@ -1,0 +1,1163 @@
+// Copyright 2024-2025 Tree xie.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use super::{
+    DryRun, Error, decode_query_value, get_bool_conf, get_hash_key,
+    get_int_conf, get_step_conf_in, get_str_conf, new_body_handler_id,
+};
+use async_trait::async_trait;
+use bytes::Bytes;
+use http::header::{CONTENT_TYPE, RETRY_AFTER};
+use http::{HeaderName, HeaderValue, StatusCode};
+use pingap_config::{PluginCategory, PluginConf};
+use pingap_core::{
+    Ctx, ExactRate, HttpHeader, HttpResponse, LlmTokenUsage, Plugin,
+    PluginStep, RateLimitQuota, RequestPluginResult, ResponseBodyPluginResult,
+    ResponsePluginResult, ensure_verified_client_ip, get_cookie_value,
+    get_query_value, get_req_header_value,
+};
+use pingap_util::parse_duration;
+use pingora::http::ResponseHeader;
+use pingora::proxy::Session;
+use std::borrow::Cow;
+use std::sync::Arc;
+use std::time::Duration;
+use tracing::debug;
+
+type Result<T, E = Error> = std::result::Result<T, E>;
+
+const DEFAULT_EXACT_MAX_KEYS: usize = 100_000;
+const MAX_SSE_LINE_LEN: usize = 64 * 1024;
+const MAX_JSON_BODY_LEN: usize = 256 * 1024;
+const JSON_TAIL_WINDOW: usize = 16 * 1024;
+
+static X_RATELIMIT_LIMIT: HeaderName =
+    HeaderName::from_static("x-ratelimit-limit");
+static X_RATELIMIT_REMAINING: HeaderName =
+    HeaderName::from_static("x-ratelimit-remaining");
+static X_RATELIMIT_RESET: HeaderName =
+    HeaderName::from_static("x-ratelimit-reset");
+
+#[derive(PartialEq, Eq, Debug)]
+enum QuotaTag {
+    Ip,
+    RequestHeader,
+    Cookie,
+    Query,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScannerKind {
+    Sse,
+    Json,
+}
+
+#[derive(Debug, Default)]
+struct UsageAccumulator {
+    prompt: Option<u64>,
+    completion: Option<u64>,
+    explicit_total: Option<u64>,
+}
+
+impl UsageAccumulator {
+    fn to_usage(&self) -> Option<LlmTokenUsage> {
+        let total = self.explicit_total.or_else(|| {
+            if self.prompt.is_some() || self.completion.is_some() {
+                Some(
+                    self.prompt
+                        .unwrap_or(0)
+                        .saturating_add(self.completion.unwrap_or(0)),
+                )
+            } else {
+                None
+            }
+        });
+        if self.prompt.is_none() && self.completion.is_none() && total.is_none()
+        {
+            return None;
+        }
+        Some(LlmTokenUsage {
+            prompt_tokens: self.prompt,
+            completion_tokens: self.completion,
+            total_tokens: total,
+        })
+    }
+
+    fn merge_usage_object(&mut self, obj: &serde_json::Value) -> bool {
+        let prompt = pick_u64(
+            obj,
+            &["prompt_tokens", "input_tokens", "promptTokenCount"],
+        );
+        let completion = pick_u64(
+            obj,
+            &["completion_tokens", "output_tokens", "candidatesTokenCount"],
+        );
+        let total = pick_u64(obj, &["total_tokens", "totalTokenCount"]);
+        if prompt.is_none() && completion.is_none() && total.is_none() {
+            return false;
+        }
+        if let Some(p) = prompt {
+            self.prompt = Some(p);
+        }
+        if let Some(c) = completion {
+            self.completion = Some(c);
+        }
+        // Clear any stale total when an incremental event (such as Anthropic
+        // `message_delta`) updates output tokens without naming total tokens.
+        self.explicit_total = total;
+        true
+    }
+
+    fn merge_json_value(&mut self, root: &serde_json::Value) -> bool {
+        let mut changed = false;
+        if let Some(usage) = root.get("usage") {
+            changed |= self.merge_usage_object(usage);
+        }
+        if let Some(usage) =
+            root.get("message").and_then(|msg| msg.get("usage"))
+        {
+            changed |= self.merge_usage_object(usage);
+        }
+        if let Some(usage) =
+            root.get("response").and_then(|resp| resp.get("usage"))
+        {
+            changed |= self.merge_usage_object(usage);
+        }
+        if let Some(usage) = root.get("usageMetadata") {
+            changed |= self.merge_usage_object(usage);
+        }
+        changed
+    }
+}
+
+fn pick_u64(obj: &serde_json::Value, keys: &[&str]) -> Option<u64> {
+    keys.iter()
+        .find_map(|k| obj.get(*k).and_then(|v| v.as_u64()))
+}
+
+struct ResponseTokenScanner {
+    kind: ScannerKind,
+    acc: UsageAccumulator,
+    buf: Vec<u8>,
+    line_overflow: bool,
+    body_overflow: bool,
+}
+
+impl ResponseTokenScanner {
+    fn new(kind: ScannerKind) -> Self {
+        Self {
+            kind,
+            acc: UsageAccumulator::default(),
+            buf: Vec::new(),
+            line_overflow: false,
+            body_overflow: false,
+        }
+    }
+
+    fn feed(&mut self, chunk: Option<&[u8]>, end_of_stream: bool) -> bool {
+        match self.kind {
+            ScannerKind::Sse => self.feed_sse(chunk, end_of_stream),
+            ScannerKind::Json => self.feed_json(chunk, end_of_stream),
+        }
+    }
+
+    fn feed_sse(&mut self, chunk: Option<&[u8]>, end_of_stream: bool) -> bool {
+        let mut changed = false;
+        if let Some(bytes) = chunk {
+            let mut rest = bytes;
+            while let Some(nl) = rest.iter().position(|b| *b == b'\n') {
+                let segment = &rest[..nl];
+                rest = &rest[nl + 1..];
+                if self.line_overflow {
+                    self.line_overflow = false;
+                    self.buf.clear();
+                    continue;
+                }
+                if self.buf.is_empty() {
+                    changed |= self.process_sse_line(segment);
+                } else if self.buf.len() + segment.len() <= MAX_SSE_LINE_LEN {
+                    self.buf.extend_from_slice(segment);
+                    let line = std::mem::take(&mut self.buf);
+                    changed |= self.process_sse_line(&line);
+                } else {
+                    self.buf.clear();
+                }
+            }
+            if !rest.is_empty() && !self.line_overflow {
+                if self.buf.len() + rest.len() <= MAX_SSE_LINE_LEN {
+                    self.buf.extend_from_slice(rest);
+                } else {
+                    self.buf.clear();
+                    self.line_overflow = true;
+                }
+            }
+        }
+        if end_of_stream && !self.buf.is_empty() && !self.line_overflow {
+            let line = std::mem::take(&mut self.buf);
+            changed |= self.process_sse_line(&line);
+        }
+        changed
+    }
+
+    fn process_sse_line(&mut self, raw: &[u8]) -> bool {
+        let trimmed = trim_ascii_whitespace(raw);
+        let Some(after_prefix) = trimmed.strip_prefix(b"data:") else {
+            return false;
+        };
+        let payload = trim_ascii_whitespace(after_prefix);
+        if payload.is_empty() || payload == b"[DONE]" {
+            return false;
+        }
+        // Skip serde_json parsing for the 99% of delta chunks that only carry tokens.
+        if !contains_bytes(payload, b"usage") {
+            return false;
+        }
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(payload)
+        else {
+            return false;
+        };
+        self.acc.merge_json_value(&value)
+    }
+
+    fn feed_json(&mut self, chunk: Option<&[u8]>, end_of_stream: bool) -> bool {
+        if let Some(bytes) = chunk {
+            if !self.body_overflow
+                && self.buf.len() + bytes.len() <= MAX_JSON_BODY_LEN
+            {
+                self.buf.extend_from_slice(bytes);
+            } else {
+                self.body_overflow = true;
+                append_tail(&mut self.buf, bytes, JSON_TAIL_WINDOW);
+            }
+        }
+        if !end_of_stream || self.buf.is_empty() {
+            return false;
+        }
+        let buf = std::mem::take(&mut self.buf);
+        if !self.body_overflow {
+            return serde_json::from_slice::<serde_json::Value>(&buf)
+                .is_ok_and(|value| self.acc.merge_json_value(&value));
+        }
+        let mut changed = false;
+        for needle in [b"\"usageMetadata\"".as_slice(), b"\"usage\"".as_slice()]
+        {
+            if let Some(obj_bytes) = find_last_json_object_after(&buf, needle)
+                && let Ok(val) =
+                    serde_json::from_slice::<serde_json::Value>(obj_bytes)
+            {
+                changed |= self.acc.merge_usage_object(&val);
+            }
+        }
+        changed
+    }
+}
+
+fn trim_ascii_whitespace(mut bytes: &[u8]) -> &[u8] {
+    while let Some(first) = bytes.first()
+        && first.is_ascii_whitespace()
+    {
+        bytes = &bytes[1..];
+    }
+    while let Some(last) = bytes.last()
+        && last.is_ascii_whitespace()
+    {
+        bytes = &bytes[..bytes.len() - 1];
+    }
+    bytes
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn append_tail(buf: &mut Vec<u8>, incoming: &[u8], cap: usize) {
+    if incoming.len() >= cap {
+        buf.clear();
+        buf.extend_from_slice(&incoming[incoming.len() - cap..]);
+        return;
+    }
+    let total = buf.len() + incoming.len();
+    if total > cap {
+        let drop_len = total - cap;
+        buf.drain(..drop_len);
+    }
+    buf.extend_from_slice(incoming);
+}
+
+fn find_last_json_object_after<'a>(
+    buf: &'a [u8],
+    needle: &[u8],
+) -> Option<&'a [u8]> {
+    let pos = buf.windows(needle.len()).rposition(|w| w == needle)?;
+    let rest = &buf[pos + needle.len()..];
+    let colon = rest.iter().position(|b| *b == b':')?;
+    let after_colon = &rest[colon + 1..];
+    let open = after_colon.iter().position(|b| *b == b'{')?;
+    let slice = &after_colon[open..];
+    let end = balanced_brace_end(slice)?;
+    Some(&slice[..=end])
+}
+
+fn balanced_brace_end(slice: &[u8]) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (idx, &b) in slice.iter().enumerate() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(idx);
+                }
+            },
+            _ => {},
+        }
+    }
+    None
+}
+
+fn scanner_kind_for(resp: &ResponseHeader) -> Option<ScannerKind> {
+    if !resp.status.is_success() {
+        return None;
+    }
+    let ct = resp.headers.get(CONTENT_TYPE)?.to_str().ok()?;
+    let mime = ct
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if mime == "text/event-stream" {
+        Some(ScannerKind::Sse)
+    } else if mime == "application/json" || mime.ends_with("+json") {
+        Some(ScannerKind::Json)
+    } else {
+        None
+    }
+}
+
+struct TokenQuotaState {
+    rate: Arc<ExactRate>,
+    key: String,
+    max: u64,
+    dry_run: bool,
+    scanner: Option<ResponseTokenScanner>,
+    usage: LlmTokenUsage,
+    debited: bool,
+}
+
+impl TokenQuotaState {
+    fn debit_once(&mut self) {
+        if self.debited || self.dry_run || self.max == 0 || self.key.is_empty()
+        {
+            return;
+        }
+        if let Some(tokens) = self.usage.total_tokens.filter(|t| *t > 0) {
+            self.rate.add_tokens(&self.key, tokens);
+            self.debited = true;
+        }
+    }
+}
+
+impl Drop for TokenQuotaState {
+    fn drop(&mut self) {
+        self.debit_once();
+    }
+}
+
+fn quota_headers(quota: &RateLimitQuota) -> Vec<HttpHeader> {
+    let mut headers = vec![
+        (X_RATELIMIT_LIMIT.clone(), HeaderValue::from(quota.limit)),
+        (
+            X_RATELIMIT_REMAINING.clone(),
+            HeaderValue::from(quota.remaining),
+        ),
+    ];
+    if let Some(reset) = quota.reset {
+        headers.push((X_RATELIMIT_RESET.clone(), HeaderValue::from(reset)));
+    }
+    headers
+}
+
+/// Sliding-window LLM token quota enforcement and telemetry plugin.
+pub struct TokenQuota {
+    tag: QuotaTag,
+    key: String,
+    max: u64,
+    rate: Arc<ExactRate>,
+    plugin_step: PluginStep,
+    hash_value: String,
+    state_key: String,
+    retry_after: Option<HttpHeader>,
+    headers: bool,
+    status: StatusCode,
+    message: Option<Bytes>,
+    reject_missing_key: bool,
+    dry_run: DryRun,
+    plain_types: Vec<String>,
+}
+
+fn invalid_error(message: impl Into<String>) -> Error {
+    Error::Invalid {
+        category: PluginCategory::TokenQuota.to_string(),
+        message: message.into(),
+    }
+}
+
+fn parse_quota_tag(value: &PluginConf) -> Result<(QuotaTag, String)> {
+    let tag = match get_str_conf(value, "tag").as_str() {
+        "" | "ip" => QuotaTag::Ip,
+        "header" => QuotaTag::RequestHeader,
+        "cookie" => QuotaTag::Cookie,
+        "query" => QuotaTag::Query,
+        other => {
+            return Err(invalid_error(format!(
+                "Invalid tag({other}), expect ip, header, cookie or query"
+            )));
+        },
+    };
+    let key = get_str_conf(value, "key");
+    let named = matches!(
+        tag,
+        QuotaTag::RequestHeader | QuotaTag::Cookie | QuotaTag::Query
+    );
+    if named && key.is_empty() {
+        return Err(invalid_error(
+            "key is required for a header, cookie or query tag",
+        ));
+    }
+    Ok((tag, key))
+}
+
+fn parse_quota_status(value: &PluginConf) -> Result<StatusCode> {
+    if !value.contains_key("status") {
+        return Ok(StatusCode::TOO_MANY_REQUESTS);
+    }
+    u16::try_from(get_int_conf(value, "status"))
+        .ok()
+        .filter(|status| (400..600).contains(status))
+        .and_then(|status| StatusCode::from_u16(status).ok())
+        .ok_or_else(|| invalid_error("status must be between 400 and 599"))
+}
+
+impl TryFrom<&PluginConf> for TokenQuota {
+    type Error = Error;
+    fn try_from(value: &PluginConf) -> Result<Self> {
+        let hash_value = get_hash_key(value);
+        let category = PluginCategory::TokenQuota.to_string();
+        let step = get_step_conf_in(
+            value,
+            &category,
+            PluginStep::Request,
+            &[PluginStep::Request, PluginStep::ProxyUpstream],
+        )?;
+        let (tag, key) = parse_quota_tag(value)?;
+        if !value.contains_key("max") {
+            return Err(invalid_error("max is required"));
+        }
+        let max = get_int_conf(value, "max");
+        if max < 0 {
+            return Err(invalid_error("max must not be negative"));
+        }
+        let max = max as u64;
+
+        let max_keys = if value.contains_key("max_keys") {
+            let configured = get_int_conf(value, "max_keys");
+            if configured < 1 {
+                return Err(invalid_error("max_keys must be at least 1"));
+            }
+            configured as usize
+        } else {
+            DEFAULT_EXACT_MAX_KEYS
+        };
+
+        let interval_str = get_str_conf(value, "interval");
+        let interval = if interval_str.is_empty() {
+            Duration::from_secs(60)
+        } else {
+            parse_duration(&interval_str)
+                .map_err(|e| invalid_error(e.to_string()))?
+        };
+        if interval < Duration::from_millis(1) {
+            return Err(invalid_error("interval must be at least 1ms"));
+        }
+
+        let headers = get_bool_conf(value, "headers");
+        let status = parse_quota_status(value)?;
+        let message = get_str_conf(value, "message");
+        let message = (!message.is_empty()).then(|| Bytes::from(message));
+        let reject_missing_key =
+            match get_str_conf(value, "missing_key").as_str() {
+                "" | "pass" => false,
+                "reject" => true,
+                other => {
+                    return Err(invalid_error(format!(
+                        "Invalid missing_key({other}), expect pass or reject"
+                    )));
+                },
+            };
+        let dry_run = DryRun::new(value);
+        let retry_after =
+            Some((RETRY_AFTER, HeaderValue::from(interval.as_secs().max(1))));
+
+        Ok(Self {
+            tag,
+            key,
+            max,
+            rate: Arc::new(ExactRate::new(max_keys, interval)),
+            plugin_step: step,
+            hash_value,
+            state_key: new_body_handler_id("token_quota:"),
+            retry_after,
+            headers,
+            status,
+            message,
+            reject_missing_key,
+            dry_run,
+            plain_types: vec![
+                "application/json".to_string(),
+                "text/event-stream".to_string(),
+            ],
+        })
+    }
+}
+
+/// Reports configuration keys ignored by `token_quota`.
+pub(crate) fn unread_keys(value: &PluginConf) -> Vec<String> {
+    let mut found = vec![];
+    let tag = get_str_conf(value, "tag");
+    if matches!(tag.as_str(), "" | "ip")
+        && !get_str_conf(value, "key").is_empty()
+    {
+        found.push(
+            "key is only read with a header, cookie or query tag, not with tag ip"
+                .to_string(),
+        );
+    }
+    found
+}
+
+impl TokenQuota {
+    /// Creates a new `TokenQuota` plugin instance.
+    pub fn new(params: &PluginConf) -> Result<Self> {
+        debug!(
+            params = pingap_config::masked_toml(params),
+            "new token quota plugin"
+        );
+        Self::try_from(params)
+    }
+
+    fn key_description(&self) -> String {
+        match self.tag {
+            QuotaTag::Ip => "the client address".to_string(),
+            QuotaTag::RequestHeader => format!("the header {}", self.key),
+            QuotaTag::Cookie => format!("the cookie {}", self.key),
+            QuotaTag::Query => format!("the query parameter {}", self.key),
+        }
+    }
+
+    fn key_of<'a>(
+        &self,
+        session: &'a Session,
+        ctx: &'a mut Ctx,
+    ) -> Cow<'a, str> {
+        match self.tag {
+            QuotaTag::Ip => {
+                Cow::Borrowed(ensure_verified_client_ip(session, ctx))
+            },
+            QuotaTag::RequestHeader => Cow::Borrowed(
+                get_req_header_value(session.req_header(), &self.key)
+                    .unwrap_or_default(),
+            ),
+            QuotaTag::Cookie => Cow::Borrowed(
+                get_cookie_value(session.req_header(), &self.key)
+                    .unwrap_or_default(),
+            ),
+            QuotaTag::Query => get_query_value(session.req_header(), &self.key)
+                .map(decode_query_value)
+                .unwrap_or(Cow::Borrowed("")),
+        }
+    }
+
+    fn note_quota(&self, ctx: &mut Ctx, used: f64, reset: u64) {
+        if self.max == 0 {
+            return;
+        }
+        let refused = used >= self.max as f64;
+        if refused && self.dry_run.is_on() {
+            return;
+        }
+        if !self.headers {
+            if refused {
+                ctx.state.rate_limit = None;
+            }
+            return;
+        }
+        let quota = RateLimitQuota {
+            limit: self.max,
+            remaining: (self.max as f64 - used).max(0.0) as u64,
+            reset: (reset > 0).then_some(reset),
+        };
+        if refused
+            || ctx
+                .state
+                .rate_limit
+                .is_none_or(|noted| quota.remaining < noted.remaining)
+        {
+            ctx.state.rate_limit = Some(quota);
+        }
+    }
+
+    fn build_exceeded_response(&self, ctx: &Ctx, used: f64) -> HttpResponse {
+        let mut headers: Vec<HttpHeader> =
+            self.retry_after.iter().cloned().collect();
+        if self.headers
+            && let Some(quota) = &ctx.state.rate_limit
+        {
+            headers.extend(quota_headers(quota));
+        }
+        let body = self.message.clone().unwrap_or_else(|| {
+            Error::Exceed {
+                category: PluginCategory::TokenQuota.to_string(),
+                max: self.max as f64,
+                value: used,
+            }
+            .to_string()
+            .into()
+        });
+        HttpResponse {
+            status: self.status,
+            headers: (!headers.is_empty()).then_some(headers),
+            body,
+            ..Default::default()
+        }
+    }
+}
+
+#[async_trait]
+impl Plugin for TokenQuota {
+    #[inline]
+    fn config_key(&self) -> Cow<'_, str> {
+        Cow::Borrowed(&self.hash_value)
+    }
+
+    #[inline]
+    fn step(&self) -> PluginStep {
+        self.plugin_step
+    }
+
+    #[inline]
+    async fn handle_request(
+        &self,
+        step: PluginStep,
+        session: &mut Session,
+        ctx: &mut Ctx,
+    ) -> pingora::Result<RequestPluginResult> {
+        if step != self.plugin_step {
+            return Ok(RequestPluginResult::Skipped);
+        }
+        let key = self.key_of(session, ctx).into_owned();
+        if key.is_empty() && self.reject_missing_key {
+            let response = HttpResponse {
+                status: StatusCode::BAD_REQUEST,
+                body: format!(
+                    "Plugin token_quota, {} is required",
+                    self.key_description()
+                )
+                .into(),
+                ..Default::default()
+            };
+            let result = self.dry_run.refuse(
+                "token_quota",
+                session,
+                ctx,
+                response,
+                |_| String::new(),
+            );
+            if result != RequestPluginResult::Continue {
+                return Ok(result);
+            }
+        }
+        if !key.is_empty() && self.max > 0 {
+            let (used, reset) = self.rate.current_rate(&key);
+            self.note_quota(ctx, used, reset);
+            if used >= self.max as f64 {
+                let response = self.build_exceeded_response(ctx, used);
+                let result = self.dry_run.refuse(
+                    "token_quota",
+                    session,
+                    ctx,
+                    response,
+                    |_| key.clone(),
+                );
+                if result != RequestPluginResult::Continue {
+                    return Ok(result);
+                }
+            }
+        }
+        ctx.keep_response_body_plain(Some(&self.plain_types));
+        ctx.set_plugin_value(
+            &self.state_key,
+            TokenQuotaState {
+                rate: Arc::clone(&self.rate),
+                key,
+                max: self.max,
+                dry_run: self.dry_run.is_on(),
+                scanner: None,
+                usage: LlmTokenUsage::default(),
+                debited: false,
+            },
+        );
+        Ok(RequestPluginResult::Continue)
+    }
+
+    #[inline]
+    async fn handle_response(
+        &self,
+        _session: &mut Session,
+        ctx: &mut Ctx,
+        upstream_response: &mut ResponseHeader,
+    ) -> pingora::Result<ResponsePluginResult> {
+        let mut modified = false;
+        if self.headers
+            && self.max > 0
+            && let Some(quota) = ctx.state.rate_limit
+        {
+            for (name, value) in quota_headers(&quota) {
+                let _ = upstream_response.insert_header(name, value);
+            }
+            modified = true;
+        }
+        if let Some(kind) = scanner_kind_for(upstream_response)
+            && let Some(state) =
+                ctx.get_plugin_value_mut::<TokenQuotaState>(&self.state_key)
+        {
+            state.scanner = Some(ResponseTokenScanner::new(kind));
+        }
+        Ok(if modified {
+            ResponsePluginResult::Modified
+        } else {
+            ResponsePluginResult::Unchanged
+        })
+    }
+
+    #[inline]
+    fn handles_plugin_response(&self) -> bool {
+        self.headers && self.max > 0
+    }
+
+    #[inline]
+    fn handles_response_body(&self) -> bool {
+        true
+    }
+
+    #[inline]
+    fn handle_response_body(
+        &self,
+        _session: &mut Session,
+        ctx: &mut Ctx,
+        body: &mut Option<Bytes>,
+        end_of_stream: bool,
+    ) -> pingora::Result<ResponseBodyPluginResult> {
+        let updated = {
+            let Some(state) =
+                ctx.get_plugin_value_mut::<TokenQuotaState>(&self.state_key)
+            else {
+                return Ok(ResponseBodyPluginResult::Unchanged);
+            };
+            let Some(scanner) = state.scanner.as_mut() else {
+                return Ok(ResponseBodyPluginResult::Unchanged);
+            };
+            let chunk = body.as_deref();
+            let changed = scanner.feed(chunk, end_of_stream);
+            if changed && let Some(usage) = scanner.acc.to_usage() {
+                state.usage = usage;
+            }
+            if end_of_stream {
+                state.debit_once();
+            }
+            changed.then_some(state.usage)
+        };
+        if let Some(usage) = updated {
+            ctx.features.get_or_insert_default().llm_usage = Some(usage);
+        }
+        Ok(ResponseBodyPluginResult::Unchanged)
+    }
+}
+
+register_plugin!("token_quota", TokenQuota);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pingora::http::ResponseHeader;
+    use pingora::proxy::Session;
+    use pretty_assertions::assert_eq;
+    use tokio_test::io::Builder;
+
+    fn parse_conf(toml_str: &str) -> PluginConf {
+        toml::from_str(toml_str).unwrap()
+    }
+
+    async fn new_session_with_header(key: &str) -> Session {
+        let input = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: api.example\r\n{key}\r\n\r\n"
+        );
+        let mock_io = Builder::new().read(input.as_bytes()).build();
+        let mut session = Session::new_h1(Box::new(mock_io));
+        session.read_request().await.unwrap();
+        session
+    }
+
+    async fn run_json_exchange(
+        plugin: &TokenQuota,
+        key_header: &str,
+        body_chunks: &[&[u8]],
+    ) -> (
+        RequestPluginResult,
+        Option<ResponseHeader>,
+        Option<LlmTokenUsage>,
+    ) {
+        let mut session = new_session_with_header(key_header).await;
+        let mut ctx = Ctx::default();
+        let req_res = plugin
+            .handle_request(plugin.step(), &mut session, &mut ctx)
+            .await
+            .unwrap();
+        if req_res != RequestPluginResult::Continue {
+            return (req_res, None, None);
+        }
+        let mut resp = ResponseHeader::build(200, None).unwrap();
+        resp.insert_header("content-type", "application/json; charset=utf-8")
+            .unwrap();
+        plugin
+            .handle_response(&mut session, &mut ctx, &mut resp)
+            .await
+            .unwrap();
+        for (i, chunk) in body_chunks.iter().enumerate() {
+            let mut opt = Some(Bytes::copy_from_slice(chunk));
+            let res = plugin
+                .handle_response_body(
+                    &mut session,
+                    &mut ctx,
+                    &mut opt,
+                    i + 1 == body_chunks.len(),
+                )
+                .unwrap();
+            assert_eq!(ResponseBodyPluginResult::Unchanged, res);
+            assert_eq!(*chunk, opt.as_deref().unwrap());
+        }
+        let usage = ctx.features.as_ref().and_then(|f| f.llm_usage);
+        (req_res, Some(resp), usage)
+    }
+
+    #[test]
+    fn test_token_quota_config_validation() {
+        assert_eq!(
+            true,
+            TokenQuota::new(&parse_conf(r#"category = "token_quota""#))
+                .is_err()
+        );
+        assert_eq!(
+            true,
+            TokenQuota::new(&parse_conf(
+                r#"category = "token_quota"
+tag = "header"
+max = 100"#
+            ))
+            .is_err()
+        );
+        assert_eq!(
+            true,
+            TokenQuota::new(&parse_conf(
+                r#"category = "token_quota"
+max = -5"#
+            ))
+            .is_err()
+        );
+        assert_eq!(
+            true,
+            TokenQuota::new(&parse_conf(
+                r#"category = "token_quota"
+tag = "ja4"
+max = 100"#
+            ))
+            .is_err()
+        );
+        assert_eq!(
+            vec!["key is only read with a header, cookie or query tag, not with tag ip".to_string()],
+            unread_keys(&parse_conf(
+                r#"category = "token_quota"
+tag = "ip"
+key = "unused"
+max = 10"#
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_openai_json_and_sse_split_chunks_post_debit() {
+        let plugin = TokenQuota::new(&parse_conf(
+            r#"category = "token_quota"
+tag = "header"
+key = "x-tenant"
+max = 100
+interval = "1m"
+headers = true"#,
+        ))
+        .unwrap();
+
+        // First request: 60 tokens (within budget 100), JSON split into two chunks.
+        let (req_res, resp, usage) = run_json_exchange(
+            &plugin,
+            "x-tenant: acme",
+            &[
+                br#"{"id":"1","usage":{"prompt_to"#,
+                br#"kens":40,"completion_tokens":20,"total_tokens":60}}"#,
+            ],
+        )
+        .await;
+        assert_eq!(RequestPluginResult::Continue, req_res);
+        assert_eq!(
+            Some(LlmTokenUsage {
+                prompt_tokens: Some(40),
+                completion_tokens: Some(20),
+                total_tokens: Some(60),
+            }),
+            usage
+        );
+        assert_eq!(
+            "100",
+            resp.as_ref()
+                .unwrap()
+                .headers
+                .get("x-ratelimit-limit")
+                .unwrap()
+        );
+        assert_eq!(
+            "100",
+            resp.unwrap().headers.get("x-ratelimit-remaining").unwrap()
+        );
+
+        // Second request: remaining is 40 > 0, so pre-flight passes; SSE splits across lines.
+        let mut session = new_session_with_header("x-tenant: acme").await;
+        let mut ctx = Ctx::default();
+        assert_eq!(
+            RequestPluginResult::Continue,
+            plugin
+                .handle_request(PluginStep::Request, &mut session, &mut ctx)
+                .await
+                .unwrap()
+        );
+        let mut resp = ResponseHeader::build(200, None).unwrap();
+        resp.insert_header("content-type", "text/event-stream")
+            .unwrap();
+        plugin
+            .handle_response(&mut session, &mut ctx, &mut resp)
+            .await
+            .unwrap();
+        assert_eq!("40", resp.headers.get("x-ratelimit-remaining").unwrap());
+
+        let sse_chunks: &[&[u8]] = &[
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n",
+            b"data: {\"us",
+            b"age\":{\"prompt_tokens\":10,\"completion_tokens\":35,\"total_tokens\":45}}\n\n",
+            b"data: [DONE]\n\n",
+        ];
+        for (i, c) in sse_chunks.iter().enumerate() {
+            let mut opt = Some(Bytes::copy_from_slice(c));
+            plugin
+                .handle_response_body(
+                    &mut session,
+                    &mut ctx,
+                    &mut opt,
+                    i + 1 == sse_chunks.len(),
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            Some(LlmTokenUsage {
+                prompt_tokens: Some(10),
+                completion_tokens: Some(35),
+                total_tokens: Some(45),
+            }),
+            ctx.features.as_ref().and_then(|f| f.llm_usage)
+        );
+
+        // Third request: 60 + 45 = 105 >= 100 -> rejected immediately with 429 + Retry-After.
+        let mut session3 = new_session_with_header("x-tenant: acme").await;
+        let mut ctx3 = Ctx::default();
+        let res3 = plugin
+            .handle_request(PluginStep::Request, &mut session3, &mut ctx3)
+            .await
+            .unwrap();
+        let RequestPluginResult::Respond(r3) = res3 else {
+            panic!("expected 429 response, got {res3:?}");
+        };
+        assert_eq!(StatusCode::TOO_MANY_REQUESTS, r3.status);
+        assert_eq!(
+            true,
+            r3.headers
+                .as_ref()
+                .unwrap()
+                .iter()
+                .any(|(n, _)| n == http::header::RETRY_AFTER)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_anthropic_gemini_and_responses_dialects() {
+        // Telemetry-only mode (`max = 0`) never gates requests and still parses usage.
+        let plugin = TokenQuota::new(&parse_conf(
+            r#"category = "token_quota"
+max = 0"#,
+        ))
+        .unwrap();
+
+        // Anthropic SSE splits input_tokens (`message_start`) and output_tokens (`message_delta`).
+        let mut scanner = ResponseTokenScanner::new(ScannerKind::Sse);
+        scanner.feed(
+            Some(b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":25,\"output_tokens\":1}}}\n\n"),
+            false,
+        );
+        scanner.feed(
+            Some(b"event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":42}}\n\n"),
+            true,
+        );
+        assert_eq!(
+            Some(LlmTokenUsage {
+                prompt_tokens: Some(25),
+                completion_tokens: Some(42),
+                total_tokens: Some(67),
+            }),
+            scanner.acc.to_usage()
+        );
+
+        // OpenAI Responses API JSON.
+        let (_, _, responses_usage) = run_json_exchange(
+            &plugin,
+            "x-tenant: a",
+            &[br#"{"response":{"usage":{"input_tokens":18,"output_tokens":9,"total_tokens":27}}}"#],
+        )
+        .await;
+        assert_eq!(
+            Some(LlmTokenUsage {
+                prompt_tokens: Some(18),
+                completion_tokens: Some(9),
+                total_tokens: Some(27),
+            }),
+            responses_usage
+        );
+
+        // Google Gemini JSON.
+        let (_, _, gemini_usage) = run_json_exchange(
+            &plugin,
+            "x-tenant: a",
+            &[br#"{"candidates":[],"usageMetadata":{"promptTokenCount":14,"candidatesTokenCount":6,"totalTokenCount":20}}"#],
+        )
+        .await;
+        assert_eq!(
+            Some(LlmTokenUsage {
+                prompt_tokens: Some(14),
+                completion_tokens: Some(6),
+                total_tokens: Some(20),
+            }),
+            gemini_usage
+        );
+
+        // Large JSON (> 256 KiB) uses bounded tail window without failing or buffering whole body.
+        let big_pad = "x".repeat(300 * 1024);
+        let tail = br#"","usage":{"prompt_tokens":5,"completion_tokens":7,"total_tokens":12}}"#;
+        let (_, _, large_usage) = run_json_exchange(
+            &plugin,
+            "x-tenant: large",
+            &[br#"{"data":""#, big_pad.as_bytes(), tail],
+        )
+        .await;
+        assert_eq!(
+            Some(LlmTokenUsage {
+                prompt_tokens: Some(5),
+                completion_tokens: Some(7),
+                total_tokens: Some(12),
+            }),
+            large_usage
+        );
+    }
+
+    #[tokio::test]
+    async fn test_missing_key_reject_and_drop_debits_aborted_stream() {
+        let plugin = TokenQuota::new(&parse_conf(
+            r#"category = "token_quota"
+tag = "query"
+key = "tenant"
+max = 10
+missing_key = "reject""#,
+        ))
+        .unwrap();
+
+        let mut session = new_session_with_header("x-other: 1").await;
+        let mut ctx = Ctx::default();
+        let res = plugin
+            .handle_request(PluginStep::Request, &mut session, &mut ctx)
+            .await
+            .unwrap();
+        let RequestPluginResult::Respond(resp) = res else {
+            panic!("expected 400 response");
+        };
+        assert_eq!(StatusCode::BAD_REQUEST, resp.status);
+
+        // Aborted stream (client disconnects after receiving usage chunk, before end_of_stream=true)
+        // still debits once when `ctx` is dropped.
+        let mock_io = Builder::new()
+            .read(b"POST /v1/chat?tenant=drop-test HTTP/1.1\r\nHost: a\r\n\r\n")
+            .build();
+        let mut session = Session::new_h1(Box::new(mock_io));
+        session.read_request().await.unwrap();
+        {
+            let mut ctx = Ctx::default();
+            plugin
+                .handle_request(PluginStep::Request, &mut session, &mut ctx)
+                .await
+                .unwrap();
+            let mut resp = ResponseHeader::build(200, None).unwrap();
+            resp.insert_header("content-type", "text/event-stream")
+                .unwrap();
+            plugin
+                .handle_response(&mut session, &mut ctx, &mut resp)
+                .await
+                .unwrap();
+            let mut chunk = Some(Bytes::from_static(
+                b"data: {\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":4,\"total_tokens\":12}}\n\n",
+            ));
+            plugin
+                .handle_response_body(&mut session, &mut ctx, &mut chunk, false)
+                .unwrap();
+        }
+        let (used, reset) = plugin.rate.current_rate("drop-test");
+        assert_eq!(12.0, used);
+        assert_eq!(true, (60..=120).contains(&reset), "reset={reset}");
+    }
+}

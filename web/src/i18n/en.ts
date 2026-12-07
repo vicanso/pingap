@@ -1857,6 +1857,60 @@ export default {
     trafficSplittingMatcher: "Matcher",
     trafficSplittingMatcherPlaceholder:
       "Input the matcher for traffic splitting",
+    tokenQuotaTag: "Tag",
+    tokenQuotaTagTips:
+      "Request attribute used to isolate token budgets (ip, header, cookie, or query).",
+    tokenQuotaKey: "Key",
+    tokenQuotaKeyPlaceholder: "Header, cookie, or query name (e.g. x-api-key)",
+    tokenQuotaKeyTips:
+      "Required when tag is header, cookie, or query; ignored for ip.",
+    tokenQuotaMax: "Max Tokens",
+    tokenQuotaMaxPlaceholder: "Max tokens per window (0 = telemetry only)",
+    tokenQuotaMaxTips:
+      "Token budget per sliding interval. Set 0 to extract prompt/completion/total tokens without blocking.",
+    tokenQuotaInterval: "Interval",
+    tokenQuotaIntervalPlaceholder: "Budget window duration, default: 1m",
+    tokenQuotaMaxKeys: "Max Keys",
+    tokenQuotaMaxKeysPlaceholder: "Max tracked tenant keys (default: 100000)",
+    tokenQuotaStatus: "Reject Status",
+    tokenQuotaStatusPlaceholder: "HTTP status on quota exceeded (default: 429)",
+    tokenQuotaMissingKey: "Missing Key",
+    tokenQuotaMissingKeyTips:
+      "pass leaves requests without the key uncounted (default); reject answers 400 Bad Request.",
+    tokenQuotaHeaders: "Quota Headers",
+    tokenQuotaHeadersTips:
+      "Add X-RateLimit-Limit, X-RateLimit-Remaining, and X-RateLimit-Reset response headers.",
+    tokenQuotaMessage: "Reject Message",
+    tokenQuotaMessagePlaceholder: "Custom response body when quota is exceeded",
+    credentialPoolMode: "Rotation Mode",
+    credentialPoolModeTips:
+      "Weighted selection order across healthy credentials (round_robin by default, or random).",
+    credentialPoolTarget: "Target",
+    credentialPoolTargetTips:
+      "Inject selected credential on upstream requests via header (default) or query parameter.",
+    credentialPoolHeader: "Header Name",
+    credentialPoolHeaderPlaceholder: "Default: Authorization",
+    credentialPoolPrefix: "Value Prefix",
+    credentialPoolPrefixPlaceholder:
+      'Defaults to "Bearer " for Authorization, empty otherwise',
+    credentialPoolPrefixTips:
+      'Prepended to the credential when target = "header". Set empty "" to send a raw Authorization token.',
+    credentialPoolQueryParam: "Query Param",
+    credentialPoolQueryParamPlaceholder:
+      'Query parameter name when target = "query" (e.g. key)',
+    credentialPoolCooldown: "Cooldown",
+    credentialPoolCooldownPlaceholder: "Cooldown duration, default: 30s",
+    credentialPoolCooldownTips:
+      "Temporarily skips credentials rejected with cooldown statuses and retries another healthy key (0s disables cooldown).",
+    credentialPoolCooldownStatusCodes: "Cooldown Status Codes",
+    credentialPoolCooldownStatusCodesPlaceholder: "429, 401, 403",
+    credentialPoolCooldownStatusCodesTips:
+      "HTTP status codes that place the current credential into cooldown and trigger an automatic retry.",
+    credentialPoolCredentials: "Credentials",
+    credentialPoolCredentialsPlaceholder:
+      'Secret with optional weight (e.g. "sk-live 3" or "$ENV:OPENAI_KEY 1")',
+    credentialPoolCredentialsTips:
+      "Upstream API keys masked in diffs and read-only admin views; append whitespace + weight (>= 1) for weighted rotation.",
     remark: "Remark",
   },
   storage: {

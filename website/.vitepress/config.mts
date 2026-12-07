@@ -29,6 +29,7 @@ function pluginSidebar(prefix: string, labels: {
         { text: "oidc", link: `${prefix}/plugins/oidc` },
         { text: "forward_auth", link: `${prefix}/plugins/forward_auth` },
         { text: "csrf", link: `${prefix}/plugins/csrf` },
+        { text: "credential_pool", link: `${prefix}/plugins/credential_pool` },
       ],
     },
     {
@@ -48,6 +49,7 @@ function pluginSidebar(prefix: string, labels: {
       collapsed: false,
       items: [
         { text: "limit", link: `${prefix}/plugins/limit` },
+        { text: "token_quota", link: `${prefix}/plugins/token_quota` },
         { text: "bandwidth_limit", link: `${prefix}/plugins/bandwidth_limit` },
         { text: "traffic_splitting", link: `${prefix}/plugins/traffic_splitting` },
         { text: "mirror", link: `${prefix}/plugins/mirror` },

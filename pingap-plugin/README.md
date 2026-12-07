@@ -77,8 +77,8 @@ Pingap maps the pingora callbacks in `pingap-proxy/src/server.rs` onto five
 
 The proxy calls `handle_request` only when `Plugin::step()` is that callback.
 The default is `request`. These plugins read `step` and can run at `request`
-or `proxy_upstream`: `directory`, `limit`, `mirror`, `mock`,
-`request_headers`, `request_id` and `stats`. Any other value is a
+or `proxy_upstream`: `credential_pool`, `directory`, `limit`, `mirror`, `mock`,
+`request_headers`, `request_id`, `stats` and `token_quota`. Any other value is a
 configuration error (`Invalid step(...)` from `pingap -t`). A plugin that
 does not read `step` runs at the step it pins: `request`, or `early_request`
 for `accept_encoding`, `compression` and `image_optim`.
@@ -103,6 +103,7 @@ Each request-step plugin returns one of three results:
 | `forward_auth` | Delegate the decision to an external HTTP service | [docs/forward_auth.md](docs/forward_auth.md) |
 | `oidc` | Login at an OpenID Connect provider, with the session in an encrypted cookie | [docs/oidc.md](docs/oidc.md) |
 | `csrf` | Double-submit-cookie CSRF protection | [docs/csrf.md](docs/csrf.md) |
+| `credential_pool` | Weighted upstream API key rotation with cooldown and per-attempt retry | [docs/credential_pool.md](docs/credential_pool.md) |
 
 ### Access control
 
@@ -121,6 +122,7 @@ Each request-step plugin returns one of three results:
 | Category | Purpose | Doc |
 | --- | --- | --- |
 | `limit` | Rate limiting and concurrency limiting | [docs/limit.md](docs/limit.md) |
+| `token_quota` | Sliding-window LLM token budget and zero-buffering usage telemetry | [docs/token_quota.md](docs/token_quota.md) |
 | `traffic_splitting` | Send a share of traffic to a different upstream | [docs/traffic_splitting.md](docs/traffic_splitting.md) |
 | `mirror` | Send a copy of the requests to a second address, and drop its answers | [docs/mirror.md](docs/mirror.md) |
 | `cache` | HTTP caching with `PURGE` support | [docs/cache.md](docs/cache.md) |

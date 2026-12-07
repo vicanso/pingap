@@ -106,6 +106,10 @@ pub enum PluginCategory {
     AcceptEncoding,
     /// Traffic splitting
     TrafficSplitting,
+    /// AI/LLM token quota enforcement and telemetry
+    TokenQuota,
+    /// Weighted upstream API credential pool with cooldown and retry
+    CredentialPool,
 }
 impl Serialize for PluginCategory {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>

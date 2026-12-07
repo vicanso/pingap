@@ -1741,6 +1741,60 @@ export default {
     trafficSplittingStickyCookie: "粘性cookie",
     trafficSplittingStickyCookiePlaceholder:
       "输入traffic splitting的粘性cookie",
+    tokenQuotaTag: "维度",
+    tokenQuotaTagTips:
+      "用于隔离 Token 预算的请求标识（ip、header、cookie 或 query）。",
+    tokenQuotaKey: "Key",
+    tokenQuotaKeyPlaceholder: "请求头、Cookie 或查询参数名（如 x-api-key）",
+    tokenQuotaKeyTips:
+      "当 tag 为 header、cookie 或 query 时必填；按 ip 统计时请留空。",
+    tokenQuotaMax: "最大 Token 数",
+    tokenQuotaMaxPlaceholder: "窗口内最大 Token 数（0 = 仅观测不拦截）",
+    tokenQuotaMaxTips:
+      "每个滑动时间窗口允许消耗的 Token 上限；设为 0 时只解析流式/JSON 用量并记录日志与 OTel，不拦截请求。",
+    tokenQuotaInterval: "时间窗口",
+    tokenQuotaIntervalPlaceholder: "额度统计窗口，默认 1m",
+    tokenQuotaMaxKeys: "最大追踪键数",
+    tokenQuotaMaxKeysPlaceholder: "精确跟踪的租户键上限（默认 100000）",
+    tokenQuotaStatus: "超限状态码",
+    tokenQuotaStatusPlaceholder: "超限返回的 HTTP 状态码，默认 429",
+    tokenQuotaMissingKey: "键缺失时",
+    tokenQuotaMissingKeyTips:
+      "请求缺少对应键时：pass 直接放行不计数（默认）；reject 返回 400。",
+    tokenQuotaHeaders: "额度响应头",
+    tokenQuotaHeadersTips:
+      "在响应头返回 X-RateLimit-Limit、X-RateLimit-Remaining 与 X-RateLimit-Reset。",
+    tokenQuotaMessage: "超限响应正文",
+    tokenQuotaMessagePlaceholder: "超出 Token 配额时返回的自定义正文",
+    credentialPoolMode: "轮换策略",
+    credentialPoolModeTips:
+      "健康凭据的加权选择方式：round_robin（默认）或 random。",
+    credentialPoolTarget: "注入位置",
+    credentialPoolTargetTips:
+      "转发至上游时通过请求头（header，默认）或查询参数（query）注入凭据。",
+    credentialPoolHeader: "请求头名称",
+    credentialPoolHeaderPlaceholder: "默认 Authorization",
+    credentialPoolPrefix: "值前缀",
+    credentialPoolPrefixPlaceholder:
+      'Authorization 默认为 "Bearer "，其余请求头默认为空',
+    credentialPoolPrefixTips:
+      'target = "header" 时拼接在密钥前；在 Authorization 上设为空字符串 "" 可发送裸密钥。',
+    credentialPoolQueryParam: "查询参数名",
+    credentialPoolQueryParamPlaceholder:
+      'target = "query" 时注入的参数名（如 key）',
+    credentialPoolCooldown: "冷却时长",
+    credentialPoolCooldownPlaceholder: "单密钥被拒后的冷却时长，默认 30s",
+    credentialPoolCooldownTips:
+      "密钥触发冷却状态码后暂时避让并自动切换健康密钥重试（设为 0s 可关闭冷却）。",
+    credentialPoolCooldownStatusCodes: "冷却状态码",
+    credentialPoolCooldownStatusCodesPlaceholder: "429, 401, 403",
+    credentialPoolCooldownStatusCodesTips:
+      "上游返回这些 HTTP 状态码时触发当前密钥冷却并自动重试其他健康密钥。",
+    credentialPoolCredentials: "凭据列表",
+    credentialPoolCredentialsPlaceholder:
+      '密钥与可选权重（如 "sk-live 3" 或 "$ENV:OPENAI_KEY 1"）',
+    credentialPoolCredentialsTips:
+      "配置差异与只读管理视图会自动遮蔽；可在密钥末尾附加空格与正整数权重实现加权轮换。",
     remark: "备注",
   },
   storage: {

@@ -539,7 +539,10 @@ fn context_json_kind(field: CtxLogField) -> JsonKind {
         | CtxLogField::CompressionRatio
         | CtxLogField::CacheLookupTime
         | CtxLogField::CacheLockTime
-        | CtxLogField::ServiceTime => JsonKind::Number,
+        | CtxLogField::ServiceTime
+        | CtxLogField::LlmPromptTokens
+        | CtxLogField::LlmCompletionTokens
+        | CtxLogField::LlmTotalTokens => JsonKind::Number,
         _ => JsonKind::String,
     }
 }
@@ -1470,5 +1473,50 @@ mod tests {
 
         let value = get_resp_header_value(&header, "content-type-not-exists");
         assert_eq!(None, value);
+    }
+
+    #[tokio::test]
+    async fn test_llm_token_log_fields_text_and_json() {
+        let input = b"POST /v1/chat/completions HTTP/1.1\r\nHost: api.example.com\r\n\r\n";
+        let mock_io = tokio_test::io::Builder::new().read(input).build();
+        let mut session = Session::new_h1(Box::new(mock_io));
+        session.read_request().await.unwrap();
+
+        let text_parser = Parser::from(
+            "prompt={:llm_prompt_tokens} completion={:llm_completion_tokens} total={:llm_total_tokens}",
+        );
+        let json_parser = Parser::from(
+            r#"{"prompt":{:llm_prompt_tokens},"completion":{:llm_completion_tokens},"total":{:llm_total_tokens}}"#,
+        );
+
+        let empty_ctx = Ctx::default();
+        assert_eq!(
+            "prompt= completion= total=",
+            std::str::from_utf8(&text_parser.format(&session, &empty_ctx))
+                .unwrap()
+        );
+        assert_eq!(
+            r#"{"prompt":null,"completion":null,"total":null}"#,
+            std::str::from_utf8(&json_parser.format(&session, &empty_ctx))
+                .unwrap()
+        );
+
+        let mut populated_ctx = Ctx::default();
+        populated_ctx.features.get_or_insert_default().llm_usage =
+            Some(pingap_core::LlmTokenUsage {
+                prompt_tokens: Some(42),
+                completion_tokens: Some(123),
+                total_tokens: Some(165),
+            });
+        assert_eq!(
+            "prompt=42 completion=123 total=165",
+            std::str::from_utf8(&text_parser.format(&session, &populated_ctx))
+                .unwrap()
+        );
+        assert_eq!(
+            r#"{"prompt":42,"completion":123,"total":165}"#,
+            std::str::from_utf8(&json_parser.format(&session, &populated_ctx))
+                .unwrap()
+        );
     }
 }

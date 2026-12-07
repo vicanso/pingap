@@ -178,6 +178,12 @@ What is on `main` and in no release yet.
   `strict_sni = false`. See
   [pingap-certificate](../pingap-certificate/README.md#per-certificate-client-authentication-mtls).
 
+### AI Gateway plugins
+
+- **Built-in `token_quota` and `credential_pool` plugins are opt-in.**
+  - [`token_quota`](../pingap-plugin/docs/token_quota.md) enforces sliding-window per-tenant LLM token budgets via post-debit accounting (`max = 0` for telemetry-only mode) while scanning `2xx` JSON and SSE bodies in place with zero response buffering across OpenAI Chat/Responses, Anthropic Messages (`message_start` + `message_delta`), and Google Gemini (`usageMetadata`), populating `{:llm_prompt_tokens}` / `{:llm_completion_tokens}` / `{:llm_total_tokens}` access log tags and OpenTelemetry `gen_ai.usage.*` span attributes (`tracing` feature).
+  - [`credential_pool`](../pingap-plugin/docs/credential_pool.md) rotates weighted upstream API keys (`round_robin` / `random`) injected into outbound upstream headers or query parameters (`Authorization: Bearer ` by default), places keys rejected with cooldown status codes (`429`, `401`, `403` by default) into cooldown, and retries healthy credentials per attempt — including buffered `POST` LLM requests — without penalizing backend addresses. `credentials` entries are masked as `crc32:` in diffs and read-only Admin/MCP views.
+
 ### Admin
 
 - **Read-only accounts and tokens mask secrets in API responses.**
@@ -261,7 +267,11 @@ What is on `main` and in no release yet.
   `ConnectionInfo` adds `proxy_protocol_tlvs: Option<Arc<ProxyProtocolTlvs>>`,
   `ConnInfo` and `DigestDetail` add `tls_client_auth_policy_id: u128`,
   `TlsHandshakeInfo` adds `client_auth_policy_id: u128`,
-  and `CtxLogField` adds `ProxyProtocol*` variants.
+  `CtxLogField` adds `ProxyProtocol*` and `LlmPromptTokens` /
+  `LlmCompletionTokens` / `LlmTotalTokens`,
+  `LlmTokenUsage`, `UpstreamAttemptAction`, and `UpstreamAttemptHook` are
+  added, and `ExactRate` adds `current_rate` and `add_tokens`.
+  (`PluginCategory` in `pingap-config` adds `TokenQuota` and `CredentialPool`.)
 - **pingap-location**: `LocationHostIndex::candidate_indices` now returns
   `CandidateIndices<'_>` (`Deref<Target = [usize]>` and `IntoIterator`)
   instead of `Vec<usize>`, returning borrowed pre-merged slices on single-bucket

@@ -8,5 +8,5 @@ max_retries = 1
 enable_reverse_proxy_headers = true
 # Intentionally omit response compression plugins so `text/event-stream` (SSE)
 # token chunks flush immediately without compressor buffering.
-plugins = ["ai_rate_limit"]
+plugins = ["ai_rate_limit", "ai_token_quota", "ai_credential_pool"]
 remark = "OpenAI-compatible SSE / streaming completion route"

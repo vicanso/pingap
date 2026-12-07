@@ -48,7 +48,7 @@ Pingap 将 `pingap-proxy/src/server.rs` 中的 pingora 回调映射为五个 `Pl
 | `upstream_response` | 上游响应头到达时 | 改写上游头、响应体变换 |
 | `response` | 响应头即将发往下游时 | 添加响应头、正文替换 |
 
-代理只在 `Plugin::step()` 等于当前回调时调用 `handle_request`，默认是 `request`。这些插件读取 `step`，可以在 `request` 或 `proxy_upstream` 运行：`directory`、`limit`、`mirror`、`mock`、`request_headers`、`request_id`、`stats`。其他值是配置错误（`pingap -t` 报 `Invalid step(...)`）。不读取 `step` 的插件固定在它自己的步骤：`request`，以及 `accept_encoding`、`compression`、`image_optim` 的 `early_request`。
+代理只在 `Plugin::step()` 等于当前回调时调用 `handle_request`，默认是 `request`。这些插件读取 `step`，可以在 `request` 或 `proxy_upstream` 运行：`credential_pool`、`directory`、`limit`、`mirror`、`mock`、`request_headers`、`request_id`、`stats`、`token_quota`。其他值是配置错误（`pingap -t` 报 `Invalid step(...)`）。不读取 `step` 的插件固定在它自己的步骤：`request`，以及 `accept_encoding`、`compression`、`image_optim` 的 `early_request`。
 
 请求步骤插件的返回值：
 
@@ -70,6 +70,7 @@ Pingap 将 `pingap-proxy/src/server.rs` 中的 pingora 回调映射为五个 `Pl
 | `forward_auth` | 将决策委托给外部 HTTP 服务 | [forward_auth](./forward_auth.md) |
 | `oidc` | 通过 OpenID Connect 身份提供方登录，会话保存在加密的 cookie 里 | [oidc](./oidc.md) |
 | `csrf` | 双提交 Cookie CSRF 防护 | [csrf](./csrf.md) |
+| `credential_pool` | 上游 API 密钥加权轮换、冷却避让与换 Key 自动重试 | [credential_pool](./credential_pool.md) |
 
 ### 访问控制
 
@@ -88,6 +89,7 @@ Pingap 将 `pingap-proxy/src/server.rs` 中的 pingora 回调映射为五个 `Pl
 | Category | 用途 | 文档 |
 | --- | --- | --- |
 | `limit` | 速率限制与并发限制 | [limit](./limit.md) |
+| `token_quota` | 滑动窗口 LLM Token 配额与零缓冲用量可观测 | [token_quota](./token_quota.md) |
 | `traffic_splitting` | 将部分流量导向另一 upstream | [traffic_splitting](./traffic_splitting.md) |
 | `mirror` | 把请求复制一份发到另一个地址，响应丢弃 | [mirror](./mirror.md) |
 | `cache` | HTTP 缓存，支持 `PURGE` | [cache](./cache.md) |

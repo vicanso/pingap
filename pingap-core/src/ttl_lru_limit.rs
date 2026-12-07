@@ -157,6 +157,24 @@ struct ExactRateWindow {
     curr: u64,
 }
 
+impl ExactRateWindow {
+    fn roll_to(&mut self, epoch: u64) {
+        if epoch > self.epoch {
+            if epoch == self.epoch + 1 {
+                self.prev = self.curr;
+            } else {
+                self.prev = 0;
+            }
+            self.curr = 0;
+            self.epoch = epoch;
+        }
+    }
+
+    fn estimate(&self, fraction: f64) -> f64 {
+        (self.prev as f64) * (1.0 - fraction) + (self.curr as f64)
+    }
+}
+
 /// Sliding-window exact per-key rate tracker backed by a bounded `TinyUfo`
 /// cache, eliminating the hash collisions of fixed-size Count-Min Sketches
 /// on high-cardinality key sets while keeping memory strictly bounded.
@@ -246,17 +264,8 @@ impl ExactRate {
         let window = self.get_or_insert(key_hash, epoch);
 
         let mut guard = window.lock().unwrap_or_else(|e| e.into_inner());
-        if epoch > guard.epoch {
-            if epoch == guard.epoch + 1 {
-                guard.prev = guard.curr;
-            } else {
-                guard.prev = 0;
-            }
-            guard.curr = 0;
-            guard.epoch = epoch;
-        }
-        let candidate =
-            (guard.prev as f64) * (1.0 - fraction) + (guard.curr as f64) + 1.0;
+        guard.roll_to(epoch);
+        let candidate = guard.estimate(fraction) + 1.0;
         if candidate <= max {
             guard.curr += 1;
         }
@@ -267,6 +276,55 @@ impl ExactRate {
             fraction,
         );
         (candidate, reset)
+    }
+
+    /// Reads the current sliding-window rate estimate for `key` without mutating
+    /// or inserting an entry if absent, returning `(estimated_count, reset_seconds)`.
+    pub fn current_rate(&self, key: &str) -> (f64, u64) {
+        let now = now_ms();
+        let epoch = now / self.interval_ms;
+        let fraction =
+            (now % self.interval_ms) as f64 / self.interval_ms as f64;
+        let key_hash = self.hasher.hash_one(key);
+        let Some(window) = self.ufo.get(&key_hash) else {
+            return (0.0, 0);
+        };
+        let mut guard = window.lock().unwrap_or_else(|e| e.into_inner());
+        guard.roll_to(epoch);
+        let estimate = guard.estimate(fraction);
+        let reset = exact_seconds_to_reset(
+            self.interval,
+            guard.prev,
+            guard.curr,
+            fraction,
+        );
+        (estimate, reset)
+    }
+
+    /// Credits `tokens` post-hoc against `key` in the current window and returns
+    /// `(updated_estimated_count, reset_seconds)`.
+    pub fn add_tokens(&self, key: &str, tokens: u64) -> (f64, u64) {
+        if tokens == 0 {
+            return self.current_rate(key);
+        }
+        let now = now_ms();
+        let epoch = now / self.interval_ms;
+        let fraction =
+            (now % self.interval_ms) as f64 / self.interval_ms as f64;
+        let key_hash = self.hasher.hash_one(key);
+        let window = self.get_or_insert(key_hash, epoch);
+
+        let mut guard = window.lock().unwrap_or_else(|e| e.into_inner());
+        guard.roll_to(epoch);
+        guard.curr = guard.curr.saturating_add(tokens);
+        let estimate = guard.estimate(fraction);
+        let reset = exact_seconds_to_reset(
+            self.interval,
+            guard.prev,
+            guard.curr,
+            fraction,
+        );
+        (estimate, reset)
     }
 }
 
@@ -460,6 +518,37 @@ mod test {
         // nor get over-counted indefinitely.
         let (v4, _) = rate.observe_and_check("10.1.0.1", 2.0);
         assert_eq!(true, v4 > 2.0 && v4 < 4.0);
+    }
+
+    #[test]
+    fn test_exact_rate_current_rate_and_add_tokens() {
+        let rate = super::ExactRate::new(128, Duration::from_secs(60));
+        // Reading an unseen key does not mutate or insert into TinyUFO.
+        assert_eq!((0.0, 0), rate.current_rate("tenant-a"));
+        assert_eq!(
+            true,
+            rate.ufo.get(&rate.hasher.hash_one("tenant-a")).is_none()
+        );
+
+        // Adding zero tokens also leaves TinyUFO untouched.
+        assert_eq!((0.0, 0), rate.add_tokens("tenant-a", 0));
+        assert_eq!(
+            true,
+            rate.ufo.get(&rate.hasher.hash_one("tenant-a")).is_none()
+        );
+
+        // Post-debit accumulates token counts and reflects them in current_rate.
+        let (after_first, reset1) = rate.add_tokens("tenant-a", 450);
+        assert_eq!(450.0, after_first);
+        assert_eq!(true, reset1 > 0);
+        let (after_second, _) = rate.add_tokens("tenant-a", 550);
+        assert_eq!(1000.0, after_second);
+        let (current, reset2) = rate.current_rate("tenant-a");
+        assert_eq!(1000.0, current);
+        assert_eq!(true, reset2 > 0);
+
+        // Distinct keys remain isolated.
+        assert_eq!((0.0, 0), rate.current_rate("tenant-b"));
     }
 
     #[test]

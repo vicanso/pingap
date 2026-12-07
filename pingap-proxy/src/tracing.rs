@@ -244,6 +244,7 @@ pub(crate) fn set_otel_request_attrs(session: &Session, ctx: &mut Ctx) {
         Some(ctx.upstream.location.clone())
     };
     let body_size = session.body_bytes_sent() as i64;
+    let llm_usage = ctx.features.as_ref().and_then(|f| f.llm_usage);
 
     if let Some(features) = ctx.features.as_mut()
         && let Some(ref mut tracer) = features.otel_tracer.as_mut()
@@ -255,6 +256,26 @@ pub(crate) fn set_otel_request_attrs(session: &Session, ctx: &mut Ctx) {
         ];
         if let Some(location) = location {
             attrs.push(KeyValue::new("http.location", location));
+        }
+        if let Some(usage) = llm_usage {
+            if let Some(prompt) = usage.prompt_tokens {
+                attrs.push(KeyValue::new(
+                    "gen_ai.usage.input_tokens",
+                    i64::try_from(prompt).unwrap_or(i64::MAX),
+                ));
+            }
+            if let Some(completion) = usage.completion_tokens {
+                attrs.push(KeyValue::new(
+                    "gen_ai.usage.output_tokens",
+                    i64::try_from(completion).unwrap_or(i64::MAX),
+                ));
+            }
+            if let Some(total) = usage.total_tokens {
+                attrs.push(KeyValue::new(
+                    "gen_ai.usage.total_tokens",
+                    i64::try_from(total).unwrap_or(i64::MAX),
+                ));
+            }
         }
 
         tracer.http_request_span.set_attributes(attrs);
@@ -610,5 +631,60 @@ mod tests {
                 assert_eq!(Status::Unset, up_state.status);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn test_otel_records_llm_usage_attrs() {
+        use super::start_request_span;
+
+        let input = "POST /v1/chat/completions HTTP/1.1\r\nHost: api.example.com\r\n\r\n";
+        let mock_io = Builder::new().read(input.as_bytes()).build();
+        let mut session = Session::new_h1(Box::new(mock_io));
+        session.read_request().await.unwrap();
+
+        let (tracer, spans) = RecordingTracer::create_with_recording(true);
+        let req_span = start_request_span(
+            &tracer,
+            &OtelContext::new(),
+            session.req_header(),
+        );
+        let mut ctx = Ctx {
+            features: Some(Box::new(Features {
+                otel_tracer: Some(OtelTracer {
+                    tracer,
+                    http_request_span: req_span,
+                }),
+                llm_usage: Some(pingap_core::LlmTokenUsage {
+                    prompt_tokens: Some(12),
+                    completion_tokens: Some(34),
+                    total_tokens: Some(46),
+                }),
+                ..Features::default()
+            })),
+            ..Ctx::default()
+        };
+        ctx.state.status = Some(http::StatusCode::OK);
+        set_otel_request_attrs(&session, &mut ctx);
+
+        let recorded = spans.lock().unwrap();
+        let req_state = recorded[0].lock().unwrap();
+        assert_eq!(
+            true,
+            req_state
+                .attrs
+                .contains(&KeyValue::new("gen_ai.usage.input_tokens", 12_i64))
+        );
+        assert_eq!(
+            true,
+            req_state
+                .attrs
+                .contains(&KeyValue::new("gen_ai.usage.output_tokens", 34_i64))
+        );
+        assert_eq!(
+            true,
+            req_state
+                .attrs
+                .contains(&KeyValue::new("gen_ai.usage.total_tokens", 46_i64))
+        );
     }
 }

@@ -1,0 +1,59 @@
+# token_quota
+
+面向 LLM 代理的滑动窗口 Token 配额与零缓冲用量可观测性插件。
+
+`token_quota` 在请求转发前根据键在当前滑动窗口内的已消耗 Token 数执行预检（pre-flight check）；在响应传回客户端时**完全不缓冲任何响应块**（流式 TTFT 零额外延迟），原位识别 OpenAI Chat/Responses、Anthropic Messages 与 Google Gemini 四种协议的 JSON 与 SSE 用量字段，写入访问日志（`{:llm_prompt_tokens}`、`{:llm_completion_tokens}`、`{:llm_total_tokens}`）与 OpenTelemetry `gen_ai.usage.*` 属性（启用 `tracing` feature 时），并在流结束时将真实 Token 消耗扣减进配额窗口（post-debit）。
+
+- **步骤：** `request`（默认）或 `proxy_upstream` — 可配置
+- **注册名：** `token_quota`
+
+## 配置
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `category` | string | — | 必须为 `token_quota`。 |
+| `tag` | string | `ip` | `ip`、`header`、`cookie` 或 `query`。`ip` 使用经过 `basic.trusted_proxies` 校验后的客户端地址。 |
+| `key` | string | — | 请求头、Cookie 或查询参数名。`tag` 为 `header`、`cookie` 或 `query` 时**必填**；`tag = "ip"` 时配置会告警并忽略。 |
+| `max` | int | — | **必填。**每个 `interval` 滑动窗口允许消耗的最大 Token 数。设为 `0` 进入**纯观测模式**（不拦截任何请求，仅提取 Token 并输出日志/追踪属性）；负数为配置错误。 |
+| `interval` | duration | `1m` | 滑动窗口长度，至少 `1ms`。 |
+| `max_keys` | int | `100000` | 有界 `TinyUFO` 精确计数器追踪的最大独立租户键数（`>= 1`）。 |
+| `step` | string | `request` | `request` 或 `proxy_upstream`。 |
+| `headers` | bool | `false` | 当 `max > 0` 时在响应头返回 `X-RateLimit-Limit`、`X-RateLimit-Remaining` 和 `X-RateLimit-Reset`。 |
+| `status` | int | `429` | 超出 Token 配额时返回的状态码（`400..599`）。 |
+| `message` | string | — | 自定义超限响应正文，替代 `Plugin token_quota, exceed limit <value>/<max>`。 |
+| `missing_key` | string | `pass` | 缺少键时的行为：`pass` 放行且不计数；`reject` 返回 `400 Bad Request`。 |
+| `dry_run` | bool | `false` | 超限时仅记录警告与 `dry_run` 诊断事件并放行请求，同时不执行配额扣减。 |
+
+## 多模型协议零缓冲提取
+
+- **零额外首字延迟**：响应体插件固定返回 `ResponseBodyPluginResult::Unchanged`，并在命中流/JSON 响应时通知上游压缩模式保留明文内容。
+- **仅扫描 `2xx` JSON 与 SSE 响应**：错误响应与非 JSON/SSE 响应体不会触发解析开销。
+- **自动识别以下格式（无需手工配置方言）**：
+  - **OpenAI Chat Completions**：JSON 与 SSE 末尾块的 `usage.prompt_tokens`、`completion_tokens`、`total_tokens`。
+  - **OpenAI Responses API**：`response.usage.input_tokens`、`output_tokens`、`total_tokens`（及顶层 `usage`）。
+  - **Anthropic Messages**：跨 SSE 事件合并 `message_start`（`message.usage.input_tokens`）与 `message_delta`（`usage.output_tokens`）。
+  - **Google Gemini**：`usageMetadata.promptTokenCount`、`candidatesTokenCount`、`totalTokenCount`。
+- **超大 JSON 常数内存**：`<= 256 KiB` 直接反序列化；超过 `256 KiB` 时仅保留末尾 `16 KiB` 滚动尾部扫描 `usage` / `usageMetadata` 对象。
+- **客户端中途断连保底扣费**：即使客户端在收到 `usage` 事件后提前断开、未触发完整 `end_of_stream`，上下文释放时也会兜底扣减一次已观测到的 Token 消耗。
+
+## 示例
+
+按请求头 `x-tenant-id` 限制每分钟 10 万 Token 并输出额度响应头：
+
+```toml
+[plugins.tenant_tokens]
+category = "token_quota"
+tag = "header"
+key = "x-tenant-id"
+max = 100000
+interval = "1m"
+headers = true
+```
+
+纯观测模式（只记录访问日志与 OTel 指标，不做配额拦截）：
+
+```toml
+[plugins.llm_usage_log]
+category = "token_quota"
+max = 0
+```

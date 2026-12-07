@@ -189,6 +189,9 @@ The same keys work in header values as `:<context_key>`, for example
 | `cache_lookup_time` | Cache lookup |
 | `cache_lock_time` | Waiting for a cache lock |
 | `service_time` | From the start of the request to the log line |
+| `llm_prompt_tokens` | Prompt / input tokens extracted by `token_quota` from an upstream LLM response or SSE stream |
+| `llm_completion_tokens` | Completion / output tokens extracted by `token_quota` |
+| `llm_total_tokens` | Total tokens extracted by `token_quota` |
 
 Times are milliseconds. Every key ending in `_time` has a `_human` twin that
 prints the same time readably, for example `{:upstream_response_time_human}`

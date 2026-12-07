@@ -11,4 +11,33 @@ max = 60
 interval = "1m"
 headers = true
 missing_key = "pass"
-remark = "Per-API-key quota (60 req/min)"
+remark = "Per-API-key request quota (60 req/min)"
+
+[plugins.ai_token_quota]
+category = "token_quota"
+# Enforces a 100k tokens/min post-debit sliding-window budget per API key without
+# buffering streaming SSE or JSON response chunks (`max = 0` for telemetry only).
+tag = "header"
+key = "x-api-key"
+max = 100000
+interval = "1m"
+max_keys = 50000
+headers = true
+missing_key = "pass"
+remark = "Per-API-key LLM token quota (100k tokens/min) and usage telemetry"
+
+[plugins.ai_credential_pool]
+category = "credential_pool"
+# Replace placeholders with "$ENV:OPENAI_API_KEY_1 3" and
+# "$ENV:OPENAI_API_KEY_2 1" in production.
+credentials = [
+  "sk-primary-placeholder 3",
+  "sk-secondary-placeholder 1",
+]
+mode = "round_robin"
+target = "header"
+header = "Authorization"
+prefix = "Bearer "
+cooldown = "30s"
+cooldown_status_codes = ["429", "401", "403"]
+remark = "Weighted upstream LLM API key rotation with 429/401/403 cooldown and retry"

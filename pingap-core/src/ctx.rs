@@ -798,6 +798,9 @@ pub struct RequestState {
     /// Whether the request is currently retrying after an upstream response
     /// status listed in `retry_status_codes`.
     pub retrying_status: bool,
+    /// Whether the current retry was requested by an [`UpstreamAttemptHook`]
+    /// (for example after an API credential rejection).
+    pub retrying_credential: bool,
 }
 
 /// Components of the cache key that stand for something this request
@@ -1277,12 +1280,58 @@ pub struct Features {
     /// to the client and has to have it as the upstream sends it: see
     /// [`Ctx::keep_response_body_plain`].
     pub plain_response_body: Option<PlainBody>,
+    /// Token consumption extracted from an upstream LLM response or SSE stream.
+    pub llm_usage: Option<LlmTokenUsage>,
+    /// Per-attempt hooks invoked before each upstream request is sent and when
+    /// the upstream response status arrives.
+    pub upstream_attempt_hooks: Option<Vec<Box<dyn UpstreamAttemptHook>>>,
     /// OpenTelemetry tracer for distributed tracing (available with the "tracing" feature).
     #[cfg(feature = "tracing")]
     pub otel_tracer: Option<OtelTracer>,
     /// OpenTelemetry span for the upstream request (available with the "tracing" feature).
     #[cfg(feature = "tracing")]
     pub upstream_span: Option<BoxedSpan>,
+}
+
+/// Token consumption extracted from an upstream LLM response or SSE stream.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LlmTokenUsage {
+    /// Prompt or input token count, when reported by the upstream model.
+    pub prompt_tokens: Option<u64>,
+    /// Completion or output token count, when reported by the upstream model.
+    pub completion_tokens: Option<u64>,
+    /// Total token count (`prompt + completion` or explicit upstream total).
+    pub total_tokens: Option<u64>,
+}
+
+/// Action requested by an [`UpstreamAttemptHook`] when inspecting an upstream HTTP status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpstreamAttemptAction {
+    /// Take no retry action for this hook.
+    None,
+    /// Retry the request (including buffered non-idempotent `POST` requests)
+    /// with a fresh upstream credential without penalizing the backend address.
+    RetryWithFreshCredential,
+}
+
+/// Per-request hook invoked on every upstream attempt before headers are sent
+/// and when the upstream response status arrives.
+pub trait UpstreamAttemptHook: Send + Sync {
+    /// Mutates `upstream_request` right before it is sent on the current attempt.
+    fn prepare_upstream_request(
+        &mut self,
+        upstream_request: &mut RequestHeader,
+    ) -> pingora::Result<()>;
+
+    /// Inspects the upstream HTTP `status` before body processing and returns
+    /// whether the proxy should retry with a fresh credential.
+    fn on_upstream_status(
+        &mut self,
+        status: StatusCode,
+    ) -> UpstreamAttemptAction {
+        let _ = status;
+        UpstreamAttemptAction::None
+    }
 }
 
 /// The responses whose body a plugin reads, see
@@ -1497,6 +1546,12 @@ pub enum CtxLogField {
     ProxyProtocolTlsCipher,
     /// `proxy_protocol_aws_vpce_id`: AWS VPC Endpoint ID from inbound PROXY protocol v2 AWS TLV.
     ProxyProtocolAwsVpceId,
+    /// `llm_prompt_tokens`: prompt/input tokens reported by an upstream LLM.
+    LlmPromptTokens,
+    /// `llm_completion_tokens`: completion/output tokens reported by an upstream LLM.
+    LlmCompletionTokens,
+    /// `llm_total_tokens`: total tokens reported by an upstream LLM.
+    LlmTotalTokens,
 }
 
 /// Represents the state of a request/response cycle, tracking various metrics and properties
@@ -1765,6 +1820,34 @@ impl Ctx {
             .iter()
             .find(|(key, _)| key == name)
             .and_then(|(_, value)| value.downcast_ref::<T>())
+    }
+
+    /// Mutable access to what [`Ctx::set_plugin_value`] kept under `name`,
+    /// if it is a `T`.
+    pub fn get_plugin_value_mut<T: Any + Send + Sync>(
+        &mut self,
+        name: &str,
+    ) -> Option<&mut T> {
+        self.features
+            .as_mut()?
+            .plugin_values
+            .as_mut()?
+            .iter_mut()
+            .find(|(key, _)| key == name)
+            .and_then(|(_, value)| value.downcast_mut::<T>())
+    }
+
+    /// Registers a per-attempt [`UpstreamAttemptHook`] for this request.
+    #[inline]
+    pub fn push_upstream_attempt_hook(
+        &mut self,
+        hook: Box<dyn UpstreamAttemptHook>,
+    ) {
+        self.features
+            .get_or_insert_default()
+            .upstream_attempt_hooks
+            .get_or_insert_default()
+            .push(hook);
     }
 
     /// Says that a plugin reads the body of the answer to this request on
@@ -2223,6 +2306,36 @@ impl Ctx {
                 self.conn.proxy_protocol_tlvs.as_deref(),
                 |tlvs| tlvs.aws_vpce_id.as_deref(),
             ),
+            CtxLogField::LlmPromptTokens => {
+                if let Some(v) = self
+                    .features
+                    .as_ref()
+                    .and_then(|f| f.llm_usage)
+                    .and_then(|u| u.prompt_tokens)
+                {
+                    buf.extend(itoa::Buffer::new().format(v).as_bytes());
+                }
+            },
+            CtxLogField::LlmCompletionTokens => {
+                if let Some(v) = self
+                    .features
+                    .as_ref()
+                    .and_then(|f| f.llm_usage)
+                    .and_then(|u| u.completion_tokens)
+                {
+                    buf.extend(itoa::Buffer::new().format(v).as_bytes());
+                }
+            },
+            CtxLogField::LlmTotalTokens => {
+                if let Some(v) = self
+                    .features
+                    .as_ref()
+                    .and_then(|f| f.llm_usage)
+                    .and_then(|u| u.total_tokens)
+                {
+                    buf.extend(itoa::Buffer::new().format(v).as_bytes());
+                }
+            },
         }
     }
 

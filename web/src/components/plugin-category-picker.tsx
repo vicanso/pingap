@@ -19,8 +19,10 @@ const CATEGORY_TO_GROUP: Record<string, PluginGroupId> = {
   [PluginCategory.OIDC]: "auth",
   [PluginCategory.CSRF]: "auth",
   [PluginCategory.CORS]: "auth",
+  [PluginCategory.CREDENTIAL_POOL]: "auth",
 
   [PluginCategory.LIMIT]: "guard",
+  [PluginCategory.TOKEN_QUOTA]: "guard",
   [PluginCategory.IP_RESTRICTION]: "guard",
   [PluginCategory.UA_RESTRICTION]: "guard",
   [PluginCategory.JA4_RESTRICTION]: "guard",

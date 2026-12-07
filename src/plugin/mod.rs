@@ -1157,4 +1157,303 @@ plugins = {plugins}
             );
         }
     }
+
+    #[tokio::test]
+    async fn test_ai_gateway_credential_pool_and_token_quota_end_to_end() {
+        use pingap_certificate::{DynamicCertificates, TlsCertificate};
+        use pingap_location::{Location, LocationProvider, LocationStats};
+        use pingap_proxy::{
+            AppContext, Server, ServerLocationRoute, ServerLocationsProvider,
+            parse_from_conf,
+        };
+        use pingap_upstream::{Upstream, UpstreamProvider};
+        use pingora::apps::ServerApp;
+        use pingora::protocols::GetSocketDigest;
+        use pingora::protocols::l4::stream::Stream as L4Stream;
+        use pingora::proxy::http_proxy;
+        use pingora::server::configuration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let seen_auths: Arc<parking_lot::Mutex<Vec<String>>> =
+            Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let seen_bodies: Arc<parking_lot::Mutex<Vec<String>>> =
+            Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let seen_auths_srv = seen_auths.clone();
+        let seen_bodies_srv = seen_bodies.clone();
+
+        let upstream_listener =
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap().to_string();
+        let upstream_task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = upstream_listener.accept().await {
+                let auths = seen_auths_srv.clone();
+                let bodies = seen_bodies_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 1024];
+                    let mut expected = None;
+                    let mut hdr_end = 0usize;
+                    loop {
+                        let n = stream.read(&mut tmp).await.unwrap();
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if expected.is_none()
+                            && let Some(pos) =
+                                buf.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            hdr_end = pos + 4;
+                            let head = String::from_utf8_lossy(&buf[..pos]);
+                            let len = head
+                                .lines()
+                                .find_map(|line| {
+                                    let (k, v) = line.split_once(':')?;
+                                    k.eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            expected = Some(len);
+                        }
+                        if let Some(len) = expected
+                            && buf.len() >= hdr_end + len
+                        {
+                            break;
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&buf[..hdr_end - 4]);
+                    let auth = head
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("authorization")
+                                .then(|| v.trim().to_string())
+                        })
+                        .unwrap_or_default();
+                    let body =
+                        String::from_utf8_lossy(&buf[hdr_end..]).into_owned();
+                    auths.lock().push(auth.clone());
+                    bodies.lock().push(body);
+
+                    if auth == "Bearer sk-rate-limited" {
+                        let _ = stream
+                            .write_all(
+                                b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 21\r\nConnection: close\r\n\r\n{\"error\":\"rate limit\"}",
+                            )
+                            .await;
+                    } else {
+                        let chunks = [
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n",
+                            "data: {\"usage\":{\"prompt_tokens\":30,\"completion_tokens\":20,\"total_tokens\":50}}\n\n",
+                            "data: [DONE]\n\n",
+                        ];
+                        let mut sse = String::from(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                        );
+                        for c in chunks {
+                            sse.push_str(&format!("{:x}\r\n{c}\r\n", c.len()));
+                        }
+                        sse.push_str("0\r\n\r\n");
+                        let _ = stream.write_all(sse.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let toml_conf = format!(
+            r#"
+[upstreams.openai]
+addrs = ["{upstream_addr}"]
+
+[plugins.pool]
+category = "credential_pool"
+credentials = ["sk-rate-limited 100", "sk-healthy 1"]
+cooldown = "30s"
+
+[plugins.quota]
+category = "token_quota"
+tag = "header"
+key = "x-tenant-key"
+max = 40
+interval = "1m"
+headers = true
+
+[locations.chat]
+path = "/v1/"
+upstream = "openai"
+max_retries = 1
+plugins = ["quota", "pool"]
+
+[servers.gw]
+addr = "127.0.0.1:0"
+locations = ["chat"]
+"#
+        );
+        let pingap_conf =
+            PingapConfig::new(toml_conf.as_bytes(), false).unwrap();
+        let factory = plugin_factory();
+        let mut plugins_map = AHashMap::new();
+        for (name, pconf) in &pingap_conf.plugins {
+            plugins_map.insert(name.clone(), factory.create(pconf).unwrap());
+        }
+        struct LocalPlugins(AHashMap<String, Arc<dyn Plugin>>);
+        impl PluginProvider for LocalPlugins {
+            fn get(&self, name: &str) -> Option<Arc<dyn Plugin>> {
+                self.0.get(name).cloned()
+            }
+        }
+        struct LocalLocations(Arc<Location>);
+        impl LocationProvider for LocalLocations {
+            fn get(&self, _name: &str) -> Option<Arc<Location>> {
+                Some(self.0.clone())
+            }
+            fn stats(&self) -> HashMap<String, LocationStats> {
+                HashMap::new()
+            }
+        }
+        struct LocalUpstreams(Arc<Upstream>);
+        impl UpstreamProvider for LocalUpstreams {
+            fn get(&self, _name: &str) -> Option<Arc<Upstream>> {
+                Some(self.0.clone())
+            }
+            fn list(&self) -> Vec<(String, Arc<Upstream>)> {
+                vec![("openai".to_string(), self.0.clone())]
+            }
+        }
+        struct LocalRoutes(Arc<ServerLocationRoute>);
+        impl ServerLocationsProvider for LocalRoutes {
+            fn get(&self, _name: &str) -> Option<Arc<ServerLocationRoute>> {
+                Some(self.0.clone())
+            }
+        }
+        struct NoCerts;
+        impl pingap_certificate::CertificateProvider for NoCerts {
+            fn get(&self, _sni: &str) -> Option<Arc<TlsCertificate>> {
+                None
+            }
+            fn list(&self) -> Arc<DynamicCertificates> {
+                Arc::new(AHashMap::new())
+            }
+            fn store(&self, _data: DynamicCertificates) {}
+        }
+
+        let location = Arc::new(
+            Location::new("chat", &pingap_conf.locations["chat"]).unwrap(),
+        );
+        let upstream = Arc::new(
+            Upstream::new("openai", &pingap_conf.upstreams["openai"], None)
+                .unwrap(),
+        );
+        let route = Arc::new(ServerLocationRoute::build(
+            vec!["chat".to_string()],
+            |_| Some(location.clone()),
+        ));
+        let tmp_cfg = tempfile::NamedTempFile::with_suffix(".toml").unwrap();
+        let sconf = parse_from_conf(pingap_conf).pop().unwrap();
+        let server = Server::new(
+            &sconf,
+            AppContext {
+                logger: None,
+                config_manager: Arc::new(
+                    pingap_config::new_file_config_manager(
+                        &tmp_cfg.path().to_string_lossy(),
+                    )
+                    .unwrap(),
+                ),
+                server_locations_provider: Arc::new(LocalRoutes(route)),
+                location_provider: Arc::new(LocalLocations(location)),
+                upstream_provider: Arc::new(LocalUpstreams(upstream)),
+                plugin_provider: Arc::new(LocalPlugins(plugins_map)),
+                certificate_provider: Arc::new(NoCerts),
+            },
+        )
+        .unwrap();
+
+        let pconf = Arc::new(configuration::ServerConf::default());
+        let app = Arc::new(http_proxy(&pconf, server));
+        let proxy_listener =
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let proxy_task = tokio::spawn(async move {
+            while let Ok((accepted, _)) = proxy_listener.accept().await {
+                let app = app.clone();
+                let rx = rx.clone();
+                tokio::spawn(async move {
+                    let mut stream = L4Stream::from(accepted);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::io::AsRawFd;
+                        let fd = stream.as_raw_fd();
+                        stream.set_socket_digest(
+                            pingora::protocols::SocketDigest::from_raw_fd(fd),
+                        );
+                    }
+                    let _ = app.process_new(Box::new(stream), &rx).await;
+                });
+            }
+        });
+
+        async fn post_chat(
+            addr: std::net::SocketAddr,
+            tenant: &str,
+            body: &str,
+        ) -> String {
+            let mut client =
+                tokio::net::TcpStream::connect(addr).await.unwrap();
+            let req = format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: ai.local\r\nx-tenant-key: {tenant}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            client.write_all(req.as_bytes()).await.unwrap();
+            let mut out = Vec::new();
+            client.read_to_end(&mut out).await.unwrap();
+            String::from_utf8_lossy(&out).into_owned()
+        }
+
+        // 1. Tenant A POST hits 429 on `sk-rate-limited`, replays full POST body
+        //    with `sk-healthy`, returns 200 SSE, and debits 50 tokens (> max 40).
+        let payload = r#"{"model":"gpt-4o","stream":true}"#;
+        let resp1 = post_chat(proxy_addr, "tenant-a", payload).await;
+        assert_eq!(true, resp1.starts_with("HTTP/1.1 200 OK"), "{resp1}");
+        assert_eq!(true, resp1.contains("total_tokens"), "{resp1}");
+        assert_eq!(
+            vec![
+                "Bearer sk-rate-limited".to_string(),
+                "Bearer sk-healthy".to_string()
+            ],
+            *seen_auths.lock()
+        );
+        assert_eq!(
+            vec![payload.to_string(), payload.to_string()],
+            *seen_bodies.lock()
+        );
+
+        // 2. Tenant A second POST is blocked pre-flight (50 >= 40) with 429 and
+        //    never touches the upstream.
+        let resp2 = post_chat(proxy_addr, "tenant-a", payload).await;
+        assert_eq!(
+            true,
+            resp2.starts_with("HTTP/1.1 429 Too Many Requests"),
+            "{resp2}"
+        );
+        assert_eq!(2, seen_auths.lock().len());
+
+        // 3. Tenant B goes straight to `sk-healthy` on Attempt 1 because
+        //    `sk-rate-limited` is still in cooldown.
+        let resp3 = post_chat(proxy_addr, "tenant-b", payload).await;
+        assert_eq!(true, resp3.starts_with("HTTP/1.1 200 OK"), "{resp3}");
+        assert_eq!(
+            vec![
+                "Bearer sk-rate-limited".to_string(),
+                "Bearer sk-healthy".to_string(),
+                "Bearer sk-healthy".to_string(),
+            ],
+            *seen_auths.lock()
+        );
+
+        proxy_task.abort();
+        upstream_task.abort();
+    }
 }
