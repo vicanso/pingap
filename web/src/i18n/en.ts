@@ -1602,6 +1602,13 @@ export default {
     limitStatusPlaceholder: "Status when over the limit, default: 429",
     limitMessage: "Reject Message",
     limitMessagePlaceholder: "Body of the response when over the limit",
+    limitClusterSync: "Cluster Sync",
+    limitClusterSyncTips:
+      'Asynchronously synchronize exact rate deltas across peers via etcd (requires type = "rate" and mode = "exact"). Degrades cleanly to local enforcement when etcd is unavailable.',
+    limitSyncInterval: "Sync Interval",
+    limitSyncIntervalPlaceholder: "Cluster sync flush interval, default: 1s",
+    limitSyncIntervalTips:
+      "Minimum 100ms. Controls how often local quota deltas are batched to etcd when cluster_sync is enabled.",
     ipRestrictionMode: "Restriction Mode",
     ipList: "Ip List",
     ipListPlaceholder: "Input the ip for restriction",
@@ -1889,6 +1896,13 @@ export default {
       "Add X-RateLimit-Limit, X-RateLimit-Remaining, and X-RateLimit-Reset response headers.",
     tokenQuotaMessage: "Reject Message",
     tokenQuotaMessagePlaceholder: "Custom response body when quota is exceeded",
+    tokenQuotaClusterSync: "Cluster Sync",
+    tokenQuotaClusterSyncTips:
+      "Asynchronously synchronize post-debit token deltas across peers via etcd (ignored when max = 0). Degrades cleanly to local enforcement when etcd is unavailable.",
+    tokenQuotaSyncInterval: "Sync Interval",
+    tokenQuotaSyncIntervalPlaceholder: "Cluster sync flush interval, default: 1s",
+    tokenQuotaSyncIntervalTips:
+      "Minimum 100ms. Controls how often local token deltas are batched to etcd when cluster_sync is enabled.",
     credentialPoolMode: "Rotation Mode",
     credentialPoolModeTips:
       "Weighted selection order across healthy credentials (round_robin by default, or random).",

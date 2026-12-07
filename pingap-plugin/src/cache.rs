@@ -2952,10 +2952,15 @@ lock = "{lock_secs}s"
             }
         }
         let _reset = Reset;
-        struct Recorder(std::sync::Mutex<Vec<CachePurgeEvent>>);
+        struct Recorder {
+            directory: Option<String>,
+            events: std::sync::Mutex<Vec<CachePurgeEvent>>,
+        }
         impl CachePurgeBroadcaster for Recorder {
             fn broadcast(&self, event: CachePurgeEvent) {
-                if let Ok(mut guard) = self.0.lock() {
+                if event.directory == self.directory
+                    && let Ok(mut guard) = self.events.lock()
+                {
                     guard.push(event);
                 }
             }
@@ -2966,7 +2971,10 @@ lock = "{lock_secs}s"
             dir.path().to_string_lossy()
         ))
         .unwrap();
-        let recorder = Arc::new(Recorder(std::sync::Mutex::new(Vec::new())));
+        let recorder = Arc::new(Recorder {
+            directory: file_sliced.http_cache.directory.clone(),
+            events: std::sync::Mutex::new(Vec::new()),
+        });
         set_purge_broadcaster(Some(recorder.clone()));
 
         let span = pingora::cache::trace::Span::inactive().handle();
@@ -3030,7 +3038,7 @@ lock = "{lock_secs}s"
                 .is_none()
         );
 
-        let events = recorder.0.lock().unwrap();
+        let events = recorder.events.lock().unwrap();
         assert_eq!(1, events.len());
         assert!(matches!(
             &events[0].action,

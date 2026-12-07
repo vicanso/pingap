@@ -20,6 +20,8 @@ the [JA4 fingerprint](#by-tls-fingerprint) of the TLS connection.
 | `type` | string | `rate` | `rate` or `inflight`. Anything else is a configuration error. |
 | `mode` | string | `sketch` | Counter backend: `sketch` (fixed-memory Count-Min Sketch) or `exact` (per-key tracking bounded by `max_keys` using TinyUFO for `rate` and 16-shard maps for `inflight`, preventing hash collisions under high key cardinality). Anything else is a configuration error. |
 | `max_keys` | int | `100000` | Maximum distinct keys tracked when `mode = "exact"` (`>= 1`). Ignored with a warning under `mode = "sketch"`. |
+| `cluster_sync` | bool | `false` | Asynchronously synchronize active-key usage deltas across Pingap nodes via `etcd://` (`type = "rate"` + `mode = "exact"` only). Degrades cleanly to local enforcement when `etcd` is unavailable. |
+| `sync_interval` | duration | `1s` | Flush interval for `cluster_sync = true`, at least `100ms`. Warned about and ignored unless `cluster_sync = true`. |
 | `tag` | string | `ip` | `ip`, `header`, `cookie`, `query`, `ja4` or `ip_ja4`. Anything else is a configuration error. `ip` is the address of the connection, or the forwarded one through a proxy listed in `basic.trusted_proxies`. `ja4` and `ip_ja4`: see [By TLS fingerprint](#by-tls-fingerprint). |
 | `key` | string | — | Name of the header / cookie / query parameter. **Required** for `tag = "header"`, `"cookie"` and `"query"`; not read with any other tag, where a value is warned about by `pingap -t`, at startup and on a reload (once for the same findings). |
 | `max` | int | — | **Required.** Allowed requests per `interval` (rate), or concurrent requests (inflight). Negative is an error. |
@@ -100,6 +102,38 @@ as well. The same findings are warned about once.
   fingerprint at all, and with `missing_key = "pass"` no limit. A JA4 limit
   holds clients that take no such trouble, which is most scrapers; against
   one that does, count by the address too.
+
+### Cluster quota sync
+
+When running multiple Pingap replicas against `etcd://` with `type = "rate"` and
+`mode = "exact"`, set `cluster_sync = true` to enforce a shared cluster-wide
+budget without adding network round-trips to the request hot path:
+
+- Every incoming request is judged immediately against the node-local
+  `ExactRate` sliding window (`0 ms` external I/O added).
+- A background service (`cluster_quota`) periodically drains accumulated local
+  per-key deltas (every `sync_interval`, default `1s`) and batches them over
+  `<etcd_path>-events/cluster_quota`, while applying peer deltas into matching
+  local windows without echoing them back.
+- Keys are hashed (`bucket + key` via SHA-256 -> `u64`) before leaving the
+  process — raw API keys, headers, cookies, or client IPs are never written to
+  `etcd`.
+- Under high key churn or an `etcd` outage, pending delta tracking remains
+  bounded in memory and failed publishes back off without impacting local rate
+  enforcement or request latency.
+
+```toml
+[plugins.clusterRateLimit]
+category = "limit"
+type = "rate"
+mode = "exact"
+tag = "header"
+key = "X-API-Key"
+max = 1000
+interval = "1m"
+cluster_sync = true
+sync_interval = "1s"
+```
 
 ### Dry run
 
@@ -231,8 +265,11 @@ does not report.
   busy site is where this shows; set `mode = "exact"` (with `max_keys` sized
   for your active key set) to eliminate hash-collision false positives, or
   shorten the interval.
-- Counters are per process. With multiple Pingap instances behind a load
-  balancer the effective limit multiplies by the instance count.
+- Without `cluster_sync = true`, counters are per process (effective cluster
+  limit multiplies by the instance count). Enabling `cluster_sync = true` on
+  `type = "rate"` with `mode = "exact"` converges counters across replicas
+  asynchronously when connected to `etcd://`, and automatically falls back to
+  standalone enforcement when `etcd` is unavailable or unconfigured.
 - `step = "proxy_upstream"` runs after the cache plugin, so cache hits do not
   consume budget — usually what you want for origin protection, and not what you
   want for abuse protection.

@@ -34,6 +34,7 @@ use pingap_util::parse_duration;
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
 use std::borrow::Cow;
+use std::sync::Arc;
 use std::time::Duration;
 use tracing::debug;
 
@@ -66,7 +67,7 @@ pub enum LimitTag {
 // ```
 enum RateBackend {
     Sketch(Rate),
-    Exact(Box<ExactRate>),
+    Exact(Arc<ExactRate>),
 }
 
 enum InflightBackend {
@@ -317,6 +318,13 @@ impl TryFrom<&PluginConf> for Limiter {
             return Err(invalid("interval must be at least 1ms".to_string()));
         }
 
+        let (cluster_sync, sync_interval) = crate::parse_cluster_sync(
+            value,
+            &category,
+            !is_inflight && exact_mode,
+            "cluster_sync requires type = \"rate\" and mode = \"exact\"",
+        )?;
+
         let mut inflight = None;
         let mut rate = None;
         let mut retry_after = None;
@@ -329,7 +337,15 @@ impl TryFrom<&PluginConf> for Limiter {
             });
         } else {
             rate = Some(if exact_mode {
-                RateBackend::Exact(Box::new(ExactRate::new(max_keys, interval)))
+                RateBackend::Exact(crate::build_cluster_exact_rate(
+                    &category,
+                    &hash_value,
+                    max_keys,
+                    interval,
+                    cluster_sync,
+                    sync_interval,
+                    true,
+                ))
             } else {
                 RateBackend::Sketch(Rate::new(interval))
             });
@@ -388,6 +404,13 @@ pub(crate) fn unread_keys(value: &PluginConf) -> Vec<String> {
     if value.contains_key("max_keys") && get_str_conf(value, "mode") != "exact"
     {
         found.push("max_keys is only read when mode = \"exact\"".to_string());
+    }
+    if value.contains_key("sync_interval")
+        && !super::get_bool_conf(value, "cluster_sync")
+    {
+        found.push(
+            "sync_interval is only read when cluster_sync = true".to_string(),
+        );
     }
     if value.contains_key("weight") {
         found.push(
@@ -1847,5 +1870,84 @@ interval = "1s"
                 info.curr_samples + info.prev_samples
             });
         assert_eq!(0, zero_count);
+    }
+
+    #[tokio::test]
+    async fn test_limit_cluster_sync_config_and_delta_recording() {
+        assert_eq!(
+            true,
+            Limiter::new(
+                &toml::from_str::<PluginConf>(
+                    "mode = \"sketch\"\ncluster_sync = true\nmax = 10"
+                )
+                .unwrap()
+            )
+            .is_err()
+        );
+        assert_eq!(
+            true,
+            Limiter::new(
+                &toml::from_str::<PluginConf>(
+                    "type = \"inflight\"\nmode = \"exact\"\ncluster_sync = true\nmax = 10"
+                )
+                .unwrap()
+            )
+            .is_err()
+        );
+        assert_eq!(
+            true,
+            Limiter::new(
+                &toml::from_str::<PluginConf>(
+                    "mode = \"exact\"\ncluster_sync = true\nsync_interval = \"50ms\"\nmax = 10"
+                )
+                .unwrap()
+            )
+            .is_err()
+        );
+        let unread_conf = toml::from_str::<PluginConf>(
+            "mode = \"exact\"\nsync_interval = \"2s\"\nmax = 10",
+        )
+        .unwrap();
+        assert_eq!(
+            vec![
+                "sync_interval is only read when cluster_sync = true"
+                    .to_string()
+            ],
+            super::unread_keys(&unread_conf)
+        );
+
+        let before =
+            pingap_core::global_cluster_quota_registry().active_buckets();
+        let conf = toml::from_str::<PluginConf>(
+            "category = \"limit\"\nmode = \"exact\"\ncluster_sync = true\nsync_interval = \"500ms\"\nmax = 2\ninterval = \"1m\"",
+        )
+        .unwrap();
+        // Dry-run leaves process-wide registry untouched.
+        pingap_cache::dry_run(|| {
+            crate::get_plugin_factory()
+                .create_named("limit_dry_test", &conf)
+                .unwrap();
+        });
+        assert_eq!(
+            before,
+            pingap_core::global_cluster_quota_registry().active_buckets()
+        );
+
+        let limiter = Limiter::new(&conf).unwrap();
+        let RateBackend::Exact(rate) = limiter.rate.as_ref().unwrap() else {
+            panic!("expected exact rate backend");
+        };
+        let mut session = new_session().await;
+        let mut ctx = from_peer("198.51.100.3");
+        assert_eq!(
+            RequestPluginResult::Continue,
+            limiter
+                .handle_request(PluginStep::Request, &mut session, &mut ctx)
+                .await
+                .unwrap()
+        );
+        let deltas = rate.drain_local_deltas();
+        assert_eq!(1, deltas.len());
+        assert_eq!(1, deltas[0].delta);
     }
 }

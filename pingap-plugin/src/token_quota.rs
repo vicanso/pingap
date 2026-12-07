@@ -505,6 +505,18 @@ impl TryFrom<&PluginConf> for TokenQuota {
             return Err(invalid_error("interval must be at least 1ms"));
         }
 
+        let (cluster_sync, sync_interval) =
+            crate::parse_cluster_sync(value, &category, true, "")?;
+        let rate = crate::build_cluster_exact_rate(
+            &category,
+            &hash_value,
+            max_keys,
+            interval,
+            cluster_sync,
+            sync_interval,
+            max > 0,
+        );
+
         let headers = get_bool_conf(value, "headers");
         let status = parse_quota_status(value)?;
         let message = get_str_conf(value, "message");
@@ -527,7 +539,7 @@ impl TryFrom<&PluginConf> for TokenQuota {
             tag,
             key,
             max,
-            rate: Arc::new(ExactRate::new(max_keys, interval)),
+            rate,
             plugin_step: step,
             hash_value,
             state_key: new_body_handler_id("token_quota:"),
@@ -552,10 +564,33 @@ pub(crate) fn unread_keys(value: &PluginConf) -> Vec<String> {
     if matches!(tag.as_str(), "" | "ip")
         && !get_str_conf(value, "key").is_empty()
     {
+        if value.contains_key("sync_interval")
+            && !get_bool_conf(value, "cluster_sync")
+        {
+            found.push(
+                "sync_interval is only read when cluster_sync = true"
+                    .to_string(),
+            );
+        }
+        if get_bool_conf(value, "cluster_sync")
+            && get_int_conf(value, "max") == 0
+        {
+            found.push("cluster_sync has no effect when max = 0".to_string());
+        }
         found.push(
             "key is only read with a header, cookie or query tag, not with tag ip"
                 .to_string(),
         );
+    }
+    if value.contains_key("sync_interval")
+        && !get_bool_conf(value, "cluster_sync")
+    {
+        found.push(
+            "sync_interval is only read when cluster_sync = true".to_string(),
+        );
+    }
+    if get_bool_conf(value, "cluster_sync") && get_int_conf(value, "max") == 0 {
+        found.push("cluster_sync has no effect when max = 0".to_string());
     }
     found
 }
@@ -1159,5 +1194,50 @@ missing_key = "reject""#,
         let (used, reset) = plugin.rate.current_rate("drop-test");
         assert_eq!(12.0, used);
         assert_eq!(true, (60..=120).contains(&reset), "reset={reset}");
+    }
+
+    #[test]
+    fn test_token_quota_cluster_sync_validation_and_deltas() {
+        assert_eq!(
+            true,
+            TokenQuota::new(&parse_conf(
+                r#"category = "token_quota"
+max = 100
+cluster_sync = true
+sync_interval = "50ms""#,
+            ))
+            .is_err()
+        );
+        assert_eq!(
+            vec![
+                "sync_interval is only read when cluster_sync = true"
+                    .to_string()
+            ],
+            unread_keys(&parse_conf(
+                r#"category = "token_quota"
+max = 100
+sync_interval = "2s""#,
+            ))
+        );
+        assert_eq!(
+            vec!["cluster_sync has no effect when max = 0".to_string()],
+            unread_keys(&parse_conf(
+                r#"category = "token_quota"
+max = 0
+cluster_sync = true"#,
+            ))
+        );
+
+        let plugin = TokenQuota::new(&parse_conf(
+            r#"category = "token_quota"
+max = 500
+cluster_sync = true
+sync_interval = "500ms""#,
+        ))
+        .unwrap();
+        plugin.rate.add_tokens("tenant-sync", 123);
+        let deltas = plugin.rate.drain_local_deltas();
+        assert_eq!(1, deltas.len());
+        assert_eq!(123, deltas[0].delta);
     }
 }

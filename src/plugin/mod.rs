@@ -568,7 +568,7 @@ pub fn parse_plugins(
             continue;
         }
 
-        match plugin_factory().create(conf) {
+        match plugin_factory().create_named(&name, conf) {
             Ok(plugin) => {
                 plugins.insert(name.clone(), plugin.clone());
             },

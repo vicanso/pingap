@@ -1,11 +1,13 @@
 mod auto_restart;
 mod cache_purge;
+mod cluster_quota;
 mod common;
 mod docker_labels;
 mod exit_mark;
 
 pub use auto_restart::*;
 pub use cache_purge::*;
+pub use cluster_quota::*;
 pub use common::*;
 pub use docker_labels::*;
 #[cfg(unix)]

@@ -475,6 +475,71 @@ pub fn needs_ja4(conf: &PluginConf) -> bool {
     }
 }
 
+const DEFAULT_CLUSTER_SYNC_INTERVAL: Duration = Duration::from_secs(1);
+const MIN_CLUSTER_SYNC_INTERVAL: Duration = Duration::from_millis(100);
+
+pub(crate) fn parse_cluster_sync(
+    value: &PluginConf,
+    category: &str,
+    allowed: bool,
+    disallowed_msg: &str,
+) -> Result<(bool, Duration), Error> {
+    let cluster_sync = get_bool_conf(value, "cluster_sync");
+    if cluster_sync && !allowed {
+        return Err(Error::Invalid {
+            category: category.to_string(),
+            message: disallowed_msg.to_string(),
+        });
+    }
+    let sync_interval_raw = get_str_conf(value, "sync_interval");
+    let sync_interval = if sync_interval_raw.is_empty() {
+        DEFAULT_CLUSTER_SYNC_INTERVAL
+    } else {
+        let parsed =
+            parse_duration(&sync_interval_raw).map_err(|e| Error::Invalid {
+                category: category.to_string(),
+                message: e.to_string(),
+            })?;
+        if parsed < MIN_CLUSTER_SYNC_INTERVAL {
+            return Err(Error::Invalid {
+                category: category.to_string(),
+                message: "sync_interval must be at least 100ms".to_string(),
+            });
+        }
+        parsed
+    };
+    Ok((cluster_sync, sync_interval))
+}
+
+pub(crate) fn build_cluster_exact_rate(
+    category: &str,
+    hash_value: &str,
+    max_keys: usize,
+    interval: Duration,
+    cluster_sync: bool,
+    sync_interval: Duration,
+    register_when_cluster: bool,
+) -> std::sync::Arc<pingap_core::ExactRate> {
+    if !register_when_cluster || !cluster_sync {
+        return std::sync::Arc::new(pingap_core::ExactRate::new(
+            max_keys, interval,
+        ));
+    }
+    let bucket = plugin::current_plugin_name().map_or_else(
+        || format!("{category}:{hash_value}"),
+        |name| format!("{category}:{name}"),
+    );
+    let rate = std::sync::Arc::new(pingap_core::ExactRate::new_clustered(
+        max_keys,
+        interval,
+        bucket.clone(),
+    ));
+    if !pingap_cache::is_dry_run() && wrong_types_error(category).is_none() {
+        pingap_core::register_cluster_quota(bucket, sync_interval, &rate);
+    }
+    rate
+}
+
 /// Whether the response is a part of a body and not the body: a `206`, or
 /// anything that says which bytes it is.
 ///

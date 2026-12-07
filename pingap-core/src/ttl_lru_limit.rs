@@ -14,8 +14,12 @@
 
 use super::{LOG_TARGET, now_ms};
 use ahash::{AHashMap, RandomState};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicIsize, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicIsize, AtomicU64, AtomicUsize, Ordering,
+};
 use std::time::Duration;
 use tinyufo::TinyUfo;
 use tracing::debug;
@@ -175,6 +179,109 @@ impl ExactRateWindow {
     }
 }
 
+const PENDING_DELTA_SHARDS: usize = 16;
+const MAX_TOTAL_PENDING_DELTAS: usize = 16_384;
+const MIN_PENDING_PER_SHARD: usize = 64;
+
+/// A local sliding-window usage delta recorded for asynchronous replication to
+/// peer instances over the cluster event bus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuotaDelta {
+    /// Deterministic hashed key (`u64`) derived from bucket ID and key string.
+    #[serde(rename = "k")]
+    pub key_hash: u64,
+    /// Fixed-width time window epoch (`now_ms / interval_ms`).
+    #[serde(rename = "e")]
+    pub epoch: u64,
+    /// Accumulated positive delta (requests or tokens) within `epoch`.
+    #[serde(rename = "d")]
+    pub delta: u64,
+}
+
+struct PendingDeltaTracker {
+    shards: [std::sync::Mutex<AHashMap<(u64, u64), u64>>; PENDING_DELTA_SHARDS],
+    has_pending: AtomicBool,
+    max_per_shard: usize,
+}
+
+impl PendingDeltaTracker {
+    fn new(max_keys: usize) -> Self {
+        let max_per_shard = max_keys
+            .min(MAX_TOTAL_PENDING_DELTAS)
+            .div_ceil(PENDING_DELTA_SHARDS)
+            .max(MIN_PENDING_PER_SHARD);
+        Self {
+            shards: std::array::from_fn(|_| {
+                std::sync::Mutex::new(AHashMap::new())
+            }),
+            has_pending: AtomicBool::new(false),
+            max_per_shard,
+        }
+    }
+
+    fn record(&self, epoch: u64, key_hash: u64, delta: u64) {
+        if delta == 0 {
+            return;
+        }
+        let shard_idx = (key_hash as usize) & (PENDING_DELTA_SHARDS - 1);
+        let mut map = self.shards[shard_idx]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = map.get_mut(&(epoch, key_hash)) {
+            *existing = existing.saturating_add(delta);
+        } else if map.len() < self.max_per_shard {
+            map.insert((epoch, key_hash), delta);
+        } else {
+            return;
+        }
+        drop(map);
+        self.has_pending.store(true, Ordering::Release);
+    }
+
+    fn drain(&self, min_epoch: u64) -> Vec<QuotaDelta> {
+        if !self.has_pending.swap(false, Ordering::AcqRel) {
+            return Vec::new();
+        }
+        let mut deltas = Vec::new();
+        for shard in &self.shards {
+            let drained = {
+                let mut map = shard.lock().unwrap_or_else(|e| e.into_inner());
+                if map.is_empty() {
+                    continue;
+                }
+                std::mem::take(&mut *map)
+            };
+            for ((epoch, key_hash), delta) in drained {
+                if epoch >= min_epoch && delta > 0 {
+                    deltas.push(QuotaDelta {
+                        key_hash,
+                        epoch,
+                        delta,
+                    });
+                }
+            }
+        }
+        deltas
+    }
+}
+
+struct ClusterSyncState {
+    bucket: String,
+    pending: PendingDeltaTracker,
+}
+
+fn clustered_key_hash(bucket: &str, key: &str) -> u64 {
+    let mut hasher = Sha256::new();
+    hasher.update(bucket.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(key.as_bytes());
+    let digest = hasher.finalize();
+    u64::from_be_bytes([
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5],
+        digest[6], digest[7],
+    ])
+}
+
 /// Sliding-window exact per-key rate tracker backed by a bounded `TinyUfo`
 /// cache, eliminating the hash collisions of fixed-size Count-Min Sketches
 /// on high-cardinality key sets while keeping memory strictly bounded.
@@ -184,12 +291,17 @@ pub struct ExactRate {
     ufo: TinyUfo<u64, Arc<std::sync::Mutex<ExactRateWindow>>>,
     init_locks: [std::sync::Mutex<()>; 16],
     hasher: RandomState,
+    cluster_sync: Option<ClusterSyncState>,
 }
 
 impl std::fmt::Debug for ExactRate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ExactRate")
             .field("interval_ms", &self.interval_ms)
+            .field(
+                "cluster_bucket",
+                &self.cluster_sync.as_ref().map(|c| c.bucket.as_str()),
+            )
             .finish()
     }
 }
@@ -215,6 +327,31 @@ impl ExactRate {
     /// Creates an exact sliding-window rate limiter holding up to `max_keys`
     /// hashed key entries for intervals of `interval`.
     pub fn new(max_keys: usize, interval: Duration) -> Self {
+        Self::build(max_keys, interval, None)
+    }
+
+    /// Creates an exact sliding-window rate tracker configured for deterministic
+    /// cross-instance key hashing and local delta accumulation under `bucket`.
+    pub fn new_clustered(
+        max_keys: usize,
+        interval: Duration,
+        bucket: impl Into<String>,
+    ) -> Self {
+        Self::build(
+            max_keys,
+            interval,
+            Some(ClusterSyncState {
+                bucket: bucket.into(),
+                pending: PendingDeltaTracker::new(max_keys),
+            }),
+        )
+    }
+
+    fn build(
+        max_keys: usize,
+        interval: Duration,
+        cluster_sync: Option<ClusterSyncState>,
+    ) -> Self {
         let cap = max_keys.max(1);
         let interval_ms = u64::try_from(interval.as_millis())
             .unwrap_or(u64::MAX)
@@ -225,6 +362,28 @@ impl ExactRate {
             ufo: TinyUfo::new(cap, cap),
             init_locks: std::array::from_fn(|_| std::sync::Mutex::new(())),
             hasher: RandomState::new(),
+            cluster_sync,
+        }
+    }
+
+    /// Returns the window duration in milliseconds used to derive epoch indices.
+    #[inline]
+    pub fn interval_ms(&self) -> u64 {
+        self.interval_ms
+    }
+
+    #[inline]
+    fn hash_key(&self, key: &str) -> u64 {
+        match &self.cluster_sync {
+            Some(sync) => clustered_key_hash(&sync.bucket, key),
+            None => self.hasher.hash_one(key),
+        }
+    }
+
+    #[inline]
+    fn record_local_delta(&self, epoch: u64, key_hash: u64, delta: u64) {
+        if let Some(sync) = &self.cluster_sync {
+            sync.pending.record(epoch, key_hash, delta);
         }
     }
 
@@ -260,13 +419,14 @@ impl ExactRate {
         let epoch = now / self.interval_ms;
         let fraction =
             (now % self.interval_ms) as f64 / self.interval_ms as f64;
-        let key_hash = self.hasher.hash_one(key);
+        let key_hash = self.hash_key(key);
         let window = self.get_or_insert(key_hash, epoch);
 
         let mut guard = window.lock().unwrap_or_else(|e| e.into_inner());
         guard.roll_to(epoch);
         let candidate = guard.estimate(fraction) + 1.0;
-        if candidate <= max {
+        let accepted = candidate <= max;
+        if accepted {
             guard.curr += 1;
         }
         let reset = exact_seconds_to_reset(
@@ -275,6 +435,10 @@ impl ExactRate {
             guard.curr,
             fraction,
         );
+        drop(guard);
+        if accepted {
+            self.record_local_delta(epoch, key_hash, 1);
+        }
         (candidate, reset)
     }
 
@@ -285,7 +449,7 @@ impl ExactRate {
         let epoch = now / self.interval_ms;
         let fraction =
             (now % self.interval_ms) as f64 / self.interval_ms as f64;
-        let key_hash = self.hasher.hash_one(key);
+        let key_hash = self.hash_key(key);
         let Some(window) = self.ufo.get(&key_hash) else {
             return (0.0, 0);
         };
@@ -311,7 +475,7 @@ impl ExactRate {
         let epoch = now / self.interval_ms;
         let fraction =
             (now % self.interval_ms) as f64 / self.interval_ms as f64;
-        let key_hash = self.hasher.hash_one(key);
+        let key_hash = self.hash_key(key);
         let window = self.get_or_insert(key_hash, epoch);
 
         let mut guard = window.lock().unwrap_or_else(|e| e.into_inner());
@@ -324,7 +488,60 @@ impl ExactRate {
             guard.curr,
             fraction,
         );
+        drop(guard);
+        self.record_local_delta(epoch, key_hash, tokens);
         (estimate, reset)
+    }
+
+    /// Drains accumulated local deltas still relevant to the active two-window
+    /// span (`epoch >= local_epoch.saturating_sub(1)`).
+    pub fn drain_local_deltas(&self) -> Vec<QuotaDelta> {
+        let Some(sync) = &self.cluster_sync else {
+            return Vec::new();
+        };
+        let local_epoch = now_ms() / self.interval_ms;
+        sync.pending.drain(local_epoch.saturating_sub(1))
+    }
+
+    fn apply_remote_delta(&self, local_epoch: u64, item: &QuotaDelta) -> bool {
+        if item.delta == 0 {
+            return false;
+        }
+        let add_to_curr = if item.epoch == local_epoch
+            || item.epoch == local_epoch.saturating_add(1)
+        {
+            true
+        } else if item.epoch.saturating_add(1) == local_epoch {
+            false
+        } else {
+            return false;
+        };
+
+        let window = self.get_or_insert(item.key_hash, local_epoch);
+        let mut guard = window.lock().unwrap_or_else(|e| e.into_inner());
+        guard.roll_to(local_epoch);
+        if add_to_curr {
+            guard.curr = guard.curr.saturating_add(item.delta);
+        } else {
+            guard.prev = guard.prev.saturating_add(item.delta);
+        }
+        true
+    }
+
+    /// Merges remote peer deltas directly into the local sliding windows
+    /// without re-recording them into the outbound pending delta buffer.
+    pub fn merge_remote_deltas(&self, deltas: &[QuotaDelta]) -> usize {
+        if deltas.is_empty() {
+            return 0;
+        }
+        let local_epoch = now_ms() / self.interval_ms;
+        let mut applied = 0usize;
+        for item in deltas {
+            if self.apply_remote_delta(local_epoch, item) {
+                applied += 1;
+            }
+        }
+        applied
     }
 }
 
@@ -699,5 +916,114 @@ mod test {
         for shard in &capped.state.shards {
             assert_eq!(true, shard.lock().unwrap().is_empty());
         }
+    }
+
+    #[test]
+    fn test_exact_rate_clustered_delta_sync_and_window_merge() {
+        let node_a = super::ExactRate::new_clustered(
+            128,
+            Duration::from_secs(60),
+            "limit:api",
+        );
+        let node_b = super::ExactRate::new_clustered(
+            128,
+            Duration::from_secs(60),
+            "limit:api",
+        );
+        let other_bucket = super::ExactRate::new_clustered(
+            128,
+            Duration::from_secs(60),
+            "limit:other",
+        );
+
+        // Deterministic key hashing across instances with the same bucket,
+        // and isolation across different buckets.
+        assert_eq!(
+            super::clustered_key_hash("limit:api", "tenant-1"),
+            node_b.hash_key("tenant-1")
+        );
+        assert_ne!(
+            node_a.hash_key("tenant-1"),
+            other_bucket.hash_key("tenant-1")
+        );
+
+        // Allowed requests emit delta=1; rejected requests (> max) emit nothing.
+        assert_eq!(true, node_a.observe_and_check("tenant-1", 2.0).0 <= 2.0);
+        assert_eq!(true, node_a.observe_and_check("tenant-1", 2.0).0 <= 2.0);
+        assert_eq!(true, node_a.observe_and_check("tenant-1", 2.0).0 > 2.0);
+        node_a.add_tokens("token-1", 500);
+
+        let deltas = node_a.drain_local_deltas();
+        assert_eq!(2, deltas.len());
+        assert!(node_a.drain_local_deltas().is_empty());
+
+        let expected_tenant = deltas
+            .iter()
+            .find(|d| d.key_hash == node_a.hash_key("tenant-1"))
+            .unwrap();
+        assert_eq!(2, expected_tenant.delta);
+        let expected_token = deltas
+            .iter()
+            .find(|d| d.key_hash == node_a.hash_key("token-1"))
+            .unwrap();
+        assert_eq!(500, expected_token.delta);
+
+        // Merging on node_b updates current counts WITHOUT re-enqueuing outbound deltas.
+        assert_eq!(2, node_b.merge_remote_deltas(&deltas));
+        assert!(node_b.drain_local_deltas().is_empty());
+        assert_eq!(500.0, node_b.current_rate("token-1").0);
+        assert_eq!(true, node_b.observe_and_check("tenant-1", 2.0).0 > 2.0);
+    }
+
+    #[test]
+    fn test_exact_rate_merge_remote_epochs_and_bounded_pending_deltas() {
+        let rate = super::ExactRate::new_clustered(
+            16,
+            Duration::from_secs(10),
+            "limit:epochs",
+        );
+        let local_epoch = super::now_ms() / rate.interval_ms();
+        let key_hash = rate.hash_key("client-x");
+
+        let applied = rate.merge_remote_deltas(&[
+            // Previous window (epoch - 1): weighted into `prev` (< 1.0 unless fraction == 0).
+            super::QuotaDelta {
+                key_hash,
+                epoch: local_epoch.saturating_sub(1),
+                delta: 10,
+            },
+            // Minor clock skew (+1 epoch): accepted into `curr`.
+            super::QuotaDelta {
+                key_hash,
+                epoch: local_epoch.saturating_add(1),
+                delta: 4,
+            },
+            // Too old (epoch - 2) or huge future skew (+5) + zero delta: ignored.
+            super::QuotaDelta {
+                key_hash,
+                epoch: local_epoch.saturating_sub(2),
+                delta: 99,
+            },
+            super::QuotaDelta {
+                key_hash,
+                epoch: local_epoch.saturating_add(5),
+                delta: 99,
+            },
+            super::QuotaDelta {
+                key_hash,
+                epoch: local_epoch,
+                delta: 0,
+            },
+        ]);
+        assert_eq!(2, applied);
+        let (est, _) = rate.current_rate("client-x");
+        assert_eq!(true, (4.0..=14.0).contains(&est), "est={est}");
+
+        // Exceeding shard capacity drops overflow new keys without panicking or growing unboundedly.
+        for i in 0..2_000 {
+            rate.add_tokens(&format!("burst-{i}"), 1);
+        }
+        let drained = rate.drain_local_deltas();
+        assert_eq!(true, drained.len() <= 16 * super::MIN_PENDING_PER_SHARD);
     }
 }

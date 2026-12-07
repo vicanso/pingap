@@ -69,6 +69,13 @@ What is on `main` and in no release yet.
     With `etcd://` storage, `cluster_purge` defaults to `true` and
     broadcasts successful `PURGE` operations to peers (`cluster_purge =
     false` keeps purges local to the receiving node).
+  - Both [`limit`](../pingap-plugin/docs/limit.md) (`type = "rate"`,
+    `mode = "exact"`) and [`token_quota`](../pingap-plugin/docs/token_quota.md)
+    (`max > 0`) add opt-in `cluster_sync` / `sync_interval` (`1s` default,
+    minimum `100ms`) for local-first `Cluster Quota Sync`: requests continue to
+    evaluate strictly against local in-memory windows while `cluster_quota`
+    batches hashed usage deltas asynchronously via `<etcd_path>-events/cluster_quota`,
+    falling back seamlessly to standalone enforcement when `etcd` is unavailable.
 
 ### Servers & Streams
 
@@ -273,10 +280,16 @@ What is on `main` and in no release yet.
   `CtxLogField` adds `ProxyProtocol*` and `LlmPromptTokens` /
   `LlmCompletionTokens` / `LlmTotalTokens`,
   `LlmTokenUsage`, `UpstreamAttemptAction`, and `UpstreamAttemptHook` are
-  added, `ExactRate` adds `current_rate` and `add_tokens`, and `RequestState` /
+  added, `ExactRate` adds `current_rate`, `add_tokens`, `new_clustered`,
+  `interval_ms`, `drain_local_deltas`, and `merge_remote_deltas` alongside
+  `QuotaDelta`, `ClusterQuotaEvent`, `ClusterQuotaRegistry`, and the
+  process-wide registry helpers (`global_cluster_quota_registry`,
+  `register_cluster_quota`, `drain_due_cluster_quota_events`,
+  `apply_cluster_quota_event`), and `RequestState` /
   `CacheInfo` add `internal_subrequest`, `CacheSliceConfig`, `slice`, and
   `plain_base_keys` for segmented range caching.
-  (`PluginCategory` in `pingap-config` adds `TokenQuota` and `CredentialPool`.)
+  (`PluginCategory` in `pingap-config` adds `TokenQuota` and `CredentialPool`,
+  and `PluginFactory` in `pingap-plugin` adds `create_named`.)
 - **pingap-cache**: adds `SLICE_META_SLOT`, `format_slice_slot`,
   `is_slice_of_base`, `HttpCache::record_slice_cached`, and
   `HttpCache::purge_slices_for_base` for linked slice invalidation across

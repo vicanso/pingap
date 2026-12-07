@@ -17,6 +17,8 @@ Before forwarding a request, `token_quota` checks the key's accumulated token co
 | `max` | int | — | **Required.** Maximum tokens allowed per sliding `interval`. Set `0` for **telemetry-only mode** (never rejects by quota, still extracts tokens for logs and OTel). Negative values fail validation. |
 | `interval` | duration | `1m` | Sliding window duration, at least `1ms`. |
 | `max_keys` | int | `100000` | Maximum distinct tenant keys held in the bounded `TinyUFO` exact counter (`>= 1`). |
+| `cluster_sync` | bool | `false` | Asynchronously synchronize post-debit token deltas across Pingap nodes via `etcd://` (`max > 0` only; warned and ignored when `max = 0`). |
+| `sync_interval` | duration | `1s` | Flush interval for `cluster_sync = true`, at least `100ms`. Warned about and ignored unless `cluster_sync = true`. |
 | `step` | string | `request` | `request` or `proxy_upstream`. |
 | `headers` | bool | `false` | Emit `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and `X-RateLimit-Reset` when `max > 0`. |
 | `status` | int | `429` | HTTP status code returned when the token budget is exhausted (`400..599`). |
@@ -35,6 +37,11 @@ Before forwarding a request, `token_quota` checks the key's accumulated token co
   - **Google Gemini**: `usageMetadata.promptTokenCount`, `candidatesTokenCount`, `totalTokenCount`.
 - **Bounded memory on huge JSON**: Non-streaming JSON responses up to `256 KiB` are parsed directly; larger JSON bodies scan only a rolling `16 KiB` tail window for the trailing `usage` / `usageMetadata` object.
 - **Mid-stream disconnect safety**: If a client closes the stream after receiving usage metadata, the debited count is still committed once when the request context drops.
+
+## Telemetry-only vs cluster quota sync
+
+- Setting `max = 0` runs in zero-interception telemetry-only mode (`cluster_sync` has no effect and triggers an unused-key warning if enabled).
+- Setting `cluster_sync = true` alongside `max > 0` synchronizes post-debit token usage asynchronously over `<etcd_path>-events/cluster_quota` using hashed tenant keys, keeping request pre-flight checks strictly local in memory and degrading cleanly to standalone enforcement if `etcd` is unavailable.
 
 ## Examples
 

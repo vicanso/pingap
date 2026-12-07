@@ -17,6 +17,8 @@
 | `max` | int | — | **必填。**每个 `interval` 滑动窗口允许消耗的最大 Token 数。设为 `0` 进入**纯观测模式**（不拦截任何请求，仅提取 Token 并输出日志/追踪属性）；负数为配置错误。 |
 | `interval` | duration | `1m` | 滑动窗口长度，至少 `1ms`。 |
 | `max_keys` | int | `100000` | 有界 `TinyUFO` 精确计数器追踪的最大独立租户键数（`>= 1`）。 |
+| `cluster_sync` | bool | `false` | 是否通过 `etcd://` 在集群节点间异步增量同步 Token 消耗（仅在 `max > 0` 时生效；`max = 0` 时会告警并忽略）。 |
+| `sync_interval` | duration | `1s` | 开启 `cluster_sync = true` 时的增量刷盘周期，至少 `100ms`；未开启时配置会告警并忽略。 |
 | `step` | string | `request` | `request` 或 `proxy_upstream`。 |
 | `headers` | bool | `false` | 当 `max > 0` 时在响应头返回 `X-RateLimit-Limit`、`X-RateLimit-Remaining` 和 `X-RateLimit-Reset`。 |
 | `status` | int | `429` | 超出 Token 配额时返回的状态码（`400..599`）。 |
@@ -35,6 +37,11 @@
   - **Google Gemini**：`usageMetadata.promptTokenCount`、`candidatesTokenCount`、`totalTokenCount`。
 - **超大 JSON 常数内存**：`<= 256 KiB` 直接反序列化；超过 `256 KiB` 时仅保留末尾 `16 KiB` 滚动尾部扫描 `usage` / `usageMetadata` 对象。
 - **客户端中途断连保底扣费**：即使客户端在收到 `usage` 事件后提前断开、未触发完整 `end_of_stream`，上下文释放时也会兜底扣减一次已观测到的 Token 消耗。
+
+## 纯观测模式与集群增量同步
+
+- `max = 0` 进入纯观测模式（零拦截，仅采集日志与 OTel 指标）；此时启用 `cluster_sync = true` 不会生效并会输出闲置配置告警。
+- 在 `max > 0` 且接入 `etcd://` 时开启 `cluster_sync = true`，各节点将在后台通过 `<etcd_path>-events/cluster_quota` 异步交换哈希后的租户 Token 增量；请求预检与响应流解析始终保持纯本地零网络阻塞，并在 `etcd` 不可用时无缝退化为单机配额。
 
 ## 示例
 

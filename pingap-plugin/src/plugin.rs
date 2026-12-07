@@ -17,8 +17,18 @@ use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
 use pingap_config::PluginConf;
 use pingap_core::Plugin;
+use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::LazyLock;
+
+thread_local! {
+    static CURRENT_PLUGIN_NAME: RefCell<Option<String>> =
+        const { RefCell::new(None) };
+}
+
+pub(crate) fn current_plugin_name() -> Option<String> {
+    CURRENT_PLUGIN_NAME.with_borrow(Clone::clone)
+}
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 
@@ -92,6 +102,24 @@ impl PluginFactory {
                 category: category.to_string(),
             })?;
         crate::build_plugin(&category, || creator(conf))
+    }
+
+    /// Creates a configured plugin instance while associating `name` with the
+    /// active construction scope (used for stable cluster quota bucket IDs).
+    pub fn create_named(
+        &self,
+        name: &str,
+        conf: &PluginConf,
+    ) -> Result<Arc<dyn Plugin>> {
+        struct Restore(Option<String>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                CURRENT_PLUGIN_NAME.set(self.0.take());
+            }
+        }
+        let _restore =
+            Restore(CURRENT_PLUGIN_NAME.replace(Some(name.to_string())));
+        self.create(conf)
     }
 }
 
@@ -171,5 +199,13 @@ mod tests {
                 err.to_string()
             ),
         }
+        match factory.create_named("my_probe", &conf) {
+            Ok(_) => panic!("named create delegates cleanly"),
+            Err(err) => assert_eq!(
+                "Plugin probe invalid, message: first",
+                err.to_string()
+            ),
+        }
+        assert_eq!(None, super::current_plugin_name());
     }
 }

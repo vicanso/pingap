@@ -1498,6 +1498,13 @@ export default {
     limitStatusPlaceholder: "超限时的状态码，默认: 429",
     limitMessage: "拒绝内容",
     limitMessagePlaceholder: "超限时响应的正文",
+    limitClusterSync: "集群增量同步",
+    limitClusterSyncTips:
+      '通过现有 etcd 事件通道在集群节点间异步增量同步计数（要求 type = "rate" 且 mode = "exact"）；etcd 不可用时自动降级为单机本地限流。',
+    limitSyncInterval: "同步间隔",
+    limitSyncIntervalPlaceholder: "集群同步刷盘间隔，默认: 1s",
+    limitSyncIntervalTips:
+      "最小 100ms。开启 cluster_sync 后，每隔该周期批量推送本地增量并接收其他节点增量。",
     ipRestrictionMode: "限制模式",
     ipList: "ip列表",
     ipListPlaceholder: "输入ip",
@@ -1773,6 +1780,13 @@ export default {
       "在响应头返回 X-RateLimit-Limit、X-RateLimit-Remaining 与 X-RateLimit-Reset。",
     tokenQuotaMessage: "超限响应正文",
     tokenQuotaMessagePlaceholder: "超出 Token 配额时返回的自定义正文",
+    tokenQuotaClusterSync: "集群增量同步",
+    tokenQuotaClusterSyncTips:
+      "通过现有 etcd 事件通道在集群节点间异步增量同步 Token 用量（max = 0 纯观测时不启用）；etcd 不可用时自动降级为单机本地配额。",
+    tokenQuotaSyncInterval: "同步间隔",
+    tokenQuotaSyncIntervalPlaceholder: "集群同步刷盘间隔，默认: 1s",
+    tokenQuotaSyncIntervalTips:
+      "最小 100ms。开启 cluster_sync 后，每隔该周期批量推送本地 Token 消耗增量。",
     credentialPoolMode: "轮换策略",
     credentialPoolModeTips:
       "健康凭据的加权选择方式：round_robin（默认）或 random。",

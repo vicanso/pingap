@@ -1748,6 +1748,10 @@ fn run() -> Result<(), Box<dyn Error>> {
             "cache_purge",
             process::new_cache_purge_service(config_manager.clone()),
         ));
+        my_server.add_service(background_service(
+            "cluster_quota",
+            process::new_cluster_quota_service(config_manager.clone()),
+        ));
     }
 
     // What it does, which is not what it was asked for where no restart

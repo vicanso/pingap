@@ -101,6 +101,7 @@ pub fn is_upstream_status_error(e: &pingora::Error) -> bool {
 pub const ACCESS_LOG_PRESETS: [&str; 5] =
     ["combined", "common", "short", "tiny", "json"];
 
+mod cluster_quota;
 mod compression;
 mod ctx;
 mod http_header;
@@ -116,6 +117,7 @@ mod ttl_lru_limit;
 mod unix_addr;
 mod util;
 
+pub use cluster_quota::*;
 pub use compression::{
     BrotliTail, ResponseCompression, ResponseCompressionBuilder,
     brotli_needs_tail,

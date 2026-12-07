@@ -18,6 +18,8 @@
 | `type` | string | `rate` | `rate` 或 `inflight`。其他值是配置错误。 |
 | `mode` | string | `sketch` | 计数后端：`sketch`（固定内存 Count-Min Sketch，默认）或 `exact`（使用 `TinyUFO` 为 `rate`、16 分片哈希表为 `inflight` 做按键精确计数，条目上限由 `max_keys` 约束，避免高基数键下哈希碰撞误限流）。其他值为配置错误。 |
 | `max_keys` | int | `100000` | `mode = "exact"` 时追踪的最大独立键数量（`>= 1`）。`mode = "sketch"` 下设置会触发告警并忽略。 |
+| `cluster_sync` | bool | `false` | 是否通过 `etcd://` 在集群节点间异步增量同步活跃键用量（仅支持 `type = "rate"` 且 `mode = "exact"`）；`etcd` 不可用时自动降级为单机本地限流。 |
+| `sync_interval` | duration | `1s` | 开启 `cluster_sync = true` 时的增量刷盘周期，至少 `100ms`；未开启 `cluster_sync` 时配置会触发告警并忽略。 |
 | `tag` | string | `ip` | `ip`、`header`、`cookie`、`query`、`ja4` 或 `ip_ja4`。其他值是配置错误。`ip` 指连接的对端地址；请求经过 `basic.trusted_proxies` 里的代理时，用转发头里的地址。`ja4` 和 `ip_ja4` 见[按 TLS 指纹](#按-tls-指纹)。 |
 | `key` | string | — | header / cookie / query 参数名。`tag` 为 `header`、`cookie`、`query` 时**必填**；其他 `tag` 不读取它，填了会在 `pingap -t`、启动和重载时打印告警（同样的告警只打印一次）。 |
 | `max` | int | — | **必填。**每个 `interval` 允许的请求数（rate），或并发数（inflight）。负数是配置错误。 |
@@ -54,6 +56,28 @@
 
 - 在终结 TLS、再重新连接 Pingap 的代理或 CDN 后面，看到的是代理的指纹：`tag = "ja4"` 会把所有请求当成同一个客户端，整个 location 共用一份额度。（`ip_ja4` 在 `basic.trusted_proxies` 列出的代理后面会按客户端地址计数。）
 - 指纹由客户端决定。刻意伪装成浏览器的工具会复制浏览器的指纹，从而用光所有使用该浏览器的人的额度；每次改变 cipher 或扩展列表的工具，每次都会得到新的键、新的额度；Pingap 没能完整读到的 ClientHello（超过 16 KiB，或拆成多个 record、合计超过 18 KiB）根本不计算指纹，在 `missing_key = "pass"` 下也就不受限制。JA4 限流能管住不费这些心思的客户端——大多数爬虫都是如此；对付刻意规避的，要同时按地址计数。
+
+### 集群配额异步同步
+
+当多个 Pingap 实例接入同一个 `etcd://` 配置存储且使用 `type = "rate"`、`mode = "exact"` 时，可开启 `cluster_sync = true` 在不阻塞请求热路径的前提下跨节点汇聚限流额度：
+
+- 请求热路径始终只读/写本机内存 `ExactRate` 滑动窗口，不等待任何外部网络调用。
+- 后台任务 `cluster_quota` 按 `sync_interval`（默认 `1s`）批量排空本地累计的键增量并写入 `<etcd_path>-events/cluster_quota`（短租约 TTL），同时监听其他节点的增量直接合入本机对应时间窗（不会产生回声放大）。
+- 同步载荷只携带基于 `bucket + key` 的 SHA-256 截断哈希，不在 `etcd` 中落盘明文 API Key、Cookie 或客户端 IP。
+- 当突增大量独立键或 `etcd` 短暂不可达时，本地待发送增量缓冲受严格容量限制，发布失败按指数退避自动丢弃并退化为单机精确限流。
+
+```toml
+[plugins.clusterRateLimit]
+category = "limit"
+type = "rate"
+mode = "exact"
+tag = "header"
+key = "X-API-Key"
+max = 1000
+interval = "1m"
+cluster_sync = true
+sync_interval = "1s"
+```
 
 ### 只记录不拦截
 
@@ -139,7 +163,7 @@ interval = "60s"
 - `tag = "ip"` 且没有配置 `basic.trusted_proxies` 时不看 `X-Forwarded-For`：前面有代理而没有列入时，所有客户端都是代理的地址，共用一份额度。请把代理加进去。（以前任何来源的转发头都会被采用，每次请求换一个值就永远不会被限。）
 - 空键放行很重要：`tag = "header"` 且 `key = "X-API-Key"` 时，匿名请求完全不受限。请在前面串认证插件，或再加一个按 `ip` 的 `limit`。
 - 默认 `mode = "sketch"` 用的是固定大小的概率结构，不是每个键一行的表：`rate` 有 4 行计数器，每行 1024 个（`inflight` 每行 8192 个），一个键在每行各记一个，取这 4 个里最小的作为它的计数。共用计数器的键只会把彼此的计数抬高，不会压低；一个键的 4 个计数器每一个都和别的键共用时，它才会被多算。一个 interval 内有三百个不同的键时，这种情况不到百分之一；一千个时约七分之一；三千个时五分之四；再多就几乎每个键都会被多算。被多算的键没到 `max` 就被限流，多算的量是 4 个计数器里“邻居”加得最少的那一个。在繁忙的站点上按客户端地址、用很长的 `interval` 做 `rate` 限流时最容易遇到；此时建议改用 `mode = "exact"`（并按活跃键规模配置 `max_keys`）消除哈希碰撞误限流，或缩短 interval。
-- 计数器按进程。负载均衡后多个 Pingap 实例时，有效限额约为实例数倍。
+- 默认未启用 `cluster_sync = true` 时计数器按进程独立统计（多实例总限额约为实例数倍）。在 `type = "rate"` + `mode = "exact"` 下启用 `cluster_sync = true` 并运行在 `etcd://` 配置存储时，各节点额度会在后台异步收敛；`etcd` 不可用或未连接集群时自动降级为单机独立限流。
 - `step = "proxy_upstream"` 在缓存插件之后运行，缓存命中不消耗配额——适合保护源站，不适合防滥用。
 - `max = 0` 对 `inflight` 会拒绝一切（第一个请求计数已为 1，大于 0）。
 - 一个 location 可以挂多个限制，例如一个按 IP、一个按 API key。它们各自计数，请求要同时满足全部限制。
