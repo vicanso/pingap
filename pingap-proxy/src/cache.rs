@@ -209,6 +209,29 @@ pub(crate) fn own_lifetime(
         .filter(|ttl| !ttl.is_zero())
 }
 
+/// Variant of [`own_lifetime`] for `Cache Slice` `206` responses: when
+/// `status == 206` and `status_ttl` has no `206` entry, falls back to `200`'s
+/// `status_ttl` override before `default_ttl` / `kept_by_default`.
+pub(crate) fn slice_own_lifetime(
+    status: StatusCode,
+    default_ttl: Option<Duration>,
+    status_ttl: Option<&[(u16, Duration)]>,
+    kept_by_default: fn(StatusCode) -> Option<Duration>,
+) -> Option<Duration> {
+    if status == StatusCode::PARTIAL_CONTENT
+        && let Some(list) = status_ttl
+        && !list
+            .iter()
+            .any(|(code, _)| *code == StatusCode::PARTIAL_CONTENT.as_u16())
+        && let Some((_, ttl)) = list
+            .iter()
+            .find(|(code, _)| *code == StatusCode::OK.as_u16())
+    {
+        return (!ttl.is_zero()).then_some(*ttl);
+    }
+    own_lifetime(status, default_ttl, status_ttl, kept_by_default)
+}
+
 /// The response as one to store for `ttl`, the way pingora's
 /// `resp_cacheable` makes one of a response with a lifetime of its own.
 pub(crate) fn cacheable_for(
@@ -237,18 +260,17 @@ pub(crate) fn cacheable_for(
 }
 
 /// Adds the `x-cache-status` / `x-cache-lookup` / `x-cache-lock` headers (and,
-/// under `tracing`, the matching OpenTelemetry attributes).
+/// under `tracing`, the matching OpenTelemetry attributes) from explicit values.
 #[inline]
-pub(crate) fn handle_cache_headers(
-    session: &Session,
+pub(crate) fn apply_cache_headers_from_values(
+    cache_status: &str,
+    lookup_duration: Option<Duration>,
+    lock_duration: Option<Duration>,
     upstream_response: &mut ResponseHeader,
     ctx: &mut Ctx,
 ) {
-    let cache_status = session.cache.phase().as_str();
     let _ = upstream_response.insert_header("x-cache-status", cache_status);
 
-    // process lookup duration
-    let lookup_duration = session.cache.lookup_duration();
     process_cache_timing(
         lookup_duration,
         "x-cache-lookup",
@@ -256,8 +278,6 @@ pub(crate) fn handle_cache_headers(
         &mut ctx.timing.cache_lookup,
     );
 
-    // process lock duration
-    let lock_duration = session.cache.lock_duration();
     process_cache_timing(
         lock_duration,
         "x-cache-lock",
@@ -265,9 +285,25 @@ pub(crate) fn handle_cache_headers(
         &mut ctx.timing.cache_lock,
     );
 
-    // (optional) process OpenTelemetry
     #[cfg(feature = "tracing")]
     update_otel_cache_attrs(ctx, cache_status, lookup_duration, lock_duration);
+}
+
+/// Adds the `x-cache-status` / `x-cache-lookup` / `x-cache-lock` headers (and,
+/// under `tracing`, the matching OpenTelemetry attributes).
+#[inline]
+pub(crate) fn handle_cache_headers(
+    session: &Session,
+    upstream_response: &mut ResponseHeader,
+    ctx: &mut Ctx,
+) {
+    apply_cache_headers_from_values(
+        session.cache.phase().as_str(),
+        session.cache.lookup_duration(),
+        session.cache.lock_duration(),
+        upstream_response,
+        ctx,
+    );
 }
 
 /// Writes a `<n>ms` timing header and records it on `ctx_field`.
@@ -355,6 +391,27 @@ mod tests {
         assert_eq!(
             Some(secs(30)),
             own_lifetime(status(304), Some(secs(30)), None, kept)
+        );
+        // `slice_own_lifetime` falls back to `200`'s `status_ttl` when `206` is unlisted.
+        let slice_listed = [(200, secs(45)), (404, secs(5))];
+        assert_eq!(
+            Some(secs(45)),
+            super::slice_own_lifetime(
+                status(206),
+                Some(secs(10)),
+                Some(&slice_listed),
+                kept
+            )
+        );
+        let slice_explicit = [(200, secs(45)), (206, secs(12))];
+        assert_eq!(
+            Some(secs(12)),
+            super::slice_own_lifetime(
+                status(206),
+                Some(secs(10)),
+                Some(&slice_explicit),
+                kept
+            )
         );
 
         // Only for a response that names no lifetime itself.

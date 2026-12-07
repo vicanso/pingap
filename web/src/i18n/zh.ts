@@ -1342,6 +1342,13 @@ export default {
     cacheQueryAllowPlaceholder: "输入查询参数名，如 page",
     cacheQueryTips:
       "哪些查询参数计入缓存键：忽略列出的，或只保留列出的（两项只能配一项）。保留下来的参数按名称排序，发往上游的请求用的也是这份查询串。",
+    cacheSliceSize: "分片缓存大小",
+    cacheSliceSizePlaceholder: "输入分片大小，例如 1MB",
+    cacheSliceSizeTips:
+      "将全量及单段 Range GET/HEAD 请求按固定字节块切分回源并分别缓存与拼接；不能与 bypass_range 同时启用。",
+    cacheBypassRange: "绕过 Range 缓存",
+    cacheBypassRangeTips:
+      "非 PURGE 请求携带 Range 头时不查缓存也不写入缓存；不能与 slice_size 同时启用。",
     requestIdAlgo: "算法",
     requestIdAlgoPlaceholder: "选择生成请求id的算法",
     requestIdLength: "长度",

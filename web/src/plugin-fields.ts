@@ -602,6 +602,25 @@ export const PLUGIN_FIELDS: Partial<
       span: 3,
       category: ExFormItemCategory.TEXTS,
     },
+    {
+      name: "slice_size",
+      label: t("cacheSliceSize"),
+      placeholder: t("cacheSliceSizePlaceholder"),
+      tips: t("cacheSliceSizeTips"),
+      defaultValue: conf.slice_size as string,
+      span: 3,
+      category: ExFormItemCategory.TEXT,
+    },
+    {
+      name: "bypass_range",
+      label: t("cacheBypassRange"),
+      placeholder: "",
+      tips: t("cacheBypassRangeTips"),
+      defaultValue: conf.bypass_range as boolean,
+      span: 3,
+      category: ExFormItemCategory.RADIOS,
+      options: newBooleanOptions(),
+    },
   ],
   [PluginCategory.REQUEST_ID]: (conf, t) => [
     {

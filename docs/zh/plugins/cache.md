@@ -15,7 +15,7 @@ HTTP 响应缓存，后端可为内存 [TinyUFO](https://github.com/cloudflare/p
 | `headers` | string[] | — | 追加到缓存键的请求头（变体缓存）。每个头在键里占一个固定位置，请求没带这个头时位置也保留；值里的 `:` 写成 `%3A`，不会被当成两个位置之间的分隔。值在生成缓存键时读取，也就是所有 request 插件都运行完之后，见[缓存键里的请求头](#缓存键里的请求头)。 |
 | `vary_headers` | string[] | — | 源站 `Vary` 响应头的白名单：只有这些请求头可以产生缓存变体。不设则按源站列出的全部处理。 |
 | `max_ttl` | duration | — | 条目寿命上限，封顶上游 `Cache-Control`。 |
-| `max_file_size` | bytesize | `1mb` | 大于此尺寸的响应不缓存。 |
+| `max_file_size` | bytesize | `1mb` | 大于此尺寸的响应不缓存。开启 `slice_size` 且未显式配置 `max_file_size` 时，单片上限默认取 `max(1mb, slice_size)`；显式配置时必须 `>= slice_size`。 |
 | `lock` | duration | `1s` | 防惊群的缓存锁窗口。任意非零时长都有效；`0s` 关闭锁定。 |
 | `lock_age` | duration | `lock` | 缓存锁的最长有效时间，超时后其他请求可接管回源（须大于 `0s`）；配置后替代 `lock` 作为锁时长（关闭锁仍使用 `lock = "0s"`）。 |
 | `lock_timeout` | duration | — | 等待缓存锁的请求在放弃前最多等待的时长（须大于 `0s`）。 |
@@ -37,6 +37,8 @@ HTTP 响应缓存，后端可为内存 [TinyUFO](https://github.com/cloudflare/p
 | `stale_while_revalidate` | duration | — | 插件级后台刷新时间窗：过期后在此时长内先返回旧内容同时在后台向源站重新验证（需要非零 `lock`）。 |
 | `use_stale` | string[] | — | 允许使用过期缓存应答的条件列表：`error`、`timeout`、`updating`、`http_403`、`http_404`、`http_429`、`http_500`、`http_502`、`http_503`、`http_504`（也接受简写状态码如 `502`）。 |
 | `min_uses` | int | — | 同一 URI 至少请求多少次（`1` 到 `1000`）之后才允许写入缓存，防止一次性请求污染缓存。 |
+| `bypass_range` | bool | `false` | 为 `true` 时，携带 `Range` 请求头的非 `PURGE` 请求直接绕过缓存查询与写入。不能与 `slice_size` 同时配置。 |
+| `slice_size` | bytesize | — | 开启 `Cache Slice` 分片缓存（`> 0`）：将全量与单段 Range 的 `GET`/`HEAD` 请求按对齐分片拆分回源并独立缓存、顺序拼接。不能与 `bypass_range` 同时配置。 |
 
 ### 后端选择
 
@@ -165,6 +167,26 @@ bypass_headers = ["X-Preview"]
 - 遵循源站的 `Cache-Control: stale-while-revalidate=<seconds>` 或插件配置的 `stale_while_revalidate`；两者都未设置时，条目不会在重新验证期间返回过期内容。新鲜期过后，在该时间窗内 pingap 立即返回旧内容，并由持有锁的一个请求在后台向源站刷新；超出时间窗则等待或执行普通重新验证。SWR 需要非零 `lock`，`lock = "0s"` 会禁用它。`max_ttl` 只限制新鲜期，不限制 SWR 时间窗。后台重新验证会走完整请求管线，产生访问日志、更新指标，并再次执行 request 步骤插件。
 - 遵循源站的 `Cache-Control: stale-if-error=<seconds>` 或插件配置的 `stale_if_error`：当上游出现连接/读取错误或返回 `5xx` 状态码（且尚未向客户端发送响应）时，在 `stale-if-error` 时间窗内返回已过期的缓存内容。若源站未声明 `stale-if-error`（且未通过 `must-revalidate`、`proxy-revalidate` 或 `s-maxage` 禁止使用过期副本），Pingap 会应用插件配置的 `stale_if_error` 或默认 `1s` 的兜底窗口（`META_DEFAULTS`）。`use_stale` 用于细粒度控制允许返回过期缓存的条件（`error`、`timeout`、`updating`、`http_403`、`http_404`、`http_429`、`http_500`、`http_502`、`http_503`、`http_504`，也支持直接写状态码如 `502`）。非上游错误（如客户端断开连接或代理内部错误）不会触发过期兜底；返回过期内容时会清除 `sticky` 会话 Cookie，避免客户端继续粘连到故障后端。`max_ttl` 只限制新鲜期，不限制 `stale-if-error` 时间窗。
 - 缓存读/写计数写入请求上下文，访问日志中可用 `{:cache_lookup_time}` / `{:cache_lock_time}`。
+
+## Range 请求与分片缓存（Cache Slice）
+
+对于大文件与断点续传场景，可按需二选一开启 `bypass_range` 或 `slice_size`（二者互斥）：
+
+```toml
+[plugins.sliceCache]
+category = "cache"
+directory = "/opt/pingap/cache"
+slice_size = "1mb"
+max_file_size = "4mb"
+default_ttl = "10m"
+```
+
+- **`bypass_range = true`：** 非 `PURGE` 请求只要携带 `Range` 头就完全跳过缓存查询与存储，不命中全量条目也不触发部分缓存。
+- **`slice_size`（`> 0`）：** 对全量及单段 `Range: bytes=...` 的 `GET`/`HEAD` 请求，拆分为固定对齐的内部 `Range: bytes=start-end` 子请求（键槽位 `slice=start-end`），逐片顺序流式拼接下游（`O(chunk)` 内存）。多段 `Range`（如 `bytes=a-b, c-d`）直接绕过缓存。
+- **固定无压缩分片：** 分片子请求回源时移除 `Accept-Encoding` 并不使用编码变体键，保证字节偏移严格对齐且可跨客户端复用（如下游开启了压缩，由响应阶段重新压缩）。
+- **强一致性校验与自愈：** 仅当源站返回 `206 Partial Content`、对齐的 `Content-Range`、匹配分片大小的 `Content-Length`、无压缩且带强 `ETag`（非 `W/`）或 `Last-Modified` 时才写入分片缓存。若拼接后续分片发现已缓存分片校验值过期，会剔除旧分片并强制回源重试一次；若传输途中源站未命中且版本切换，则安全中止并联动清理该资源的全部已缓存分片。当 `status_ttl` 未单独写 `206` 时，回退沿用 `200` 的 `status_ttl`，再回退 `default_ttl`。
+- **源站降级与完整 HTTP 语义：** 若源站忽略 `Range` 直接返回 `200 OK`、返回未带强 `ETag`/`Last-Modified` 的 `206`，或空资源返回 `416`（`bytes */0`），会自动平滑降级而不污染分片缓存；原生支持 `HEAD`、`If-None-Match`（`304`）、`If-Range`（匹配发 `206`，不匹配发拼接全量 `200`）与越界 `416`（`bytes */<total_len>`）。
+- **联动清理（`PURGE`）：** 每个已缓存分片会同步登记至磁盘持久化的 `slice=meta` 清单中；精确 URL `PURGE`、前缀 `PURGE /prefix/*`、`Cache-Tag` / `X-Cache-Tag` `PURGE`、`PURGE /*` 与 `cluster_purge` 均可清掉对应全部已缓存分片及清单，包含文件缓存冷重启后未进内存索引的旧分片。
 
 ## 使用说明
 

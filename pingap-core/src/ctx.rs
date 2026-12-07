@@ -25,7 +25,9 @@ use opentelemetry::{
     global::{BoxedSpan, BoxedTracer, ObjectSafeSpan},
     trace::{SpanKind, TraceContextExt, Tracer},
 };
-use pingora::cache::CacheKey;
+use pingora::cache::eviction::EvictionManager;
+use pingora::cache::lock::CacheKeyLock;
+use pingora::cache::{CacheKey, Storage};
 use pingora::http::RequestHeader;
 use pingora::protocols::Digest;
 use pingora::protocols::TimingDigest;
@@ -801,6 +803,10 @@ pub struct RequestState {
     /// Whether the current retry was requested by an [`UpstreamAttemptHook`]
     /// (for example after an API credential rejection).
     pub retrying_credential: bool,
+    /// Whether this context belongs to an internal subrequest (such as a cache
+    /// slice segment fetch) that must not emit duplicate request metrics or
+    /// access logs.
+    pub internal_subrequest: bool,
 }
 
 /// Components of the cache key that stand for something this request
@@ -977,6 +983,39 @@ impl std::ops::BitOrAssign for CacheUseStale {
     }
 }
 
+/// Configuration captured from the `cache` plugin when byte-range slicing
+/// (`slice_size`) is enabled for large responses.
+#[derive(Clone)]
+pub struct CacheSliceConfig {
+    /// Fixed aligned byte-range segment size in bytes (always non-zero).
+    pub slice_size: usize,
+    /// Maximum cached entry size in bytes applied to each slice fetch.
+    pub max_file_size: usize,
+    /// Storage backend holding cached slice entries and persisted slice manifests.
+    pub storage: &'static (dyn Storage + Sync),
+    /// Optional eviction manager shared with the plugin's backend.
+    pub eviction: Option<&'static (dyn EvictionManager + Sync)>,
+    /// Optional cache lock shared across concurrent slice fetches.
+    pub lock: Option<&'static (dyn CacheKeyLock + Send + Sync)>,
+    /// Optional lock retry override configured on the `cache` plugin.
+    pub lock_retries: Option<usize>,
+    /// Optional lock wait timeout override configured on the `cache` plugin.
+    pub lock_timeout: Option<Duration>,
+}
+
+impl std::fmt::Debug for CacheSliceConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CacheSliceConfig")
+            .field("slice_size", &self.slice_size)
+            .field("max_file_size", &self.max_file_size)
+            .field("has_eviction", &self.eviction.is_some())
+            .field("has_lock", &self.lock.is_some())
+            .field("lock_retries", &self.lock_retries)
+            .field("lock_timeout", &self.lock_timeout)
+            .finish()
+    }
+}
+
 /// All cache-related configuration and statistics for a request.
 #[derive(Default)]
 pub struct CacheInfo {
@@ -1028,6 +1067,9 @@ pub struct CacheInfo {
     pub use_stale: Option<CacheUseStale>,
     /// Whether the request has not reached `min_uses` yet, blocking storage.
     pub min_uses_blocked: bool,
+    /// When set, the proxy fetches and stitches fixed-size aligned byte-range
+    /// slices instead of caching a single whole-body entry.
+    pub slice: Option<CacheSliceConfig>,
     /// The number of cache read operations performed.
     pub reading_count: Option<u32>,
     /// The number of cache write operations performed.
@@ -1064,6 +1106,32 @@ fn header_key_slot(header: &RequestHeader, name: &str) -> String {
 }
 
 impl CacheInfo {
+    /// Returns the custom `keys` list with any request-negotiated
+    /// [`CacheKeyVariant`] slices removed, matching the plain identity slot
+    /// (`[]` for each variant) while preserving fixed custom key components.
+    pub fn plain_base_keys(&self) -> Vec<String> {
+        let Some(keys) = self.keys.as_deref() else {
+            return Vec::new();
+        };
+        let Some(variants) =
+            self.key_variants.as_deref().filter(|v| !v.is_empty())
+        else {
+            return keys.to_vec();
+        };
+        let mut base = Vec::with_capacity(keys.len());
+        let mut cursor = 0;
+        for variant in variants {
+            if let Some(fixed) = keys.get(cursor..variant.at) {
+                base.extend_from_slice(fixed);
+            }
+            cursor = variant.at.saturating_add(variant.len).min(keys.len());
+        }
+        if let Some(rest) = keys.get(cursor..) {
+            base.extend_from_slice(rest);
+        }
+        base
+    }
+
     /// The components the key has for the headers it is made of
     /// (`headers` of the cache plugin): one for each name, kept for a
     /// header the request does not have, and none at all for a request
@@ -2864,6 +2932,35 @@ mod tests {
         ctx.push_cache_key_variant(list(&["1"]), Arc::new(many.clone()));
         ctx.push_cache_key_variant(list(&["2"]), Arc::new(many));
         assert_eq!(vec![list(&["1", "2"])], ctx.cache_key_alternatives());
+    }
+
+    #[test]
+    fn test_cache_info_plain_base_keys() {
+        let list = |items: &[&str]| {
+            items
+                .iter()
+                .map(|item| item.to_string())
+                .collect::<Vec<_>>()
+        };
+        let mut ctx = Ctx::default();
+        assert!(ctx.cache.is_none());
+
+        ctx.push_cache_key("fixed".to_string());
+        ctx.push_cache_key_variant(
+            list(&["gzip"]),
+            Arc::new(vec![list(&[]), list(&["gzip"]), list(&["br"])]),
+        );
+        ctx.push_cache_key("lang".to_string());
+        ctx.push_cache_key_variant(
+            list(&["avif"]),
+            Arc::new(vec![list(&[]), list(&["avif"])]),
+        );
+        ctx.push_cache_key("tail".to_string());
+
+        assert_eq!(
+            list(&["fixed", "lang", "tail"]),
+            ctx.cache.as_ref().unwrap().plain_base_keys()
+        );
     }
 
     #[test]

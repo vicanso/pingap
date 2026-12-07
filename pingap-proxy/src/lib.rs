@@ -22,6 +22,7 @@ mod ja4;
 mod proxy_protocol;
 mod server;
 mod server_conf;
+mod slice;
 mod stream;
 #[cfg(feature = "tracing")]
 mod tracing;

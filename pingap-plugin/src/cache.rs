@@ -29,17 +29,18 @@ use pingap_cache::{
 };
 use pingap_config::{PluginCategory, PluginConf};
 use pingap_core::{
-    CacheInfo, CacheQueryRule, CacheUseStale, Ctx, HttpResponse, Plugin,
-    PluginStep, RequestPluginResult, ensure_verified_client_ip, get_cache_key,
-    get_request_host, normalize_path, push_cache_key_host,
+    CacheInfo, CacheQueryRule, CacheSliceConfig, CacheUseStale, Ctx,
+    HttpResponse, Plugin, PluginStep, RequestPluginResult,
+    ensure_verified_client_ip, get_cache_key, get_request_host, normalize_path,
+    push_cache_key_host,
 };
 use pingap_util::{IpRules, parse_duration};
-use pingora::cache::CacheOptionOverrides;
 use pingora::cache::eviction::EvictionManager;
 use pingora::cache::eviction::lru::Manager;
 use pingora::cache::key::CacheHashKey;
 use pingora::cache::lock::{CacheKeyLock, CacheLock};
 use pingora::cache::predictor::{CacheablePredictor, Predictor};
+use pingora::cache::{CacheKey, CacheOptionOverrides};
 use pingora::http::RequestHeader;
 use pingora::proxy::Session;
 use std::borrow::Cow;
@@ -247,6 +248,10 @@ pub struct Cache {
     /// Broadcast successful `PURGE` operations to peer instances when an
     /// event bus (such as etcd) is configured. Defaults to `true`.
     cluster_purge: bool,
+    /// Bypass cache when a request carries a `Range` header.
+    bypass_range: bool,
+    /// Fixed aligned slice size in bytes when byte-range slice caching is enabled.
+    slice_size: Option<usize>,
     // Unique identifier for this cache configuration
     hash_value: String,
 }
@@ -439,6 +444,66 @@ fn format_key_host(header: &RequestHeader) -> Cow<'_, str> {
     Cow::Owned(normalized)
 }
 
+fn parse_slice_and_max_file_size(
+    value: &PluginConf,
+    bypass_range: bool,
+) -> Result<(Option<usize>, usize)> {
+    let slice_size_raw = get_str_conf(value, "slice_size");
+    let slice_size = if !slice_size_raw.is_empty() {
+        let parsed = ByteSize::from_str(&slice_size_raw)
+            .map_err(|e| invalid_cache_conf(format!("slice_size: {e}")))?;
+        let bytes = usize::try_from(parsed.as_u64())
+            .ok()
+            .filter(|&b| b > 0)
+            .ok_or_else(|| {
+                invalid_cache_conf("slice_size must be greater than 0")
+            })?;
+        Some(bytes)
+    } else {
+        None
+    };
+
+    if bypass_range && slice_size.is_some() {
+        return Err(invalid_cache_conf(
+            "bypass_range and slice_size can not both be set",
+        ));
+    }
+
+    let max_file_size_raw = get_str_conf(value, "max_file_size");
+    let max_file_size = if !max_file_size_raw.is_empty() {
+        let parsed = ByteSize::from_str(&max_file_size_raw).map_err(|e| {
+            Error::Invalid {
+                category: PluginCategory::Cache.to_string(),
+                message: e.to_string(),
+            }
+        })?;
+        usize::try_from(parsed.as_u64()).unwrap_or(usize::MAX)
+    } else {
+        let default_mb = ByteSize::mb(1).as_u64() as usize;
+        slice_size.map_or(default_mb, |ss| ss.max(default_mb))
+    };
+
+    if max_file_size > 0
+        && slice_size.is_some_and(|slice| slice > max_file_size)
+    {
+        return Err(invalid_cache_conf(
+            "slice_size can not exceed max_file_size",
+        ));
+    }
+
+    Ok((slice_size, max_file_size))
+}
+
+fn is_multipart_byte_range(req_header: &RequestHeader) -> bool {
+    let Some(range) = req_header.headers.get(http::header::RANGE) else {
+        return false;
+    };
+    let trimmed = range.as_bytes().trim_ascii();
+    trimmed.len() >= 6
+        && trimmed[..6].eq_ignore_ascii_case(b"bytes=")
+        && trimmed[6..].contains(&b',')
+}
+
 fn purge_count_response(count: usize) -> HttpResponse {
     let mut resp = HttpResponse::no_content();
     resp.headers
@@ -523,16 +588,9 @@ impl TryFrom<&PluginConf> for Cache {
         )
         .map_err(invalid_cache_conf)?;
         let min_uses = parse_min_uses(value)?;
-
-        let max_file_size = get_str_conf(value, "max_file_size");
-        let max_file_size = if !max_file_size.is_empty() {
-            ByteSize::from_str(&max_file_size).map_err(|e| Error::Invalid {
-                category: PluginCategory::Cache.to_string(),
-                message: e.to_string(),
-            })?
-        } else {
-            ByteSize::mb(1)
-        };
+        let bypass_range = get_bool_conf(value, "bypass_range");
+        let (slice_size, max_file_size) =
+            parse_slice_and_max_file_size(value, bypass_range)?;
         let namespace = get_str_conf(value, "namespace");
         let namespace = if namespace.is_empty() {
             None
@@ -719,7 +777,7 @@ impl TryFrom<&PluginConf> for Cache {
             use_stale,
             min_uses,
             min_uses_tracker: min_uses.map(|_| MinUsesTracker::default()),
-            max_file_size: max_file_size.as_u64() as usize,
+            max_file_size,
             namespace,
             headers,
             vary_headers,
@@ -740,6 +798,8 @@ impl TryFrom<&PluginConf> for Cache {
             } else {
                 true
             },
+            bypass_range,
+            slice_size,
         };
         Ok(params)
     }
@@ -840,6 +900,32 @@ impl Cache {
         Ok(purge_count_response(count))
     }
 
+    async fn purge_exact_slices(
+        &self,
+        ctx: &Ctx,
+        req_header: &RequestHeader,
+        purged_entries: &mut Vec<CachePurgeEntry>,
+    ) -> pingora::Result<()> {
+        let base_get_key = get_cache_key(ctx, Method::GET.as_ref(), req_header);
+        let ns = base_get_key.user_tag();
+        let base_primary = base_get_key.primary_key_str().unwrap_or_default();
+        let base_rest = base_primary.strip_prefix(ns).unwrap_or(base_primary);
+        let slice_purged = self
+            .http_cache
+            .purge_slices_for_base(ns, base_primary, |slot| {
+                CacheKey::new(format!("{ns}{slot}:{base_rest}"), ns).combined()
+            })
+            .await?;
+        if self.cluster_purge {
+            for entry in slice_purged {
+                if !purged_entries.contains(&entry) {
+                    purged_entries.push(entry);
+                }
+            }
+        }
+        Ok(())
+    }
+
     async fn handle_exact_purge(
         &self,
         session: &Session,
@@ -872,6 +958,12 @@ impl Cache {
                     });
                 }
             }
+            self.purge_exact_slices(
+                ctx,
+                session.req_header(),
+                &mut purged_entries,
+            )
+            .await?;
         }
         if self.cluster_purge && !purged_entries.is_empty() {
             broadcast_purge(CachePurgeEvent::entries(
@@ -1082,6 +1174,18 @@ impl Plugin for Cache {
             return Ok(RequestPluginResult::Skipped);
         }
 
+        // Bypass range requests when `bypass_range` is enabled, or when
+        // `slice_size` receives a multi-part range (which stitches multiple
+        // discontiguous ranges rather than a single contiguous stream).
+        if !is_purge
+            && ((self.bypass_range
+                && req_header.headers.contains_key(http::header::RANGE))
+                || (self.slice_size.is_some()
+                    && is_multipart_byte_range(req_header)))
+        {
+            return Ok(RequestPluginResult::Skipped);
+        }
+
         {
             // The rule the key takes its query by, in place of the query
             // as it came; a purge names the url the same way. The proxy
@@ -1114,8 +1218,33 @@ impl Plugin for Cache {
         let revalidate =
             self.respect_client_no_cache && wants_fresh(session.req_header());
         let req_header = session.req_header();
+        let has_range = req_header.headers.contains_key(http::header::RANGE);
         if let Some(cache_info) = &mut ctx.cache {
             self.apply_cache_info_options(req_header, cache_info, revalidate);
+            if let Some(slice_size) = self.slice_size {
+                cache_info.slice = Some(CacheSliceConfig {
+                    slice_size,
+                    max_file_size: self.max_file_size,
+                    storage: self.http_cache,
+                    eviction: self.eviction,
+                    lock: self.lock,
+                    lock_retries: self.lock_retries,
+                    lock_timeout: self.lock_timeout,
+                });
+            }
+        }
+
+        if self.slice_size.is_some() {
+            if has_range {
+                ctx.keep_response_body_plain(None);
+            }
+            if let Some(stats) = self.http_cache.stats()
+                && let Some(cache_info) = ctx.cache.as_mut()
+            {
+                cache_info.reading_count = Some(stats.reading);
+                cache_info.writing_count = Some(stats.writing);
+            }
+            return Ok(RequestPluginResult::Continue);
         }
 
         // Enable caching for this session with configured components
@@ -2708,5 +2837,204 @@ lock = "{lock_secs}s"
 
         // Restore default memory backend so sibling tests see an active store.
         let _ = Cache::try_from(&toml::from_str::<PluginConf>("").unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_bypass_range_and_slice_size_options_and_purge() {
+        use pingap_cache::{
+            CachePurgeAction, CachePurgeBroadcaster, CachePurgeEvent,
+            SLICE_META_SLOT, format_slice_slot, set_purge_broadcaster,
+        };
+        use pingora::cache::{CacheKey, CacheMeta, Storage};
+        use std::time::SystemTime;
+
+        let _mem_guard = MEMORY_BACKEND_TEST_LOCK.read().await;
+        let parse = |conf: &str| {
+            Cache::try_from(&toml::from_str::<PluginConf>(conf).unwrap())
+        };
+
+        // 1. Validation rules.
+        assert_eq!(false, parse("").unwrap().bypass_range);
+        assert_eq!(None, parse("").unwrap().slice_size);
+        for (conf, substr) in [
+            ("slice_size = \"0\"", "greater than 0"),
+            ("slice_size = \"oops\"", "slice_size:"),
+            (
+                "bypass_range = true\nslice_size = \"64kb\"",
+                "can not both be set",
+            ),
+            (
+                "slice_size = \"2mb\"\nmax_file_size = \"1mb\"",
+                "can not exceed max_file_size",
+            ),
+        ] {
+            let err = parse(conf).err().unwrap().to_string();
+            assert!(err.contains(substr), "conf={conf} err={err}");
+        }
+
+        // Unset max_file_size defaults up to slice_size (including 1mib > 1mb).
+        let mib = parse("slice_size = \"1mib\"").unwrap();
+        assert_eq!(Some(1024 * 1024), mib.slice_size);
+        assert_eq!(1024 * 1024, mib.max_file_size);
+        let unlimited =
+            parse("slice_size = \"2mb\"\nmax_file_size = \"0b\"").unwrap();
+        assert_eq!(Some(2 * 1000 * 1000), unlimited.slice_size);
+        assert_eq!(0, unlimited.max_file_size);
+
+        // 2. bypass_range skips Range GET/HEAD while caching plain GET and allowing PURGE.
+        let bypass =
+            parse("bypass_range = true\npurge_ip_list = [\"127.0.0.1\"]")
+                .unwrap();
+        let run_req = async |plugin: &Cache, raw: &str| {
+            let mock_io = Builder::new().read(raw.as_bytes()).build();
+            let mut session = Session::new_h1(Box::new(mock_io));
+            session.read_request().await.unwrap();
+            let mut ctx = Ctx::default();
+            let res = plugin
+                .handle_request(PluginStep::Request, &mut session, &mut ctx)
+                .await
+                .unwrap();
+            (res, session.cache.enabled(), ctx)
+        };
+        let (res, enabled, _) = run_req(
+            &bypass,
+            "GET /f HTTP/1.1\r\nHost: a.com\r\nRange: bytes=0-9\r\n\r\n",
+        )
+        .await;
+        assert!(matches!(res, RequestPluginResult::Skipped));
+        assert!(!enabled);
+        let (res, enabled, _) =
+            run_req(&bypass, "GET /f HTTP/1.1\r\nHost: a.com\r\n\r\n").await;
+        assert!(matches!(res, RequestPluginResult::Continue));
+        assert!(enabled);
+        let (res, _, _) = run_req(
+            &bypass,
+            "PURGE /f HTTP/1.1\r\nHost: a.com\r\nRange: bytes=0-9\r\n\r\n",
+        )
+        .await;
+        assert!(matches!(res, RequestPluginResult::Respond(_)));
+
+        // 3. slice_size enables CacheSliceConfig (leaving Pingora cache off on main session)
+        // and passes multi-part ranges straight through.
+        let sliced =
+            parse("slice_size = \"64kb\"\nnamespace = \"s-ns\"\npurge_ip_list = [\"127.0.0.1\"]")
+                .unwrap();
+        let (res, enabled, _) = run_req(
+            &sliced,
+            "GET /big HTTP/1.1\r\nHost: a.com\r\nRange: bytes=0-10,20-30\r\n\r\n",
+        )
+        .await;
+        assert!(matches!(res, RequestPluginResult::Skipped));
+        assert!(!enabled);
+
+        let (res, enabled, ctx) = run_req(
+            &sliced,
+            "GET /big HTTP/1.1\r\nHost: a.com\r\nRange: bytes=0-10\r\n\r\n",
+        )
+        .await;
+        assert!(matches!(res, RequestPluginResult::Continue));
+        assert!(!enabled);
+        assert_eq!(
+            Some(64_000),
+            ctx.cache
+                .as_ref()
+                .and_then(|c| c.slice.as_ref())
+                .map(|s| s.slice_size)
+        );
+        assert!(ctx.response_body_stays_plain(|_| false));
+
+        // 4. Linked exact PURGE clears sibling slices + manifest and broadcasts cluster_purge.
+        let _lock = BROADCASTER_TEST_LOCK.lock().await;
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                set_purge_broadcaster(None);
+            }
+        }
+        let _reset = Reset;
+        struct Recorder(std::sync::Mutex<Vec<CachePurgeEvent>>);
+        impl CachePurgeBroadcaster for Recorder {
+            fn broadcast(&self, event: CachePurgeEvent) {
+                if let Ok(mut guard) = self.0.lock() {
+                    guard.push(event);
+                }
+            }
+        }
+        let dir = tempfile::TempDir::new().unwrap();
+        let file_sliced = parse(&format!(
+            "directory = \"{}\"\nnamespace = \"s-ns\"\nslice_size = \"100b\"\npurge_ip_list = [\"127.0.0.1\"]",
+            dir.path().to_string_lossy()
+        ))
+        .unwrap();
+        let recorder = Arc::new(Recorder(std::sync::Mutex::new(Vec::new())));
+        set_purge_broadcaster(Some(recorder.clone()));
+
+        let span = pingora::cache::trace::Span::inactive().handle();
+        let now = SystemTime::now();
+        let seed = async |slot: &str, idx: u32| {
+            let primary = format!("s-ns{slot}:GET:a.com/big.bin");
+            let key = CacheKey::new(&*primary, "s-ns");
+            let meta = CacheMeta::new(
+                now + Duration::from_secs(60),
+                now,
+                0,
+                0,
+                pingora::http::ResponseHeader::build(206, None).unwrap(),
+            );
+            let mut miss = file_sliced
+                .http_cache
+                .get_miss_handler(&key, &meta, &span)
+                .await
+                .unwrap();
+            miss.write_body(Bytes::from_static(b"slice"), true)
+                .await
+                .unwrap();
+            miss.finish().await.unwrap();
+            let manifest_primary =
+                format!("s-ns{SLICE_META_SLOT}:GET:a.com/big.bin");
+            let manifest_key =
+                CacheKey::new(&*manifest_primary, "s-ns").combined();
+            file_sliced
+                .http_cache
+                .record_slice_cached(
+                    &manifest_key,
+                    "s-ns",
+                    &manifest_primary,
+                    100,
+                    idx,
+                )
+                .await
+                .unwrap();
+            key
+        };
+        let k0 = seed(&format_slice_slot(0, 99), 0).await;
+        let k1 = seed(&format_slice_slot(100, 199), 1).await;
+        let resp =
+            purge_with_headers(&file_sliced, "/big.bin", "Host: a.com\r\n")
+                .await;
+        assert_eq!(StatusCode::NO_CONTENT, resp.status);
+        assert!(
+            file_sliced
+                .http_cache
+                .lookup(&k0, &span)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            file_sliced
+                .http_cache
+                .lookup(&k1, &span)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let events = recorder.0.lock().unwrap();
+        assert_eq!(1, events.len());
+        assert!(matches!(
+            &events[0].action,
+            CachePurgeAction::Entries { entries } if entries.len() >= 5
+        ));
     }
 }

@@ -60,7 +60,10 @@ What is on `main` and in no release yet.
     [pingap-upstream](../pingap-upstream/README.md).
   - The [`cache`](../pingap-plugin/docs/cache.md) plugin adds `use_stale`,
     `stale_if_error`, `stale_while_revalidate`, `lock_age`, `lock_timeout`,
-    and `min_uses` (`1..=1000` requests before storing a URI). `PURGE` now
+    `min_uses` (`1..=1000` requests before storing a URI), `bypass_range`, and
+    `slice_size` (`Cache Slice` byte-range segmented caching with cross-slice
+    strong `ETag` / `Last-Modified` validation, sequential streaming stitch,
+    and linked `PURGE` including cold-disk manifests). `PURGE` now
     also supports path prefixes (`PURGE /prefix/*`) and response tag headers
     (`Cache-Tag` / `X-Cache-Tag`), returning `204` with `x-purged-count`.
     With `etcd://` storage, `cluster_purge` defaults to `true` and
@@ -270,8 +273,14 @@ What is on `main` and in no release yet.
   `CtxLogField` adds `ProxyProtocol*` and `LlmPromptTokens` /
   `LlmCompletionTokens` / `LlmTotalTokens`,
   `LlmTokenUsage`, `UpstreamAttemptAction`, and `UpstreamAttemptHook` are
-  added, and `ExactRate` adds `current_rate` and `add_tokens`.
+  added, `ExactRate` adds `current_rate` and `add_tokens`, and `RequestState` /
+  `CacheInfo` add `internal_subrequest`, `CacheSliceConfig`, `slice`, and
+  `plain_base_keys` for segmented range caching.
   (`PluginCategory` in `pingap-config` adds `TokenQuota` and `CredentialPool`.)
+- **pingap-cache**: adds `SLICE_META_SLOT`, `format_slice_slot`,
+  `is_slice_of_base`, `HttpCache::record_slice_cached`, and
+  `HttpCache::purge_slices_for_base` for linked slice invalidation across
+  in-memory and cold-disk caches.
 - **pingap-location**: `LocationHostIndex::candidate_indices` now returns
   `CandidateIndices<'_>` (`Deref<Target = [usize]>` and `IntoIterator`)
   instead of `Vec<usize>`, returning borrowed pre-merged slices on single-bucket

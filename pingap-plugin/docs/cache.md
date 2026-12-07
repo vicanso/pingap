@@ -17,7 +17,7 @@ IP-restricted `PURGE` method.
 | `headers` | string[] | — | Request headers appended to the cache key (variant caching). Each header has its place in the key, kept when the request does not carry it; a `:` inside a value is written `%3A` so that it cannot be taken for the border between two of them. The values are read when the key is made, once every request plugin has run, see [Headers in the key](#headers-in-the-key). |
 | `vary_headers` | string[] | — | Allow list for the origin's `Vary` response header: only these request headers may create cache variants. Unset honours every header the origin names. |
 | `max_ttl` | duration | — | Upper bound on entry lifetime, capping upstream `Cache-Control`. |
-| `max_file_size` | bytesize | `1mb` | Responses larger than this are not cached. |
+| `max_file_size` | bytesize | `1mb` | Responses larger than this are not cached. When `slice_size` is set and `max_file_size` is omitted, per-slice max size defaults to `max(1mb, slice_size)`; an explicit value must be `>= slice_size`. |
 | `lock` | duration | `1s` | Cache-lock window against stampedes. Any non-zero duration works; `0s` disables locking. |
 | `lock_age` | duration | `lock` | Maximum lifetime of a cache lock before another request can take over (`> 0s`). Overrides `lock` as the lock window when set (`lock = "0s"` disables locking). |
 | `lock_timeout` | duration | — | Maximum time a waiting request waits on an active cache lock (`> 0s`) before giving up. |
@@ -39,6 +39,8 @@ IP-restricted `PURGE` method.
 | `stale_while_revalidate` | duration | — | Plugin-level stale-while-revalidate window allowing stale cached content to be served while a background request refreshes it (requires non-zero `lock`). |
 | `use_stale` | string[] | — | Conditions under which stale cached responses may be served: `error`, `timeout`, `updating`, `http_403`, `http_404`, `http_429`, `http_500`, `http_502`, `http_503`, `http_504` (bare status codes such as `502` are also accepted). |
 | `min_uses` | int | — | Minimum number of requests (`1` to `1000`) for a URI before its response is stored in cache, protecting against one-hit entries filling the cache. |
+| `bypass_range` | bool | `false` | When `true`, non-`PURGE` requests carrying a `Range` header bypass cache lookup and storage completely. Mutually exclusive with `slice_size`. |
+| `slice_size` | bytesize | — | Enables `Cache Slice` segmented byte-range caching (`> 0`): splits full and single-range `GET`/`HEAD` requests into aligned `Range: bytes=start-end` subrequests cached independently and stitched sequentially. Mutually exclusive with `bypass_range`. |
 
 ### Backend selection
 
@@ -317,6 +319,26 @@ So a `PURGE` sent through a load balancer or CDN needs that proxy listed in
   freshness only, not the `stale-if-error` window.
 - Cache read/write counts are recorded into the request context and are available
   in access logs as `{:cache_lookup_time}` / `{:cache_lock_time}`.
+
+## Range requests and Cache Slice
+
+Large immutable objects can be handled with either `bypass_range` or `slice_size` (they are mutually exclusive):
+
+```toml
+[plugins.sliceCache]
+category = "cache"
+directory = "/opt/pingap/cache"
+slice_size = "1mb"
+max_file_size = "4mb"
+default_ttl = "10m"
+```
+
+- **`bypass_range = true`:** Any non-`PURGE` request carrying a `Range` header skips the cache completely (neither hitting full-object entries nor triggering subrequests or partial caching).
+- **`slice_size` (`> 0`):** Full (`200`) and single-range (`Range: bytes=...`) `GET`/`HEAD` requests are served sequentially over aligned fixed-size `Range: bytes=start-end` internal subrequests (`slice=start-end` key slots). Multi-part byte ranges (`bytes=a-b, c-d`) bypass the cache.
+- **Uncompressed identity slices:** Subrequests strip `Accept-Encoding` upstream and omit compression key variants so byte offsets align cleanly regardless of the client's encoding headers (only gzip/brotli compression plugins in downstream mode re-compress stitched output when enabled).
+- **Strong cross-slice validation & self-healing:** Only `206 Partial Content` slices with an exact aligned `Content-Range`, matching `Content-Length`, identity encoding, and a strong `ETag` (non-`W/`) or `Last-Modified` are cached under slice slots. If a cached sibling slice holds a stale validator, Pingap evicts and re-fetches that slice once; if an uncached origin rotates mid-transfer, Pingap aborts cleanly and purges all slices for the resource. When `status_ttl` omits `206`, `Cache Slice` falls back to `200`'s `status_ttl` override before `default_ttl`.
+- **Origin fallbacks & HTTP semantics:** Origins that ignore `Range` (`200 OK`), return `206` without a strong `ETag` / `Last-Modified`, or report `416` (`bytes */0`) on zero-length bodies fall back cleanly without corrupting slice slots. `HEAD`, `If-None-Match` (`304`), `If-Range` (strong match -> `206`, mismatch -> full stitched `200`), and unsatisfiable `416` (`bytes */<total_len>`) are answered directly from slices.
+- **Linked `PURGE`:** Each cached slice records its index in a compact per-object `slice=meta` manifest on disk. Exact `PURGE`, prefix `PURGE /prefix/*`, `Cache-Tag` / `X-Cache-Tag` `PURGE`, `PURGE /*`, and `cluster_purge` remove all slices and their manifest together, including after a cold restart on file caches.
 
 ## Usage notes
 

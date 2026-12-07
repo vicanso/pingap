@@ -886,7 +886,7 @@ fn stale_error_for_non_5xx(
 
 /// Whether an origin response's `Vary` names `*`, checked without building
 /// the lowercased name list.
-fn has_vary_star(headers: &http::HeaderMap) -> bool {
+pub(crate) fn has_vary_star(headers: &http::HeaderMap) -> bool {
     headers
         .get_all(http::header::VARY)
         .iter()
@@ -2556,6 +2556,11 @@ impl ProxyHttp for Server {
         debug!(target: LOG_TARGET, "--> early request filter");
         defer!(debug!(target: LOG_TARGET, "<-- early request filter"););
 
+        if let Some(spec) = crate::slice::slice_spec(session).cloned() {
+            crate::slice::init_subrequest_context(&spec, session, ctx);
+            return Ok(());
+        }
+
         let runtime = self.runtime.load();
         self.initialize_context_with(&runtime, session, ctx);
         // Counted before anything can refuse the request, so the totals
@@ -2625,6 +2630,15 @@ impl ProxyHttp for Server {
 
         Ok(())
     }
+
+    fn allow_spawning_subrequest(
+        &self,
+        session: &Session,
+        _ctx: &Self::CTX,
+    ) -> bool {
+        session.subrequest_ctx.is_none()
+    }
+
     /// Main request processing filter.
     /// Handles:
     /// - Admin interface requests
@@ -2642,6 +2656,9 @@ impl ProxyHttp for Server {
     {
         debug!(target: LOG_TARGET, "--> request filter");
         defer!(debug!(target: LOG_TARGET, "<-- request filter"););
+        if ctx.state.internal_subrequest {
+            return Ok(false);
+        }
         // pingora cannot stop after early_request_filter, so a plugin that
         // answered at the EarlyRequest step arrives here with its response
         // already on the wire. Nothing else writes one before this point,
@@ -2681,11 +2698,21 @@ impl ProxyHttp for Server {
     {
         debug!(target: LOG_TARGET, "--> proxy upstream filter");
         defer!(debug!(target: LOG_TARGET, "<-- proxy upstream filter"););
+        if ctx.state.internal_subrequest {
+            ctx.state.proxying = true;
+            return Ok(true);
+        }
         let done = self
             .handle_request_plugin(PluginStep::ProxyUpstream, session, ctx)
             .await?;
 
         if done {
+            return Ok(false);
+        }
+        if ctx.cache.as_ref().is_some_and(|c| c.slice.is_some())
+            && crate::slice::serve_cache_slices(self, session, ctx).await?
+                == crate::slice::SliceAction::Handled
+        {
             return Ok(false);
         }
         // The last of the filters: see `RequestState::proxying`.
@@ -3052,6 +3079,12 @@ impl ProxyHttp for Server {
                 "the query of the request can not be sent to the upstream",
             ));
         }
+        if let Some(spec) = crate::slice::slice_spec(session) {
+            crate::slice::apply_upstream_request_headers(
+                spec,
+                upstream_response,
+            );
+        }
         if let Some(hooks) = ctx
             .features
             .as_mut()
@@ -3145,11 +3178,12 @@ impl ProxyHttp for Server {
         if let Some(cache) = ctx.cache.as_mut() {
             cache.settle_key_query(session.req_header());
         }
-        let key = get_cache_key(
-            ctx,
-            session.req_header().method.as_ref(),
-            session.req_header(),
-        );
+        let method = if crate::slice::is_slice_subrequest(session) {
+            "GET"
+        } else {
+            session.req_header().method.as_ref()
+        };
+        let key = get_cache_key(ctx, method, session.req_header());
         debug!(
             target: LOG_TARGET,
             primary = key.primary_key_str(),
@@ -3208,6 +3242,12 @@ impl ProxyHttp for Server {
     ) -> pingora::Result<RespCacheable> {
         debug!(target: LOG_TARGET, "--> response cache filter");
         defer!(debug!(target: LOG_TARGET, "<-- response cache filter"););
+
+        if let Some(spec) = crate::slice::slice_spec(session) {
+            return crate::slice::evaluate_slice_response_cacheability(
+                spec, session, resp, ctx,
+            );
+        }
 
         if ctx.cache.as_ref().is_some_and(|c| c.min_uses_blocked) {
             return Ok(RespCacheable::Uncacheable(NoCacheReason::Deferred));
@@ -3368,6 +3408,10 @@ impl ProxyHttp for Server {
         debug!(target: LOG_TARGET, "--> response filter");
         defer!(debug!(target: LOG_TARGET, "<-- response filter"););
         if is_interim_response(upstream_response.status) {
+            return Ok(());
+        }
+        if let Some(spec) = crate::slice::slice_spec(session) {
+            spec.record_header_snapshot(upstream_response, session);
             return Ok(());
         }
         if session.cache.enabled() {
@@ -3572,6 +3616,24 @@ impl ProxyHttp for Server {
         Ok(None)
     }
 
+    fn range_header_filter(
+        &self,
+        session: &mut Session,
+        resp: &mut ResponseHeader,
+        _ctx: &mut Self::CTX,
+    ) -> pingora::proxy::RangeType {
+        if let Some(spec) = crate::slice::slice_spec(session).cloned() {
+            return crate::slice::slice_range_header_filter(
+                &spec, session, resp,
+            );
+        }
+        pingora::proxy::range_header_filter(
+            session.req_header(),
+            resp,
+            Some(200),
+        )
+    }
+
     /// Final filter for response body before sending to client.
     /// Handles response body modifications and compression.
     fn response_body_filter(
@@ -3586,6 +3648,9 @@ impl ProxyHttp for Server {
     {
         debug!(target: LOG_TARGET, "--> response body filter");
         defer!(debug!(target: LOG_TARGET, "<-- response body filter"););
+        if ctx.state.internal_subrequest {
+            return Ok(None);
+        }
         // The plugins are told where the body ends also where pingora
         // does not say: a plugin that holds the body until then
         // (`sub_filter`) would not let go of it.
@@ -3899,6 +3964,11 @@ impl ProxyHttp for Server {
     {
         debug!(target: LOG_TARGET, "--> logging");
         defer!(debug!(target: LOG_TARGET, "<-- logging"););
+        if let Some(spec) = crate::slice::slice_spec(session).cloned() {
+            crate::slice::finish_subrequest_logging(&spec, session, e, ctx)
+                .await;
+            return;
+        }
         let request_elapsed = ctx.timing.created_at.elapsed();
         ctx.timing.completed_elapsed = Some(request_elapsed);
         end_request();

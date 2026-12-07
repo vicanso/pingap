@@ -1438,6 +1438,13 @@ export default {
     cacheQueryAllowPlaceholder: "Input a query parameter, e.g. page",
     cacheQueryTips:
       "Which query parameters are a part of the cache key: all but the ignored ones, or only the allowed ones (set one of the two). The parameters that are kept are put in order by name, and the upstream is asked with the same query.",
+    cacheSliceSize: "Slice Size",
+    cacheSliceSizePlaceholder: "Input the slice size, e.g. 1MB",
+    cacheSliceSizeTips:
+      "Split full and single-range GET/HEAD requests into aligned byte-range subrequests cached independently. Cannot be enabled together with bypass_range.",
+    cacheBypassRange: "Bypass Range",
+    cacheBypassRangeTips:
+      "Skip cache lookup and storage for non-PURGE requests that carry a Range header. Cannot be enabled together with slice_size.",
     requestIdAlgo: "Algorithm",
     requestIdAlgoPlaceholder: "Select the algorithm of request id",
     requestIdLength: "Size",
