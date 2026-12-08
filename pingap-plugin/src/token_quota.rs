@@ -343,6 +343,16 @@ fn scanner_kind_for(resp: &ResponseHeader) -> Option<ScannerKind> {
     if !resp.status.is_success() {
         return None;
     }
+    if let Some(enc) = resp
+        .headers
+        .get(http::header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        && !enc.eq_ignore_ascii_case("identity")
+    {
+        return None;
+    }
     let ct = resp.headers.get(CONTENT_TYPE)?.to_str().ok()?;
     let mime = ct
         .split(';')
@@ -1247,5 +1257,559 @@ interval = "1s"
 sync_interval = "1s""#,
             ))
         );
+    }
+
+    async fn run_sse_exchange(
+        plugin: &TokenQuota,
+        key_header: &str,
+        chunks: &[&[u8]],
+    ) -> (
+        RequestPluginResult,
+        Option<ResponseHeader>,
+        Option<LlmTokenUsage>,
+    ) {
+        let mut session = new_session_with_header(key_header).await;
+        let mut ctx = Ctx::default();
+        let req_res = plugin
+            .handle_request(plugin.step(), &mut session, &mut ctx)
+            .await
+            .unwrap();
+        if req_res != RequestPluginResult::Continue {
+            return (req_res, None, None);
+        }
+        let mut resp = ResponseHeader::build(200, None).unwrap();
+        resp.insert_header("content-type", "text/event-stream; charset=utf-8")
+            .unwrap();
+        plugin
+            .handle_response(&mut session, &mut ctx, &mut resp)
+            .await
+            .unwrap();
+        for (i, chunk) in chunks.iter().enumerate() {
+            let mut opt = Some(Bytes::copy_from_slice(chunk));
+            let res = plugin
+                .handle_response_body(
+                    &mut session,
+                    &mut ctx,
+                    &mut opt,
+                    i + 1 == chunks.len(),
+                )
+                .unwrap();
+            assert_eq!(ResponseBodyPluginResult::Unchanged, res);
+            assert_eq!(*chunk, opt.as_deref().unwrap());
+        }
+        let usage = ctx.features.as_ref().and_then(|f| f.llm_usage);
+        (req_res, Some(resp), usage)
+    }
+
+    #[tokio::test]
+    async fn test_non_2xx_and_gzip_responses_are_not_scanned_or_debited() {
+        let plugin = TokenQuota::new(&parse_conf(
+            r#"category = "token_quota"
+tag = "header"
+key = "x-tenant"
+max = 100
+interval = "1m""#,
+        ))
+        .unwrap();
+
+        // 1. Non-2xx (`400`, `429`, `500`) application/json responses with usage JSON
+        //    debit 0 tokens and leave `llm_usage == None`.
+        for status in [400_u16, 429, 500] {
+            let mut session =
+                new_session_with_header("x-tenant: err-tenant").await;
+            let mut ctx = Ctx::default();
+            assert_eq!(
+                RequestPluginResult::Continue,
+                plugin
+                    .handle_request(PluginStep::Request, &mut session, &mut ctx)
+                    .await
+                    .unwrap()
+            );
+            let mut resp = ResponseHeader::build(status, None).unwrap();
+            resp.insert_header("content-type", "application/json")
+                .unwrap();
+            plugin
+                .handle_response(&mut session, &mut ctx, &mut resp)
+                .await
+                .unwrap();
+            assert!(
+                ctx.get_plugin_value::<TokenQuotaState>(&plugin.state_key)
+                    .unwrap()
+                    .scanner
+                    .is_none()
+            );
+            let mut body = Some(Bytes::from_static(
+                br#"{"error":"bad","usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}"#,
+            ));
+            plugin
+                .handle_response_body(&mut session, &mut ctx, &mut body, true)
+                .unwrap();
+            assert!(ctx.features.as_ref().and_then(|f| f.llm_usage).is_none());
+            drop(ctx);
+            assert_eq!((0.0, 0), plugin.rate.current_rate("err-tenant"));
+        }
+
+        // 2. `200 OK` carrying `Content-Encoding: gzip` leaves `scanner == None`
+        //    and debits 0 tokens without buffering compressed bytes.
+        for content_type in ["application/json", "text/event-stream"] {
+            let mut session =
+                new_session_with_header("x-tenant: gzip-tenant").await;
+            let mut ctx = Ctx::default();
+            assert_eq!(
+                RequestPluginResult::Continue,
+                plugin
+                    .handle_request(PluginStep::Request, &mut session, &mut ctx)
+                    .await
+                    .unwrap()
+            );
+            let mut resp = ResponseHeader::build(200, None).unwrap();
+            resp.insert_header("content-type", content_type).unwrap();
+            resp.insert_header("content-encoding", "gzip").unwrap();
+            plugin
+                .handle_response(&mut session, &mut ctx, &mut resp)
+                .await
+                .unwrap();
+            assert!(
+                ctx.get_plugin_value::<TokenQuotaState>(&plugin.state_key)
+                    .unwrap()
+                    .scanner
+                    .is_none(),
+                "{content_type}"
+            );
+            let mut body = Some(Bytes::from_static(
+                b"\x1f\x8b\x08\x00{\"usage\":{\"prompt_tokens\":30,\"completion_tokens\":20,\"total_tokens\":50}}",
+            ));
+            plugin
+                .handle_response_body(&mut session, &mut ctx, &mut body, true)
+                .unwrap();
+            assert!(ctx.features.as_ref().and_then(|f| f.llm_usage).is_none());
+            drop(ctx);
+            assert_eq!((0.0, 0), plugin.rate.current_rate("gzip-tenant"));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_anthropic_and_gemini_sse_chunk_splits_and_eof_without_newline()
+     {
+        let plugin = TokenQuota::new(&parse_conf(
+            r#"category = "token_quota"
+tag = "header"
+key = "x-tenant"
+max = 1000
+interval = "1m""#,
+        ))
+        .unwrap();
+
+        // Anthropic SSE split mid-`data:`, mid-`"usage"`, across `\r\n`, and EOF without trailing `\n`.
+        let (req_res, _, anth_usage) = run_sse_exchange(
+            &plugin,
+            "x-tenant: anth-sse",
+            &[
+                b"event: message_start\r",
+                b"\nda",
+                b"ta: {\"type\":\"message_start\",\"message\":{\"us",
+                b"age\":{\"input_tokens\":30,\"output_tokens\":2}}}\r\n\r\n",
+                b"da",
+                b"ta: {\"type\":\"message_delta\",\"us",
+                b"age\":{\"output_tokens\":55}}",
+            ],
+        )
+        .await;
+        assert_eq!(RequestPluginResult::Continue, req_res);
+        assert_eq!(
+            Some(LlmTokenUsage {
+                prompt_tokens: Some(30),
+                completion_tokens: Some(55),
+                total_tokens: Some(85),
+            }),
+            anth_usage
+        );
+        assert_eq!(85.0, plugin.rate.current_rate("anth-sse").0);
+
+        // Google Gemini SSE (`usageMetadata` across multiple events) with splits & no trailing `\n`.
+        let (req_res, _, gemini_usage) = run_sse_exchange(
+            &plugin,
+            "x-tenant: gemini-sse",
+            &[
+                b"da",
+                b"ta: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"he\"}]}}],\"us",
+                b"ageMetadata\":{\"promptTokenCount\":14,\"candidatesTokenCount\":3,\"totalTokenCount\":17}}\r",
+                b"\n\r\nda",
+                b"ta: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"llo\"}]}}],\"us",
+                b"ageMetadata\":{\"promptTokenCount\":14,\"candidatesTokenCount\":9,\"totalTokenCount\":23}}",
+            ],
+        )
+        .await;
+        assert_eq!(RequestPluginResult::Continue, req_res);
+        assert_eq!(
+            Some(LlmTokenUsage {
+                prompt_tokens: Some(14),
+                completion_tokens: Some(9),
+                total_tokens: Some(23),
+            }),
+            gemini_usage
+        );
+        assert_eq!(23.0, plugin.rate.current_rate("gemini-sse").0);
+    }
+
+    #[tokio::test]
+    async fn test_anthropic_sse_abort_drop_debits_once_and_complete_never_doubles()
+     {
+        let plugin = TokenQuota::new(&parse_conf(
+            r#"category = "token_quota"
+tag = "header"
+key = "x-tenant"
+max = 1000
+interval = "1m""#,
+        ))
+        .unwrap();
+
+        // 1. Aborted partial Anthropic SSE (`end_of_stream = false`, then Drop) debits partial total once.
+        let mut session_abort =
+            new_session_with_header("x-tenant: anth-abort").await;
+        {
+            let mut ctx = Ctx::default();
+            plugin
+                .handle_request(
+                    PluginStep::Request,
+                    &mut session_abort,
+                    &mut ctx,
+                )
+                .await
+                .unwrap();
+            let mut resp = ResponseHeader::build(200, None).unwrap();
+            resp.insert_header("content-type", "text/event-stream")
+                .unwrap();
+            plugin
+                .handle_response(&mut session_abort, &mut ctx, &mut resp)
+                .await
+                .unwrap();
+
+            let mut c1 = Some(Bytes::from_static(
+                b"data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":25,\"output_tokens\":1}}}\n\n",
+            ));
+            plugin
+                .handle_response_body(
+                    &mut session_abort,
+                    &mut ctx,
+                    &mut c1,
+                    false,
+                )
+                .unwrap();
+            let mut c2 = Some(Bytes::from_static(
+                b"data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":15}}\n\n",
+            ));
+            plugin
+                .handle_response_body(
+                    &mut session_abort,
+                    &mut ctx,
+                    &mut c2,
+                    false,
+                )
+                .unwrap();
+            assert_eq!(
+                Some(LlmTokenUsage {
+                    prompt_tokens: Some(25),
+                    completion_tokens: Some(15),
+                    total_tokens: Some(40),
+                }),
+                ctx.features.as_ref().and_then(|f| f.llm_usage)
+            );
+            assert_eq!(0.0, plugin.rate.current_rate("anth-abort").0);
+        }
+        assert_eq!(40.0, plugin.rate.current_rate("anth-abort").0);
+
+        // 2. Completed SSE (`end_of_stream = true` followed by `drop(ctx)`) debits exactly once.
+        let mut session_done =
+            new_session_with_header("x-tenant: anth-done").await;
+        let mut ctx_done = Ctx::default();
+        plugin
+            .handle_request(
+                PluginStep::Request,
+                &mut session_done,
+                &mut ctx_done,
+            )
+            .await
+            .unwrap();
+        let mut resp_done = ResponseHeader::build(200, None).unwrap();
+        resp_done
+            .insert_header("content-type", "text/event-stream")
+            .unwrap();
+        plugin
+            .handle_response(&mut session_done, &mut ctx_done, &mut resp_done)
+            .await
+            .unwrap();
+
+        let chunks: &[(&[u8], bool)] = &[
+            (
+                b"data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":20,\"output_tokens\":1}}}\n\n",
+                false,
+            ),
+            (
+                b"data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":30}}\n\n",
+                false,
+            ),
+            (b"data: [DONE]\n\n", true),
+        ];
+        for (raw, eos) in chunks {
+            let mut chunk = Some(Bytes::copy_from_slice(raw));
+            plugin
+                .handle_response_body(
+                    &mut session_done,
+                    &mut ctx_done,
+                    &mut chunk,
+                    *eos,
+                )
+                .unwrap();
+        }
+        assert_eq!(50.0, plugin.rate.current_rate("anth-done").0);
+        drop(ctx_done);
+        assert_eq!(50.0, plugin.rate.current_rate("anth-done").0);
+    }
+
+    #[tokio::test]
+    async fn test_oversized_sse_line_recovers_at_newline() {
+        let plugin = TokenQuota::new(&parse_conf(
+            r#"category = "token_quota"
+tag = "header"
+key = "x-tenant"
+max = 1000
+interval = "1m""#,
+        ))
+        .unwrap();
+
+        let mut chunk1 = b"data: {\"delta\":\"".to_vec();
+        chunk1.resize(chunk1.len() + 40_000, b'a');
+        let chunk2 = vec![b'b'; 30_000];
+        let mut chunk3 = vec![b'c'; 1_000];
+        chunk3.extend_from_slice(
+            b"\"}\n\ndata: {\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":9,\"total_tokens\":20}}\n\n",
+        );
+
+        let (req_res, _, usage) = run_sse_exchange(
+            &plugin,
+            "x-tenant: sse-overflow",
+            &[&chunk1, &chunk2, &chunk3],
+        )
+        .await;
+        assert_eq!(RequestPluginResult::Continue, req_res);
+        assert_eq!(
+            Some(LlmTokenUsage {
+                prompt_tokens: Some(11),
+                completion_tokens: Some(9),
+                total_tokens: Some(20),
+            }),
+            usage
+        );
+        assert_eq!(20.0, plugin.rate.current_rate("sse-overflow").0);
+    }
+
+    #[tokio::test]
+    async fn test_max_zero_telemetry_suppresses_headers_and_never_gates() {
+        let plugin = TokenQuota::new(&parse_conf(
+            r#"category = "token_quota"
+tag = "header"
+key = "x-tenant"
+max = 0
+headers = true"#,
+        ))
+        .unwrap();
+
+        for _ in 0..3 {
+            let (req_res, resp, usage) = run_json_exchange(
+                &plugin,
+                "x-tenant: zero-max",
+                &[br#"{"usage":{"prompt_tokens":300,"completion_tokens":200,"total_tokens":500}}"#],
+            )
+            .await;
+            assert_eq!(RequestPluginResult::Continue, req_res);
+            let resp = resp.unwrap();
+            assert!(!resp.headers.contains_key("x-ratelimit-limit"));
+            assert!(!resp.headers.contains_key("x-ratelimit-remaining"));
+            assert!(!resp.headers.contains_key("x-ratelimit-reset"));
+            assert_eq!(
+                Some(LlmTokenUsage {
+                    prompt_tokens: Some(300),
+                    completion_tokens: Some(200),
+                    total_tokens: Some(500),
+                }),
+                usage
+            );
+        }
+        assert_eq!((0.0, 0), plugin.rate.current_rate("zero-max"));
+    }
+
+    #[tokio::test]
+    async fn test_dry_run_over_quota_passes_without_refusal_headers_and_records_event()
+     {
+        let plugin = TokenQuota::new(&parse_conf(
+            r#"category = "token_quota"
+tag = "header"
+key = "x-tenant"
+max = 50
+interval = "1m"
+headers = true
+dry_run = true"#,
+        ))
+        .unwrap();
+        let tenant = "dry-run-over-quota-tenant";
+        plugin.rate.add_tokens(tenant, 60);
+
+        let mut session =
+            new_session_with_header(&format!("x-tenant: {tenant}")).await;
+        let mut ctx = Ctx::default();
+        let req_res = plugin
+            .handle_request(PluginStep::Request, &mut session, &mut ctx)
+            .await
+            .unwrap();
+        assert_eq!(RequestPluginResult::Continue, req_res);
+        assert!(ctx.state.rate_limit.is_none());
+
+        let mut resp = ResponseHeader::build(200, None).unwrap();
+        resp.insert_header("content-type", "application/json")
+            .unwrap();
+        let resp_res = plugin
+            .handle_response(&mut session, &mut ctx, &mut resp)
+            .await
+            .unwrap();
+        assert_eq!(ResponsePluginResult::Unchanged, resp_res);
+        assert!(!resp.headers.contains_key("x-ratelimit-limit"));
+        assert!(!resp.headers.contains_key("x-ratelimit-remaining"));
+        assert!(!resp.headers.contains_key("x-ratelimit-reset"));
+
+        let mut body = Some(Bytes::from_static(
+            br#"{"usage":{"prompt_tokens":4,"completion_tokens":6,"total_tokens":10}}"#,
+        ));
+        plugin
+            .handle_response_body(&mut session, &mut ctx, &mut body, true)
+            .unwrap();
+        drop(ctx);
+        assert_eq!(60.0, plugin.rate.current_rate(tenant).0);
+
+        let events = pingap_core::recent_events(
+            Some(pingap_core::RecentEventKind::DryRun),
+            pingap_core::MAX_RECENT_EVENTS,
+        );
+        assert!(events.iter().any(|ev| {
+            ev.category.as_deref() == Some("token_quota")
+                && ev.status == Some(429)
+                && ev.message.contains(tenant)
+        }));
+    }
+
+    #[tokio::test]
+    async fn test_interaction_with_upstream_compression_keeps_llm_bodies_plain()
+    {
+        use crate::compression::Compression;
+
+        let compression = Compression::new(&parse_conf(
+            r#"category = "compression"
+mode = "upstream"
+gzip_level = 6"#,
+        ))
+        .unwrap();
+        let token_quota = TokenQuota::new(&parse_conf(
+            r#"category = "token_quota"
+tag = "header"
+key = "x-tenant"
+max = 1000
+interval = "1m""#,
+        ))
+        .unwrap();
+
+        for (tenant, content_type, payload, expected_usage, expected_total) in [
+            (
+                "comp-json",
+                "application/json; charset=utf-8",
+                br#"{"usage":{"prompt_tokens":15,"completion_tokens":10,"total_tokens":25}}"#.as_slice(),
+                LlmTokenUsage {
+                    prompt_tokens: Some(15),
+                    completion_tokens: Some(10),
+                    total_tokens: Some(25),
+                },
+                25.0_f64,
+            ),
+            (
+                "comp-sse",
+                "text/event-stream",
+                b"data: {\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":30,\"total_tokens\":50}}\n\n".as_slice(),
+                LlmTokenUsage {
+                    prompt_tokens: Some(20),
+                    completion_tokens: Some(30),
+                    total_tokens: Some(50),
+                },
+                50.0_f64,
+            ),
+        ] {
+            let req = format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: api.example\r\nAccept-Encoding: gzip\r\nx-tenant: {tenant}\r\n\r\n"
+            );
+            let mock_io = Builder::new().read(req.as_bytes()).build();
+            let mut session = Session::new_h1(Box::new(mock_io));
+            session.read_request().await.unwrap();
+            let mut ctx = Ctx::default();
+
+            compression
+                .handle_request(PluginStep::EarlyRequest, &mut session, &mut ctx)
+                .await
+                .unwrap();
+            assert_eq!(
+                RequestPluginResult::Continue,
+                token_quota
+                    .handle_request(PluginStep::Request, &mut session, &mut ctx)
+                    .await
+                    .unwrap()
+            );
+            assert!(ctx.response_body_stays_plain(|types| {
+                types.iter().any(|prefix| {
+                    content_type
+                        .to_ascii_lowercase()
+                        .starts_with(prefix.as_str())
+                })
+            }));
+
+            let mut resp = ResponseHeader::build(200, None).unwrap();
+            resp.insert_header("content-type", content_type).unwrap();
+            assert_eq!(
+                ResponsePluginResult::Unchanged,
+                compression
+                    .handle_upstream_response(&mut session, &mut ctx, &mut resp)
+                    .unwrap(),
+                "{content_type}"
+            );
+            assert!(
+                !resp.headers.contains_key(http::header::CONTENT_ENCODING),
+                "{content_type}"
+            );
+
+            let mut body = Some(Bytes::copy_from_slice(payload));
+            assert_eq!(
+                ResponseBodyPluginResult::Unchanged,
+                compression
+                    .handle_upstream_response_body(
+                        &mut session,
+                        &mut ctx,
+                        &mut body,
+                        true
+                    )
+                    .unwrap(),
+                "{content_type}"
+            );
+
+            token_quota
+                .handle_response(&mut session, &mut ctx, &mut resp)
+                .await
+                .unwrap();
+            token_quota
+                .handle_response_body(&mut session, &mut ctx, &mut body, true)
+                .unwrap();
+            assert_eq!(
+                Some(expected_usage),
+                ctx.features.as_ref().and_then(|f| f.llm_usage),
+                "{content_type}"
+            );
+            drop(ctx);
+            assert_eq!(expected_total, token_quota.rate.current_rate(tenant).0);
+        }
     }
 }

@@ -25,7 +25,7 @@
 # logs of the processes it ran.
 set -u
 
-CASES="samples proxy mcp compression retry_cache reload webhook abnormal_exit foreground proxy_protocol stream direction_d daemon restart restart_guard upgrade systemd"
+CASES="samples proxy mcp compression retry_cache reload webhook abnormal_exit foreground proxy_protocol stream direction_d v017 daemon restart restart_guard upgrade systemd"
 
 BIN_ARG=${1:-target/release/pingap}
 if [ ! -x "$BIN_ARG" ]; then
@@ -2864,6 +2864,818 @@ else:
     print(f"unexpected:{data[:16].hex()}", end="")
 PY
   )"
+}
+
+# ---------------------------------------------------------------------------
+# v017: v0.17.0 feature coverage across routing (match_methods & tie-break),
+# Admin/MCP optimistic concurrency, cache bypass_range + Cache Slice, AI Gateway
+# (weighted $ENV: credential_pool + token_quota + {:llm_*_tokens}), UDP stream
+# + tcp/http port sharing + udp:// & "none" health checks, isolated event rings
+# + static upstream refresh + OTLP hot-reload, and per-SNI mTLS 421 + CRL reload.
+case_v017() {
+  local http_proxy=$((PORT_BASE + 120)) https_proxy=$((PORT_BASE + 121)) admin=$((PORT_BASE + 122))
+  local udp_pp2=$((PORT_BASE + 123)) dead_stream=$((PORT_BASE + 124)) origin=$((PORT_BASE + 125))
+  local slow_be=$((PORT_BASE + 126)) fast_be=$((PORT_BASE + 127)) refresh_b2=$((PORT_BASE + 128))
+  local udp_pure=$((PORT_BASE + 129)) udp_hc1=$((PORT_BASE + 130)) udp_hc2=$((PORT_BASE + 131))
+  local dead_port=$((PORT_BASE + 132))
+  local tok="v17-rw-tok" tok_sha tls_backend features v17_pid etag etag2 code
+
+  tok_sha=$(printf '%s' "$tok" | python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')
+  if "$BIN" --version 2>&1 | grep -q 'tls=rustls'; then
+    tls_backend=rustls
+  else
+    tls_backend=openssl
+  fi
+
+  cat >"$DIR/v17_origin.py" <<'PY'
+import hashlib, os, sys, threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+PORT = int(sys.argv[1])
+DIR = sys.argv[2]
+SLICE_PAYLOAD = (b"0123456789" * 350)[:3500]
+LOCK = threading.Lock()
+
+def append_line(path, line):
+    with LOCK:
+        with open(path, "a") as f:
+            f.write(line + "\n")
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *args):
+        pass
+    def _read_body(self):
+        n = int(self.headers.get("Content-Length", "0") or "0")
+        return self.rfile.read(n) if n > 0 else b""
+    def _send_bytes(self, code, data, ctype="text/plain", extra=None, send_body=True):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        if extra:
+            for k, v in extra:
+                self.send_header(k, v)
+        self.end_headers()
+        if send_body and data:
+            self.wfile.write(data)
+    def _serve_slice(self, head_only):
+        rng = self.headers.get("Range", "")
+        append_line(os.path.join(DIR, "slice_origin.log"), f"{self.command} {self.path} range={rng}")
+        extra = [
+            ("ETag", '"v17-slice-1"'),
+            ("Cache-Control", "public, max-age=60"),
+            ("Accept-Ranges", "bytes"),
+        ]
+        if rng.startswith("bytes="):
+            part = rng[6:].split(",", 1)[0]
+            s_str, e_str = part.split("-", 1)
+            start = int(s_str) if s_str else 0
+            end = int(e_str) if e_str else len(SLICE_PAYLOAD) - 1
+            end = min(end, len(SLICE_PAYLOAD) - 1)
+            if start > end or start >= len(SLICE_PAYLOAD):
+                self._send_bytes(416, b"", extra=[("Content-Range", f"bytes */{len(SLICE_PAYLOAD)}")], send_body=False)
+                return
+            chunk = SLICE_PAYLOAD[start:end + 1]
+            extra.append(("Content-Range", f"bytes {start}-{end}/{len(SLICE_PAYLOAD)}"))
+            self._send_bytes(206, chunk, "application/octet-stream", extra, send_body=not head_only)
+        else:
+            self._send_bytes(200, SLICE_PAYLOAD, "application/octet-stream", extra, send_body=not head_only)
+    def do_HEAD(self):
+        if self.path.startswith("/slice/") or self.path.startswith("/bypass-range/"):
+            self._serve_slice(head_only=True)
+            return
+        route = self.headers.get("x-route", "")
+        self._send_bytes(200, b"", extra=[("X-Matched-Route", route)], send_body=False)
+    def do_GET(self):
+        if self.path.startswith("/slice/") or self.path.startswith("/bypass-range/"):
+            self._serve_slice(head_only=False)
+            return
+        route = self.headers.get("x-route", "")
+        body = f"{self.command}:{self.path}:{route}\n".encode()
+        self._send_bytes(200, body, extra=[("X-Matched-Route", route)])
+    def do_POST(self):
+        body = self._read_body()
+        if self.path == "/v1/traces":
+            append_line(os.path.join(DIR, "otlp.log"), f"POST {self.path} len={len(body)}")
+            self._send_bytes(200, b"{}", "application/json")
+            return
+        if self.path == "/llm":
+            auth = self.headers.get("Authorization", "")
+            append_line(os.path.join(DIR, "llm_origin.log"), f"auth={auth} len={len(body)}")
+            if auth == "Bearer sk-bad-v17":
+                self._send_bytes(429, b'{"error":"rate_limited"}', "application/json")
+                return
+            if auth != "Bearer sk-good-v17":
+                self._send_bytes(401, b'{"error":"bad_key"}', "application/json")
+                return
+            chunks = [
+                b'data: {"id":"v17","choices":[{"delta":{"content":"hello"}}]}\n\n',
+                b'data: {"us',
+                b'age":{"prompt_tokens":20,"completion_tokens":40,"total_tokens":60}}\n\n',
+                b'data: [DONE]\n\n',
+            ]
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(sum(len(c) for c in chunks)))
+            self.end_headers()
+            for c in chunks:
+                self.wfile.write(c)
+                self.wfile.flush()
+            return
+        route = self.headers.get("x-route", "")
+        self._send_bytes(200, f"POST:{self.path}:{route}\n".encode(), extra=[("X-Matched-Route", route)])
+
+class ReuseServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+
+ReuseServer(("127.0.0.1", PORT), Handler).serve_forever()
+PY
+
+  cat >"$DIR/slow_be.py" <<'PY'
+import sys, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *args):
+        pass
+    def do_GET(self):
+        if self.path == "/outlier":
+            time.sleep(0.25)
+            body = b"slow-be"
+        else:
+            body = b"slow-fast"
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+class ReuseServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+
+ReuseServer(("127.0.0.1", int(sys.argv[1])), Handler).serve_forever()
+PY
+
+  cat >"$DIR/udp_srv.py" <<'PY'
+import os, socket, struct, sys
+
+port, mode, down_flag = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+SIG = b"\r\n\r\n\0\r\nQUIT\n"
+sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+sock.bind(("127.0.0.1", port))
+while True:
+    data, addr = sock.recvfrom(65535)
+    if data == b"PING":
+        if down_flag and os.path.exists(down_flag):
+            continue
+        sock.sendto(b"PONG", addr)
+        continue
+    if mode == "pure":
+        sock.sendto(b"PURE:" + data, addr)
+    else:
+        if len(data) >= 16 and data[:12] == SIG and data[12] == 0x21 and data[13] == 0x12:
+            alen = struct.unpack(">H", data[14:16])[0]
+            src_ip = socket.inet_ntop(socket.AF_INET, data[16:20])
+            payload = data[16 + alen:]
+            sock.sendto(f"{mode}:pp2={src_ip}:".encode() + payload, addr)
+        else:
+            sock.sendto(f"{mode}:raw:".encode() + data, addr)
+PY
+
+  : >"$DIR/slice_origin.log"
+  : >"$DIR/llm_origin.log"
+  : >"$DIR/otlp.log"
+  run_bg "$DIR/origin.out" python3 "$DIR/v17_origin.py" "$origin" "$DIR"
+  run_bg "$DIR/slow_be.out" python3 "$DIR/slow_be.py" "$slow_be"
+  backend "$fast_be" fast_be
+  backend "$refresh_b2" refresh_b2
+  run_bg "$DIR/udp_pure.out" python3 "$DIR/udp_srv.py" "$udp_pure" pure ""
+  run_bg "$DIR/udp_hc1.out" python3 "$DIR/udp_srv.py" "$udp_hc1" HC1 "$DIR/hc1.down"
+  run_bg "$DIR/udp_hc2.out" python3 "$DIR/udp_srv.py" "$udp_hc2" HC2 ""
+
+  wait_port "$origin" || fail "v17 origin listens on $origin"
+  wait_port "$slow_be" || fail "slow backend listens on $slow_be"
+
+  # TLS CA, pub/sec server certs, valid client cert, empty initial CRL, revoked CRL.
+  mkdir -p "$DIR/ca/newcerts"
+  : >"$DIR/ca/index.txt"
+  printf '01\n' >"$DIR/ca/serial"
+  printf '01\n' >"$DIR/ca/crlnumber"
+  cat >"$DIR/ca/ca.cnf" <<EOT
+[ req ]
+distinguished_name = req_dn
+x509_extensions = v3_ca
+[ req_dn ]
+[ ca ]
+default_ca = CA_default
+[ CA_default ]
+dir = $DIR/ca
+database = \$dir/index.txt
+new_certs_dir = \$dir/newcerts
+certificate = \$dir/ca.crt
+private_key = \$dir/ca.key
+serial = \$dir/serial
+crlnumber = \$dir/crlnumber
+default_md = sha256
+default_days = 2
+default_crl_days = 2
+policy = policy_any
+x509_extensions = usr_cert
+[ policy_any ]
+commonName = supplied
+[ v3_ca ]
+subjectKeyIdentifier = hash
+basicConstraints = critical, CA:true
+keyUsage = critical, digitalSignature, cRLSign, keyCertSign
+[ usr_cert ]
+basicConstraints = CA:FALSE
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid,issuer
+keyUsage = digitalSignature, keyEncipherment
+[ pub_cert ]
+basicConstraints = CA:FALSE
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid,issuer
+keyUsage = digitalSignature, keyEncipherment
+subjectAltName = DNS:pub.v17.test
+[ sec_cert ]
+basicConstraints = CA:FALSE
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid,issuer
+keyUsage = digitalSignature, keyEncipherment
+subjectAltName = DNS:sec.v17.test
+EOT
+
+  openssl req -x509 -newkey rsa:2048 -nodes -days 2 \
+    -keyout "$DIR/ca/ca.key" -out "$DIR/ca/ca.crt" \
+    -subj "/CN=Pingap-V17-CA" -config "$DIR/ca/ca.cnf" -extensions v3_ca 2>/dev/null
+  openssl req -newkey rsa:2048 -nodes -keyout "$DIR/ca/pub.key" \
+    -out "$DIR/ca/pub.csr" -subj "/CN=pub.v17.test" 2>/dev/null
+  openssl ca -batch -config "$DIR/ca/ca.cnf" -extensions pub_cert \
+    -in "$DIR/ca/pub.csr" -out "$DIR/ca/pub.crt" 2>/dev/null
+  openssl req -newkey rsa:2048 -nodes -keyout "$DIR/ca/sec.key" \
+    -out "$DIR/ca/sec.csr" -subj "/CN=sec.v17.test" 2>/dev/null
+  openssl ca -batch -config "$DIR/ca/ca.cnf" -extensions sec_cert \
+    -in "$DIR/ca/sec.csr" -out "$DIR/ca/sec.crt" 2>/dev/null
+  openssl req -newkey rsa:2048 -nodes -keyout "$DIR/ca/valid.key" \
+    -out "$DIR/ca/valid.csr" -subj "/CN=client-v17" 2>/dev/null
+  openssl ca -batch -config "$DIR/ca/ca.cnf" \
+    -in "$DIR/ca/valid.csr" -out "$DIR/ca/valid.crt" 2>/dev/null
+  openssl ca -batch -config "$DIR/ca/ca.cnf" -gencrl -out "$DIR/ca/crl_empty.pem" 2>/dev/null
+  cp "$DIR/ca/crl_empty.pem" "$DIR/ca/ca.crl.pem"
+  openssl ca -batch -config "$DIR/ca/ca.cnf" -revoke "$DIR/ca/valid.crt" 2>/dev/null
+  openssl ca -batch -config "$DIR/ca/ca.cnf" -gencrl -out "$DIR/ca/crl_revoked.pem" 2>/dev/null
+
+  export E2E_LLM_BAD="sk-bad-v17"
+  export E2E_LLM_GOOD="sk-good-v17"
+
+  basic_conf "$DIR/c"
+  cat >"$DIR/c/upstreams.toml" <<EOT
+[upstreams.origin_up]
+addrs = ["127.0.0.1:$origin"]
+
+[upstreams.slow_pair]
+addrs = ["127.0.0.1:$slow_be 1", "127.0.0.1:$fast_be 1"]
+backend_slow_threshold = "80ms"
+circuit_break_max_consecutive_failures = 2
+circuit_break_open_duration = "30s"
+
+[upstreams.refresh_up]
+addrs = ["127.0.0.1:$dead_port", "127.0.0.1:$fast_be"]
+health_check = "http://refresh.test/health?check_frequency=200ms&unhealthy=1&healthy=1"
+
+[upstreams.dead_tcp_up]
+addrs = ["127.0.0.1:$dead_port"]
+
+[upstreams.udp_pure_up]
+addrs = ["127.0.0.1:$udp_pure"]
+
+[upstreams.udp_hc_up]
+addrs = ["127.0.0.1:$udp_hc1", "127.0.0.1:$udp_hc2"]
+health_check = "udp://127.0.0.1/check?send=PING&expect=PONG&check_frequency=200ms&read_timeout=100ms&unhealthy=2&healthy=1"
+EOT
+  cat >"$DIR/c/plugins.toml" <<EOT
+[plugins.cache_br]
+category = "cache"
+directory = "$DIR/cache-br"
+default_ttl = "60s"
+bypass_range = true
+
+[plugins.cache_slice]
+category = "cache"
+directory = "$DIR/cache-slice"
+default_ttl = "60s"
+slice_size = "1KB"
+purge_ip_list = ["127.0.0.1"]
+
+[plugins.v17_cred_pool]
+category = "credential_pool"
+credentials = ["\$ENV:E2E_LLM_BAD 100", "\$ENV:E2E_LLM_GOOD 1"]
+mode = "round_robin"
+target = "header"
+header = "Authorization"
+prefix = "Bearer "
+cooldown = "30s"
+cooldown_status_codes = ["429", "401", "403"]
+
+[plugins.v17_token_quota]
+category = "token_quota"
+tag = "header"
+key = "x-tenant"
+max = 50
+interval = "1m"
+headers = true
+missing_key = "pass"
+EOT
+  cat >"$DIR/c/locations.toml" <<'EOT'
+[locations.items_any]
+upstream = "origin_up"
+path = "/items"
+proxy_set_headers = ["x-route:any"]
+
+[locations.items_read]
+upstream = "origin_up"
+path = "/items"
+match_methods = ["GET", "HEAD"]
+proxy_set_headers = ["x-route:read"]
+
+[locations.items_canary]
+upstream = "origin_up"
+path = "/items"
+match_methods = ["GET"]
+match_headers = ["x-canary:1"]
+proxy_set_headers = ["x-route:canary"]
+
+[locations.bypass_loc]
+upstream = "origin_up"
+path = "/bypass-range/"
+plugins = ["cache_br"]
+
+[locations.slice_loc]
+upstream = "origin_up"
+path = "/slice/"
+plugins = ["cache_slice"]
+
+[locations.llm_loc]
+upstream = "origin_up"
+path = "/llm"
+plugins = ["v17_cred_pool", "v17_token_quota"]
+
+[locations.slow_loc]
+upstream = "slow_pair"
+path = "/outlier"
+
+[locations.refresh_loc]
+upstream = "refresh_up"
+path = "/refresh"
+
+[locations.tls_root]
+upstream = "origin_up"
+path = "/"
+EOT
+  cat >"$DIR/c/certificates.toml" <<EOT
+[certificates.pub]
+domains = "pub.v17.test"
+tls_cert = "$DIR/ca/pub.crt"
+tls_key = "$DIR/ca/pub.key"
+is_default = true
+EOT
+  if [ "$tls_backend" = rustls ]; then
+    cat >"$DIR/c/servers.toml" <<EOT
+[servers.main]
+addr = "127.0.0.1:$http_proxy"
+locations = ["items_any", "items_read", "items_canary", "bypass_loc", "slice_loc", "llm_loc", "slow_loc", "refresh_loc"]
+access_log = "{\"path\":\"{path}\",\"llm_prompt\":{:llm_prompt_tokens},\"llm_completion\":{:llm_completion_tokens},\"llm_total\":{:llm_total_tokens}}"
+
+[servers.tls_srv]
+addr = "127.0.0.1:$https_proxy"
+global_certificates = true
+tls_client_ca = "$DIR/ca/ca.crt"
+tls_client_crl = "$DIR/ca/ca.crl.pem"
+tls_client_auth = "require"
+locations = ["tls_root"]
+EOT
+  else
+    cat >"$DIR/c/servers.toml" <<EOT
+[servers.main]
+addr = "127.0.0.1:$http_proxy"
+locations = ["items_any", "items_read", "items_canary", "bypass_loc", "slice_loc", "llm_loc", "slow_loc", "refresh_loc"]
+access_log = "{\"path\":\"{path}\",\"llm_prompt\":{:llm_prompt_tokens},\"llm_completion\":{:llm_completion_tokens},\"llm_total\":{:llm_total_tokens}}"
+
+[servers.tls_srv]
+addr = "127.0.0.1:$https_proxy"
+global_certificates = true
+locations = ["tls_root"]
+EOT
+  fi
+  cat >"$DIR/c/streams.toml" <<EOT
+[streams.udp_shared]
+addr = "127.0.0.1:$http_proxy"
+protocol = "udp"
+upstream = "udp_pure_up"
+udp_responses = 1
+idle_timeout = "5s"
+
+[streams.udp_pp2]
+addr = "127.0.0.1:$udp_pp2"
+protocol = "udp"
+upstream = "udp_hc_up"
+udp_responses = 1
+send_proxy_protocol = "v2"
+idle_timeout = "5s"
+
+[streams.dead_tcp]
+addr = "127.0.0.1:$dead_stream"
+upstream = "dead_tcp_up"
+idle_timeout = "2s"
+EOT
+
+  pingap "$DIR/pingap.log" -c "$DIR/c" --autoreload \
+    --admin "127.0.0.1:$admin/?token=ci:$tok_sha&enable_mcp=true"
+  v17_pid=$LAST_PID
+  wait_port "$http_proxy" || fail "v17 http proxy listens on $http_proxy"
+  wait_port "$https_proxy" || fail "v17 https proxy listens on $https_proxy"
+  wait_port "$admin" || fail "v17 admin listens on $admin"
+  wait_port "$dead_stream" || fail "v17 dead stream listens on $dead_stream"
+
+  features=$(body -H "Authorization: Bearer $tok" "http://127.0.0.1:$admin/api/basic" |
+    python3 -c 'import json,sys; print(" ".join(json.load(sys.stdin)["features"]))' 2>/dev/null)
+
+  # 1. match_methods & equal-weight predicate tie-breaking
+  expect "GET /items + x-canary matches 2-predicate canary route" "canary" \
+    "$(curl -s -m 8 -D "$DIR/r.h" -o /dev/null -H "x-canary: 1" "http://127.0.0.1:$http_proxy/items" && grep -i '^x-matched-route:' "$DIR/r.h" | tr -d '\r' | awk '{print $2}')"
+  expect "GET /items matches 1-predicate match_methods route" "read" \
+    "$(curl -s -m 8 -D "$DIR/r.h" -o /dev/null "http://127.0.0.1:$http_proxy/items" && grep -i '^x-matched-route:' "$DIR/r.h" | tr -d '\r' | awk '{print $2}')"
+  expect "HEAD /items matches match_methods route" "200 read" \
+    "$(curl -s -m 8 -I -D "$DIR/r.h" -o /dev/null -w '%{http_code}' "http://127.0.0.1:$http_proxy/items") $(grep -i '^x-matched-route:' "$DIR/r.h" | tr -d '\r' | awk '{print $2}')"
+  expect "POST /items falls through to unconditional route" "any" \
+    "$(curl -s -m 8 -D "$DIR/r.h" -o /dev/null -X POST -d 'x' "http://127.0.0.1:$http_proxy/items" && grep -i '^x-matched-route:' "$DIR/r.h" | tr -d '\r' | awk '{print $2}')"
+
+  # 2. Admin API & MCP optimistic concurrency
+  expect "Admin GET entry ETag matches /api/configs digest" ok "$(
+    python3 - "$admin" "$tok" <<'PY'
+import json, urllib.request, sys
+port, tok = sys.argv[1], sys.argv[2]
+hdrs = {"Authorization": f"Bearer {tok}"}
+cfgs = json.loads(urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/api/configs", headers=hdrs)).read())
+req = urllib.request.Request(f"http://127.0.0.1:{port}/api/configs/upstream/origin_up", headers=hdrs)
+with urllib.request.urlopen(req) as resp:
+    etag = resp.headers.get("ETag", "").strip('"')
+assert etag and etag == cfgs["digests"]["upstreams"]["origin_up"], (etag, cfgs.get("digests"))
+print("ok")
+PY
+  )"
+  expect "If-None-Match: * on existing upstream returns 409" 409 \
+    "$(status -X POST -H 'Content-Type: application/json' -H "Authorization: Bearer $tok" -H 'If-None-Match: *' \
+      -d "{\"addrs\":[\"127.0.0.1:$origin\"]}" "http://127.0.0.1:$admin/api/configs/upstream/origin_up")"
+  code=$(curl -s -m 8 -D "$DIR/cas1.h" -o /dev/null -w '%{http_code}' -X POST \
+    -H 'Content-Type: application/json' -H "Authorization: Bearer $tok" -H 'If-None-Match: *' \
+    -d "{\"addrs\":[\"127.0.0.1:$fast_be\"]}" "http://127.0.0.1:$admin/api/configs/upstream/cas_up")
+  etag=$(grep -i '^etag:' "$DIR/cas1.h" | tr -d '\r"' | awk '{print $2}')
+  expect "If-None-Match: * creates cas_up with 204 and ETag" "204 yes" \
+    "$code $([ -n "$etag" ] && echo yes || echo no)"
+  code=$(curl -s -m 8 -D "$DIR/cas2.h" -o /dev/null -w '%{http_code}' -X POST \
+    -H 'Content-Type: application/json' -H "Authorization: Bearer $tok" -H "If-Match: \"$etag\"" \
+    -d "{\"addrs\":[\"127.0.0.1:$fast_be\"],\"remark\":\"updated\"}" "http://127.0.0.1:$admin/api/configs/upstream/cas_up")
+  etag2=$(grep -i '^etag:' "$DIR/cas2.h" | tr -d '\r"' | awk '{print $2}')
+  expect "If-Match matching digest updates cas_up" "204 yes" \
+    "$code $([ -n "$etag2" ] && [ "$etag2" != "$etag" ] && echo yes || echo no)"
+  expect "stale If-Match on ?dry_run=1 returns 409" 409 \
+    "$(status -X POST -H 'Content-Type: application/json' -H "Authorization: Bearer $tok" -H "If-Match: \"$etag\"" \
+      -d "{\"addrs\":[\"127.0.0.1:$fast_be\"]}" "http://127.0.0.1:$admin/api/configs/upstream/cas_up?dry_run=1")"
+  expect "DELETE cas_up with stale If-Match returns 409" 409 \
+    "$(status -X DELETE -H "Authorization: Bearer $tok" -H "If-Match: \"$etag\"" \
+      "http://127.0.0.1:$admin/api/configs/upstream/cas_up")"
+  expect "DELETE cas_up with current If-Match returns 204" 204 \
+    "$(status -X DELETE -H "Authorization: Bearer $tok" -H "If-Match: \"$etag2\"" \
+      "http://127.0.0.1:$admin/api/configs/upstream/cas_up")"
+  expect "MCP include_digests & stale expected_digest conflict" ok "$(
+    python3 - "$admin" "$tok" "$origin" <<'PY'
+import json, urllib.request, sys
+port, tok, origin = sys.argv[1], sys.argv[2], sys.argv[3]
+def mcp(name, args):
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}/api/mcp",
+        data=json.dumps({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}}).encode(),
+        headers={"Content-Type":"application/json","Authorization":f"Bearer {tok}"},
+    )
+    return json.loads(urllib.request.urlopen(req, timeout=8).read())
+got = json.loads(mcp("get_config", {"category":"upstream","name":"origin_up","include_digests":True})["result"]["content"][0]["text"])
+assert got["exists"] and len(got["digest"]) == 64, got
+conflict = mcp("upsert_config", {"category":"upstream","name":"origin_up","config":{"addrs":[f"127.0.0.1:{origin}"]},"expected_digest":"0"*64})
+assert conflict["result"]["isError"] is True and '"code": "conflict"' in conflict["result"]["content"][0]["text"], conflict
+print("ok")
+PY
+  )"
+
+  # 3. bypass_range + Cache Slice + cold HEAD -> plain GET
+  expect "bypass_range: full GET caches (miss -> hit)" "miss hit" "$(
+    s1=$(curl -s -m 8 -D "$DIR/h1" -o /dev/null "http://127.0.0.1:$http_proxy/bypass-range/a" && grep -i '^x-cache-status:' "$DIR/h1" | tr -d '\r' | awk '{print $2}')
+    s2=$(curl -s -m 8 -D "$DIR/h2" -o /dev/null "http://127.0.0.1:$http_proxy/bypass-range/a" && grep -i '^x-cache-status:' "$DIR/h2" | tr -d '\r' | awk '{print $2}')
+    echo "$s1 $s2"
+  )"
+  expect "bypass_range: Range request returns 206 uncached" 206 \
+    "$(status -H "Range: bytes=0-15" "http://127.0.0.1:$http_proxy/bypass-range/a")"
+  expect "cache slice: unaligned Range stitches 2001 bytes from 1KB aligned slices" ok "$(
+    python3 - "$http_proxy" "$DIR/slice_origin.log" <<'PY'
+import urllib.request, sys
+proxy, log_path = sys.argv[1], sys.argv[2]
+expected = (b"0123456789" * 350)[500:2501]
+req = urllib.request.Request(f"http://127.0.0.1:{proxy}/slice/big.bin", headers={"Range": "bytes=500-2500"})
+with urllib.request.urlopen(req, timeout=8) as resp:
+    body = resp.read()
+    assert resp.status == 206 and resp.headers.get("Content-Range") == "bytes 500-2500/3500", (resp.status, dict(resp.headers))
+    assert body == expected, (len(body), len(expected))
+lines_after_first = open(log_path).read().splitlines()
+assert [l.split("range=", 1)[1] for l in lines_after_first[-3:]] == ["bytes=0-999", "bytes=1000-1999", "bytes=2000-2999"], lines_after_first
+# Warm repeat makes 0 origin requests
+req2 = urllib.request.Request(f"http://127.0.0.1:{proxy}/slice/big.bin", headers={"Range": "bytes=500-2500"})
+with urllib.request.urlopen(req2, timeout=8) as resp2:
+    assert resp2.read() == expected
+assert len(open(log_path).read().splitlines()) == len(lines_after_first), "expected warm cache hit"
+# Cold HEAD followed immediately by plain GET returns full 3500-byte body
+req_h = urllib.request.Request(f"http://127.0.0.1:{proxy}/slice/head-get.bin", method="HEAD")
+with urllib.request.urlopen(req_h, timeout=8) as rh:
+    assert rh.status == 200 and rh.headers.get("Content-Length") == "3500"
+with urllib.request.urlopen(f"http://127.0.0.1:{proxy}/slice/head-get.bin", timeout=8) as rg:
+    full = rg.read()
+    assert rg.status == 200 and len(full) == 3500 and full == (b"0123456789" * 350), len(full)
+print("ok")
+PY
+  )"
+  expect "cache slice: PURGE evicts /slice/big.bin slices" "204 yes" "$(
+    pcode=$(status -X PURGE "http://127.0.0.1:$http_proxy/slice/big.bin")
+    before=$(wc -l <"$DIR/slice_origin.log" | tr -d ' ')
+    curl -s -m 8 -o /dev/null -H "Range: bytes=0-100" "http://127.0.0.1:$http_proxy/slice/big.bin"
+    after=$(wc -l <"$DIR/slice_origin.log" | tr -d ' ')
+    echo "$pcode $([ "$after" -gt "$before" ] && echo yes || echo no)"
+  )"
+
+  # 4. AI Gateway weighted $ENV: credential_pool + token_quota + {:llm_*_tokens} access log
+  expect "credential_pool replays POST after 429 onto sk-good and cools sk-bad" ok "$(
+    python3 - "$http_proxy" "$DIR/llm_origin.log" <<'PY'
+import urllib.request, sys
+proxy, log_path = sys.argv[1], sys.argv[2]
+req = urllib.request.Request(
+    f"http://127.0.0.1:{proxy}/llm",
+    data=b'{"prompt":"hi"}',
+    headers={"x-tenant": "t-a", "Content-Type": "application/json"},
+)
+with urllib.request.urlopen(req, timeout=8) as resp:
+    body = resp.read()
+    assert resp.status == 200 and b"data: [DONE]" in body, (resp.status, body)
+# 2nd request from tenant t-b must go straight to sk-good (only len=16, no sk-bad hit)
+before = len(open(log_path).read().splitlines())
+req2 = urllib.request.Request(
+    f"http://127.0.0.1:{proxy}/llm",
+    data=b'{"prompt":"hi2"}',
+    headers={"x-tenant": "t-b", "Content-Type": "application/json"},
+)
+with urllib.request.urlopen(req2, timeout=8) as resp2:
+    assert resp2.status == 200
+added = open(log_path).read().splitlines()[before:]
+assert len(added) == 1 and "sk-good-v17" in added[0] and "len=16" in added[0], added
+print("ok")
+PY
+  )"
+  wait_for 5 grep -q '"llm_total":60' "$DIR/pingap.log"
+  expect_match "access log captures {:llm_*_tokens}" '"llm_prompt":20,"llm_completion":40,"llm_total":60' \
+    "$(plain <"$DIR/pingap.log" | grep '"llm_total":60' | head -1)"
+  code=$(curl -s -m 8 -D "$DIR/tq.h" -o /dev/null -w '%{http_code}' -X POST \
+    -H "x-tenant: t-a" -H "Content-Type: application/json" -d '{"prompt":"over"}' \
+    "http://127.0.0.1:$http_proxy/llm")
+  expect "token_quota rejects over-budget tenant t-a with 429 and X-RateLimit-Remaining: 0" "429 0" \
+    "$code $(grep -i '^x-ratelimit-remaining:' "$DIR/tq.h" | tr -d '\r' | awk '{print $2}')"
+
+  # 5. UDP stream proxy + TCP/HTTP port sharing + PROXY v2 DGRAM + active udp:// failover
+  expect "UDP stream shares HTTP port and talks to pure-UDP backend (auto health_check=none)" "PURE:hi-udp" "$(
+    python3 - "$http_proxy" <<'PY'
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.settimeout(3)
+s.sendto(b"hi-udp", ("127.0.0.1", int(sys.argv[1])))
+print(s.recvfrom(4096)[0].decode(), end="")
+PY
+  )"
+  expect "UDP stream sends PROXY protocol v2 DGRAM to udp_hc1" "HC1:pp2=127.0.0.1:hello-pp2" "$(
+    python3 - "$udp_pp2" <<'PY'
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.settimeout(3)
+s.sendto(b"hello-pp2", ("127.0.0.1", int(sys.argv[1])))
+print(s.recvfrom(4096)[0].decode(), end="")
+PY
+  )"
+  : >"$DIR/hc1.down"
+  expect "udp:// health check fails over udp_pp2 stream to HC2" "ok" "$(
+    python3 - "$udp_pp2" <<'PY'
+import socket, sys, time
+port = int(sys.argv[1])
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.settimeout(1)
+deadline = time.time() + 6.0
+seen = ""
+while time.time() < deadline:
+    s.sendto(b"after-failover", ("127.0.0.1", port))
+    try:
+        seen = s.recvfrom(4096)[0].decode()
+        if seen.startswith("HC2:"):
+            print("ok", end="")
+            sys.exit(0)
+    except OSError:
+        pass
+    time.sleep(0.15)
+print(f"got:{seen}", end="")
+PY
+  )"
+  expect "GET /api/traffic reports UDP stream counters" ok "$(
+    body -H "Authorization: Bearer $tok" "http://127.0.0.1:$admin/api/traffic" |
+      python3 -c 'import json,sys; d=json.load(sys.stdin)["streams"]; assert d["udp_shared"]["connections_total"] >= 1 and d["udp_shared"]["tx_bytes"] > 0 and d["udp_shared"]["rx_bytes"] > 0 and d["udp_pp2"]["connections_total"] >= 2 and d["udp_pp2"]["tx_bytes"] > 0 and d["udp_pp2"]["rx_bytes"] > 0, d; print("ok")'
+  )"
+
+  # 6. Isolated event rings (slow, stream_error), static upstream refresh, and OTLP hot-reload
+  for _ in 1 2 3 4; do
+    curl -s -m 8 "http://127.0.0.1:$http_proxy/outlier" >/dev/null
+  done
+  expect "slow outlier trips to fast_be and emits slow event ring" ok "$(
+    python3 - "$admin" "$tok" "$http_proxy" <<'PY'
+import json, urllib.request, sys
+admin_p, tok, proxy_p = sys.argv[1], sys.argv[2], sys.argv[3]
+resp = urllib.request.urlopen(f"http://127.0.0.1:{proxy_p}/outlier", timeout=5).read().decode()
+assert "conn=" in resp and "slow-be" not in resp, resp
+ev = json.loads(urllib.request.urlopen(urllib.request.Request(
+    f"http://127.0.0.1:{admin_p}/api/debug/events?kind=slow",
+    headers={"Authorization": f"Bearer {tok}"},
+), timeout=5).read())
+assert ev.get("events"), ev
+print("ok")
+PY
+  )"
+  python3 - "$dead_stream" <<'PY'
+import socket, sys
+try:
+    with socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=3) as s:
+        s.sendall(b"x")
+        s.recv(64)
+except OSError:
+    pass
+PY
+  wait_for 5 sh -c "curl -s -m 5 -H 'Authorization: Bearer $tok' 'http://127.0.0.1:$admin/api/debug/events?kind=stream_error' | grep -q 'dead_tcp'"
+  expect "stream_error ring records dead_tcp failure" ok "$(
+    body -H "Authorization: Bearer $tok" "http://127.0.0.1:$admin/api/debug/events?kind=stream_error" |
+      python3 -c 'import json,sys; ev=json.load(sys.stdin).get("events", []); assert any("dead_tcp" in e.get("message", "") for e in ev), ev; print("ok")'
+  )"
+
+  # Static upstream in-place add (refresh_b2) while dead_port stays excluded
+  sed "s#\"127.0.0.1:$fast_be\"#\"127.0.0.1:$fast_be\", \"127.0.0.1:$refresh_b2\"#" "$DIR/c/upstreams.toml" >"$DIR/up.next"
+  mv -f "$DIR/up.next" "$DIR/c/upstreams.toml"
+  expect "static upstream in-place refresh adds refresh_b2 while dead_port stays skipped" ok "$(
+    python3 - "$http_proxy" "$DIR/refresh_b2.log" <<'PY'
+import os, time, urllib.request, sys
+proxy, b2_log = sys.argv[1], sys.argv[2]
+deadline = time.time() + 12.0
+while time.time() < deadline:
+    with urllib.request.urlopen(f"http://127.0.0.1:{proxy}/refresh", timeout=5) as r:
+        assert r.status == 200
+    if os.path.exists(b2_log) and os.path.getsize(b2_log) > 0:
+        print("ok", end="")
+        sys.exit(0)
+    time.sleep(0.2)
+print("missing_b2_traffic", end="")
+PY
+  )"
+
+  if printf ' %s ' "$features" | grep -q ' tracing '; then
+    awk -v url="http://127.0.0.1:$origin?protocol=http&sampler=always_on&scheduled_delay=100ms" '
+      /^\[servers\.main\]/{print; print "otlp_exporter = \"" url "\""; next}1' "$DIR/c/servers.toml" >"$DIR/srv.next"
+    mv -f "$DIR/srv.next" "$DIR/c/servers.toml"
+    wait_for 10 grep -q 'opentelemetry init success\|opentelemetry reload success' "$DIR/pingap.log"
+    wait_for 10 grep -q 'reload server runtime success' "$DIR/pingap.log"
+    curl -s -m 8 "http://127.0.0.1:$http_proxy/items" >/dev/null
+    wait_for 6 test -s "$DIR/otlp.log"
+    expect_match "hot-reloaded otlp_exporter exports /v1/traces spans" '^POST /v1/traces len=[1-9]' \
+      "$(head -1 "$DIR/otlp.log" 2>/dev/null)"
+    expect "otlp_exporter hot-reload triggers no restart warning" 0 \
+      "$(plain <"$DIR/pingap.log" | grep -c 'takes a restart to apply')"
+  else
+    mkdir -p "$DIR/otel_warn" && cp "$DIR"/c/*.toml "$DIR/otel_warn/"
+    printf 'otlp_exporter = "http://127.0.0.1:%s?protocol=http"\n' "$origin" >>"$DIR/otel_warn/servers.toml"
+    expect_match "without tracing feature otlp_exporter emits build warning on -t" \
+      '"otlp_exporter" needs a build with the tracing feature' "$("$BIN" -t -c "$DIR/otel_warn" 2>&1 | plain)"
+  fi
+
+  # 7. Per-SNI mTLS hot-reload + HTTP 421 coalescing guard + on-disk CRL reload
+  if [ "$tls_backend" = openssl ]; then
+    cat >"$DIR/c/certificates.toml" <<EOT
+[certificates.pub]
+domains = "pub.v17.test"
+tls_cert = "$DIR/ca/pub.crt"
+tls_key = "$DIR/ca/pub.key"
+is_default = true
+
+[certificates.sec]
+domains = "sec.v17.test"
+tls_cert = "$DIR/ca/sec.crt"
+tls_key = "$DIR/ca/sec.key"
+tls_client_ca = "$DIR/ca/ca.crt"
+tls_client_crl = "$DIR/ca/ca.crl.pem"
+tls_client_auth = "require"
+EOT
+    wait_for 10 grep -q 'reload certificate success' "$DIR/pingap.log"
+    expect "per-SNI mTLS pub/sec/421 coalescing guard enforced after hot-reload" ok "$(
+      python3 - "$https_proxy" "$DIR/ca/ca.crt" "$DIR/ca/valid.crt" "$DIR/ca/valid.key" <<'PY'
+import socket, ssl, sys, time
+port, ca, vcert, vkey = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+
+def req(sni, host, cert=None, key=None):
+    ctx = ssl.create_default_context(cafile=ca)
+    ctx.check_hostname = False
+    if cert:
+        ctx.load_cert_chain(cert, key)
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as raw:
+        with ctx.wrap_socket(raw, server_hostname=sni) as tls:
+            tls.sendall(f"GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n".encode())
+            return tls.recv(4096).decode(errors="replace").split(" ", 2)[1]
+
+deadline = time.time() + 8.0
+while time.time() < deadline:
+    try:
+        if req("sec.v17.test", "sec.v17.test", vcert, vkey) == "200":
+            break
+    except Exception:
+        pass
+    time.sleep(0.2)
+
+assert req("pub.v17.test", "pub.v17.test") == "200"
+assert req("sec.v17.test", "sec.v17.test", vcert, vkey) == "200"
+assert req("pub.v17.test", "sec.v17.test") == "421", "expected 421 coalescing guard"
+try:
+    got = req("sec.v17.test", "sec.v17.test")
+    raise AssertionError(f"expected handshake rejection without client cert, got {got}")
+except (ssl.SSLError, OSError):
+    pass
+print("ok")
+PY
+    )"
+  else
+    mkdir -p "$DIR/bad_rustls" && cp "$DIR"/c/*.toml "$DIR/bad_rustls/"
+    printf '\n[certificates.bad]\ndomains = "bad.v17.test"\ntls_cert = "%s/ca/sec.crt"\ntls_key = "%s/ca/sec.key"\ntls_client_ca = "%s/ca/ca.crt"\n' \
+      "$DIR" "$DIR" "$DIR" >>"$DIR/bad_rustls/certificates.toml"
+    expect_match "rustls rejects per-certificate tls_client_ca on -t" \
+      'tls_client_ca|rustls' "$("$BIN" -t -c "$DIR/bad_rustls" 2>&1 | plain)"
+    expect "rustls listener mTLS accepts valid.crt and rejects missing client cert" ok "$(
+      python3 - "$https_proxy" "$DIR/ca/ca.crt" "$DIR/ca/valid.crt" "$DIR/ca/valid.key" <<'PY'
+import socket, ssl, sys
+port, ca, vcert, vkey = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+def req(cert=None, key=None):
+    ctx = ssl.create_default_context(cafile=ca)
+    ctx.check_hostname = False
+    if cert:
+        ctx.load_cert_chain(cert, key)
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as raw:
+        with ctx.wrap_socket(raw, server_hostname="pub.v17.test") as tls:
+            tls.sendall(b"GET / HTTP/1.1\r\nHost: pub.v17.test\r\nConnection: close\r\n\r\n")
+            return tls.recv(4096).decode(errors="replace").split(" ", 2)[1]
+assert req(vcert, vkey) == "200"
+try:
+    got = req()
+    raise AssertionError(f"expected rejection without cert, got {got}")
+except (ssl.SSLError, OSError):
+    pass
+print("ok")
+PY
+    )"
+  fi
+
+  # Rotate CRL on disk without touching TOML and verify valid.crt is rejected on a fresh connection.
+  cp "$DIR/ca/crl_revoked.pem" "$DIR/ca/crl.tmp" && mv -f "$DIR/ca/crl.tmp" "$DIR/ca/ca.crl.pem"
+  expect "on-disk CRL overwrite revokes valid.crt on fresh handshake ($tls_backend)" ok "$(
+    python3 - "$https_proxy" "$DIR/ca/ca.crt" "$DIR/ca/valid.crt" "$DIR/ca/valid.key" "$tls_backend" <<'PY'
+import socket, ssl, sys, time
+port, ca, vcert, vkey, backend = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
+sni = "sec.v17.test" if backend == "openssl" else "pub.v17.test"
+deadline = time.time() + 10.0
+while time.time() < deadline:
+    try:
+        ctx = ssl.create_default_context(cafile=ca)
+        ctx.check_hostname = False
+        ctx.load_cert_chain(vcert, vkey)
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as raw:
+            with ctx.wrap_socket(raw, server_hostname=sni) as tls:
+                tls.sendall(f"GET / HTTP/1.1\r\nHost: {sni}\r\nConnection: close\r\n\r\n".encode())
+                data = tls.recv(4096)
+                if not data:
+                    print("ok", end="")
+                    sys.exit(0)
+    except (ssl.SSLError, OSError):
+        print("ok", end="")
+        sys.exit(0)
+    time.sleep(0.25)
+print("not_revoked", end="")
+PY
+  )"
+  expect "v17 pingap process stayed alive across hot reloads" yes "$(alive "$v17_pid" && echo yes || echo no)"
+  unset E2E_LLM_BAD E2E_LLM_GOOD
 }
 
 # ---------------------------------------------------------------------------

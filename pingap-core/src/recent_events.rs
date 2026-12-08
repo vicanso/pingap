@@ -262,4 +262,102 @@ mod tests {
                 .len()
         );
     }
+
+    #[test]
+    fn test_recent_events_interleave_all_kinds_limit_clamping_and_ring_wrap() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        let reload_marker = "reload-survives-slow-stream-flood";
+        record_recent_event(RecentEvent {
+            kind: RecentEventKind::ReloadFail,
+            message: reload_marker.to_string(),
+            ..Default::default()
+        });
+
+        let kinds = [
+            RecentEventKind::Status5xx,
+            RecentEventKind::Slow,
+            RecentEventKind::StreamError,
+            RecentEventKind::DryRun,
+            RecentEventKind::ReloadFail,
+        ];
+        for round in 0..4_usize {
+            for (idx, kind) in kinds.iter().copied().enumerate() {
+                record_recent_event(RecentEvent {
+                    kind,
+                    message: format!("interleave-{round}-{idx}"),
+                    ..Default::default()
+                });
+            }
+        }
+
+        // All 5 buckets interleave in strict global descending `id` order.
+        let top_20 = recent_events(None, 20);
+        assert_eq!(20, top_20.len());
+        for pair in top_20.windows(2) {
+            assert!(pair[0].id > pair[1].id);
+        }
+        assert_eq!(RecentEventKind::ReloadFail, top_20[0].kind);
+        assert_eq!(RecentEventKind::DryRun, top_20[1].kind);
+        assert_eq!(RecentEventKind::StreamError, top_20[2].kind);
+        assert_eq!(RecentEventKind::Slow, top_20[3].kind);
+        assert_eq!(RecentEventKind::Status5xx, top_20[4].kind);
+
+        // `limit = 0` clamps to 1.
+        let zero_all = recent_events(None, 0);
+        assert_eq!(1, zero_all.len());
+        assert_eq!(top_20[0].id, zero_all[0].id);
+        let zero_slow = recent_events(Some(RecentEventKind::Slow), 0);
+        assert_eq!(1, zero_slow.len());
+        assert_eq!(RecentEventKind::Slow, zero_slow[0].kind);
+
+        // Flood >200 Slow & StreamError events: both wrap within their own
+        // 200-entry rings without evicting ReloadFail.
+        for i in 0..(MAX_RECENT_EVENTS + 50) {
+            record_recent_event(RecentEvent {
+                kind: RecentEventKind::Slow,
+                message: format!("flood-slow-{i}"),
+                ..Default::default()
+            });
+            record_recent_event(RecentEvent {
+                kind: RecentEventKind::StreamError,
+                message: format!("flood-stream-{i}"),
+                ..Default::default()
+            });
+        }
+
+        let reload_bucket =
+            recent_events(Some(RecentEventKind::ReloadFail), 999);
+        assert!(
+            reload_bucket.iter().any(|ev| ev.message == reload_marker),
+            "ReloadFail marker must survive Slow and StreamError floods"
+        );
+
+        let slow_bucket = recent_events(Some(RecentEventKind::Slow), 999);
+        assert_eq!(MAX_RECENT_EVENTS, slow_bucket.len());
+        assert_eq!("flood-slow-249", slow_bucket[0].message);
+        assert_eq!("flood-slow-50", slow_bucket[MAX_RECENT_EVENTS - 1].message);
+        assert!(!slow_bucket.iter().any(|ev| ev.message == "flood-slow-49"));
+
+        let stream_bucket =
+            recent_events(Some(RecentEventKind::StreamError), 999);
+        assert_eq!(MAX_RECENT_EVENTS, stream_bucket.len());
+        assert_eq!("flood-stream-249", stream_bucket[0].message);
+        assert_eq!(
+            "flood-stream-50",
+            stream_bucket[MAX_RECENT_EVENTS - 1].message
+        );
+        assert!(
+            !stream_bucket
+                .iter()
+                .any(|ev| ev.message == "flood-stream-49")
+        );
+
+        // `limit = 999` clamps to `MAX_RECENT_EVENTS` (200) and stays globally ordered.
+        let clamped_max = recent_events(None, 999);
+        assert_eq!(MAX_RECENT_EVENTS, clamped_max.len());
+        for pair in clamped_max.windows(2) {
+            assert!(pair[0].id > pair[1].id);
+        }
+    }
 }

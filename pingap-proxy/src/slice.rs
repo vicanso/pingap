@@ -778,6 +778,11 @@ impl OpenSliceSubrequest {
         });
     }
 
+    fn abort(self) {
+        drop(self.handle);
+        self.join.abort();
+    }
+
     async fn finish_drained(mut self) {
         while self.handle.rx.recv().await.is_some() {}
         if let Ok(err) = self.handle.subreq_proxy_error.try_recv() {
@@ -836,11 +841,13 @@ impl SliceRequestTemplate {
         let cache = ctx.cache.as_ref()?;
         let slice_cfg = cache.slice.clone()?;
         let location_instance = ctx.upstream.location_instance.clone()?;
-        let force_get = session.req_header().method != Method::HEAD;
+        // Slice subrequests always fetch slices with GET so cache keys
+        // (`GET` forced in `cache_key_callback`) never get poisoned with
+        // empty bodies from a cold HEAD request.
         Some(Self {
             sanitized_req: sanitize_subrequest_header(
                 session.req_header(),
-                force_get,
+                true,
             ),
             slice_cfg,
             cache_template: SliceCacheTemplate::from_cache_info(cache),
@@ -1422,7 +1429,7 @@ async fn forward_non_206_response(
     };
 
     if matches!(body_range, RangeType::Multi(_)) {
-        sub.drain();
+        sub.abort();
         return Ok(SliceAction::FallbackUncached);
     }
 
@@ -1434,7 +1441,7 @@ async fn forward_non_206_response(
         .await?;
 
     if header_only {
-        sub.drain();
+        sub.abort();
         session.as_mut().finish_body().await?;
         return Ok(SliceAction::Handled);
     }
@@ -1855,6 +1862,40 @@ mod tests {
             cache_tag: Option<String>,
             rotate_after_slice0: Option<(Bytes, String)>,
         },
+        RangedWithContentType {
+            payload: Bytes,
+            etag: Option<String>,
+            last_modified: Option<String>,
+            content_type: String,
+        },
+        RangedRotateLm {
+            payload: Bytes,
+            last_modified: String,
+            cache_control: Option<String>,
+            next_after_slice0: Option<(Bytes, String)>,
+        },
+        GrowOnReprobe {
+            initial_416_total: usize,
+            trigger_range: String,
+            next_payload: Bytes,
+            next_etag: String,
+        },
+        FixedStatus {
+            status: u16,
+            reason: &'static str,
+            body: Bytes,
+        },
+        Compressed206 {
+            slice_body: Bytes,
+            range_body: Bytes,
+            full_body: Bytes,
+            etag: String,
+        },
+        TruncateSlice0 {
+            payload: Bytes,
+            etag: String,
+            send_bytes: usize,
+        },
         Force200 {
             payload: Bytes,
             etag: Option<String>,
@@ -1914,6 +1955,7 @@ mod tests {
                         last_modified.as_deref(),
                         cache_control.as_deref(),
                         cache_tag.as_deref(),
+                        None,
                         req.method == "HEAD",
                     );
                     if range == Some("bytes=0-3")
@@ -1924,6 +1966,204 @@ mod tests {
                         *etag = Some(next_etag);
                     }
                     out
+                },
+                OriginBehavior::RangedWithContentType {
+                    payload,
+                    etag,
+                    last_modified,
+                    content_type,
+                } => format_ranged_response(
+                    payload,
+                    range,
+                    etag.as_deref(),
+                    last_modified.as_deref(),
+                    Some("max-age=60"),
+                    None,
+                    Some(content_type.as_str()),
+                    req.method == "HEAD",
+                ),
+                OriginBehavior::RangedRotateLm {
+                    payload,
+                    last_modified,
+                    cache_control,
+                    next_after_slice0,
+                } => {
+                    let out = format_ranged_response(
+                        payload,
+                        range,
+                        None,
+                        Some(last_modified.as_str()),
+                        cache_control.as_deref(),
+                        None,
+                        None,
+                        req.method == "HEAD",
+                    );
+                    if range == Some("bytes=0-3")
+                        && let Some((next_payload, next_lm)) =
+                            next_after_slice0.take()
+                    {
+                        *payload = next_payload;
+                        *last_modified = next_lm;
+                    }
+                    out
+                },
+                OriginBehavior::GrowOnReprobe {
+                    initial_416_total,
+                    trigger_range,
+                    next_payload,
+                    next_etag,
+                } => {
+                    if range == Some(trigger_range.as_str()) {
+                        let out = format!(
+                            "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{initial_416_total}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                        .into_bytes();
+                        let payload = next_payload.clone();
+                        let etag = next_etag.clone();
+                        *state = OriginBehavior::Ranged {
+                            payload,
+                            etag: Some(etag),
+                            last_modified: None,
+                            cache_control: Some("max-age=60".to_string()),
+                            cache_tag: None,
+                            rotate_after_slice0: None,
+                        };
+                        out
+                    } else {
+                        format_ranged_response(
+                            next_payload,
+                            range,
+                            Some(next_etag.as_str()),
+                            None,
+                            Some("max-age=60"),
+                            None,
+                            None,
+                            req.method == "HEAD",
+                        )
+                    }
+                },
+                OriginBehavior::FixedStatus {
+                    status,
+                    reason,
+                    body,
+                } => {
+                    let head = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nCache-Control: max-age=60\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let mut out = head.into_bytes();
+                    if req.method != "HEAD" {
+                        out.extend_from_slice(body);
+                    }
+                    out
+                },
+                OriginBehavior::Compressed206 {
+                    slice_body,
+                    range_body,
+                    full_body,
+                    etag,
+                } => {
+                    let is_head = req.method == "HEAD";
+                    if range == Some("bytes=0-3") {
+                        let mut head = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/10\r\nContent-Length: {}\r\nContent-Encoding: gzip\r\nConnection: close\r\n",
+                            slice_body.len()
+                        );
+                        append_common_headers(
+                            &mut head,
+                            Some(etag.as_str()),
+                            None,
+                            Some("max-age=60"),
+                            None,
+                            None,
+                        );
+                        head.push_str("\r\n");
+                        let mut out = head.into_bytes();
+                        if !is_head {
+                            out.extend_from_slice(slice_body);
+                        }
+                        out
+                    } else if let Ok(Some((start, end))) =
+                        parse_single_range_header(range, 10)
+                    {
+                        let mut head = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/10\r\nContent-Length: {}\r\nContent-Encoding: gzip\r\nConnection: close\r\n",
+                            range_body.len()
+                        );
+                        append_common_headers(
+                            &mut head,
+                            Some(etag.as_str()),
+                            None,
+                            Some("max-age=60"),
+                            None,
+                            None,
+                        );
+                        head.push_str("\r\n");
+                        let mut out = head.into_bytes();
+                        if !is_head {
+                            out.extend_from_slice(range_body);
+                        }
+                        out
+                    } else {
+                        let mut head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Encoding: gzip\r\nConnection: close\r\n",
+                            full_body.len()
+                        );
+                        append_common_headers(
+                            &mut head,
+                            Some(etag.as_str()),
+                            None,
+                            Some("max-age=60"),
+                            None,
+                            None,
+                        );
+                        head.push_str("\r\n");
+                        let mut out = head.into_bytes();
+                        if !is_head {
+                            out.extend_from_slice(full_body);
+                        }
+                        out
+                    }
+                },
+                OriginBehavior::TruncateSlice0 {
+                    payload,
+                    etag,
+                    send_bytes,
+                } => {
+                    if range == Some("bytes=0-3") {
+                        let end = 3.min(payload.len().saturating_sub(1));
+                        let declared_len = end + 1;
+                        let actual = (*send_bytes).min(declared_len);
+                        let mut head = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{end}/{}\r\nContent-Length: {declared_len}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n",
+                            payload.len()
+                        );
+                        append_common_headers(
+                            &mut head,
+                            Some(etag.as_str()),
+                            None,
+                            Some("max-age=60"),
+                            None,
+                            None,
+                        );
+                        head.push_str("\r\n");
+                        let mut out = head.into_bytes();
+                        if req.method != "HEAD" {
+                            out.extend_from_slice(&payload[..actual]);
+                        }
+                        out
+                    } else {
+                        format_ranged_response(
+                            payload,
+                            range,
+                            Some(etag.as_str()),
+                            None,
+                            Some("max-age=60"),
+                            None,
+                            None,
+                            req.method == "HEAD",
+                        )
+                    }
                 },
                 OriginBehavior::Force200 { payload, etag } => {
                     format_full_200_response(
@@ -1996,6 +2236,7 @@ mod tests {
         last_modified: Option<&str>,
         cache_control: Option<&str>,
         cache_tag: Option<&str>,
+        content_type: Option<&str>,
     ) {
         if let Some(v) = etag {
             head.push_str(&format!("ETag: {v}\r\n"));
@@ -2009,8 +2250,12 @@ mod tests {
         if let Some(v) = cache_tag {
             head.push_str(&format!("Cache-Tag: {v}\r\n"));
         }
+        if let Some(v) = content_type {
+            head.push_str(&format!("Content-Type: {v}\r\n"));
+        }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn format_ranged_response(
         payload: &Bytes,
         range: Option<&str>,
@@ -2018,6 +2263,7 @@ mod tests {
         last_modified: Option<&str>,
         cache_control: Option<&str>,
         cache_tag: Option<&str>,
+        content_type: Option<&str>,
         is_head: bool,
     ) -> Vec<u8> {
         let total = payload.len();
@@ -2034,6 +2280,7 @@ mod tests {
                     last_modified,
                     cache_control,
                     cache_tag,
+                    content_type,
                 );
                 head.push_str("\r\n");
                 let mut out = head.into_bytes();
@@ -2052,6 +2299,7 @@ mod tests {
                     last_modified,
                     cache_control,
                     cache_tag,
+                    content_type,
                 );
                 head.push_str("\r\n");
                 let mut out = head.into_bytes();
@@ -2076,7 +2324,14 @@ mod tests {
             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n",
             payload.len()
         );
-        append_common_headers(&mut head, etag, None, Some("max-age=60"), None);
+        append_common_headers(
+            &mut head,
+            etag,
+            None,
+            Some("max-age=60"),
+            None,
+            None,
+        );
         head.push_str("\r\n");
         let mut out = head.into_bytes();
         if !is_head {
@@ -2928,6 +3183,580 @@ category = "cache"
                 .headers
                 .get("x-cache-status")
                 .map(String::as_str)
+        );
+    }
+
+    fn make_slice_cache_key(
+        path: &str,
+        slot: Option<&str>,
+    ) -> pingora::cache::CacheKey {
+        let mut req =
+            RequestHeader::build("GET", path.as_bytes(), None).unwrap();
+        req.insert_header("Host", "slice.test").unwrap();
+        let ctx = Ctx {
+            cache: Some(Box::new(CacheInfo {
+                namespace: Some("ns".to_string()),
+                keys: slot.map(|s| vec![s.to_string()]),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        get_cache_key(&ctx, "GET", &req)
+    }
+
+    #[tokio::test]
+    async fn test_slice_head_to_get_and_head_ranges() {
+        let h = spawn_slice_harness(4, b"0123456789", r#""h2g-1""#).await;
+
+        // Cold HEAD fetches slice 0 via GET (`force_get = true`) and returns
+        // Content-Length: 10 with empty body (`send_http` reads until EOF, so
+        // non-zero Content-Length on HEAD does not block).
+        let r_head =
+            send_http(h.proxy_addr, "HEAD", "/head-to-get.bin", &[]).await;
+        assert_eq!(200, r_head.status);
+        assert!(r_head.body.is_empty());
+        assert_eq!(
+            Some("10"),
+            r_head.headers.get("content-length").map(String::as_str)
+        );
+        let reqs_after_head = h.origin.take_requests();
+        assert_eq!(1, reqs_after_head.len());
+        assert_eq!("GET", reqs_after_head[0].method);
+        assert_eq!("bytes=0-3", reqs_after_head[0].headers["range"]);
+
+        // Immediate plain GET must return full 10-byte body (slice 0 cached as GET).
+        let r_get =
+            send_http(h.proxy_addr, "GET", "/head-to-get.bin", &[]).await;
+        assert_eq!(200, r_get.status);
+        assert_eq!(b"0123456789", r_get.body.as_slice());
+        assert_eq!(
+            Some("10"),
+            r_get.headers.get("content-length").map(String::as_str)
+        );
+        h.origin.take_requests();
+
+        // GET with Range: bytes=0-3 serves cached slice 0 cleanly.
+        let r_get_range = send_http(
+            h.proxy_addr,
+            "GET",
+            "/head-to-get.bin",
+            &[("Range", "bytes=0-3")],
+        )
+        .await;
+        assert_eq!(206, r_get_range.status);
+        assert_eq!(b"0123", r_get_range.body.as_slice());
+        assert_eq!(
+            Some("hit"),
+            r_get_range
+                .headers
+                .get("x-cache-status")
+                .map(String::as_str)
+        );
+        assert!(h.origin.take_requests().is_empty());
+
+        // HEAD with satisfiable Range returns 206 with Content-Range & Content-Length: 5, empty body.
+        let r_head_range = send_http(
+            h.proxy_addr,
+            "HEAD",
+            "/head-to-get.bin",
+            &[("Range", "bytes=2-6")],
+        )
+        .await;
+        assert_eq!(206, r_head_range.status);
+        assert!(r_head_range.body.is_empty());
+        assert_eq!(
+            Some("bytes 2-6/10"),
+            r_head_range
+                .headers
+                .get("content-range")
+                .map(String::as_str)
+        );
+        assert_eq!(
+            Some("5"),
+            r_head_range
+                .headers
+                .get("content-length")
+                .map(String::as_str)
+        );
+
+        // Cold HEAD with Range: bytes=2-6 also returns 206 and leaves slice 0 usable for GET.
+        let r_cold_head_range = send_http(
+            h.proxy_addr,
+            "HEAD",
+            "/head-range-cold.bin",
+            &[("Range", "bytes=2-6")],
+        )
+        .await;
+        assert_eq!(206, r_cold_head_range.status);
+        assert!(r_cold_head_range.body.is_empty());
+        assert_eq!(
+            Some("bytes 2-6/10"),
+            r_cold_head_range
+                .headers
+                .get("content-range")
+                .map(String::as_str)
+        );
+        assert_eq!(
+            Some("5"),
+            r_cold_head_range
+                .headers
+                .get("content-length")
+                .map(String::as_str)
+        );
+        let r_cold_follow = send_http(
+            h.proxy_addr,
+            "GET",
+            "/head-range-cold.bin",
+            &[("Range", "bytes=0-3")],
+        )
+        .await;
+        assert_eq!(206, r_cold_follow.status);
+        assert_eq!(b"0123", r_cold_follow.body.as_slice());
+
+        // HEAD with out-of-bounds Range returns 416 with Content-Range: bytes */10, Content-Length: 0, empty body.
+        let r_head_416 = send_http(
+            h.proxy_addr,
+            "HEAD",
+            "/head-to-get.bin",
+            &[("Range", "bytes=20-30")],
+        )
+        .await;
+        assert_eq!(416, r_head_416.status);
+        assert!(r_head_416.body.is_empty());
+        assert_eq!(
+            Some("bytes */10"),
+            r_head_416.headers.get("content-range").map(String::as_str)
+        );
+        assert_eq!(
+            Some("0"),
+            r_head_416.headers.get("content-length").map(String::as_str)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_slice_if_range_weak_etag_and_http_date() {
+        let h = spawn_slice_harness(4, b"0123456789", r#""etag-1""#).await;
+
+        // Weak ETag in If-Range must be rejected per RFC 9110 §13.1.5 -> 200 full body.
+        let r_weak = send_http(
+            h.proxy_addr,
+            "GET",
+            "/ir.bin",
+            &[("Range", "bytes=2-5"), ("If-Range", r#"W/"etag-1""#)],
+        )
+        .await;
+        assert_eq!(200, r_weak.status);
+        assert_eq!(b"0123456789", r_weak.body.as_slice());
+        assert_eq!(
+            Some("10"),
+            r_weak.headers.get("content-length").map(String::as_str)
+        );
+        assert!(!r_weak.headers.contains_key("content-range"));
+
+        // Matching HTTP-date Last-Modified -> 206 partial body.
+        let r_date_ok = send_http(
+            h.proxy_addr,
+            "GET",
+            "/ir.bin",
+            &[
+                ("Range", "bytes=2-5"),
+                ("If-Range", "Wed, 21 Oct 2015 07:28:00 GMT"),
+            ],
+        )
+        .await;
+        assert_eq!(206, r_date_ok.status);
+        assert_eq!(b"2345", r_date_ok.body.as_slice());
+        assert_eq!(
+            Some("bytes 2-5/10"),
+            r_date_ok.headers.get("content-range").map(String::as_str)
+        );
+
+        // Mismatched HTTP-date -> 200 full body.
+        let r_date_miss = send_http(
+            h.proxy_addr,
+            "GET",
+            "/ir.bin",
+            &[
+                ("Range", "bytes=2-5"),
+                ("If-Range", "Thu, 22 Oct 2015 07:28:00 GMT"),
+            ],
+        )
+        .await;
+        assert_eq!(200, r_date_miss.status);
+        assert_eq!(b"0123456789", r_date_miss.body.as_slice());
+        assert!(!r_date_miss.headers.contains_key("content-range"));
+    }
+
+    #[tokio::test]
+    async fn test_slice_malformed_ranges_unknown_unit_and_growth_reprobe() {
+        let h = spawn_slice_harness(4, b"0123456789", r#""mal-1""#).await;
+        h.origin
+            .set_behavior(OriginBehavior::RangedWithContentType {
+                payload: Bytes::from_static(b"0123456789"),
+                etag: Some(r#""mal-1""#.to_string()),
+                last_modified: Some(
+                    "Wed, 21 Oct 2015 07:28:00 GMT".to_string(),
+                ),
+                content_type: "application/octet-stream".to_string(),
+            });
+
+        for bad_range in ["bytes=5-2", "bytes=-0", "bytes=abc"] {
+            let r_416 = send_http(
+                h.proxy_addr,
+                "GET",
+                "/malformed.bin",
+                &[("Range", bad_range)],
+            )
+            .await;
+            assert_eq!(416, r_416.status, "{bad_range}");
+            assert!(r_416.body.is_empty(), "{bad_range}");
+            assert_eq!(
+                Some("bytes */10"),
+                r_416.headers.get("content-range").map(String::as_str),
+                "{bad_range}"
+            );
+            assert_eq!(
+                Some("0"),
+                r_416.headers.get("content-length").map(String::as_str),
+                "{bad_range}"
+            );
+            assert!(!r_416.headers.contains_key("content-type"), "{bad_range}");
+            assert!(
+                !r_416.headers.contains_key("accept-ranges"),
+                "{bad_range}"
+            );
+        }
+
+        // Unknown range unit (`items=0-5`) is ignored -> 200 OK full body.
+        let r_unknown_unit = send_http(
+            h.proxy_addr,
+            "GET",
+            "/malformed.bin",
+            &[("Range", "items=0-5")],
+        )
+        .await;
+        assert_eq!(200, r_unknown_unit.status);
+        assert_eq!(b"0123456789", r_unknown_unit.body.as_slice());
+        assert_eq!(
+            Some("application/octet-stream"),
+            r_unknown_unit
+                .headers
+                .get("content-type")
+                .map(String::as_str)
+        );
+        assert_eq!(
+            Some("10"),
+            r_unknown_unit
+                .headers
+                .get("content-length")
+                .map(String::as_str)
+        );
+
+        // `initial_idx > 0` receives 416 with total_len covering requested offset:
+        // re-probes slice 0 and returns 206.
+        h.origin.take_requests();
+        h.origin.set_behavior(OriginBehavior::GrowOnReprobe {
+            initial_416_total: 10,
+            trigger_range: "bytes=8-11".to_string(),
+            next_payload: Bytes::from_static(b"0123456789"),
+            next_etag: r#""grown-1""#.to_string(),
+        });
+        let r_grown = send_http(
+            h.proxy_addr,
+            "GET",
+            "/grow.bin",
+            &[("Range", "bytes=8-9")],
+        )
+        .await;
+        assert_eq!(206, r_grown.status);
+        assert_eq!(b"89", r_grown.body.as_slice());
+        assert_eq!(
+            Some("bytes 8-9/10"),
+            r_grown.headers.get("content-range").map(String::as_str)
+        );
+        let reqs = h.origin.take_requests();
+        assert_eq!(
+            vec!["bytes=8-11", "bytes=0-3", "bytes=8-11"],
+            reqs.iter()
+                .map(|r| r.headers["range"].as_str())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_slice_non_206_errors_and_compressed_206_fallback() {
+        use pingora::cache::Storage;
+
+        let h = spawn_slice_harness(4, b"0123456789", r#""ok""#).await;
+        let span = pingora::cache::trace::Span::inactive().handle();
+
+        // 1. Force200 is never cached into slice 0; conditionals, HEAD, and 416 work.
+        h.origin.set_behavior(OriginBehavior::Force200 {
+            payload: Bytes::from_static(b"0123456789"),
+            etag: Some(r#""f200""#.to_string()),
+        });
+        let r1 = send_http(h.proxy_addr, "GET", "/plain200", &[]).await;
+        assert_eq!(200, r1.status);
+        assert_eq!(b"0123456789", r1.body.as_slice());
+        assert_eq!(1, h.origin.take_requests().len());
+
+        let r2 = send_http(h.proxy_addr, "GET", "/plain200", &[]).await;
+        assert_eq!(200, r2.status);
+        assert_eq!(b"0123456789", r2.body.as_slice());
+        assert_eq!(1, h.origin.take_requests().len());
+
+        let s0_plain =
+            make_slice_cache_key("/plain200", Some(&format_slice_slot(0, 3)));
+        assert!(
+            h.http_cache
+                .lookup(&s0_plain, &span)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let r_304 = send_http(
+            h.proxy_addr,
+            "GET",
+            "/plain200",
+            &[("If-None-Match", r#""f200""#)],
+        )
+        .await;
+        assert_eq!(304, r_304.status);
+        assert!(r_304.body.is_empty());
+
+        let r_head = send_http(h.proxy_addr, "HEAD", "/plain200", &[]).await;
+        assert_eq!(200, r_head.status);
+        assert!(r_head.body.is_empty());
+        assert_eq!(
+            Some("10"),
+            r_head.headers.get("content-length").map(String::as_str)
+        );
+
+        let r_416 = send_http(
+            h.proxy_addr,
+            "GET",
+            "/plain200",
+            &[("Range", "bytes=20-30")],
+        )
+        .await;
+        assert_eq!(416, r_416.status);
+        assert!(r_416.body.is_empty());
+        assert_eq!(
+            Some("bytes */10"),
+            r_416.headers.get("content-range").map(String::as_str)
+        );
+        h.origin.take_requests();
+
+        // 2. Origin 404 and 500 with bodies forward status & body uncached.
+        for (status, reason, path, body) in [
+            (
+                404_u16,
+                "Not Found",
+                "/err404",
+                b"missing payload".as_slice(),
+            ),
+            (
+                500_u16,
+                "Internal Server Error",
+                "/err500",
+                b"upstream failed".as_slice(),
+            ),
+        ] {
+            h.origin.set_behavior(OriginBehavior::FixedStatus {
+                status,
+                reason,
+                body: Bytes::copy_from_slice(body),
+            });
+            for _ in 0..2 {
+                let r = send_http(h.proxy_addr, "GET", path, &[]).await;
+                assert_eq!(status, r.status);
+                assert_eq!(body, r.body.as_slice());
+                assert_eq!(1, h.origin.take_requests().len());
+            }
+        }
+
+        // 3. Compressed 206 (`Content-Encoding: gzip`) triggers `FallbackUncached`
+        // without caching or stitching compressed bytes.
+        h.origin.set_behavior(OriginBehavior::Compressed206 {
+            slice_body: Bytes::from_static(b"\x1f\x8b01"),
+            range_body: Bytes::from_static(b"\x1f\x8bgzip"),
+            full_body: Bytes::from_static(b"\x1f\x8bfullgzip"),
+            etag: r#""gz-1""#.to_string(),
+        });
+        for _ in 0..2 {
+            let r_gz_range = send_http(
+                h.proxy_addr,
+                "GET",
+                "/gz.bin",
+                &[("Range", "bytes=0-5"), ("Accept-Encoding", "gzip")],
+            )
+            .await;
+            assert_eq!(206, r_gz_range.status);
+            assert_eq!(
+                Some("gzip"),
+                r_gz_range
+                    .headers
+                    .get("content-encoding")
+                    .map(String::as_str)
+            );
+            assert_eq!(b"\x1f\x8bgzip", r_gz_range.body.as_slice());
+            assert!(!r_gz_range.headers.contains_key("x-cache-status"));
+            let reqs = h.origin.take_requests();
+            assert_eq!(
+                vec!["bytes=0-3", "bytes=0-5"],
+                reqs.iter()
+                    .map(|r| r.headers["range"].as_str())
+                    .collect::<Vec<_>>()
+            );
+        }
+        let s0_gz =
+            make_slice_cache_key("/gz.bin", Some(&format_slice_slot(0, 3)));
+        assert!(h.http_cache.lookup(&s0_gz, &span).await.unwrap().is_none());
+
+        let r_gz_full = send_http(
+            h.proxy_addr,
+            "GET",
+            "/gz-full.bin",
+            &[("Accept-Encoding", "gzip")],
+        )
+        .await;
+        assert_eq!(200, r_gz_full.status);
+        assert_eq!(
+            Some("gzip"),
+            r_gz_full
+                .headers
+                .get("content-encoding")
+                .map(String::as_str)
+        );
+        assert_eq!(b"\x1f\x8bfullgzip", r_gz_full.body.as_slice());
+        assert!(!r_gz_full.headers.contains_key("x-cache-status"));
+        assert_eq!(2, h.origin.take_requests().len());
+    }
+
+    #[tokio::test]
+    async fn test_slice_last_modified_and_total_len_rotation_no_etag() {
+        // 1. Stale cached slice self-heals when validated solely by Last-Modified + total_len.
+        let h1 = spawn_slice_harness(4, b"OLD0OLD1OLD2", r#""unused""#).await;
+        h1.origin.set_behavior(OriginBehavior::Ranged {
+            payload: Bytes::from_static(b"OLD0OLD1OLD2"),
+            etag: None,
+            last_modified: Some("Wed, 21 Oct 2015 07:28:00 GMT".to_string()),
+            cache_control: Some("max-age=60".to_string()),
+            cache_tag: None,
+            rotate_after_slice0: None,
+        });
+        let warm = send_http(h1.proxy_addr, "GET", "/lm-heal.bin", &[]).await;
+        assert_eq!(200, warm.status);
+        assert_eq!(b"OLD0OLD1OLD2", warm.body.as_slice());
+        h1.origin.take_requests();
+
+        h1.origin.set_behavior(OriginBehavior::Ranged {
+            payload: Bytes::from_static(b"NEW0NEW1NEW2"),
+            etag: None,
+            last_modified: Some("Thu, 22 Oct 2015 07:28:00 GMT".to_string()),
+            cache_control: Some("max-age=60".to_string()),
+            cache_tag: None,
+            rotate_after_slice0: None,
+        });
+        let s0_key = make_slice_cache_key(
+            "/lm-heal.bin",
+            Some(&format_slice_slot(0, 3)),
+        );
+        h1.http_cache
+            .remove(&s0_key.combined(), s0_key.user_tag())
+            .await
+            .unwrap();
+
+        let healed = send_http(h1.proxy_addr, "GET", "/lm-heal.bin", &[]).await;
+        assert_eq!(200, healed.status);
+        assert_eq!(b"NEW0NEW1NEW2", healed.body.as_slice());
+        assert_eq!(3, h1.origin.take_requests().len());
+        let cached = send_http(h1.proxy_addr, "GET", "/lm-heal.bin", &[]).await;
+        assert_eq!(200, cached.status);
+        assert_eq!(b"NEW0NEW1NEW2", cached.body.as_slice());
+        assert_eq!(
+            Some("hit"),
+            cached.headers.get("x-cache-status").map(String::as_str)
+        );
+        assert!(h1.origin.take_requests().is_empty());
+
+        // 2. Live mid-transfer Last-Modified rotation (no ETag) aborts & purges slice 0.
+        let h2 = spawn_slice_harness(4, b"OLD0OLD1OLD2", r#""unused""#).await;
+        h2.origin.set_behavior(OriginBehavior::RangedRotateLm {
+            payload: Bytes::from_static(b"OLD0OLD1OLD2"),
+            last_modified: "Wed, 21 Oct 2015 07:28:00 GMT".to_string(),
+            cache_control: Some("max-age=60".to_string()),
+            next_after_slice0: Some((
+                Bytes::from_static(b"NEW0NEW1NEW2"),
+                "Thu, 22 Oct 2015 07:28:00 GMT".to_string(),
+            )),
+        });
+        let aborted_lm =
+            send_http(h2.proxy_addr, "GET", "/lm-rot.bin", &[]).await;
+        assert!(aborted_lm.body.len() < 12);
+        let clean_lm =
+            send_http(h2.proxy_addr, "GET", "/lm-rot.bin", &[]).await;
+        assert_eq!(200, clean_lm.status);
+        assert_eq!(b"NEW0NEW1NEW2", clean_lm.body.as_slice());
+
+        // 3. Live mid-transfer total_len change with identical Last-Modified & no ETag aborts & purges.
+        h2.origin.set_behavior(OriginBehavior::RangedRotateLm {
+            payload: Bytes::from_static(b"OLD0OLD1OLD2"),
+            last_modified: "Wed, 21 Oct 2015 07:28:00 GMT".to_string(),
+            cache_control: Some("max-age=60".to_string()),
+            next_after_slice0: Some((
+                Bytes::from_static(b"OLD0OLD1OLD2NEW3"),
+                "Wed, 21 Oct 2015 07:28:00 GMT".to_string(),
+            )),
+        });
+        let aborted_len =
+            send_http(h2.proxy_addr, "GET", "/len-rot.bin", &[]).await;
+        assert!(aborted_len.body.len() < 12);
+        let clean_len =
+            send_http(h2.proxy_addr, "GET", "/len-rot.bin", &[]).await;
+        assert_eq!(200, clean_len.status);
+        assert_eq!(b"OLD0OLD1OLD2NEW3", clean_len.body.as_slice());
+    }
+
+    #[tokio::test]
+    async fn test_slice_mid_slice_truncation_fails_cleanly_without_caching() {
+        use pingora::cache::Storage;
+
+        let h = spawn_slice_harness(4, b"0123456789", r#""trunc""#).await;
+        h.origin.set_behavior(OriginBehavior::TruncateSlice0 {
+            payload: Bytes::from_static(b"0123456789"),
+            etag: r#""trunc""#.to_string(),
+            send_bytes: 2,
+        });
+
+        let truncated = send_http(h.proxy_addr, "GET", "/trunc.bin", &[]).await;
+        assert!(
+            truncated.body.len() < 10,
+            "expected truncated transfer, got {:?}",
+            truncated.body
+        );
+
+        let span = pingora::cache::trace::Span::inactive().handle();
+        let s0_key =
+            make_slice_cache_key("/trunc.bin", Some(&format_slice_slot(0, 3)));
+        assert!(h.http_cache.lookup(&s0_key, &span).await.unwrap().is_none());
+
+        // Restoring complete origin responses succeeds cleanly without serving truncated bytes.
+        h.origin.set_behavior(OriginBehavior::Ranged {
+            payload: Bytes::from_static(b"0123456789"),
+            etag: Some(r#""trunc""#.to_string()),
+            last_modified: None,
+            cache_control: Some("max-age=60".to_string()),
+            cache_tag: None,
+            rotate_after_slice0: None,
+        });
+        let recovered = send_http(h.proxy_addr, "GET", "/trunc.bin", &[]).await;
+        assert_eq!(200, recovered.status);
+        assert_eq!(b"0123456789", recovered.body.as_slice());
+        assert_eq!(
+            Some("miss"),
+            recovered.headers.get("x-cache-status").map(String::as_str)
         );
     }
 }

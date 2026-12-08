@@ -210,6 +210,7 @@ mod tests {
     /// read it, without the ones that were being added beside it.
     #[test]
     fn test_providers_added_together_are_all_kept() {
+        let _guard = crate::tracer::OTEL_TEST_LOCK.blocking_lock();
         let names: Vec<String> =
             (0..16).map(|index| format!("together-{index}")).collect();
         for _ in 0..50 {

@@ -1113,4 +1113,183 @@ mod test {
             "local over-limit key was evicted by remote flood"
         );
     }
+
+    fn stable_epoch_window(interval_ms: u64) -> u64 {
+        let now = super::now_ms();
+        let rem = now % interval_ms;
+        if rem + 1_500 >= interval_ms {
+            std::thread::sleep(Duration::from_millis(interval_ms - rem + 50));
+        }
+        super::now_ms() / interval_ms
+    }
+
+    #[test]
+    fn test_exact_rate_merge_remote_deltas_clock_skew_boundaries() {
+        let rate = super::ExactRate::new_clustered(
+            64,
+            Duration::from_secs(10),
+            "limit:skew-boundary",
+        );
+        let local_epoch = stable_epoch_window(rate.interval_ms());
+        assert_eq!(true, local_epoch >= 2);
+
+        let key_hash = rate.hash_key("client-skew");
+        // Seed local traffic in the previous epoch before the window rolls.
+        let window = rate.get_or_insert(key_hash, local_epoch - 1);
+        {
+            let mut guard = window.lock().unwrap();
+            guard.prev = 99;
+            guard.curr = 7;
+        }
+
+        // Exact out-of-window skew boundaries (+2 and -2) are rejected
+        // without rolling or mutating the local window.
+        assert_eq!(
+            0,
+            rate.merge_remote_deltas(&[
+                super::QuotaDelta {
+                    key_hash,
+                    epoch: local_epoch + 2,
+                    delta: 50,
+                },
+                super::QuotaDelta {
+                    key_hash,
+                    epoch: local_epoch - 2,
+                    delta: 60,
+                },
+            ])
+        );
+        {
+            let guard = window.lock().unwrap();
+            assert_eq!(local_epoch - 1, guard.epoch);
+            assert_eq!(99, guard.prev);
+            assert_eq!(7, guard.curr);
+        }
+
+        // `local_epoch - 1` rolls local `curr = 7` into `prev` and adds on top.
+        assert_eq!(
+            1,
+            rate.merge_remote_deltas(&[super::QuotaDelta {
+                key_hash,
+                epoch: local_epoch - 1,
+                delta: 11,
+            }])
+        );
+        {
+            let guard = window.lock().unwrap();
+            assert_eq!(local_epoch, guard.epoch);
+            assert_eq!(18, guard.prev);
+            assert_eq!(0, guard.curr);
+        }
+
+        // `local_epoch` merges into `curr` while preserving `prev`.
+        assert_eq!(
+            1,
+            rate.merge_remote_deltas(&[super::QuotaDelta {
+                key_hash,
+                epoch: local_epoch,
+                delta: 3,
+            }])
+        );
+        {
+            let guard = window.lock().unwrap();
+            assert_eq!(local_epoch, guard.epoch);
+            assert_eq!(18, guard.prev);
+            assert_eq!(3, guard.curr);
+        }
+
+        // `local_epoch + 1` (+1 clock skew) merges into `curr` while preserving `prev`.
+        assert_eq!(
+            1,
+            rate.merge_remote_deltas(&[super::QuotaDelta {
+                key_hash,
+                epoch: local_epoch + 1,
+                delta: 5,
+            }])
+        );
+        {
+            let guard = window.lock().unwrap();
+            assert_eq!(local_epoch, guard.epoch);
+            assert_eq!(18, guard.prev);
+            assert_eq!(8, guard.curr);
+        }
+
+        assert_eq!(true, rate.drain_local_deltas().is_empty());
+    }
+
+    #[test]
+    fn test_exact_rate_requeue_local_deltas_filters_and_merges() {
+        let rate = super::ExactRate::new_clustered(
+            64,
+            Duration::from_secs(10),
+            "limit:requeue-local",
+        );
+        let local_epoch = stable_epoch_window(rate.interval_ms());
+        assert_eq!(true, local_epoch >= 2);
+
+        let hash_a = rate.hash_key("tenant-a");
+        let hash_b = rate.hash_key("tenant-b");
+
+        // Record local usage in `local_epoch` so requeue merges onto it.
+        rate.add_tokens("tenant-a", 4);
+        rate.requeue_local_deltas(&[
+            super::QuotaDelta {
+                key_hash: hash_a,
+                epoch: local_epoch,
+                delta: 6,
+            },
+            super::QuotaDelta {
+                key_hash: hash_a,
+                epoch: local_epoch - 1,
+                delta: 9,
+            },
+            super::QuotaDelta {
+                key_hash: hash_b,
+                epoch: local_epoch - 1,
+                delta: 3,
+            },
+            // Older than `local_epoch.saturating_sub(1)`: dropped.
+            super::QuotaDelta {
+                key_hash: hash_a,
+                epoch: local_epoch - 2,
+                delta: 99,
+            },
+            // Zero delta: dropped.
+            super::QuotaDelta {
+                key_hash: hash_b,
+                epoch: local_epoch,
+                delta: 0,
+            },
+        ]);
+
+        let drained = rate.drain_local_deltas();
+        assert_eq!(3, drained.len());
+        let find = |epoch: u64, key_hash: u64| {
+            drained
+                .iter()
+                .find(|d| d.epoch == epoch && d.key_hash == key_hash)
+                .map(|d| d.delta)
+        };
+        assert_eq!(Some(10), find(local_epoch, hash_a));
+        assert_eq!(Some(9), find(local_epoch - 1, hash_a));
+        assert_eq!(Some(3), find(local_epoch - 1, hash_b));
+        assert_eq!(None, find(local_epoch - 2, hash_a));
+        assert_eq!(None, find(local_epoch, hash_b));
+        assert_eq!(true, rate.drain_local_deltas().is_empty());
+
+        // Requeuing only stale or zero deltas leaves pending empty.
+        rate.requeue_local_deltas(&[
+            super::QuotaDelta {
+                key_hash: hash_a,
+                epoch: local_epoch - 2,
+                delta: 12,
+            },
+            super::QuotaDelta {
+                key_hash: hash_a,
+                epoch: local_epoch,
+                delta: 0,
+            },
+        ]);
+        assert_eq!(true, rate.drain_local_deltas().is_empty());
+    }
 }

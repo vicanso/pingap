@@ -10566,4 +10566,1715 @@ locations = ["lo"]
             .unwrap();
         assert_eq!("Bearer k2", up_req2.headers.get("authorization").unwrap());
     }
+
+    fn next_test_id() -> u64 {
+        static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+        TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+    }
+
+    type LoopbackTlsCertBundle = (
+        String,
+        Vec<u8>,
+        String,
+        String,
+        String,
+        String,
+        Vec<u8>,
+        Vec<u8>,
+    );
+
+    fn build_server_test_ca_and_leaf(
+        ca_cn: &str,
+        leaf_domains: &[&str],
+        client_serial: u64,
+    ) -> LoopbackTlsCertBundle {
+        use pingap_certificate::rcgen;
+
+        let mut ca_params =
+            rcgen::CertificateParams::new(vec![ca_cn.to_string()]).unwrap();
+        let mut ca_dn = rcgen::DistinguishedName::new();
+        ca_dn.push(rcgen::DnType::CommonName, ca_cn);
+        ca_params.distinguished_name = ca_dn;
+        ca_params.is_ca =
+            rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::DigitalSignature,
+            rcgen::KeyUsagePurpose::CrlSign,
+        ];
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let ca_pem = ca_cert.pem();
+        let ca_der = ca_cert.der().to_vec();
+        let issuer = rcgen::Issuer::from_ca_cert_pem(&ca_pem, &ca_key).unwrap();
+
+        let mut leaf_params = rcgen::CertificateParams::new(
+            leaf_domains
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let mut leaf_dn = rcgen::DistinguishedName::new();
+        leaf_dn.push(
+            rcgen::DnType::CommonName,
+            leaf_domains.first().copied().unwrap_or("leaf.test"),
+        );
+        leaf_params.distinguished_name = leaf_dn;
+        leaf_params.extended_key_usages =
+            vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+        let leaf_key = rcgen::KeyPair::generate().unwrap();
+        let leaf_cert = leaf_params.signed_by(&leaf_key, &issuer).unwrap();
+
+        let mut client_params = rcgen::CertificateParams::new(vec![format!(
+            "client-{client_serial}"
+        )])
+        .unwrap();
+        let mut client_dn = rcgen::DistinguishedName::new();
+        client_dn
+            .push(rcgen::DnType::CommonName, format!("client-{client_serial}"));
+        client_params.distinguished_name = client_dn;
+        client_params.serial_number =
+            Some(rcgen::SerialNumber::from(client_serial));
+        client_params.extended_key_usages =
+            vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+        let client_key = rcgen::KeyPair::generate().unwrap();
+        let client_cert =
+            client_params.signed_by(&client_key, &issuer).unwrap();
+
+        (
+            ca_pem,
+            ca_der,
+            leaf_cert.pem(),
+            leaf_key.serialize_pem(),
+            client_cert.pem(),
+            client_key.serialize_pem(),
+            client_cert.der().to_vec(),
+            client_key.serialize_der(),
+        )
+    }
+
+    fn build_multi_route_server(
+        toml_data: &str,
+        ordered_locations: Vec<String>,
+        cert_provider: Option<Arc<dyn CertificateProvider>>,
+    ) -> (Server, String, PingapConfig) {
+        let pingap_conf = PingapConfig::new(toml_data.as_ref(), false).unwrap();
+        let mut locations: AHashMap<String, Arc<Location>> = AHashMap::new();
+        for (name, conf) in &pingap_conf.locations {
+            locations.insert(
+                name.clone(),
+                Arc::new(Location::new(name, conf).unwrap()),
+            );
+        }
+        let upstreams: AHashMap<String, Arc<Upstream>> = pingap_conf
+            .upstreams
+            .iter()
+            .map(|(name, conf)| {
+                (
+                    name.clone(),
+                    Arc::new(Upstream::new(name, conf, None).unwrap()),
+                )
+            })
+            .collect();
+
+        struct NoopPlugin;
+        impl Plugin for NoopPlugin {}
+        struct EmptyPlugins;
+        impl PluginProvider for EmptyPlugins {
+            fn get(&self, _name: &str) -> Option<Arc<dyn Plugin>> {
+                Some(Arc::new(NoopPlugin))
+            }
+        }
+        struct MapLocations(AHashMap<String, Arc<Location>>);
+        impl LocationProvider for MapLocations {
+            fn get(&self, name: &str) -> Option<Arc<Location>> {
+                self.0.get(name).cloned()
+            }
+            fn stats(&self) -> HashMap<String, LocationStats> {
+                HashMap::new()
+            }
+        }
+        struct MapUpstreams(AHashMap<String, Arc<Upstream>>);
+        impl UpstreamProvider for MapUpstreams {
+            fn get(&self, name: &str) -> Option<Arc<Upstream>> {
+                self.0.get(name).cloned()
+            }
+            fn list(&self) -> Vec<(String, Arc<Upstream>)> {
+                self.0.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+            }
+        }
+        struct StaticRoutes(Arc<crate::ServerLocationRoute>);
+        impl ServerLocationsProvider for StaticRoutes {
+            fn get(
+                &self,
+                _name: &str,
+            ) -> Option<Arc<crate::ServerLocationRoute>> {
+                Some(self.0.clone())
+            }
+        }
+        struct NoCerts;
+        impl CertificateProvider for NoCerts {
+            fn get(&self, _sni: &str) -> Option<Arc<TlsCertificate>> {
+                None
+            }
+            fn list(&self) -> Arc<DynamicCertificates> {
+                Arc::new(AHashMap::new())
+            }
+            fn store(&self, _data: DynamicCertificates) {}
+        }
+
+        let route = Arc::new(crate::ServerLocationRoute::build(
+            ordered_locations,
+            |name| locations.get(name).cloned(),
+        ));
+        let confs = parse_from_conf(pingap_conf.clone());
+        let server_name = confs[0].name.clone();
+        let file = tempfile::NamedTempFile::with_suffix(".toml").unwrap();
+        let server = Server::new(
+            &confs[0],
+            AppContext {
+                logger: None,
+                config_manager: Arc::new(
+                    new_file_config_manager(&file.path().to_string_lossy())
+                        .unwrap(),
+                ),
+                server_locations_provider: Arc::new(StaticRoutes(route)),
+                location_provider: Arc::new(MapLocations(locations)),
+                upstream_provider: Arc::new(MapUpstreams(upstreams)),
+                plugin_provider: Arc::new(EmptyPlugins),
+                certificate_provider: cert_provider
+                    .unwrap_or_else(|| Arc::new(NoCerts)),
+            },
+        )
+        .unwrap();
+        (server, server_name, pingap_conf)
+    }
+
+    async fn spawn_http_test_backend<F, Fut>(handler: F) -> String
+    where
+        F: Fn(tokio::net::TcpStream) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = ()> + Send,
+    {
+        let listener =
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let handler = Arc::new(handler);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let h = handler.clone();
+                tokio::spawn(async move {
+                    h(stream).await;
+                });
+            }
+        });
+        addr
+    }
+
+    async fn read_http_head_and_body(
+        stream: &mut tokio::net::TcpStream,
+    ) -> String {
+        use tokio::io::AsyncReadExt;
+
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 512];
+        let mut body_expected: Option<usize> = None;
+        let mut header_end = 0usize;
+        loop {
+            let n = stream.read(&mut tmp).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if body_expected.is_none()
+                && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+            {
+                header_end = pos + 4;
+                let head = String::from_utf8_lossy(&buf[..pos]);
+                let len = head
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                body_expected = Some(len);
+            }
+            if let Some(len) = body_expected
+                && buf.len() >= header_end + len
+            {
+                break;
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    async fn spawn_http_proxy_app(
+        server: Server,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        use pingora::apps::ServerApp;
+        use pingora::protocols::GetSocketDigest;
+        use pingora::protocols::l4::stream::Stream as L4Stream;
+
+        let conf = Arc::new(configuration::ServerConf::default());
+        let mut http_logic = http_proxy(&conf, server);
+        http_logic.server_options = Some(HttpServerOptions::default());
+        let app = Arc::new(http_logic);
+        let listener =
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(async move {
+            while let Ok((accepted, _)) = listener.accept().await {
+                let app = app.clone();
+                let rx = rx.clone();
+                tokio::spawn(async move {
+                    let mut stream = L4Stream::from(accepted);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::io::AsRawFd;
+                        let fd = stream.as_raw_fd();
+                        stream.set_socket_digest(
+                            pingora::protocols::SocketDigest::from_raw_fd(fd),
+                        );
+                    }
+                    let _ = app.process_new(Box::new(stream), &rx).await;
+                });
+            }
+        });
+        (proxy_addr, task)
+    }
+
+    #[tokio::test]
+    async fn test_loopback_tls_ssl_digest_coalescing_421() {
+        use pingap_certificate::parse_certificates;
+        use pingap_config::CertificateConf;
+
+        struct Cleanup {
+            server_name: String,
+            stop: tokio::sync::watch::Sender<bool>,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = self.stop.send(true);
+                SERVER_REGISTRY.write().remove(&self.server_name);
+            }
+        }
+
+        pingap_certificate::install_default_crypto_provider();
+        let dir = tempfile::tempdir().unwrap();
+        let (ca_pem, ca_der, leaf_pem, leaf_key, _, _, _, _) =
+            build_server_test_ca_and_leaf(
+                "Loopback CA",
+                &["*.example.com"],
+                1001,
+            );
+        let ca_path = dir.path().join("ca.pem");
+        std::fs::write(&ca_path, &ca_pem).unwrap();
+
+        let be_hits = Arc::new(AtomicUsize::new(0));
+        let be_hits_srv = be_hits.clone();
+        let be_addr = spawn_http_test_backend(move |mut stream| {
+            let be_hits_srv = be_hits_srv.clone();
+            async move {
+                use tokio::io::AsyncWriteExt;
+                be_hits_srv.fetch_add(1, Ordering::Relaxed);
+                let _ = read_http_head_and_body(&mut stream).await;
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            }
+        })
+        .await;
+
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_addr = probe.local_addr().unwrap();
+        drop(probe);
+
+        let srv_name = format!("tls-loopback-{}", next_test_id());
+        let toml_cfg = format!(
+            r#"
+[upstreams.up]
+addrs = ["{be_addr}"]
+
+[locations.lo]
+upstream = "up"
+path = "/"
+
+[servers.{srv_name}]
+addr = "{proxy_addr}"
+locations = ["lo"]
+global_certificates = true
+"#
+        );
+
+        let (certs, errs) = parse_certificates(&HashMap::from([(
+            "wild".to_string(),
+            CertificateConf {
+                domains: Some("*.example.com".to_string()),
+                tls_cert: Some(leaf_pem),
+                tls_key: Some(leaf_key),
+                is_default: Some(true),
+                ..Default::default()
+            },
+        )]));
+        assert!(errs.is_empty(), "{errs:?}");
+
+        struct StaticCerts(Arc<DynamicCertificates>);
+        impl CertificateProvider for StaticCerts {
+            fn get(&self, sni: &str) -> Option<Arc<TlsCertificate>> {
+                self.get_pair(sni).first().cloned()
+            }
+            fn get_pair(
+                &self,
+                sni: &str,
+            ) -> pingap_certificate::CertificatePair {
+                pingap_certificate::lookup_certificates(&self.0, sni)
+            }
+            fn list(&self) -> Arc<DynamicCertificates> {
+                self.0.clone()
+            }
+            fn store(&self, _data: DynamicCertificates) {}
+        }
+
+        let (server, server_name, pingap_conf) = build_multi_route_server(
+            &toml_cfg,
+            vec!["lo".to_string()],
+            Some(Arc::new(StaticCerts(Arc::new(certs)))),
+        );
+        let mut live_conf = parse_from_conf(pingap_conf).pop().unwrap();
+        let mut services = server
+            .run(Arc::new(configuration::ServerConf::default()))
+            .unwrap();
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let _cleanup = Cleanup {
+            server_name: server_name.clone(),
+            stop: stop_tx,
+        };
+        let srv_task = tokio::spawn(async move {
+            let (tx, _rx) = tokio::sync::watch::channel(false);
+            let notifier = pingora::services::ServiceReadyNotifier::new(tx);
+            #[cfg(unix)]
+            services.lb.start_service(None, stop_rx, 1, notifier).await;
+            #[cfg(not(unix))]
+            services.lb.start_service(stop_rx, 1, notifier).await;
+        });
+
+        #[cfg(feature = "openssl")]
+        {
+            use pingora::tls::ssl::{SslConnector, SslMethod, SslVerifyMode};
+            use std::io::{ErrorKind, Read, Write};
+
+            let _ = ca_der;
+            let srv_name_c = server_name.clone();
+            let ca_path_c = ca_path.to_string_lossy().into_owned();
+            tokio::task::spawn_blocking(move || {
+                let tcp = loop {
+                    match std::net::TcpStream::connect_timeout(
+                        &proxy_addr,
+                        Duration::from_secs(1),
+                    ) {
+                        Ok(s) => break s,
+                        Err(e) if e.kind() == ErrorKind::ConnectionRefused => {
+                            std::thread::sleep(Duration::from_millis(20));
+                        },
+                        Err(e) => panic!("connect failed: {e}"),
+                    }
+                };
+                let _ = tcp.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut connector =
+                    SslConnector::builder(SslMethod::tls()).unwrap();
+                connector.set_verify(SslVerifyMode::NONE);
+                let ssl = connector
+                    .build()
+                    .configure()
+                    .unwrap()
+                    .into_ssl("a.example.com")
+                    .unwrap();
+                let mut tls = ssl.connect(tcp).unwrap();
+
+                let read_frame = |tls: &mut pingora::tls::ssl::SslStream<
+                    std::net::TcpStream,
+                >|
+                 -> String {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 512];
+                    let mut content_len: Option<usize> = None;
+                    let mut head_end = 0usize;
+                    loop {
+                        match tls.read(&mut tmp) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                buf.extend_from_slice(&tmp[..n]);
+                                if content_len.is_none()
+                                    && let Some(pos) =
+                                        buf.windows(4).position(|w| w == b"\r\n\r\n")
+                                {
+                                    head_end = pos + 4;
+                                    let head = String::from_utf8_lossy(&buf[..pos]);
+                                    content_len = Some(
+                                        head.lines()
+                                            .find_map(|l| {
+                                                let (k, v) = l.split_once(':')?;
+                                                k.eq_ignore_ascii_case("content-length")
+                                                    .then(|| v.trim().parse::<usize>().ok())
+                                                    .flatten()
+                                            })
+                                            .unwrap_or(0),
+                                    );
+                                }
+                                if let Some(len) = content_len
+                                    && buf.len() >= head_end + len
+                                {
+                                    break;
+                                }
+                            },
+                        }
+                    }
+                    String::from_utf8_lossy(&buf).into_owned()
+                };
+
+                // First keepalive request succeeds (200 OK).
+                tls.write_all(b"GET / HTTP/1.1\r\nHost: a.example.com\r\n\r\n")
+                    .unwrap();
+                tls.flush().unwrap();
+                let r1 = read_frame(&mut tls);
+                assert!(r1.starts_with("HTTP/1.1 200 OK"), "{r1}");
+
+                // Enable listener mTLS requirement live; existing connection policy (0)
+                // now mismatches expected listener policy -> 421 Misdirected Request.
+                live_conf.tls_client_ca = Some(ca_path_c);
+                live_conf.tls_client_auth_optional = false;
+                assert_eq!(
+                    true,
+                    try_reload_server_runtime(&srv_name_c, &live_conf).unwrap()
+                );
+
+                tls.write_all(
+                    b"GET / HTTP/1.1\r\nHost: a.example.com\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+                tls.flush().unwrap();
+                let r2 = read_frame(&mut tls);
+                assert!(r2.starts_with("HTTP/1.1 421"), "{r2}");
+            })
+            .await
+            .unwrap();
+        }
+        #[cfg(feature = "tls-rustls")]
+        {
+            use pingora::tls::{
+                CertificateDer, ClientConfig, RootCertStore, ServerName,
+                TlsConnector,
+            };
+            use std::io::ErrorKind;
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            let tcp = loop {
+                match tokio::net::TcpStream::connect(proxy_addr).await {
+                    Ok(s) => break s,
+                    Err(e) if e.kind() == ErrorKind::ConnectionRefused => {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    },
+                    Err(e) => panic!("connect failed: {e}"),
+                }
+            };
+            let mut roots = RootCertStore::empty();
+            roots.add(CertificateDer::from(ca_der)).unwrap();
+            let client_cfg = Arc::new(
+                ClientConfig::builder()
+                    .with_root_certificates(roots)
+                    .with_no_client_auth(),
+            );
+            let connector = TlsConnector::from(client_cfg);
+            let mut tls = connector
+                .connect(ServerName::try_from("a.example.com").unwrap(), tcp)
+                .await
+                .unwrap();
+
+            async fn read_tls_http_frame(
+                tls: &mut pingora::tls::ClientTlsStream<tokio::net::TcpStream>,
+            ) -> String {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 512];
+                let mut content_len: Option<usize> = None;
+                let mut head_end = 0usize;
+                loop {
+                    match tokio::time::timeout(
+                        Duration::from_secs(2),
+                        tls.read(&mut tmp),
+                    )
+                    .await
+                    {
+                        Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                        Ok(Ok(n)) => {
+                            buf.extend_from_slice(&tmp[..n]);
+                            if content_len.is_none()
+                                && let Some(pos) = buf
+                                    .windows(4)
+                                    .position(|w| w == b"\r\n\r\n")
+                            {
+                                head_end = pos + 4;
+                                let head = String::from_utf8_lossy(&buf[..pos]);
+                                content_len = Some(
+                                    head.lines()
+                                        .find_map(|l| {
+                                            let (k, v) = l.split_once(':')?;
+                                            k.eq_ignore_ascii_case(
+                                                "content-length",
+                                            )
+                                            .then(|| {
+                                                v.trim().parse::<usize>().ok()
+                                            })
+                                            .flatten()
+                                        })
+                                        .unwrap_or(0),
+                                );
+                            }
+                            if let Some(len) = content_len
+                                && buf.len() >= head_end + len
+                            {
+                                break;
+                            }
+                        },
+                    }
+                }
+                String::from_utf8_lossy(&buf).into_owned()
+            }
+
+            tls.write_all(b"GET / HTTP/1.1\r\nHost: a.example.com\r\n\r\n")
+                .await
+                .unwrap();
+            tls.flush().await.unwrap();
+            let r1 = read_tls_http_frame(&mut tls).await;
+            assert!(r1.starts_with("HTTP/1.1 200 OK"), "{r1}");
+
+            live_conf.tls_client_ca =
+                Some(ca_path.to_string_lossy().into_owned());
+            live_conf.tls_client_auth_optional = false;
+            assert_eq!(
+                true,
+                try_reload_server_runtime(&server_name, &live_conf).unwrap()
+            );
+
+            tls.write_all(
+                b"GET / HTTP/1.1\r\nHost: a.example.com\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            tls.flush().await.unwrap();
+            let r2 = read_tls_http_frame(&mut tls).await;
+            assert!(r2.starts_with("HTTP/1.1 421"), "{r2}");
+        }
+
+        drop(_cleanup);
+        let _ = tokio::time::timeout(Duration::from_secs(2), srv_task).await;
+    }
+
+    #[cfg(feature = "openssl")]
+    #[tokio::test]
+    async fn test_openssl_loopback_tls_per_sni_coalescing_and_acme_421() {
+        use pingap_certificate::{
+            parse_certificates, remove_acme_alpn_cert, set_acme_alpn_cert,
+        };
+        use pingap_config::CertificateConf;
+        use pingora::tls::pkey::PKey;
+        use pingora::tls::ssl::{SslConnector, SslMethod, SslVerifyMode};
+        use pingora::tls::x509::X509;
+        use std::io::{ErrorKind, Read, Write};
+
+        struct Cleanup {
+            server_name: String,
+            acme_domain: String,
+            stop: tokio::sync::watch::Sender<bool>,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = self.stop.send(true);
+                SERVER_REGISTRY.write().remove(&self.server_name);
+                remove_acme_alpn_cert(&self.acme_domain);
+            }
+        }
+
+        let (ca_a, _, leaf_a, key_a, client_a, client_a_key, _, _) =
+            build_server_test_ca_and_leaf("CA A", &["a.test"], 101);
+        let (ca_b, _, leaf_b, key_b, _, _, _, _) =
+            build_server_test_ca_and_leaf("CA B", &["b.test"], 102);
+        let (_, _, def_leaf, def_key, _, _, _, _) =
+            build_server_test_ca_and_leaf("Def CA", &["def.test"], 103);
+
+        let be_hits = Arc::new(AtomicUsize::new(0));
+        let be_hits_srv = be_hits.clone();
+        let be_addr = spawn_http_test_backend(move |mut stream| {
+            let be_hits_srv = be_hits_srv.clone();
+            async move {
+                use tokio::io::AsyncWriteExt;
+                be_hits_srv.fetch_add(1, Ordering::Relaxed);
+                let _ = read_http_head_and_body(&mut stream).await;
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            }
+        })
+        .await;
+
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_addr = probe.local_addr().unwrap();
+        drop(probe);
+
+        let srv_name = format!("tls-sni-421-{}", next_test_id());
+        let acme_domain = format!("acme-421-{}.test", next_test_id());
+        let toml_cfg = format!(
+            r#"
+[upstreams.up]
+addrs = ["{be_addr}"]
+
+[locations.lo]
+upstream = "up"
+path = "/"
+
+[servers.{srv_name}]
+addr = "{proxy_addr}"
+locations = ["lo"]
+global_certificates = true
+"#
+        );
+
+        let (certs, errs) = parse_certificates(&HashMap::from([
+            (
+                "a".to_string(),
+                CertificateConf {
+                    domains: Some("a.test".to_string()),
+                    tls_cert: Some(leaf_a),
+                    tls_key: Some(key_a),
+                    tls_client_ca: Some(ca_a),
+                    tls_client_auth: Some("require".to_string()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "b".to_string(),
+                CertificateConf {
+                    domains: Some("b.test".to_string()),
+                    tls_cert: Some(leaf_b),
+                    tls_key: Some(key_b),
+                    tls_client_ca: Some(ca_b),
+                    tls_client_auth: Some("require".to_string()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "def".to_string(),
+                CertificateConf {
+                    is_default: Some(true),
+                    tls_cert: Some(def_leaf.clone()),
+                    tls_key: Some(def_key.clone()),
+                    ..Default::default()
+                },
+            ),
+        ]));
+        assert!(errs.is_empty(), "{errs:?}");
+
+        struct StaticCerts(Arc<DynamicCertificates>);
+        impl CertificateProvider for StaticCerts {
+            fn get(&self, sni: &str) -> Option<Arc<TlsCertificate>> {
+                self.get_pair(sni).first().cloned()
+            }
+            fn get_pair(
+                &self,
+                sni: &str,
+            ) -> pingap_certificate::CertificatePair {
+                pingap_certificate::lookup_certificates(&self.0, sni)
+            }
+            fn list(&self) -> Arc<DynamicCertificates> {
+                self.0.clone()
+            }
+            fn store(&self, _data: DynamicCertificates) {}
+            fn has_client_auth_overrides(&self) -> bool {
+                self.0.values().any(|c| c.client_auth.is_some())
+            }
+        }
+
+        set_acme_alpn_cert(
+            &acme_domain,
+            def_leaf.as_bytes(),
+            def_key.as_bytes(),
+        )
+        .unwrap();
+        let certs_arc = Arc::new(certs);
+        let cert_provider: Arc<dyn CertificateProvider> =
+            Arc::new(StaticCerts(Arc::clone(&certs_arc)));
+        let (guard_srv, _, _) = build_multi_route_server(
+            &toml_cfg,
+            vec!["lo".to_string()],
+            Some(Arc::clone(&cert_provider)),
+        );
+        let (server, server_name, _) = build_multi_route_server(
+            &toml_cfg,
+            vec!["lo".to_string()],
+            Some(Arc::clone(&cert_provider)),
+        );
+        let mut services = server
+            .run(Arc::new(configuration::ServerConf::default()))
+            .unwrap();
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let _cleanup = Cleanup {
+            server_name,
+            acme_domain: acme_domain.clone(),
+            stop: stop_tx,
+        };
+        let srv_task = tokio::spawn(async move {
+            let (tx, _rx) = tokio::sync::watch::channel(false);
+            let notifier = pingora::services::ServiceReadyNotifier::new(tx);
+            #[cfg(unix)]
+            services.lb.start_service(None, stop_rx, 1, notifier).await;
+            #[cfg(not(unix))]
+            services.lb.start_service(stop_rx, 1, notifier).await;
+        });
+
+        let acme_domain_loop = acme_domain.clone();
+        tokio::task::spawn_blocking(move || {
+            let read_frame = |tls: &mut pingora::tls::ssl::SslStream<
+                std::net::TcpStream,
+            >|
+             -> String {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 512];
+                let mut content_len: Option<usize> = None;
+                let mut head_end = 0usize;
+                loop {
+                    match tls.read(&mut tmp) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            buf.extend_from_slice(&tmp[..n]);
+                            if content_len.is_none()
+                                && let Some(pos) =
+                                    buf.windows(4).position(|w| w == b"\r\n\r\n")
+                            {
+                                head_end = pos + 4;
+                                let head = String::from_utf8_lossy(&buf[..pos]);
+                                content_len = Some(
+                                    head.lines()
+                                        .find_map(|l| {
+                                            let (k, v) = l.split_once(':')?;
+                                            k.eq_ignore_ascii_case(
+                                                "content-length",
+                                            )
+                                            .then(|| {
+                                                v.trim().parse::<usize>().ok()
+                                            })
+                                            .flatten()
+                                        })
+                                        .unwrap_or(0),
+                                );
+                            }
+                            if let Some(len) = content_len
+                                && buf.len() >= head_end + len
+                            {
+                                break;
+                            }
+                        },
+                    }
+                }
+                String::from_utf8_lossy(&buf).into_owned()
+            };
+
+            let connect_tcp = || loop {
+                match std::net::TcpStream::connect_timeout(
+                    &proxy_addr,
+                    Duration::from_secs(1),
+                ) {
+                    Ok(s) => {
+                        let _ =
+                            s.set_read_timeout(Some(Duration::from_secs(2)));
+                        break s;
+                    },
+                    Err(e) if e.kind() == ErrorKind::ConnectionRefused => {
+                        std::thread::sleep(Duration::from_millis(20));
+                    },
+                    Err(e) => panic!("connect failed: {e}"),
+                }
+            };
+
+            // 1. Handshake as `a.test` with CA-A client cert; coalescing `Host: b.test` -> 421.
+            let mut b1 = SslConnector::builder(SslMethod::tls()).unwrap();
+            b1.set_verify(SslVerifyMode::NONE);
+            let x509 = X509::from_pem(client_a.as_bytes()).unwrap();
+            let pkey =
+                PKey::private_key_from_pem(client_a_key.as_bytes()).unwrap();
+            b1.set_certificate(&x509).unwrap();
+            b1.set_private_key(&pkey).unwrap();
+            let ssl1 =
+                b1.build().configure().unwrap().into_ssl("a.test").unwrap();
+            let mut tls1 = ssl1.connect(connect_tcp()).unwrap();
+
+            tls1.write_all(b"GET / HTTP/1.1\r\nHost: a.test\r\n\r\n")
+                .unwrap();
+            tls1.flush().unwrap();
+            let ok = read_frame(&mut tls1);
+            assert!(ok.starts_with("HTTP/1.1 200 OK"), "{ok}");
+
+            tls1.write_all(
+                b"GET / HTTP/1.1\r\nHost: b.test\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+            tls1.flush().unwrap();
+            let misdirected = read_frame(&mut tls1);
+            assert!(misdirected.starts_with("HTTP/1.1 421"), "{misdirected}");
+
+            // 2. ALPN `acme-tls/1` completes TLS handshake on the ticketless ACME context
+            //    and closes immediately via Pingora's custom ALPN session handler without
+            //    forwarding HTTP application traffic to upstream backends.
+            let mut b2 = SslConnector::builder(SslMethod::tls()).unwrap();
+            b2.set_verify(SslVerifyMode::NONE);
+            let mut ssl2 = b2
+                .build()
+                .configure()
+                .unwrap()
+                .into_ssl(&acme_domain_loop)
+                .unwrap();
+            ssl2.set_alpn_protos(b"\x0aacme-tls/1").unwrap();
+            let mut tls2 = ssl2.connect(connect_tcp()).unwrap();
+            assert_eq!(
+                Some(b"acme-tls/1".as_slice()),
+                tls2.ssl().selected_alpn_protocol()
+            );
+            let _ = tls2.write_all(
+                format!(
+                    "GET / HTTP/1.1\r\nHost: {acme_domain_loop}\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            let _ = tls2.flush();
+            let acme_resp = read_frame(&mut tls2);
+            assert!(acme_resp.is_empty(), "{acme_resp}");
+        })
+        .await
+        .unwrap();
+        assert_eq!(1, be_hits.load(Ordering::Relaxed));
+
+        // Defense-in-depth HTTP guard: if an `acme-tls/1` TLS stream ever enters
+        // `early_request_filter` -> `check_client_auth_coalescing`, it fails with 421.
+        {
+            use pingap_certificate::{GlobalCertificate, TlsSettingParams};
+            use pingora::protocols::l4::stream::Stream as L4Stream;
+            use pingora::protocols::tls::server::handshake_with_callback;
+            use pingora::tls::ssl::{
+                SslAcceptor, SslConnector, SslMethod, SslVerifyMode,
+            };
+
+            let global_cert =
+                GlobalCertificate::new(Arc::clone(&cert_provider));
+            let mut tls_settings = global_cert
+                .new_tls_settings(&TlsSettingParams {
+                    server_name: "acme-guard".to_string(),
+                    ..Default::default()
+                })
+                .unwrap();
+            let acceptor = std::mem::replace(
+                &mut *tls_settings,
+                SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap(),
+            )
+            .build();
+            let acme_listener =
+                tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let acme_addr = acme_listener.local_addr().unwrap();
+            let acme_host = acme_domain.clone();
+            let cli_task = tokio::task::spawn_blocking(move || {
+                let tcp = std::net::TcpStream::connect(acme_addr).unwrap();
+                let mut b = SslConnector::builder(SslMethod::tls()).unwrap();
+                b.set_verify(SslVerifyMode::NONE);
+                let mut ssl = b
+                    .build()
+                    .configure()
+                    .unwrap()
+                    .into_ssl(&acme_host)
+                    .unwrap();
+                ssl.set_alpn_protos(b"\x0aacme-tls/1").unwrap();
+                let mut tls = ssl.connect(tcp).unwrap();
+                tls.write_all(
+                    format!("GET / HTTP/1.1\r\nHost: {acme_host}\r\n\r\n")
+                        .as_bytes(),
+                )
+                .unwrap();
+                tls.flush().unwrap();
+                tls
+            });
+            let (sock, _) = acme_listener.accept().await.unwrap();
+            let tls_stream = handshake_with_callback(
+                &acceptor,
+                L4Stream::from(sock),
+                &global_cert,
+            )
+            .await
+            .unwrap();
+            let mut session = Session::new_h1(Box::new(tls_stream));
+            session.read_request().await.unwrap();
+            let mut ctx = Ctx::new();
+            ctx.conn.tls_version = Some("TLSv1.3".into());
+            let err = guard_srv
+                .check_client_auth_coalescing(&session, &ctx)
+                .unwrap_err();
+            assert_eq!(pingora::ErrorType::HTTPStatus(421), *err.etype());
+            drop(session);
+            let _ = cli_task.await;
+        }
+
+        drop(_cleanup);
+        let _ = tokio::time::timeout(Duration::from_secs(2), srv_task).await;
+    }
+
+    #[tokio::test]
+    async fn test_proxy_http_match_methods_end_to_end() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let methods_addr = spawn_http_test_backend(|mut stream| async move {
+            let mut head = Vec::new();
+            let mut tmp = [0u8; 512];
+            while let Ok(n) = stream.read(&mut tmp).await {
+                if n == 0 {
+                    break;
+                }
+                head.extend_from_slice(&tmp[..n]);
+                if head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let is_head = head.starts_with(b"HEAD ");
+            let body = if is_head { b"".as_slice() } else { b"matched-methods".as_slice() };
+            let resp = "HTTP/1.1 200 OK\r\nX-Route: methods\r\nContent-Length: 15\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(resp.as_bytes()).await;
+            if !body.is_empty() {
+                let _ = stream.write_all(body).await;
+            }
+        })
+        .await;
+
+        let fallback_addr = spawn_http_test_backend(|mut stream| async move {
+            let _ = read_http_head_and_body(&mut stream).await;
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nX-Route: fallback\r\nContent-Length: 22\r\nConnection: close\r\n\r\nfallback-unconditional",
+                )
+                .await;
+        })
+        .await;
+
+        let toml_cfg = format!(
+            r#"
+[upstreams.u_methods]
+addrs = ["{methods_addr}"]
+
+[upstreams.u_fallback]
+addrs = ["{fallback_addr}"]
+
+[locations.loc_methods]
+upstream = "u_methods"
+path = "/api"
+match_methods = ["options", "Head"]
+
+[locations.loc_only_get]
+upstream = "u_methods"
+path = "/only-get"
+match_methods = ["get"]
+
+[locations.loc_fallback]
+upstream = "u_fallback"
+path = "/api"
+
+[servers.web]
+addr = "127.0.0.1:0"
+locations = ["loc_methods", "loc_only_get", "loc_fallback"]
+"#
+        );
+
+        let (server, _, _) = build_multi_route_server(
+            &toml_cfg,
+            vec![
+                "loc_methods".to_string(),
+                "loc_only_get".to_string(),
+                "loc_fallback".to_string(),
+            ],
+            None,
+        );
+        let (proxy_addr, proxy_task) = spawn_http_proxy_app(server).await;
+
+        let send_http = async |raw: &[u8]| -> String {
+            let mut client =
+                tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+            client.write_all(raw).await.unwrap();
+            let mut out = Vec::new();
+            let mut tmp = [0u8; 1024];
+            while let Ok(n) = client.read(&mut tmp).await {
+                if n == 0 {
+                    break;
+                }
+                out.extend_from_slice(&tmp[..n]);
+            }
+            String::from_utf8_lossy(&out).into_owned()
+        };
+
+        let opts = send_http(
+            b"OPTIONS /api HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(opts.starts_with("HTTP/1.1 200 OK"), "{opts}");
+        assert!(
+            opts.contains("X-Route: methods")
+                || opts.contains("x-route: methods"),
+            "{opts}"
+        );
+        assert!(opts.ends_with("matched-methods"), "{opts}");
+
+        let head = send_http(
+            b"HEAD /api HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+        assert!(
+            head.contains("X-Route: methods")
+                || head.contains("x-route: methods"),
+            "{head}"
+        );
+
+        // Non-matching method falls through to unconditional route on `/api`.
+        let post_api = send_http(
+            b"POST /api HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(post_api.starts_with("HTTP/1.1 200 OK"), "{post_api}");
+        assert!(post_api.ends_with("fallback-unconditional"), "{post_api}");
+
+        let get_only = send_http(
+            b"GET /only-get HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(get_only.starts_with("HTTP/1.1 200 OK"), "{get_only}");
+
+        // Method mismatch with no unconditional fallback produces 404, never 405.
+        let post_only = send_http(
+            b"POST /only-get HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(post_only.starts_with("HTTP/1.1 404"), "{post_only}");
+
+        proxy_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_should_retry_credential_respects_truncated_retry_buffer() {
+        struct CooldownHook {
+            cooldowns: Arc<AtomicU64>,
+        }
+        impl pingap_core::UpstreamAttemptHook for CooldownHook {
+            fn prepare_upstream_request(
+                &mut self,
+                _upstream_request: &mut RequestHeader,
+            ) -> pingora::Result<()> {
+                Ok(())
+            }
+            fn on_upstream_status(
+                &mut self,
+                status: StatusCode,
+            ) -> pingap_core::UpstreamAttemptAction {
+                if status == StatusCode::TOO_MANY_REQUESTS {
+                    self.cooldowns.fetch_add(1, Ordering::Relaxed);
+                    pingap_core::UpstreamAttemptAction::RetryWithFreshCredential
+                } else {
+                    pingap_core::UpstreamAttemptAction::None
+                }
+            }
+        }
+
+        let build_post_session = |body_len: usize| async move {
+            let mut req = format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: api.example\r\nContent-Length: {body_len}\r\n\r\n"
+            )
+            .into_bytes();
+            req.resize(req.len() + body_len, b'a');
+            let (mut client, server_side) = tokio::io::duplex(body_len + 1024);
+            tokio::spawn(async move {
+                use tokio::io::AsyncWriteExt;
+                let _ = client.write_all(&req).await;
+                let _ = client.shutdown().await;
+            });
+            let mut session = Session::new_h1(Box::new(server_side));
+            session.read_request().await.unwrap();
+            session.as_mut().enable_retry_buffering();
+            while session.read_request_body().await.unwrap().is_some() {}
+            session
+        };
+
+        let server = new_server();
+        let cooldowns = Arc::new(AtomicU64::new(0));
+
+        // 1. Body exceeding Pingora's 64 KiB retry buffer truncates -> cooldown recorded,
+        //    no retry attempted.
+        let mut truncated_session = build_post_session(64 * 1024 + 1).await;
+        assert_eq!(true, truncated_session.as_ref().retry_buffer_truncated());
+        let mut ctx = Ctx::default();
+        ctx.upstream.address = "127.0.0.1:9000".into();
+        ctx.push_upstream_attempt_hook(Box::new(CooldownHook {
+            cooldowns: cooldowns.clone(),
+        }));
+        let mut resp_429 = ResponseHeader::build(429, None).unwrap();
+        let res = server
+            .upstream_response_filter(
+                &mut truncated_session,
+                &mut resp_429,
+                &mut ctx,
+            )
+            .await;
+        assert!(res.is_ok(), "truncated POST body must not be replayed");
+        assert_eq!(1, cooldowns.load(Ordering::Relaxed));
+        assert_eq!(false, ctx.state.retrying_credential);
+        assert_eq!(0, ctx.upstream.retries);
+
+        // 2. Body fitting inside the 64 KiB retry buffer records cooldown AND retries.
+        let mut complete_session = build_post_session(64 * 1024).await;
+        assert_eq!(false, complete_session.as_ref().retry_buffer_truncated());
+        let mut ctx2 = Ctx::default();
+        ctx2.upstream.address = "127.0.0.1:9000".into();
+        ctx2.push_upstream_attempt_hook(Box::new(CooldownHook {
+            cooldowns: cooldowns.clone(),
+        }));
+        let mut resp_429_2 = ResponseHeader::build(429, None).unwrap();
+        let err = server
+            .upstream_response_filter(
+                &mut complete_session,
+                &mut resp_429_2,
+                &mut ctx2,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(true, err.retry());
+        assert_eq!(2, cooldowns.load(Ordering::Relaxed));
+        assert_eq!(true, ctx2.state.retrying_credential);
+    }
+
+    #[tokio::test]
+    async fn test_slow_outlier_edge_cases_and_recovery_via_server() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // (a) Fast 103 Early Hints followed by slow 200 OK triggers slow ejection.
+        let id = next_test_id();
+        let early_slow_addr = spawn_http_test_backend(|mut stream| async move {
+            read_http_head_and_body(&mut stream).await;
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 103 Early Hints\r\nLink: </app.css>; rel=preload\r\n\r\n",
+                )
+                .await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nlate-ok",
+                )
+                .await;
+        })
+        .await;
+        let toml_early = format!(
+            r#"
+[upstreams.early_up]
+addrs = ["{early_slow_addr}"]
+backend_slow_threshold = "60ms"
+circuit_break_max_consecutive_failures = 1
+circuit_break_open_duration = "30s"
+
+[locations.lo]
+upstream = "early_up"
+path = "/"
+
+[servers.test]
+addr = "127.0.0.1:0"
+locations = ["lo"]
+"#
+        );
+        let srv_early = new_server_from(&toml_early, None);
+        let up_early = srv_early.upstream_provider.get("early_up").unwrap();
+        let (addr_early, task_early) = spawn_http_proxy_app(srv_early).await;
+        let mut c1 = tokio::net::TcpStream::connect(addr_early).await.unwrap();
+        let path_early = format!("/early-slow-{id}");
+        c1.write_all(
+            format!(
+                "GET {path_early} HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut resp1 = Vec::new();
+        c1.read_to_end(&mut resp1).await.unwrap();
+        let resp1 = String::from_utf8_lossy(&resp1);
+        assert!(resp1.contains("200 OK"), "{resp1}");
+        assert!(resp1.contains("late-ok"), "{resp1}");
+        assert_eq!(
+            Some(&1),
+            up_early.stats().circuit_states.get(&early_slow_addr)
+        );
+        assert!(
+            pingap_core::recent_events(
+                Some(pingap_core::RecentEventKind::Slow),
+                50,
+            )
+            .iter()
+            .any(|ev| ev.uri.as_deref() == Some(path_early.as_str()))
+        );
+        task_early.abort();
+
+        // (b) Upgraded WebSocket tunnel duration after 101 Switching Protocols does NOT trigger slow outlier ejection.
+        let ws_addr = spawn_http_test_backend(|mut stream| async move {
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 512];
+            while let Ok(n) = stream.read(&mut tmp).await {
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+                )
+                .await;
+            let mut frame = [0u8; 2];
+            if stream.read_exact(&mut frame).await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let _ = stream.write_all(&frame).await;
+            }
+        })
+        .await;
+        let toml_ws = format!(
+            r#"
+[upstreams.ws_up]
+addrs = ["{ws_addr}"]
+backend_slow_threshold = "60ms"
+circuit_break_max_consecutive_failures = 1
+circuit_break_open_duration = "30s"
+
+[locations.lo]
+upstream = "ws_up"
+path = "/"
+
+[servers.test]
+addr = "127.0.0.1:0"
+locations = ["lo"]
+"#
+        );
+        let srv_ws = new_server_from(&toml_ws, None);
+        let up_ws = srv_ws.upstream_provider.get("ws_up").unwrap();
+        let (addr_ws, task_ws) = spawn_http_proxy_app(srv_ws).await;
+        let mut c2 = tokio::net::TcpStream::connect(addr_ws).await.unwrap();
+        let path_ws = format!("/ws-{id}");
+        c2.write_all(
+            format!(
+                "GET {path_ws} HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut head_ws = Vec::new();
+        let mut tmp = [0u8; 256];
+        loop {
+            let n = c2.read(&mut tmp).await.unwrap();
+            assert_ne!(0, n);
+            head_ws.extend_from_slice(&tmp[..n]);
+            if head_ws.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        assert!(
+            String::from_utf8_lossy(&head_ws).starts_with("HTTP/1.1 101"),
+            "{:?}",
+            String::from_utf8_lossy(&head_ws)
+        );
+        c2.write_all(b"hi").await.unwrap();
+        let mut echo = Vec::new();
+        c2.read_to_end(&mut echo).await.unwrap();
+        assert_eq!(b"hi", &echo[..]);
+        assert_ne!(Some(&1), up_ws.stats().circuit_states.get(&ws_addr));
+        assert_eq!(
+            false,
+            pingap_core::recent_events(
+                Some(pingap_core::RecentEventKind::Slow),
+                50,
+            )
+            .iter()
+            .any(|ev| ev.uri.as_deref() == Some(path_ws.as_str()))
+        );
+        task_ws.abort();
+
+        // (c) Upstream retry resets `header_wait_started_at` per attempt so Attempt 1 latency
+        //     never penalizes a fast Attempt 2 backend.
+        let slow_drop_addr = spawn_http_test_backend(|mut stream| async move {
+            read_http_head_and_body(&mut stream).await;
+            tokio::time::sleep(Duration::from_millis(90)).await;
+            drop(stream);
+        })
+        .await;
+        let fast_retry_addr = spawn_http_test_backend(|mut stream| async move {
+            read_http_head_and_body(&mut stream).await;
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nfast-ok",
+                )
+                .await;
+        })
+        .await;
+        let toml_retry = format!(
+            r#"
+[upstreams.retry_up]
+algo = "round_robin"
+addrs = ["{slow_drop_addr}", "{fast_retry_addr}"]
+backend_slow_threshold = "50ms"
+circuit_break_max_consecutive_failures = 1
+circuit_break_open_duration = "30s"
+
+[locations.lo]
+upstream = "retry_up"
+path = "/"
+max_retries = 2
+
+[servers.test]
+addr = "127.0.0.1:0"
+locations = ["lo"]
+"#
+        );
+        let srv_retry = new_server_from(&toml_retry, None);
+        let up_retry = srv_retry.upstream_provider.get("retry_up").unwrap();
+
+        // Direct unit check on `error_while_proxy` clearing `header_wait_started_at`.
+        let peer_drop = HttpPeer::new(&slow_drop_addr, false, String::new());
+        let mock_io = Builder::new()
+            .read(b"GET /reset-timer HTTP/1.1\r\nHost: a\r\n\r\n")
+            .build();
+        let mut s_unit = Session::new_h1(Box::new(mock_io));
+        s_unit.read_request().await.unwrap();
+        let mut ctx_unit = Ctx::default();
+        ctx_unit.upstream.address = slow_drop_addr.clone().into();
+        ctx_unit.upstream.upstream_instance = Some(up_retry.clone());
+        ctx_unit.upstream.header_wait_started_at =
+            Some(Instant::now() - Duration::from_millis(120));
+        let mut err_retry =
+            pingora::Error::new_up(pingora::ErrorType::ReadError);
+        err_retry.retry = pingora::RetryType::Decided(true);
+        let returned_err = srv_retry.error_while_proxy(
+            &peer_drop,
+            &mut s_unit,
+            err_retry,
+            &mut ctx_unit,
+            false,
+        );
+        assert_eq!(true, returned_err.retry());
+        assert_eq!(true, ctx_unit.upstream.header_wait_started_at.is_none());
+
+        let (addr_retry, task_retry) = spawn_http_proxy_app(srv_retry).await;
+        let mut c3 = tokio::net::TcpStream::connect(addr_retry).await.unwrap();
+        let path_retry = format!("/retry-reset-{id}");
+        c3.write_all(
+            format!(
+                "GET {path_retry} HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut resp3 = Vec::new();
+        c3.read_to_end(&mut resp3).await.unwrap();
+        let resp3 = String::from_utf8_lossy(&resp3);
+        assert!(resp3.ends_with("fast-ok"), "{resp3}");
+        assert_ne!(
+            Some(&1),
+            up_retry.stats().circuit_states.get(&fast_retry_addr)
+        );
+        assert_eq!(
+            false,
+            pingap_core::recent_events(
+                Some(pingap_core::RecentEventKind::Slow),
+                50,
+            )
+            .iter()
+            .any(|ev| ev.uri.as_deref() == Some(path_retry.as_str()))
+        );
+        task_retry.abort();
+
+        // (d) Open -> HalfOpen -> Closed recovery driven through live `Server`.
+        let hits = Arc::new(AtomicU64::new(0));
+        let delay_ms = Arc::new(AtomicU64::new(90));
+        let hits_c = hits.clone();
+        let delay_c = delay_ms.clone();
+        let rec_addr = spawn_http_test_backend(move |mut stream| {
+            let hits = hits_c.clone();
+            let delay = delay_c.clone();
+            async move {
+                read_http_head_and_body(&mut stream).await;
+                hits.fetch_add(1, Ordering::Relaxed);
+                let ms = delay.load(Ordering::Relaxed);
+                if ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                }
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            }
+        })
+        .await;
+        let toml_rec = format!(
+            r#"
+[upstreams.rec_up]
+addrs = ["{rec_addr}"]
+backend_slow_threshold = "50ms"
+circuit_break_max_consecutive_failures = 1
+circuit_break_open_duration = "90ms"
+circuit_break_half_open_consecutive_success_threshold = 2
+
+[locations.lo]
+upstream = "rec_up"
+path = "/"
+max_retries = 0
+
+[servers.test]
+addr = "127.0.0.1:0"
+locations = ["lo"]
+"#
+        );
+        let srv_rec = new_server_from(&toml_rec, None);
+        let up_rec = srv_rec.upstream_provider.get("rec_up").unwrap();
+        let (addr_rec, task_rec) = spawn_http_proxy_app(srv_rec).await;
+
+        let req_once = async || -> String {
+            let mut client =
+                tokio::net::TcpStream::connect(addr_rec).await.unwrap();
+            client
+                .write_all(b"GET /rec HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let mut out = Vec::new();
+            client.read_to_end(&mut out).await.unwrap();
+            String::from_utf8_lossy(&out).into_owned()
+        };
+
+        // Closed -> Open on slow 200.
+        assert!(req_once().await.ends_with("ok"));
+        assert_eq!(Some(&1), up_rec.stats().circuit_states.get(&rec_addr));
+
+        // While Open, request is rejected with 503 without dialing backend.
+        let rejected = req_once().await;
+        assert!(rejected.starts_with("HTTP/1.1 503"), "{rejected}");
+        assert_eq!(1, hits.load(Ordering::Relaxed));
+
+        // After open duration, first fast probe moves Open(1) -> HalfOpen(2).
+        delay_ms.store(0, Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(110)).await;
+        assert!(req_once().await.ends_with("ok"));
+        assert_eq!(Some(&2), up_rec.stats().circuit_states.get(&rec_addr));
+
+        // Second consecutive fast probe moves HalfOpen(2) -> Closed(0).
+        assert!(req_once().await.ends_with("ok"));
+        assert_eq!(Some(&0), up_rec.stats().circuit_states.get(&rec_addr));
+        task_rec.abort();
+    }
+
+    #[tokio::test]
+    async fn test_slow_outlier_502_records_both_slow_and_5xx_rings() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let id = next_test_id();
+        let addr_502 = spawn_http_test_backend(|mut stream| async move {
+            read_http_head_and_body(&mut stream).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbad",
+                )
+                .await;
+        })
+        .await;
+
+        let toml_502 = format!(
+            r#"
+[upstreams.slow_502_up]
+addrs = ["{addr_502}"]
+backend_slow_threshold = "60ms"
+circuit_break_max_consecutive_failures = 1
+circuit_break_open_duration = "30s"
+
+[locations.lo]
+upstream = "slow_502_up"
+path = "/"
+max_retries = 0
+
+[servers.test]
+addr = "127.0.0.1:0"
+locations = ["lo"]
+"#
+        );
+        let srv = new_server_from(&toml_502, None);
+        let (proxy_addr, proxy_task) = spawn_http_proxy_app(srv).await;
+
+        let path = format!("/slow-502-dual-{id}");
+        let mut client =
+            tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+        client
+            .write_all(
+                format!(
+                    "GET {path} HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut out = Vec::new();
+        client.read_to_end(&mut out).await.unwrap();
+        let resp = String::from_utf8_lossy(&out);
+        assert!(resp.starts_with("HTTP/1.1 502"), "{resp}");
+
+        assert!(
+            pingap_core::recent_events(
+                Some(pingap_core::RecentEventKind::Slow),
+                50,
+            )
+            .iter()
+            .any(|ev| ev.uri.as_deref() == Some(path.as_str())
+                && ev.status == Some(502)
+                && ev.category.as_deref() == Some("slow_502_up")),
+            "expected Slow recent event for {path}"
+        );
+        assert!(
+            pingap_core::recent_events(
+                Some(pingap_core::RecentEventKind::Status5xx),
+                50,
+            )
+            .iter()
+            .any(|ev| ev.uri.as_deref() == Some(path.as_str())
+                && ev.status == Some(502)),
+            "expected Status5xx recent event for {path}"
+        );
+        proxy_task.abort();
+    }
+
+    #[cfg(feature = "tracing")]
+    #[tokio::test]
+    async fn test_live_server_otlp_exporter_request_trace_lifecycle() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct Cleanup(String, tokio::sync::watch::Sender<bool>);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = self.1.send(true);
+                SERVER_REGISTRY.write().remove(&self.0);
+                let _ = pingap_otel::remove_server_tracer(&self.0);
+            }
+        }
+
+        let be_addr = spawn_http_test_backend(|mut stream| async move {
+            let _ = read_http_head_and_body(&mut stream).await;
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                )
+                .await;
+        })
+        .await;
+
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_addr = probe.local_addr().unwrap();
+        drop(probe);
+
+        let srv_name = format!("otel-e2e-{}", next_test_id());
+        let toml_cfg = format!(
+            r#"
+[upstreams.up]
+addrs = ["{be_addr}"]
+
+[locations.lo]
+upstream = "up"
+path = "/"
+
+[servers.{srv_name}]
+addr = "{proxy_addr}"
+locations = ["lo"]
+"#
+        );
+        let (server, server_name, pingap_conf) =
+            build_multi_route_server(&toml_cfg, vec!["lo".to_string()], None);
+        let runtime_handle = server.runtime.clone();
+        let mut live_conf = parse_from_conf(pingap_conf).pop().unwrap();
+        let mut services = server
+            .run(Arc::new(configuration::ServerConf::default()))
+            .unwrap();
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let _cleanup = Cleanup(server_name.clone(), stop_tx);
+        let srv_task = tokio::spawn(async move {
+            let (tx, _rx) = tokio::sync::watch::channel(false);
+            let notifier = pingora::services::ServiceReadyNotifier::new(tx);
+            #[cfg(unix)]
+            services.lb.start_service(None, stop_rx, 1, notifier).await;
+            #[cfg(not(unix))]
+            services.lb.start_service(stop_rx, 1, notifier).await;
+        });
+
+        // Wait until the live server starts accepting requests.
+        let send_ok = async || -> String {
+            let mut client = loop {
+                match tokio::net::TcpStream::connect(proxy_addr).await {
+                    Ok(s) => break s,
+                    Err(e)
+                        if e.kind()
+                            == std::io::ErrorKind::ConnectionRefused =>
+                    {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    },
+                    Err(e) => panic!("connect failed: {e}"),
+                }
+            };
+            client
+                .write_all(b"GET /otel-live HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let mut out = Vec::new();
+            client.read_to_end(&mut out).await.unwrap();
+            String::from_utf8_lossy(&out).into_owned()
+        };
+
+        assert!(send_ok().await.ends_with("ok"));
+        assert_eq!(false, runtime_handle.load().enabled_otel);
+
+        // Enable otlp_exporter live -> requests run full traced lifecycle cleanly.
+        live_conf.otlp_exporter = Some(
+            "http://127.0.0.1:4318?protocol=http&sampler=always_on".to_string(),
+        );
+        assert_eq!(
+            true,
+            try_reload_server_runtime(&server_name, &live_conf).unwrap()
+        );
+        assert_eq!(true, runtime_handle.load().enabled_otel);
+        assert!(pingap_otel::new_http_proxy_tracer(&server_name).is_some());
+        assert!(send_ok().await.ends_with("ok"));
+
+        // Disable otlp_exporter live -> reverts cleanly without disrupting traffic.
+        live_conf.otlp_exporter = None;
+        assert_eq!(
+            true,
+            try_reload_server_runtime(&server_name, &live_conf).unwrap()
+        );
+        assert_eq!(false, runtime_handle.load().enabled_otel);
+        assert!(pingap_otel::new_http_proxy_tracer(&server_name).is_none());
+        assert!(send_ok().await.ends_with("ok"));
+
+        drop(_cleanup);
+        let _ = tokio::time::timeout(Duration::from_secs(2), srv_task).await;
+    }
 }

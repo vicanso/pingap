@@ -139,3 +139,68 @@ impl HealthCheck for UdpHealthCheck {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pretty_assertions::assert_eq;
+
+    #[tokio::test]
+    async fn test_udp_health_check_silent_socket_timeout_504() {
+        let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = silent.local_addr().unwrap();
+        let conf = HealthCheckConf::try_from(
+            "udp://udp_silent?expect=pong&read_timeout=60ms",
+        )
+        .unwrap();
+        let check = UdpHealthCheck::new("udp_silent", &conf, None);
+        let backend = Backend::new(&addr.to_string()).unwrap();
+        let err = check.check(&backend).await.unwrap_err();
+        assert_eq!(&pingora::ErrorType::HTTPStatus(504), err.etype());
+        assert_eq!(true, err.to_string().contains("timeout"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn test_udp_health_check_ipv6_responder() {
+        let responder = UdpSocket::bind("[::1]:0").await.unwrap();
+        let resp_addr = responder.local_addr().unwrap();
+        let resp_task = tokio::spawn(async move {
+            let mut buf = [0u8; 32];
+            let (n, peer) = responder.recv_from(&mut buf).await.unwrap();
+            assert_eq!(b"ping", &buf[..n]);
+            responder.send_to(b"pong", peer).await.unwrap();
+        });
+
+        let conf = HealthCheckConf::try_from(
+            "udp://udp_v6?send=ping&expect=pong&read_timeout=300ms",
+        )
+        .unwrap();
+        let check = UdpHealthCheck::new("udp_v6", &conf, None);
+        let backend = Backend::new(&resp_addr.to_string()).unwrap();
+        assert_eq!(
+            Ok(()),
+            check.check(&backend).await.map_err(|e| e.to_string())
+        );
+        resp_task.await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_udp_health_check_unix_backend_returns_500() {
+        let unix = std::os::unix::net::SocketAddr::from_pathname(
+            "/tmp/pingap-udp-hc-test.sock",
+        )
+        .unwrap();
+        let backend = Backend {
+            addr: pingora::protocols::l4::socket::SocketAddr::Unix(unix),
+            weight: 1,
+            ext: http::Extensions::new(),
+        };
+        let conf =
+            HealthCheckConf::try_from("udp://udp_unix?read_timeout=60ms")
+                .unwrap();
+        let check = UdpHealthCheck::new("udp_unix", &conf, None);
+        let err = check.check(&backend).await.unwrap_err();
+        assert_eq!(&pingora::ErrorType::HTTPStatus(500), err.etype());
+    }
+}

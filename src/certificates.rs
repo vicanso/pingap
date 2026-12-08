@@ -24,20 +24,31 @@ use pingap_config::{CertificateConf, Hashable};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::LazyLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+
+struct CertificateSnapshot {
+    map: Arc<DynamicCertificates>,
+    has_client_auth_overrides: bool,
+}
+
+impl CertificateSnapshot {
+    fn new(data: DynamicCertificates) -> Self {
+        let has_client_auth_overrides =
+            data.values().any(|cert| cert.client_auth.is_some());
+        Self {
+            map: Arc::new(data),
+            has_client_auth_overrides,
+        }
+    }
+}
 
 struct Provider {
-    certificates: ArcSwap<DynamicCertificates>,
-    has_client_auth_overrides: AtomicBool,
+    certificates: ArcSwap<CertificateSnapshot>,
 }
 
 impl CertificateProvider for Provider {
     fn store(&self, data: DynamicCertificates) {
-        let has_overrides =
-            data.values().any(|cert| cert.client_auth.is_some());
-        self.has_client_auth_overrides
-            .store(has_overrides, Ordering::Release);
-        self.certificates.store(Arc::new(data));
+        self.certificates
+            .store(Arc::new(CertificateSnapshot::new(data)));
     }
     fn get(
         &self,
@@ -48,20 +59,21 @@ impl CertificateProvider for Provider {
     // The name itself, its wildcard, then the default certificate: each
     // with the two certificates it may have.
     fn get_pair(&self, sni: &str) -> CertificatePair {
-        lookup_certificates(&self.certificates.load(), sni)
+        lookup_certificates(&self.certificates.load().map, sni)
     }
     fn list(&self) -> Arc<DynamicCertificates> {
-        self.certificates.load().clone()
+        self.certificates.load().map.clone()
     }
     fn has_client_auth_overrides(&self) -> bool {
-        self.has_client_auth_overrides.load(Ordering::Acquire)
+        self.certificates.load().has_client_auth_overrides
     }
 }
 
 static CERTIFICATE_PROVIDER: LazyLock<Arc<Provider>> = LazyLock::new(|| {
     Arc::new(Provider {
-        certificates: ArcSwap::from_pointee(AHashMap::new()),
-        has_client_auth_overrides: AtomicBool::new(false),
+        certificates: ArcSwap::from_pointee(CertificateSnapshot::new(
+            AHashMap::new(),
+        )),
     })
 });
 
@@ -146,7 +158,8 @@ fn update_except(
     // The domains of the certificates left alone, as their entries have
     // them. Only looked at for a domain nothing else serves.
     let (claimed, _, _) = update_certificates(&theirs, &current);
-    CERTIFICATE_PROVIDER.certificates.rcu(|certificates| {
+    CERTIFICATE_PROVIDER.certificates.rcu(|snapshot| {
+        let certificates = &snapshot.map;
         let mut merged: DynamicCertificates = certificates
             .iter()
             .filter(|(_, cert)| cert.name.as_deref().is_none_or(&is_left))
@@ -218,7 +231,7 @@ fn update_except(
                     .or_insert_with(|| cert.clone());
             }
         }
-        merged
+        CertificateSnapshot::new(merged)
     });
     // Said at every reload it is so, as for the entries that are rebuilt.
     let store = CERTIFICATE_PROVIDER.list();
@@ -317,6 +330,10 @@ pub fn try_reload_certificate_files(
 }
 
 #[cfg(test)]
+pub(crate) static CERTIFICATE_PROVIDER_TEST_LOCK: tokio::sync::Mutex<()> =
+    tokio::sync::Mutex::const_new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use pingap_certificate::rcgen;
@@ -368,6 +385,7 @@ mod tests {
     /// said of it before its service stored a renewal.
     #[test]
     fn test_update_certificates_except_leaves_the_others() {
+        let _cert_lock = CERTIFICATE_PROVIDER_TEST_LOCK.blocking_lock();
         // The store is the process's, shared with every other test.
         let mine = |name: &str| name.starts_with("cfg8-");
         let static_v1 = new_conf("cfg8-static.test");
@@ -448,6 +466,7 @@ mod tests {
     /// name it had lost.
     #[test]
     fn test_update_certificates_except_hands_a_domain_over() {
+        let _cert_lock = CERTIFICATE_PROVIDER_TEST_LOCK.blocking_lock();
         let mine = |name: &str| name.starts_with("cfg8b-");
         let configs = |items: &[(&str, &CertificateConf)]| {
             items
@@ -500,6 +519,7 @@ mod tests {
     /// ACME was ever among the ones brought up to date.
     #[test]
     fn test_update_certificates_except_keeps_the_order_among_acme() {
+        let _cert_lock = CERTIFICATE_PROVIDER_TEST_LOCK.blocking_lock();
         let mine = |name: &str| name.starts_with("cfg8c-");
         let configs = |items: &[(&str, &CertificateConf)]| {
             items
@@ -625,6 +645,7 @@ mod tests {
     /// certificate takes from the other.
     #[test]
     fn test_two_certificates_of_a_domain_through_a_reload() {
+        let _cert_lock = CERTIFICATE_PROVIDER_TEST_LOCK.blocking_lock();
         let mine = |name: &str| name.starts_with("feat63-");
         let configs = |items: &[(&str, &CertificateConf)]| {
             items
@@ -741,6 +762,7 @@ mod tests {
     /// changed at every pass, with a reload reported each time.
     #[test]
     fn test_reload_certificate_files_with_two_for_a_domain() {
+        let _cert_lock = CERTIFICATE_PROVIDER_TEST_LOCK.blocking_lock();
         let mine = |name: &str| name.starts_with("rl-");
         let dir = tempfile::tempdir().unwrap();
         // `conf` with its certificate and key in files of `dir`.
@@ -842,5 +864,122 @@ mod tests {
                 .values()
                 .any(|cert| cert.name.as_deref().is_some_and(mine))
         );
+    }
+
+    #[cfg(feature = "openssl")]
+    fn new_ca_pem(cn: &str) -> String {
+        let mut ca_params =
+            rcgen::CertificateParams::new(vec![cn.to_string()]).unwrap();
+        ca_params.is_ca =
+            rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::CrlSign,
+        ];
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        ca_cert.pem()
+    }
+
+    #[cfg(feature = "openssl")]
+    #[test]
+    fn test_client_auth_overrides_flag_transitions_and_file_reload() {
+        struct ProviderCleanup;
+        impl Drop for ProviderCleanup {
+            fn drop(&mut self) {
+                try_update_certificates_except(&HashMap::new(), |_| false);
+            }
+        }
+
+        let _cert_lock = CERTIFICATE_PROVIDER_TEST_LOCK.blocking_lock();
+        let _cleanup = ProviderCleanup;
+        try_update_certificates_except(&HashMap::new(), |_| false);
+        assert_eq!(false, CERTIFICATE_PROVIDER.has_client_auth_overrides());
+
+        let dir = tempfile::tempdir().unwrap();
+        let cert_path = dir.path().join("leaf.pem");
+        let key_path = dir.path().join("leaf.key");
+        let ca_path = dir.path().join("ca.pem");
+
+        let leaf_v1 = new_conf("caflag.test");
+        std::fs::write(&cert_path, leaf_v1.tls_cert.as_deref().unwrap())
+            .unwrap();
+        std::fs::write(&key_path, leaf_v1.tls_key.as_deref().unwrap()).unwrap();
+        std::fs::write(&ca_path, new_ca_pem("Client CA v1")).unwrap();
+
+        let plain = CertificateConf {
+            domains: Some("caflag-plain.test".to_string()),
+            ..new_conf("caflag-plain.test")
+        };
+        let auth_file_conf = CertificateConf {
+            domains: Some("caflag.test".to_string()),
+            tls_cert: Some(cert_path.to_string_lossy().to_string()),
+            tls_key: Some(key_path.to_string_lossy().to_string()),
+            tls_client_ca: Some(ca_path.to_string_lossy().to_string()),
+            tls_client_auth: Some("require".to_string()),
+            ..Default::default()
+        };
+
+        // 1. Only plain certificate -> flag remains false.
+        let mut map =
+            HashMap::from([("caflag-plain".to_string(), plain.clone())]);
+        let (updated, errors) = try_update_certificates_except(&map, |_| false);
+        assert_eq!("", errors);
+        assert_eq!(vec!["caflag-plain".to_string()], updated);
+        assert_eq!(false, CERTIFICATE_PROVIDER.has_client_auth_overrides());
+
+        // 2. Adding a certificate with per-SNI client auth flips flag false -> true.
+        map.insert("caflag-auth".to_string(), auth_file_conf.clone());
+        let (updated, errors) = try_update_certificates_except(&map, |_| false);
+        assert_eq!("", errors);
+        assert_eq!(vec!["caflag-auth".to_string()], updated);
+        assert_eq!(true, CERTIFICATE_PROVIDER.has_client_auth_overrides());
+        assert_eq!(
+            (Vec::<String>::new(), String::new()),
+            try_reload_certificate_files(&map)
+        );
+
+        // 3. Invalid CA PEM overwrite keeps active cert + override intact.
+        std::fs::write(&ca_path, "-----BEGIN CERTIFICATE-----\nbad\n").unwrap();
+        let (updated, errors) = try_reload_certificate_files(&map);
+        assert_eq!(true, updated.is_empty());
+        assert_eq!(true, errors.contains("caflag-auth"), "{errors}");
+        assert_eq!(true, CERTIFICATE_PROVIDER.has_client_auth_overrides());
+
+        // 4. Valid CA PEM rotation reloads via try_reload_certificate_files (stays true).
+        std::fs::write(&ca_path, new_ca_pem("Client CA v2")).unwrap();
+        let (updated, errors) = try_reload_certificate_files(&map);
+        assert_eq!("", errors);
+        assert_eq!(vec!["caflag-auth".to_string()], updated);
+        assert_eq!(true, CERTIFICATE_PROVIDER.has_client_auth_overrides());
+
+        // 5. Removing client auth from the file-backed certificate flips true -> false
+        //    through try_reload_certificate_files.
+        let leaf_v2 = new_conf("caflag.test");
+        std::fs::write(&cert_path, leaf_v2.tls_cert.as_deref().unwrap())
+            .unwrap();
+        std::fs::write(&key_path, leaf_v2.tls_key.as_deref().unwrap()).unwrap();
+        let auth_removed = CertificateConf {
+            tls_client_ca: None,
+            tls_client_auth: None,
+            tls_client_crl: None,
+            ..auth_file_conf.clone()
+        };
+        map.insert("caflag-auth".to_string(), auth_removed);
+        let (updated, errors) = try_reload_certificate_files(&map);
+        assert_eq!("", errors);
+        assert_eq!(vec!["caflag-auth".to_string()], updated);
+        assert_eq!(false, CERTIFICATE_PROVIDER.has_client_auth_overrides());
+
+        // 6. Re-enable and then drop via try_update_certificates_except: false -> true -> false.
+        map.insert("caflag-auth".to_string(), auth_file_conf);
+        let (_, errors) = try_update_certificates_except(&map, |_| false);
+        assert_eq!("", errors);
+        assert_eq!(true, CERTIFICATE_PROVIDER.has_client_auth_overrides());
+
+        map.remove("caflag-auth");
+        let (_, errors) = try_update_certificates_except(&map, |_| false);
+        assert_eq!("", errors);
+        assert_eq!(false, CERTIFICATE_PROVIDER.has_client_auth_overrides());
     }
 }

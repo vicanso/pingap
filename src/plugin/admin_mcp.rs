@@ -2860,4 +2860,154 @@ enable_mcp = true
         .await;
         assert_eq!(-32003, admin_stale["error"]["code"], "{admin_stale}");
     }
+
+    #[tokio::test]
+    async fn test_mcp_cas_edge_cases_and_get_config_full_missing() {
+        let (_dir, _file, admin, _manager) = setup_admin(
+            SAMPLE_TOML,
+            &format!(
+                "enable_mcp = true\ntokens = [\"{}\"]",
+                token_entry("rw", "tok-rw"),
+            ),
+        );
+        let rw = "Bearer tok-rw";
+
+        let u1 = parse_tool_json(
+            &tool_call(
+                &admin,
+                rw,
+                "get_config",
+                json!({ "category": "upstream", "name": "u1" }),
+            )
+            .await,
+        );
+        let u1_digest = u1["digest"].as_str().unwrap().to_string();
+
+        // 1. upsert_config stale expected_digest for both dry_run=false and dry_run=true.
+        for dry_run in [false, true] {
+            let stale = tool_call(
+                &admin,
+                rw,
+                "upsert_config",
+                json!({
+                    "category": "upstream",
+                    "name": "u1",
+                    "config": { "addrs": ["127.0.0.1:9999"] },
+                    "expected_digest": "stale000",
+                    "dry_run": dry_run
+                }),
+            )
+            .await;
+            assert_eq!(
+                true,
+                stale["result"]["isError"].as_bool().unwrap(),
+                "dry_run={dry_run}: {stale}"
+            );
+            let conflict: Value = serde_json::from_str(
+                stale["result"]["content"][0]["text"].as_str().unwrap(),
+            )
+            .unwrap();
+            assert_eq!("conflict", conflict["code"], "dry_run={dry_run}");
+            assert_eq!(
+                u1_digest, conflict["current_digest"],
+                "dry_run={dry_run}"
+            );
+        }
+
+        // 2. expected_digest: "*" on an absent entry returns conflict with current_digest: null.
+        let star_absent = tool_call(
+            &admin,
+            rw,
+            "upsert_config",
+            json!({
+                "category": "upstream",
+                "name": "missing_u",
+                "config": { "addrs": ["127.0.0.1:9999"] },
+                "expected_digest": "*"
+            }),
+        )
+        .await;
+        assert_eq!(true, star_absent["result"]["isError"].as_bool().unwrap());
+        let conflict: Value = serde_json::from_str(
+            star_absent["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!("conflict", conflict["code"]);
+        assert_eq!(Value::Null, conflict["current_digest"]);
+
+        // 3. Malformed expected_digest returns JSON-RPC -32602.
+        for bad in ["\"unclosed", "\"\""] {
+            let bad_upsert = tool_call(
+                &admin,
+                rw,
+                "upsert_config",
+                json!({
+                    "category": "upstream",
+                    "name": "u1",
+                    "config": { "addrs": ["127.0.0.1:9999"] },
+                    "expected_digest": bad
+                }),
+            )
+            .await;
+            assert_eq!(
+                -32602, bad_upsert["error"]["code"],
+                "upsert {bad}: {bad_upsert}"
+            );
+
+            let bad_del = tool_call(
+                &admin,
+                rw,
+                "delete_config",
+                json!({
+                    "category": "upstream",
+                    "name": "u1",
+                    "expected_digest": bad
+                }),
+            )
+            .await;
+            assert_eq!(
+                -32602, bad_del["error"]["code"],
+                "delete {bad}: {bad_del}"
+            );
+        }
+
+        // 4. get_config on missing entry returns exists: false, config: null, digest: null.
+        let missing = parse_tool_json(
+            &tool_call(
+                &admin,
+                rw,
+                "get_config",
+                json!({ "category": "upstream", "name": "never_existed" }),
+            )
+            .await,
+        );
+        assert_eq!(false, missing["exists"].as_bool().unwrap());
+        assert_eq!(Value::Null, missing["config"]);
+        assert_eq!(Value::Null, missing["digest"]);
+
+        // 5. "full" rejection: get_config(category="full", name=...) and write tools(category="full") return -32602.
+        let full_named = tool_call(
+            &admin,
+            rw,
+            "get_config",
+            json!({ "category": "full", "name": "u1" }),
+        )
+        .await;
+        assert_eq!(-32602, full_named["error"]["code"], "{full_named}");
+
+        let full_upsert = tool_call(
+            &admin,
+            rw,
+            "upsert_config",
+            json!({
+                "category": "full",
+                "name": "u1",
+                "config": {}
+            }),
+        )
+        .await;
+        assert_eq!(-32602, full_upsert["error"]["code"], "{full_upsert}");
+    }
 }

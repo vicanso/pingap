@@ -4229,4 +4229,345 @@ aqcrKJfS+xaKWxXPiNlpBMG5
             );
         });
     }
+
+    #[cfg(feature = "openssl")]
+    #[test]
+    fn test_openssl_wildcard_vs_specific_per_sni_client_auth_ticket_and_crl_reload()
+     {
+        use arc_swap::ArcSwap;
+        use pingora::protocols::l4::stream::Stream as L4Stream;
+        use pingora::protocols::tls::server::handshake_with_callback;
+        use pingora::tls::pkey::PKey;
+        use pingora::tls::ssl::{
+            SslAcceptor, SslConnector, SslMethod, SslSession,
+            SslSessionCacheMode, SslVerifyMode, SslVersion,
+        };
+        use pingora::tls::x509::X509;
+        use tokio::io::AsyncWriteExt;
+
+        struct LookupStore(ArcSwap<DynamicCertificates>);
+        impl CertificateProvider for LookupStore {
+            fn get(&self, sni: &str) -> Option<Arc<TlsCertificate>> {
+                self.get_pair(sni).first().cloned()
+            }
+            fn get_pair(&self, sni: &str) -> crate::CertificatePair {
+                crate::lookup_certificates(&self.0.load(), sni)
+            }
+            fn list(&self) -> Arc<DynamicCertificates> {
+                self.0.load_full()
+            }
+            fn store(&self, data: DynamicCertificates) {
+                self.0.store(Arc::new(data));
+            }
+            fn has_client_auth_overrides(&self) -> bool {
+                self.0
+                    .load()
+                    .values()
+                    .any(|cert| cert.client_auth.is_some())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let (ca_wild, ca_wild_key) = build_test_ca("ca-wild.test");
+        let issuer_wild =
+            rcgen::Issuer::from_ca_cert_pem(&ca_wild, &ca_wild_key).unwrap();
+        let (client_wild_pem, client_wild_key) =
+            sign_test_client(&issuer_wild, "client-wild", 1001);
+
+        let now = time::OffsetDateTime::now_utc();
+        let make_crl = |crl_num: u64, revoked: Vec<u64>| {
+            rcgen::CertificateRevocationListParams {
+                this_update: now - time::Duration::hours(1),
+                next_update: now + time::Duration::hours(24),
+                crl_number: rcgen::SerialNumber::from(crl_num),
+                issuing_distribution_point: None,
+                revoked_certs: revoked
+                    .into_iter()
+                    .map(|serial| rcgen::RevokedCertParams {
+                        serial_number: rcgen::SerialNumber::from(serial),
+                        revocation_time: now - time::Duration::minutes(5),
+                        reason_code: Some(
+                            rcgen::RevocationReason::KeyCompromise,
+                        ),
+                        invalidity_date: None,
+                    })
+                    .collect(),
+                key_identifier_method: rcgen::KeyIdMethod::Sha256,
+            }
+            .signed_by(&issuer_wild)
+            .unwrap()
+            .pem()
+            .unwrap()
+        };
+        let crl_path = dir.path().join("wild.crl.pem");
+        std::fs::write(&crl_path, make_crl(1, vec![])).unwrap();
+
+        let (ca_admin, ca_admin_key) = build_test_ca("ca-admin.test");
+        let issuer_admin =
+            rcgen::Issuer::from_ca_cert_pem(&ca_admin, &ca_admin_key).unwrap();
+        let (client_admin_pem, client_admin_key) =
+            sign_test_client(&issuer_admin, "client-admin", 2001);
+
+        let (wild_cert, wild_key, _) =
+            generate_self_signed_leaf("*.example.com", 10);
+        let (admin_cert, admin_key, _) =
+            generate_self_signed_leaf("admin.example.com", 11);
+        let (def_cert, def_key, _) =
+            generate_self_signed_leaf("default.test", 12);
+
+        let configs = HashMap::from([
+            (
+                "wild".to_string(),
+                CertificateConf {
+                    domains: Some("*.example.com".to_string()),
+                    tls_cert: Some(wild_cert),
+                    tls_key: Some(wild_key),
+                    tls_client_ca: Some(ca_wild.clone()),
+                    tls_client_auth: Some("require".to_string()),
+                    tls_client_crl: Some(crl_path.to_string_lossy().into()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "admin".to_string(),
+                CertificateConf {
+                    domains: Some("admin.example.com".to_string()),
+                    tls_cert: Some(admin_cert),
+                    tls_key: Some(admin_key),
+                    tls_client_ca: Some(ca_admin),
+                    tls_client_auth: Some("require".to_string()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "default".to_string(),
+                CertificateConf {
+                    is_default: Some(true),
+                    tls_cert: Some(def_cert),
+                    tls_key: Some(def_key),
+                    ..Default::default()
+                },
+            ),
+        ]);
+
+        let (initial_certs, errors) = parse_certificates(&configs);
+        assert_eq!(true, errors.is_empty(), "{errors:?}");
+        let p_wild = initial_certs["*.example.com"]
+            .client_auth_override_id()
+            .unwrap();
+        let p_admin = initial_certs["admin.example.com"]
+            .client_auth_override_id()
+            .unwrap();
+        assert_ne!(0, p_wild);
+        assert_ne!(0, p_admin);
+        assert_ne!(p_wild, p_admin);
+
+        let provider =
+            Arc::new(LookupStore(ArcSwap::from_pointee(initial_certs)));
+        assert_eq!(true, provider.has_client_auth_overrides());
+
+        let certificates = GlobalCertificate::new(provider.clone());
+        let mut tls_settings = certificates
+            .new_tls_settings(&TlsSettingParams {
+                server_name: "web".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        let acceptor = std::mem::replace(
+            &mut *tls_settings,
+            SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap(),
+        )
+        .build();
+
+        let make_connector = |client_auth: Option<(&str, &str)>| {
+            let mut builder = SslConnector::builder(SslMethod::tls()).unwrap();
+            builder.set_verify(SslVerifyMode::NONE);
+            builder
+                .set_min_proto_version(Some(SslVersion::TLS1_3))
+                .unwrap();
+            builder
+                .set_max_proto_version(Some(SslVersion::TLS1_3))
+                .unwrap();
+            if let Some((cert_pem, key_pem)) = client_auth {
+                let cert = X509::from_pem(cert_pem.as_bytes()).unwrap();
+                let key =
+                    PKey::private_key_from_pem(key_pem.as_bytes()).unwrap();
+                builder.set_certificate(&cert).unwrap();
+                builder.set_private_key(&key).unwrap();
+            }
+            let captured = Arc::new(parking_lot::Mutex::new(None));
+            builder.set_session_cache_mode(SslSessionCacheMode::CLIENT);
+            let slot = Arc::clone(&captured);
+            builder.set_new_session_callback(move |_, sess| {
+                *slot.lock() = Some(sess);
+            });
+            (builder.build(), captured)
+        };
+        let no_cert_client = make_connector(None);
+        let wild_client =
+            make_connector(Some((&client_wild_pem, &client_wild_key)));
+        let admin_client =
+            make_connector(Some((&client_admin_pem, &client_admin_key)));
+
+        let connect = async |sni: &str,
+                             client_pair: &(
+            SslConnector,
+            Arc<parking_lot::Mutex<Option<SslSession>>>,
+        ),
+                             resume_from: Option<SslSession>|
+               -> (
+            bool,
+            Option<TlsHandshakeInfo>,
+            Option<SslSession>,
+            bool,
+        ) {
+            use std::io::Read;
+
+            let listener =
+                tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let acceptor_srv = acceptor.clone();
+            let certs_cb = certificates.clone();
+            let server = tokio::spawn(async move {
+                let (tcp_stream, _) = listener.accept().await.unwrap();
+                match handshake_with_callback(
+                    &acceptor_srv,
+                    L4Stream::from(tcp_stream),
+                    &certs_cb,
+                )
+                .await
+                {
+                    Ok(mut tls) => {
+                        let srv_reused = tls.ssl().session_reused();
+                        let info = tls.ssl_digest().and_then(|d| {
+                            d.extension.get::<TlsHandshakeInfo>().cloned()
+                        });
+                        let _ = tls.write_all(b"ok").await;
+                        let _ = tls.flush().await;
+                        let _ = tls.shutdown().await;
+                        tokio::time::sleep(std::time::Duration::from_millis(
+                            10,
+                        ))
+                        .await;
+                        (true, info, srv_reused)
+                    },
+                    Err(_) => (false, None, false),
+                }
+            });
+
+            let connector = client_pair.0.clone();
+            let slot = Arc::clone(&client_pair.1);
+            *slot.lock() = None;
+            let sni = sni.to_string();
+            let client_task = tokio::task::spawn_blocking(move || {
+                let config = connector.configure().unwrap();
+                let mut ssl = config.into_ssl(&sni).unwrap();
+                if let Some(sess) = resume_from {
+                    // SAFETY: `sess` was created by the same SslConnector layout.
+                    unsafe {
+                        ssl.set_session(&sess).unwrap();
+                    }
+                }
+                let tcp = std::net::TcpStream::connect(addr).unwrap();
+                let (client_ok, reused) = match ssl.connect(tcp) {
+                    Ok(mut tls) => {
+                        let reused = tls.ssl().session_reused();
+                        let mut buf = [0u8; 2];
+                        let ok =
+                            tls.read_exact(&mut buf).is_ok() && &buf == b"ok";
+                        let _ = tls.shutdown();
+                        (ok, reused)
+                    },
+                    Err(_) => (false, false),
+                };
+                let sess = slot.lock().take();
+                (client_ok, sess, reused)
+            });
+
+            let (srv_ok, info, srv_reused) = server.await.unwrap();
+            let (cli_ok, sess, cli_reused) = client_task.await.unwrap();
+            (srv_ok && cli_ok, info, sess, srv_reused && cli_reused)
+        };
+
+        tokio_test::block_on(async {
+            // 1. Wildcard (`app.example.com` -> `*.example.com`) vs specific (`admin.example.com`).
+            let (ok, info, wild_ticket, _) =
+                connect("app.example.com", &wild_client, None).await;
+            assert_eq!(true, ok);
+            assert_eq!(p_wild, info.unwrap().client_auth_policy_id);
+            let wild_ticket = wild_ticket.expect("TLS 1.3 wildcard ticket");
+
+            let (ok, _, _, _) =
+                connect("app.example.com", &admin_client, None).await;
+            assert_eq!(false, ok);
+            let (ok, _, _, _) =
+                connect("app.example.com", &no_cert_client, None).await;
+            assert_eq!(false, ok);
+
+            let (ok, info, admin_ticket, _) =
+                connect("admin.example.com", &admin_client, None).await;
+            assert_eq!(true, ok);
+            assert_eq!(p_admin, info.unwrap().client_auth_policy_id);
+            let admin_ticket = admin_ticket.expect("TLS 1.3 admin ticket");
+
+            let (ok, _, _, _) =
+                connect("admin.example.com", &wild_client, None).await;
+            assert_eq!(false, ok);
+
+            // 2. Same-SNI ticket resumes, whereas cross-SNI across the override MUST NOT resume.
+            let (ok, _, _, reused) = connect(
+                "app.example.com",
+                &wild_client,
+                Some(wild_ticket.clone()),
+            )
+            .await;
+            assert_eq!((true, true), (ok, reused));
+
+            let (ok, _, _, reused) = connect(
+                "admin.example.com",
+                &wild_client,
+                Some(wild_ticket.clone()),
+            )
+            .await;
+            assert_eq!((false, false), (ok, reused));
+
+            let (ok, info, _, reused) = connect(
+                "admin.example.com",
+                &admin_client,
+                Some(wild_ticket.clone()),
+            )
+            .await;
+            assert_eq!((true, false), (ok, reused));
+            assert_eq!(p_admin, info.unwrap().client_auth_policy_id);
+
+            let (ok, info, _, reused) =
+                connect("app.example.com", &wild_client, Some(admin_ticket))
+                    .await;
+            assert_eq!((true, false), (ok, reused));
+            assert_eq!(p_wild, info.unwrap().client_auth_policy_id);
+
+            // 3. Overwrite CRL file on disk to revoke client 1001 and reload store:
+            //    fresh handshakes AND stale wildcard tickets fail while admin stays healthy.
+            std::fs::write(&crl_path, make_crl(2, vec![1001])).unwrap();
+            let (reloaded, reload_errs) = parse_certificates(&configs);
+            assert_eq!(true, reload_errs.is_empty(), "{reload_errs:?}");
+            let p_wild_reloaded =
+                reloaded["*.example.com"].client_auth_override_id().unwrap();
+            assert_ne!(p_wild, p_wild_reloaded);
+            provider.store(reloaded);
+
+            let (ok, _, _, _) =
+                connect("app.example.com", &wild_client, None).await;
+            assert_eq!(false, ok);
+            let (ok, _, _, reused) =
+                connect("app.example.com", &wild_client, Some(wild_ticket))
+                    .await;
+            assert_eq!((false, false), (ok, reused));
+
+            let (ok, info, _, _) =
+                connect("admin.example.com", &admin_client, None).await;
+            assert_eq!(true, ok);
+            assert_eq!(p_admin, info.unwrap().client_auth_policy_id);
+        });
+    }
 }

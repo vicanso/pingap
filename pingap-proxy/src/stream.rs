@@ -3512,4 +3512,670 @@ mod tests {
         };
         assert_eq!(Ok(()), app.check_terminated_tls_access(&valid));
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_stream_server_terminated_tls_mtls_subject_and_acme() {
+        use pingap_certificate::rcgen;
+        use pingap_config::CertificateConf;
+        use std::sync::atomic::AtomicU64;
+
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let id = format!(
+            "{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        );
+
+        struct Cleanup {
+            stream_name: String,
+            #[cfg(feature = "openssl")]
+            acme_domain: String,
+            stop: tokio::sync::watch::Sender<bool>,
+            up_task: tokio::task::JoinHandle<()>,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = self.stop.send(true);
+                STREAM_TLS_REGISTRY.write().remove(&self.stream_name);
+                #[cfg(feature = "openssl")]
+                pingap_certificate::remove_acme_alpn_cert(&self.acme_domain);
+                self.up_task.abort();
+            }
+        }
+
+        pingap_certificate::install_default_crypto_provider();
+        let dir = tempfile::tempdir().unwrap();
+
+        let make_ca = |cn: &str| {
+            let mut p =
+                rcgen::CertificateParams::new(vec![cn.to_string()]).unwrap();
+            p.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+            p.key_usages = vec![
+                rcgen::KeyUsagePurpose::KeyCertSign,
+                rcgen::KeyUsagePurpose::DigitalSignature,
+            ];
+            let key = rcgen::KeyPair::generate().unwrap();
+            let cert = p.self_signed(&key).unwrap();
+            (cert.pem(), cert.der().to_vec(), key)
+        };
+        let (ca_pem, ca_der, ca_key) = make_ca("stream-ca.test");
+        let issuer = rcgen::Issuer::from_ca_cert_pem(&ca_pem, &ca_key).unwrap();
+        let (other_ca_pem, _, other_ca_key) = make_ca("other-ca.test");
+        let other_issuer =
+            rcgen::Issuer::from_ca_cert_pem(&other_ca_pem, &other_ca_key)
+                .unwrap();
+
+        let mut leaf_p =
+            rcgen::CertificateParams::new(vec!["stream-mtls.test".to_string()])
+                .unwrap();
+        leaf_p.extended_key_usages =
+            vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+        let leaf_key = rcgen::KeyPair::generate().unwrap();
+        let leaf_cert = leaf_p.signed_by(&leaf_key, &issuer).unwrap();
+
+        let sign_client = |iss: &rcgen::Issuer<'_, &rcgen::KeyPair>,
+                           cn: &str,
+                           serial: u64| {
+            let mut p =
+                rcgen::CertificateParams::new(vec![cn.to_string()]).unwrap();
+            p.serial_number = Some(rcgen::SerialNumber::from(serial));
+            p.extended_key_usages =
+                vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+            let mut dn = rcgen::DistinguishedName::new();
+            dn.push(rcgen::DnType::CommonName, cn);
+            p.distinguished_name = dn;
+            let k = rcgen::KeyPair::generate().unwrap();
+            let c = p.signed_by(&k, iss).unwrap();
+            (
+                c.pem(),
+                k.serialize_pem(),
+                c.der().to_vec(),
+                k.serialize_der(),
+            )
+        };
+        let (good_pem, good_key_pem, good_der, good_key_der) =
+            sign_client(&issuer, "svc-client", 1001);
+        let (bad_pem, bad_key_pem, bad_der, bad_key_der) =
+            sign_client(&other_issuer, "bad-client", 2001);
+        #[cfg(not(feature = "openssl"))]
+        let _ = (&good_pem, &good_key_pem, &bad_pem, &bad_key_pem);
+        #[cfg(not(feature = "tls-rustls"))]
+        let _ = (&ca_der, &good_der, &good_key_der, &bad_der, &bad_key_der);
+
+        let ca_path = dir.path().join("ca.pem");
+        std::fs::write(&ca_path, &ca_pem).unwrap();
+        let log_path = dir.path().join("stream.log");
+
+        struct StaticCerts(Arc<pingap_certificate::DynamicCertificates>);
+        impl CertificateProvider for StaticCerts {
+            fn get(
+                &self,
+                sni: &str,
+            ) -> Option<Arc<pingap_certificate::TlsCertificate>> {
+                self.get_pair(sni).first().cloned()
+            }
+            fn get_pair(
+                &self,
+                sni: &str,
+            ) -> pingap_certificate::CertificatePair {
+                pingap_certificate::lookup_certificates(&self.0, sni)
+            }
+            fn list(&self) -> Arc<pingap_certificate::DynamicCertificates> {
+                self.0.clone()
+            }
+            fn store(&self, _data: pingap_certificate::DynamicCertificates) {}
+        }
+
+        let (certs, errs) =
+            pingap_certificate::parse_certificates(&HashMap::from([(
+                "stream_leaf".to_string(),
+                CertificateConf {
+                    domains: Some("stream-mtls.test".to_string()),
+                    tls_cert: Some(leaf_cert.pem()),
+                    tls_key: Some(leaf_key.serialize_pem()),
+                    is_default: Some(true),
+                    ..Default::default()
+                },
+            )]));
+        assert!(errs.is_empty(), "{errs:?}");
+
+        let up_hits = Arc::new(AtomicUsize::new(0));
+        let up_hits_srv = up_hits.clone();
+        let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_listener.local_addr().unwrap();
+        let up_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = up_listener.accept().await {
+                up_hits_srv.fetch_add(1, Ordering::Relaxed);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 64];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock.write_all(b"PONG\n").await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let mut ups = AHashMap::new();
+        ups.insert(
+            "up".to_string(),
+            make_upstream("up", &[up_addr.to_string()], None),
+        );
+
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_addr = probe.local_addr().unwrap();
+        drop(probe);
+
+        let stream_name = format!("tcp-mtls-{id}");
+        #[cfg(feature = "openssl")]
+        let acme_domain = format!("acme-stream-{id}.test");
+        let conf = StreamConf {
+            addr: proxy_addr.to_string(),
+            upstream: Some("up".to_string()),
+            global_certificates: Some(true),
+            tls_client_ca: Some(ca_path.to_string_lossy().into_owned()),
+            tls_client_auth: Some("require".to_string()),
+            access_log: Some(format!(
+                "{} {{\"stream\":\"{{stream}}\",\"subject\":\"{{tls_client_subject}}\",\"result\":\"{{result}}\"}}",
+                log_path.display()
+            )),
+            idle_timeout: Some(Duration::from_secs(5)),
+            ..Default::default()
+        };
+
+        let streams = StaticStreams::new(&stream_name, &conf);
+        let (log_tx, mut log_rx) = tokio::sync::mpsc::channel::<BytesMut>(16);
+        let srv = StreamServer::new(
+            stream_name.clone(),
+            conf.clone(),
+            StreamContext {
+                stream_provider: streams,
+                upstream_provider: Arc::new(StaticUpstreams(ups)),
+                certificate_provider: Arc::new(StaticCerts(Arc::new(certs))),
+                server_conf: Arc::new(PingoraServerConf::default()),
+                logger: Some(log_tx),
+            },
+        )
+        .unwrap();
+        let mut service = srv.build_service().unwrap();
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let _cleanup = Cleanup {
+            stream_name: stream_name.clone(),
+            #[cfg(feature = "openssl")]
+            acme_domain: acme_domain.clone(),
+            stop: stop_tx,
+            up_task,
+        };
+        let srv_task = tokio::spawn(async move {
+            let (tx, _rx) = tokio::sync::watch::channel(false);
+            let notifier = pingora::services::ServiceReadyNotifier::new(tx);
+            service.start_service(None, stop_rx, 1, notifier).await;
+        });
+
+        #[derive(Debug, PartialEq, Eq)]
+        enum TlsPing {
+            NotReady,
+            Pong,
+            Failed,
+        }
+
+        async fn try_tls_ping(
+            addr: SocketAddr,
+            sni: &str,
+            ca_der: &[u8],
+            openssl_auth: Option<(&str, &str)>,
+            rustls_auth: Option<(&[u8], &[u8])>,
+        ) -> TlsPing {
+            #[cfg(feature = "openssl")]
+            {
+                use pingora::tls::pkey::PKey;
+                use pingora::tls::ssl::{
+                    SslConnector, SslMethod, SslVerifyMode,
+                };
+                use pingora::tls::x509::X509;
+                use std::io::{ErrorKind, Read, Write};
+
+                let _ = (ca_der, rustls_auth);
+                let sni = sni.to_string();
+                let auth =
+                    openssl_auth.map(|(c, k)| (c.to_string(), k.to_string()));
+                tokio::task::spawn_blocking(move || {
+                    let tcp = match std::net::TcpStream::connect_timeout(
+                        &addr,
+                        Duration::from_secs(1),
+                    ) {
+                        Ok(s) => s,
+                        Err(e) if e.kind() == ErrorKind::ConnectionRefused => {
+                            return TlsPing::NotReady;
+                        },
+                        Err(_) => return TlsPing::Failed,
+                    };
+                    let _ = tcp.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut b =
+                        SslConnector::builder(SslMethod::tls()).unwrap();
+                    b.set_verify(SslVerifyMode::NONE);
+                    if let Some((cert_pem, key_pem)) = auth {
+                        let x509 = X509::from_pem(cert_pem.as_bytes()).unwrap();
+                        let pkey =
+                            PKey::private_key_from_pem(key_pem.as_bytes())
+                                .unwrap();
+                        b.set_certificate(&x509).unwrap();
+                        b.set_private_key(&pkey).unwrap();
+                    }
+                    let ssl =
+                        b.build().configure().unwrap().into_ssl(&sni).unwrap();
+                    let Ok(mut tls) = ssl.connect(tcp) else {
+                        return TlsPing::Failed;
+                    };
+                    if tls.write_all(b"ping\n").is_err() || tls.flush().is_err()
+                    {
+                        return TlsPing::Failed;
+                    }
+                    let mut buf = Vec::new();
+                    let _ = tls.read_to_end(&mut buf);
+                    if buf.starts_with(b"PONG") {
+                        TlsPing::Pong
+                    } else {
+                        TlsPing::Failed
+                    }
+                })
+                .await
+                .unwrap()
+            }
+            #[cfg(feature = "tls-rustls")]
+            {
+                use pingora::tls::{
+                    CertificateDer, ClientConfig, PrivateKeyDer, RootCertStore,
+                    ServerName, TlsConnector,
+                };
+                use std::io::ErrorKind;
+
+                let _ = openssl_auth;
+                let tcp = match TcpStream::connect(addr).await {
+                    Ok(s) => s,
+                    Err(e) if e.kind() == ErrorKind::ConnectionRefused => {
+                        return TlsPing::NotReady;
+                    },
+                    Err(_) => return TlsPing::Failed,
+                };
+                let mut roots = RootCertStore::empty();
+                roots.add(CertificateDer::from(ca_der.to_vec())).unwrap();
+                let builder =
+                    ClientConfig::builder().with_root_certificates(roots);
+                let cfg = match rustls_auth {
+                    Some((cert_der, key_der)) => builder
+                        .with_client_auth_cert(
+                            vec![CertificateDer::from(cert_der.to_vec())],
+                            PrivateKeyDer::try_from(key_der.to_vec()).unwrap(),
+                        )
+                        .unwrap(),
+                    None => builder.with_no_client_auth(),
+                };
+                let connector = TlsConnector::from(Arc::new(cfg));
+                let server_name =
+                    ServerName::try_from(sni.to_string()).unwrap();
+                let Ok(mut tls) = connector.connect(server_name, tcp).await
+                else {
+                    return TlsPing::Failed;
+                };
+                if tls.write_all(b"ping\n").await.is_err()
+                    || tls.flush().await.is_err()
+                {
+                    return TlsPing::Failed;
+                }
+                let mut buf = Vec::new();
+                if matches!(
+                    timeout(Duration::from_secs(2), tls.read_to_end(&mut buf))
+                        .await,
+                    Ok(Ok(_))
+                ) && buf.starts_with(b"PONG")
+                {
+                    TlsPing::Pong
+                } else {
+                    TlsPing::Failed
+                }
+            }
+        }
+
+        async fn wait_tls_ping(
+            addr: SocketAddr,
+            sni: &str,
+            ca_der: &[u8],
+            openssl_auth: Option<(&str, &str)>,
+            rustls_auth: Option<(&[u8], &[u8])>,
+        ) -> bool {
+            for _ in 0..100 {
+                match try_tls_ping(addr, sni, ca_der, openssl_auth, rustls_auth)
+                    .await
+                {
+                    TlsPing::NotReady => {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    },
+                    TlsPing::Pong => return true,
+                    TlsPing::Failed => return false,
+                }
+            }
+            false
+        }
+
+        // 1. `require`: trusted client passes and logs `{tls_client_subject}`;
+        //    missing or untrusted client cert fails with 0 extra upstream hits.
+        assert_eq!(
+            true,
+            wait_tls_ping(
+                proxy_addr,
+                "stream-mtls.test",
+                &ca_der,
+                Some((&good_pem, &good_key_pem)),
+                Some((&good_der, &good_key_der)),
+            )
+            .await
+        );
+        assert_eq!(1, up_hits.load(Ordering::Relaxed));
+        let log1 = String::from_utf8(
+            timeout(Duration::from_secs(2), log_rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(log1.contains(r#""result":"ok""#), "{log1}");
+        assert!(log1.contains("CN=svc-client"), "{log1}");
+
+        assert_eq!(
+            false,
+            wait_tls_ping(proxy_addr, "stream-mtls.test", &ca_der, None, None)
+                .await
+        );
+        assert_eq!(
+            false,
+            wait_tls_ping(
+                proxy_addr,
+                "stream-mtls.test",
+                &ca_der,
+                Some((&bad_pem, &bad_key_pem)),
+                Some((&bad_der, &bad_key_der)),
+            )
+            .await
+        );
+        assert_eq!(1, up_hits.load(Ordering::Relaxed));
+
+        // 2. Live reload to `optional`: missing client cert allowed, trusted client
+        //    still logs subject, untrusted client cert still rejected.
+        let opt_conf = StreamConf {
+            tls_client_auth: Some("optional".to_string()),
+            ..conf.clone()
+        };
+        assert_eq!(
+            true,
+            try_reload_stream_tls(&stream_name, &opt_conf).unwrap()
+        );
+
+        assert_eq!(
+            true,
+            wait_tls_ping(proxy_addr, "stream-mtls.test", &ca_der, None, None)
+                .await
+        );
+        assert_eq!(2, up_hits.load(Ordering::Relaxed));
+        let log2 = String::from_utf8(
+            timeout(Duration::from_secs(2), log_rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(log2.contains(r#""result":"ok""#), "{log2}");
+        assert!(!log2.contains("CN=svc-client"), "{log2}");
+
+        assert_eq!(
+            true,
+            wait_tls_ping(
+                proxy_addr,
+                "stream-mtls.test",
+                &ca_der,
+                Some((&good_pem, &good_key_pem)),
+                Some((&good_der, &good_key_der)),
+            )
+            .await
+        );
+        assert_eq!(3, up_hits.load(Ordering::Relaxed));
+        let log3 = String::from_utf8(
+            timeout(Duration::from_secs(2), log_rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(log3.contains("CN=svc-client"), "{log3}");
+
+        assert_eq!(
+            false,
+            wait_tls_ping(
+                proxy_addr,
+                "stream-mtls.test",
+                &ca_der,
+                Some((&bad_pem, &bad_key_pem)),
+                Some((&bad_der, &bad_key_der)),
+            )
+            .await
+        );
+        assert_eq!(3, up_hits.load(Ordering::Relaxed));
+
+        // 3. ACME `acme-tls/1` challenge completes TLS handshake, logs `"acme_challenge"`,
+        //    and closes immediately with 0 upstream hits.
+        #[cfg(feature = "openssl")]
+        {
+            use pingora::tls::ssl::{SslConnector, SslMethod, SslVerifyMode};
+
+            pingap_certificate::set_acme_alpn_cert(
+                &acme_domain,
+                leaf_cert.pem().as_bytes(),
+                leaf_key.serialize_pem().as_bytes(),
+            )
+            .unwrap();
+            let acme_sni = acme_domain.clone();
+            let selected_acme = tokio::task::spawn_blocking(move || {
+                let tcp = std::net::TcpStream::connect(proxy_addr).unwrap();
+                let mut b = SslConnector::builder(SslMethod::tls()).unwrap();
+                b.set_verify(SslVerifyMode::NONE);
+                let mut ssl =
+                    b.build().configure().unwrap().into_ssl(&acme_sni).unwrap();
+                ssl.set_alpn_protos(b"\x0aacme-tls/1").unwrap();
+                let tls = ssl.connect(tcp).unwrap();
+                tls.ssl().selected_alpn_protocol().map(|p| p.to_vec())
+            })
+            .await
+            .unwrap();
+            assert_eq!(Some(b"acme-tls/1".to_vec()), selected_acme);
+            assert_eq!(3, up_hits.load(Ordering::Relaxed));
+            let log4 = String::from_utf8(
+                timeout(Duration::from_secs(2), log_rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap();
+            assert!(log4.contains(r#""result":"acme_challenge""#), "{log4}");
+        }
+
+        drop(_cleanup);
+        let _ = timeout(Duration::from_secs(2), srv_task).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_tcp_stream_max_connections_and_no_healthy_backend_recent_events()
+     {
+        use std::sync::atomic::AtomicU64;
+
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let id = format!(
+            "{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        );
+
+        // 1. `max_connections = 1`: concurrent 2nd connection is rejected and logged
+        //    into `RecentEventKind::StreamError`.
+        let (hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
+        let hold_rx = Arc::new(tokio::sync::Mutex::new(Some(hold_rx)));
+        let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel::<()>();
+        let accepted_tx = Arc::new(parking_lot::Mutex::new(Some(accepted_tx)));
+
+        let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_listener.local_addr().unwrap();
+        let hold_accepts = Arc::new(AtomicUsize::new(0));
+        let hold_accepts_srv = hold_accepts.clone();
+        let up_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = up_listener.accept().await {
+                hold_accepts_srv.fetch_add(1, Ordering::Relaxed);
+                if let Some(tx) = accepted_tx.lock().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = hold_rx.lock().await.take() {
+                    let _ = rx.await;
+                }
+                let _ = sock.write_all(b"OK\n").await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let mut ups = AHashMap::new();
+        ups.insert(
+            "hold_up".to_string(),
+            make_upstream("hold_up", &[up_addr.to_string()], None),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let max_stream_name = format!("tcp-maxconn-{id}");
+        let max_conf = StreamConf {
+            addr: "127.0.0.1:0".to_string(),
+            upstream: Some("hold_up".to_string()),
+            max_connections: Some(1),
+            access_log: Some(format!(
+                "{} {{stream}} {{result}}",
+                dir.path().join("max.log").display()
+            )),
+            ..Default::default()
+        };
+        let (log_tx1, mut log_rx1) = tokio::sync::mpsc::channel::<BytesMut>(8);
+        let max_app = Arc::new(
+            StreamApp::new(
+                max_stream_name.clone(),
+                StaticStreams::new(&max_stream_name, &max_conf),
+                Arc::new(StaticUpstreams(ups)),
+            )
+            .with_access_logger(Some(log_tx1), None),
+        );
+        let (max_proxy_addr, stop_max) = spawn_stream_proxy(max_app);
+
+        let mut c1 = TcpStream::connect(max_proxy_addr).await.unwrap();
+        c1.write_all(b"hold").await.unwrap();
+        accepted_rx.await.unwrap();
+
+        let mut c2 = TcpStream::connect(max_proxy_addr).await.unwrap();
+        let mut c2_buf = Vec::new();
+        let _ = timeout(Duration::from_secs(1), c2.read_to_end(&mut c2_buf))
+            .await
+            .unwrap();
+        assert!(c2_buf.is_empty());
+        assert_eq!(1, hold_accepts.load(Ordering::Relaxed));
+
+        let max_log = String::from_utf8(
+            timeout(Duration::from_secs(1), log_rx1.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(max_log.contains("max_connections"), "{max_log}");
+        assert!(
+            pingap_core::recent_events(
+                Some(RecentEventKind::StreamError),
+                pingap_core::MAX_RECENT_EVENTS,
+            )
+            .into_iter()
+            .any(|ev| ev.server.as_deref() == Some(max_stream_name.as_str())
+                && ev.message.contains("max_connections"))
+        );
+
+        let _ = hold_tx.send(());
+        let mut c1_buf = Vec::new();
+        let _ = c1.read_to_end(&mut c1_buf).await;
+        assert_eq!(b"OK\n", &c1_buf[..]);
+        let _ = stop_max.send(true);
+        up_task.abort();
+
+        // 2. `no_healthy_backend`: real TCP connection against unhealthy upstream
+        //    records `StreamError` recent event with `"no_healthy_backend"`.
+        let dead_probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_addr = dead_probe.local_addr().unwrap().to_string();
+        drop(dead_probe);
+        let dead_up = Arc::new(
+            Upstream::new(
+                "dead_tcp",
+                &UpstreamConf {
+                    addrs: vec![dead_addr],
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap(),
+        );
+        dead_up.run_health_check().await.unwrap();
+
+        let mut dead_ups = AHashMap::new();
+        dead_ups.insert("dead_tcp".to_string(), dead_up);
+        let dead_stream_name = format!("tcp-nohealthy-{id}");
+        let dead_conf = StreamConf {
+            addr: "127.0.0.1:0".to_string(),
+            upstream: Some("dead_tcp".to_string()),
+            access_log: Some(format!(
+                "{} {{stream}} {{result}}",
+                dir.path().join("dead.log").display()
+            )),
+            ..Default::default()
+        };
+        let (log_tx2, mut log_rx2) = tokio::sync::mpsc::channel::<BytesMut>(8);
+        let dead_app = Arc::new(
+            StreamApp::new(
+                dead_stream_name.clone(),
+                StaticStreams::new(&dead_stream_name, &dead_conf),
+                Arc::new(StaticUpstreams(dead_ups)),
+            )
+            .with_access_logger(Some(log_tx2), None),
+        );
+        let (dead_proxy_addr, stop_dead) = spawn_stream_proxy(dead_app);
+
+        let mut c3 = TcpStream::connect(dead_proxy_addr).await.unwrap();
+        let mut c3_buf = Vec::new();
+        let _ = timeout(Duration::from_secs(1), c3.read_to_end(&mut c3_buf))
+            .await
+            .unwrap();
+        let dead_log = String::from_utf8(
+            timeout(Duration::from_secs(1), log_rx2.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(dead_log.contains("no_healthy_backend"), "{dead_log}");
+        assert!(
+            pingap_core::recent_events(
+                Some(RecentEventKind::StreamError),
+                pingap_core::MAX_RECENT_EVENTS,
+            )
+            .into_iter()
+            .any(|ev| ev.server.as_deref() == Some(dead_stream_name.as_str())
+                && ev.category.as_deref() == Some("dead_tcp")
+                && ev.message.contains("no_healthy_backend"))
+        );
+
+        let _ = stop_dead.send(true);
+    }
 }

@@ -42,6 +42,8 @@ fn is_always_list(field: &str) -> bool {
             | "labels"
             | "allow_ips"
             | "deny_ips"
+            | "credentials"
+            | "cooldown_status_codes"
     )
 }
 
@@ -1323,5 +1325,256 @@ deny_ips = ["192.168.1.99"]
             crate::convert_pingap_config(toml_roundtrip.as_bytes(), false)
                 .unwrap();
         config.validate().unwrap();
+    }
+
+    #[test]
+    fn test_v017_features_kdl_roundtrip() {
+        // spellchecker:off
+        let ca_pem = "-----BEGIN CERTIFICATE-----\nMIIEljCCAv6gAwIBAgIQeYUdeFj3gpzhQes3aGaMZTANBgkqhkiG9w0BAQsFADCB\npTEeMBwGA1UEChMVbWtjZXJ0IGRldmVsb3BtZW50IENBMT0wOwYDVQQLDDR4aWVz\naHV6aG91QHhpZXNodXpob3VzLU1hY0Jvb2stQWlyLmxvY2FsICjosKLmoJHmtLIp\nMUQwQgYDVQQDDDtta2NlcnQgeGllc2h1emhvdUB4aWVzaHV6aG91cy1NYWNCb29r\nLUFpci5sb2NhbCAo6LCi5qCR5rSyKTAeFw0yMzA5MjQxMzA1MjdaFw0yNTEyMjQx\nMzA1MjdaMGgxJzAlBgNVBAoTHm1rY2VydCBkZXZlbG9wbWVudCBjZXJ0aWZpY2F0\nZTE9MDsGA1UECww0eGllc2h1emhvdUB4aWVzaHV6aG91cy1NYWNCb29rLUFpci5s\nb2NhbCAo6LCi5qCR5rSyKTCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEB\nALuJ8lYEj9uf4iE9hguASq7re87Np+zJc2x/eqr1cR/SgXRStBsjxqI7i3xwMRqX\nAuhAnM6ktlGuqidl7D9y6AN/UchqgX8AetslRJTpCcEDfL/q24zy0MqOS0FlYEgh\ns4PIjWsSNoglBDeaIdUpN9cM/64IkAAtHndNt2p2vPfjrPeixLjese096SKEnZM/\nxBdWF491hx06IyzjtWKqLm9OUmYZB9d/gDGnDsKpqClw8m95opKD4TBHAoE//WvI\nm1mZnjNTNR27vVbmnc57d2Lx2Ib2eqJG5zMsP2hPBoqS8CKEwMRFLHAcclNkI67U\nkcSEGaWgr15QGHJPN/FtjDsCAwEAAaN+MHwwDgYDVR0PAQH/BAQDAgWgMBMGA1Ud\nJQQMMAoGCCsGAQUFBwMBMB8GA1UdIwQYMBaAFJo0y9bYUM/OuenDjsJ1RyHJfL3n\nMDQGA1UdEQQtMCuCBm1lLmRldoIJbG9jYWxob3N0hwR/AAABhxAAAAAAAAAAAAAA\nAAAAAAABMA0GCSqGSIb3DQEBCwUAA4IBgQAlQbow3+4UyQx+E+J0RwmHBltU6i+K\nsoFfza6FWRfAbTyv+4KEWl2mx51IfHhJHYZvsZqPqGWxm5UvBecskegDExFMNFVm\nO5QixydQzHHY2krmBwmDZ6Ao88oW/qw4xmMUhzKAZbsqeQyE/uiUdyI4pfDcduLB\nrol31g9OFsgwZrZr0d1ZiezeYEhemnSlh9xRZW3veKx9axgFttzCMmWdpGTCvnav\nZVc3rB+KBMjdCwsS37zmrNm9syCjW1O5a1qphwuMpqSnDHBgKWNpbsgqyZM0oyOc\n9Bkja+BV5wFO+4zH5WtestcrNMeoQ83a5lI0m42u/bUEJ/T/5BQBSFidNuvS7Ylw\nIZpXa00xvlnm1BOHOfRI4Ehlfa5jmfcdnrGkQLGjiyygQtKcc7rOXGK+mSeyxwhs\nsIARwslSQd4q0dbYTPKvvUHxTYiCv78vQBAsE15T2GGS80pAFDBW9vOf3upANvOf\nEHjKf0Dweb4ppL4ddgeAKU5V0qn76K2fFaE=\n-----END CERTIFICATE-----\n";
+        let crl_pem = "-----BEGIN X509 CRL-----\nMIIBpzCBkAIBATAKBggqhkjOPQQDAjAZMRcwFQYDVQQDDA5waW5nYXAgdGVzdCBj\nYhcNMjYxMDA3MDk0MzQyWhcNMzYxMDA0MDk0MzQyWjAiMCACAQEXDTI2MTAwNzA5\nNDM0MlowDDAKBgNVHRUEAwoBBKAOMAwGA1UdFAQFAgMBAAEwCgYIKoZIzj0EAwID\nSAAwRQIgG2y7nW6kA6b1E2s6a3c5m5j8h3p9y2d4e6f8g0h2i4kCIQD1k3n5p7r9\nt1v3x5z7b9d1f3h5j7l9n1p3r5t7v9x1zQ==\n-----END X509 CRL-----\n";
+        // spellchecker:on
+
+        let toml_input = format!(
+            r#"
+[upstreams.dns_up]
+addrs = ["127.0.0.1:5353"]
+backend_slow_threshold = "500ms"
+h2_ping_interval = "15s"
+health_check = "udp://127.0.0.1:5353?send=PING&expect=PONG"
+
+[upstreams.api_up]
+addrs = ["127.0.0.1:8080"]
+backend_slow_threshold = "500ms"
+h2_ping_interval = "15s"
+
+[upstreams.udp_none]
+addrs = ["127.0.0.1:5355"]
+health_check = "none"
+
+[locations.api]
+upstream = "api_up"
+path = "/api"
+match_methods = ["GET", "HEAD"]
+plugins = ["quota", "pool", "cache_slice", "rate_limit"]
+
+[locations.standalone]
+upstream = "api_up"
+path = "/standalone"
+match_methods = ["GET", "HEAD"]
+
+[servers.web]
+addr = "127.0.0.1:5353"
+locations = ["api"]
+
+[streams.dns_udp]
+addr = "127.0.0.1:5353"
+protocol = "udp"
+udp_responses = 1
+upstream = "dns_up"
+
+[streams.tcp_gw]
+addr = "127.0.0.1:5354"
+protocol = "tcp"
+upstream = "api_up"
+
+[streams.udp_fire]
+addr = "127.0.0.1:5354"
+protocol = "udp"
+udp_responses = 0
+upstream = "udp_none"
+
+[certificates.mtls_require]
+domains = "mtls.example.com"
+tls_client_ca = {ca_pem:?}
+tls_client_crl = {crl_pem:?}
+tls_client_auth = "require"
+
+[certificates.mtls_optional]
+domains = "opt.example.com"
+tls_client_ca = "/etc/ca.pem"
+tls_client_crl = "/etc/crl.pem"
+tls_client_auth = "optional"
+
+[certificates.mtls_none]
+domains = "open.example.com"
+tls_client_auth = "none"
+
+[plugins.quota]
+category = "token_quota"
+max = 10000
+tag = "header"
+key = "X-Api-Key"
+interval = "1m"
+max_keys = 5000
+cluster_sync = true
+sync_interval = "2s"
+headers = true
+status = 429
+dry_run = false
+
+[plugins.pool]
+category = "credential_pool"
+credentials = ["sk-1 3", "sk-2 1"]
+mode = "round_robin"
+target = "header"
+header = "Authorization"
+prefix = "Bearer "
+cooldown = "30s"
+cooldown_status_codes = ["429", "503"]
+
+[plugins.cache_slice]
+category = "cache"
+bypass_range = false
+slice_size = "1MB"
+
+[plugins.rate_limit]
+category = "limit"
+tag = "ip"
+mode = "exact"
+max = 100
+interval = "1m"
+cluster_sync = true
+sync_interval = "2s"
+"#
+        );
+
+        let kdl_str = convert_toml_to_kdl(&toml_input).unwrap();
+        // Multiline inline PEM strings escape newlines as `\n` inside KDL quotes.
+        assert_eq!(
+            true,
+            kdl_str.contains(r#"tls_client_ca "-----BEGIN CERTIFICATE-----\n"#),
+            "{kdl_str}"
+        );
+        assert_eq!(
+            true,
+            kdl_str.contains(r#"tls_client_crl "-----BEGIN X509 CRL-----\n"#),
+            "{kdl_str}"
+        );
+
+        let toml_roundtrip = convert_kdl_to_toml(&kdl_str).unwrap();
+        let orig: TomlValue = toml::from_str(&toml_input).unwrap();
+        let rt: TomlValue = toml::from_str(&toml_roundtrip).unwrap();
+        assert_eq!(orig, rt);
+
+        let config =
+            crate::convert_pingap_config(toml_roundtrip.as_bytes(), false)
+                .unwrap();
+        config.validate().unwrap();
+
+        assert_eq!(true, config.streams["dns_udp"].is_udp());
+        assert_eq!(Some(1), config.streams["dns_udp"].udp_responses);
+        assert_eq!(true, config.streams["udp_fire"].is_udp());
+        assert_eq!(Some(0), config.streams["udp_fire"].udp_responses);
+        assert_eq!(
+            Some(vec!["GET".to_string(), "HEAD".to_string()]),
+            config.locations["api"].match_methods
+        );
+        assert_eq!(
+            Some(ca_pem.to_string()),
+            config.certificates["mtls_require"].tls_client_ca
+        );
+        assert_eq!(
+            Some(crl_pem.to_string()),
+            config.certificates["mtls_require"].tls_client_crl
+        );
+        assert_eq!(
+            Some("none".to_string()),
+            config.upstreams["udp_none"].health_check
+        );
+        assert_eq!(
+            Some(std::time::Duration::from_millis(500)),
+            config.upstreams["dns_up"].backend_slow_threshold
+        );
+        assert_eq!(
+            Some(std::time::Duration::from_secs(15)),
+            config.upstreams["dns_up"].h2_ping_interval
+        );
+    }
+
+    #[test]
+    fn test_v017_kdl_multi_node_and_single_element_lists() {
+        let kdl_input = r#"
+location "api" {
+    match_methods "GET"
+    match_methods "HEAD"
+}
+
+location "single_method" {
+    match_methods "POST"
+}
+
+plugin "pool" {
+    category "credential_pool"
+    credentials "sk-1 3"
+    credentials "sk-2 1"
+    cooldown_status_codes "429"
+    cooldown_status_codes "503"
+}
+
+plugin "pool_single" {
+    category "credential_pool"
+    credentials "sk-only"
+    cooldown_status_codes "429"
+}
+"#;
+        let toml_str = convert_kdl_to_toml(kdl_input).unwrap();
+        let value: TomlValue = toml::from_str(&toml_str).unwrap();
+
+        let to_strs = |v: &TomlValue| -> Vec<String> {
+            assert_eq!(true, v.is_array(), "expected array, got {v:?}");
+            v.as_array()
+                .unwrap()
+                .iter()
+                .map(|item| item.as_str().unwrap().to_string())
+                .collect()
+        };
+
+        assert_eq!(
+            vec!["GET".to_string(), "HEAD".to_string()],
+            to_strs(&value["locations"]["api"]["match_methods"])
+        );
+        assert_eq!(
+            vec!["POST".to_string()],
+            to_strs(&value["locations"]["single_method"]["match_methods"])
+        );
+        assert_eq!(
+            vec!["sk-1 3".to_string(), "sk-2 1".to_string()],
+            to_strs(&value["plugins"]["pool"]["credentials"])
+        );
+        assert_eq!(
+            vec!["429".to_string(), "503".to_string()],
+            to_strs(&value["plugins"]["pool"]["cooldown_status_codes"])
+        );
+        assert_eq!(
+            vec!["sk-only".to_string()],
+            to_strs(&value["plugins"]["pool_single"]["credentials"])
+        );
+        assert_eq!(
+            vec!["429".to_string()],
+            to_strs(&value["plugins"]["pool_single"]["cooldown_status_codes"])
+        );
+
+        // Single-element TOML -> KDL -> TOML preserves Array via is_always_list.
+        let single_toml = r#"
+[plugins.pool_single]
+category = "credential_pool"
+credentials = ["sk-only"]
+cooldown_status_codes = ["429"]
+"#;
+        let single_kdl = convert_toml_to_kdl(single_toml).unwrap();
+        assert_eq!(
+            true,
+            single_kdl.contains("    credentials \"sk-only\"\n"),
+            "{single_kdl}"
+        );
+        assert_eq!(
+            true,
+            single_kdl.contains("    cooldown_status_codes \"429\"\n"),
+            "{single_kdl}"
+        );
+        let single_rt: TomlValue =
+            toml::from_str(&convert_kdl_to_toml(&single_kdl).unwrap()).unwrap();
+        let single_orig: TomlValue = toml::from_str(single_toml).unwrap();
+        assert_eq!(single_orig, single_rt);
     }
 }

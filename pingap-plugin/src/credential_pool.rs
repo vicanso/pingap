@@ -757,4 +757,324 @@ credentials = ["k1 100", "k2 1"]"#,
             .store(past, Ordering::Relaxed);
         assert_eq!(0, pool.pool.select_next(&[], now_ms()));
     }
+
+    #[tokio::test]
+    async fn test_all_keys_in_cooldown_picks_earliest_and_stops_retrying() {
+        let pool = CredentialPool::new(&parse_conf(
+            r#"category = "credential_pool"
+cooldown = "30s"
+cooldown_status_codes = ["429"]
+credentials = ["k1", "k2", "k3"]"#,
+        ))
+        .unwrap();
+
+        let now = now_ms();
+        pool.pool.entries[0]
+            .cooled_until_ms
+            .store(now + 50_000, Ordering::Relaxed);
+        pool.pool.entries[1]
+            .cooled_until_ms
+            .store(now + 10_000, Ordering::Relaxed);
+        pool.pool.entries[2]
+            .cooled_until_ms
+            .store(now + 30_000, Ordering::Relaxed);
+
+        assert_eq!(1, pool.pool.select_next(&[], now));
+
+        let mock_io = Builder::new()
+            .read(b"POST /v1/chat HTTP/1.1\r\nHost: api.example\r\n\r\n")
+            .build();
+        let mut session = Session::new_h1(Box::new(mock_io));
+        session.read_request().await.unwrap();
+        let mut ctx = Ctx::default();
+        pool.handle_request(PluginStep::Request, &mut session, &mut ctx)
+            .await
+            .unwrap();
+
+        let hook = &mut ctx
+            .features
+            .as_mut()
+            .unwrap()
+            .upstream_attempt_hooks
+            .as_mut()
+            .unwrap()[0];
+        let mut up_req =
+            RequestHeader::build("POST", b"/v1/chat", None).unwrap();
+        hook.prepare_upstream_request(&mut up_req).unwrap();
+        assert_eq!(
+            "Bearer k2",
+            up_req
+                .headers
+                .get("authorization")
+                .unwrap()
+                .to_str()
+                .unwrap()
+        );
+        assert_eq!(
+            UpstreamAttemptAction::None,
+            hook.on_upstream_status(StatusCode::TOO_MANY_REQUESTS)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_partial_cooldown_and_403_retry() {
+        let pool = CredentialPool::new(&parse_conf(
+            r#"category = "credential_pool"
+cooldown = "30s"
+credentials = ["k1", "k2", "k3"]"#,
+        ))
+        .unwrap();
+
+        let now = now_ms();
+        pool.pool.entries[0]
+            .cooled_until_ms
+            .store(now + 30_000, Ordering::Relaxed);
+
+        let mock_io = Builder::new()
+            .read(b"POST /v1/chat HTTP/1.1\r\nHost: api.example\r\n\r\n")
+            .build();
+        let mut session = Session::new_h1(Box::new(mock_io));
+        session.read_request().await.unwrap();
+        let mut ctx = Ctx::default();
+        pool.handle_request(PluginStep::Request, &mut session, &mut ctx)
+            .await
+            .unwrap();
+
+        let hook = &mut ctx
+            .features
+            .as_mut()
+            .unwrap()
+            .upstream_attempt_hooks
+            .as_mut()
+            .unwrap()[0];
+
+        let mut req1 = RequestHeader::build("POST", b"/v1/chat", None).unwrap();
+        hook.prepare_upstream_request(&mut req1).unwrap();
+        assert_eq!(
+            "Bearer k2",
+            req1.headers.get("authorization").unwrap().to_str().unwrap()
+        );
+        assert_eq!(
+            UpstreamAttemptAction::RetryWithFreshCredential,
+            hook.on_upstream_status(StatusCode::FORBIDDEN)
+        );
+        assert!(
+            pool.pool.entries[1].cooled_until_ms.load(Ordering::Relaxed) >= now
+        );
+
+        let mut req2 = RequestHeader::build("POST", b"/v1/chat", None).unwrap();
+        hook.prepare_upstream_request(&mut req2).unwrap();
+        assert_eq!(
+            "Bearer k3",
+            req2.headers.get("authorization").unwrap().to_str().unwrap()
+        );
+        assert_eq!(
+            UpstreamAttemptAction::None,
+            hook.on_upstream_status(StatusCode::OK)
+        );
+        assert_eq!(
+            0,
+            pool.pool.entries[2].cooled_until_ms.load(Ordering::Relaxed)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_random_mode_weights_cooldown_and_zero_cooldown_retry() {
+        // 1. `mode = "random"` selects across weighted keys and skips cooled keys.
+        let random_pool = CredentialPool::new(&parse_conf(
+            r#"category = "credential_pool"
+mode = "random"
+cooldown = "30s"
+credentials = ["k1 4", "k2 1"]"#,
+        ))
+        .unwrap();
+
+        let now = now_ms();
+        let mut counts = [0usize; 2];
+        for _ in 0..200 {
+            let idx = random_pool.pool.select_next(&[], now);
+            counts[idx] += 1;
+        }
+        assert!(counts[0] > 0 && counts[1] > 0, "counts={counts:?}");
+        assert!(counts[0] > counts[1], "counts={counts:?}");
+
+        random_pool.pool.entries[0]
+            .cooled_until_ms
+            .store(now + 30_000, Ordering::Relaxed);
+        for _ in 0..20 {
+            assert_eq!(1, random_pool.pool.select_next(&[], now));
+        }
+
+        // 2. `cooldown = "0s"` does not persist cooldown across requests while
+        //    allowing per-request retry to other unattempted keys.
+        let zero_cd = CredentialPool::new(&parse_conf(
+            r#"category = "credential_pool"
+cooldown = "0s"
+credentials = ["k1 100", "k2 1"]"#,
+        ))
+        .unwrap();
+
+        let start_request = async || {
+            let mock_io = Builder::new()
+                .read(b"POST /v1/chat HTTP/1.1\r\nHost: api.example\r\n\r\n")
+                .build();
+            let mut session = Session::new_h1(Box::new(mock_io));
+            session.read_request().await.unwrap();
+            let mut ctx = Ctx::default();
+            zero_cd
+                .handle_request(PluginStep::Request, &mut session, &mut ctx)
+                .await
+                .unwrap();
+            ctx
+        };
+
+        let mut ctx1 = start_request().await;
+        let hook1 = &mut ctx1
+            .features
+            .as_mut()
+            .unwrap()
+            .upstream_attempt_hooks
+            .as_mut()
+            .unwrap()[0];
+        let mut r1_a1 =
+            RequestHeader::build("POST", b"/v1/chat", None).unwrap();
+        hook1.prepare_upstream_request(&mut r1_a1).unwrap();
+        assert_eq!(
+            "Bearer k1",
+            r1_a1
+                .headers
+                .get("authorization")
+                .unwrap()
+                .to_str()
+                .unwrap()
+        );
+        assert_eq!(
+            UpstreamAttemptAction::RetryWithFreshCredential,
+            hook1.on_upstream_status(StatusCode::TOO_MANY_REQUESTS)
+        );
+        assert_eq!(
+            0,
+            zero_cd.pool.entries[0]
+                .cooled_until_ms
+                .load(Ordering::Relaxed)
+        );
+        let mut r1_a2 =
+            RequestHeader::build("POST", b"/v1/chat", None).unwrap();
+        hook1.prepare_upstream_request(&mut r1_a2).unwrap();
+        assert_eq!(
+            "Bearer k2",
+            r1_a2
+                .headers
+                .get("authorization")
+                .unwrap()
+                .to_str()
+                .unwrap()
+        );
+
+        let mut ctx2 = start_request().await;
+        let hook2 = &mut ctx2
+            .features
+            .as_mut()
+            .unwrap()
+            .upstream_attempt_hooks
+            .as_mut()
+            .unwrap()[0];
+        let mut r2_a1 =
+            RequestHeader::build("POST", b"/v1/chat", None).unwrap();
+        hook2.prepare_upstream_request(&mut r2_a1).unwrap();
+        assert_eq!(
+            "Bearer k1",
+            r2_a1
+                .headers
+                .get("authorization")
+                .unwrap()
+                .to_str()
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_explicit_empty_prefix_and_query_bare_or_encoded_param() {
+        // 1. Explicit `prefix = ""` on default `Authorization` sends raw secret without `"Bearer "`.
+        let raw_auth = CredentialPool::new(&parse_conf(
+            r#"category = "credential_pool"
+prefix = ""
+credentials = ["raw-secret-1"]"#,
+        ))
+        .unwrap();
+        let mock_io = Builder::new()
+            .read(b"POST /v1/chat HTTP/1.1\r\nHost: api.example\r\n\r\n")
+            .build();
+        let mut session = Session::new_h1(Box::new(mock_io));
+        session.read_request().await.unwrap();
+        let mut ctx = Ctx::default();
+        raw_auth
+            .handle_request(PluginStep::Request, &mut session, &mut ctx)
+            .await
+            .unwrap();
+        let mut up_req =
+            RequestHeader::build("POST", b"/v1/chat", None).unwrap();
+        ctx.features
+            .as_mut()
+            .unwrap()
+            .upstream_attempt_hooks
+            .as_mut()
+            .unwrap()[0]
+            .prepare_upstream_request(&mut up_req)
+            .unwrap();
+        assert_eq!(
+            "raw-secret-1",
+            up_req
+                .headers
+                .get("authorization")
+                .unwrap()
+                .to_str()
+                .unwrap()
+        );
+
+        // 2. `target = "query"` on bare URI without query string and percent-encoded matching param.
+        let query_pool = CredentialPool::new(&parse_conf(
+            r#"category = "credential_pool"
+target = "query"
+query_param = "key"
+credentials = ["k1"]"#,
+        ))
+        .unwrap();
+
+        for (raw_uri, expected_uri) in [
+            (
+                b"/v1/models:generateContent".as_slice(),
+                "/v1/models:generateContent?key=k1",
+            ),
+            (
+                b"/v1/models:generateContent?alt=sse&%6Bey=stale&x=1"
+                    .as_slice(),
+                "/v1/models:generateContent?alt=sse&x=1&key=k1",
+            ),
+        ] {
+            let mock_io = Builder::new()
+                .read(b"POST /v1/models:generateContent HTTP/1.1\r\nHost: a\r\n\r\n")
+                .build();
+            let mut session = Session::new_h1(Box::new(mock_io));
+            session.read_request().await.unwrap();
+            let mut ctx = Ctx::default();
+            query_pool
+                .handle_request(PluginStep::Request, &mut session, &mut ctx)
+                .await
+                .unwrap();
+            let mut req = RequestHeader::build("POST", raw_uri, None).unwrap();
+            ctx.features
+                .as_mut()
+                .unwrap()
+                .upstream_attempt_hooks
+                .as_mut()
+                .unwrap()[0]
+                .prepare_upstream_request(&mut req)
+                .unwrap();
+            assert_eq!(
+                expected_uri,
+                req.uri.path_and_query().unwrap().as_str()
+            );
+        }
+    }
 }

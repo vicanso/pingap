@@ -911,6 +911,10 @@ fn service_activate(
 }
 
 #[cfg(test)]
+pub(crate) static OTEL_TEST_LOCK: tokio::sync::Mutex<()> =
+    tokio::sync::Mutex::const_new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1134,6 +1138,8 @@ mod tests {
         use opentelemetry::trace::{Span, SpanContext, Tracer, TracerProvider};
         use std::collections::HashMap;
 
+        let _guard = OTEL_TEST_LOCK.blocking_lock();
+
         opentelemetry::global::set_text_map_propagator(
             opentelemetry_sdk::propagation::TraceContextPropagator::new(),
         );
@@ -1220,6 +1226,7 @@ mod tests {
     /// after a provider of that name has been added.
     #[test]
     fn test_builder_defaults_and_a_missing_tracer() {
+        let _guard = OTEL_TEST_LOCK.blocking_lock();
         let service = TracerService::builder().build();
         assert_eq!("default", service.name);
         assert_eq!("http://localhost:4317", service.endpoint);
@@ -1243,6 +1250,8 @@ mod tests {
             Span, TraceContextExt, Tracer, TracerProvider,
         };
         use std::collections::HashMap;
+
+        let _guard = OTEL_TEST_LOCK.blocking_lock();
 
         let jaeger_srv = TracerService::new(
             "iso-jaeger",
@@ -1364,6 +1373,7 @@ mod tests {
     async fn test_reload_server_tracer_lifecycle() {
         use opentelemetry::trace::{Span, Tracer, TracerProvider};
 
+        let _guard = OTEL_TEST_LOCK.lock().await;
         const SERVER: &str = "reload-lifecycle-srv";
         struct Cleanup(&'static str);
         impl Drop for Cleanup {
@@ -1427,5 +1437,105 @@ mod tests {
         assert_eq!(Ok(true), reload_server_tracer(SERVER, None));
         assert!(new_http_proxy_tracer(SERVER).is_none());
         assert_eq!(Ok(false), reload_server_tracer(SERVER, Some("   ")));
+    }
+
+    #[tokio::test]
+    async fn test_otel_service_lifecycle_and_shutdown_idempotent() {
+        use opentelemetry::trace::{Span, Tracer, TracerProvider};
+
+        let _guard = OTEL_TEST_LOCK.lock().await;
+        const SRV_1: &str = "otel-service-test-1";
+        const SRV_2: &str = "otel-service-test-2";
+
+        struct Cleanup(&'static str, &'static str);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = remove_server_tracer(self.0);
+                let _ = remove_server_tracer(self.1);
+                set_resource_attributes(Vec::new());
+            }
+        }
+        let _cleanup = Cleanup(SRV_1, SRV_2);
+        let _ = remove_server_tracer(SRV_1);
+        let _ = remove_server_tracer(SRV_2);
+
+        set_resource_attributes(vec![
+            ("service.namespace".to_string(), "edge".to_string()),
+            ("service.version".to_string(), "0.17.0".to_string()),
+        ]);
+        let attrs = current_resource_attributes();
+        assert_eq!(2, attrs.len());
+        let built_resource = resource_of(SRV_1, &attrs);
+        assert_eq!(
+            Some("edge".to_string()),
+            built_resource
+                .get(&Key::new("service.namespace"))
+                .map(|v| v.to_string())
+        );
+
+        let ep1 = "http://127.0.0.1:4318?protocol=http&jaeger=1&sampler=always_on&timeout=200ms";
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let otel_service =
+            OtelService::new(vec![(SRV_1.to_string(), ep1.to_string())]);
+        let handle = tokio::spawn(async move {
+            otel_service.start(shutdown_rx).await;
+        });
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while provider::provider_endpoint(SRV_1).as_deref() != Some(ep1) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for OtelService startup provider"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(new_http_proxy_tracer(SRV_1).is_some());
+
+        let sample_provider =
+            opentelemetry_sdk::trace::SdkTracerProvider::builder().build();
+        let sample_cx = sample_provider
+            .tracer("test")
+            .start("req")
+            .span_context()
+            .clone();
+        let mut out1: HashMap<String, String> = HashMap::new();
+        inject_span_context_for(SRV_1, &sample_cx, None, &mut out1);
+        assert!(out1.contains_key("uber-trace-id"));
+
+        // Reload SRV_1 to ep2 (gRPC + W3C + always_off) and add SRV_2.
+        let ep2 = "http://127.0.0.1:4317?protocol=grpc&sampler=always_off&timeout=200ms";
+        assert_eq!(Ok(true), reload_server_tracer(SRV_1, Some(ep2)));
+        assert_eq!(Some(ep2.to_string()), provider::provider_endpoint(SRV_1));
+        let tracer_1_reloaded =
+            new_http_proxy_tracer(SRV_1).expect("reloaded SRV_1 tracer");
+        assert!(
+            !tracer_1_reloaded
+                .start("dropped")
+                .span_context()
+                .is_sampled()
+        );
+        let mut out2: HashMap<String, String> = HashMap::new();
+        inject_span_context_for(SRV_1, &sample_cx, None, &mut out2);
+        assert!(out2.contains_key("traceparent"));
+        assert!(!out2.contains_key("uber-trace-id"));
+
+        let ep3 = "http://127.0.0.1:4318?protocol=http&baggage=1&sampler=always_on&timeout=200ms";
+        assert_eq!(Ok(true), reload_server_tracer(SRV_2, Some(ep3)));
+        assert!(new_http_proxy_tracer(SRV_2).is_some());
+        assert_eq!(Some(ep3.to_string()), provider::provider_endpoint(SRV_2));
+
+        // Signal shutdown: OtelService flushes and removes all active providers.
+        shutdown_tx.send(true).unwrap();
+        handle.await.unwrap();
+
+        assert!(new_http_proxy_tracer(SRV_1).is_none());
+        assert!(new_http_proxy_tracer(SRV_2).is_none());
+        assert_eq!(None, provider::provider_endpoint(SRV_1));
+        assert_eq!(None, provider::provider_endpoint(SRV_2));
+
+        // Second shutdown_all_providers() call is a safe, idempotent no-op.
+        shutdown_all_providers();
+        assert!(new_http_proxy_tracer(SRV_1).is_none());
+        assert!(new_http_proxy_tracer(SRV_2).is_none());
     }
 }

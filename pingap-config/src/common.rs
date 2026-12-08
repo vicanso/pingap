@@ -1246,6 +1246,12 @@ impl UpstreamConf {
             Some(url) if !url.is_empty() => url,
             _ => return Ok(()),
         };
+        let trimmed = health_check.trim();
+        if trimmed.eq_ignore_ascii_case("none")
+            || trimmed.eq_ignore_ascii_case("off")
+        {
+            return Ok(());
+        }
 
         Url::parse(health_check).map_err(|e| Error::UrlParse {
             source: e,
@@ -4361,14 +4367,23 @@ EHjKf0Dweb4ppL4ddgeAKU5V0qn76K2fFaE=
         struct TmpPluginCategory {
             category: PluginCategory,
         }
-        let tmp = TmpPluginCategory {
-            category: PluginCategory::RequestId,
-        };
-        let data = serde_json::to_string(&tmp).unwrap();
-        assert_eq!(r#"{"category":"request_id"}"#, data);
+        for (category, expected) in [
+            (PluginCategory::RequestId, "request_id"),
+            (PluginCategory::TokenQuota, "token_quota"),
+            (PluginCategory::CredentialPool, "credential_pool"),
+        ] {
+            let tmp = TmpPluginCategory {
+                category: category.clone(),
+            };
+            let data = serde_json::to_string(&tmp).unwrap();
+            assert_eq!(format!(r#"{{"category":"{expected}"}}"#), data);
 
-        let tmp: TmpPluginCategory = serde_json::from_str(&data).unwrap();
-        assert_eq!(PluginCategory::RequestId, tmp.category);
+            let parsed: TmpPluginCategory =
+                serde_json::from_str(&data).unwrap();
+            assert_eq!(category, parsed.category);
+            assert_eq!(expected, category.to_string());
+            assert_eq!(category, PluginCategory::from_str(expected).unwrap());
+        }
     }
 
     #[test]
@@ -4540,6 +4555,19 @@ EHjKf0Dweb4ppL4ddgeAKU5V0qn76K2fFaE=
         conf.health_check = Some("http://github.com/".to_string());
         let result = conf.validate();
         assert_eq!(true, result.is_ok());
+
+        conf.addrs = vec!["127.0.0.1:8080".to_string()];
+        for hc in [
+            "none",
+            "off",
+            " NONE ",
+            "udp://127.0.0.1:5353?send=PING&expect=PONG",
+        ] {
+            conf.health_check = Some(hc.to_string());
+            assert_eq!(true, conf.validate().is_ok(), "health_check={hc:?}");
+        }
+        conf.health_check = Some("not-a-url".to_string());
+        assert_eq!(true, conf.validate().is_err());
     }
 
     /// Regression: the validation let through what the upstream is not
@@ -6385,7 +6413,7 @@ ai02RHnemmqJaNepfmCdyec=
             ),
             (
                 CertificateConf {
-                    tls_client_ca: Some(fake_ca),
+                    tls_client_ca: Some(fake_ca.clone()),
                     tls_client_auth: Some("verify".to_string()),
                     ..Default::default()
                 },
@@ -6395,6 +6423,33 @@ ai02RHnemmqJaNepfmCdyec=
             let err = conf.validate().unwrap_err().to_string();
             assert!(err.contains(expected), "{err}");
         }
+
+        // Raw inline malformed PEM is rejected by CertificateConf::validate_client_auth.
+        let bad_ca = CertificateConf {
+            tls_client_ca: Some(
+                "-----BEGIN CERTIFICATE-----\ninvalid\n-----END CERTIFICATE-----"
+                    .to_string(),
+            ),
+            ..Default::default()
+        };
+        assert_eq!(true, bad_ca.validate_client_auth().is_err());
+        assert_eq!(true, bad_ca.validate().is_err());
+
+        let bad_crl = CertificateConf {
+            tls_client_ca: Some(fake_ca),
+            tls_client_crl: Some(
+                "-----BEGIN X509 CRL-----\ninvalid\n-----END X509 CRL-----"
+                    .to_string(),
+            ),
+            ..Default::default()
+        };
+        let crl_err = bad_crl.validate_client_auth().unwrap_err().to_string();
+        assert_eq!(
+            true,
+            crl_err.contains("tls_client_crl is invalid"),
+            "{crl_err}"
+        );
+        assert_eq!(true, bad_crl.validate().is_err());
 
         // Hash reflects file contents on disk for tls_client_ca and tls_client_crl.
         let dir = tempfile::tempdir().unwrap();

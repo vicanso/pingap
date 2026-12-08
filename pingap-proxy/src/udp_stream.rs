@@ -2501,4 +2501,546 @@ mod tests {
         .unwrap();
         assert_eq!(b"normal-reply", &client_buf[..cn]);
     }
+
+    #[tokio::test]
+    async fn test_udp_least_conn_and_active_health_check_failover() {
+        async fn spawn_controllable_udp_backend(
+            tag: &'static [u8],
+            healthy: Arc<std::sync::atomic::AtomicBool>,
+            hits: Arc<AtomicUsize>,
+            hold_open: Arc<std::sync::atomic::AtomicBool>,
+        ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+            let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let addr = sock.local_addr().unwrap();
+            let handle = tokio::spawn(async move {
+                let mut buf = vec![0u8; 2048];
+                loop {
+                    let Ok((n, peer)) = sock.recv_from(&mut buf).await else {
+                        break;
+                    };
+                    let pkt = &buf[..n];
+                    if pkt == b"PING" {
+                        if healthy.load(Ordering::Relaxed) {
+                            let _ = sock.send_to(b"PONG", peer).await;
+                        }
+                        continue;
+                    }
+                    hits.fetch_add(1, Ordering::Relaxed);
+                    if !hold_open.load(Ordering::Relaxed) {
+                        let mut reply = tag.to_vec();
+                        reply.extend_from_slice(pkt);
+                        let _ = sock.send_to(&reply, peer).await;
+                    }
+                }
+            });
+            (addr, handle)
+        }
+
+        let healthy1 = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let healthy2 = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let hits1 = Arc::new(AtomicUsize::new(0));
+        let hits2 = Arc::new(AtomicUsize::new(0));
+        let hold_silent = Arc::new(std::sync::atomic::AtomicBool::new(true));
+
+        let (b1_addr, t1) = spawn_controllable_udp_backend(
+            b"B1:",
+            healthy1.clone(),
+            hits1.clone(),
+            hold_silent.clone(),
+        )
+        .await;
+        let (b2_addr, t2) = spawn_controllable_udp_backend(
+            b"B2:",
+            healthy2.clone(),
+            hits2.clone(),
+            hold_silent.clone(),
+        )
+        .await;
+
+        let up = Arc::new(
+            Upstream::new(
+                "lc_udp",
+                &UpstreamConf {
+                    addrs: vec![b1_addr.to_string(), b2_addr.to_string()],
+                    algo: Some("least_conn".to_string()),
+                    health_check: Some(
+                        "udp://lc_udp?send=PING&expect=PONG&read_timeout=50ms&failure=1"
+                            .to_string(),
+                    ),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap(),
+        );
+        up.run_health_check().await.unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let stream_name = format!("udp-lc-hc-{}", std::process::id());
+        let conf_hold = StreamConf {
+            addr: "127.0.0.1:0".to_string(),
+            protocol: Some("udp".to_string()),
+            upstream: Some("lc_udp".to_string()),
+            idle_timeout: Some(Duration::from_millis(250)),
+            access_log: Some(format!(
+                "{} {{\"stream\":\"{{stream}}\",\"result\":\"{{result}}\"}}",
+                dir.path().join("lc.log").display()
+            )),
+            ..Default::default()
+        };
+        let streams = StaticStreams::new(&stream_name, &conf_hold);
+        let mut up_map = AHashMap::new();
+        up_map.insert("lc_udp".to_string(), up.clone());
+
+        let (log_tx, mut log_rx) = tokio::sync::mpsc::channel::<BytesMut>(16);
+        let sock =
+            bind_udp_socket("127.0.0.1:0".parse().unwrap(), true).unwrap();
+        let local_addr = sock.local_addr().unwrap();
+        let active_sessions = Arc::new(AtomicUsize::new(0));
+        let state = UdpListenerState {
+            name: stream_name.clone(),
+            reuse_port: true,
+            stream_provider: streams.clone(),
+            upstream_provider: Arc::new(StaticUpstreams(up_map)),
+            access_logger: Some(log_tx),
+            startup_sink_key: None,
+            active_sessions: active_sessions.clone(),
+            sessions: Arc::new(Mutex::new(AHashMap::new())),
+            next_session_id: Arc::new(AtomicU64::new(1)),
+            in_flight_tasks: Arc::new(AtomicUsize::new(0)),
+            drain_notify: Arc::new(Notify::new()),
+        };
+        let (stop_tx, shutdown) = tokio::sync::watch::channel(false);
+        let proxy_task = tokio::spawn(serve_udp_listener_socket(
+            state,
+            Arc::new(sock),
+            shutdown,
+        ));
+
+        // 1. Hold 1 active session per client on `least_conn` -> spreads across B1 and B2.
+        let c1 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let c2 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        c1.send_to(b"m1", local_addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        c2.send_to(b"m2", local_addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(1, hits1.load(Ordering::Relaxed));
+        assert_eq!(1, hits2.load(Ordering::Relaxed));
+
+        // Wait for the 2 silent sessions to expire before failover phase.
+        tokio::time::sleep(Duration::from_millis(280)).await;
+        for _ in 0..2 {
+            let _ = tokio::time::timeout(Duration::from_secs(1), log_rx.recv())
+                .await
+                .unwrap();
+        }
+
+        // 2. Mark backend 1 dead (`udp://` active probe fails) -> traffic fails over to B2.
+        hold_silent.store(false, Ordering::Relaxed);
+        healthy1.store(false, Ordering::Relaxed);
+        up.run_health_check().await.unwrap();
+
+        let conf_reply = StreamConf {
+            udp_responses: Some(1),
+            ..conf_hold.clone()
+        };
+        streams.swap(&stream_name, &conf_reply);
+
+        let c3 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut buf = [0u8; 64];
+        for i in 0..3 {
+            let msg = format!("ok-{i}");
+            c3.send_to(msg.as_bytes(), local_addr).await.unwrap();
+            let (n, _) = tokio::time::timeout(
+                Duration::from_secs(1),
+                c3.recv_from(&mut buf),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(format!("B2:{msg}").as_bytes(), &buf[..n]);
+            let line = String::from_utf8(
+                tokio::time::timeout(Duration::from_secs(1), log_rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap();
+            assert!(line.contains(r#""result":"ok""#), "{line}");
+        }
+        assert_eq!(1, hits1.load(Ordering::Relaxed));
+        assert_eq!(4, hits2.load(Ordering::Relaxed));
+
+        // 3. Mark backend 2 dead too -> `"no_healthy_backend"` logged (and StreamError recorded).
+        healthy2.store(false, Ordering::Relaxed);
+        up.run_health_check().await.unwrap();
+        c3.send_to(b"down", local_addr).await.unwrap();
+        let down_log = String::from_utf8(
+            tokio::time::timeout(Duration::from_secs(1), log_rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            down_log.contains(r#""result":"no_healthy_backend""#),
+            "{down_log}"
+        );
+        assert!(
+            pingap_core::recent_events(
+                Some(pingap_core::RecentEventKind::StreamError),
+                pingap_core::MAX_RECENT_EVENTS,
+            )
+            .into_iter()
+            .any(|ev| ev.server.as_deref() == Some(stream_name.as_str())
+                && ev.message.contains("no_healthy_backend"))
+        );
+
+        let _ = stop_tx.send(true);
+        let _ = proxy_task.await;
+        t1.abort();
+        t2.abort();
+    }
+
+    #[tokio::test]
+    async fn test_udp_service_ipv6_start_and_proxy_v2_udp6_0x22() {
+        let stream_name = format!("udp6-svc-{}", std::process::id());
+        let backend = UdpSocket::bind("[::1]:0").await.unwrap();
+        let backend_addr = backend.local_addr().unwrap();
+        let (rx_tx, mut rx_rx) = tokio::sync::mpsc::unbounded_channel();
+        let backend_task = tokio::spawn(async move {
+            let mut buf = vec![0u8; 2048];
+            loop {
+                let Ok((n, peer)) = backend.recv_from(&mut buf).await else {
+                    break;
+                };
+                let _ = rx_tx.send(buf[..n].to_vec());
+                let _ = backend.send_to(b"v6-ok", peer).await;
+            }
+        });
+
+        let mut up_map = AHashMap::new();
+        up_map.insert(
+            "v6_up".to_string(),
+            make_upstream("v6_up", &[backend_addr.to_string()], None),
+        );
+
+        // 1. Verify `UdpStreamService::start` binds `[::1]:0` and shuts down cleanly.
+        let zero_conf = StreamConf {
+            addr: "[::1]:0".to_string(),
+            protocol: Some("udp".to_string()),
+            upstream: Some("v6_up".to_string()),
+            ..Default::default()
+        };
+        let zero_svc = UdpStreamService {
+            name: format!("{stream_name}-zero"),
+            addrs: vec!["[::1]:0".parse().unwrap()],
+            reuse_port: true,
+            stream_provider: StaticStreams::new(&stream_name, &zero_conf),
+            upstream_provider: Arc::new(StaticUpstreams(up_map.clone())),
+            access_logger: None,
+            startup_sink_key: None,
+            active_sessions: Arc::new(AtomicUsize::new(0)),
+        };
+        let (stop_zero, rx_zero) = tokio::sync::watch::channel(false);
+        let zero_task = tokio::spawn(async move {
+            zero_svc.start(rx_zero).await;
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let _ = stop_zero.send(true);
+        tokio::time::timeout(Duration::from_secs(2), zero_task)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // 2. Drive `UdpStreamService::start` on `[::1]:port` with `send_proxy_protocol = "v2"`
+        //    and verify PROXY v2 `UDP6` (`0x22`) header bytes.
+        let probe = UdpSocket::bind("[::1]:0").await.unwrap();
+        let proxy_addr = probe.local_addr().unwrap();
+        drop(probe);
+
+        let v6_conf = StreamConf {
+            addr: proxy_addr.to_string(),
+            protocol: Some("udp".to_string()),
+            upstream: Some("v6_up".to_string()),
+            send_proxy_protocol: Some("v2".to_string()),
+            udp_responses: Some(1),
+            ..Default::default()
+        };
+        let svc = UdpStreamService {
+            name: stream_name.clone(),
+            addrs: vec![proxy_addr],
+            reuse_port: true,
+            stream_provider: StaticStreams::new(&stream_name, &v6_conf),
+            upstream_provider: Arc::new(StaticUpstreams(up_map)),
+            access_logger: None,
+            startup_sink_key: None,
+            active_sessions: Arc::new(AtomicUsize::new(0)),
+        };
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let svc_task = tokio::spawn(async move {
+            svc.start(stop_rx).await;
+        });
+
+        let client = UdpSocket::bind("[::1]:0").await.unwrap();
+        let client_addr = client.local_addr().unwrap();
+        let mut reply_buf = [0u8; 64];
+        let mut received_pkt = None;
+        for _ in 0..40 {
+            let _ = client.send_to(b"hello-v6", proxy_addr).await;
+            if let Ok(Ok((n, _))) = tokio::time::timeout(
+                Duration::from_millis(50),
+                client.recv_from(&mut reply_buf),
+            )
+            .await
+            {
+                assert_eq!(b"v6-ok", &reply_buf[..n]);
+                received_pkt = rx_rx.recv().await;
+                break;
+            }
+        }
+        let pkt = received_pkt
+            .expect("backend did not receive IPv6 PROXY v2 datagram");
+        assert_eq!(52 + b"hello-v6".len(), pkt.len());
+        assert_eq!(b"\r\n\r\n\0\r\nQUIT\n", &pkt[..12]);
+        assert_eq!(0x21, pkt[12]); // PROXY v2 command
+        assert_eq!(0x22, pkt[13]); // V2_UDP6 (AF_INET6 | DGRAM)
+        assert_eq!([0x00, 0x24], pkt[14..16]); // 36 bytes of IPv6 addrs+ports
+        assert_eq!(std::net::Ipv6Addr::LOCALHOST.octets(), pkt[16..32]);
+        assert_eq!(std::net::Ipv6Addr::LOCALHOST.octets(), pkt[32..48]);
+        assert_eq!(client_addr.port().to_be_bytes(), pkt[48..50]);
+        assert_eq!(proxy_addr.port().to_be_bytes(), pkt[50..52]);
+        assert_eq!(b"hello-v6", &pkt[52..]);
+
+        let _ = stop_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), svc_task).await;
+        backend_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_udp_wildcard_0000_post_shutdown_send_draining_udp_reply() {
+        // 1. Direct `send_draining_udp_reply` on `0.0.0.0:0` and `[::]:0` + `None` error.
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client.local_addr().unwrap();
+
+        let err = send_draining_udp_reply(b"none", client_addr, None, true)
+            .await
+            .unwrap_err();
+        assert_eq!(std::io::ErrorKind::NotConnected, err.kind());
+
+        let sent = send_draining_udp_reply(
+            b"drain-v4-zero",
+            client_addr,
+            Some("0.0.0.0:0".parse().unwrap()),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(b"drain-v4-zero".len(), sent);
+        let mut buf = [0u8; 64];
+        let (n, _) = tokio::time::timeout(
+            Duration::from_secs(1),
+            client.recv_from(&mut buf),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(b"drain-v4-zero", &buf[..n]);
+
+        // 2. End-to-end wildcard `0.0.0.0:0` listener shutdown drain delivers in-flight reply
+        //    after the listener socket is dropped.
+        let backend = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let backend_addr = backend.local_addr().unwrap();
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let backend_task = tokio::spawn(async move {
+            let mut b = [0u8; 128];
+            let (_, peer) = backend.recv_from(&mut b).await.unwrap();
+            let _ = seen_tx.send(());
+            let _ = release_rx.await;
+            let _ = backend.send_to(b"late-reply", peer).await;
+        });
+
+        let mut up_map = AHashMap::new();
+        up_map.insert(
+            "drain_up".to_string(),
+            make_upstream("drain_up", &[backend_addr.to_string()], None),
+        );
+        let stream_name = format!("udp-drain-0000-{}", std::process::id());
+        let conf = StreamConf {
+            addr: "0.0.0.0:0".to_string(),
+            protocol: Some("udp".to_string()),
+            upstream: Some("drain_up".to_string()),
+            udp_responses: Some(1),
+            idle_timeout: Some(Duration::from_secs(5)),
+            ..Default::default()
+        };
+        let sock = bind_udp_socket("0.0.0.0:0".parse().unwrap(), true).unwrap();
+        let bound_port = sock.local_addr().unwrap().port();
+        let (_, stop_tx, active, proxy_task) = spawn_udp_proxy(
+            &stream_name,
+            StaticStreams::new(&stream_name, &conf),
+            Arc::new(StaticUpstreams(up_map)),
+            sock,
+        );
+
+        let send_dst: SocketAddr =
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), bound_port);
+        client.send_to(b"req", send_dst).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), seen_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(1, active.load(Ordering::Acquire));
+
+        // Shut down listener (closes `sock` before replying) then release backend reply.
+        let _ = stop_tx.send(true);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let _ = release_tx.send(());
+
+        let (n, _) = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.recv_from(&mut buf),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(b"late-reply", &buf[..n]);
+        tokio::time::timeout(Duration::from_secs(2), proxy_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(0, active.load(Ordering::Acquire));
+        backend_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_udp_json_access_logger_formats_all_outcomes() {
+        let dir = tempfile::tempdir().unwrap();
+        let stream_name = format!("udp-json-log-{}", std::process::id());
+
+        let echo_be = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo_be.local_addr().unwrap();
+        let silent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let silent_srv = silent.clone();
+        let be_task = tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            while let Ok((n, peer)) = echo_be.recv_from(&mut buf).await {
+                if !silent_srv.load(Ordering::Relaxed) {
+                    let _ = echo_be.send_to(&buf[..n], peer).await;
+                }
+            }
+        });
+
+        let mut up_map = AHashMap::new();
+        up_map.insert(
+            "json_up".to_string(),
+            make_upstream("json_up", &[echo_addr.to_string()], None),
+        );
+        let log_path = dir.path().join("udp_json.log");
+        let base_conf = StreamConf {
+            addr: "127.0.0.1:0".to_string(),
+            protocol: Some("udp".to_string()),
+            upstream: Some("json_up".to_string()),
+            udp_responses: Some(1),
+            idle_timeout: Some(Duration::from_millis(80)),
+            access_log: Some(format!("{} json", log_path.display())),
+            ..Default::default()
+        };
+        let streams = StaticStreams::new(&stream_name, &base_conf);
+        let (log_tx, mut log_rx) = tokio::sync::mpsc::channel::<BytesMut>(16);
+        let sock =
+            bind_udp_socket("127.0.0.1:0".parse().unwrap(), true).unwrap();
+        let proxy_addr = sock.local_addr().unwrap();
+        let state = UdpListenerState {
+            name: stream_name.clone(),
+            reuse_port: true,
+            stream_provider: streams.clone(),
+            upstream_provider: Arc::new(StaticUpstreams(up_map)),
+            access_logger: Some(log_tx),
+            startup_sink_key: None,
+            active_sessions: Arc::new(AtomicUsize::new(0)),
+            sessions: Arc::new(Mutex::new(AHashMap::new())),
+            next_session_id: Arc::new(AtomicU64::new(1)),
+            in_flight_tasks: Arc::new(AtomicUsize::new(0)),
+            drain_notify: Arc::new(Notify::new()),
+        };
+        let (stop_tx, shutdown) = tokio::sync::watch::channel(false);
+        let proxy_task = tokio::spawn(serve_udp_listener_socket(
+            state,
+            Arc::new(sock),
+            shutdown,
+        ));
+
+        async fn next_json_log(
+            log_rx: &mut tokio::sync::mpsc::Receiver<BytesMut>,
+            stream_name: &str,
+        ) -> String {
+            let raw =
+                tokio::time::timeout(Duration::from_secs(2), log_rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let s = String::from_utf8(raw.to_vec()).unwrap();
+            assert!(s.starts_with('{') && s.ends_with('}'), "{s}");
+            assert!(s.contains(&format!(r#""stream":"{stream_name}""#)), "{s}");
+            s
+        }
+
+        // 1. `"ok"`
+        let c1 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        c1.send_to(b"ping", proxy_addr).await.unwrap();
+        let mut rbuf = [0u8; 64];
+        let _ = c1.recv_from(&mut rbuf).await.unwrap();
+        let log_ok = next_json_log(&mut log_rx, &stream_name).await;
+        assert!(log_ok.contains(r#""result":"ok""#), "{log_ok}");
+
+        // 2. `"idle_timeout"` + `"max_connections"`
+        silent.store(true, Ordering::Relaxed);
+        streams.swap(
+            &stream_name,
+            &StreamConf {
+                udp_responses: None,
+                max_connections: Some(1),
+                idle_timeout: Some(Duration::from_millis(160)),
+                ..base_conf.clone()
+            },
+        );
+        c1.send_to(b"hold", proxy_addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let c2 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        c2.send_to(b"over", proxy_addr).await.unwrap();
+
+        let log_max = next_json_log(&mut log_rx, &stream_name).await;
+        assert!(
+            log_max.contains(r#""result":"max_connections""#),
+            "{log_max}"
+        );
+        let log_idle = next_json_log(&mut log_rx, &stream_name).await;
+        assert!(
+            log_idle.contains(r#""result":"idle_timeout""#),
+            "{log_idle}"
+        );
+
+        // 3. `"ip_denied"`
+        streams.swap(
+            &stream_name,
+            &StreamConf {
+                deny_ips: Some(vec!["127.0.0.1".to_string()]),
+                ..base_conf
+            },
+        );
+        c1.send_to(b"blocked", proxy_addr).await.unwrap();
+        let log_denied = next_json_log(&mut log_rx, &stream_name).await;
+        assert!(
+            log_denied.contains(r#""result":"ip_denied""#),
+            "{log_denied}"
+        );
+
+        let _ = stop_tx.send(true);
+        let _ = proxy_task.await;
+        be_task.abort();
+    }
 }

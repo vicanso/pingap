@@ -3385,6 +3385,7 @@ mod tests {
     use crate::first_round::FirstRound;
     use crate::new_ahash_upstreams;
     use bytesize::ByteSize;
+    use http::StatusCode;
     use pingap_core::UpstreamInstance;
     use pingap_discovery::Discovery;
     use pingora::protocols::ALPN;
@@ -3760,6 +3761,25 @@ mod tests {
             Some(Duration::from_secs(15)),
             peer.options.h2_ping_interval
         );
+
+        // Zero `h2_ping_interval` normalizes to None (disabled).
+        let up = Upstream::new(
+            "h2ping_zero",
+            &UpstreamConf {
+                addrs: vec!["192.168.1.1:8001".to_string()],
+                alpn: Some("H2".to_string()),
+                h2_ping_interval: Some(Duration::ZERO),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        let mut client_ip = None;
+        let peer = up
+            .new_http_peer(&session, &mut client_ip, true)
+            .await
+            .unwrap();
+        assert_eq!(None, peer.options.h2_ping_interval);
     }
 
     #[tokio::test]
@@ -7163,6 +7183,12 @@ mod tests {
             Some(Duration::from_millis(20)),
         );
         assert_eq!(0, cb.get_state_code(addr_slow));
+        let slow_addr: super::BackendAddr =
+            addr_slow.parse::<std::net::SocketAddr>().unwrap().into();
+        assert!(
+            up.slow_start.as_ref().unwrap().ramp_bps(&slow_addr)
+                < super::SLOW_START_FULL_BPS
+        );
 
         // Failure-rate circuit breaking also triggers on Slow Outliers.
         let rate_up = Upstream::new(
@@ -7308,5 +7334,681 @@ mod tests {
         assert_eq!(true, explicit_up.explicit_health_check);
         explicit_up.run_health_check().await.unwrap();
         assert!(explicit_up.select_udp_peer(None, &[], false).is_none());
+    }
+
+    #[tokio::test]
+    async fn test_least_conn_inflight_guard_lifecycle_across_refresh_and_rebuild()
+     {
+        let session = request_session().await;
+        let (_listeners, addrs) = listening(2);
+        let mut conf = UpstreamConf {
+            addrs: vec![addrs[0].clone(), addrs[1].clone()],
+            algo: Some("least_conn".to_string()),
+            read_timeout: Some(Duration::from_secs(5)),
+            ..Default::default()
+        };
+        let up = Arc::new(Upstream::new("lc-guard", &conf, None).unwrap());
+        up.run_health_check().await.unwrap();
+
+        let mut slot: Option<InflightGuard> = None;
+        let first_peer = up
+            .new_http_peer_for(
+                &session,
+                PeerAttempt {
+                    client_ip: &mut None,
+                    count_processing: false,
+                    failed: &[],
+                    inflight: Some(&mut slot),
+                    sticky_cookie: None,
+                    location: None,
+                },
+            )
+            .await
+            .unwrap();
+        let held_addr = first_peer.address().to_string();
+        let idle_addr = if held_addr == addrs[0] {
+            addrs[1].clone()
+        } else {
+            addrs[0].clone()
+        };
+        let held_guard = slot.expect("least_conn must yield InflightGuard");
+        let held_backend = pingora::lb::Backend::new(&held_addr).unwrap();
+        assert_eq!(1, up.least_conn.as_ref().unwrap().load(&held_backend));
+
+        let pick_without_holding = async |target: &Upstream| -> String {
+            let mut tmp = None;
+            target
+                .new_http_peer_for(
+                    &session,
+                    PeerAttempt {
+                        client_ip: &mut None,
+                        count_processing: false,
+                        failed: &[],
+                        inflight: Some(&mut tmp),
+                        sticky_cookie: None,
+                        location: None,
+                    },
+                )
+                .await
+                .unwrap()
+                .address()
+                .to_string()
+        };
+
+        // (a) Static weight change preserves live InflightGuard and keeps
+        // routing new requests to the idle peer even with higher weight on held.
+        conf.addrs = vec![format!("{held_addr} 10"), format!("{idle_addr} 1")];
+        let provider_a = Arc::new(MapProvider(HashMap::from([(
+            "lc-guard".to_string(),
+            up.clone(),
+        )])));
+        let (map_a, _) = crate::prepare_upstreams(
+            &HashMap::from([("lc-guard".to_string(), conf.clone())]),
+            provider_a,
+            None,
+        )
+        .unwrap()
+        .activate()
+        .await;
+        let after_weight = map_a.get("lc-guard").unwrap().clone();
+        assert!(Arc::ptr_eq(&up, &after_weight));
+        assert_eq!(
+            1,
+            after_weight
+                .least_conn
+                .as_ref()
+                .unwrap()
+                .load(&held_backend)
+        );
+        for _ in 0..5 {
+            assert_eq!(idle_addr, pick_without_holding(&after_weight).await);
+        }
+
+        // (b) Remove `held_addr` while guard lives (`retain_live` retains non-zero
+        // counters), then re-add it and verify it still routes to `idle_addr`.
+        conf.addrs = vec![idle_addr.clone()];
+        let provider_b1 = Arc::new(MapProvider(HashMap::from([(
+            "lc-guard".to_string(),
+            after_weight.clone(),
+        )])));
+        let (map_b1, _) = crate::prepare_upstreams(
+            &HashMap::from([("lc-guard".to_string(), conf.clone())]),
+            provider_b1,
+            None,
+        )
+        .unwrap()
+        .activate()
+        .await;
+        let after_remove = map_b1.get("lc-guard").unwrap().clone();
+        assert!(Arc::ptr_eq(&after_weight, &after_remove));
+        assert_eq!(
+            1,
+            after_remove
+                .least_conn
+                .as_ref()
+                .unwrap()
+                .load(&held_backend)
+        );
+
+        conf.addrs = vec![held_addr.clone(), idle_addr.clone()];
+        let provider_b2 = Arc::new(MapProvider(HashMap::from([(
+            "lc-guard".to_string(),
+            after_remove.clone(),
+        )])));
+        let (map_b2, _) = crate::prepare_upstreams(
+            &HashMap::from([("lc-guard".to_string(), conf.clone())]),
+            provider_b2,
+            None,
+        )
+        .unwrap()
+        .activate()
+        .await;
+        let after_readd = map_b2.get("lc-guard").unwrap().clone();
+        assert!(Arc::ptr_eq(&after_remove, &after_readd));
+        assert_eq!(
+            1,
+            after_readd.least_conn.as_ref().unwrap().load(&held_backend)
+        );
+        for _ in 0..5 {
+            assert_eq!(idle_addr, pick_without_holding(&after_readd).await);
+        }
+
+        // (c) Upstream rebuild (`read_timeout` change) migrates the shared
+        // counter Arc so dropping the pre-reload guard returns it to 0.
+        conf.read_timeout = Some(Duration::from_secs(12));
+        let provider_c = Arc::new(MapProvider(HashMap::from([(
+            "lc-guard".to_string(),
+            after_readd.clone(),
+        )])));
+        let (map_c, _) = crate::prepare_upstreams(
+            &HashMap::from([("lc-guard".to_string(), conf)]),
+            provider_c,
+            None,
+        )
+        .unwrap()
+        .activate()
+        .await;
+        let rebuilt = map_c.get("lc-guard").unwrap().clone();
+        assert!(!Arc::ptr_eq(&after_readd, &rebuilt));
+        assert_eq!(1, rebuilt.least_conn.as_ref().unwrap().load(&held_backend));
+        for _ in 0..5 {
+            assert_eq!(idle_addr, pick_without_holding(&rebuilt).await);
+        }
+
+        drop(held_guard);
+        assert_eq!(0, rebuilt.least_conn.as_ref().unwrap().load(&held_backend));
+        let mut seen_held = false;
+        for _ in 0..6 {
+            if pick_without_holding(&rebuilt).await == held_addr {
+                seen_held = true;
+            }
+        }
+        assert!(seen_held, "released backend should be selectable again");
+    }
+
+    #[tokio::test]
+    async fn test_static_weight_change_preserves_breaker_stats_and_slow_start()
+    {
+        let session = request_session().await;
+        let (_listeners, live_addrs) = listening(3);
+        let b_open = live_addrs[0].clone();
+        let b_w1 = live_addrs[1].clone();
+        let b_w2 = live_addrs[2].clone();
+
+        let warming_dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let b_warming = warming_dead.local_addr().unwrap().to_string();
+        drop(warming_dead);
+
+        let mut conf = UpstreamConf {
+            addrs: vec![
+                format!("{b_open} 1"),
+                format!("{b_warming} 1"),
+                format!("{b_w1} 1"),
+                format!("{b_w2} 1"),
+            ],
+            slow_start: Some(Duration::from_secs(30)),
+            health_check: Some(
+                "tcp://127.0.0.1?connection_timeout=500ms".to_string(),
+            ),
+            circuit_break_max_consecutive_failures: Some(3),
+            circuit_break_max_failure_percent: Some(50),
+            circuit_break_min_requests_threshold: Some(4),
+            circuit_break_open_duration: Some(Duration::from_secs(30)),
+            ..Default::default()
+        };
+
+        let up = Arc::new(Upstream::new("weight-keep", &conf, None).unwrap());
+        up.run_health_check().await.unwrap();
+        let _warming_listener =
+            std::net::TcpListener::bind(&b_warming).unwrap();
+        up.run_health_check().await.unwrap();
+
+        let warming_addr: super::BackendAddr =
+            b_warming.parse::<std::net::SocketAddr>().unwrap().into();
+        assert!(
+            up.slow_start.as_ref().unwrap().ramp_bps(&warming_addr)
+                < super::SLOW_START_FULL_BPS
+        );
+
+        // Trip `b_open` to Open; seed `b_w1` with 2 OK + 1 failure (below min_requests_threshold=4).
+        for _ in 0..3 {
+            up.on_transport_failure(&b_open);
+        }
+        assert_eq!(
+            1,
+            up.circuit_breaker_states
+                .as_ref()
+                .unwrap()
+                .get_state_code(&b_open)
+        );
+        up.on_response(&b_w1, StatusCode::OK);
+        up.on_response(&b_w1, StatusCode::OK);
+        up.on_response(&b_w1, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            0,
+            up.circuit_breaker_states
+                .as_ref()
+                .unwrap()
+                .get_state_code(&b_w1)
+        );
+        assert_eq!(
+            3,
+            up.backend_stats
+                .as_ref()
+                .unwrap()
+                .get_window_stats(&b_w1)
+                .total_requests
+        );
+
+        // Change static weights in place.
+        conf.addrs = vec![
+            format!("{b_open} 2"),
+            format!("{b_warming} 2"),
+            format!("{b_w1} 1"),
+            format!("{b_w2} 16"),
+        ];
+        let provider = Arc::new(MapProvider(HashMap::from([(
+            "weight-keep".to_string(),
+            up.clone(),
+        )])));
+        let (updated_map, _) = crate::prepare_upstreams(
+            &HashMap::from([("weight-keep".to_string(), conf)]),
+            provider,
+            None,
+        )
+        .unwrap()
+        .activate()
+        .await;
+        let updated = updated_map.get("weight-keep").unwrap().clone();
+        assert!(Arc::ptr_eq(&up, &updated));
+
+        assert_eq!(
+            1,
+            updated
+                .circuit_breaker_states
+                .as_ref()
+                .unwrap()
+                .get_state_code(&b_open)
+        );
+        assert!(
+            updated.slow_start.as_ref().unwrap().ramp_bps(&warming_addr)
+                < super::SLOW_START_FULL_BPS
+        );
+        assert_eq!(
+            3,
+            updated
+                .backend_stats
+                .as_ref()
+                .unwrap()
+                .get_window_stats(&b_w1)
+                .total_requests
+        );
+
+        let set = updated.get_backends().unwrap().get_backend();
+        let weight_of = |addr: &str| {
+            set.iter()
+                .find(|b| b.addr.to_string() == addr)
+                .unwrap()
+                .weight
+        };
+        assert_eq!(2, weight_of(&b_open));
+        assert_eq!(2, weight_of(&b_warming));
+        assert_eq!(1, weight_of(&b_w1));
+        assert_eq!(16, weight_of(&b_w2));
+
+        let mut hits_open = 0usize;
+        let mut hits_w1 = 0usize;
+        let mut hits_w2 = 0usize;
+        for _ in 0..100 {
+            let chosen = peer_after(&updated, &session, &[]).await.unwrap();
+            if chosen == b_open {
+                hits_open += 1;
+            } else if chosen == b_w1 {
+                hits_w1 += 1;
+            } else if chosen == b_w2 {
+                hits_w2 += 1;
+            }
+        }
+        assert_eq!(0, hits_open);
+        assert!(
+            hits_w2 >= 65 && hits_w2 >= hits_w1 * 2,
+            "weighted selection did not update: w1={hits_w1}, w2={hits_w2}"
+        );
+
+        // A 4th request that fails brings `b_w1` to 50% over 4 requests -> Open.
+        updated.on_response(&b_w1, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            1,
+            updated
+                .circuit_breaker_states
+                .as_ref()
+                .unwrap()
+                .get_state_code(&b_w1)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_rebuild_surviving_dead_backend_graduation() {
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sender: Arc<pingap_core::NotificationSender> =
+            Arc::new(Box::new(RecordingNotification {
+                events: events.clone(),
+            }));
+
+        let alive_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let alive =
+            spawn_http_server(Arc::new(AtomicBool::new(true)), alive_hits)
+                .await;
+
+        let early_ok = Arc::new(AtomicBool::new(false));
+        let early_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let flaky_early = spawn_http_server(early_ok.clone(), early_hits).await;
+
+        let late_ok = Arc::new(AtomicBool::new(false));
+        let late_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let flaky_late = spawn_http_server(late_ok.clone(), late_hits).await;
+
+        let hc_url = "http://127.0.0.1/?connection_timeout=150ms&read_timeout=150ms&success=2&failure=2".to_string();
+        let mut conf = UpstreamConf {
+            addrs: vec![alive.clone(), flaky_early.clone(), flaky_late.clone()],
+            slow_start: Some(Duration::from_secs(30)),
+            health_check: Some(hc_url),
+            read_timeout: Some(Duration::from_secs(5)),
+            ..Default::default()
+        };
+
+        let old_up = Arc::new(
+            Upstream::new("rebuild-grad", &conf, Some(sender.clone())).unwrap(),
+        );
+        old_up.run_health_check().await.unwrap();
+        events.lock().unwrap().clear();
+
+        // Rebuild with `same_static_probe_spec == true`.
+        conf.read_timeout = Some(Duration::from_secs(12));
+        let provider = Arc::new(MapProvider(HashMap::from([(
+            "rebuild-grad".to_string(),
+            old_up.clone(),
+        )])));
+        let (map, _) = crate::prepare_upstreams(
+            &HashMap::from([("rebuild-grad".to_string(), conf)]),
+            provider,
+            Some(sender),
+        )
+        .unwrap()
+        .activate()
+        .await;
+        let rebuilt = map.get("rebuild-grad").unwrap().clone();
+        assert!(!Arc::ptr_eq(&old_up, &rebuilt));
+
+        let lb_backends = rebuilt.get_backends().unwrap();
+        let set = lb_backends.get_backend();
+        let b_early = set
+            .iter()
+            .find(|b| b.addr.to_string() == flaky_early)
+            .unwrap()
+            .clone();
+        let b_late = set
+            .iter()
+            .find(|b| b.addr.to_string() == flaky_late)
+            .unwrap()
+            .clone();
+        assert!(!lb_backends.ready(&b_early));
+        assert!(!lb_backends.ready(&b_late));
+        assert!(rebuilt.gate.is_gated(&b_early.addr));
+        assert!(rebuilt.gate.is_gated(&b_late.addr));
+
+        let count_status_msgs = |addr: &str, needle: &str| -> usize {
+            events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, _, msg)| {
+                    msg.contains(needle) && msg.contains(addr)
+                })
+                .count()
+        };
+        assert_eq!(0, count_status_msgs(&flaky_early, "becomes unhealthy"));
+        assert_eq!(0, count_status_msgs(&flaky_late, "becomes unhealthy"));
+
+        // Check #1 while both are dead: no duplicate unhealthy notice.
+        rebuilt.check_backends().await;
+        assert!(!lb_backends.ready(&b_early));
+        assert!(!lb_backends.ready(&b_late));
+        assert_eq!(0, count_status_msgs(&flaky_early, "becomes unhealthy"));
+        assert_eq!(0, count_status_msgs(&flaky_late, "becomes unhealthy"));
+
+        // Recover `flaky_early` before failure=2 flips Pingora Health; keep
+        // `flaky_late` dead through failure=2 so Pingora flips it without
+        // emitting a duplicate unhealthy notice.
+        early_ok.store(true, Ordering::Relaxed);
+        rebuilt.check_backends().await;
+        assert!(!lb_backends.ready(&b_early));
+        assert_eq!(0, count_status_msgs(&flaky_early, "becomes healthy"));
+        assert!(!lb_backends.ready(&b_late));
+        assert!(!rebuilt.gate.is_gated(&b_late.addr));
+        assert_eq!(0, count_status_msgs(&flaky_late, "becomes unhealthy"));
+
+        // Pass #2 of 2: `flaky_early` graduates via BackendEnabler, emits healthy
+        // notice, and engages slow_start.
+        rebuilt.check_backends().await;
+        assert!(lb_backends.ready(&b_early));
+        assert!(!rebuilt.gate.is_gated(&b_early.addr));
+        assert_eq!(1, count_status_msgs(&flaky_early, "becomes healthy"));
+        let ss = rebuilt.slow_start.as_ref().unwrap();
+        assert!(ss.ramp_bps(&b_early.addr) < super::SLOW_START_FULL_BPS);
+
+        // `flaky_late` recovers after `consecutive_success = 2` passes and also
+        // engages slow_start.
+        late_ok.store(true, Ordering::Relaxed);
+        rebuilt.check_backends().await;
+        assert!(!lb_backends.ready(&b_late));
+        rebuilt.check_backends().await;
+        assert!(lb_backends.ready(&b_late));
+        assert_eq!(1, count_status_msgs(&flaky_late, "becomes healthy"));
+        assert!(ss.ramp_bps(&b_late.addr) < super::SLOW_START_FULL_BPS);
+    }
+
+    #[tokio::test]
+    async fn test_rebuild_changed_health_check_url_runs_full_probes_and_migrates()
+     {
+        let session = request_session().await;
+        let alive_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let alive = spawn_http_server(
+            Arc::new(AtomicBool::new(true)),
+            alive_hits.clone(),
+        )
+        .await;
+        let dead_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dead = spawn_http_server(
+            Arc::new(AtomicBool::new(false)),
+            dead_hits.clone(),
+        )
+        .await;
+
+        let mut conf = UpstreamConf {
+            addrs: vec![alive.clone(), dead.clone()],
+            algo: Some("least_conn".to_string()),
+            health_check: Some(
+                "http://127.0.0.1/healthz?connection_timeout=150ms&read_timeout=150ms&success=2&failure=2"
+                    .to_string(),
+            ),
+            circuit_break_max_consecutive_failures: Some(2),
+            circuit_break_open_duration: Some(Duration::from_secs(60)),
+            enable_backend_stats: Some(true),
+            ..Default::default()
+        };
+        let old_up = Arc::new(Upstream::new("hc-change", &conf, None).unwrap());
+        old_up.run_health_check().await.unwrap();
+        assert_eq!(1, alive_hits.load(Ordering::Relaxed));
+        assert_eq!(1, dead_hits.load(Ordering::Relaxed));
+
+        // Hold an InflightGuard on `alive` and trip its circuit breaker Open.
+        let mut inflight_guard: Option<InflightGuard> = None;
+        let peer = old_up
+            .new_http_peer_for(
+                &session,
+                PeerAttempt {
+                    client_ip: &mut None,
+                    count_processing: false,
+                    failed: &[],
+                    inflight: Some(&mut inflight_guard),
+                    sticky_cookie: None,
+                    location: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(alive, peer.address().to_string());
+        let held_guard = inflight_guard.expect("expected InflightGuard");
+        old_up.on_transport_failure(&alive);
+        old_up.on_transport_failure(&alive);
+        assert_eq!(
+            1,
+            old_up
+                .circuit_breaker_states
+                .as_ref()
+                .unwrap()
+                .get_state_code(&alive)
+        );
+
+        // Change `health_check` URL (`same_static_probe_spec == false`) and clamp
+        // circuit breaker open duration.
+        conf.health_check = Some(
+            "http://127.0.0.1/readyz?connection_timeout=150ms&read_timeout=150ms&success=2&failure=2"
+                .to_string(),
+        );
+        conf.circuit_break_open_duration = Some(Duration::from_millis(50));
+        let provider = Arc::new(MapProvider(HashMap::from([(
+            "hc-change".to_string(),
+            old_up.clone(),
+        )])));
+        let (rebuilt_map, _) = crate::prepare_upstreams(
+            &HashMap::from([("hc-change".to_string(), conf)]),
+            provider,
+            None,
+        )
+        .unwrap()
+        .activate()
+        .await;
+        let rebuilt = rebuilt_map.get("hc-change").unwrap().clone();
+        assert!(!Arc::ptr_eq(&old_up, &rebuilt));
+
+        // Full initial health checks ran against BOTH surviving backends.
+        assert_eq!(2, alive_hits.load(Ordering::Relaxed));
+        assert_eq!(2, dead_hits.load(Ordering::Relaxed));
+        assert!(!rebuilt.first_round.is_active());
+        let backends = rebuilt.get_backends().unwrap();
+        let set = backends.get_backend();
+        let b_alive = set.iter().find(|b| b.addr.to_string() == alive).unwrap();
+        let b_dead = set.iter().find(|b| b.addr.to_string() == dead).unwrap();
+        assert!(backends.ready(b_alive));
+        assert!(!backends.ready(b_dead));
+
+        // Stats, clamped circuit breaker state, and least_conn inflight all migrated.
+        assert_eq!(
+            2,
+            rebuilt
+                .backend_stats
+                .as_ref()
+                .unwrap()
+                .get_consecutive_failures(&alive)
+        );
+        let new_cb = rebuilt.circuit_breaker_states.as_ref().unwrap();
+        assert_eq!(1, new_cb.get_state_code(&alive));
+        tokio::time::sleep(Duration::from_millis(65)).await;
+        assert!(new_cb.is_backend_acceptable(&alive));
+
+        assert_eq!(1, rebuilt.least_conn.as_ref().unwrap().load(b_alive));
+        drop(held_guard);
+        assert_eq!(0, rebuilt.least_conn.as_ref().unwrap().load(b_alive));
+    }
+
+    #[tokio::test]
+    async fn test_consistent_hash_endpoint_refresh_gates_dead_added_until_recovery()
+     {
+        let b1_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let b1 =
+            spawn_http_server(Arc::new(AtomicBool::new(true)), b1_hits).await;
+        let b2_ok = Arc::new(AtomicBool::new(false));
+        let b2_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let b2 = spawn_http_server(b2_ok.clone(), b2_hits).await;
+
+        let peer_with_key =
+            async |target: &Upstream, key: &str| -> Option<String> {
+                let input = format!(
+                    "GET / HTTP/1.1\r\nHost: github.com\r\nx-key: {key}\r\n\r\n"
+                );
+                let mock_io = Builder::new().read(input.as_bytes()).build();
+                let mut s = Session::new_h1(Box::new(mock_io));
+                s.read_request().await.unwrap();
+                target
+                    .new_http_peer(&s, &mut None, false)
+                    .await
+                    .map(|p| p.address().to_string())
+            };
+
+        // Determine a header key that hashes onto `b2` on the 2-node Ketama ring.
+        let probe_ring = Upstream::new(
+            "ch-probe",
+            &UpstreamConf {
+                addrs: vec![b1.clone(), b2.clone()],
+                algo: Some("hash:header:x-key".to_string()),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        let mut key_for_b2 = None;
+        for i in 0..500 {
+            let candidate = format!("tenant-ring-{i}");
+            if peer_with_key(&probe_ring, &candidate).await.as_deref()
+                == Some(b2.as_str())
+            {
+                key_for_b2 = Some(candidate);
+                break;
+            }
+        }
+        let target_key = key_for_b2
+            .expect("failed to find key hashing to b2 on Ketama ring");
+
+        let hc_url = "http://127.0.0.1/?connection_timeout=150ms&read_timeout=150ms&success=2&failure=2".to_string();
+        let mut conf = UpstreamConf {
+            addrs: vec![b1.clone()],
+            algo: Some("hash:header:x-key".to_string()),
+            health_check: Some(hc_url),
+            ..Default::default()
+        };
+        let up = Arc::new(Upstream::new("ch-refresh", &conf, None).unwrap());
+        up.run_health_check().await.unwrap();
+
+        // Add initially dead `b2`: it stays gated off the Ketama ring.
+        conf.addrs = vec![b1.clone(), b2.clone()];
+        let provider = Arc::new(MapProvider(HashMap::from([(
+            "ch-refresh".to_string(),
+            up.clone(),
+        )])));
+        let (updated_map, _) = crate::prepare_upstreams(
+            &HashMap::from([("ch-refresh".to_string(), conf)]),
+            provider,
+            None,
+        )
+        .unwrap()
+        .activate()
+        .await;
+        let updated = updated_map.get("ch-refresh").unwrap().clone();
+        assert!(Arc::ptr_eq(&up, &updated));
+
+        let backends = updated.get_backends().unwrap();
+        let set = backends.get_backend();
+        let backend_1 = set.iter().find(|b| b.addr.to_string() == b1).unwrap();
+        let backend_2 = set.iter().find(|b| b.addr.to_string() == b2).unwrap();
+        assert!(backends.ready(backend_1));
+        assert!(!backends.ready(backend_2));
+        assert!(updated.gate.is_gated(&backend_2.addr));
+        assert_eq!(
+            Some(b1.clone()),
+            peer_with_key(&updated, &target_key).await
+        );
+
+        // Check while dead: still gated off the ring.
+        updated.check_backends().await;
+        assert!(updated.gate.is_gated(&backend_2.addr));
+        assert_eq!(
+            Some(b1.clone()),
+            peer_with_key(&updated, &target_key).await
+        );
+
+        // Bring `b2` online: pass #1 still gated, pass #2 lifts gate via
+        // `BackendEnabler::Consistent` and routes `target_key` to `b2`.
+        b2_ok.store(true, Ordering::Relaxed);
+        updated.check_backends().await;
+        assert!(updated.gate.is_gated(&backend_2.addr));
+        assert!(!backends.ready(backend_2));
+        assert_eq!(Some(b1), peer_with_key(&updated, &target_key).await);
+
+        updated.check_backends().await;
+        assert!(!updated.gate.is_gated(&backend_2.addr));
+        assert!(backends.ready(backend_2));
+        assert_eq!(Some(b2), peer_with_key(&updated, &target_key).await);
     }
 }

@@ -685,4 +685,138 @@ mod tests {
         assert_eq!(1, drained.len());
         assert_eq!(5, drained[0].deltas[0].delta);
     }
+
+    fn avoid_epoch_edge(interval_ms: u64) {
+        let rem = crate::now_ms() % interval_ms;
+        if rem + 1_500 >= interval_ms {
+            std::thread::sleep(Duration::from_millis(interval_ms - rem + 50));
+        }
+    }
+
+    #[test]
+    fn test_legacy_zero_event_id_content_fingerprint_dedup() {
+        let interval = Duration::from_secs(300);
+        avoid_epoch_edge(300_000);
+
+        let reg = ClusterQuotaRegistry::new();
+        let rate = Arc::new(ExactRate::new_clustered(
+            64,
+            interval,
+            "limit:legacy-dedup",
+        ));
+        reg.register("limit:legacy-dedup", Duration::from_secs(60), &rate);
+
+        let peer_rate =
+            ExactRate::new_clustered(64, interval, "limit:legacy-dedup");
+        peer_rate.add_tokens("k1", 5);
+        let deltas_a = peer_rate.drain_local_deltas();
+
+        let ev_a = ClusterQuotaEvent {
+            origin: "legacy-node".to_string(),
+            event_id: 0,
+            bucket: "limit:legacy-dedup".to_string(),
+            interval_ms: 300_000,
+            deltas: deltas_a,
+        };
+        assert_eq!(1, reg.apply_event(&ev_a));
+        assert_eq!(5.0, rate.current_rate("k1").0);
+
+        // Duplicate legacy `event_id == 0` with identical `(origin, bucket, interval_ms, deltas)` is dropped.
+        assert_eq!(0, reg.apply_event(&ev_a));
+        assert_eq!(5.0, rate.current_rate("k1").0);
+
+        // Different `deltas` from the same origin with `event_id == 0` still apply.
+        peer_rate.add_tokens("k1", 8);
+        let deltas_b = peer_rate.drain_local_deltas();
+        let ev_b = ClusterQuotaEvent {
+            origin: "legacy-node".to_string(),
+            event_id: 0,
+            bucket: "limit:legacy-dedup".to_string(),
+            interval_ms: 300_000,
+            deltas: deltas_b,
+        };
+        assert_eq!(1, reg.apply_event(&ev_b));
+        assert_eq!(13.0, rate.current_rate("k1").0);
+        assert_eq!(0, reg.apply_event(&ev_b));
+    }
+
+    #[test]
+    fn test_seen_event_ids_bounded_fifo_eviction() {
+        assert_eq!(4_096, MAX_SEEN_EVENT_IDS);
+
+        let interval = Duration::from_secs(300);
+        avoid_epoch_edge(300_000);
+
+        let reg = ClusterQuotaRegistry::new();
+        let rate =
+            Arc::new(ExactRate::new_clustered(64, interval, "limit:fifo"));
+        reg.register("limit:fifo", Duration::from_secs(60), &rate);
+
+        let peer_rate = ExactRate::new_clustered(64, interval, "limit:fifo");
+        peer_rate.add_tokens("fifo-key", 1);
+        let deltas = peer_rate.drain_local_deltas();
+        let make_event = |event_id: u64| ClusterQuotaEvent {
+            origin: "peer-fifo".to_string(),
+            event_id,
+            bucket: "limit:fifo".to_string(),
+            interval_ms: 300_000,
+            deltas: deltas.clone(),
+        };
+
+        for event_id in 1..=4_100_u64 {
+            assert_eq!(1, reg.apply_event(&make_event(event_id)));
+        }
+
+        // Most recent and 5th event remain in the 4,096-entry FIFO set.
+        assert_eq!(0, reg.apply_event(&make_event(4_100)));
+        assert_eq!(0, reg.apply_event(&make_event(5)));
+
+        // Oldest 4 (`1..=4`) were evicted and succeed when re-seen while `4_100` stays deduplicated.
+        for evicted_id in 1..=4_u64 {
+            assert_eq!(1, reg.apply_event(&make_event(evicted_id)));
+        }
+        assert_eq!(0, reg.apply_event(&make_event(4_100)));
+        assert_eq!(4_104.0, rate.current_rate("fifo-key").0);
+    }
+
+    #[test]
+    fn test_requeue_events_retired_bucket_fallback_when_handle_dropped() {
+        let reg = ClusterQuotaRegistry::new();
+        let rate = Arc::new(ExactRate::new_clustered(
+            64,
+            Duration::from_secs(60),
+            "limit:retired-fallback",
+        ));
+        reg.register(
+            "limit:retired-fallback",
+            Duration::from_millis(10),
+            &rate,
+        );
+        rate.add_tokens("k1", 15);
+
+        std::thread::sleep(Duration::from_millis(20));
+        let (outbound, _) = reg.drain_due("node-a", 10);
+        assert_eq!(1, outbound.len());
+        assert_eq!(15, outbound[0].deltas[0].delta);
+
+        // Drop the live bucket handle before requeue so `requeue_events` buffers into `self.retired`.
+        drop(rate);
+        assert_eq!(0, reg.active_buckets());
+
+        reg.requeue_events(&outbound);
+        let mut extra = outbound[0].clone();
+        extra.event_id = 99;
+        extra.deltas[0].delta = 5;
+        reg.requeue_events(&[extra]);
+
+        let (re_emitted, next_wait) = reg.drain_due("node-a", 10);
+        assert_eq!(1, re_emitted.len());
+        assert_eq!("limit:retired-fallback", re_emitted[0].bucket);
+        assert_eq!(60_000, re_emitted[0].interval_ms);
+        assert_eq!(20, re_emitted[0].deltas[0].delta);
+        assert_eq!(None, next_wait);
+
+        let (empty, _) = reg.drain_due("node-a", 10);
+        assert_eq!(true, empty.is_empty());
+    }
 }

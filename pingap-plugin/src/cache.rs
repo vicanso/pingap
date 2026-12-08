@@ -3045,4 +3045,525 @@ lock = "{lock_secs}s"
             CachePurgeAction::Entries { entries } if entries.len() >= 5
         ));
     }
+
+    #[tokio::test]
+    async fn test_slice_prefix_tag_and_cold_disk_purges() {
+        use pingap_cache::{
+            CachePurgeAction, CachePurgeBroadcaster, CachePurgeEvent,
+            SLICE_META_SLOT, format_slice_slot, set_purge_broadcaster,
+        };
+        use pingora::cache::{CacheKey, CacheMeta, Storage};
+        use std::time::SystemTime;
+
+        let _lock = BROADCASTER_TEST_LOCK.lock().await;
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                set_purge_broadcaster(None);
+            }
+        }
+        let _reset = Reset;
+
+        struct Recorder {
+            directory: Option<String>,
+            events: std::sync::Mutex<Vec<CachePurgeEvent>>,
+        }
+        impl CachePurgeBroadcaster for Recorder {
+            fn broadcast(&self, event: CachePurgeEvent) {
+                if event.directory == self.directory
+                    && let Ok(mut guard) = self.events.lock()
+                {
+                    guard.push(event);
+                }
+            }
+        }
+
+        let parse = |conf: &str| {
+            Cache::try_from(&toml::from_str::<PluginConf>(conf).unwrap())
+                .unwrap()
+        };
+        let span = pingora::cache::trace::Span::inactive().handle();
+        let now = SystemTime::now();
+
+        let seed_slice = async |cache: &Cache,
+                                ns: &str,
+                                host: &str,
+                                path: &str,
+                                idx: u32,
+                                tag: Option<&str>| {
+            let start = u64::from(idx) * 100;
+            let end = start + 99;
+            let slot = format_slice_slot(start, end);
+            let primary = format!("{ns}{slot}:GET:{host}{path}");
+            let key = CacheKey::new(&*primary, ns);
+            let mut resp =
+                pingora::http::ResponseHeader::build(206, None).unwrap();
+            if let Some(tag) = tag {
+                resp.insert_header("cache-tag", tag).unwrap();
+            }
+            let meta =
+                CacheMeta::new(now + Duration::from_secs(60), now, 0, 0, resp);
+            let mut miss = cache
+                .http_cache
+                .get_miss_handler(&key, &meta, &span)
+                .await
+                .unwrap();
+            miss.write_body(Bytes::from_static(b"slice-data"), true)
+                .await
+                .unwrap();
+            miss.finish().await.unwrap();
+            let manifest_primary =
+                format!("{ns}{SLICE_META_SLOT}:GET:{host}{path}");
+            let manifest_key = CacheKey::new(&*manifest_primary, ns).combined();
+            cache
+                .http_cache
+                .record_slice_cached(
+                    &manifest_key,
+                    ns,
+                    &manifest_primary,
+                    100,
+                    idx,
+                )
+                .await
+                .unwrap();
+            (key, manifest_key)
+        };
+
+        // 1. Prefix `PURGE /dir/*` removes both `slice=<start>-<end>` and `slice=meta`
+        // manifests for matching host/prefix, sets `X-Purged-Count`, and emits `Entries`.
+        let dir_prefix = tempfile::TempDir::new().unwrap();
+        let prefix_cache = parse(&format!(
+            "directory = \"{}\"\nnamespace = \"sp-ns\"\nslice_size = \"100b\"\npurge_ip_list = [\"127.0.0.1\"]",
+            dir_prefix.path().to_string_lossy()
+        ));
+        let recorder = Arc::new(Recorder {
+            directory: prefix_cache.http_cache.directory.clone(),
+            events: std::sync::Mutex::new(Vec::new()),
+        });
+        set_purge_broadcaster(Some(recorder.clone()));
+
+        let (k_a0, m_a) =
+            seed_slice(&prefix_cache, "sp-ns", "a.com", "/dir/a.bin", 0, None)
+                .await;
+        let (k_a1, _) =
+            seed_slice(&prefix_cache, "sp-ns", "a.com", "/dir/a.bin", 1, None)
+                .await;
+        let (k_b0, m_b) =
+            seed_slice(&prefix_cache, "sp-ns", "a.com", "/dir/b.bin", 0, None)
+                .await;
+        let (k_other_host, m_other_host) =
+            seed_slice(&prefix_cache, "sp-ns", "b.com", "/dir/c.bin", 0, None)
+                .await;
+        let (k_other_dir, m_other_dir) = seed_slice(
+            &prefix_cache,
+            "sp-ns",
+            "a.com",
+            "/other/d.bin",
+            0,
+            None,
+        )
+        .await;
+
+        let resp =
+            purge_with_headers(&prefix_cache, "/dir/*", "Host: a.com\r\n")
+                .await;
+        assert_eq!(StatusCode::NO_CONTENT, resp.status);
+        assert_eq!(
+            Some("5".to_string()),
+            header_value(&resp, "x-purged-count")
+        );
+        for key in [&k_a0, &k_a1, &k_b0] {
+            assert!(
+                prefix_cache
+                    .http_cache
+                    .lookup(key, &span)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        for manifest_key in [&m_a, &m_b] {
+            assert!(
+                prefix_cache
+                    .http_cache
+                    .cache
+                    .get(manifest_key, b"sp-ns")
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert!(
+            prefix_cache
+                .http_cache
+                .lookup(&k_other_host, &span)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            prefix_cache
+                .http_cache
+                .cache
+                .get(&m_other_host, b"sp-ns")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            prefix_cache
+                .http_cache
+                .lookup(&k_other_dir, &span)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            prefix_cache
+                .http_cache
+                .cache
+                .get(&m_other_dir, b"sp-ns")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        {
+            let events = recorder.events.lock().unwrap();
+            assert_eq!(1, events.len());
+            match &events[0].action {
+                CachePurgeAction::Entries { entries } => {
+                    assert_eq!(5, entries.len());
+                    assert!(entries.iter().any(|e| e.key == m_a));
+                    assert!(entries.iter().any(|e| e.key == m_b));
+                    assert!(entries.iter().any(|e| e.key == k_a0.combined()));
+                    assert!(entries.iter().any(|e| e.key == k_a1.combined()));
+                    assert!(entries.iter().any(|e| e.key == k_b0.combined()));
+                },
+                other => panic!("expected Entries, got {other:?}"),
+            }
+        }
+        set_purge_broadcaster(None);
+
+        // 2. `Cache-Tag` / `X-Cache-Tag` PURGE removes tagged slice entries on both
+        // warm memory index and cold-disk restart (fresh `Cache` on same directory).
+        let dir_tags = tempfile::TempDir::new().unwrap();
+        let warm_tag_cache = parse(&format!(
+            "directory = \"{}?inactive=1h\"\nnamespace = \"st-ns\"\nslice_size = \"100b\"\npurge_ip_list = [\"127.0.0.1\"]",
+            dir_tags.path().to_string_lossy()
+        ));
+        let (kw0, _) = seed_slice(
+            &warm_tag_cache,
+            "st-ns",
+            "a.com",
+            "/warm.bin",
+            0,
+            Some("warm-tag, shared"),
+        )
+        .await;
+        let (kw1, _) = seed_slice(
+            &warm_tag_cache,
+            "st-ns",
+            "a.com",
+            "/warm.bin",
+            1,
+            Some("warm-tag, shared"),
+        )
+        .await;
+        let (kc_a0, _) = seed_slice(
+            &warm_tag_cache,
+            "st-ns",
+            "a.com",
+            "/cold-a.bin",
+            0,
+            Some("cold-tag"),
+        )
+        .await;
+        let (kc_a1, _) = seed_slice(
+            &warm_tag_cache,
+            "st-ns",
+            "a.com",
+            "/cold-a.bin",
+            1,
+            Some("cold-tag"),
+        )
+        .await;
+        let (kc_b0, _) = seed_slice(
+            &warm_tag_cache,
+            "st-ns",
+            "a.com",
+            "/cold-b.bin",
+            0,
+            Some("x-cold"),
+        )
+        .await;
+        let (kc_b1, _) = seed_slice(
+            &warm_tag_cache,
+            "st-ns",
+            "a.com",
+            "/cold-b.bin",
+            1,
+            Some("x-cold"),
+        )
+        .await;
+        let (k_keep, _) = seed_slice(
+            &warm_tag_cache,
+            "st-ns",
+            "a.com",
+            "/keep.bin",
+            0,
+            Some("keep-tag"),
+        )
+        .await;
+
+        let resp =
+            purge_with_headers(&warm_tag_cache, "/", "Cache-Tag: warm-tag\r\n")
+                .await;
+        assert_eq!(StatusCode::NO_CONTENT, resp.status);
+        assert_eq!(
+            Some("2".to_string()),
+            header_value(&resp, "x-purged-count")
+        );
+        assert!(
+            warm_tag_cache
+                .http_cache
+                .lookup(&kw0, &span)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            warm_tag_cache
+                .http_cache
+                .lookup(&kw1, &span)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Fresh Cache instance on same directory (`inactive=2h` creates new HttpCache with empty meta_index).
+        let cold_tag_cache = parse(&format!(
+            "directory = \"{}?inactive=2h\"\nnamespace = \"st-ns\"\nslice_size = \"100b\"\npurge_ip_list = [\"127.0.0.1\"]",
+            dir_tags.path().to_string_lossy()
+        ));
+        assert!(!std::ptr::eq(
+            warm_tag_cache.http_cache,
+            cold_tag_cache.http_cache
+        ));
+        assert!(
+            cold_tag_cache
+                .http_cache
+                .cache
+                .get(&kc_a0.combined(), b"st-ns")
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        let resp = purge_with_headers(
+            &cold_tag_cache,
+            "/",
+            "Cache-Tag: cold-tag\r\nX-Cache-Tag: x-cold\r\n",
+        )
+        .await;
+        assert_eq!(StatusCode::NO_CONTENT, resp.status);
+        assert_eq!(
+            Some("4".to_string()),
+            header_value(&resp, "x-purged-count")
+        );
+        for key in [&kc_a0, &kc_a1, &kc_b0, &kc_b1] {
+            assert!(
+                cold_tag_cache
+                    .http_cache
+                    .cache
+                    .get(&key.combined(), b"st-ns")
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert!(
+            cold_tag_cache
+                .http_cache
+                .cache
+                .get(&k_keep.combined(), b"st-ns")
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        // 3. Exact `PURGE /big.bin` on a fresh Cache instance after cold-disk restart
+        // removes all slices via persisted `slice=meta`.
+        let dir_exact = tempfile::TempDir::new().unwrap();
+        let warm_exact_cache = parse(&format!(
+            "directory = \"{}?inactive=1h\"\nnamespace = \"se-ns\"\nslice_size = \"100b\"\npurge_ip_list = [\"127.0.0.1\"]",
+            dir_exact.path().to_string_lossy()
+        ));
+        let (ke0, m_big) = seed_slice(
+            &warm_exact_cache,
+            "se-ns",
+            "a.com",
+            "/big.bin",
+            0,
+            None,
+        )
+        .await;
+        let (ke1, _) = seed_slice(
+            &warm_exact_cache,
+            "se-ns",
+            "a.com",
+            "/big.bin",
+            1,
+            None,
+        )
+        .await;
+        let (ke2, _) = seed_slice(
+            &warm_exact_cache,
+            "se-ns",
+            "a.com",
+            "/big.bin",
+            2,
+            None,
+        )
+        .await;
+        let (k_other, m_other) = seed_slice(
+            &warm_exact_cache,
+            "se-ns",
+            "a.com",
+            "/other.bin",
+            0,
+            None,
+        )
+        .await;
+
+        let cold_exact_cache = parse(&format!(
+            "directory = \"{}?inactive=2h\"\nnamespace = \"se-ns\"\nslice_size = \"100b\"\npurge_ip_list = [\"127.0.0.1\"]",
+            dir_exact.path().to_string_lossy()
+        ));
+        assert!(!std::ptr::eq(
+            warm_exact_cache.http_cache,
+            cold_exact_cache.http_cache
+        ));
+        assert!(
+            cold_exact_cache
+                .http_cache
+                .cache
+                .get(&m_big, b"se-ns")
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        let resp = purge_with_headers(
+            &cold_exact_cache,
+            "/big.bin",
+            "Host: a.com\r\n",
+        )
+        .await;
+        assert_eq!(StatusCode::NO_CONTENT, resp.status);
+        for key in [&ke0, &ke1, &ke2] {
+            assert!(
+                cold_exact_cache
+                    .http_cache
+                    .cache
+                    .get(&key.combined(), b"se-ns")
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert!(
+            cold_exact_cache
+                .http_cache
+                .cache
+                .get(&m_big, b"se-ns")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            cold_exact_cache
+                .http_cache
+                .cache
+                .get(&k_other.combined(), b"se-ns")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            cold_exact_cache
+                .http_cache
+                .cache
+                .get(&m_other, b"se-ns")
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_bypass_range_method_and_range_matrix() {
+        let _mem_guard = MEMORY_BACKEND_TEST_LOCK.read().await;
+        let bypass = Cache::try_from(
+            &toml::from_str::<PluginConf>(
+                "bypass_range = true\npurge_ip_list = [\"127.0.0.1\"]",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        for (raw, expect_continue, expect_cached) in [
+            ("GET /f HTTP/1.1\r\nHost: a.com\r\n\r\n", true, true),
+            (
+                "GET /f HTTP/1.1\r\nHost: a.com\r\nRange: bytes=0-9\r\n\r\n",
+                false,
+                false,
+            ),
+            ("HEAD /f HTTP/1.1\r\nHost: a.com\r\n\r\n", true, true),
+            (
+                "HEAD /f HTTP/1.1\r\nHost: a.com\r\nRange: bytes=0-9\r\n\r\n",
+                false,
+                false,
+            ),
+            ("POST /f HTTP/1.1\r\nHost: a.com\r\n\r\n", false, false),
+            (
+                "POST /f HTTP/1.1\r\nHost: a.com\r\nRange: bytes=0-9\r\n\r\n",
+                false,
+                false,
+            ),
+            ("PUT /f HTTP/1.1\r\nHost: a.com\r\n\r\n", false, false),
+            (
+                "PUT /f HTTP/1.1\r\nHost: a.com\r\nRange: bytes=0-9\r\n\r\n",
+                false,
+                false,
+            ),
+        ] {
+            let mock_io = Builder::new().read(raw.as_bytes()).build();
+            let mut session = Session::new_h1(Box::new(mock_io));
+            session.read_request().await.unwrap();
+            let mut ctx = Ctx::default();
+            let res = bypass
+                .handle_request(PluginStep::Request, &mut session, &mut ctx)
+                .await
+                .unwrap();
+            assert_eq!(
+                expect_continue,
+                matches!(res, RequestPluginResult::Continue),
+                "{raw}"
+            );
+            assert_eq!(
+                !expect_continue,
+                matches!(res, RequestPluginResult::Skipped),
+                "{raw}"
+            );
+            assert_eq!(expect_cached, session.cache.enabled(), "{raw}");
+        }
+
+        let purge_resp = purge_with_headers(
+            &bypass,
+            "/f",
+            "Host: a.com\r\nRange: bytes=0-9\r\n",
+        )
+        .await;
+        assert_eq!(StatusCode::NO_CONTENT, purge_resp.status);
+    }
 }

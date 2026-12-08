@@ -6961,4 +6961,163 @@ secret = "jwt-broken-secret"
         .await;
         assert_eq!(204, uncond.status.as_u16());
     }
+
+    #[tokio::test]
+    async fn test_entry_digest_absent_basic_dry_run_delete_and_bad_headers() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("pingap.toml");
+        std::fs::write(&file, STORED).unwrap();
+        let b64 = pingap_util::base64_encode;
+        let (admin, _) = new_admin_on(
+            &file,
+            &format!("authorizations = [\"{}\"]", b64("alice:pw-a"),),
+        );
+        let rw_auth = signed("alice", "pw-a");
+
+        let send_raw = async |raw: &str| {
+            let mut session = new_admin_session(raw).await;
+            handle_request_admin(&admin, &mut session, &mut Ctx::default())
+                .await
+        };
+        let send = async |raw: &str| send_raw(raw).await.unwrap().unwrap();
+        let header_of = |resp: &HttpResponse, key: &str| -> Option<String> {
+            resp.headers.as_ref()?.iter().find_map(|(k, v)| {
+                k.as_str()
+                    .eq_ignore_ascii_case(key)
+                    .then(|| v.to_str().unwrap().to_string())
+            })
+        };
+
+        // 1. `If-Match: *` and stale `If-Match` against an absent entry return 409
+        //    with `current_digest: null` and NO `ETag` header.
+        let body = r#"{"addrs":["127.0.0.1:5009"]}"#;
+        for if_match in ["*", "\"deadbeef\""] {
+            let post_absent = send(&format!(
+                "POST /api/configs/upstream/absent_up HTTP/1.1\r\nAuthorization: {rw_auth}\r\nIf-Match: {if_match}\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ))
+            .await;
+            assert_eq!(409, post_absent.status.as_u16(), "{if_match}");
+            assert_eq!(None, header_of(&post_absent, "etag"));
+            let json: serde_json::Value =
+                serde_json::from_slice(&post_absent.body).unwrap();
+            assert_eq!("conflict", json["code"]);
+            assert_eq!(serde_json::Value::Null, json["current_digest"]);
+            assert_eq!(serde_json::Value::Null, json["current_config"]);
+
+            let del_absent = send(&format!(
+                "DELETE /api/configs/upstream/absent_up HTTP/1.1\r\nAuthorization: {rw_auth}\r\nIf-Match: {if_match}\r\n\r\n"
+            ))
+            .await;
+            assert_eq!(409, del_absent.status.as_u16(), "{if_match}");
+            assert_eq!(None, header_of(&del_absent, "etag"));
+            let json: serde_json::Value =
+                serde_json::from_slice(&del_absent.body).unwrap();
+            assert_eq!("conflict", json["code"]);
+            assert_eq!(serde_json::Value::Null, json["current_digest"]);
+        }
+
+        // 2. `DELETE ...?dry_run=1` with stale `If-Match` returns 409 without deleting.
+        let l1_get = send(&format!(
+            "GET /api/configs/location/l1 HTTP/1.1\r\nAuthorization: {rw_auth}\r\n\r\n"
+        ))
+        .await;
+        assert_eq!(200, l1_get.status.as_u16());
+        let l1_digest = header_of(&l1_get, "etag")
+            .unwrap()
+            .trim_matches('"')
+            .to_string();
+
+        let del_dry_conflict = send(&format!(
+            "DELETE /api/configs/location/l1?dry_run=1 HTTP/1.1\r\nAuthorization: {rw_auth}\r\nIf-Match: \"wrongdigest\"\r\n\r\n"
+        ))
+        .await;
+        assert_eq!(409, del_dry_conflict.status.as_u16());
+        let conflict_json: serde_json::Value =
+            serde_json::from_slice(&del_dry_conflict.body).unwrap();
+        assert_eq!("conflict", conflict_json["code"]);
+        assert_eq!(l1_digest, conflict_json["current_digest"]);
+
+        let l1_still_here = send(&format!(
+            "GET /api/configs/location/l1 HTTP/1.1\r\nAuthorization: {rw_auth}\r\n\r\n"
+        ))
+        .await;
+        assert_eq!(200, l1_still_here.status.as_u16());
+
+        // 3. `Category::Basic` CAS across GET / POST / DELETE.
+        let basic_get = send(&format!(
+            "GET /api/configs/basic/basic HTTP/1.1\r\nAuthorization: {rw_auth}\r\n\r\n"
+        ))
+        .await;
+        assert_eq!(200, basic_get.status.as_u16());
+        let basic_etag_v1 = header_of(&basic_get, "etag").unwrap();
+        let basic_digest_v1 = basic_etag_v1.trim_matches('"').to_string();
+
+        let basic_body = r#"{"log_level":"debug","threads":2}"#;
+        let basic_stale = send(&format!(
+            "POST /api/configs/basic/basic HTTP/1.1\r\nAuthorization: {rw_auth}\r\nIf-Match: \"stale\"\r\nContent-Length: {}\r\n\r\n{basic_body}",
+            basic_body.len()
+        ))
+        .await;
+        assert_eq!(409, basic_stale.status.as_u16());
+        let basic_stale_json: serde_json::Value =
+            serde_json::from_slice(&basic_stale.body).unwrap();
+        assert_eq!("basic", basic_stale_json["category"]);
+        assert_eq!(basic_digest_v1, basic_stale_json["current_digest"]);
+
+        let basic_ok = send(&format!(
+            "POST /api/configs/basic/basic HTTP/1.1\r\nAuthorization: {rw_auth}\r\nIf-Match: W/{basic_etag_v1}\r\nContent-Length: {}\r\n\r\n{basic_body}",
+            basic_body.len()
+        ))
+        .await;
+        assert_eq!(204, basic_ok.status.as_u16());
+        let basic_etag_v2 = header_of(&basic_ok, "etag").unwrap();
+        assert_ne!(basic_etag_v1, basic_etag_v2);
+
+        let basic_del_stale = send(&format!(
+            "DELETE /api/configs/basic/basic HTTP/1.1\r\nAuthorization: {rw_auth}\r\nIf-Match: {basic_etag_v1}\r\n\r\n"
+        ))
+        .await;
+        assert_eq!(409, basic_del_stale.status.as_u16());
+
+        let basic_del_ok = send(&format!(
+            "DELETE /api/configs/basic/basic HTTP/1.1\r\nAuthorization: {rw_auth}\r\nIf-Match: {basic_etag_v2}\r\n\r\n"
+        ))
+        .await;
+        assert_eq!(204, basic_del_ok.status.as_u16());
+
+        // Once `[basic]` is deleted, `If-Match: *` on Category::Basic sees raw_present = false -> 409.
+        let basic_del_again = send(&format!(
+            "DELETE /api/configs/basic/basic HTTP/1.1\r\nAuthorization: {rw_auth}\r\nIf-Match: *\r\n\r\n"
+        ))
+        .await;
+        assert_eq!(409, basic_del_again.status.as_u16());
+
+        // 4. Simultaneous If-Match + If-None-Match and malformed quotes return 400.
+        let both_resp = send(&format!(
+            "POST /api/configs/location/l1 HTTP/1.1\r\nAuthorization: {rw_auth}\r\nIf-Match: {l1_digest}\r\nIf-None-Match: *\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ))
+        .await;
+        assert_eq!(400, both_resp.status.as_u16());
+        assert!(
+            String::from_utf8_lossy(&both_resp.body)
+                .contains("cannot specify both If-Match and If-None-Match")
+        );
+
+        for bad_header in ["If-Match: \"unclosed", "If-Match: \"\""] {
+            let post_resp = send(&format!(
+                "POST /api/configs/location/l1 HTTP/1.1\r\nAuthorization: {rw_auth}\r\n{bad_header}\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ))
+            .await;
+            assert_eq!(400, post_resp.status.as_u16(), "POST {bad_header}");
+
+            let del_resp = send(&format!(
+                "DELETE /api/configs/location/l1 HTTP/1.1\r\nAuthorization: {rw_auth}\r\n{bad_header}\r\n\r\n"
+            ))
+            .await;
+            assert_eq!(400, del_resp.status.as_u16(), "DELETE {bad_header}");
+        }
+    }
 }

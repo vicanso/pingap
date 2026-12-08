@@ -334,6 +334,10 @@ impl BackgroundService for ClusterQuotaService {
 }
 
 #[cfg(test)]
+pub(crate) static GLOBAL_CLUSTER_QUOTA_TEST_LOCK: tokio::sync::Mutex<()> =
+    tokio::sync::Mutex::const_new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use pingap_config::new_etcd_config_manager;
@@ -732,5 +736,530 @@ mod tests {
         let _ = shutdown_tx_b.send(true);
         let _ = tokio::join!(task_a, task_b);
         assert_eq!(7.0, observed);
+    }
+
+    #[test]
+    fn test_handle_incoming_payload_malformed_and_watch_backoff() {
+        let reg = ClusterQuotaRegistry::new();
+        let rate = Arc::new(ExactRate::new_clustered(
+            64,
+            Duration::from_secs(60),
+            "limit:bad",
+        ));
+        reg.register("limit:bad", Duration::from_secs(1), &rate);
+
+        // Malformed / empty / wrong-typed payloads are ignored cleanly.
+        for bad in [
+            "{bad",
+            "",
+            r#"{"origin":123,"event_id":"abc","bucket":false,"interval_ms":"x","deltas":"bad"}"#,
+        ] {
+            handle_incoming_payload(&reg, bad, "node-self");
+        }
+        assert_eq!(0.0, rate.current_rate("t").0);
+        assert!(rate.drain_local_deltas().is_empty());
+
+        // Backoff progression and reset in handle_watch_outcome.
+        let mut backoff_ms = 0_u64;
+        let mut watching_since: Option<Instant> = None;
+
+        // Connected without observer_present asks caller to keep retrying connect.
+        assert_eq!(
+            false,
+            handle_watch_outcome(
+                &reg,
+                "node-self",
+                false,
+                Ok(EventPoll::Connected),
+                &mut backoff_ms,
+                &mut watching_since,
+            )
+        );
+        assert_eq!(None, watching_since);
+
+        // First error starts at MIN_BACKOFF_MS, subsequent ones double up to MAX_BACKOFF_MS.
+        for expected in [
+            500_u64, 1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000,
+        ] {
+            assert_eq!(
+                true,
+                handle_watch_outcome(
+                    &reg,
+                    "node-self",
+                    true,
+                    Err(pingap_config::Error::Invalid {
+                        message: "watch fail".to_string(),
+                    }),
+                    &mut backoff_ms,
+                    &mut watching_since,
+                )
+            );
+            assert_eq!(expected, backoff_ms);
+        }
+
+        // Empty batch keeps existing backoff untouched.
+        assert_eq!(
+            true,
+            handle_watch_outcome(
+                &reg,
+                "node-self",
+                true,
+                Ok(EventPoll::Batch(vec![])),
+                &mut backoff_ms,
+                &mut watching_since,
+            )
+        );
+        assert_eq!(60_000, backoff_ms);
+
+        // Non-empty batch resets backoff to MIN_BACKOFF_MS.
+        assert_eq!(
+            true,
+            handle_watch_outcome(
+                &reg,
+                "node-self",
+                true,
+                Ok(EventPoll::Batch(vec!["{bad".to_string()])),
+                &mut backoff_ms,
+                &mut watching_since,
+            )
+        );
+        assert_eq!(MIN_BACKOFF_MS, backoff_ms);
+
+        // Watching held longer than WATCH_HELD resets backoff after an error.
+        backoff_ms = 8_000;
+        watching_since =
+            Some(Instant::now() - WATCH_HELD - Duration::from_secs(1));
+        assert_eq!(
+            true,
+            handle_watch_outcome(
+                &reg,
+                "node-self",
+                true,
+                Err(pingap_config::Error::Invalid {
+                    message: "late drop".to_string(),
+                }),
+                &mut backoff_ms,
+                &mut watching_since,
+            )
+        );
+        assert_eq!(MIN_BACKOFF_MS, backoff_ms);
+        assert_eq!(None, watching_since);
+
+        // Connected with active observer records watching_since timestamp.
+        assert_eq!(
+            true,
+            handle_watch_outcome(
+                &reg,
+                "node-self",
+                true,
+                Ok(EventPoll::Connected),
+                &mut backoff_ms,
+                &mut watching_since,
+            )
+        );
+        assert!(watching_since.is_some());
+    }
+
+    #[tokio::test]
+    async fn test_flush_due_quotas_partial_chunk_failure_requeues_tail() {
+        use pingap_config::{ConfigMode, Storage};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct FailOnceChunkStorage {
+            calls: AtomicUsize,
+            fail_call_index: usize,
+            published: parking_lot::Mutex<Vec<ClusterQuotaEvent>>,
+        }
+
+        #[async_trait]
+        impl Storage for FailOnceChunkStorage {
+            async fn fetch(
+                &self,
+                _key: &str,
+            ) -> std::result::Result<String, pingap_config::Error> {
+                Ok(String::new())
+            }
+            async fn save(
+                &self,
+                _key: &str,
+                _value: &str,
+            ) -> std::result::Result<(), pingap_config::Error> {
+                Ok(())
+            }
+            async fn delete(
+                &self,
+                _key: &str,
+            ) -> std::result::Result<(), pingap_config::Error> {
+                Ok(())
+            }
+            fn support_events(&self) -> bool {
+                true
+            }
+            async fn publish_event(
+                &self,
+                _channel: &str,
+                payload: &str,
+                _ttl: Duration,
+            ) -> std::result::Result<(), pingap_config::Error> {
+                let idx = self.calls.fetch_add(1, Ordering::Relaxed);
+                if idx == self.fail_call_index {
+                    return Err(pingap_config::Error::Invalid {
+                        message: "injected chunk publish failure".to_string(),
+                    });
+                }
+                let ev: ClusterQuotaEvent =
+                    serde_json::from_str(payload).unwrap();
+                self.published.lock().push(ev);
+                Ok(())
+            }
+        }
+
+        let storage = Arc::new(FailOnceChunkStorage {
+            calls: AtomicUsize::new(0),
+            fail_call_index: 1,
+            published: parking_lot::Mutex::new(Vec::new()),
+        });
+        let manager = ConfigManager::new(storage.clone(), ConfigMode::Single);
+
+        let reg = ClusterQuotaRegistry::new();
+        let rate = Arc::new(ExactRate::new_clustered(
+            8_192,
+            Duration::from_secs(60),
+            "limit:chunked",
+        ));
+        reg.register("limit:chunked", Duration::from_millis(10), &rate);
+        for i in 0..4_500_usize {
+            rate.add_tokens(&format!("tenant-{i}"), 1);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let mut publish_state = OutboundPublishState::new();
+        let wait =
+            flush_due_quotas(&manager, &reg, "node-a", &mut publish_state)
+                .await;
+        assert_eq!(Duration::from_millis(MIN_BACKOFF_MS), wait);
+
+        // Chunk 0 (2000 deltas) succeeded; chunk 1 failed and `&events[1..]` (2500) were requeued.
+        {
+            let guard = storage.published.lock();
+            assert_eq!(1, guard.len());
+            assert_eq!(MAX_DELTAS_PER_EVENT, guard[0].deltas.len());
+        }
+
+        // Wait out publish cooldown and flush again: only the remaining 2500 deltas should publish.
+        tokio::time::sleep(Duration::from_millis(MIN_BACKOFF_MS + 30)).await;
+        let _ = flush_due_quotas(&manager, &reg, "node-a", &mut publish_state)
+            .await;
+
+        let guard = storage.published.lock();
+        let chunk_sizes: Vec<usize> =
+            guard.iter().map(|ev| ev.deltas.len()).collect();
+        assert_eq!(vec![2_000, 2_000, 500], chunk_sizes);
+        assert!(rate.drain_local_deltas().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_two_node_token_quota_plugin_etcd_sync() {
+        use bytes::Bytes;
+        use http::StatusCode;
+        use pingap_core::{
+            Ctx, PluginStep, RequestPluginResult, ResponseBodyPluginResult,
+        };
+        use pingora::http::ResponseHeader;
+        use pingora::proxy::Session;
+        use tokio_test::io::Builder;
+
+        async fn build_session(headers: &str) -> Session {
+            let raw = format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: api.example\r\n{headers}\r\n\r\n"
+            );
+            let io = Builder::new().read(raw.as_bytes()).build();
+            let mut session = Session::new_h1(Box::new(io));
+            session.read_request().await.unwrap();
+            session
+        }
+
+        let _quota_lock = GLOBAL_CLUSTER_QUOTA_TEST_LOCK.lock().await;
+        // Ensure no retired/leftover deltas interfere with global registry assertions.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let _ = global_cluster_quota_registry()
+            .drain_due("pre-clean", MAX_DELTAS_PER_EVENT);
+
+        let prefix = format!("quota-plugin-{}", nanoid::nanoid!(12));
+        let url = format!("etcd://127.0.0.1:2379/{prefix}?timeout=2s");
+        let manager_a = Arc::new(new_etcd_config_manager(&url).unwrap());
+        let manager_b = Arc::new(new_etcd_config_manager(&url).unwrap());
+
+        let mut observer = manager_b
+            .subscribe_events(CLUSTER_QUOTA_CHANNEL)
+            .await
+            .expect("connect local etcd 127.0.0.1:2379 for TokenQuota test")
+            .expect("etcd event observer unavailable");
+        let _ = tokio::time::timeout(
+            Duration::from_millis(150),
+            observer.next_events(),
+        )
+        .await;
+
+        let conf: pingap_config::PluginConf = toml::from_str(
+            r#"category = "token_quota"
+tag = "header"
+key = "x-tenant"
+max = 100
+interval = "1m"
+headers = true
+cluster_sync = true
+sync_interval = "100ms""#,
+        )
+        .unwrap();
+
+        // Node A: instantiate plugin via PluginFactory::create_named("chat_quota", ...).
+        let plugin_a = crate::plugin::plugin_factory()
+            .create_named("chat_quota", &conf)
+            .unwrap();
+        let (shutdown_tx_a, shutdown_rx_a) = watch::channel(false);
+        let svc_a = new_cluster_quota_service(manager_a.clone());
+        let task_a =
+            tokio::spawn(async move { svc_a.start(shutdown_rx_a).await });
+
+        // Request 1: JSON 200 response (60 tokens, explicit EOS).
+        let mut s1 = build_session("x-tenant: acme").await;
+        let mut ctx1 = Ctx::default();
+        assert_eq!(
+            RequestPluginResult::Continue,
+            plugin_a
+                .handle_request(plugin_a.step(), &mut s1, &mut ctx1)
+                .await
+                .unwrap()
+        );
+        let mut resp1 = ResponseHeader::build(200, None).unwrap();
+        resp1
+            .insert_header("content-type", "application/json; charset=utf-8")
+            .unwrap();
+        let _ = plugin_a
+            .handle_response(&mut s1, &mut ctx1, &mut resp1)
+            .await
+            .unwrap();
+        let mut body1 = Some(Bytes::from_static(
+            br#"{"id":"1","usage":{"prompt_tokens":40,"completion_tokens":20,"total_tokens":60}}"#,
+        ));
+        assert_eq!(
+            ResponseBodyPluginResult::Unchanged,
+            plugin_a
+                .handle_response_body(&mut s1, &mut ctx1, &mut body1, true)
+                .unwrap()
+        );
+        drop(ctx1);
+
+        // Request 2: SSE 200 response (45 tokens, debited on Ctx drop without EOS).
+        let mut s2 = build_session("x-tenant: acme").await;
+        let mut ctx2 = Ctx::default();
+        assert_eq!(
+            RequestPluginResult::Continue,
+            plugin_a
+                .handle_request(plugin_a.step(), &mut s2, &mut ctx2)
+                .await
+                .unwrap()
+        );
+        let mut resp2 = ResponseHeader::build(200, None).unwrap();
+        resp2
+            .insert_header("content-type", "text/event-stream")
+            .unwrap();
+        let _ = plugin_a
+            .handle_response(&mut s2, &mut ctx2, &mut resp2)
+            .await
+            .unwrap();
+        let mut body2 = Some(Bytes::from_static(
+            b"data: {\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":35,\"total_tokens\":45}}\n\n",
+        ));
+        assert_eq!(
+            ResponseBodyPluginResult::Unchanged,
+            plugin_a
+                .handle_response_body(&mut s2, &mut ctx2, &mut body2, false)
+                .unwrap()
+        );
+        drop(ctx2);
+
+        // Collect all `"token_quota:chat_quota"` events flushed by Node A to etcd (sum >= 105).
+        let mut captured_payloads = Vec::new();
+        let mut synced_tokens = 0_u64;
+        let capture_deadline =
+            tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < capture_deadline
+            && synced_tokens < 105
+        {
+            if let Ok(Ok(batch)) = tokio::time::timeout(
+                Duration::from_millis(500),
+                observer.next_events(),
+            )
+            .await
+            {
+                for payload in batch {
+                    if let Ok(ev) =
+                        serde_json::from_str::<ClusterQuotaEvent>(&payload)
+                        && ev.bucket == "token_quota:chat_quota"
+                    {
+                        synced_tokens +=
+                            ev.deltas.iter().map(|d| d.delta).sum::<u64>();
+                        captured_payloads.push(payload);
+                    }
+                }
+            }
+        }
+        assert!(
+            synced_tokens >= 105,
+            "expected Node A to publish >= 105 tokens to etcd, got {synced_tokens}"
+        );
+
+        let _ = shutdown_tx_a.send(true);
+        let _ = task_a.await;
+        drop(plugin_a);
+        tokio::time::sleep(Duration::from_millis(110)).await;
+        let _ = global_cluster_quota_registry()
+            .drain_due("post-a-clean", MAX_DELTAS_PER_EVENT);
+
+        // Node B: fresh plugins with distinct `chat_quota` and isolated `other_quota`.
+        let plugin_b = crate::plugin::plugin_factory()
+            .create_named("chat_quota", &conf)
+            .unwrap();
+        let other_quota = crate::plugin::plugin_factory()
+            .create_named("other_quota", &conf)
+            .unwrap();
+
+        let mut sb_pre = build_session("x-tenant: acme").await;
+        let mut ctx_b_pre = Ctx::default();
+        assert_eq!(
+            RequestPluginResult::Continue,
+            plugin_b
+                .handle_request(plugin_b.step(), &mut sb_pre, &mut ctx_b_pre)
+                .await
+                .unwrap()
+        );
+
+        let (shutdown_tx_b, shutdown_rx_b) = watch::channel(false);
+        let svc_b = new_cluster_quota_service(manager_b);
+        let task_b =
+            tokio::spawn(async move { svc_b.start(shutdown_rx_b).await });
+
+        // Warm up Node B's etcd watch before delivering Node A's event payloads.
+        let warm_b = Arc::new(ExactRate::new_clustered(
+            16,
+            Duration::from_secs(60),
+            "limit:warm-tq",
+        ));
+        global_cluster_quota_registry().register(
+            "limit:warm-tq",
+            Duration::from_millis(50),
+            &warm_b,
+        );
+        let warm_peer = ExactRate::new_clustered(
+            16,
+            Duration::from_secs(60),
+            "limit:warm-tq",
+        );
+        warm_peer.add_tokens("probe", 1);
+        let warm_deltas = warm_peer.drain_local_deltas();
+        let warm_deadline =
+            tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut seq = 1_u64;
+        while tokio::time::Instant::now() < warm_deadline
+            && warm_b.current_rate("probe").0 < 1.0
+        {
+            let warm_payload = serde_json::to_string(&ClusterQuotaEvent {
+                origin: "warmup-peer".to_string(),
+                event_id: seq,
+                bucket: "limit:warm-tq".to_string(),
+                interval_ms: 60_000,
+                deltas: warm_deltas.clone(),
+            })
+            .unwrap();
+            seq += 1;
+            let _ = manager_a
+                .publish_event(
+                    CLUSTER_QUOTA_CHANNEL,
+                    &warm_payload,
+                    Duration::from_secs(15),
+                )
+                .await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(true, warm_b.current_rate("probe").0 >= 1.0);
+        drop(warm_b);
+
+        for payload in captured_payloads {
+            manager_a
+                .publish_event(
+                    CLUSTER_QUOTA_CHANNEL,
+                    &payload,
+                    Duration::from_secs(15),
+                )
+                .await
+                .unwrap();
+        }
+
+        // Node B's `chat_quota` must now reject `x-tenant: acme` pre-flight with 429 + headers.
+        let reject_deadline =
+            tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut rejected_resp = None;
+        while tokio::time::Instant::now() < reject_deadline {
+            let mut s_check = build_session("x-tenant: acme").await;
+            let mut ctx_check = Ctx::default();
+            if let RequestPluginResult::Respond(resp) = plugin_b
+                .handle_request(
+                    PluginStep::Request,
+                    &mut s_check,
+                    &mut ctx_check,
+                )
+                .await
+                .unwrap()
+            {
+                rejected_resp = Some(resp);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        let rejected = rejected_resp.expect(
+            "Node B chat_quota should reject pre-flight after etcd delta sync",
+        );
+        assert_eq!(StatusCode::TOO_MANY_REQUESTS, rejected.status);
+        let headers = rejected.headers.as_ref().unwrap();
+        assert_eq!(
+            true,
+            headers
+                .iter()
+                .any(|(name, _)| *name == http::header::RETRY_AFTER)
+        );
+        assert_eq!(
+            Some("0"),
+            headers.iter().find_map(|(name, value)| {
+                name.as_str()
+                    .eq_ignore_ascii_case("x-ratelimit-remaining")
+                    .then(|| value.to_str().ok())
+                    .flatten()
+            })
+        );
+
+        // Differently named TokenQuota plugin stays completely isolated.
+        let mut s_other = build_session("x-tenant: acme").await;
+        let mut ctx_other = Ctx::default();
+        assert_eq!(
+            RequestPluginResult::Continue,
+            other_quota
+                .handle_request(
+                    other_quota.step(),
+                    &mut s_other,
+                    &mut ctx_other
+                )
+                .await
+                .unwrap()
+        );
+
+        let _ = shutdown_tx_b.send(true);
+        let _ = task_b.await;
+        drop(plugin_b);
+        drop(other_quota);
+        tokio::time::sleep(Duration::from_millis(110)).await;
+        let _ = global_cluster_quota_registry()
+            .drain_due("post-b-clean", MAX_DELTAS_PER_EVENT);
     }
 }

@@ -687,4 +687,119 @@ mod tests {
                 .contains(&KeyValue::new("gen_ai.usage.total_tokens", 46_i64))
         );
     }
+
+    #[tokio::test]
+    async fn test_otel_llm_usage_none_partial_and_u64_max_clamping() {
+        use super::start_request_span;
+
+        let run_case = async |llm_usage: Option<pingap_core::LlmTokenUsage>| {
+            let input = "POST /v1/chat/completions HTTP/1.1\r\nHost: api.example.com\r\n\r\n";
+            let mock_io = Builder::new().read(input.as_bytes()).build();
+            let mut session = Session::new_h1(Box::new(mock_io));
+            session.read_request().await.unwrap();
+
+            let (tracer, spans) = RecordingTracer::create_with_recording(true);
+            let req_span = start_request_span(
+                &tracer,
+                &OtelContext::new(),
+                session.req_header(),
+            );
+            let mut ctx = Ctx {
+                features: Some(Box::new(Features {
+                    otel_tracer: Some(OtelTracer {
+                        tracer,
+                        http_request_span: req_span,
+                    }),
+                    llm_usage,
+                    ..Features::default()
+                })),
+                ..Ctx::default()
+            };
+            ctx.state.status = Some(http::StatusCode::OK);
+            set_otel_request_attrs(&session, &mut ctx);
+
+            let recorded = spans.lock().unwrap();
+            let req_state = recorded[0].lock().unwrap();
+            req_state.attrs.clone()
+        };
+
+        // 1. `llm_usage: None` emits zero `gen_ai.usage.*` attributes.
+        let none_attrs = run_case(None).await;
+        assert_eq!(
+            0,
+            none_attrs
+                .iter()
+                .filter(|kv| kv.key.as_str().starts_with("gen_ai.usage."))
+                .count()
+        );
+
+        // 2. Partial `Some`/`None` records only the `Some` attributes.
+        let partial_attrs = run_case(Some(pingap_core::LlmTokenUsage {
+            prompt_tokens: Some(15),
+            completion_tokens: None,
+            total_tokens: Some(15),
+        }))
+        .await;
+        assert!(
+            partial_attrs
+                .contains(&KeyValue::new("gen_ai.usage.input_tokens", 15_i64))
+        );
+        assert!(
+            !partial_attrs
+                .iter()
+                .any(|kv| kv.key.as_str() == "gen_ai.usage.output_tokens")
+        );
+        assert!(
+            partial_attrs
+                .contains(&KeyValue::new("gen_ai.usage.total_tokens", 15_i64))
+        );
+
+        let completion_only_attrs =
+            run_case(Some(pingap_core::LlmTokenUsage {
+                prompt_tokens: None,
+                completion_tokens: Some(7),
+                total_tokens: None,
+            }))
+            .await;
+        assert!(
+            !completion_only_attrs
+                .iter()
+                .any(|kv| kv.key.as_str() == "gen_ai.usage.input_tokens")
+        );
+        assert!(
+            completion_only_attrs
+                .contains(&KeyValue::new("gen_ai.usage.output_tokens", 7_i64))
+        );
+        assert!(
+            !completion_only_attrs
+                .iter()
+                .any(|kv| kv.key.as_str() == "gen_ai.usage.total_tokens")
+        );
+
+        // 3. `u64::MAX` clamps cleanly to `i64::MAX`.
+        let clamped_attrs = run_case(Some(pingap_core::LlmTokenUsage {
+            prompt_tokens: Some(u64::MAX),
+            completion_tokens: Some(u64::MAX),
+            total_tokens: Some(u64::MAX),
+        }))
+        .await;
+        assert!(
+            clamped_attrs.contains(&KeyValue::new(
+                "gen_ai.usage.input_tokens",
+                i64::MAX
+            ))
+        );
+        assert!(
+            clamped_attrs.contains(&KeyValue::new(
+                "gen_ai.usage.output_tokens",
+                i64::MAX
+            ))
+        );
+        assert!(
+            clamped_attrs.contains(&KeyValue::new(
+                "gen_ai.usage.total_tokens",
+                i64::MAX
+            ))
+        );
+    }
 }

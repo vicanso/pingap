@@ -193,4 +193,173 @@ mod tests {
             ordered
         );
     }
+
+    #[test]
+    fn test_order_and_host_index_exact_vs_wildcard_predicates_and_ties() {
+        use pingap_location::{Location, LocationHostIndex};
+        use std::sync::Arc;
+
+        let make_loc = |host: Option<&str>,
+                        methods: Option<&[&str]>,
+                        headers: Option<&[&str]>,
+                        query: Option<&[&str]>,
+                        cookies: Option<&[&str]>| {
+            LocationConf {
+                upstream: Some("api".to_string()),
+                host: host.map(str::to_string),
+                path: Some("/v1".to_string()),
+                weight: Some(1000),
+                match_methods: methods
+                    .map(|v| v.iter().map(|s| (*s).to_string()).collect()),
+                match_headers: headers
+                    .map(|v| v.iter().map(|s| (*s).to_string()).collect()),
+                match_query: query
+                    .map(|v| v.iter().map(|s| (*s).to_string()).collect()),
+                match_cookies: cookies
+                    .map(|v| v.iter().map(|s| (*s).to_string()).collect()),
+                ..Default::default()
+            }
+        };
+
+        let locations = HashMap::from([
+            (
+                "wild_4".to_string(),
+                make_loc(
+                    Some("*.example.com"),
+                    Some(&["GET"]),
+                    Some(&["x-canary:1"]),
+                    Some(&["v:2"]),
+                    Some(&["role:admin"]),
+                ),
+            ),
+            (
+                "exact_3_first".to_string(),
+                make_loc(
+                    Some("api.example.com"),
+                    Some(&["GET", "HEAD"]),
+                    Some(&["x-canary:1"]),
+                    Some(&["v:2"]),
+                    None,
+                ),
+            ),
+            (
+                "wild_3_second".to_string(),
+                make_loc(
+                    Some("*.example.com"),
+                    Some(&["POST"]),
+                    None,
+                    Some(&["v:2"]),
+                    Some(&["role:user"]),
+                ),
+            ),
+            (
+                "exact_2".to_string(),
+                make_loc(
+                    Some("api.example.com"),
+                    Some(&["GET"]),
+                    None,
+                    None,
+                    Some(&["session"]),
+                ),
+            ),
+            (
+                "anyhost_2".to_string(),
+                make_loc(
+                    None,
+                    Some(&["OPTIONS"]),
+                    Some(&["x-cors:1"]),
+                    None,
+                    None,
+                ),
+            ),
+            (
+                "wild_1".to_string(),
+                make_loc(
+                    Some("*.example.com"),
+                    None,
+                    Some(&["x-env:staging"]),
+                    None,
+                    None,
+                ),
+            ),
+            (
+                "wild_0_first".to_string(),
+                make_loc(Some("*.example.com"), None, None, None, None),
+            ),
+            (
+                "exact_0_second".to_string(),
+                make_loc(Some("api.example.com"), None, None, None, None),
+            ),
+            (
+                "anyhost_0_third".to_string(),
+                make_loc(None, None, None, None, None),
+            ),
+        ]);
+
+        // Unsorted input declaration order; equal `(weight, predicate_count)` ties
+        // must preserve their declaration order across exact/wildcard/hostless hosts.
+        let ordered = order_location_names(
+            &[
+                "wild_0_first".to_string(),
+                "exact_0_second".to_string(),
+                "anyhost_0_third".to_string(),
+                "wild_1".to_string(),
+                "exact_2".to_string(),
+                "anyhost_2".to_string(),
+                "exact_3_first".to_string(),
+                "wild_3_second".to_string(),
+                "wild_4".to_string(),
+            ],
+            &locations,
+        );
+        assert_eq!(
+            vec![
+                "wild_4",
+                "exact_3_first",
+                "wild_3_second",
+                "exact_2",
+                "anyhost_2",
+                "wild_1",
+                "wild_0_first",
+                "exact_0_second",
+                "anyhost_0_third",
+            ],
+            ordered
+        );
+
+        let index = LocationHostIndex::build(&ordered, |name| {
+            locations
+                .get(name)
+                .map(|conf| Arc::new(Location::new(name, conf).unwrap()))
+        });
+        assert_eq!(
+            vec![
+                "wild_4",
+                "exact_3_first",
+                "wild_3_second",
+                "exact_2",
+                "anyhost_2",
+                "wild_1",
+                "wild_0_first",
+                "exact_0_second",
+                "anyhost_0_third",
+            ],
+            index.candidate_names("api.example.com")
+        );
+        assert_eq!(
+            vec![
+                "wild_4",
+                "wild_3_second",
+                "anyhost_2",
+                "wild_1",
+                "wild_0_first",
+                "anyhost_0_third",
+            ],
+            index.candidate_names("other.example.com")
+        );
+        assert_eq!(
+            vec!["anyhost_2", "anyhost_0_third"],
+            index.candidate_names("unrelated.test")
+        );
+    }
 }

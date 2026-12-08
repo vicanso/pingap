@@ -530,18 +530,42 @@ ip_list = ["127.0.0.1"]
                     .collect();
             mask_secrets(&table)[key].as_str().unwrap().to_string()
         };
-        // User and password, wherever the url is.
+        // User and password, wherever the url is, including udp:// health checks.
         let masked = url("health_check", "http://admin:pwd@a.test/ping?b=1");
         assert_eq!(false, masked.contains("pwd"), "{masked}");
         assert_eq!(true, masked.ends_with("@a.test/ping?b=1"), "{masked}");
+        let udp_masked = url(
+            "health_check",
+            "udp://udp_user:udp_pass@127.0.0.1:5353?send=PING&expect=PONG",
+        );
+        assert_eq!(false, udp_masked.contains("udp_pass"), "{udp_masked}");
+        assert_eq!(
+            true,
+            udp_masked.starts_with("udp://crc32:")
+                && udp_masked
+                    .ends_with("@127.0.0.1:5353?send=PING&expect=PONG"),
+            "{udp_masked}"
+        );
         assert_eq!(
             "http://a.test/ping?connection_timeout=3s",
             url("health_check", "http://a.test/ping?connection_timeout=3s")
         );
-        // The query of what is called a url.
+        // The query of what is called a url (including otlp_exporter).
         let masked = url("auth_url", "https://a.test/check?token=abcd");
         assert_eq!(false, masked.contains("abcd"), "{masked}");
         assert_eq!(true, masked.starts_with("https://a.test/check?crc32:"));
+        let otlp_masked = url(
+            "otlp_exporter",
+            "http://otel_user:otel_pass@otel.test:4317/v1/traces?token=otel_tok",
+        );
+        assert_eq!(false, otlp_masked.contains("otel_pass"), "{otlp_masked}");
+        assert_eq!(false, otlp_masked.contains("otel_tok"), "{otlp_masked}");
+        assert_eq!(
+            true,
+            otlp_masked.starts_with("http://crc32:")
+                && otlp_masked.contains("@otel.test:4317/v1/traces?crc32:"),
+            "{otlp_masked}"
+        );
         // A webhook has its key in the path or in the query.
         for value in [
             "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abcd",
@@ -736,5 +760,182 @@ value = "raw-secret-token"
         let quota_str = masked_quota.to_string();
         assert_eq!(true, quota_str.contains("X-Api-Key"), "{quota_str}");
         assert_eq!(false, quota_str.contains("nope"), "{quota_str}");
+    }
+
+    #[test]
+    fn test_mask_pingap_config_and_diff_v017_secrets() {
+        use std::io::Write;
+
+        let write_temp = |content: &str| {
+            let mut file = tempfile::NamedTempFile::new().unwrap();
+            file.write_all(content.as_bytes()).unwrap();
+            let reference = format!("$FILE:{}", file.path().to_string_lossy());
+            (file, reference)
+        };
+
+        let build_running = |secret: &str,
+                             cred_secret: &str,
+                             stream_log: &str,
+                             stream_ca: &str,
+                             sni_secret: &str| {
+            let (_cred_f, cred_ref) = write_temp(cred_secret);
+            let (_log_f, log_ref) = write_temp(stream_log);
+            let (_ca_f, ca_ref) = write_temp(stream_ca);
+            let (_sni_f, sni_ref) = write_temp(sni_secret);
+            crate::PingapTomlConfig::from_toml(&format!(
+                r#"
+[upstreams.dns]
+addrs = ["127.0.0.1:5353"]
+health_check = "udp://udp_user:{secret}@127.0.0.1:5353?send=PING&expect=PONG"
+sni = "{sni_ref}"
+
+[servers.web]
+addr = "0.0.0.0:8080"
+otlp_exporter = "http://otel_user:{secret}@otel.test:4317/v1/traces?token=q_{secret}&timeout=10s"
+
+[streams.dns_udp]
+addr = "0.0.0.0:5353"
+protocol = "udp"
+udp_responses = 1
+upstream = "dns"
+access_log = "{log_ref}"
+remark = "public-udp-remark"
+
+[streams.tls_gw]
+addr = "0.0.0.0:9443"
+upstream = "dns"
+global_certificates = true
+tls_client_ca = "{ca_ref}"
+tls_client_auth = "require"
+
+[plugins.pool]
+category = "credential_pool"
+credentials = ["sk-inline-{secret} 3", "{cred_ref} 2"]
+header = "Authorization"
+cooldown_status_codes = ["429", "503"]
+"#
+            ))
+            .unwrap()
+            .to_running_config(crate::MissingReference::Refuse)
+            .unwrap()
+        };
+
+        let before = build_running(
+            "old-secret-val",
+            "sk-file-old",
+            "/var/log/stream-secret-a.log {stream} {upstream} {result}",
+            "stream-ca-v1",
+            "internal-sni-old.test",
+        );
+        let after = build_running(
+            "new-secret-val",
+            "sk-file-new",
+            "/var/log/stream-secret-b.log {stream} {upstream} {result}",
+            "stream-ca-v2",
+            "internal-sni-new.test",
+        );
+
+        let masked = mask_pingap_config(&before);
+        let serialized = toml::to_string_pretty(&masked).unwrap();
+        for hidden in [
+            "old-secret-val",
+            "udp_user",
+            "otel_user",
+            "sk-file-old",
+            "stream-secret-a",
+            "stream-ca-v1",
+            "internal-sni-old.test",
+        ] {
+            assert_eq!(
+                false,
+                serialized.contains(hidden),
+                "{hidden}: {serialized}"
+            );
+        }
+        assert_eq!(
+            Some("public-udp-remark"),
+            masked.streams["dns_udp"].remark.as_deref()
+        );
+        assert_eq!(Some(1), masked.streams["dns_udp"].udp_responses);
+        assert_eq!(
+            true,
+            masked.streams["dns_udp"]
+                .access_log
+                .as_deref()
+                .is_some_and(|v| v.starts_with("crc32:"))
+        );
+        assert_eq!(
+            true,
+            masked.streams["tls_gw"]
+                .tls_client_ca
+                .as_deref()
+                .is_some_and(|v| v.starts_with("crc32:"))
+        );
+        assert_eq!(
+            true,
+            masked.upstreams["dns"]
+                .health_check
+                .as_deref()
+                .is_some_and(|v| {
+                    v.starts_with("udp://crc32:")
+                        && v.ends_with("@127.0.0.1:5353?send=PING&expect=PONG")
+                })
+        );
+        assert_eq!(
+            true,
+            masked.servers["web"]
+                .otlp_exporter
+                .as_deref()
+                .is_some_and(|v| {
+                    v.starts_with("http://crc32:")
+                        && v.contains("@otel.test:4317/v1/traces?crc32:")
+                })
+        );
+
+        // Identical config produces empty diff.
+        let (same_cats, same_detail) = before.diff(&before.clone());
+        assert_eq!(true, same_cats.is_empty());
+        assert_eq!(true, same_detail.is_empty());
+
+        let (mut categories, detail) = before.diff(&after);
+        categories.sort();
+        assert_eq!(vec!["plugin", "server", "stream", "upstream"], categories);
+        let diff_text = detail.join("\n");
+        for section in [
+            "[MODIFIED] plugin:pool",
+            "[MODIFIED] server:web",
+            "[MODIFIED] stream:dns_udp",
+            "[MODIFIED] stream:tls_gw",
+            "[MODIFIED] upstream:dns",
+        ] {
+            assert_eq!(
+                true,
+                diff_text.contains(section),
+                "{section}: {diff_text}"
+            );
+        }
+        assert_eq!(true, diff_text.contains("crc32:"), "{diff_text}");
+        for hidden in [
+            "old-secret-val",
+            "new-secret-val",
+            "udp_user",
+            "otel_user",
+            "sk-inline",
+            "sk-file-old",
+            "sk-file-new",
+            "stream-secret-a",
+            "stream-secret-b",
+            "stream-ca-v1",
+            "stream-ca-v2",
+            "internal-sni-old.test",
+            "internal-sni-new.test",
+        ] {
+            assert_eq!(
+                false,
+                diff_text.contains(hidden),
+                "{hidden} leaked in diff:\n{diff_text}"
+            );
+        }
+        assert_ne!(before.hash().unwrap(), after.hash().unwrap());
     }
 }

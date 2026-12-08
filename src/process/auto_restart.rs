@@ -2057,9 +2057,18 @@ fn reload_log_level(
 #[cfg(test)]
 mod tests {
     use super::{AcmeHere, LastSeen, merge_certificates, should_skip};
+    use crate::certificates::try_update_certificates_except;
+    use crate::locations::try_init_locations;
+    use crate::plugin;
+    use crate::process::cluster_quota::GLOBAL_CLUSTER_QUOTA_TEST_LOCK;
+    use crate::server_locations::try_init_server_locations;
+    use crate::streams::try_init_streams;
+    use crate::upstreams::try_update_upstreams;
     use pingap_config::CertificateConf;
     use pretty_assertions::assert_eq;
     use std::collections::{HashMap, HashSet};
+    use std::sync::Arc;
+    use std::time::Duration;
 
     /// The ACME service runs, and a server listens on port 80.
     const HERE: AcmeHere = AcmeHere {
@@ -2578,6 +2587,7 @@ locations = ["api"]
                 .store(false, std::sync::atomic::Ordering::Relaxed);
             pingap_core::set_trusted_proxies(&None);
             crate::process::set_shutdown_drain_delay(None);
+            try_update_certificates_except(&HashMap::new(), |_| false);
         }
     }
 
@@ -2605,6 +2615,9 @@ locations = ["api"]
         let _lock = APPLY_CONFIG_TEST_LOCK.lock().await;
         let _shutdown_lock =
             crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
+        let _cert_lock = crate::certificates::CERTIFICATE_PROVIDER_TEST_LOCK
+            .lock()
+            .await;
         let _reset = GlobalTestReset;
 
         let base = test_pingap_config(
@@ -2681,6 +2694,9 @@ trusted_proxies = ["10.0.0.0/8"]
         let _lock = APPLY_CONFIG_TEST_LOCK.lock().await;
         let _shutdown_lock =
             crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
+        let _cert_lock = crate::certificates::CERTIFICATE_PROVIDER_TEST_LOCK
+            .lock()
+            .await;
         let _reset = GlobalTestReset;
         super::set_acme_here(true, false);
 
@@ -2777,6 +2793,9 @@ log_level = "info"
         let _lock = APPLY_CONFIG_TEST_LOCK.lock().await;
         let _shutdown_lock =
             crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
+        let _cert_lock = crate::certificates::CERTIFICATE_PROVIDER_TEST_LOCK
+            .lock()
+            .await;
         let _reset = GlobalTestReset;
 
         let dir = tempfile::tempdir().unwrap();
@@ -2990,6 +3009,9 @@ min_send_rate = "4096B"
         let _lock = APPLY_CONFIG_TEST_LOCK.lock().await;
         let _shutdown_lock =
             crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
+        let _cert_lock = crate::certificates::CERTIFICATE_PROVIDER_TEST_LOCK
+            .lock()
+            .await;
         let _reset = GlobalTestReset;
 
         let pid = std::process::id();
@@ -3029,6 +3051,9 @@ min_send_rate = "4096B"
         let _lock = APPLY_CONFIG_TEST_LOCK.lock().await;
         let _shutdown_lock =
             crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
+        let _cert_lock = crate::certificates::CERTIFICATE_PROVIDER_TEST_LOCK
+            .lock()
+            .await;
         let _reset = GlobalTestReset;
         super::set_acme_here(true, false);
 
@@ -3196,6 +3221,9 @@ udp_responses = 1
         let _lock = APPLY_CONFIG_TEST_LOCK.lock().await;
         let _shutdown_lock =
             crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
+        let _cert_lock = crate::certificates::CERTIFICATE_PROVIDER_TEST_LOCK
+            .lock()
+            .await;
         let _reset = GlobalTestReset;
         crate::process::set_shutdown_drain_delay(None);
 
@@ -3320,6 +3348,9 @@ log_level = "info"
         let _lock = APPLY_CONFIG_TEST_LOCK.lock().await;
         let _shutdown_lock =
             crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
+        let _cert_lock = crate::certificates::CERTIFICATE_PROVIDER_TEST_LOCK
+            .lock()
+            .await;
         let _reset = GlobalTestReset;
         super::set_acme_here(true, false);
 
@@ -3419,6 +3450,9 @@ locations = ["api"]
         let _lock = APPLY_CONFIG_TEST_LOCK.lock().await;
         let _shutdown_lock =
             crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
+        let _cert_lock = crate::certificates::CERTIFICATE_PROVIDER_TEST_LOCK
+            .lock()
+            .await;
         let _reset = GlobalTestReset;
 
         let dir = tempfile::tempdir().unwrap();
@@ -3526,6 +3560,9 @@ tls_client_auth = "require"
         let _lock = APPLY_CONFIG_TEST_LOCK.lock().await;
         let _shutdown_lock =
             crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
+        let _cert_lock = crate::certificates::CERTIFICATE_PROVIDER_TEST_LOCK
+            .lock()
+            .await;
         let _reset = GlobalTestReset;
 
         let base = test_pingap_config(
@@ -3632,5 +3669,1232 @@ locations = ["api"]
             super::merge_hot_reload_streams(&mut hot_streams, &new_streams);
         assert_eq!(false, changed);
         assert_eq!(udp_stream, hot_streams["s"]);
+    }
+
+    struct AutoRestartMtlsCa {
+        ca_pem: String,
+        #[cfg(feature = "tls-rustls")]
+        ca_der: Vec<u8>,
+        ca_key_pem: String,
+        crl_ok_pem: String,
+        crl_revoked_pem: String,
+        #[cfg(feature = "openssl")]
+        client_cert_pem: String,
+        #[cfg(feature = "tls-rustls")]
+        client_cert_der: Vec<u8>,
+        #[cfg(feature = "openssl")]
+        client_key_pem: String,
+        #[cfg(feature = "tls-rustls")]
+        client_key_der: Vec<u8>,
+    }
+
+    fn build_auto_restart_mtls_ca(
+        ca_cn: &str,
+        client_serial: u64,
+    ) -> AutoRestartMtlsCa {
+        use pingap_certificate::rcgen;
+
+        let mut ca_params =
+            rcgen::CertificateParams::new(vec![ca_cn.to_string()]).unwrap();
+        ca_params.is_ca =
+            rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::DigitalSignature,
+            rcgen::KeyUsagePurpose::CrlSign,
+        ];
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let ca_pem = ca_cert.pem();
+        #[cfg(feature = "tls-rustls")]
+        let ca_der = ca_cert.der().to_vec();
+        let ca_key_pem = ca_key.serialize_pem();
+        let issuer = rcgen::Issuer::from_ca_cert_pem(&ca_pem, &ca_key).unwrap();
+
+        let mut client_params = rcgen::CertificateParams::new(vec![format!(
+            "client-{client_serial}"
+        )])
+        .unwrap();
+        client_params.serial_number =
+            Some(rcgen::SerialNumber::from(client_serial));
+        client_params.extended_key_usages =
+            vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+        let mut dn = rcgen::DistinguishedName::new();
+        dn.push(rcgen::DnType::CommonName, format!("client-{client_serial}"));
+        client_params.distinguished_name = dn;
+        let client_key = rcgen::KeyPair::generate().unwrap();
+        let client_cert =
+            client_params.signed_by(&client_key, &issuer).unwrap();
+
+        let t1 = rcgen::date_time_ymd(2025, 1, 1);
+        let t2 = rcgen::date_time_ymd(2035, 1, 1);
+        let crl_ok = rcgen::CertificateRevocationListParams {
+            this_update: t1,
+            next_update: t2,
+            crl_number: rcgen::SerialNumber::from(1u64),
+            issuing_distribution_point: None,
+            revoked_certs: vec![],
+            key_identifier_method: rcgen::KeyIdMethod::Sha256,
+        }
+        .signed_by(&issuer)
+        .unwrap();
+        let crl_revoked = rcgen::CertificateRevocationListParams {
+            this_update: t1,
+            next_update: t2,
+            crl_number: rcgen::SerialNumber::from(2u64),
+            issuing_distribution_point: None,
+            revoked_certs: vec![rcgen::RevokedCertParams {
+                serial_number: rcgen::SerialNumber::from(client_serial),
+                revocation_time: t1,
+                reason_code: Some(rcgen::RevocationReason::KeyCompromise),
+                invalidity_date: None,
+            }],
+            key_identifier_method: rcgen::KeyIdMethod::Sha256,
+        }
+        .signed_by(&issuer)
+        .unwrap();
+
+        AutoRestartMtlsCa {
+            ca_pem,
+            #[cfg(feature = "tls-rustls")]
+            ca_der,
+            ca_key_pem,
+            crl_ok_pem: crl_ok.pem().unwrap(),
+            crl_revoked_pem: crl_revoked.pem().unwrap(),
+            #[cfg(feature = "openssl")]
+            client_cert_pem: client_cert.pem(),
+            #[cfg(feature = "tls-rustls")]
+            client_cert_der: client_cert.der().to_vec(),
+            #[cfg(feature = "openssl")]
+            client_key_pem: client_key.serialize_pem(),
+            #[cfg(feature = "tls-rustls")]
+            client_key_der: client_key.serialize_der(),
+        }
+    }
+
+    fn sign_server_leaf(
+        ca_pem: &str,
+        ca_key_pem: &str,
+        domain: &str,
+        serial: u64,
+    ) -> (String, String) {
+        use pingap_certificate::rcgen;
+        let ca_key = rcgen::KeyPair::from_pem(ca_key_pem).unwrap();
+        let issuer = rcgen::Issuer::from_ca_cert_pem(ca_pem, &ca_key).unwrap();
+        let mut params =
+            rcgen::CertificateParams::new(vec![domain.to_string()]).unwrap();
+        params.serial_number = Some(rcgen::SerialNumber::from(serial));
+        params.extended_key_usages =
+            vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.signed_by(&key, &issuer).unwrap();
+        (cert.pem(), key.serialize_pem())
+    }
+
+    #[cfg(feature = "openssl")]
+    #[tokio::test]
+    async fn test_apply_config_per_sni_client_auth_and_dual_cert_rejection() {
+        use pingap_certificate::rcgen;
+
+        let _lock = APPLY_CONFIG_TEST_LOCK.lock().await;
+        let _shutdown_lock =
+            crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
+        let _cert_lock = crate::certificates::CERTIFICATE_PROVIDER_TEST_LOCK
+            .lock()
+            .await;
+        let _reset = GlobalTestReset;
+        try_update_certificates_except(&HashMap::new(), |_| false);
+
+        let dir = tempfile::tempdir().unwrap();
+        let ca_a = build_auto_restart_mtls_ca("CA A", 1);
+        let ca_b = build_auto_restart_mtls_ca("CA B", 2);
+        let ca_a_path = dir.path().join("ca_a.pem");
+        let ca_b_path = dir.path().join("ca_b.pem");
+        std::fs::write(&ca_a_path, &ca_a.ca_pem).unwrap();
+        std::fs::write(&ca_b_path, &ca_b.ca_pem).unwrap();
+
+        let (ec_pem, ec_key) = self_signed_pem("sni.example.com");
+        let rsa_key = rcgen::KeyPair::generate_rsa_for(
+            &rcgen::PKCS_RSA_SHA256,
+            rcgen::RsaKeySize::_2048,
+        )
+        .unwrap();
+        let rsa_cert =
+            rcgen::CertificateParams::new(vec!["sni.example.com".to_string()])
+                .unwrap()
+                .self_signed(&rsa_key)
+                .unwrap();
+        let rsa_pem = rsa_cert.pem();
+        let rsa_key_pem = rsa_key.serialize_pem();
+
+        let ec_pem_path = dir.path().join("ec.pem");
+        let ec_key_path = dir.path().join("ec.key");
+        let rsa_pem_path = dir.path().join("rsa.pem");
+        let rsa_key_path = dir.path().join("rsa.key");
+        std::fs::write(&ec_pem_path, &ec_pem).unwrap();
+        std::fs::write(&ec_key_path, &ec_key).unwrap();
+        std::fs::write(&rsa_pem_path, &rsa_pem).unwrap();
+        std::fs::write(&rsa_key_path, &rsa_key_pem).unwrap();
+
+        let initial = test_pingap_config(
+            r#"
+[upstreams.api]
+addrs = ["127.0.0.1:9000"]
+
+[locations.api]
+upstream = "api"
+path = "/api"
+
+[servers.web]
+addr = "127.0.0.1:18391"
+locations = ["api"]
+global_certificates = true
+"#,
+        );
+        let base = test_pingap_config(&format!(
+            r#"
+[upstreams.api]
+addrs = ["127.0.0.1:9000"]
+
+[locations.api]
+upstream = "api"
+path = "/api"
+
+[certificates.leaf_ec]
+domains = "sni.example.com"
+tls_cert = "{}"
+tls_key = "{}"
+
+[servers.web]
+addr = "127.0.0.1:18391"
+locations = ["api"]
+global_certificates = true
+"#,
+            ec_pem_path.display(),
+            ec_key_path.display()
+        ));
+
+        let cert_provider = crate::certificates::new_certificate_provider();
+        let manager = std::sync::Arc::new(
+            pingap_config::new_memory_config_manager("", None),
+        );
+        manager.set_current_config(initial);
+
+        // 1. Load plain certificate -> has_client_auth_overrides() == false.
+        let restart_requested =
+            super::apply_config_without_restart(manager.clone(), &base, false)
+                .await
+                .unwrap();
+        assert_eq!(false, restart_requested);
+        assert_eq!(false, cert_provider.has_client_auth_overrides());
+
+        // 2. Add per-SNI tls_client_ca/tls_client_auth = "require" -> flips true.
+        let mut with_sni_auth = base.clone();
+        if let Some(cert) = with_sni_auth.certificates.get_mut("leaf_ec") {
+            cert.tls_client_ca = Some(ca_a_path.to_string_lossy().into_owned());
+            cert.tls_client_auth = Some("require".to_string());
+        }
+        assert_eq!(
+            Vec::<String>::new(),
+            super::preview_left_for_restart(&base, &with_sni_auth)
+        );
+        let restart_requested = super::apply_config_without_restart(
+            manager.clone(),
+            &with_sni_auth,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(false, restart_requested);
+        assert_eq!(true, cert_provider.has_client_auth_overrides());
+
+        // 3. Dual-certificate conflicting per-SNI client auth overrides fail validation
+        //    before modifying live state.
+        let mut conflicting = with_sni_auth.clone();
+        conflicting.certificates.insert(
+            "leaf_rsa".to_string(),
+            CertificateConf {
+                domains: Some("sni.example.com".to_string()),
+                tls_cert: Some(rsa_pem_path.to_string_lossy().into_owned()),
+                tls_key: Some(rsa_key_path.to_string_lossy().into_owned()),
+                tls_client_ca: Some(ca_b_path.to_string_lossy().into_owned()),
+                tls_client_auth: Some("require".to_string()),
+                ..Default::default()
+            },
+        );
+        let err = super::apply_config_without_restart(
+            manager.clone(),
+            &conflicting,
+            false,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("sni.example.com") || err.contains("client_auth"),
+            "unexpected dual cert conflict error: {err}"
+        );
+        assert_eq!(true, cert_provider.has_client_auth_overrides());
+        assert_eq!(
+            false,
+            manager
+                .get_current_config()
+                .certificates
+                .contains_key("leaf_rsa")
+        );
+
+        // 4. Removing per-SNI client auth overrides flips flag back to false.
+        let restart_requested =
+            super::apply_config_without_restart(manager.clone(), &base, false)
+                .await
+                .unwrap();
+        assert_eq!(false, restart_requested);
+        assert_eq!(false, cert_provider.has_client_auth_overrides());
+    }
+
+    #[tokio::test]
+    async fn test_reload_changed_certificate_and_listener_tls_files() {
+        use pingap_config::Hashable;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        #[derive(Debug, PartialEq, Eq)]
+        enum ProbeOutcome {
+            NotReady,
+            Accepted,
+            Rejected,
+        }
+
+        async fn probe_mtls_with_roots(
+            addr: std::net::SocketAddr,
+            trusted_ca_ders: &[Vec<u8>],
+            client: &AutoRestartMtlsCa,
+            req: &'static [u8],
+            expected_prefix: &'static [u8],
+        ) -> ProbeOutcome {
+            #[cfg(feature = "openssl")]
+            {
+                use pingora::tls::pkey::PKey;
+                use pingora::tls::ssl::{
+                    SslConnector, SslMethod, SslVerifyMode,
+                };
+                use pingora::tls::x509::X509;
+                use std::io::{ErrorKind, Read, Write};
+
+                let _ = trusted_ca_ders;
+                let cert_pem = client.client_cert_pem.clone();
+                let key_pem = client.client_key_pem.clone();
+                tokio::task::spawn_blocking(move || {
+                    let tcp = match std::net::TcpStream::connect_timeout(
+                        &addr,
+                        Duration::from_secs(1),
+                    ) {
+                        Ok(s) => s,
+                        Err(err)
+                            if err.kind() == ErrorKind::ConnectionRefused =>
+                        {
+                            return ProbeOutcome::NotReady;
+                        },
+                        Err(_) => return ProbeOutcome::Rejected,
+                    };
+                    let _ = tcp.set_read_timeout(Some(Duration::from_secs(2)));
+                    let _ = tcp.set_write_timeout(Some(Duration::from_secs(2)));
+
+                    let mut builder =
+                        SslConnector::builder(SslMethod::tls()).unwrap();
+                    builder.set_verify(SslVerifyMode::NONE);
+                    let cert = X509::from_pem(cert_pem.as_bytes()).unwrap();
+                    let key =
+                        PKey::private_key_from_pem(key_pem.as_bytes()).unwrap();
+                    builder.set_certificate(&cert).unwrap();
+                    builder.set_private_key(&key).unwrap();
+                    let ssl = builder
+                        .build()
+                        .configure()
+                        .unwrap()
+                        .into_ssl("reload.example.com")
+                        .unwrap();
+                    let Ok(mut tls) = ssl.connect(tcp) else {
+                        return ProbeOutcome::Rejected;
+                    };
+                    if tls.write_all(req).is_err() || tls.flush().is_err() {
+                        return ProbeOutcome::Rejected;
+                    }
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 256];
+                    loop {
+                        match tls.read(&mut chunk) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                buf.extend_from_slice(&chunk[..n]);
+                                if buf.starts_with(expected_prefix) {
+                                    return ProbeOutcome::Accepted;
+                                }
+                            },
+                        }
+                    }
+                    ProbeOutcome::Rejected
+                })
+                .await
+                .unwrap()
+            }
+            #[cfg(feature = "tls-rustls")]
+            {
+                use pingora::tls::{
+                    CertificateDer, ClientConfig, PrivateKeyDer, RootCertStore,
+                    ServerName, TlsConnector,
+                };
+                use std::io::ErrorKind;
+
+                let tcp = match tokio::net::TcpStream::connect(addr).await {
+                    Ok(s) => s,
+                    Err(err) if err.kind() == ErrorKind::ConnectionRefused => {
+                        return ProbeOutcome::NotReady;
+                    },
+                    Err(_) => return ProbeOutcome::Rejected,
+                };
+                let mut roots = RootCertStore::empty();
+                for der in trusted_ca_ders {
+                    roots.add(CertificateDer::from(der.clone())).unwrap();
+                }
+                let client_certs =
+                    vec![CertificateDer::from(client.client_cert_der.clone())];
+                let client_key =
+                    PrivateKeyDer::try_from(client.client_key_der.clone())
+                        .unwrap();
+                let cfg = Arc::new(
+                    ClientConfig::builder()
+                        .with_root_certificates(roots)
+                        .with_client_auth_cert(client_certs, client_key)
+                        .unwrap(),
+                );
+                let connector = TlsConnector::from(cfg);
+                let server_name =
+                    ServerName::try_from("reload.example.com").unwrap();
+                let Ok(mut tls) = connector.connect(server_name, tcp).await
+                else {
+                    return ProbeOutcome::Rejected;
+                };
+                if tls.write_all(req).await.is_err()
+                    || tls.flush().await.is_err()
+                {
+                    return ProbeOutcome::Rejected;
+                }
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 256];
+                for _ in 0..8 {
+                    match tokio::time::timeout(
+                        Duration::from_secs(2),
+                        tls.read(&mut chunk),
+                    )
+                    .await
+                    {
+                        Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                        Ok(Ok(n)) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if buf.starts_with(expected_prefix) {
+                                return ProbeOutcome::Accepted;
+                            }
+                        },
+                    }
+                }
+                ProbeOutcome::Rejected
+            }
+        }
+
+        async fn wait_probe(
+            addr: std::net::SocketAddr,
+            trusted_ca_ders: &[Vec<u8>],
+            client: &AutoRestartMtlsCa,
+            req: &'static [u8],
+            expected_prefix: &'static [u8],
+        ) -> bool {
+            for _ in 0..100 {
+                match probe_mtls_with_roots(
+                    addr,
+                    trusted_ca_ders,
+                    client,
+                    req,
+                    expected_prefix,
+                )
+                .await
+                {
+                    ProbeOutcome::NotReady => {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    },
+                    ProbeOutcome::Accepted => return true,
+                    ProbeOutcome::Rejected => return false,
+                }
+            }
+            false
+        }
+
+        struct CleanupServices {
+            stop_http: tokio::sync::watch::Sender<bool>,
+            stop_stream: tokio::sync::watch::Sender<bool>,
+            http_up: tokio::task::JoinHandle<()>,
+            stream_up: tokio::task::JoinHandle<()>,
+        }
+        impl Drop for CleanupServices {
+            fn drop(&mut self) {
+                let _ = self.stop_http.send(true);
+                let _ = self.stop_stream.send(true);
+                self.http_up.abort();
+                self.stream_up.abort();
+            }
+        }
+
+        let _lock = APPLY_CONFIG_TEST_LOCK.lock().await;
+        let _shutdown_lock =
+            crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
+        let _cert_lock = crate::certificates::CERTIFICATE_PROVIDER_TEST_LOCK
+            .lock()
+            .await;
+        let _reset = GlobalTestReset;
+        pingap_certificate::install_default_crypto_provider();
+        try_update_certificates_except(&HashMap::new(), |_| false);
+
+        let dir = tempfile::tempdir().unwrap();
+        let ca1 = build_auto_restart_mtls_ca("Listener CA 1", 1001);
+        let ca2 = build_auto_restart_mtls_ca("Listener CA 2", 2001);
+        let (leaf1_pem, leaf1_key) = sign_server_leaf(
+            &ca1.ca_pem,
+            &ca1.ca_key_pem,
+            "reload.example.com",
+            3001,
+        );
+        let (leaf2_pem, leaf2_key) = sign_server_leaf(
+            &ca1.ca_pem,
+            &ca1.ca_key_pem,
+            "reload.example.com",
+            3002,
+        );
+        #[cfg(feature = "tls-rustls")]
+        let trusted_ca_ders = vec![ca1.ca_der.clone(), ca2.ca_der.clone()];
+        #[cfg(feature = "openssl")]
+        let trusted_ca_ders: Vec<Vec<u8>> = Vec::new();
+
+        let ca_path = dir.path().join("ca.pem");
+        let crl_path = dir.path().join("crl.pem");
+        let leaf_cert_path = dir.path().join("leaf.pem");
+        let leaf_key_path = dir.path().join("leaf.key");
+        std::fs::write(&ca_path, &ca1.ca_pem).unwrap();
+        std::fs::write(&crl_path, &ca1.crl_ok_pem).unwrap();
+        std::fs::write(&leaf_cert_path, &leaf1_pem).unwrap();
+        std::fs::write(&leaf_key_path, &leaf1_key).unwrap();
+
+        let http_up_listener =
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_up_addr = http_up_listener.local_addr().unwrap();
+        let http_up = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = http_up_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    while let Ok(n) = sock.read(&mut chunk).await {
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let stream_up_listener =
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stream_up_addr = stream_up_listener.local_addr().unwrap();
+        let stream_up = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = stream_up_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 64];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock.write_all(b"PONG\n").await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let web_probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let web_addr = web_probe.local_addr().unwrap();
+        let stream_probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream_addr = stream_probe.local_addr().unwrap();
+        drop((web_probe, stream_probe));
+
+        let suffix = nanoid::nanoid!(6);
+        let web_name = format!("web-rl-{suffix}");
+        let stream_name = format!("stream-rl-{suffix}");
+        let cfg = test_pingap_config(&format!(
+            r#"
+[upstreams.http_be]
+addrs = ["{http_up_addr}"]
+
+[upstreams.tcp_be]
+addrs = ["{stream_up_addr}"]
+
+[locations.root]
+upstream = "http_be"
+path = "/"
+
+[certificates.leaf]
+domains = "reload.example.com"
+tls_cert = "{}"
+tls_key = "{}"
+is_default = true
+
+[servers.{web_name}]
+addr = "{web_addr}"
+locations = ["root"]
+global_certificates = true
+tls_client_ca = "{}"
+tls_client_crl = "{}"
+tls_client_auth = "require"
+
+[streams.{stream_name}]
+addr = "{stream_addr}"
+upstream = "tcp_be"
+global_certificates = true
+tls_client_ca = "{}"
+tls_client_crl = "{}"
+tls_client_auth = "require"
+"#,
+            leaf_cert_path.display(),
+            leaf_key_path.display(),
+            ca_path.display(),
+            crl_path.display(),
+            ca_path.display(),
+            crl_path.display(),
+        ));
+
+        let leaf1_hash = cfg.certificates["leaf"].hash_key();
+        try_update_certificates_except(&cfg.certificates, |_| false);
+        let _ = try_update_upstreams(&cfg.upstreams, None).await;
+        let _ = try_init_locations(&cfg.locations);
+        let _ = try_init_server_locations(&cfg.servers, &cfg.locations);
+        let _ = try_init_streams(&cfg.streams);
+
+        let manager = std::sync::Arc::new(
+            pingap_config::new_memory_config_manager("", None),
+        );
+        manager.set_current_config(cfg.clone());
+
+        let pingora_conf =
+            Arc::new(pingora::server::configuration::ServerConf::default());
+        let sconf = pingap_proxy::parse_from_conf(cfg.clone())
+            .into_iter()
+            .find(|s| s.name == web_name)
+            .unwrap();
+        let mut http_services = pingap_proxy::Server::new(
+            &sconf,
+            pingap_proxy::AppContext {
+                logger: None,
+                config_manager: manager.clone(),
+                server_locations_provider:
+                    crate::server_locations::new_server_locations_provider(),
+                location_provider: crate::locations::new_location_provider(),
+                upstream_provider: crate::upstreams::new_upstream_provider(),
+                plugin_provider: plugin::new_plugin_provider(),
+                certificate_provider:
+                    crate::certificates::new_certificate_provider(),
+            },
+        )
+        .unwrap()
+        .run(pingora_conf.clone())
+        .unwrap();
+
+        let mut stream_svc = pingap_proxy::StreamServer::new(
+            stream_name.clone(),
+            cfg.streams[&stream_name].clone(),
+            pingap_proxy::StreamContext {
+                stream_provider: crate::streams::new_stream_provider(),
+                upstream_provider: crate::upstreams::new_upstream_provider(),
+                certificate_provider:
+                    crate::certificates::new_certificate_provider(),
+                server_conf: pingora_conf,
+                logger: None,
+            },
+        )
+        .unwrap()
+        .build_service()
+        .unwrap();
+
+        let (stop_http, stop_rx_http) = tokio::sync::watch::channel(false);
+        let (stop_stream, stop_rx_stream) = tokio::sync::watch::channel(false);
+        let _cleanup = CleanupServices {
+            stop_http,
+            stop_stream,
+            http_up,
+            stream_up,
+        };
+
+        let http_task = tokio::spawn(async move {
+            let (tx, _rx) = tokio::sync::watch::channel(false);
+            let notifier = pingora::services::ServiceReadyNotifier::new(tx);
+            #[cfg(unix)]
+            http_services
+                .lb
+                .start_service(None, stop_rx_http, 1, notifier)
+                .await;
+            #[cfg(not(unix))]
+            http_services
+                .lb
+                .start_service(stop_rx_http, 1, notifier)
+                .await;
+        });
+        let stream_task = tokio::spawn(async move {
+            let (tx, _rx) = tokio::sync::watch::channel(false);
+            let notifier = pingora::services::ServiceReadyNotifier::new(tx);
+            #[cfg(unix)]
+            stream_svc
+                .start_service(None, stop_rx_stream, 1, notifier)
+                .await;
+            #[cfg(not(unix))]
+            stream_svc.start_service(stop_rx_stream, 1, notifier).await;
+        });
+
+        let http_req =
+            b"GET / HTTP/1.1\r\nHost: reload.example.com\r\nConnection: close\r\n\r\n";
+        let stream_req = b"ping\n";
+
+        // 1. Initial CA 1 + empty CRL: client 1 accepted on both HTTP and stream, client 2 rejected.
+        assert_eq!(
+            true,
+            wait_probe(
+                web_addr,
+                &trusted_ca_ders,
+                &ca1,
+                http_req,
+                b"HTTP/1.1 200 OK"
+            )
+            .await
+        );
+        assert_eq!(
+            true,
+            wait_probe(
+                stream_addr,
+                &trusted_ca_ders,
+                &ca1,
+                stream_req,
+                b"PONG"
+            )
+            .await
+        );
+        assert_eq!(
+            false,
+            wait_probe(
+                web_addr,
+                &trusted_ca_ders,
+                &ca2,
+                http_req,
+                b"HTTP/1.1 200 OK"
+            )
+            .await
+        );
+        assert_eq!(
+            false,
+            wait_probe(
+                stream_addr,
+                &trusted_ca_ders,
+                &ca2,
+                stream_req,
+                b"PONG"
+            )
+            .await
+        );
+
+        // 2. Corrupt CRL PEM + corrupt server cert PEM on disk -> active verifiers & cert preserved.
+        std::fs::write(&crl_path, "-----BEGIN X509 CRL-----\nbad\n").unwrap();
+        std::fs::write(&leaf_cert_path, "-----BEGIN CERTIFICATE-----\nbad\n")
+            .unwrap();
+        super::reload_changed_certificate_files(&manager).await;
+        super::reload_changed_listener_tls_files(&manager).await;
+
+        let cert_provider = crate::certificates::new_certificate_provider();
+        assert_eq!(
+            Some(leaf1_hash.clone()),
+            cert_provider
+                .get("reload.example.com")
+                .map(|c| c.hash_key.clone())
+        );
+        assert_eq!(
+            true,
+            wait_probe(
+                web_addr,
+                &trusted_ca_ders,
+                &ca1,
+                http_req,
+                b"HTTP/1.1 200 OK"
+            )
+            .await
+        );
+        assert_eq!(
+            true,
+            wait_probe(
+                stream_addr,
+                &trusted_ca_ders,
+                &ca1,
+                stream_req,
+                b"PONG"
+            )
+            .await
+        );
+
+        // 3. Rotate CRL to revoke client 1 AND rotate leaf cert/key to leaf 2.
+        std::fs::write(&crl_path, &ca1.crl_revoked_pem).unwrap();
+        std::fs::write(&leaf_cert_path, &leaf2_pem).unwrap();
+        std::fs::write(&leaf_key_path, &leaf2_key).unwrap();
+        let leaf2_hash = cfg.certificates["leaf"].hash_key();
+        assert_ne!(leaf1_hash, leaf2_hash);
+
+        super::reload_changed_certificate_files(&manager).await;
+        super::reload_changed_listener_tls_files(&manager).await;
+
+        assert_eq!(
+            Some(leaf2_hash),
+            cert_provider
+                .get("reload.example.com")
+                .map(|c| c.hash_key.clone())
+        );
+        assert_eq!(
+            false,
+            wait_probe(
+                web_addr,
+                &trusted_ca_ders,
+                &ca1,
+                http_req,
+                b"HTTP/1.1 200 OK"
+            )
+            .await
+        );
+        assert_eq!(
+            false,
+            wait_probe(
+                stream_addr,
+                &trusted_ca_ders,
+                &ca1,
+                stream_req,
+                b"PONG"
+            )
+            .await
+        );
+
+        // 4. Rotate CA to CA 2 + empty CRL 2 -> client 2 accepted on both, client 1 stays rejected.
+        std::fs::write(&ca_path, &ca2.ca_pem).unwrap();
+        std::fs::write(&crl_path, &ca2.crl_ok_pem).unwrap();
+        super::reload_changed_listener_tls_files(&manager).await;
+
+        assert_eq!(
+            true,
+            wait_probe(
+                web_addr,
+                &trusted_ca_ders,
+                &ca2,
+                http_req,
+                b"HTTP/1.1 200 OK"
+            )
+            .await
+        );
+        assert_eq!(
+            true,
+            wait_probe(
+                stream_addr,
+                &trusted_ca_ders,
+                &ca2,
+                stream_req,
+                b"PONG"
+            )
+            .await
+        );
+        assert_eq!(
+            false,
+            wait_probe(
+                web_addr,
+                &trusted_ca_ders,
+                &ca1,
+                http_req,
+                b"HTTP/1.1 200 OK"
+            )
+            .await
+        );
+
+        drop(_cleanup);
+        let _ = tokio::time::timeout(Duration::from_secs(2), http_task).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), stream_task).await;
+    }
+
+    #[tokio::test]
+    async fn test_apply_config_v017_udp_streams_locations_upstreams_plugins_and_dry_run_isolation()
+     {
+        struct PluginCleanup;
+        impl Drop for PluginCleanup {
+            fn drop(&mut self) {
+                let empty_plugins = HashMap::new();
+                let _ = plugin::try_init_plugins(&empty_plugins);
+                plugin::remove_unconfigured_plugins(&empty_plugins);
+                let _ = try_init_streams(&HashMap::new());
+                let _ = try_init_locations(&HashMap::new());
+                let _ =
+                    try_init_server_locations(&HashMap::new(), &HashMap::new());
+            }
+        }
+
+        let _lock = APPLY_CONFIG_TEST_LOCK.lock().await;
+        let _shutdown_lock =
+            crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
+        let _cert_lock = crate::certificates::CERTIFICATE_PROVIDER_TEST_LOCK
+            .lock()
+            .await;
+        let _quota_lock = GLOBAL_CLUSTER_QUOTA_TEST_LOCK.lock().await;
+        let _reset = GlobalTestReset;
+        let _plugin_cleanup = PluginCleanup;
+
+        let empty = HashMap::new();
+        let _ = plugin::try_init_plugins(&empty);
+        plugin::remove_unconfigured_plugins(&empty);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let _ = pingap_core::global_cluster_quota_registry()
+            .drain_due("v017-pre-clean", 2_000);
+
+        let base = test_pingap_config(
+            r#"
+[upstreams.udp_a]
+addrs = ["127.0.0.1:9101"]
+health_check = "udp://127.0.0.1:9101?send=PING&expect=PONG"
+
+[upstreams.udp_b]
+addrs = ["127.0.0.1:9102"]
+health_check = "none"
+
+[upstreams.http_api]
+addrs = ["127.0.0.1:9103"]
+health_check = "none"
+backend_slow_threshold = "500ms"
+h2_ping_interval = "15s"
+
+[locations.api]
+upstream = "http_api"
+path = "/v1"
+match_methods = ["GET", "HEAD"]
+
+[streams.udp_svc]
+addr = "127.0.0.1:19510"
+protocol = "udp"
+upstream = "udp_a"
+udp_responses = 1
+
+[servers.web]
+addr = "127.0.0.1:18510"
+locations = ["api"]
+"#,
+        );
+        let _ = try_update_upstreams(&base.upstreams, None).await;
+        let _ = try_init_locations(&base.locations);
+        let _ = try_init_server_locations(&base.servers, &base.locations);
+        let _ = try_init_streams(&base.streams);
+
+        let manager = std::sync::Arc::new(
+            pingap_config::new_memory_config_manager("", None),
+        );
+        manager.set_current_config(base.clone());
+        let stream_provider = crate::streams::new_stream_provider();
+
+        // 1. Hot reload UDP stream (`udp_responses` + `upstream`): no restart needed.
+        let mut hot_udp = base.clone();
+        if let Some(udp_svc) = hot_udp.streams.get_mut("udp_svc") {
+            udp_svc.udp_responses = Some(3);
+            udp_svc.upstream = Some("udp_b".to_string());
+        }
+        assert_eq!(
+            Vec::<String>::new(),
+            super::preview_left_for_restart(&base, &hot_udp)
+        );
+        let restart_requested = super::apply_config_without_restart(
+            manager.clone(),
+            &hot_udp,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(false, restart_requested);
+        assert_eq!(
+            Vec::<String>::new(),
+            super::left_for_restart(
+                manager.get_current_config().as_ref(),
+                &hot_udp,
+            )
+        );
+        let live_udp = stream_provider.get("udp_svc").unwrap();
+        assert_eq!(true, live_udp.is_udp);
+        assert_eq!(Some(3), live_udp.udp_responses);
+        assert_eq!(Some("udp_b"), live_udp.default_upstream.as_deref());
+
+        // 2. `send_proxy_protocol = "v1"` on UDP stream fails validation before mutating runtime.
+        let mut invalid_pp = hot_udp.clone();
+        if let Some(udp_svc) = invalid_pp.streams.get_mut("udp_svc") {
+            udp_svc.send_proxy_protocol = Some("v1".to_string());
+        }
+        assert_eq!(
+            true,
+            super::apply_config_without_restart(
+                manager.clone(),
+                &invalid_pp,
+                false,
+            )
+            .await
+            .is_err()
+        );
+        let still_udp = stream_provider.get("udp_svc").unwrap();
+        assert_eq!(true, still_udp.is_udp);
+        assert_eq!(Some(3), still_udp.udp_responses);
+        assert_eq!(
+            None,
+            manager.get_current_config().streams["udp_svc"].send_proxy_protocol
+        );
+
+        // 3. Flipping `protocol = "tcp"` in restart mode requests restart without replacing UDP runtime.
+        let mut flip_tcp = hot_udp.clone();
+        if let Some(udp_svc) = flip_tcp.streams.get_mut("udp_svc") {
+            udp_svc.protocol = Some("tcp".to_string());
+            udp_svc.udp_responses = None;
+        }
+        let restart_requested = super::apply_config_without_restart(
+            manager.clone(),
+            &flip_tcp,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(true, restart_requested);
+        let left = super::left_for_restart(
+            manager.get_current_config().as_ref(),
+            &flip_tcp,
+        )
+        .join("\n");
+        assert_eq!(true, left.contains("protocol"), "{left}");
+        assert_eq!(
+            Some("udp"),
+            manager.get_current_config().streams["udp_svc"]
+                .protocol
+                .as_deref()
+        );
+        assert_eq!(true, stream_provider.get("udp_svc").unwrap().is_udp);
+
+        // 4. v0.17.0 locations (`match_methods`), upstreams (`backend_slow_threshold`,
+        //    `h2_ping_interval`, `health_check`), and plugins (`token_quota`,
+        //    `credential_pool`, `cache` `slice_size`/`bypass_range`, `limit` `cluster_sync`)
+        //    all hot-reload cleanly with empty `left_for_restart`.
+        let v017 = test_pingap_config(
+            r#"
+[upstreams.udp_a]
+addrs = ["127.0.0.1:9101"]
+health_check = "none"
+
+[upstreams.udp_b]
+addrs = ["127.0.0.1:9102"]
+health_check = "udp://127.0.0.1:9102?send=PING&expect=PONG"
+
+[upstreams.http_api]
+addrs = ["127.0.0.1:9103"]
+health_check = "none"
+backend_slow_threshold = "250ms"
+h2_ping_interval = "30s"
+
+[plugins.v17_tq]
+category = "token_quota"
+tag = "header"
+key = "x-tenant"
+max = 1000
+interval = "1m"
+cluster_sync = true
+sync_interval = "100ms"
+
+[plugins.v17_pool]
+category = "credential_pool"
+credentials = ["sk-1 3", "sk-2 1"]
+mode = "round_robin"
+target = "header"
+header = "Authorization"
+prefix = "Bearer "
+cooldown = "30s"
+cooldown_status_codes = ["429", "503"]
+
+[plugins.v17_cache_slice]
+category = "cache"
+bypass_range = false
+slice_size = "1MB"
+
+[plugins.v17_cache_bypass]
+category = "cache"
+bypass_range = true
+
+[plugins.v17_limit]
+category = "limit"
+tag = "ip"
+mode = "exact"
+max = 100
+interval = "1m"
+cluster_sync = true
+sync_interval = "100ms"
+
+[locations.api]
+upstream = "http_api"
+path = "/v1"
+match_methods = ["GET", "POST"]
+plugins = ["v17_tq", "v17_pool", "v17_cache_slice", "v17_cache_bypass", "v17_limit"]
+
+[streams.udp_svc]
+addr = "127.0.0.1:19510"
+protocol = "udp"
+upstream = "udp_b"
+udp_responses = 3
+
+[servers.web]
+addr = "127.0.0.1:18510"
+locations = ["api"]
+"#,
+        );
+        assert_eq!(
+            Vec::<String>::new(),
+            super::preview_left_for_restart(&hot_udp, &v017)
+        );
+        let restart_requested =
+            super::apply_config_without_restart(manager.clone(), &v017, false)
+                .await
+                .unwrap();
+        assert_eq!(false, restart_requested);
+        assert_eq!(
+            Vec::<String>::new(),
+            super::left_for_restart(
+                manager.get_current_config().as_ref(),
+                &v017,
+            )
+        );
+
+        // 5. Failing dry-run builds cluster-synced plugins inside `pingap_cache::dry_run`
+        //    and MUST NOT leak handles into `global_cluster_quota_registry()`.
+        let active_before =
+            pingap_core::global_cluster_quota_registry().active_buckets();
+        let failing_dry = test_pingap_config(
+            r#"
+[upstreams.udp_a]
+addrs = ["127.0.0.1:9101"]
+health_check = "none"
+
+[upstreams.udp_b]
+addrs = ["127.0.0.1:9102"]
+health_check = "udp://127.0.0.1:9102?send=PING&expect=PONG"
+
+[upstreams.http_api]
+addrs = ["127.0.0.1:9103"]
+health_check = "none"
+backend_slow_threshold = "250ms"
+h2_ping_interval = "30s"
+
+[plugins.v17_tq]
+category = "token_quota"
+tag = "header"
+key = "x-tenant"
+max = 1000
+interval = "1m"
+cluster_sync = true
+sync_interval = "100ms"
+
+[plugins.v17_limit]
+category = "limit"
+tag = "ip"
+mode = "exact"
+max = 100
+interval = "1m"
+cluster_sync = true
+sync_interval = "100ms"
+
+[plugins.dry_leak_limit]
+category = "limit"
+tag = "ip"
+mode = "exact"
+max = 50
+interval = "1m"
+cluster_sync = true
+sync_interval = "100ms"
+
+[plugins.dry_leak_tq]
+category = "token_quota"
+tag = "header"
+key = "x-api"
+max = 500
+interval = "1m"
+cluster_sync = true
+sync_interval = "100ms"
+
+[locations.api]
+upstream = "http_api"
+path = "/v1"
+match_methods = ["GET", "POST"]
+plugins = ["dry_leak_limit", "dry_leak_tq"]
+
+[streams.udp_svc]
+addr = "127.0.0.1:19510"
+protocol = "udp"
+upstream = "udp_b"
+udp_responses = 3
+
+[streams.bad_tls]
+addr = "127.0.0.1:19599"
+upstream = "http_api"
+global_certificates = true
+tls_client_ca = "/nonexistent/pingap-dry-run-missing-ca.pem"
+
+[servers.web]
+addr = "127.0.0.1:18510"
+locations = ["api"]
+"#,
+        );
+        assert_eq!(
+            true,
+            super::apply_config_without_restart(
+                manager.clone(),
+                &failing_dry,
+                false,
+            )
+            .await
+            .is_err()
+        );
+        let active_after =
+            pingap_core::global_cluster_quota_registry().active_buckets();
+        assert_eq!(active_before, active_after);
+    }
+
+    #[cfg(not(feature = "tracing"))]
+    #[test]
+    fn test_left_for_restart_ignores_otlp_exporter() {
+        let running = test_pingap_config(
+            r#"
+[upstreams.api]
+addrs = ["127.0.0.1:9000"]
+
+[locations.api]
+upstream = "api"
+path = "/"
+
+[servers.web]
+addr = "127.0.0.1:6118"
+locations = ["api"]
+"#,
+        );
+        let mut wanted = running.clone();
+        wanted.servers.get_mut("web").unwrap().otlp_exporter =
+            Some("http://127.0.0.1:4318".to_string());
+        assert_eq!(
+            Vec::<String>::new(),
+            super::left_for_restart(&running, &wanted)
+        );
     }
 }

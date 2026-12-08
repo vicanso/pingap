@@ -251,22 +251,58 @@ pub(crate) fn has_reference(value: &Value) -> bool {
     }
 }
 
+fn split_weighted_credential_ref(text: &str) -> (&str, Option<&str>) {
+    let trimmed = text.trim();
+    if is_reference(trimmed)
+        && let Some((head, tail)) =
+            trimmed.rsplit_once(|c: char| c.is_ascii_whitespace())
+    {
+        let head = head.trim_end();
+        let tail = tail.trim();
+        if !tail.is_empty()
+            && tail.bytes().all(|b| b.is_ascii_digit())
+            && is_reference(head)
+        {
+            return (head, Some(tail));
+        }
+    }
+    (text, None)
+}
+
+fn is_credential_pool_table(table: &toml::map::Map<String, Value>) -> bool {
+    table.get("category").and_then(Value::as_str) == Some("credential_pool")
+}
+
 /// Adds the path of every `$FILE:` reference in `value` to `paths`.
 fn collect_files(value: &Value, paths: &mut Vec<String>) {
+    collect_files_in(value, paths, false);
+}
+
+fn collect_files_in(value: &Value, paths: &mut Vec<String>, weighted: bool) {
     match value {
         Value::String(text) => {
-            if let Some(path) = text.strip_prefix(FILE_PREFIX) {
+            let (target, _) = if weighted {
+                split_weighted_credential_ref(text)
+            } else {
+                (text.as_str(), None)
+            };
+            if let Some(path) = target.strip_prefix(FILE_PREFIX) {
                 paths.push(path.to_string());
             }
         },
         Value::Array(items) => {
             for item in items {
-                collect_files(item, paths);
+                collect_files_in(item, paths, weighted);
             }
         },
         Value::Table(table) => {
-            for item in table.values() {
-                collect_files(item, paths);
+            let pool_table = is_credential_pool_table(table);
+            for (key, item) in table {
+                collect_files_in(
+                    item,
+                    paths,
+                    pool_table && key == "credentials",
+                );
             }
         },
         _ => {},
@@ -310,20 +346,32 @@ struct Resolver<'a> {
     resolved: &'a mut HashSet<String>,
     /// Where in the entry the walk is, for the error: `rules[1].secret`.
     path: String,
+    weighted_credentials: bool,
 }
 
 impl Resolver<'_> {
     fn walk(&mut self, value: &mut Value) -> Result<(), String> {
         match value {
             Value::String(text) => {
-                let Some(found) = lookup(text) else {
+                let (target, weight) = if self.weighted_credentials {
+                    split_weighted_credential_ref(text)
+                } else {
+                    (text.as_str(), None)
+                };
+                let Some(found) = lookup(target) else {
                     return Ok(());
                 };
                 let found = found.map_err(|message| self.located(&message))?;
                 match found {
                     Lookup::Found(content) => {
                         self.resolved.insert(content.clone());
-                        *text = content;
+                        if let Some(weight) = weight {
+                            let combined = format!("{content} {weight}");
+                            self.resolved.insert(combined.clone());
+                            *text = combined;
+                        } else {
+                            *text = content;
+                        }
                     },
                     Lookup::Missing(message) => {
                         if self.missing == MissingReference::Refuse {
@@ -342,12 +390,18 @@ impl Resolver<'_> {
             },
             Value::Table(table) => {
                 let len = self.path.len();
+                let pool_table = is_credential_pool_table(table);
                 for (key, item) in table.iter_mut() {
                     if len > 0 {
                         self.path.push('.');
                     }
                     self.path.push_str(key);
-                    self.walk(item)?;
+                    let prev = self.weighted_credentials;
+                    self.weighted_credentials =
+                        pool_table && key == "credentials";
+                    let res = self.walk(item);
+                    self.weighted_credentials = prev;
+                    res?;
                     self.path.truncate(len);
                 }
             },
@@ -379,6 +433,7 @@ pub(crate) fn resolve_entry(
         missing,
         resolved,
         path: String::new(),
+        weighted_credentials: false,
     }
     .walk(entry)
 }
@@ -985,24 +1040,44 @@ tls_key = "$FILE:/pingap/not/there.key"
         // which is how the admin shows it. Said of the reference, and
         // without what it stands for.
         let (_file, reference) = file_reference("private-10s");
-        let data = format!(
-            "[upstreams.api]\naddrs = [\"127.0.0.1:5001\"]\nread_timeout = \"{reference}\""
-        );
-        for missing in [MissingReference::Refuse, MissingReference::Keep] {
-            let message = error(&data, missing);
-            assert_eq!(
-                true,
-                message.starts_with("Invalid error upstream(api): "),
-                "{message}"
-            );
-            assert_eq!(
-                true,
-                message.ends_with(
-                    "(a $ENV: or $FILE: reference is only read where the value is text)"
+        for (prefix, data) in [
+            (
+                "Invalid error upstream(api): ",
+                format!(
+                    "[upstreams.api]\naddrs = [\"127.0.0.1:5001\"]\nread_timeout = \"{reference}\""
                 ),
-                "{message}"
-            );
-            assert_eq!(false, message.contains("private-10s"), "{message}");
+            ),
+            (
+                "Invalid error upstream(api): ",
+                format!(
+                    "[upstreams.api]\naddrs = [\"127.0.0.1:5001\"]\nbackend_slow_threshold = \"{reference}\""
+                ),
+            ),
+            (
+                "Invalid error upstream(api): ",
+                format!(
+                    "[upstreams.api]\naddrs = [\"127.0.0.1:5001\"]\nh2_ping_interval = \"{reference}\""
+                ),
+            ),
+            (
+                "Invalid error stream(dns): ",
+                format!(
+                    "[streams.dns]\naddr = \"127.0.0.1:5353\"\nprotocol = \"udp\"\nupstream = \"api\"\nudp_responses = \"{reference}\""
+                ),
+            ),
+        ] {
+            for missing in [MissingReference::Refuse, MissingReference::Keep] {
+                let message = error(&data, missing);
+                assert_eq!(true, message.starts_with(prefix), "{message}");
+                assert_eq!(
+                    true,
+                    message.ends_with(
+                        "(a $ENV: or $FILE: reference is only read where the value is text)"
+                    ),
+                    "{message}"
+                );
+                assert_eq!(false, message.contains("private-10s"), "{message}");
+            }
         }
 
         // A node that only stores the configuration keeps what it can not
@@ -1079,5 +1154,269 @@ tls_key = "$FILE:/pingap/not/there.key"
         )
         .unwrap();
         assert_eq!(Some("$ENV:PATH"), value["a"].as_str());
+    }
+
+    #[test]
+    fn test_weighted_credential_pool_references() {
+        let path_env = std::env::var("PATH").unwrap();
+        let (mut cred_file, cred_ref) = file_reference("sk-live-secret");
+
+        let toml_input = format!(
+            r#"
+[plugins.pool]
+category = "credential_pool"
+credentials = ["$ENV:PATH 3", "{cred_ref} 2"]
+"#
+        );
+        let document = PingapTomlConfig::from_toml(&toml_input).unwrap();
+        let hash_before = document.referenced_files_hash();
+        assert_ne!(0, hash_before);
+
+        let running = document
+            .to_running_config(MissingReference::Refuse)
+            .unwrap();
+        let expected_env_cred = format!("{path_env} 3");
+        assert_eq!(
+            Some(expected_env_cred.as_str()),
+            running.plugins["pool"]["credentials"][0].as_str()
+        );
+        assert_eq!(
+            Some("sk-live-secret 2"),
+            running.plugins["pool"]["credentials"][1].as_str()
+        );
+        assert_eq!(
+            HashSet::from([
+                path_env,
+                expected_env_cred,
+                "sk-live-secret".to_string(),
+                "sk-live-secret 2".to_string(),
+            ]),
+            running.referenced
+        );
+
+        // `to_pingap_config` keeps the raw `$ENV:` / `$FILE:` syntax untouched.
+        for replace_include in [true, false] {
+            let written = document.to_pingap_config(replace_include).unwrap();
+            assert_eq!(
+                Some("$ENV:PATH 3"),
+                written.plugins["pool"]["credentials"][0].as_str()
+            );
+            assert_eq!(
+                Some(format!("{cred_ref} 2").as_str()),
+                written.plugins["pool"]["credentials"][1].as_str()
+            );
+            assert_eq!(true, written.referenced.is_empty());
+        }
+
+        // Missing reference with weight: refused under Refuse, preserved under Keep.
+        let missing_doc = PingapTomlConfig::from_toml(&format!(
+            r#"
+[plugins.pool]
+category = "credential_pool"
+credentials = ["$ENV:PINGAP_NOT_SET_FOR_SURE 3", "{cred_ref} 2"]
+"#
+        ))
+        .unwrap();
+        let err = missing_doc
+            .to_running_config(MissingReference::Refuse)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            "Invalid error plugin(pool): credentials[0]: environment variable PINGAP_NOT_SET_FOR_SURE is not set",
+            err
+        );
+        let kept = missing_doc
+            .to_running_config(MissingReference::Keep)
+            .unwrap();
+        assert_eq!(
+            Some("$ENV:PINGAP_NOT_SET_FOR_SURE 3"),
+            kept.plugins["pool"]["credentials"][0].as_str()
+        );
+        assert_eq!(
+            Some("sk-live-secret 2"),
+            kept.plugins["pool"]["credentials"][1].as_str()
+        );
+        assert_eq!(
+            HashSet::from([
+                "sk-live-secret".to_string(),
+                "sk-live-secret 2".to_string(),
+            ]),
+            kept.referenced
+        );
+
+        // Changing the referenced credential file updates `referenced_files_hash()`.
+        cred_file.write_all(b"-rotated").unwrap();
+        cred_file.flush().unwrap();
+        let hash_after = document.referenced_files_hash();
+        assert_ne!(hash_before, hash_after);
+    }
+
+    #[test]
+    fn test_stream_references_keep_and_refuse() {
+        let missing_doc = PingapTomlConfig::from_toml(
+            r#"
+[upstreams.udp_up]
+addrs = ["127.0.0.1:5353"]
+send_proxy_protocol = "$ENV:PINGAP_NOT_SET_UP_PP"
+
+[streams.ref_stream]
+addr = "$ENV:PINGAP_NOT_SET_ADDR"
+protocol = "$ENV:PINGAP_NOT_SET_PROTO"
+send_proxy_protocol = "$ENV:PINGAP_NOT_SET_PP"
+upstream = "udp_up"
+
+[streams.concrete_udp]
+addr = "127.0.0.1:5353"
+protocol = "udp"
+upstream = "udp_up"
+"#,
+        )
+        .unwrap();
+
+        let kept = missing_doc
+            .to_running_config(MissingReference::Keep)
+            .unwrap();
+        assert_eq!("$ENV:PINGAP_NOT_SET_ADDR", kept.streams["ref_stream"].addr);
+        assert_eq!(
+            Some("$ENV:PINGAP_NOT_SET_PROTO".to_string()),
+            kept.streams["ref_stream"].protocol
+        );
+        assert_eq!(
+            Some("$ENV:PINGAP_NOT_SET_PP".to_string()),
+            kept.streams["ref_stream"].send_proxy_protocol
+        );
+        assert_eq!(
+            Some("$ENV:PINGAP_NOT_SET_UP_PP".to_string()),
+            kept.upstreams["udp_up"].send_proxy_protocol
+        );
+        // Must validate with kept `$ENV:` references on stream & upstream.
+        kept.validate().unwrap();
+
+        // Direct `StreamConf::validate` also allows `$ENV:` in `protocol` / `send_proxy_protocol`.
+        let stream_only = crate::StreamConf {
+            addr: "127.0.0.1:5359".to_string(),
+            protocol: Some("$ENV:PINGAP_NOT_SET_PROTO".to_string()),
+            send_proxy_protocol: Some("$ENV:PINGAP_NOT_SET_PP".to_string()),
+            upstream: Some("udp_up".to_string()),
+            ..Default::default()
+        };
+        crate::Validate::validate(&stream_only).unwrap();
+
+        // Under Refuse, missing references fail before validation.
+        assert_eq!(
+            true,
+            missing_doc
+                .to_running_config(MissingReference::Refuse)
+                .is_err()
+        );
+
+        // Resolving concrete `$FILE:` references on `[streams.*]` succeeds and validates.
+        let (_addr_file, addr_ref) = file_reference("127.0.0.1:5354");
+        let (_proto_file, proto_ref) = file_reference("udp");
+        let (_pp_file, pp_ref) = file_reference("v2");
+        let resolved_doc = PingapTomlConfig::from_toml(&format!(
+            r#"
+[upstreams.udp_up]
+addrs = ["127.0.0.1:5353"]
+send_proxy_protocol = "{pp_ref}"
+
+[streams.udp_gw]
+addr = "{addr_ref}"
+protocol = "{proto_ref}"
+send_proxy_protocol = "{pp_ref}"
+upstream = "udp_up"
+"#
+        ))
+        .unwrap();
+        let running = resolved_doc
+            .to_running_config(MissingReference::Refuse)
+            .unwrap();
+        running.validate().unwrap();
+        assert_eq!("127.0.0.1:5354", running.streams["udp_gw"].addr);
+        assert_eq!(true, running.streams["udp_gw"].is_udp());
+        assert_eq!(
+            Some("v2".to_string()),
+            running.streams["udp_gw"].send_proxy_protocol
+        );
+        assert_eq!(
+            HashSet::from([
+                "127.0.0.1:5354".to_string(),
+                "udp".to_string(),
+                "v2".to_string(),
+            ]),
+            running.referenced
+        );
+    }
+
+    #[test]
+    fn test_certificate_client_auth_file_references() {
+        // spellchecker:off
+        let ca_pem = "-----BEGIN CERTIFICATE-----\nMIIEljCCAv6gAwIBAgIQeYUdeFj3gpzhQes3aGaMZTANBgkqhkiG9w0BAQsFADCB\npTEeMBwGA1UEChMVbWtjZXJ0IGRldmVsb3BtZW50IENBMT0wOwYDVQQLDDR4aWVz\naHV6aG91QHhpZXNodXpob3VzLU1hY0Jvb2stQWlyLmxvY2FsICjosKLmoJHmtLIp\nMUQwQgYDVQQDDDtta2NlcnQgeGllc2h1emhvdUB4aWVzaHV6aG91cy1NYWNCb29r\nLUFpci5sb2NhbCAo6LCi5qCR5rSyKTAeFw0yMzA5MjQxMzA1MjdaFw0yNTEyMjQx\nMzA1MjdaMGgxJzAlBgNVBAoTHm1rY2VydCBkZXZlbG9wbWVudCBjZXJ0aWZpY2F0\nZTE9MDsGA1UECww0eGllc2h1emhvdUB4aWVzaHV6aG91cy1NYWNCb29rLUFpci5s\nb2NhbCAo6LCi5qCR5rSyKTCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEB\nALuJ8lYEj9uf4iE9hguASq7re87Np+zJc2x/eqr1cR/SgXRStBsjxqI7i3xwMRqX\nAuhAnM6ktlGuqidl7D9y6AN/UchqgX8AetslRJTpCcEDfL/q24zy0MqOS0FlYEgh\ns4PIjWsSNoglBDeaIdUpN9cM/64IkAAtHndNt2p2vPfjrPeixLjese096SKEnZM/\nxBdWF491hx06IyzjtWKqLm9OUmYZB9d/gDGnDsKpqClw8m95opKD4TBHAoE//WvI\nm1mZnjNTNR27vVbmnc57d2Lx2Ib2eqJG5zMsP2hPBoqS8CKEwMRFLHAcclNkI67U\nkcSEGaWgr15QGHJPN/FtjDsCAwEAAaN+MHwwDgYDVR0PAQH/BAQDAgWgMBMGA1Ud\nJQQMMAoGCCsGAQUFBwMBMB8GA1UdIwQYMBaAFJo0y9bYUM/OuenDjsJ1RyHJfL3n\nMDQGA1UdEQQtMCuCBm1lLmRldoIJbG9jYWxob3N0hwR/AAABhxAAAAAAAAAAAAAA\nAAAAAAABMA0GCSqGSIb3DQEBCwUAA4IBgQAlQbow3+4UyQx+E+J0RwmHBltU6i+K\nsoFfza6FWRfAbTyv+4KEWl2mx51IfHhJHYZvsZqPqGWxm5UvBecskegDExFMNFVm\nO5QixydQzHHY2krmBwmDZ6Ao88oW/qw4xmMUhzKAZbsqeQyE/uiUdyI4pfDcduLB\nrol31g9OFsgwZrZr0d1ZiezeYEhemnSlh9xRZW3veKx9axgFttzCMmWdpGTCvnav\nZVc3rB+KBMjdCwsS37zmrNm9syCjW1O5a1qphwuMpqSnDHBgKWNpbsgqyZM0oyOc\n9Bkja+BV5wFO+4zH5WtestcrNMeoQ83a5lI0m42u/bUEJ/T/5BQBSFidNuvS7Ylw\nIZpXa00xvlnm1BOHOfRI4Ehlfa5jmfcdnrGkQLGjiyygQtKcc7rOXGK+mSeyxwhs\nsIARwslSQd4q0dbYTPKvvUHxTYiCv78vQBAsE15T2GGS80pAFDBW9vOf3upANvOf\nEHjKf0Dweb4ppL4ddgeAKU5V0qn76K2fFaE=\n-----END CERTIFICATE-----";
+        let crl_pem = "-----BEGIN X509 CRL-----\nMIIBpzCBkAIBATAKBggqhkjOPQQDAjAZMRcwFQYDVQQDDA5waW5nYXAgdGVzdCBj\nYhcNMjYxMDA3MDk0MzQyWhcNMzYxMDA0MDk0MzQyWjAiMCACAQEXDTI2MTAwNzA5\nNDM0MlowDDAKBgNVHRUEAwoBBKAOMAwGA1UdFAQFAgMBAAEwCgYIKoZIzj0EAwID\nSAAwRQIgG2y7nW6kA6b1E2s6a3c5m5j8h3p9y2d4e6f8g0h2i4kCIQD1k3n5p7r9\nt1v3x5z7b9d1f3h5j7l9n1p3r5t7v9x1zQ==\n-----END X509 CRL-----";
+        // spellchecker:on
+
+        let (_ca_file, ca_ref) = file_reference(ca_pem);
+        let (mut crl_file, crl_ref) = file_reference(crl_pem);
+        let doc = PingapTomlConfig::from_toml(&format!(
+            r#"
+[certificates.site]
+domains = "mtls.example.com"
+tls_client_ca = "{ca_ref}"
+tls_client_crl = "{crl_ref}"
+tls_client_auth = "require"
+"#
+        ))
+        .unwrap();
+
+        let hash_before = doc.referenced_files_hash();
+        assert_ne!(0, hash_before);
+
+        let running = doc.to_running_config(MissingReference::Refuse).unwrap();
+        running.validate().unwrap();
+        assert_eq!(
+            Some(ca_pem),
+            running.certificates["site"].tls_client_ca.as_deref()
+        );
+        assert_eq!(
+            Some(crl_pem),
+            running.certificates["site"].tls_client_crl.as_deref()
+        );
+        assert_eq!(true, running.referenced.contains(ca_pem));
+        assert_eq!(true, running.referenced.contains(crl_pem));
+
+        let stored = doc.to_pingap_config(false).unwrap();
+        assert_eq!(
+            Some(ca_ref.as_str()),
+            stored.certificates["site"].tls_client_ca.as_deref()
+        );
+        assert_eq!(
+            Some(crl_ref.as_str()),
+            stored.certificates["site"].tls_client_crl.as_deref()
+        );
+
+        crl_file.write_all(b"\n# rotated").unwrap();
+        crl_file.flush().unwrap();
+        assert_ne!(hash_before, doc.referenced_files_hash());
+
+        let missing_doc = PingapTomlConfig::from_toml(
+            r#"
+[certificates.site]
+domains = "mtls.example.com"
+tls_client_ca = "$FILE:/pingap/not/there-ca.pem"
+tls_client_crl = "$FILE:/pingap/not/there-crl.pem"
+tls_client_auth = "require"
+"#,
+        )
+        .unwrap();
+        let kept = missing_doc
+            .to_running_config(MissingReference::Keep)
+            .unwrap();
+        kept.validate().unwrap();
+        assert_eq!(
+            true,
+            missing_doc
+                .to_running_config(MissingReference::Refuse)
+                .is_err()
+        );
     }
 }

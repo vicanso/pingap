@@ -1519,4 +1519,82 @@ mod tests {
                 .unwrap()
         );
     }
+
+    #[tokio::test]
+    async fn test_llm_token_log_fields_partial_and_in_string() {
+        let input = b"POST /v1/chat/completions HTTP/1.1\r\nHost: api.example.com\r\n\r\n";
+        let mock_io = tokio_test::io::Builder::new().read(input).build();
+        let mut session = Session::new_h1(Box::new(mock_io));
+        session.read_request().await.unwrap();
+
+        let text_parser = Parser::from(
+            "prompt={:llm_prompt_tokens} completion={:llm_completion_tokens} total={:llm_total_tokens}",
+        );
+        let json_value_parser = Parser::from(
+            r#"{"prompt":{:llm_prompt_tokens},"completion":{:llm_completion_tokens},"total":{:llm_total_tokens}}"#,
+        );
+        let json_in_string_parser = Parser::from(
+            r#"{"prompt":"{:llm_prompt_tokens}","completion":"{:llm_completion_tokens}","total":"{:llm_total_tokens}"}"#,
+        );
+
+        let empty_ctx = Ctx::default();
+        assert_eq!(
+            r#"{"prompt":"","completion":"","total":""}"#,
+            std::str::from_utf8(
+                &json_in_string_parser.format(&session, &empty_ctx)
+            )
+            .unwrap()
+        );
+
+        let mut partial_ctx = Ctx::default();
+        partial_ctx.features.get_or_insert_default().llm_usage =
+            Some(pingap_core::LlmTokenUsage {
+                prompt_tokens: Some(25),
+                completion_tokens: None,
+                total_tokens: Some(25),
+            });
+
+        assert_eq!(
+            "prompt=25 completion= total=25",
+            std::str::from_utf8(&text_parser.format(&session, &partial_ctx))
+                .unwrap()
+        );
+
+        let value_line = json_value_parser.format(&session, &partial_ctx);
+        assert_eq!(
+            r#"{"prompt":25,"completion":null,"total":25}"#,
+            std::str::from_utf8(&value_line).unwrap()
+        );
+        assert_eq!(
+            serde_json::json!({"prompt": 25, "completion": null, "total": 25}),
+            serde_json::from_slice::<serde_json::Value>(&value_line).unwrap()
+        );
+
+        let in_string_line =
+            json_in_string_parser.format(&session, &partial_ctx);
+        assert_eq!(
+            r#"{"prompt":"25","completion":"","total":"25"}"#,
+            std::str::from_utf8(&in_string_line).unwrap()
+        );
+        assert_eq!(
+            serde_json::json!({"prompt": "25", "completion": "", "total": "25"}),
+            serde_json::from_slice::<serde_json::Value>(&in_string_line)
+                .unwrap()
+        );
+
+        let mut populated_ctx = Ctx::default();
+        populated_ctx.features.get_or_insert_default().llm_usage =
+            Some(pingap_core::LlmTokenUsage {
+                prompt_tokens: Some(42),
+                completion_tokens: Some(123),
+                total_tokens: Some(165),
+            });
+        assert_eq!(
+            r#"{"prompt":"42","completion":"123","total":"165"}"#,
+            std::str::from_utf8(
+                &json_in_string_parser.format(&session, &populated_ctx)
+            )
+            .unwrap()
+        );
+    }
 }
