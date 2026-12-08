@@ -13,17 +13,17 @@
 // limitations under the License.
 
 use super::Error;
+use logforth_syslog::jiff::tz::TimeZone;
+use logforth_syslog::{
+    Facility, Framing, Sender, Severity, SyslogContext, TcpSender, UdpSender,
+    format_rfc3164, format_rfc5424,
+};
 use parking_lot::{Mutex, MutexGuard};
 use pingap_core::get_hostname;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::io::{self, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
-use std::str::FromStr;
-use std::time::{Duration, Instant};
-use syslog::{
-    Facility, Formatter3164, Formatter5424, LogFormat, LoggerBackend, Severity,
-};
+use std::io;
+use std::net::{TcpStream, ToSocketAddrs};
+use std::time::{Duration, Instant, SystemTime};
 use tracing_subscriber::fmt::writer::{BoxMakeWriter, MakeWriter};
 
 type Result<T, E = Error> = std::result::Result<T, E>;
@@ -36,27 +36,16 @@ const TCP_TIMEOUT: Duration = Duration::from_secs(1);
 /// be reached, before the next connection attempt.
 const RETRY_INTERVAL: Duration = Duration::from_secs(5);
 
-enum Formatter {
-    Rfc3164(Formatter3164),
-    Rfc5424(Formatter5424),
-}
-
-impl Formatter {
-    fn format(&self, buf: &mut Vec<u8>, message: &str) -> syslog::Result<()> {
-        match self {
-            Self::Rfc3164(f) => f.format(buf, Severity::LOG_INFO, message),
-            Self::Rfc5424(f) => {
-                f.format(buf, Severity::LOG_INFO, (0, BTreeMap::new(), message))
-            },
-        }
-    }
+enum Format {
+    Rfc3164,
+    Rfc5424,
 }
 
 /// A TCP syslog server, connected on the first message and again after a
 /// failure.
 struct TcpTransport {
     server: String,
-    stream: Option<TcpStream>,
+    sender: Option<TcpSender>,
     retry_at: Option<Instant>,
 }
 
@@ -81,13 +70,16 @@ impl TcpTransport {
     /// are dropped and a reconnect is tried every `RETRY_INTERVAL`. Failures go
     /// to stderr: this is a log writer, it has no log to report them to.
     fn send(&mut self, message: &[u8]) {
-        if self.stream.is_none() {
+        if self.sender.is_none() {
             if self.retry_at.is_some_and(|at| Instant::now() < at) {
                 return;
             }
-            match connect_tcp(&self.server) {
-                Ok(stream) => {
-                    self.stream = Some(stream);
+            let server = self.server.clone();
+            match TcpSender::connect_with(Framing::LineFeed, move || {
+                connect_tcp(&server)
+            }) {
+                Ok(sender) => {
+                    self.sender = Some(sender);
                     self.retry_at = None;
                 },
                 Err(e) => {
@@ -101,10 +93,10 @@ impl TcpTransport {
                 },
             }
         }
-        if let Some(stream) = &mut self.stream
-            && let Err(e) = stream.write_all(message)
+        if let Some(sender) = &mut self.sender
+            && let Err(e) = sender.send(message)
         {
-            self.stream = None;
+            self.sender = None;
             eprintln!(
                 "syslog server {} write fail, reconnecting: {e}",
                 self.server
@@ -115,23 +107,35 @@ impl TcpTransport {
 
 /// The socket at `path`, or the local daemon's usual one when there is no
 /// path.
-fn connect_unix(path: &str) -> syslog::Result<LoggerBackend> {
-    // The formatter is only needed to build the logger; messages are
-    // formatted by `SyslogSender`.
-    let formatter = Formatter3164::default();
-    let logger = if path.len() <= 1 {
-        syslog::unix(formatter)
+fn connect_unix(path: &str) -> io::Result<Sender> {
+    let mut sender = if path.len() > 1 {
+        Sender::unix(path)?
     } else {
-        syslog::unix_custom(formatter, path)
-    }?;
-    Ok(logger.backend)
+        connect_default_unix()?
+    };
+    sender.set_framing(Framing::Nul);
+    Ok(sender)
+}
+
+fn connect_default_unix() -> io::Result<Sender> {
+    for path in ["/dev/log", "/var/run/syslog", "/var/run/log"] {
+        match Sender::unix(path) {
+            Ok(sender) => return Ok(sender),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "unix socket paths not found",
+    ))
 }
 
 /// A unix socket of the local syslog daemon, connected again after a
 /// failure.
 struct UnixTransport {
     path: String,
-    backend: Option<LoggerBackend>,
+    sender: Option<Sender>,
     retry_at: Option<Instant>,
 }
 
@@ -143,25 +147,24 @@ impl UnixTransport {
     /// there is no daemon messages are dropped and a reconnect is tried
     /// every `RETRY_INTERVAL`. Failures go to stderr, as for TCP.
     fn send(&mut self, message: &[u8]) {
-        if let Some(backend) = &mut self.backend {
-            // One `write` per message: on a stream socket it also appends
-            // the NUL that ends the message.
-            if backend.write(message).is_ok() {
+        if let Some(sender) = &mut self.sender {
+            // One datagram per message, or NUL framing on a stream.
+            if sender.send(message).is_ok() {
                 return;
             }
-            self.backend = None;
+            self.sender = None;
         } else if self.retry_at.is_some_and(|at| Instant::now() < at) {
             return;
         }
         match connect_unix(&self.path) {
-            Ok(mut backend) => {
+            Ok(mut sender) => {
                 // The message that found the socket dead is sent again. If
                 // it fails on the new one as well it is the message - too
                 // long for a datagram - and not the socket, which is kept.
-                if let Err(e) = backend.write(message) {
+                if let Err(e) = sender.send(message) {
                     eprintln!("syslog message dropped: {e}");
                 }
-                self.backend = Some(backend);
+                self.sender = Some(sender);
                 self.retry_at = None;
             },
             Err(e) => {
@@ -183,16 +186,15 @@ impl UnixTransport {
 enum Transport {
     /// A unix socket of the local syslog daemon.
     Unix(UnixTransport),
-    Udp {
-        socket: UdpSocket,
-        server: SocketAddr,
-    },
+    Udp(UdpSender),
     Tcp(TcpTransport),
 }
 
 /// Sends each line it is given to syslog as one message, at severity info.
 pub(crate) struct SyslogSender {
-    formatter: Formatter,
+    format: Format,
+    context: SyslogContext,
+    tz: TimeZone,
     transport: Transport,
     buf: Vec<u8>,
 }
@@ -205,24 +207,33 @@ impl SyslogSender {
             return Ok(());
         }
         self.buf.clear();
-        self.formatter
-            .format(&mut self.buf, &String::from_utf8_lossy(line))
-            .map_err(io::Error::other)?;
+        match self.format {
+            Format::Rfc3164 => format_rfc3164(
+                &mut self.buf,
+                &self.context,
+                Severity::Informational,
+                SystemTime::now(),
+                &self.tz,
+                line,
+            ),
+            Format::Rfc5424 => format_rfc5424(
+                &mut self.buf,
+                &self.context,
+                Severity::Informational,
+                SystemTime::now(),
+                None,
+                &[],
+                line,
+            ),
+        }
+        .map_err(io::Error::other)?;
         match &mut self.transport {
             Transport::Unix(unix) => {
                 unix.send(&self.buf);
                 Ok(())
             },
-            Transport::Udp { socket, server } => {
-                socket.send_to(&self.buf, *server).map(|_| ())
-            },
+            Transport::Udp(udp) => udp.send(&self.buf),
             Transport::Tcp(tcp) => {
-                // Newline framing (RFC 6587), which every syslog server
-                // reads; a newline inside would end the message early.
-                for b in self.buf.iter_mut().filter(|b| **b == b'\n') {
-                    *b = b' ';
-                }
-                self.buf.push(b'\n');
                 tcp.send(&self.buf);
                 Ok(())
             },
@@ -263,10 +274,10 @@ fn new_transport(location: &str, protocol: Option<&str>) -> Result<Transport> {
         }
         // Connected now, so a socket that is not there fails at startup.
         let path = if location.len() <= 1 { "" } else { location };
-        let backend = connect_unix(path).map_err(|e| invalid(e.to_string()))?;
+        let sender = connect_unix(path).map_err(|e| invalid(e.to_string()))?;
         return Ok(Transport::Unix(UnixTransport {
             path: path.to_string(),
-            backend: Some(backend),
+            sender: Some(sender),
             retry_at: None,
         }));
     }
@@ -282,15 +293,10 @@ fn new_transport(location: &str, protocol: Option<&str>) -> Result<Transport> {
     };
     match protocol.unwrap_or_default() {
         "" | "udp" => {
-            let server = resolve()?;
-            let local = if server.is_ipv4() {
-                "0.0.0.0:0"
-            } else {
-                "[::]:0"
-            };
-            let socket = UdpSocket::bind(local)
+            let addr = resolve()?;
+            let udp = UdpSender::connect(addr)
                 .map_err(|e| invalid(format!("syslog udp socket: {e}")))?;
-            Ok(Transport::Udp { socket, server })
+            Ok(Transport::Udp(udp))
         },
         "tcp" => {
             // Resolved now, so a typo fails at startup; connected on the
@@ -299,7 +305,7 @@ fn new_transport(location: &str, protocol: Option<&str>) -> Result<Transport> {
             resolve()?;
             Ok(Transport::Tcp(TcpTransport {
                 server,
-                stream: None,
+                sender: None,
                 retry_at: None,
             }))
         },
@@ -307,6 +313,28 @@ fn new_transport(location: &str, protocol: Option<&str>) -> Result<Transport> {
             "syslog protocol {protocol} is invalid, expected udp or tcp"
         ))),
     }
+}
+
+fn parse_facility(facility: Option<&str>) -> Result<Facility> {
+    let facility = match facility {
+        None | Some("") => return Ok(Facility::default()),
+        Some(facility) => facility,
+    };
+    let name = if facility
+        .as_bytes()
+        .get(..4)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"LOG_"))
+    {
+        &facility[4..]
+    } else {
+        facility
+    };
+    if name.eq_ignore_ascii_case("clock_daemon") {
+        return Ok(Facility::Clock);
+    }
+    name.parse().map_err(|_| Error::Invalid {
+        message: format!("syslog facility {facility} is invalid"),
+    })
 }
 
 /// `syslog://[host[:port]][/socket][?format=3164|5424&process=pingap&facility=LOG_USER&protocol=udp|tcp]`.
@@ -321,28 +349,15 @@ pub(crate) fn new_syslog_sender(value: &str) -> Result<SyslogSender> {
         })?;
 
     let process = params.process.unwrap_or("pingap".to_string());
-    let facility = match params.facility.as_deref() {
-        None | Some("") => Facility::default(),
-        Some(facility) => {
-            Facility::from_str(facility).map_err(|_| Error::Invalid {
-                message: format!("syslog facility {facility} is invalid"),
-            })?
-        },
-    };
-    let hostname = Some(get_hostname().to_string());
-    let formatter = match params.format.as_deref() {
-        Some("5424") => Formatter::Rfc5424(Formatter5424 {
-            process,
-            facility,
-            hostname,
-            ..Default::default()
-        }),
-        None | Some("") | Some("3164") => Formatter::Rfc3164(Formatter3164 {
-            process,
-            facility,
-            hostname,
-            ..Default::default()
-        }),
+    let facility = parse_facility(params.facility.as_deref())?;
+    let context = SyslogContext::empty()
+        .with_facility(facility)
+        .with_hostname(get_hostname())
+        .with_app_name(process)
+        .with_proc_id(std::process::id().to_string());
+    let format = match params.format.as_deref() {
+        Some("5424") => Format::Rfc5424,
+        None | Some("") | Some("3164") => Format::Rfc3164,
         Some(format) => {
             return Err(Error::Invalid {
                 message: format!(
@@ -353,7 +368,9 @@ pub(crate) fn new_syslog_sender(value: &str) -> Result<SyslogSender> {
     };
     let location = location.strip_prefix("syslog://").unwrap_or(location);
     Ok(SyslogSender {
-        formatter,
+        format,
+        context,
+        tz: TimeZone::system(),
         transport: new_transport(location, params.protocol.as_deref())?,
         buf: Vec::with_capacity(256),
     })
@@ -411,6 +428,22 @@ mod tests {
             .expect_err("error")
             .to_string();
         assert_eq!("Invalid syslog facility LOG_NOPE is invalid", err);
+        let err = new_syslog_writer("syslog://?facility=LOG_")
+            .expect_err("error")
+            .to_string();
+        assert_eq!("Invalid syslog facility LOG_ is invalid", err);
+        for facility in [
+            "user",
+            "LOG_LOCAL0",
+            "local0",
+            "LOG_CLOCK_DAEMON",
+            "clock_daemon",
+        ] {
+            new_syslog_writer(&format!(
+                "syslog://127.0.0.1?facility={facility}"
+            ))
+            .unwrap();
+        }
         let err = new_syslog_writer("syslog://127.0.0.1?protocol=quic")
             .expect_err("error")
             .to_string();
@@ -459,6 +492,7 @@ mod tests {
         let message = std::str::from_utf8(&buf[..size]).unwrap();
         assert_eq!(true, message.starts_with("<14>1 "), "{message}");
         assert_eq!(true, message.contains(" access "), "{message}");
+        assert_eq!(true, message.contains(" - - GET / 200"), "{message}");
         assert_eq!(true, message.ends_with(" GET / 200"), "{message}");
     }
 
@@ -472,15 +506,42 @@ mod tests {
             "syslog://127.0.0.1:{port}?protocol=tcp"
         ))
         .unwrap();
-        sender.send(b"first\nline").unwrap();
+        sender.send(b"first\r\nline").unwrap();
         sender.send(b"second").unwrap();
         let (stream, _) = listener.accept().unwrap();
         let mut lines = BufReader::new(stream).lines();
         let first = lines.next().unwrap().unwrap();
         assert_eq!(true, first.starts_with("<14>"), "{first}");
-        assert_eq!(true, first.ends_with("]: first line"), "{first}");
+        assert_eq!(true, first.ends_with("]: first  line"), "{first}");
         let second = lines.next().unwrap().unwrap();
         assert_eq!(true, second.ends_with("]: second"), "{second}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_unix_stream_nul_framing() {
+        use std::io::Read;
+        use std::os::unix::net::UnixListener;
+
+        let path =
+            format!("/tmp/pingap-syslog-stream-{}.sock", std::process::id());
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        let mut sender =
+            new_syslog_sender(&format!("syslog://{path}")).unwrap();
+        sender.send(b"first").unwrap();
+        sender.send(b"second").unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        drop(sender);
+        let mut bytes = Vec::new();
+        stream.read_to_end(&mut bytes).unwrap();
+        std::fs::remove_file(&path).unwrap();
+
+        let mut frames = bytes.split(|&x| x == 0);
+        assert!(frames.next().unwrap().ends_with(b"first"));
+        assert!(frames.next().unwrap().ends_with(b"second"));
+        assert_eq!(frames.next(), Some(&b""[..]));
+        assert_eq!(frames.next(), None);
     }
 
     /// Regression: after the syslog daemon was restarted the socket was
@@ -520,7 +581,7 @@ mod tests {
         let super::Transport::Unix(unix) = &mut sender.transport else {
             panic!("not a unix transport");
         };
-        assert_eq!(true, unix.backend.is_none());
+        assert_eq!(true, unix.sender.is_none());
         unix.retry_at = None;
         sender.send(b"second").unwrap();
         assert_eq!(true, receive(&server).ends_with("second"));
@@ -548,7 +609,7 @@ mod tests {
         let super::Transport::Tcp(tcp) = &sender.transport else {
             panic!("tcp transport");
         };
-        assert_eq!(true, tcp.stream.is_none());
+        assert_eq!(true, tcp.sender.is_none());
         assert_eq!(true, tcp.retry_at.is_some());
     }
 }

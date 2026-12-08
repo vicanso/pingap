@@ -448,12 +448,12 @@ image = { version = "0.25.10", default-features = false, features = [
     "avif",
 ] }
 lodepng = "3.12.2"
+logforth-syslog = "0.1.1"
 mozjpeg = "0.10.13"
 pretty_assertions = "1.4.1"
 procfs = { version = "0.18.0", default-features = false }
 pyroscope = { version = "2.1.5", features = ["backend-pprof-rs"] }
 rgb = { version = "0.8.52", features = ["bytemuck"] }
-syslog = "7.0.0"
 tokio-test = "0.4.6"
 tor-geoip = { version = "0.48.0", default-features = false, features = [
     "embedded-db",

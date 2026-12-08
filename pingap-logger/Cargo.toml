@@ -33,7 +33,7 @@ tracing-subscriber = { workspace = true }
 zstd = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
-syslog = { workspace = true }
+logforth-syslog = { workspace = true }
 
 
 [dev-dependencies]
