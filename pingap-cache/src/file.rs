@@ -115,6 +115,12 @@ impl Drop for ColdReadGuard<'_> {
     }
 }
 
+#[cfg(test)]
+struct ColdReadGate {
+    entered_tx: watch::Sender<bool>,
+    release_rx: watch::Receiver<bool>,
+}
+
 /// A file-based cache implementation that combines disk storage with in-memory caching
 /// using TinyUfo for hot data.
 pub struct FileCache {
@@ -164,6 +170,8 @@ pub struct FileCache {
     cold_reads: Arc<Mutex<AHashMap<PathBuf, Arc<ColdReadSlot>>>>,
     #[cfg(test)]
     cold_disk_reads: AtomicU64,
+    #[cfg(test)]
+    cold_read_gate: Mutex<Option<ColdReadGate>>,
     /// When the file of an object was last marked as read, in seconds; by
     /// a hash of its key, see [`FileCache::touch`].
     touched: Box<[AtomicU64]>,
@@ -1228,6 +1236,8 @@ impl FileCache {
             cold_reads: Arc::new(Mutex::new(AHashMap::new())),
             #[cfg(test)]
             cold_disk_reads: AtomicU64::new(0),
+            #[cfg(test)]
+            cold_read_gate: Mutex::new(None),
             touched: (0..TOUCH_SLOTS).map(|_| AtomicU64::new(0)).collect(),
             pending_touches: Arc::new(Mutex::new(Vec::new())),
             touch_flushing: Arc::new(AtomicBool::new(false)),
@@ -1308,6 +1318,27 @@ impl FileCache {
         })
     }
 
+    #[cfg(test)]
+    fn install_cold_read_gate(
+        &self,
+    ) -> (watch::Receiver<bool>, watch::Sender<bool>) {
+        let (entered_tx, entered_rx) = watch::channel(false);
+        let (release_tx, release_rx) = watch::channel(false);
+        *self.cold_read_gate.lock() = Some(ColdReadGate {
+            entered_tx,
+            release_rx,
+        });
+        (entered_rx, release_tx)
+    }
+
+    #[cfg(test)]
+    fn cold_read_receiver_count(&self, file: &Path) -> usize {
+        self.cold_reads
+            .lock()
+            .get(file)
+            .map_or(0, |slot| slot.tx.receiver_count())
+    }
+
     async fn run_cold_read_leader(
         &self,
         key: &str,
@@ -1342,6 +1373,18 @@ impl FileCache {
 
         #[cfg(test)]
         self.cold_disk_reads.fetch_add(1, Ordering::Relaxed);
+
+        #[cfg(test)]
+        let gate = self.cold_read_gate.lock().take();
+        #[cfg(test)]
+        if let Some(mut gate) = gate {
+            let _ = gate.entered_tx.send(true);
+            while !*gate.release_rx.borrow_and_update() {
+                if gate.release_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        }
 
         let file_path = file.to_path_buf();
         let has_budget = self.has_budget();
@@ -3828,12 +3871,36 @@ mod tests {
             SystemTime::now() - Duration::from_secs(3 * 24 * 3600);
         set_atime(&file_path, three_days_ago);
 
+        async fn release_once_followers_subscribed(
+            cache: &FileCache,
+            file_path: &Path,
+            expected_followers: usize,
+            mut entered_rx: watch::Receiver<bool>,
+            release_tx: watch::Sender<bool>,
+        ) {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !*entered_rx.borrow_and_update() {
+                    entered_rx.changed().await.unwrap();
+                }
+                while cache.cold_read_receiver_count(file_path)
+                    < expected_followers
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("followers should subscribe to in-flight cold read");
+            let _ = release_tx.send(true);
+        }
+
         // Concurrent cold reads with `cache_max=0` (no hot-layer shortcut)
         // coalesce onto a single disk read while updating `touch`.
-        // On a current-thread executor `join!` polls every future up to its
-        // first `.await` before the leader resumes past `spawn_blocking`.
+        // `ColdReadGate` deterministically holds the leader's in-flight slot
+        // open until all 7 followers subscribe, avoiding reliance on
+        // `spawn_blocking` scheduling before followers reach `.await`.
         let reader = FileCache::new(&cfg_no_hot).unwrap();
-        let (r1, r2, r3, r4, r5, r6, r7, r8) = tokio::join!(
+        let (entered_rx, release_tx) = reader.install_cold_read_gate();
+        let (r1, r2, r3, r4, r5, r6, r7, r8, ()) = tokio::join!(
             reader.get(&k, b"ns"),
             reader.get(&k, b"ns"),
             reader.get(&k, b"ns"),
@@ -3842,6 +3909,9 @@ mod tests {
             reader.get(&k, b"ns"),
             reader.get(&k, b"ns"),
             reader.get(&k, b"ns"),
+            release_once_followers_subscribed(
+                &reader, &file_path, 7, entered_rx, release_tx,
+            ),
         );
         for res in [r1, r2, r3, r4, r5, r6, r7, r8] {
             assert_eq!(obj, res.unwrap().unwrap());
@@ -3862,9 +3932,11 @@ mod tests {
             "file access time was not updated after coalesced cold read"
         );
 
-        // Multi-task concurrent reads with hot layer enabled also succeed identically.
+        // Multi-task concurrent reads with hot layer enabled also coalesce and
+        // populate the hot layer for subsequent hits.
         let cfg_hot = format!("{}?cache_max=100", dir.path().to_str().unwrap());
         let hot_reader = Arc::new(FileCache::new(&cfg_hot).unwrap());
+        let (entered_rx, release_tx) = hot_reader.install_cold_read_gate();
         let barrier = Arc::new(tokio::sync::Barrier::new(16));
         let mut handles = Vec::with_capacity(16);
         for _ in 0..16 {
@@ -3876,9 +3948,19 @@ mod tests {
                 hot_reader.get(&k, b"ns").await
             }));
         }
+        release_once_followers_subscribed(
+            &hot_reader,
+            &file_path,
+            15,
+            entered_rx,
+            release_tx,
+        )
+        .await;
         for handle in handles {
             assert_eq!(obj, handle.await.unwrap().unwrap().unwrap());
         }
+        assert_eq!(1, hot_reader.cold_disk_reads.load(Ordering::Relaxed));
+        assert_eq!(Some(obj.clone()), hot_reader.get(&k, b"ns").await.unwrap());
         assert_eq!(1, hot_reader.cold_disk_reads.load(Ordering::Relaxed));
 
         // Leader cancellation wakes followers cleanly and lets them re-elect a leader.
