@@ -196,4 +196,72 @@ mod tests {
         assert_eq!(span_context.span_id(), got.span_id());
         assert!(got.is_sampled());
     }
+
+    #[test]
+    fn jaeger_extract_inject_edge_cases() {
+        let propagator = Propagator::new();
+        assert_eq!(vec![HEADER], propagator.fields().collect::<Vec<_>>());
+
+        // Invalid headers are ignored on extract.
+        for bad in [
+            "",
+            "abc:def:0",
+            "1:2:0:1:extra",
+            "000000000000004d00000000000000160:1:0:1",
+            "nothex:1:0:1",
+            "000000000000004d0000000000000016:1234567890abcdef0:0:1",
+            "000000000000004d0000000000000016:xyz:0:1",
+            "000000000000004d0000000000000016:1:0:999",
+            "000000000000004d0000000000000016:1:0:zz",
+        ] {
+            let mut m = Map::default();
+            m.set(HEADER, bad.to_string());
+            let cx = propagator.extract_with_context(&Context::new(), &m);
+            assert!(!cx.span().span_context().is_valid(), "{bad}");
+        }
+
+        // Percent-encoded colons, short span_id zero-padding, debug+sampled flags, and baggage state.
+        let mut encoded = Map::default();
+        encoded.set(
+            HEADER,
+            "000000000000004d0000000000000016%3A1a2b%3A0%3A3".to_string(),
+        );
+        encoded.set("uberctx-env", "prod".to_string());
+        let extracted =
+            propagator.extract_with_context(&Context::new(), &encoded);
+        let sc = extracted.span().span_context().clone();
+        assert!(sc.is_valid());
+        assert!(sc.is_sampled());
+        assert_eq!(SpanId::from_hex("0000000000001a2b").unwrap(), sc.span_id());
+        assert_eq!(Some("prod"), sc.trace_state().get("uberctx-env"));
+
+        // Debug+sampled roundtrip injects `:0:3`; unsampled injects `:0:0`; invalid context injects nothing.
+        let mut dbg_out = Map::default();
+        propagator.inject_context(&extracted, &mut dbg_out);
+        assert_eq!(
+            Some("000000000000004d0000000000000016:0000000000001a2b:0:3"),
+            dbg_out.get(HEADER)
+        );
+
+        let unsampled_sc = SpanContext::new(
+            TraceId::from_hex("000000000000004d0000000000000016").unwrap(),
+            SpanId::from_hex("0000000000001a2b").unwrap(),
+            TraceFlags::default(),
+            true,
+            TraceState::default(),
+        );
+        let mut unsampled_out = Map::default();
+        propagator.inject_context(
+            &Context::new().with_remote_span_context(unsampled_sc),
+            &mut unsampled_out,
+        );
+        assert_eq!(
+            Some("000000000000004d0000000000000016:0000000000001a2b:0:0"),
+            unsampled_out.get(HEADER)
+        );
+
+        let mut empty_out = Map::default();
+        propagator.inject_context(&Context::new(), &mut empty_out);
+        assert!(empty_out.get(HEADER).is_none());
+    }
 }

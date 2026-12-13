@@ -609,4 +609,73 @@ mod tests {
         assert_eq!(true, matches!(res, CandidateIndices::Borrowed(_)));
         assert_eq!(vec![0], res);
     }
+
+    #[test]
+    fn test_candidate_indices_iter_empty_trailing_dot_and_route_helpers() {
+        let map: HashMap<&str, Arc<Location>> = [
+            ("api", loc("api", Some("api.example.com"), Some("/"))),
+            ("wild", loc("wild", Some("*.sub.example.com"), Some("/"))),
+            ("top", loc("top", Some("*.example.com"), Some("/"))),
+        ]
+        .into_iter()
+        .collect();
+
+        // Empty ordered list builds an empty index returning empty candidates.
+        let empty = LocationHostIndex::build(&[], |n| map.get(n).cloned());
+        let empty_res = empty.candidate_indices("api.example.com");
+        assert_eq!(true, empty_res.is_empty());
+        assert_eq!(vec![] as Vec<usize>, empty_res);
+
+        // ServerLocationRoute::new leaves resolved locations empty, whereas
+        // ServerLocationRoute::build returns None for unresolved entries.
+        let ordered = vec![
+            "api".to_string(),
+            "missing".to_string(),
+            "wild".to_string(),
+            "top".to_string(),
+        ];
+        let route_new = ServerLocationRoute::new(
+            ordered.clone(),
+            LocationHostIndex::build(&ordered, |n| map.get(n).cloned()),
+        );
+        assert_eq!(true, route_new.location(0).is_none());
+
+        let route_built =
+            ServerLocationRoute::build(ordered, |n| map.get(n).cloned());
+        assert_eq!(true, route_built.location(0).is_some());
+        assert_eq!(true, route_built.location(1).is_none());
+        assert_eq!(true, route_built.location(99).is_none());
+
+        // Borrowed vs Inline equality, Deref, ExactSizeIterator, and >256-byte
+        // uppercase exact host fallback. `*.example.com` (index 3) also matches
+        // `api.example.com`, so index 0 and 3 are merged into Borrowed([0, 3]).
+        let exact = route_built.host_index.candidate_indices("API.example.com");
+        assert_eq!(exact, vec![0, 3]);
+        assert_eq!(&*exact, &[0usize, 3][..]);
+        let iter_borrowed = exact.into_iter();
+        assert_eq!(2, iter_borrowed.len());
+        assert_eq!((2, Some(2)), iter_borrowed.size_hint());
+        assert_eq!(vec![0, 3], iter_borrowed.collect::<Vec<_>>());
+
+        let long_host = format!("{}.example.com", "A".repeat(260));
+        let long_loc = loc("long", Some(&long_host), Some("/"));
+        let long_map: HashMap<&str, Arc<Location>> =
+            [("long", long_loc)].into_iter().collect();
+        let long_index = LocationHostIndex::build(&["long".to_string()], |n| {
+            long_map.get(n).cloned()
+        });
+        assert_eq!(
+            vec![0],
+            long_index.candidate_indices(&long_host.to_ascii_uppercase())
+        );
+
+        let multi = route_built
+            .host_index
+            .candidate_indices("leaf.sub.example.com");
+        assert_eq!(multi, &[2usize, 3][..]);
+        let iter_inline = multi.into_iter();
+        assert_eq!(2, iter_inline.len());
+        assert_eq!((2, Some(2)), iter_inline.size_hint());
+        assert_eq!(vec![2, 3], iter_inline.collect::<Vec<_>>());
+    }
 }

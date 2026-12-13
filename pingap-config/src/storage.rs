@@ -213,3 +213,126 @@ pub trait Storage: Send + Sync {
         Ok(None)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pretty_assertions::assert_eq;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    struct MinimalStorage {
+        data: Mutex<HashMap<String, String>>,
+    }
+
+    #[async_trait]
+    impl Storage for MinimalStorage {
+        async fn fetch(&self, key: &str) -> Result<String> {
+            Ok(self
+                .data
+                .lock()
+                .unwrap()
+                .get(key)
+                .cloned()
+                .unwrap_or_default())
+        }
+        async fn save(&self, key: &str, value: &str) -> Result<()> {
+            self.data
+                .lock()
+                .unwrap()
+                .insert(key.to_string(), value.to_string());
+            Ok(())
+        }
+        async fn delete(&self, key: &str) -> Result<()> {
+            self.data.lock().unwrap().remove(key);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_storage_lock_release_and_drop() {
+        StorageLock::noop().release().await;
+
+        let released = Arc::new(AtomicBool::new(false));
+        let released_flag = released.clone();
+        let keepalive = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        let lock = StorageLock::new(
+            Box::pin(async move {
+                released_flag.store(true, Ordering::SeqCst);
+            }),
+            keepalive.abort_handle(),
+        );
+        lock.release().await;
+        assert_eq!(true, released.load(Ordering::SeqCst));
+        let join_err = keepalive.await.unwrap_err();
+        assert_eq!(true, join_err.is_cancelled());
+
+        let keepalive_drop = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        let lock_drop =
+            StorageLock::new(Box::pin(async {}), keepalive_drop.abort_handle());
+        drop(lock_drop);
+        let join_err = keepalive_drop.await.unwrap_err();
+        assert_eq!(true, join_err.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn test_storage_trait_defaults() {
+        let storage = MinimalStorage {
+            data: Mutex::new(HashMap::new()),
+        };
+
+        assert_eq!(
+            StoredEntry {
+                value: None,
+                revision: None,
+            },
+            storage.fetch_entry("k").await.unwrap()
+        );
+        assert_eq!(
+            true,
+            storage.save_if_revision("k", "v", Some(0)).await.unwrap()
+        );
+        assert_eq!(
+            StoredEntry {
+                value: Some("v".to_string()),
+                revision: None,
+            },
+            storage.fetch_entry("k").await.unwrap()
+        );
+        assert_eq!(true, storage.list_keys("").await.unwrap().is_empty());
+        assert_eq!("k (removed)", storage.retire("k").await.unwrap().as_str());
+        assert_eq!(true, storage.fetch("k").await.unwrap().is_empty());
+        assert_eq!(true, storage.delete_if_revision("k", None).await.unwrap());
+        assert_eq!(true, storage.ensure_writable().is_ok());
+        assert_eq!(false, storage.support_observer());
+        assert_eq!(false, storage.support_history());
+        assert_eq!(true, storage.fetch_history("k").await.unwrap().is_none());
+        let observer = storage.observe().await.unwrap();
+        assert_eq!(true, observer.etcd_watch_stream.is_none());
+        assert_eq!(
+            true,
+            storage
+                .try_acquire_lock("k", Duration::from_secs(5))
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(false, storage.support_events());
+        assert_eq!(
+            true,
+            storage
+                .publish_event("chan", "payload", Duration::from_secs(5))
+                .await
+                .is_ok()
+        );
+        assert_eq!(
+            true,
+            storage.subscribe_events("chan").await.unwrap().is_none()
+        );
+    }
+}

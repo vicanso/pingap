@@ -953,4 +953,29 @@ mod tests {
             live.cache_memory_evictions
         );
     }
+
+    #[test]
+    fn test_average_percentile_empty_and_fallback_from_recording() {
+        assert_eq!(0, average(0, 0));
+        assert_eq!(0, average(5, 0));
+        assert_eq!(3, average(10, 3));
+        assert_eq!(0, percentile(&[], 95, 100));
+
+        let mut ctx = Ctx::default();
+        ctx.upstream.name = "primary-up".into();
+        ctx.upstream.fallback_from = Some("backup-src".into());
+        ctx.state.status = Some(pingora::http::StatusCode::OK);
+        // fallback_from is ignored unless proxying is true.
+        assert_eq!(true, Request::of(&ctx, None).fallback_from.is_none());
+
+        ctx.state.proxying = true;
+        ctx.upstream.status = Some(pingora::http::StatusCode::OK);
+        let req = Request::of(&ctx, None);
+        assert_eq!(Some("backup-src"), req.fallback_from.as_deref());
+
+        let before = traffic_snapshot().requests.iter().copied().sum::<u64>();
+        record_traffic(&ctx, None);
+        let after = traffic_snapshot().requests.iter().copied().sum::<u64>();
+        assert_eq!(true, after > before);
+    }
 }

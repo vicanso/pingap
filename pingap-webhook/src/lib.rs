@@ -2135,4 +2135,50 @@ mod tests {
         assert_eq!(1, post(vec![(400, ""), (200, "")], 2, 1).await);
         assert_eq!(1, post(vec![(404, "")], 2, 1).await);
     }
+
+    #[tokio::test]
+    async fn test_notification_trait_parse_errors_and_local_ips() {
+        let _ = local_ip_list();
+
+        assert_eq!(
+            true,
+            WebhookOptions::parse(Some("trace"), &[], None, None, None)
+                .is_err()
+        );
+        assert_eq!(
+            true,
+            WebhookOptions::parse(
+                None,
+                &["MissingColon".to_string()],
+                None,
+                None,
+                None,
+            )
+            .is_err()
+        );
+        assert_eq!(
+            true,
+            WebhookOptions::parse(None, &[], None, None, Some(100)).is_err()
+        );
+
+        let (url, mut rx) = spawn_endpoint().await;
+        let sender = WebhookNotificationSender::new(
+            url,
+            "normal".to_string(),
+            vec!["ops".to_string()],
+        )
+        .with_batch(Duration::ZERO, 1);
+        let notifier: &dyn Notification = &sender;
+        notifier
+            .notify(event(
+                "ops",
+                NotificationLevel::Warn,
+                "TraitDispatch",
+                "via Notification::notify",
+            ))
+            .await;
+        let body = next_body(&mut rx).await;
+        assert_eq!("TraitDispatch", field(&body, "title"));
+        assert_eq!("via Notification::notify", field(&body, "message"));
+    }
 }

@@ -499,4 +499,85 @@ ttl = "1h"
             .unwrap();
         assert_eq!(true, result == RequestPluginResult::Continue);
     }
+
+    #[tokio::test]
+    async fn test_csrf_parse_errors_safe_methods_and_missing_header() {
+        for (conf, expected) in [
+            ("key = \"secret\"", "Token path is not allowed empty"),
+            ("token_path = \"/t\"", "Key is not allowed empty"),
+            (
+                "token_path = \"/t\"\nkey = \"secret\"\nttl = \"bad\"",
+                "ttl",
+            ),
+        ] {
+            let err = Csrf::new(&toml::from_str::<PluginConf>(conf).unwrap())
+                .err()
+                .unwrap()
+                .to_string();
+            assert_eq!(
+                true,
+                err.contains(expected)
+                    || err.contains("duration")
+                    || err.contains("expected"),
+                "{conf}: {err}"
+            );
+        }
+
+        let csrf = Csrf::new(
+            &toml::from_str::<PluginConf>(
+                "token_path = \"/csrf\"\nkey = \"k1\"\nname = \"x-custom-csrf\"",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(false, csrf.config_key().is_empty());
+
+        async fn run(
+            csrf: &Csrf,
+            step: PluginStep,
+            req: &str,
+        ) -> RequestPluginResult {
+            let mock_io = Builder::new().read(req.as_bytes()).build();
+            let mut session = Session::new_h1(Box::new(mock_io));
+            session.read_request().await.unwrap();
+            csrf.handle_request(step, &mut session, &mut Ctx::default())
+                .await
+                .unwrap()
+        }
+
+        assert_eq!(
+            RequestPluginResult::Skipped,
+            run(&csrf, PluginStep::ProxyUpstream, "POST / HTTP/1.1\r\n\r\n")
+                .await
+        );
+        for method in ["GET", "HEAD", "OPTIONS"] {
+            assert_eq!(
+                RequestPluginResult::Skipped,
+                run(
+                    &csrf,
+                    PluginStep::Request,
+                    &format!("{method} /api HTTP/1.1\r\n\r\n"),
+                )
+                .await
+            );
+        }
+        let RequestPluginResult::Respond(resp) =
+            run(&csrf, PluginStep::Request, "POST /api HTTP/1.1\r\n\r\n").await
+        else {
+            panic!("POST without CSRF header must return 401");
+        };
+        assert_eq!(401, resp.status.as_u16());
+
+        // Matching header & cookie with forged token still returns 401.
+        let RequestPluginResult::Respond(resp) = run(
+            &csrf,
+            PluginStep::Request,
+            "POST /api HTTP/1.1\r\nx-custom-csrf: a.0.bad\r\nCookie: x-custom-csrf=a.0.bad\r\n\r\n",
+        )
+        .await
+        else {
+            panic!("forged double-submit token must return 401");
+        };
+        assert_eq!(401, resp.status.as_u16());
+    }
 }

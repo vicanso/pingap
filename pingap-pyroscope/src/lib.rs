@@ -154,7 +154,8 @@ fn start_pyroscope(
 #[cfg(test)]
 mod tests {
     use super::Error;
-    use super::start_pyroscope;
+    use super::{new_agent_service, start_pyroscope};
+    use std::net::TcpListener;
 
     #[test]
     fn test_a_url_that_does_not_parse_names_itself() {
@@ -172,5 +173,30 @@ mod tests {
                 Ok(_) => panic!("{url} started an agent"),
             }
         }
+    }
+
+    #[test]
+    fn test_new_agent_service_preserves_url() {
+        let service = new_agent_service("http://127.0.0.1:4040?app=pingap");
+        assert_eq!("http://127.0.0.1:4040?app=pingap", service.url);
+    }
+
+    #[test]
+    fn test_start_pyroscope_with_query_params_and_tags() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!(
+            "http://{addr}?app=pingap-test&user=alice&password=secret&sample_rate=50&tag:env=prod&tag:path=$PATH&tag:unset=$PINGAP_TEST_UNSET_VAR_XYZ&unknown=ignored"
+        );
+        let agent = start_pyroscope(&url).unwrap();
+        let stopped = agent.stop().unwrap();
+        stopped.shutdown();
+
+        let bad_rate_url =
+            format!("http://{addr}?app=pingap-bad-rate&sample_rate=abc");
+        let agent = start_pyroscope(&bad_rate_url).unwrap();
+        let stopped = agent.stop().unwrap();
+        stopped.shutdown();
+        drop(listener);
     }
 }

@@ -686,4 +686,40 @@ idle_time_out = "1m"
             assert_eq!(true, keys.iter().any(|k| k == expected));
         }
     }
+
+    #[test]
+    fn test_unknown_keys_across_all_categories() {
+        // spellchecker:off
+        let config = PingapTomlConfig::from_toml(
+            r#"
+[basic]
+nam = "typo"
+
+[servers.s1]
+adrs = "0.0.0.0:80"
+
+[locations.l1]
+upstrem = "u1"
+
+[upstreams.u1]
+addr = ["127.0.0.1:80"]
+
+[certificates.c1]
+domians = "a.com"
+
+[storages.st1]
+val = "x"
+"#,
+        )
+        .unwrap();
+        // spellchecker:on
+        let warnings = config.unknown_keys();
+        assert_eq!(6, warnings.len(), "{warnings:?}");
+        assert!(warnings.iter().any(|w| w.contains("basic:")));
+        assert!(warnings.iter().any(|w| w.contains("server(s1):")));
+        assert!(warnings.iter().any(|w| w.contains("location(l1):")));
+        assert!(warnings.iter().any(|w| w.contains("upstream(u1):")));
+        assert!(warnings.iter().any(|w| w.contains("certificate(c1):")));
+        assert!(warnings.iter().any(|w| w.contains("storage(st1):")));
+    }
 }

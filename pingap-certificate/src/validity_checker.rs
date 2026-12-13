@@ -235,4 +235,68 @@ mod tests {
             *messages.lock().unwrap()
         );
     }
+
+    #[tokio::test]
+    async fn test_validity_check_interval_future_cert_and_service() {
+        // Non-multiple interval returns false and sends no notification.
+        assert_eq!(
+            false,
+            do_validity_check(
+                1,
+                Arc::new(Store(DynamicCertificates::new())),
+                None
+            )
+            .await
+            .unwrap()
+        );
+
+        let messages = Arc::new(Mutex::new(vec![]));
+        let sender: NotificationSender = Box::new(Recorder(messages.clone()));
+        let svc = new_certificate_validity_service(
+            Arc::new(Store(DynamicCertificates::new())),
+            Some(Arc::new(sender)),
+        );
+        assert_eq!(true, svc.execute(1).await.unwrap());
+        assert_eq!(true, messages.lock().unwrap().is_empty());
+
+        // Not-yet-valid certificate (`not_before` in the future) also triggers warning.
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params =
+            rcgen::CertificateParams::new(vec!["future.test".to_string()])
+                .unwrap();
+        let now = std::time::SystemTime::now();
+        let day = std::time::Duration::from_secs(24 * 3600);
+        params.not_before = (now + 5 * day).into();
+        params.not_after = (now + 90 * day).into();
+        let cert = params.self_signed(&key).unwrap();
+        let configs = HashMap::from([(
+            "not_yet".to_string(),
+            CertificateConf {
+                domains: Some("future.test, future-alt.test".to_string()),
+                tls_cert: Some(cert.pem()),
+                tls_key: Some(key.serialize_pem()),
+                buffer_days: Some(0),
+                ..Default::default()
+            },
+        )]);
+        let (certificates, errors, _) =
+            update_certificates(&configs, &DynamicCertificates::default());
+        assert_eq!(true, errors.is_empty(), "{errors:?}");
+        // Both domains map to the same hash_key, yet only one name is reported.
+        assert_eq!(true, certificates.len() >= 2);
+        assert_eq!(
+            true,
+            do_validity_check(
+                0,
+                Arc::new(Store(certificates)),
+                Some(Arc::new(Box::new(Recorder(messages.clone()))))
+            )
+            .await
+            .unwrap()
+        );
+        assert_eq!(
+            vec!["certificate not_yet will be expired".to_string()],
+            *messages.lock().unwrap()
+        );
+    }
 }

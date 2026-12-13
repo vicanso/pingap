@@ -482,4 +482,39 @@ mod tests {
             );
         }
     }
+
+    #[tokio::test]
+    async fn test_health_wrong_step_and_non_matching_path() {
+        use tokio_test::io::Builder;
+
+        let plugin = Health::new(
+            &toml::from_str::<PluginConf>("path = \"/healthz\"").unwrap(),
+        )
+        .unwrap();
+        assert!(!plugin.config_key().is_empty());
+
+        let mock_io =
+            Builder::new().read(b"GET /other HTTP/1.1\r\n\r\n").build();
+        let mut session = Session::new_h1(Box::new(mock_io));
+        session.read_request().await.unwrap();
+        let mut ctx = Ctx::default();
+        assert!(
+            plugin
+                .handle_request(
+                    PluginStep::ProxyUpstream,
+                    &mut session,
+                    &mut ctx
+                )
+                .await
+                .unwrap()
+                == RequestPluginResult::Skipped
+        );
+        assert!(
+            plugin
+                .handle_request(PluginStep::Request, &mut session, &mut ctx)
+                .await
+                .unwrap()
+                == RequestPluginResult::Skipped
+        );
+    }
 }

@@ -300,6 +300,136 @@ mod tests {
     #[test]
     fn test_webhook_dns_rejects_invalid_url() {
         assert_eq!(true, WebhookDnsTask::new("ftp://example.com").is_err());
+        assert_eq!(true, WebhookDnsTask::new("file:///tmp/hook").is_err());
+        assert_eq!(true, WebhookDnsTask::new("http://").is_err());
         assert_eq!(true, WebhookDnsTask::new("not-a-url").is_err());
+        assert_eq!(
+            true,
+            WebhookDnsTask::new(
+                "https://example.com/hook?timeout=notaduration"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn test_webhook_dns_query_param_edge_cases() {
+        let task = WebhookDnsTask::new(
+            "https://example.com/hook?token=&header=%20%20&timeout=%20&foo=bar",
+        )
+        .unwrap();
+        assert_eq!("https://example.com/hook?foo=bar", task.endpoint);
+        assert_eq!(None, task.auth_header);
+
+        let task = WebhookDnsTask::new(
+            "https://example.com/hook?token=abc&header=%20%20",
+        )
+        .unwrap();
+        assert_eq!("https://example.com/hook", task.endpoint);
+        assert_eq!(
+            Some(("Authorization".to_string(), "Bearer abc".to_string())),
+            task.auth_header
+        );
+    }
+
+    #[tokio::test]
+    async fn test_webhook_dns_non_psl_fallback_and_partial_cleanup_failure() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let captured_srv = captured.clone();
+        let cleanup_calls = Arc::new(AtomicUsize::new(0));
+        let cleanup_calls_srv = cleanup_calls.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let captured = captured_srv.clone();
+                let cleanup_calls = cleanup_calls_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::with_capacity(4096);
+                    let mut tmp = [0u8; 2048];
+                    let header_end = loop {
+                        let n = stream.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) =
+                            buf.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            break pos;
+                        }
+                    };
+                    let head =
+                        String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let content_length = head
+                        .split("\r\n")
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    let body_start = header_end + 4;
+                    while buf.len() < body_start + content_length {
+                        let n = stream.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let body = String::from_utf8_lossy(
+                        &buf[body_start
+                            ..buf.len().min(body_start + content_length)],
+                    )
+                    .to_string();
+                    let parsed: serde_json::Value =
+                        serde_json::from_str(&body).unwrap_or_default();
+                    let status = if parsed["action"] == "cleanup"
+                        && cleanup_calls.fetch_add(1, Ordering::SeqCst) == 0
+                    {
+                        "500 Internal Server Error"
+                    } else {
+                        "200 OK"
+                    };
+                    captured.lock().await.push(parsed);
+                    let reply = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                    );
+                    let _ = stream.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+
+        let mut task =
+            WebhookDnsTask::new(&format!("http://{addr}/acme")).unwrap();
+        task.client = reqwest::Client::builder().no_proxy().build().unwrap();
+        task.add_txt_record("_acme-challenge.internal.local.", "v1")
+            .await
+            .unwrap();
+        task.add_txt_record("_acme-challenge.b.example.com", "v2")
+            .await
+            .unwrap();
+
+        let err = task.done().await.unwrap_err().to_string();
+        assert!(err.contains("webhook cleanup failed with 500"), "{err}");
+        // Both records still attempted cleanup despite the first failure.
+        assert_eq!(2, cleanup_calls.load(Ordering::SeqCst));
+        // Second done() is a no-op because records were taken.
+        task.done().await.unwrap();
+        assert_eq!(2, cleanup_calls.load(Ordering::SeqCst));
+
+        let payloads = captured.lock().await;
+        assert_eq!(4, payloads.len());
+        assert_eq!("_acme-challenge.internal.local", payloads[0]["domain"]);
+        assert_eq!("_acme-challenge.internal.local.", payloads[0]["fqdn"]);
+        assert_eq!("_acme-challenge", payloads[0]["record"]);
+        assert_eq!("internal.local", payloads[0]["zone"]);
     }
 }

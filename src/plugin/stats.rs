@@ -323,4 +323,29 @@ mod tests {
         };
         assert_eq!(200, resp.status.as_u16());
     }
+
+    #[tokio::test]
+    async fn test_stats_wrong_step_and_config_key() {
+        let stats = Stats::new(
+            &toml::from_str::<PluginConf>("path = \"/stats\"").unwrap(),
+        )
+        .unwrap();
+        assert!(!stats.config_key().is_empty());
+
+        let mock_io =
+            Builder::new().read(b"GET /stats HTTP/1.1\r\n\r\n").build();
+        let mut session = Session::new_h1(Box::new(mock_io));
+        session.read_request().await.unwrap();
+        assert!(
+            stats
+                .handle_request(
+                    PluginStep::ProxyUpstream,
+                    &mut session,
+                    &mut Ctx::default(),
+                )
+                .await
+                .unwrap()
+                == RequestPluginResult::Skipped
+        );
+    }
 }

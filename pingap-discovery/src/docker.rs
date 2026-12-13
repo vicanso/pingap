@@ -696,4 +696,210 @@ mod tests {
             listed
         );
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_docker_mock_resolve_refresh_discover_and_events() {
+        use pingap_core::{Notification, NotificationData};
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct Collector(Arc<Mutex<Vec<NotificationData>>>);
+        #[async_trait::async_trait]
+        impl Notification for Collector {
+            async fn notify(&self, data: NotificationData) {
+                self.0.lock().push(data);
+            }
+        }
+
+        let tempdir = tempfile::tempdir().unwrap();
+        let sock_path = tempdir.path().join("docker.sock");
+        let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+
+        let payload_v1 = r#"[
+  {
+    "Id": "skip-no-ports",
+    "Ports": [],
+    "NetworkSettings": { "Networks": { "bridge": { "IPAddress": "10.0.0.99" } } }
+  },
+  {
+    "Id": "skip-no-networks",
+    "Ports": [{ "PrivatePort": 8080, "Type": "tcp" }]
+  },
+  {
+    "Id": "c1",
+    "Ports": [{ "PrivatePort": 8080, "PublicPort": 18080, "Type": "tcp" }],
+    "NetworkSettings": {
+      "Networks": {
+        "v4": { "IPAddress": "172.18.0.2", "Gateway": "172.18.0.1" },
+        "v6": { "IPAddress": "fd00::2", "Gateway": "fd00::1" },
+        "bad": { "IPAddress": "", "Gateway": "" }
+      }
+    }
+  }
+]"#;
+        let payload_v2 = r#"[
+  {
+    "Id": "c2",
+    "Ports": [{ "PrivatePort": 9090, "Type": "tcp" }],
+    "NetworkSettings": {
+      "Networks": {
+        "bridge": { "IPAddress": "172.18.0.10" }
+      }
+    }
+  }
+]"#;
+
+        let list_calls = Arc::new(AtomicUsize::new(0));
+        let list_calls_srv = list_calls.clone();
+        let mode = Arc::new(AtomicUsize::new(0));
+        let mode_srv = mode.clone();
+
+        let srv_handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let list_calls = list_calls_srv.clone();
+                let mode = mode_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 1024];
+                    loop {
+                        let n = stream.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&buf);
+                    let target = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("");
+                    if target.contains("/events") {
+                        let event_json = "{\"status\":\"start\",\"Type\":\"container\",\"Action\":\"start\"}\n";
+                        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(hdr.as_bytes()).await;
+                        let _ = stream.write_all(event_json.as_bytes()).await;
+                        let _ = stream.write_all(event_json.as_bytes()).await;
+                        let _ = stream.shutdown().await;
+                        return;
+                    }
+                    let n = list_calls.fetch_add(1, Ordering::SeqCst);
+                    let cur_mode = mode.load(Ordering::SeqCst);
+                    let (status, body) = match cur_mode {
+                        1 => (
+                            "500 Internal Server Error",
+                            r#"{"message":"daemon error"}"#,
+                        ),
+                        2 => ("200 OK", payload_v2),
+                        _ if n >= 3 => ("200 OK", payload_v2),
+                        _ => ("200 OK", payload_v1),
+                    };
+                    let reply = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(reply.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let notifications = Arc::new(Mutex::new(Vec::new()));
+        let sender: Arc<NotificationSender> =
+            Arc::new(Box::new(Collector(notifications.clone())));
+        let docker_client = || {
+            bollard::Docker::connect_with_unix(
+                sock_path.to_str().unwrap(),
+                5,
+                bollard::API_DEFAULT_VERSION,
+            )
+            .unwrap()
+        };
+
+        // Test resolve_addrs + ipv4_only + refresh_cache (changed, unchanged, failing dedup)
+        let state = Arc::new(DockerState {
+            ipv4_only: true,
+            docker: docker_client(),
+            containers: vec![Container::new("app 3").unwrap()],
+            sender: Some(sender.clone()),
+            failing: AtomicBool::new(false),
+        });
+        let cached = Arc::new(Mutex::new(None));
+        refresh_cache(&state, &cached).await;
+        assert_eq!(
+            Some(vec![("172.18.0.1:18080".parse().unwrap(), 3)]),
+            *cached.lock()
+        );
+        // Unchanged round
+        refresh_cache(&state, &cached).await;
+        assert_eq!(true, notifications.lock().is_empty());
+
+        // Error round emits once, second error is deduplicated
+        mode.store(1, Ordering::SeqCst);
+        refresh_cache(&state, &cached).await;
+        refresh_cache(&state, &cached).await;
+        assert_eq!(1, notifications.lock().len());
+        assert_eq!(true, state.failing.load(Ordering::Relaxed));
+
+        // ServiceDiscovery::discover slow-path error, then slow-path success, then cache hit
+        let disc = Docker {
+            state: Arc::new(DockerState {
+                ipv4_only: true,
+                docker: docker_client(),
+                containers: vec![Container::new("app 2").unwrap()],
+                sender: Some(sender),
+                failing: AtomicBool::new(false),
+            }),
+            cached: Arc::new(Mutex::new(None)),
+            watcher: Mutex::new(None),
+        };
+        assert_eq!(true, disc.discover().await.is_err());
+
+        mode.store(2, Ordering::SeqCst);
+        let calls_before = list_calls.load(Ordering::SeqCst);
+        let (backends, _) = disc.discover().await.unwrap();
+        assert_eq!(1, backends.len());
+        assert_eq!(
+            "172.18.0.10:9090",
+            backends.iter().next().unwrap().addr.to_string()
+        );
+        // Second call uses cache directly without incrementing list_containers
+        let calls_after_slow = list_calls.load(Ordering::SeqCst);
+        let (cached_backends, _) = disc.discover().await.unwrap();
+        assert_eq!(backends, cached_backends);
+        assert_eq!(calls_after_slow, list_calls.load(Ordering::SeqCst));
+        assert!(calls_after_slow > calls_before);
+
+        // Watcher handle is aborted on drop
+        assert_eq!(true, disc.watcher.lock().is_some());
+        drop(disc);
+
+        // Test watch_docker_events debounced refresh over /events stream
+        let event_cached = Arc::new(Mutex::new(None));
+        let event_state = Arc::new(DockerState {
+            ipv4_only: true,
+            docker: docker_client(),
+            containers: vec![Container::new("app 1").unwrap()],
+            sender: None,
+            failing: AtomicBool::new(false),
+        });
+        let bg = tokio::spawn(watch_docker_events(
+            event_state,
+            event_cached.clone(),
+        ));
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        bg.abort();
+        assert_eq!(
+            Some(vec![("172.18.0.10:9090".parse().unwrap(), 1)]),
+            *event_cached.lock()
+        );
+        srv_handle.abort();
+    }
 }

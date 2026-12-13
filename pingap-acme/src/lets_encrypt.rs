@@ -3291,8 +3291,15 @@ mod tests {
     /// when the process started. A certificate that a reload added was
     /// ordered into a 404 of the locations, and one that a reload took
     /// away went on hiding the path from them.
+    static STORED_TOKENS_TEST_LOCK: std::sync::LazyLock<
+        tokio::sync::Mutex<()>,
+    > = std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
     #[tokio::test]
     async fn test_challenge_path_goes_by_the_running_configuration() {
+        let _guard = STORED_TOKENS_TEST_LOCK.lock().await;
+        *super::STORED_TOKENS.state.lock().await =
+            super::StoredTokensState::default();
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         // What the request is answered with: `None` when it is left to
         // the locations.
@@ -4183,5 +4190,349 @@ mod tests {
         // this would fail instead of skipping cleanly.
         let result = update_certificate_lets_encrypt(manager, nowhere()).await;
         assert_eq!(true, result.is_ok(), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn test_update_certificate_lock_error_and_post_lock_fresh_skip() {
+        use async_trait::async_trait;
+        use pingap_config::{ConfigMode, Storage, StorageLock};
+
+        struct LockFailStorage(Arc<dyn Storage>);
+
+        #[async_trait]
+        impl Storage for LockFailStorage {
+            async fn fetch(
+                &self,
+                key: &str,
+            ) -> std::result::Result<String, pingap_config::Error> {
+                self.0.fetch(key).await
+            }
+            async fn save(
+                &self,
+                key: &str,
+                value: &str,
+            ) -> std::result::Result<(), pingap_config::Error> {
+                self.0.save(key, value).await
+            }
+            async fn delete(
+                &self,
+                key: &str,
+            ) -> std::result::Result<(), pingap_config::Error> {
+                self.0.delete(key).await
+            }
+            async fn try_acquire_lock(
+                &self,
+                _key: &str,
+                _ttl: Duration,
+            ) -> std::result::Result<Option<StorageLock>, pingap_config::Error>
+            {
+                Err(pingap_config::Error::Invalid {
+                    message: "lock backend down".to_string(),
+                })
+            }
+        }
+
+        // Lock error propagates as category "lock".
+        let inner = Arc::new(pingap_config::MemoryStorage::new(
+            "[certificates.site]\ndomains = \"example.com\"\nacme = \"lets_encrypt\"\n",
+        ));
+        let fail_mgr = Arc::new(ConfigManager::new(
+            Arc::new(LockFailStorage(inner)),
+            ConfigMode::Single,
+        ));
+        let err = update_certificate_lets_encrypt(fail_mgr, nowhere())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("category: lock"), "{err}");
+
+        // Already-fresh stored cert is skipped after acquiring the lock, even
+        // when the CA directory is unreachable.
+        let (cert_pem, key_pem) = certificate(false);
+        let dir = tempfile::TempDir::new().unwrap();
+        let manager = Arc::new(
+            new_file_config_manager(&format!(
+                "{}?separation=true",
+                dir.path().to_string_lossy()
+            ))
+            .unwrap(),
+        );
+        let conf = CertificateConf {
+            domains: Some("example.com".to_string()),
+            acme: Some("lets_encrypt".to_string()),
+            tls_cert: Some(cert_pem),
+            tls_key: Some(key_pem),
+            ..Default::default()
+        };
+        manager
+            .update(Category::Certificate, "site", &conf)
+            .await
+            .unwrap();
+        let result = update_certificate_lets_encrypt(manager, nowhere()).await;
+        assert_eq!(true, result.is_ok(), "{result:?}");
+    }
+
+    #[test]
+    fn test_build_tls_alpn_01_cert_rejects_bad_digest_length() {
+        let err = super::build_tls_alpn_01_cert("alpn.example.com", &[0u8; 31])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("expected 32-byte key authorization digest, got 31"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_new_dns_task_all_providers() {
+        let manager = Arc::new(new_memory_config_manager("", None));
+        assert_eq!(
+            true,
+            super::new_dns_task(
+                "cf",
+                "https://api.cloudflare.com?token=tok",
+                manager.clone()
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            true,
+            super::new_dns_task(
+                "tencent",
+                "https://dnspod.tencentcloudapi.com?access_key_id=id&access_key_secret=sec",
+                manager.clone()
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            true,
+            super::new_dns_task(
+                "huawei",
+                "https://dns.myhuaweicloud.com?access_key_id=id&access_key_secret=sec",
+                manager.clone()
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            true,
+            super::new_dns_task(
+                "webhook",
+                "https://example.com/hook?token=tok",
+                manager
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn test_get_lets_encrypt_certificate_cases() {
+        let mut cfg = pingap_config::PingapConfig::default();
+        let err = super::get_lets_encrypt_certificate(&cfg, "missing")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cert not found"), "{err}");
+
+        cfg.certificates.insert(
+            "empty".to_string(),
+            CertificateConf {
+                domains: Some("example.com".to_string()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            true,
+            super::get_lets_encrypt_certificate(&cfg, "empty")
+                .unwrap()
+                .is_none()
+        );
+
+        cfg.certificates.insert(
+            "corrupt".to_string(),
+            CertificateConf {
+                domains: Some("example.com".to_string()),
+                tls_cert: Some("not-pem".to_string()),
+                tls_key: Some("not-key".to_string()),
+                ..Default::default()
+            },
+        );
+        let err = super::get_lets_encrypt_certificate(&cfg, "corrupt")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("category: new_certificate"), "{err}");
+
+        let (pem, key) = certificate(false);
+        cfg.certificates.insert(
+            "valid".to_string(),
+            CertificateConf {
+                domains: Some("example.com".to_string()),
+                tls_cert: Some(pem),
+                tls_key: Some(key),
+                ..Default::default()
+            },
+        );
+        let parsed = super::get_lets_encrypt_certificate(&cfg, "valid")
+            .unwrap()
+            .unwrap();
+        assert_eq!(true, parsed.domains.contains(&"example.com".to_string()));
+    }
+
+    #[tokio::test]
+    async fn test_lets_encrypt_task_execute_reentry_and_token_cleanup() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let manager = Arc::new(
+            new_file_config_manager(&format!(
+                "{}?separation=true",
+                dir.path().to_string_lossy()
+            ))
+            .unwrap(),
+        );
+        manager
+            .update(
+                Category::Storage,
+                "old-token",
+                &StorageConf {
+                    category: "secret".to_string(),
+                    value: "v".to_string(),
+                    secret: None,
+                    remark: Some(HTTP_01_TOKEN_REMARK.to_string()),
+                    created_at: Some(1),
+                },
+            )
+            .await
+            .unwrap();
+        manager
+            .update(
+                Category::Storage,
+                "user-entry",
+                &StorageConf {
+                    category: "secret".to_string(),
+                    value: "keep".to_string(),
+                    secret: None,
+                    remark: Some("user".to_string()),
+                    created_at: Some(1),
+                },
+            )
+            .await
+            .unwrap();
+
+        let order_calls = Arc::new(AtomicU32::new(0));
+        let order_calls_cb = order_calls.clone();
+        let order: Order = Box::new(move |_, _| {
+            order_calls_cb.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async { Ok(()) })
+        });
+        let task = LetsEncryptTask {
+            config_manager: manager.clone(),
+            certificate_provider: Arc::new(Store::default()),
+            sender: None,
+            running: AtomicBool::new(true),
+            order,
+            retries: parking_lot::Mutex::new(HashMap::new()),
+            seen: parking_lot::Mutex::new(HashMap::new()),
+        };
+
+        // Re-entry while already running returns Ok(true) and skips execution.
+        assert_eq!(true, task.execute(60).await.unwrap());
+        let left = manager.load_all().await.unwrap().storages.unwrap();
+        assert!(left.contains_key("old-token"));
+
+        // Clear running flag; cycle 60 runs cleanup of stale tokens.
+        task.running.store(false, Ordering::Relaxed);
+        assert_eq!(true, task.execute(60).await.unwrap());
+        let left = manager.load_all().await.unwrap().storages.unwrap();
+        assert!(!left.contains_key("old-token"));
+        assert!(left.contains_key("user-entry"));
+        assert_eq!(0, order_calls.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn test_handle_lets_encrypt_non_challenge_and_storage_error() {
+        let _guard = STORED_TOKENS_TEST_LOCK.lock().await;
+        *super::STORED_TOKENS.state.lock().await =
+            super::StoredTokensState::default();
+        use async_trait::async_trait;
+        use pingap_config::{ConfigMode, Storage};
+        use tokio::io::AsyncWriteExt;
+
+        struct BrokenStorage;
+        #[async_trait]
+        impl Storage for BrokenStorage {
+            async fn fetch(
+                &self,
+                _key: &str,
+            ) -> std::result::Result<String, pingap_config::Error> {
+                Err(pingap_config::Error::Invalid {
+                    message: "storage offline".to_string(),
+                })
+            }
+            async fn save(
+                &self,
+                _key: &str,
+                _value: &str,
+            ) -> std::result::Result<(), pingap_config::Error> {
+                Ok(())
+            }
+            async fn delete(
+                &self,
+                _key: &str,
+            ) -> std::result::Result<(), pingap_config::Error> {
+                Ok(())
+            }
+        }
+
+        let mut cfg = pingap_config::PingapConfig::default();
+        cfg.certificates.insert(
+            "site".to_string(),
+            CertificateConf {
+                domains: Some("example.com".to_string()),
+                acme: Some("lets_encrypt".to_string()),
+                ..Default::default()
+            },
+        );
+        let manager = Arc::new(ConfigManager::new(
+            Arc::new(BrokenStorage),
+            ConfigMode::Single,
+        ));
+        manager.set_current_config(cfg);
+
+        // Non-challenge path returns Ok(false).
+        let (mut client, server) = tokio::io::duplex(4096);
+        client
+            .write_all(b"GET /healthz HTTP/1.1\r\nHost: example.com\r\n\r\n")
+            .await
+            .unwrap();
+        let mut session = Session::new_h1(Box::new(server));
+        session.read_request().await.unwrap();
+        assert_eq!(
+            false,
+            handle_lets_encrypt(
+                manager.clone(),
+                &mut session,
+                &mut Ctx::default()
+            )
+            .await
+            .unwrap()
+        );
+
+        // Challenge path with storage failure returns 500 error.
+        let (mut client, server) = tokio::io::duplex(4096);
+        client
+            .write_all(
+                format!(
+                    "GET {WELL_KNOWN_PATH_PREFIX}err_tok_unique_1 HTTP/1.1\r\nHost: example.com\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut session = Session::new_h1(Box::new(server));
+        session.read_request().await.unwrap();
+        let err =
+            handle_lets_encrypt(manager, &mut session, &mut Ctx::default())
+                .await
+                .unwrap_err();
+        *super::STORED_TOKENS.state.lock().await =
+            super::StoredTokensState::default();
+        assert_eq!(pingora::ErrorType::HTTPStatus(500), err.etype);
     }
 }

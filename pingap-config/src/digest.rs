@@ -422,4 +422,137 @@ weight = 100
         assert_eq!(false, cond.matches(&Category::Location, Some("def"), true));
         assert_eq!(false, cond.matches(&Category::Location, None, false));
     }
+
+    #[test]
+    fn test_conflict_detail_expected_label_and_categories() {
+        let basic_absent = ConflictDetail {
+            category: Category::Basic,
+            name: String::new(),
+            expected_digest: "abc".to_string(),
+            current_digest: None,
+            current_value: None,
+        };
+        assert_eq!(
+            "basic: entry does not exist (expected abc)",
+            basic_absent.to_string()
+        );
+        let named_mismatch = ConflictDetail {
+            category: Category::Server,
+            name: "http".to_string(),
+            expected_digest: "abc".to_string(),
+            current_digest: Some("def".to_string()),
+            current_value: None,
+        };
+        assert_eq!(
+            "server(http): entry digest mismatch (expected abc, current def)",
+            named_mismatch.to_string()
+        );
+
+        assert_eq!("", EntryCondition::Absent.expected_label());
+        assert_eq!("*", EntryCondition::AnyExisting.expected_label());
+        assert_eq!(
+            "a,b",
+            EntryCondition::Match(vec!["a".to_string(), "b".to_string()])
+                .expected_label()
+        );
+        assert_eq!(
+            true,
+            EntryCondition::from_expected_digest("\"unclosed").is_err()
+        );
+        assert_eq!(
+            true,
+            EntryCondition::AnyExisting.matches(&Category::Basic, None, true)
+        );
+        assert_eq!(
+            false,
+            EntryCondition::AnyExisting.matches(
+                &Category::Basic,
+                Some("d"),
+                false
+            )
+        );
+        assert_eq!(
+            true,
+            EntryCondition::AnyExisting.matches(
+                &Category::Upstream,
+                Some("d"),
+                false
+            )
+        );
+        assert_eq!(
+            false,
+            EntryCondition::AnyExisting.matches(
+                &Category::Upstream,
+                None,
+                true
+            )
+        );
+
+        // None handling & raw fallback for untyped values
+        assert_eq!(
+            true,
+            entry_digest_from_toml(&Category::Basic, None).is_some()
+        );
+        assert_eq!(None, entry_digest_from_toml(&Category::Server, None));
+        assert_eq!(
+            true,
+            normalize_entry_json(&Category::Basic, None).is_some()
+        );
+        assert_eq!(None, normalize_entry_json(&Category::Server, None));
+
+        let invalid_srv = toml::Value::String("not-a-table".to_string());
+        assert_eq!(
+            Some(entry_digest_serializable(&invalid_srv)),
+            entry_digest_from_toml(&Category::Server, Some(&invalid_srv))
+        );
+        assert_eq!(
+            Some(serde_json::json!("not-a-table")),
+            normalize_entry_json(&Category::Server, Some(&invalid_srv))
+        );
+
+        // Exercise all 8 categories for entry_digest_from_toml, normalize_entry_json & ConfigDigests::get
+        let doc = PingapTomlConfig::from_toml(
+            r#"
+[basic]
+name = "gw"
+[servers.srv1]
+addr = "0.0.0.0:80"
+[streams.st1]
+addr = "0.0.0.0:90"
+[locations.loc1]
+path = "/"
+[upstreams.up1]
+addrs = ["127.0.0.1:8080"]
+[plugins.pl1]
+category = "stats"
+[certificates.cert1]
+domains = "example.com"
+[storages.sto1]
+category = "secret"
+value = "val"
+"#,
+        )
+        .unwrap();
+        let cfg = doc.to_pingap_config(false).unwrap();
+        let digests = ConfigDigests::from_pingap_config(&cfg);
+        for (cat, name) in [
+            (Category::Basic, ""),
+            (Category::Server, "srv1"),
+            (Category::Stream, "st1"),
+            (Category::Location, "loc1"),
+            (Category::Upstream, "up1"),
+            (Category::Plugin, "pl1"),
+            (Category::Certificate, "cert1"),
+            (Category::Storage, "sto1"),
+        ] {
+            let val = doc.get(&cat, name);
+            assert_eq!(
+                digests.get(&cat, name).map(str::to_string),
+                entry_digest_from_toml(&cat, val),
+                "category {cat:?}"
+            );
+            assert_eq!(true, normalize_entry_json(&cat, val).is_some());
+        }
+        assert_eq!(None, digests.get(&Category::Stream, "missing"));
+    }
 }

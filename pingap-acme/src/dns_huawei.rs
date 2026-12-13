@@ -400,5 +400,314 @@ mod tests {
             Ok(()) => panic!("localhost was accepted"),
         };
         assert_eq!(true, err.contains("Invalid domain"), "{err}");
+        let err = refused("file:///tmp/path");
+        assert_eq!(true, err.contains("host is required"), "{err}");
+    }
+
+    #[derive(Clone, Debug)]
+    struct HuaweiRecordedRequest {
+        method: String,
+        path: String,
+        query: String,
+        headers: std::collections::HashMap<String, String>,
+        body: String,
+    }
+
+    fn verify_huawei_signature(req: &HuaweiRecordedRequest, sign_uri: &str) {
+        use hmac::{Hmac, KeyInit, Mac};
+        use sha2::Sha256;
+        use std::collections::BTreeMap;
+
+        let host = req.headers.get("host").unwrap();
+        let x_sdk_date = req.headers.get("x-sdk-date").unwrap();
+        let with_body = req.method == "POST" || req.method == "PUT";
+        let mut to_sign = BTreeMap::new();
+        to_sign.insert("host", host.as_str());
+        to_sign.insert("x-sdk-date", x_sdk_date.as_str());
+        if with_body {
+            let ct = req.headers.get("content-type").unwrap();
+            assert_eq!("application/json", ct);
+            to_sign.insert("content-type", ct.as_str());
+        } else {
+            assert_eq!(false, req.headers.contains_key("content-type"));
+        }
+        let canonical_headers = to_sign
+            .iter()
+            .map(|(k, v)| format!("{k}:{}\n", v.trim()))
+            .collect::<String>();
+        let signed_headers =
+            to_sign.keys().copied().collect::<Vec<&str>>().join(";");
+        let hashed_payload = super::sha256_hex(req.body.as_bytes());
+        let canonical_request = format!(
+            "{}\n{sign_uri}\n{}\n{canonical_headers}\n{signed_headers}\n{hashed_payload}",
+            req.method, req.query
+        );
+        let string_to_sign = format!(
+            "SDK-HMAC-SHA256\n{x_sdk_date}\n{}",
+            super::sha256_hex(canonical_request.as_bytes())
+        );
+        let mut mac = Hmac::<Sha256>::new_from_slice(b"hw-secret").unwrap();
+        mac.update(string_to_sign.as_bytes());
+        let expected_sig = hex::encode(mac.finalize().into_bytes());
+        let expected_auth = format!(
+            "SDK-HMAC-SHA256 Access=hw-key, SignedHeaders={signed_headers}, Signature={expected_sig}"
+        );
+        assert_eq!(expected_auth, req.headers["authorization"]);
+    }
+
+    async fn read_huawei_request(
+        stream: &mut tokio::net::TcpStream,
+    ) -> HuaweiRecordedRequest {
+        use tokio::io::AsyncReadExt;
+
+        let mut buf = Vec::with_capacity(4096);
+        let mut tmp = [0u8; 2048];
+        let header_end = loop {
+            let n = stream.read(&mut tmp).await.unwrap();
+            assert!(n > 0);
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+        };
+        let header_text =
+            String::from_utf8_lossy(&buf[..header_end]).to_string();
+        let mut lines = header_text.split("\r\n");
+        let request_line = lines.next().unwrap_or_default();
+        let mut parts = request_line.split_whitespace();
+        let method = parts.next().unwrap_or_default().to_string();
+        let target = parts.next().unwrap_or_default();
+        let (path, query) = target
+            .split_once('?')
+            .map_or((target.to_string(), String::new()), |(p, q)| {
+                (p.to_string(), q.to_string())
+            });
+        let mut headers = std::collections::HashMap::new();
+        let mut content_length = 0usize;
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                let lower = k.to_ascii_lowercase();
+                if lower == "content-length" {
+                    content_length = v.trim().parse().unwrap_or(0);
+                }
+                headers.insert(lower, v.trim().to_string());
+            }
+        }
+        let body_start = header_end + 4;
+        while buf.len() < body_start + content_length {
+            let n = stream.read(&mut tmp).await.unwrap();
+            assert!(n > 0);
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        let body = String::from_utf8_lossy(
+            &buf[body_start..body_start + content_length],
+        )
+        .to_string();
+        HuaweiRecordedRequest {
+            method,
+            path,
+            query,
+            headers,
+            body,
+        }
+    }
+
+    async fn spawn_huawei_server<F>(
+        handler: F,
+    ) -> (
+        String,
+        std::sync::Arc<tokio::sync::Mutex<Vec<HuaweiRecordedRequest>>>,
+    )
+    where
+        F: Fn(&HuaweiRecordedRequest) -> (&'static str, String)
+            + Send
+            + Sync
+            + 'static,
+    {
+        use std::sync::Arc;
+        use tokio::io::AsyncWriteExt;
+        use tokio::sync::Mutex;
+
+        let listener =
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let recorded_bg = recorded.clone();
+        let handler = Arc::new(handler);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let recorded_bg = recorded_bg.clone();
+                let handler = handler.clone();
+                tokio::spawn(async move {
+                    let req = read_huawei_request(&mut stream).await;
+                    let (status, body) = handler(&req);
+                    recorded_bg.lock().await.push(req);
+                    let reply = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        (base_url, recorded)
+    }
+
+    fn new_huawei_task(base_url: &str) -> super::HuaweiDnsTask {
+        let mut task = super::HuaweiDnsTask::new(&format!(
+            "{base_url}?access_key_id=hw-key&access_key_secret=hw-secret"
+        ))
+        .unwrap();
+        task.client = reqwest::Client::builder().no_proxy().build().unwrap();
+        task
+    }
+
+    #[tokio::test]
+    async fn test_huawei_dns_signed_lifecycle() {
+        use super::AcmeDnsTask;
+
+        let (base_url, requests) = spawn_huawei_server(|req| {
+            match (req.method.as_str(), req.path.as_str()) {
+                ("GET", "/v2/zones") => (
+                    "200 OK",
+                    r#"{"zones":[{"id":"ignored","name":"example.co.uk"},{"id":"hw-z1","name":"example.co.uk."}]}"#.to_string(),
+                ),
+                ("POST", "/v2/zones/hw-z1/recordsets") => (
+                    "200 OK",
+                    r#"{"id":"hw-rs1"}"#.to_string(),
+                ),
+                ("DELETE", "/v2/zones/hw-z1/recordsets/hw-rs1") => (
+                    "202 Accepted",
+                    "{}".to_string(),
+                ),
+                _ => ("404 Not Found", "{}".to_string()),
+            }
+        })
+        .await;
+
+        let task = new_huawei_task(&base_url);
+        task.add_txt_record("_acme-challenge.sub.example.co.uk", "tok-abc")
+            .await
+            .unwrap();
+        task.done().await.unwrap();
+        // Repeat done() is a no-op once cleared.
+        task.done().await.unwrap();
+
+        let captured = requests.lock().await;
+        assert_eq!(3, captured.len());
+        verify_huawei_signature(&captured[0], "/v2/zones/");
+        assert_eq!("name=example.co.uk", captured[0].query);
+        verify_huawei_signature(&captured[1], "/v2/zones/hw-z1/recordsets/");
+        let posted: serde_json::Value =
+            serde_json::from_str(&captured[1].body).unwrap();
+        assert_eq!(
+            serde_json::json!({
+                "name": "_acme-challenge.sub.example.co.uk.",
+                "type": "TXT",
+                "ttl": 300,
+                "records": ["\"tok-abc\""]
+            }),
+            posted
+        );
+        verify_huawei_signature(
+            &captured[2],
+            "/v2/zones/hw-z1/recordsets/hw-rs1",
+        );
+    }
+
+    #[tokio::test]
+    async fn test_huawei_dns_error_and_retry_branches() {
+        use super::AcmeDnsTask;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // HTTP 500
+        let (base_url, _) = spawn_huawei_server(|_| {
+            ("500 Internal Server Error", "err".to_string())
+        })
+        .await;
+        let err = new_huawei_task(&base_url)
+            .add_txt_record("_acme-challenge.example.com", "v")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("API Error: 500"), "{err}");
+
+        // Bad JSON from zone lookup
+        let (base_url, _) =
+            spawn_huawei_server(|_| ("200 OK", "bad-json".to_string())).await;
+        assert_eq!(
+            true,
+            new_huawei_task(&base_url)
+                .add_txt_record("_acme-challenge.example.com", "v")
+                .await
+                .is_err()
+        );
+
+        // Missing zone with trailing dot
+        let (base_url, _) = spawn_huawei_server(|_| {
+            (
+                "200 OK",
+                r#"{"zones":[{"id":"z0","name":"other.com."}]}"#.to_string(),
+            )
+        })
+        .await;
+        let err = new_huawei_task(&base_url)
+            .add_txt_record("_acme-challenge.example.com", "v")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("zone for example.com not found"), "{err}");
+
+        // Bad JSON on recordset POST
+        let (base_url, _) = spawn_huawei_server(|req| {
+            if req.method == "GET" {
+                (
+                    "200 OK",
+                    r#"{"zones":[{"id":"z1","name":"example.com."}]}"#
+                        .to_string(),
+                )
+            } else {
+                ("200 OK", "not-json".to_string())
+            }
+        })
+        .await;
+        assert_eq!(
+            true,
+            new_huawei_task(&base_url)
+                .add_txt_record("_acme-challenge.example.com", "v")
+                .await
+                .is_err()
+        );
+
+        // DELETE error preserves record id so retry succeeds
+        let delete_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let delete_calls_srv = delete_calls.clone();
+        let (base_url, _) =
+            spawn_huawei_server(move |req| match req.method.as_str() {
+                "GET" => (
+                    "200 OK",
+                    r#"{"zones":[{"id":"z1","name":"example.com."}]}"#
+                        .to_string(),
+                ),
+                "POST" => ("200 OK", r#"{"id":"rs-9"}"#.to_string()),
+                "DELETE" => {
+                    if delete_calls_srv.fetch_add(1, Ordering::SeqCst) == 0 {
+                        ("502 Bad Gateway", "retry".to_string())
+                    } else {
+                        ("200 OK", "{}".to_string())
+                    }
+                },
+                _ => ("404 Not Found", "{}".to_string()),
+            })
+            .await;
+        let task = new_huawei_task(&base_url);
+        task.add_txt_record("_acme-challenge.example.com", "v")
+            .await
+            .unwrap();
+        let err = task.done().await.unwrap_err().to_string();
+        assert!(err.contains("API Error: 502"), "{err}");
+        task.done().await.unwrap();
+        task.done().await.unwrap();
+        assert_eq!(2, delete_calls.load(Ordering::SeqCst));
     }
 }

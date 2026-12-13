@@ -892,4 +892,315 @@ mod tests {
         assert_eq!(true, req.contains("pingap.enable"), "{req}");
         assert_eq!(true, err_req.contains("/containers/json"), "{err_req}");
     }
+
+    #[test]
+    fn test_docker_label_helpers_and_merge_edge_cases() {
+        assert_eq!("container", sanitize_route_name("___!!!___"));
+        assert_eq!("my_app_v1", sanitize_route_name("/My App::V1/"));
+        assert_eq!("my-app_v1", sanitize_route_name("/My-App::V1/"));
+
+        // resolve_route_name priority & container-id fallback
+        let with_id_only = ContainerLabelInput {
+            id: "0123456789abcdef".to_string(),
+            names: vec![" / ".to_string()],
+            labels: HashMap::new(),
+            endpoints: Vec::new(),
+        };
+        assert_eq!("0123456789ab", resolve_route_name(&with_id_only, &[]));
+        assert_eq!(
+            "edge_host",
+            resolve_route_name(&with_id_only, &["edge.host".to_string()])
+        );
+
+        let with_cname = ContainerLabelInput {
+            id: "id".to_string(),
+            names: vec!["/svc-one".to_string()],
+            labels: HashMap::new(),
+            endpoints: Vec::new(),
+        };
+        assert_eq!("svc-one", resolve_route_name(&with_cname, &[]));
+
+        // normalize_tls_label variants & invalid
+        for (input, expected) in [
+            ("ACME", Some("acme")),
+            ("true", Some("true")),
+            ("1", Some("true")),
+            ("FALSE", Some("false")),
+            ("0", Some("false")),
+            ("bogus", None),
+        ] {
+            let mut labels = HashMap::new();
+            labels.insert(LABEL_TLS.to_string(), input.to_string());
+            assert_eq!(
+                expected.map(str::to_string),
+                normalize_tls_label(&labels)
+            );
+        }
+
+        // parse_u16_label invalid / zero / valid
+        let mut labels = HashMap::new();
+        labels.insert(LABEL_PORT.to_string(), "0".to_string());
+        assert_eq!(None, parse_u16_label(&labels, LABEL_PORT));
+        labels.insert(LABEL_PORT.to_string(), "abc".to_string());
+        assert_eq!(None, parse_u16_label(&labels, LABEL_PORT));
+        labels.insert(LABEL_PORT.to_string(), "8443".to_string());
+        assert_eq!(Some(8443), parse_u16_label(&labels, LABEL_PORT));
+
+        // resolve_container_addrs override & zero port
+        let c = ContainerLabelInput {
+            id: "1".to_string(),
+            names: vec![],
+            labels: HashMap::new(),
+            endpoints: vec![
+                ContainerEndpoint {
+                    ip: Some("10.0.0.2".parse().unwrap()),
+                    gateway: Some("10.0.0.1".parse().unwrap()),
+                    private_port: 80,
+                    public_port: 0,
+                },
+                ContainerEndpoint {
+                    ip: None,
+                    gateway: None,
+                    private_port: 0,
+                    public_port: 0,
+                },
+            ],
+        };
+        assert_eq!(
+            vec!["10.0.0.2:9000".to_string()],
+            resolve_container_addrs(&c, Some(9000))
+        );
+        let zero_ports = ContainerLabelInput {
+            endpoints: vec![ContainerEndpoint::default()],
+            ..c
+        };
+        assert_eq!(true, resolve_container_addrs(&zero_ports, None).is_empty());
+
+        // merge_route_into backfills empty fields without overwriting set ones
+        let mut base = DockerLabelRoute {
+            name: "svc".to_string(),
+            addrs: vec!["10.0.0.2:80".to_string()],
+            hosts: vec![],
+            path: None,
+            tls: None,
+            plugins: vec![],
+            server: None,
+            weight: None,
+        };
+        let second = DockerLabelRoute {
+            name: "svc".to_string(),
+            addrs: vec!["10.0.0.1:80".to_string(), "10.0.0.2:80".to_string()],
+            hosts: vec!["a.test".to_string()],
+            path: Some("/api".to_string()),
+            tls: Some("true".to_string()),
+            plugins: vec!["gzip".to_string()],
+            server: Some("s1".to_string()),
+            weight: Some(10),
+        };
+        merge_route_into(&mut base, second);
+        assert_eq!(
+            vec!["10.0.0.1:80".to_string(), "10.0.0.2:80".to_string()],
+            base.addrs
+        );
+        assert_eq!(vec!["a.test".to_string()], base.hosts);
+        assert_eq!(Some("/api".to_string()), base.path);
+        assert_eq!(Some("true".to_string()), base.tls);
+        assert_eq!(vec!["gzip".to_string()], base.plugins);
+        assert_eq!(Some("s1".to_string()), base.server);
+        assert_eq!(Some(10), base.weight);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_docker_label_watcher_refresh_debounce_and_watch() {
+        use pingap_core::{Notification, NotificationData};
+        use std::sync::Mutex;
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct Collector(Arc<Mutex<Vec<NotificationData>>>);
+        #[async_trait::async_trait]
+        impl Notification for Collector {
+            async fn notify(&self, data: NotificationData) {
+                self.0.lock().unwrap().push(data);
+            }
+        }
+
+        // drain_debounce outcomes: StreamEnded, Elapsed, Shutdown
+        let (_tx1, mut rx1) = tokio::sync::watch::channel(false);
+        let mut s_ended = futures::stream::iter(vec![Ok::<_, ()>(1)]);
+        assert_eq!(
+            true,
+            matches!(
+                drain_debounce(&mut rx1, &mut s_ended).await,
+                DebounceOutcome::StreamEnded
+            )
+        );
+
+        let (_tx2, mut rx2) = tokio::sync::watch::channel(false);
+        let mut s_pending =
+            futures::stream::pending::<std::result::Result<(), ()>>();
+        assert_eq!(
+            true,
+            matches!(
+                drain_debounce(&mut rx2, &mut s_pending).await,
+                DebounceOutcome::Elapsed
+            )
+        );
+
+        let (tx3, mut rx3) = tokio::sync::watch::channel(false);
+        let mut s_pending2 =
+            futures::stream::pending::<std::result::Result<(), ()>>();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let _ = tx3.send(true);
+        });
+        assert_eq!(
+            true,
+            matches!(
+                drain_debounce(&mut rx3, &mut s_pending2).await,
+                DebounceOutcome::Shutdown
+            )
+        );
+
+        // Full refresh_if_changed & watch() over Unix socket
+        let tempdir = tempfile::tempdir().unwrap();
+        let sock_path = tempdir.path().join("labels.sock");
+        let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+        let fail_list = Arc::new(AtomicBool::new(false));
+        let fail_list_srv = fail_list.clone();
+        let version = Arc::new(AtomicUsize::new(0));
+        let version_srv = version.clone();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let fail_list = fail_list_srv.clone();
+                let version = version_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 1024];
+                    loop {
+                        let n = stream.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&buf);
+                    let target = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("");
+                    if target.contains("/events") {
+                        let ev = "{\"status\":\"start\",\"Type\":\"container\",\"Action\":\"start\"}\n";
+                        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(hdr.as_bytes()).await;
+                        let _ = stream.write_all(ev.as_bytes()).await;
+                        tokio::time::sleep(Duration::from_millis(900)).await;
+                        let _ = stream.shutdown().await;
+                        return;
+                    }
+                    if fail_list.load(Ordering::Relaxed) {
+                        let body = r#"{"message":"boom"}"#;
+                        let reply = format!(
+                            "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(reply.as_bytes()).await;
+                        return;
+                    }
+                    let ver = version.load(Ordering::SeqCst);
+                    let port = if ver == 0 { 8080 } else { 8081 };
+                    let body = format!(
+                        r#"[{{"Id":"c1","Names":["/api"],"Labels":{{"pingap.enable":"true","pingap.host":"a.test"}},"Ports":[{{"PrivatePort":{port},"Type":"tcp"}}],"NetworkSettings":{{"Networks":{{"bridge":{{"IPAddress":"10.0.0.5"}}}}}}}}]"#
+                    );
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+
+        let notifications = Arc::new(Mutex::new(Vec::new()));
+        let sender: Arc<NotificationSender> =
+            Arc::new(Box::new(Collector(notifications.clone())));
+        let docker = bollard::Docker::connect_with_unix(
+            sock_path.to_str().unwrap(),
+            5,
+            bollard::API_DEFAULT_VERSION,
+        )
+        .unwrap();
+        let watcher = DockerLabelWatcher {
+            docker,
+            sender: Some(sender),
+            failing: AtomicBool::new(false),
+        };
+
+        let emissions = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let mut last = None;
+        watcher
+            .refresh_if_changed(&mut last, &mut |routes| {
+                let emissions = emissions.clone();
+                async move {
+                    emissions.lock().await.push(routes);
+                }
+            })
+            .await;
+        // Same response skips callback.
+        watcher
+            .refresh_if_changed(&mut last, &mut |routes| {
+                let emissions = emissions.clone();
+                async move {
+                    emissions.lock().await.push(routes);
+                }
+            })
+            .await;
+        assert_eq!(1, emissions.lock().await.len());
+
+        // Failure emits notification once; second failure suppressed.
+        fail_list.store(true, Ordering::Relaxed);
+        watcher
+            .refresh_if_changed(&mut last, &mut |_| async {})
+            .await;
+        watcher
+            .refresh_if_changed(&mut last, &mut |_| async {})
+            .await;
+        assert_eq!(1, notifications.lock().unwrap().len());
+        fail_list.store(false, Ordering::Relaxed);
+
+        // Run watch(): initial load (port 8080), event triggers debounced reload (8081), shutdown exits.
+        let watched = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let watched_cb = watched.clone();
+        let version_bg = version.clone();
+        let tx_bg = shutdown_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            version_bg.store(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(650)).await;
+            let _ = tx_bg.send(true);
+        });
+        watcher
+            .watch(shutdown_rx, move |routes| {
+                let watched = watched_cb.clone();
+                async move {
+                    watched.lock().await.push(routes);
+                }
+            })
+            .await;
+        let seen = watched.lock().await;
+        assert_eq!(2, seen.len());
+        assert_eq!(vec!["10.0.0.5:8080".to_string()], seen[0][0].addrs);
+        assert_eq!(vec!["10.0.0.5:8081".to_string()], seen[1][0].addrs);
+        srv.abort();
+    }
 }

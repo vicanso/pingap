@@ -102,3 +102,57 @@ impl ListenerTlsEntry {
         Ok(true)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::ListenerTlsEntry;
+    use pingap_certificate::{ClientAuthPolicy, ListenerClientAuth};
+    use pretty_assertions::assert_eq;
+
+    #[test]
+    fn test_listener_tls_entry_reload_if_hash_changed() {
+        let auth = ListenerClientAuth::default();
+        let entry = ListenerTlsEntry::new(auth.clone(), Some(10));
+
+        // Unchanged hash skips recompilation cleanly.
+        assert_eq!(
+            Ok(false),
+            entry.reload_if_hash_changed("web", None, false, None, Some(10))
+        );
+
+        // Compilation error leaves cached hash untouched so later retries attempt again.
+        let err = entry
+            .reload_if_hash_changed(
+                "web",
+                None,
+                false,
+                Some("orphan-crl"),
+                Some(20),
+            )
+            .unwrap_err();
+        assert_eq!(
+            true,
+            err.contains("web TLS client auth reload fail:"),
+            "{err}"
+        );
+        assert_eq!(Some(10), *entry.files_hash.lock());
+
+        // Succeeding updates cached hash and returns Ok(true); repeating same hash returns Ok(false).
+        assert_eq!(
+            Ok(true),
+            entry.reload_if_hash_changed("web", None, true, None, Some(20))
+        );
+        assert_eq!(Some(20), *entry.files_hash.lock());
+        assert_eq!(
+            Ok(false),
+            entry.reload_if_hash_changed("web", None, true, None, Some(20))
+        );
+
+        // store_policy overwrites both policy and hash directly.
+        entry.store_policy(
+            ClientAuthPolicy::from_listener("web", None, false, None).unwrap(),
+            None,
+        );
+        assert_eq!(None, *entry.files_hash.lock());
+    }
+}

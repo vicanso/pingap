@@ -549,4 +549,46 @@ mod tests {
         assert_eq!(true, slow_finished.load(Ordering::Relaxed));
         assert_eq!(false, hung_finished.load(Ordering::Relaxed));
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_service_builders_and_initial_delay() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountTask(Arc<AtomicUsize>);
+        #[async_trait]
+        impl BackgroundTask for CountTask {
+            async fn execute(&self, _count: u32) -> Result<bool, Error> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(true)
+            }
+        }
+
+        let hits_a = Arc::new(AtomicUsize::new(0));
+        let hits_b = Arc::new(AtomicUsize::new(0));
+        let mut service = BackgroundTaskService::new_single(
+            "single-svc",
+            Duration::from_secs(10),
+            "first",
+            Box::new(CountTask(hits_a.clone())),
+        );
+        assert_eq!("single-svc", service.name());
+        service.add_task("second", Box::new(CountTask(hits_b.clone())));
+        service.set_immediately(true);
+        service.set_initial_delay(Some(Duration::from_secs(30)));
+
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let driver = async {
+            // Before 30s initial delay elapses, neither task has run.
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            assert_eq!(0, hits_a.load(Ordering::Relaxed));
+            assert_eq!(0, hits_b.load(Ordering::Relaxed));
+            // Past initial delay, both tasks run once immediately.
+            tokio::time::sleep(Duration::from_secs(11)).await;
+            assert_eq!(true, hits_a.load(Ordering::Relaxed) >= 1);
+            assert_eq!(true, hits_b.load(Ordering::Relaxed) >= 1);
+            stop.send(true).unwrap();
+        };
+        tokio::join!(service.start(shutdown), driver);
+    }
 }

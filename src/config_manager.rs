@@ -22,11 +22,14 @@ type Result<T> = std::result::Result<T, Error>;
 
 static CONFIG_MANAGER: OnceLock<Result<Arc<ConfigManager>>> = OnceLock::new();
 
-fn try_init<F>(new_manager: F) -> Result<Arc<ConfigManager>>
+fn try_init_in<F>(
+    cell: &OnceLock<Result<Arc<ConfigManager>>>,
+    new_manager: F,
+) -> Result<Arc<ConfigManager>>
 where
     F: FnOnce() -> Result<ConfigManager>,
 {
-    let result_ref = CONFIG_MANAGER.get_or_init(|| {
+    let result_ref = cell.get_or_init(|| {
         new_manager().map(Arc::new).map_err(|e| Error::Invalid {
             message: e.to_string(),
         })
@@ -37,6 +40,13 @@ where
         .map_err(|e| Error::Invalid {
             message: e.to_string(),
         })
+}
+
+fn try_init<F>(new_manager: F) -> Result<Arc<ConfigManager>>
+where
+    F: FnOnce() -> Result<ConfigManager>,
+{
+    try_init_in(&CONFIG_MANAGER, new_manager)
 }
 
 pub fn try_init_config_manager(value: &str) -> Result<Arc<ConfigManager>> {
@@ -54,9 +64,10 @@ pub fn try_init_memory_config_manager(
     try_init(move || Ok(new_memory_config_manager(data, path)))
 }
 
-pub fn get_config_manager() -> Result<Arc<ConfigManager>> {
-    CONFIG_MANAGER
-        .get()
+fn get_in(
+    cell: &OnceLock<Result<Arc<ConfigManager>>>,
+) -> Result<Arc<ConfigManager>> {
+    cell.get()
         .ok_or_else(|| Error::Invalid {
             message: "config manager not initialized".to_string(),
         })
@@ -68,4 +79,56 @@ pub fn get_config_manager() -> Result<Arc<ConfigManager>> {
                     message: e.to_string(),
                 })
         })
+}
+
+pub fn get_config_manager() -> Result<Arc<ConfigManager>> {
+    get_in(&CONFIG_MANAGER)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_try_init_in_and_get_in_lifecycle() {
+        let cell: OnceLock<Result<Arc<ConfigManager>>> = OnceLock::new();
+        let Err(uninit_err) = get_in(&cell) else {
+            panic!("expected uninitialized error");
+        };
+        assert!(
+            uninit_err
+                .to_string()
+                .contains("config manager not initialized"),
+            "{uninit_err}"
+        );
+
+        let first =
+            try_init_in(&cell, || Ok(new_memory_config_manager("", None)))
+                .unwrap();
+        // Second init does not invoke closure again and returns the same Arc.
+        let second = try_init_in(&cell, || {
+            Err(Error::Invalid {
+                message: "should not overwrite".to_string(),
+            })
+        })
+        .unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        let fetched = get_in(&cell).unwrap();
+        assert!(Arc::ptr_eq(&first, &fetched));
+
+        // Cached init failure stays observable via both `try_init_in` and `get_in`.
+        let err_cell: OnceLock<Result<Arc<ConfigManager>>> = OnceLock::new();
+        let Err(err) = try_init_in(&err_cell, || {
+            Err(Error::Invalid {
+                message: "bad store".to_string(),
+            })
+        }) else {
+            panic!("expected init error");
+        };
+        assert!(err.to_string().contains("bad store"), "{err}");
+        let Err(cached_err) = get_in(&err_cell) else {
+            panic!("expected cached init error");
+        };
+        assert!(cached_err.to_string().contains("bad store"), "{cached_err}");
+    }
 }

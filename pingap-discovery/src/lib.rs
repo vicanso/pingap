@@ -406,4 +406,35 @@ mod tests {
         assert_eq!(true, is_docker_discovery(super::DOCKER_DISCOVERY));
         assert_eq!(false, is_docker_discovery(""));
     }
+
+    #[tokio::test]
+    async fn test_format_addrs_tls_weights_and_discover_backends_dispatch() {
+        assert_eq!(
+            vec![("api.internal".to_string(), 443, 1)],
+            format_addrs(&["api.internal".to_string()], true).unwrap()
+        );
+        assert_eq!(
+            vec![("::1".to_string(), 8443, 7)],
+            format_addrs(&["[::1]:8443 7".to_string()], false).unwrap()
+        );
+
+        let static_bk = super::new_static_discovery(&Discovery::new(vec![
+            "127.0.0.1:8080".to_string(),
+        ]))
+        .unwrap();
+        static_bk.update(|_| {}).await.unwrap();
+        assert_eq!(1, static_bk.get_backend().len());
+
+        let dns_bk = super::new_dns_discover_backends(
+            &Discovery::new(vec!["api.internal".to_string()])
+                .with_dns_server("127.0.0.1:5353".to_string()),
+        );
+        assert_eq!(true, dns_bk.is_ok());
+
+        let srv_bk = super::new_srv_discover_backends(
+            &Discovery::new(vec!["_http._tcp.api.internal".to_string()])
+                .with_dns_server("127.0.0.1:5353".to_string()),
+        );
+        assert_eq!(true, srv_bk.is_ok());
+    }
 }

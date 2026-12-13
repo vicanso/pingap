@@ -908,8 +908,17 @@ mod tests {
         handle: Option<std::thread::JoinHandle<()>>,
     }
 
+    type SrvMap = HashMap<String, Vec<(u16, u16, u16, String)>>;
+
     impl MockDnsServer {
         fn start(records: HashMap<String, Vec<Ipv4Addr>>) -> Self {
+            Self::start_with_srv(records, HashMap::new())
+        }
+
+        fn start_with_srv(
+            records: HashMap<String, Vec<Ipv4Addr>>,
+            srv_records: SrvMap,
+        ) -> Self {
             let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
             let addr = socket.local_addr().unwrap().to_string();
             socket
@@ -924,7 +933,7 @@ mod tests {
                         continue;
                     };
                     if let Some(resp) =
-                        build_dns_response(&buf[..len], &records)
+                        build_dns_response(&buf[..len], &records, &srv_records)
                     {
                         let _ = socket.send_to(&resp, peer);
                     }
@@ -978,29 +987,65 @@ mod tests {
         Some((labels.join("."), qtype, qclass, offset + 4))
     }
 
+    fn encode_dns_name(name: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        for label in name
+            .trim_end_matches('.')
+            .split('.')
+            .filter(|s| !s.is_empty())
+        {
+            out.push(label.len() as u8);
+            out.extend_from_slice(label.as_bytes());
+        }
+        out.push(0);
+        out
+    }
+
     fn build_dns_response(
         req: &[u8],
         records: &HashMap<String, Vec<Ipv4Addr>>,
+        srv_records: &SrvMap,
     ) -> Option<Vec<u8>> {
         let (qname, qtype, qclass, q_end) = parse_dns_question(req)?;
-        let (rcode, answers) = match records.get(&qname) {
-            Some(ips) if qtype == 1 && qclass == 1 => (0u8, ips.as_slice()),
-            Some(_) => (0u8, &[][..]),
-            None => (3u8, &[][..]),
+        let a_answers: &[Ipv4Addr] = if qtype == 1 && qclass == 1 {
+            records.get(&qname).map_or(&[], Vec::as_slice)
+        } else {
+            &[]
         };
-        let mut resp = Vec::with_capacity(q_end + answers.len() * 16);
+        let srv_answers: &[(u16, u16, u16, String)] =
+            if qtype == 33 && qclass == 1 {
+                srv_records.get(&qname).map_or(&[], Vec::as_slice)
+            } else {
+                &[]
+            };
+        let exists =
+            records.contains_key(&qname) || srv_records.contains_key(&qname);
+        let rcode = if exists { 0u8 } else { 3u8 };
+        let ancount = (a_answers.len() + srv_answers.len()) as u16;
+        let mut resp = Vec::with_capacity(q_end + 128);
         resp.extend_from_slice(&req[0..2]);
         resp.push(0x84 | (req[2] & 0x01));
         resp.push(0x80 | (rcode & 0x0F));
         resp.extend_from_slice(&1u16.to_be_bytes());
-        resp.extend_from_slice(&(answers.len() as u16).to_be_bytes());
+        resp.extend_from_slice(&ancount.to_be_bytes());
         resp.extend_from_slice(&[0, 0, 0, 0]);
         resp.extend_from_slice(&req[12..q_end]);
-        for ip in answers {
+        for ip in a_answers {
             resp.extend_from_slice(&[0xC0, 0x0C, 0, 1, 0, 1]);
             resp.extend_from_slice(&60u32.to_be_bytes());
             resp.extend_from_slice(&[0, 4]);
             resp.extend_from_slice(&ip.octets());
+        }
+        for (priority, weight, port, target) in srv_answers {
+            let encoded = encode_dns_name(target);
+            let rdlength = (6 + encoded.len()) as u16;
+            resp.extend_from_slice(&[0xC0, 0x0C, 0, 33, 0, 1]);
+            resp.extend_from_slice(&60u32.to_be_bytes());
+            resp.extend_from_slice(&rdlength.to_be_bytes());
+            resp.extend_from_slice(&priority.to_be_bytes());
+            resp.extend_from_slice(&weight.to_be_bytes());
+            resp.extend_from_slice(&port.to_be_bytes());
+            resp.extend_from_slice(&encoded);
         }
         Some(resp)
     }
@@ -1474,5 +1519,161 @@ mod tests {
                 backend.addr
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_srv_lookup_discover_and_failures() {
+        let mut records = HashMap::new();
+        records.insert(
+            "a.pingap.test".to_string(),
+            vec![Ipv4Addr::new(10, 1, 0, 1)],
+        );
+        records.insert(
+            "b.pingap.test".to_string(),
+            vec![Ipv4Addr::new(10, 1, 0, 2)],
+        );
+        let mut srv_records = HashMap::new();
+        srv_records.insert(
+            "_http._tcp.api.pingap.test".to_string(),
+            vec![
+                (10, 10, 8080, "a.pingap.test.".to_string()),
+                (10, 30, 8081, "b.pingap.test.".to_string()),
+                (20, 5, 9090, "missing.pingap.test.".to_string()),
+            ],
+        );
+        srv_records.insert(
+            "_http._tcp.unresolvable.pingap.test".to_string(),
+            vec![(10, 1, 8080, "missing.pingap.test.".to_string())],
+        );
+        let server = MockDnsServer::start_with_srv(records, srv_records);
+
+        let mut srv_dns =
+            Dns::new(&["_http._tcp.api.pingap.test".to_string()], false, true)
+                .unwrap()
+                .with_name_server(server.addr());
+        srv_dns.srv = true;
+
+        let (backends, _) = srv_dns.discover().await.unwrap();
+        let listed: Vec<(String, usize)> = backends
+            .iter()
+            .map(|b| (b.addr.to_string(), b.weight))
+            .collect();
+        assert_eq!(
+            vec![
+                ("10.1.0.1:8080".to_string(), 1),
+                ("10.1.0.2:8081".to_string(), 3),
+            ],
+            listed
+        );
+
+        // Second SRV discover with all targets failing returns error.
+        let mut bad_srv = Dns::new(
+            &["_http._tcp.unresolvable.pingap.test".to_string()],
+            false,
+            true,
+        )
+        .unwrap()
+        .with_name_server(server.addr());
+        bad_srv.srv = true;
+        let Err(err) = bad_srv.lookup_srv().await else {
+            panic!("expected srv lookup failure");
+        };
+        let err = err.to_string();
+        assert!(err.contains("resolve dns srv failed"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn test_dns_discover_notifications_cache_and_resolver_refresh() {
+        use pingap_core::{Notification, NotificationData};
+        use std::sync::Mutex as StdMutex;
+
+        struct Collector(Arc<StdMutex<Vec<NotificationData>>>);
+        #[async_trait::async_trait]
+        impl Notification for Collector {
+            async fn notify(&self, data: NotificationData) {
+                self.0.lock().unwrap().push(data);
+            }
+        }
+
+        let mut records = HashMap::new();
+        records.insert(
+            "api.pingap.test".to_string(),
+            vec![Ipv4Addr::new(198, 51, 100, 1)],
+        );
+        let server = MockDnsServer::start(records);
+
+        let notifications = Arc::new(StdMutex::new(Vec::new()));
+        let sender: Arc<NotificationSender> =
+            Arc::new(Box::new(Collector(notifications.clone())));
+
+        // Partial failure: notifies once on fresh failure, suppressed on cached hit and unchanged repeat.
+        let partial = Dns::new(
+            &[
+                "missing.pingap.test:80".to_string(),
+                "api.pingap.test:80".to_string(),
+            ],
+            false,
+            true,
+        )
+        .unwrap()
+        .with_name_server(server.addr())
+        .with_sender(Some(sender.clone()));
+
+        let (b1, _) = partial.discover().await.unwrap();
+        assert_eq!(1, b1.len());
+        assert_eq!(1, notifications.lock().unwrap().len());
+
+        // Cached round does not send duplicate failure notification.
+        let (b2, _) = partial.discover().await.unwrap();
+        assert_eq!(b1, b2);
+        assert_eq!(1, notifications.lock().unwrap().len());
+
+        // Force cache expiry so DNS runs again with the exact same failed host; still suppressed!
+        partial
+            .discovery_cache
+            .lock()
+            .await
+            .as_mut()
+            .unwrap()
+            .valid_until = Instant::now() - Duration::from_secs(1);
+        let _ = partial.discover().await.unwrap();
+        assert_eq!(1, notifications.lock().unwrap().len());
+
+        // Total failure notifies with resolve error.
+        let failing =
+            Dns::new(&["missing.pingap.test:80".to_string()], false, true)
+                .unwrap()
+                .with_name_server(server.addr())
+                .with_sender(Some(sender));
+        assert_eq!(true, failing.discover().await.is_err());
+        assert_eq!(2, notifications.lock().unwrap().len());
+
+        // get_resolver reuses within RESOLVER_REFRESH and rebuilds after expiry.
+        let r1 = partial.get_resolver().await.unwrap();
+        let r2 = partial.get_resolver().await.unwrap();
+        assert_eq!(true, Arc::ptr_eq(&r1, &r2));
+        partial.resolver.lock().await.as_mut().unwrap().built_at =
+            Instant::now() - RESOLVER_REFRESH - Duration::from_secs(1);
+        let r3 = partial.get_resolver().await.unwrap();
+        assert_eq!(false, Arc::ptr_eq(&r1, &r3));
+    }
+
+    #[test]
+    fn test_read_system_conf_and_options() {
+        let dns = Dns::new(&["api".to_string()], false, false)
+            .unwrap()
+            .with_domain("corp.local".to_string())
+            .with_search("a.local,not a valid domain!,b.local".to_string())
+            .with_name_server("127.0.0.1:5353".to_string());
+        let (cfg, opts) = dns.read_system_conf().unwrap();
+        assert_eq!(Some(&Name::from_str("corp.local").unwrap()), cfg.domain());
+        assert_eq!(LookupIpStrategy::Ipv4AndIpv6, opts.ip_strategy);
+
+        // Empty name_server falls back to system name servers; ipv4_only toggles strategy.
+        let mut dns_empty_ns =
+            Dns::new(&["api".to_string()], false, true).unwrap();
+        dns_empty_ns.name_server = Some("   ".to_string());
+        let (_, opts_v4) = dns_empty_ns.read_system_conf().unwrap();
+        assert_eq!(LookupIpStrategy::Ipv4Only, opts_v4.ip_strategy);
     }
 }

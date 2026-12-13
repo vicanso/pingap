@@ -495,4 +495,39 @@ mod tests {
         assert_eq!("", plain.peer_template.sni);
         assert_eq!("/chat", plain.path);
     }
+
+    #[tokio::test]
+    async fn test_websocket_check_closed_port_and_callback_summary() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let listener =
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = listener.local_addr().unwrap().to_string();
+        drop(listener);
+
+        let notified = Arc::new(AtomicBool::new(false));
+        struct Obs(Arc<AtomicBool>);
+        #[async_trait::async_trait]
+        impl pingora::lb::health_check::HealthObserve for Obs {
+            async fn observe(&self, _: &Backend, healthy: bool) {
+                self.0.store(healthy, Ordering::SeqCst);
+            }
+        }
+        let conf = must_parse(&format!(
+            "ws://{closed_addr}/ws?connection_timeout=200ms&read_timeout=200ms"
+        ));
+        let hc = WebSocketHealthCheck::new(
+            "ws_cb",
+            &conf,
+            Some(Box::new(Obs(notified.clone()))),
+        );
+        let backend = Backend::new(&closed_addr).unwrap();
+        assert_eq!(
+            format!("ws_cb: {closed_addr}"),
+            hc.backend_summary(&backend)
+        );
+        assert_eq!(true, hc.check(&backend).await.is_err());
+        hc.health_status_change(&backend, true).await;
+        assert_eq!(true, notified.load(Ordering::SeqCst));
+    }
 }

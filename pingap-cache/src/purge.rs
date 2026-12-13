@@ -260,4 +260,64 @@ mod tests {
             file.cache.get(KEY2, b"site_a").await.unwrap().is_none()
         );
     }
+
+    #[tokio::test]
+    async fn test_apply_purge_event_memory_namespace_and_missing_entries() {
+        let _guard = crate::MEMORY_BACKEND_TEST_LOCK.lock().await;
+        let obj = CacheObject {
+            meta: (Bytes::from_static(b"m0"), Bytes::from_static(b"m1")),
+            body: Bytes::from_static(b"payload"),
+        };
+
+        let mem = new_cache_backend("memory://").unwrap();
+        mem.cache.put("existing-key", b"ns", obj).await.unwrap();
+
+        // Memory backend does not support namespace purge -> returns Ok(0).
+        let ns_removed = apply_purge_event(&CachePurgeEvent::namespace(
+            None,
+            "ns".to_string(),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(0, ns_removed);
+
+        // Mixed missing + existing entries on memory only counts hits removed.
+        let mixed = apply_purge_event(&CachePurgeEvent::entries(
+            None,
+            vec![
+                CachePurgeEntry {
+                    key: "never-stored".to_string(),
+                    namespace: "ns".to_string(),
+                },
+                CachePurgeEntry {
+                    key: "existing-key".to_string(),
+                    namespace: "ns".to_string(),
+                },
+            ],
+        ))
+        .await
+        .unwrap();
+        assert_eq!(1, mixed);
+
+        // File backend counts each entry removal that returns Ok (even absent).
+        let dir = TempDir::new().unwrap();
+        let dir_str = dir.path().to_string_lossy().to_string();
+        let file = new_cache_backend(&dir_str).unwrap();
+        let file_removed = apply_purge_event(&CachePurgeEvent::entries(
+            file.directory.clone(),
+            vec![
+                CachePurgeEntry {
+                    key: "000000000000000000000000000000aa".to_string(),
+                    namespace: "ns".to_string(),
+                },
+                CachePurgeEntry {
+                    key: "000000000000000000000000000000bb".to_string(),
+                    namespace: "ns".to_string(),
+                },
+            ],
+        ))
+        .await
+        .unwrap();
+        assert_eq!(2, file_removed);
+    }
 }

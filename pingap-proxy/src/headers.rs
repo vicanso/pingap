@@ -373,4 +373,39 @@ mod tests {
                 .unwrap()
         );
     }
+
+    #[tokio::test]
+    async fn test_proxy_headers_missing_location_and_unresolved_dynamic() {
+        let session = new_session().await;
+        let ctx_no_loc = Ctx::default();
+        let mut header = RequestHeader::build("GET", b"/", None).unwrap();
+        set_append_proxy_headers(&session, &ctx_no_loc, &mut header);
+        assert_eq!(true, header.headers.is_empty());
+
+        let location = Arc::new(
+            Location::new(
+                "dyn",
+                &LocationConf {
+                    proxy_set_headers: Some(vec![
+                        "x-missing:$not_a_real_var".to_string(),
+                        "x-conn-id::connection_id".to_string(),
+                    ]),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        let mut ctx = Ctx::default();
+        ctx.conn.id = 42;
+        ctx.upstream.location_instance = Some(location);
+        set_append_proxy_headers(&session, &ctx, &mut header);
+        assert_eq!(
+            "$not_a_real_var",
+            header.headers.get("x-missing").unwrap().to_str().unwrap()
+        );
+        assert_eq!(
+            "42",
+            header.headers.get("x-conn-id").unwrap().to_str().unwrap()
+        );
+    }
 }

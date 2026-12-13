@@ -175,6 +175,7 @@ mod tests {
         let plugin =
             new_plugin("rate = \"1kb\"\nafter = \"2kb\"\npath = \"^/files/\"")
                 .unwrap();
+        assert_eq!(false, plugin.config_key().is_empty());
         let paced = async |target: &str, step: PluginStep| {
             let input = format!("GET {target} HTTP/1.1\r\n\r\n");
             let mock_io = Builder::new().read(input.as_bytes()).build();

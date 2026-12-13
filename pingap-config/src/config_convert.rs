@@ -323,4 +323,194 @@ mod tests {
             Err(err) => panic!("expected a duplicate location, got {err}"),
         }
     }
+
+    fn kv_table(k: &str, v: &str) -> TomlMap<String, TomlValue> {
+        let mut t = TomlMap::new();
+        t.insert(k.to_string(), TomlValue::String(v.to_string()));
+        t
+    }
+
+    fn nested_table(
+        name: &str,
+        inner: TomlMap<String, TomlValue>,
+    ) -> TomlMap<String, TomlValue> {
+        let mut t = TomlMap::new();
+        t.insert(name.to_string(), TomlValue::Table(inner));
+        t
+    }
+
+    #[test]
+    fn test_assemble_toml_happy_path_and_all_duplicate_sections() {
+        let blocks = vec![
+            ConfigBlock::Basic(kv_table("name", "pingap-gw")),
+            ConfigBlock::Server(
+                "http".to_string(),
+                ParsedServer {
+                    server: kv_table("addr", "0.0.0.0:8080"),
+                    locations: nested_table("from_srv", kv_table("path", "/s")),
+                    upstreams: nested_table(
+                        "up_srv",
+                        kv_table("addrs", "127.0.0.1:80"),
+                    ),
+                    plugins: nested_table(
+                        "plug_srv",
+                        kv_table("category", "stats"),
+                    ),
+                    certificates: nested_table(
+                        "cert_srv",
+                        kv_table("domains", "a.com"),
+                    ),
+                },
+            ),
+            ConfigBlock::Stream(
+                "tcp".to_string(),
+                kv_table("addr", "0.0.0.0:9000"),
+            ),
+            ConfigBlock::Location(
+                "api".to_string(),
+                ParsedLocation {
+                    location: kv_table("path", "/api"),
+                    upstreams: nested_table(
+                        "up_loc",
+                        kv_table("addrs", "127.0.0.1:81"),
+                    ),
+                    plugins: nested_table(
+                        "plug_loc",
+                        kv_table("category", "gzip"),
+                    ),
+                },
+            ),
+            ConfigBlock::Upstream(
+                "up_top".to_string(),
+                kv_table("addrs", "127.0.0.1:82"),
+            ),
+            ConfigBlock::Plugin(
+                "plug_top".to_string(),
+                kv_table("category", "cors"),
+            ),
+            ConfigBlock::Certificate(
+                "cert_top".to_string(),
+                kv_table("domains", "b.com"),
+            ),
+            ConfigBlock::Storage(
+                "store1".to_string(),
+                kv_table("category", "secret"),
+            ),
+        ];
+        let toml_str = assemble_toml(blocks).unwrap();
+        let parsed: TomlValue = toml::from_str(&toml_str).unwrap();
+        assert_eq!("pingap-gw", parsed["basic"]["name"].as_str().unwrap());
+        assert_eq!(
+            "0.0.0.0:8080",
+            parsed["servers"]["http"]["addr"].as_str().unwrap()
+        );
+        assert_eq!(
+            "0.0.0.0:9000",
+            parsed["streams"]["tcp"]["addr"].as_str().unwrap()
+        );
+        assert_eq!(
+            "/s",
+            parsed["locations"]["from_srv"]["path"].as_str().unwrap()
+        );
+        assert_eq!(
+            "/api",
+            parsed["locations"]["api"]["path"].as_str().unwrap()
+        );
+        assert_eq!(
+            "127.0.0.1:80",
+            parsed["upstreams"]["up_srv"]["addrs"].as_str().unwrap()
+        );
+        assert_eq!(
+            "127.0.0.1:81",
+            parsed["upstreams"]["up_loc"]["addrs"].as_str().unwrap()
+        );
+        assert_eq!(
+            "127.0.0.1:82",
+            parsed["upstreams"]["up_top"]["addrs"].as_str().unwrap()
+        );
+        assert_eq!(
+            "stats",
+            parsed["plugins"]["plug_srv"]["category"].as_str().unwrap()
+        );
+        assert_eq!(
+            "gzip",
+            parsed["plugins"]["plug_loc"]["category"].as_str().unwrap()
+        );
+        assert_eq!(
+            "cors",
+            parsed["plugins"]["plug_top"]["category"].as_str().unwrap()
+        );
+        assert_eq!(
+            "a.com",
+            parsed["certificates"]["cert_srv"]["domains"]
+                .as_str()
+                .unwrap()
+        );
+        assert_eq!(
+            "b.com",
+            parsed["certificates"]["cert_top"]["domains"]
+                .as_str()
+                .unwrap()
+        );
+        assert_eq!(
+            "secret",
+            parsed["storages"]["store1"]["category"].as_str().unwrap()
+        );
+
+        // Duplicate checks across remaining sections
+        let empty_srv = |name: &str| {
+            ConfigBlock::Server(
+                name.to_string(),
+                ParsedServer {
+                    server: table(),
+                    locations: table(),
+                    upstreams: table(),
+                    plugins: table(),
+                    certificates: table(),
+                },
+            )
+        };
+        assert!(
+            assemble_toml(vec![empty_srv("dup"), empty_srv("dup")])
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate \"dup\" in servers")
+        );
+        assert!(
+            assemble_toml(vec![
+                ConfigBlock::Upstream("u".to_string(), table()),
+                ConfigBlock::Upstream("u".to_string(), table()),
+            ])
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate \"u\" in upstreams")
+        );
+        assert!(
+            assemble_toml(vec![
+                ConfigBlock::Certificate("c".to_string(), table()),
+                ConfigBlock::Certificate("c".to_string(), table()),
+            ])
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate \"c\" in certificates")
+        );
+        assert!(
+            assemble_toml(vec![
+                ConfigBlock::Stream("s".to_string(), table()),
+                ConfigBlock::Stream("s".to_string(), table()),
+            ])
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate \"s\" in streams")
+        );
+        assert!(
+            assemble_toml(vec![
+                ConfigBlock::Storage("st".to_string(), table()),
+                ConfigBlock::Storage("st".to_string(), table()),
+            ])
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate \"st\" in storages")
+        );
+    }
 }

@@ -765,4 +765,67 @@ mod tests {
         assert_eq!(true, output.contains("GET /c 200"), "{output}");
         assert_eq!(false, output.contains("GET /d 200"), "{output}");
     }
+
+    #[tokio::test]
+    async fn test_async_logger_batch_drain_and_retention() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("batch.log");
+        let old_rolled = dir.path().join("batch.log.2020-01-01");
+        let fresh_rolled = dir.path().join("batch.log.2099-01-01");
+        std::fs::write(&old_rolled, "old\n").unwrap();
+        std::fs::write(&fresh_rolled, "fresh\n").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&old_rolled)
+            .unwrap()
+            .set_modified(
+                std::time::SystemTime::now() - Duration::from_secs(3600),
+            )
+            .unwrap();
+
+        let (sender, task) = new_async_logger(&format!(
+            "{}?flush_timeout=20ms&keep=10s&channel_buffer=64",
+            path.to_string_lossy()
+        ))
+        .await
+        .unwrap();
+        assert_eq!(Some(Duration::from_secs(10)), task.keep);
+
+        for i in 0..10 {
+            sender
+                .send(BytesMut::from(format!("line-{i}").as_str()))
+                .await
+                .unwrap();
+        }
+        drop(sender);
+        let (_stop, shutdown) = tokio::sync::watch::channel(false);
+        task.start(shutdown).await;
+
+        let content = read_logged(dir.path(), "batch.log");
+        for i in 0..10 {
+            assert!(content.contains(&format!("line-{i}\n")), "{content}");
+        }
+
+        // Calling remove_old_files directly triggers retention cleanup on blocking pool.
+        super::remove_old_files(
+            &LogFiles {
+                dir: dir.path().to_string_lossy().to_string(),
+                prefix: "batch.log".to_string(),
+            },
+            Duration::from_secs(10),
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while old_rolled.exists() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(false, old_rolled.exists());
+        assert_eq!(true, fresh_rolled.exists());
+
+        // `keep` on non-file target is ignored cleanly (`keep: None`).
+        let (_s, stdout_task) =
+            new_async_logger("stdout?keep=1d&channel_buffer=8")
+                .await
+                .unwrap();
+        assert_eq!(None, stdout_task.keep);
+    }
 }

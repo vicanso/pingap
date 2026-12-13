@@ -58,3 +58,46 @@ pub static CACHE_WRITING_TIME: LazyLock<Box<Histogram>> = LazyLock::new(|| {
         .expect("Failed to register CACHE_WRITING_TIME histogram metric"),
     )
 });
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pretty_assertions::assert_eq;
+
+    #[test]
+    fn test_new_histogram_with_and_without_server_label() {
+        let plain = new_histogram(
+            "",
+            "test_cache_plain_hist",
+            "plain help",
+            &[0.01, 0.1, 1.0],
+        )
+        .unwrap();
+        plain.observe(0.05);
+        assert_eq!(1, plain.get_sample_count());
+
+        let labeled = new_histogram(
+            "edge-a",
+            "test_cache_labeled_hist",
+            "labeled help",
+            &[0.01, 0.1],
+        )
+        .unwrap();
+        labeled.observe(0.02);
+        assert_eq!(1, labeled.get_sample_count());
+
+        let invalid = new_histogram("", "", "missing name", &[0.1]);
+        assert_eq!(true, invalid.is_err());
+    }
+
+    #[test]
+    fn test_cache_timing_histograms_record_observations() {
+        let before_read = CACHE_READING_TIME.get_sample_count();
+        CACHE_READING_TIME.observe(0.002);
+        assert_eq!(before_read + 1, CACHE_READING_TIME.get_sample_count());
+
+        let before_write = CACHE_WRITING_TIME.get_sample_count();
+        CACHE_WRITING_TIME.observe(0.015);
+        assert_eq!(before_write + 1, CACHE_WRITING_TIME.get_sample_count());
+    }
+}

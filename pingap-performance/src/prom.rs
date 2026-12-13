@@ -3223,4 +3223,128 @@ mod tests {
         drop(sharded);
         assert_eq!(1, drop_hist.get_sample_count());
     }
+
+    #[tokio::test]
+    async fn test_prometheus_push_service_and_metric_error_paths() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let p = Arc::new(new_prometheus("push-srv").unwrap());
+
+        assert_eq!(
+            true,
+            new_prometheus_push_service("bad", "not a valid url", p.clone())
+                .is_err()
+        );
+        assert_eq!(true, new_int_counter("s", "", "h").is_err());
+        assert_eq!(true, new_int_gauge("s", "", "h").is_err());
+        assert_eq!(true, new_int_counter_vec("s", "", "h", &["k"]).is_err());
+        assert_eq!(true, new_int_gauge_vec("s", "", "h", &["k"]).is_err());
+        assert_eq!(true, new_gauge_vec("s", "", "h", &["k"]).is_err());
+        assert_eq!(true, new_histogram("s", "", "h", &[1.0]).is_err());
+        assert_eq!(
+            true,
+            new_histogram_vec("s", "", "h", &["k"], &[1.0]).is_err()
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::<(String, usize)>::new()));
+        let reqs_bg = requests.clone();
+
+        let server = std::thread::spawn(move || {
+            for (idx, stream) in listener.incoming().take(2).enumerate() {
+                let mut stream = stream.unwrap();
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) =
+                            raw.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let head = String::from_utf8_lossy(&raw[..pos + 4]);
+                        for line in head.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && raw.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                let head = String::from_utf8_lossy(
+                    &raw[..header_end.unwrap_or(raw.len())],
+                )
+                .to_string();
+                let body_len =
+                    raw.len().saturating_sub(header_end.unwrap_or(raw.len()));
+                reqs_bg.lock().unwrap().push((head, body_len));
+                let status = if idx == 0 {
+                    "200 OK"
+                } else {
+                    "500 Internal Server Error"
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let push_url = format!(
+            "http://alice:s3cret@{addr}/metrics/job/{HOST_NAME_TAG}?interval=120s"
+        );
+        let task = new_prometheus_push_service("push-ok", &push_url, p.clone())
+            .unwrap();
+        // count=1 does not match offset=2: skipped without HTTP push.
+        assert_eq!(true, task.execute(1).await.unwrap());
+        assert_eq!(0, requests.lock().unwrap().len());
+        // count=2 pushes 200 OK; count=4 pushes 500 Internal Server Error.
+        assert_eq!(true, task.execute(2).await.unwrap());
+        assert_eq!(true, task.execute(4).await.unwrap());
+        server.join().unwrap();
+
+        {
+            let captured = requests.lock().unwrap();
+            assert_eq!(2, captured.len());
+            let expected_path = format!("/metrics/job/{}", get_hostname());
+            assert_eq!(true, captured[0].0.contains(&expected_path));
+            assert_eq!(
+                true,
+                captured[0]
+                    .0
+                    .to_ascii_lowercase()
+                    .contains("authorization: basic ")
+            );
+            assert_eq!(true, captured[0].1 > 0);
+        }
+
+        // Connection-refused error path is logged and still returns Ok(true).
+        let closed_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+        let closed_task = new_prometheus_push_service(
+            "push-err",
+            &format!("http://{closed_addr}/metrics"),
+            p,
+        )
+        .unwrap();
+        assert_eq!(true, closed_task.execute(0).await.unwrap());
+    }
 }

@@ -341,4 +341,79 @@ type = "deny"
         };
         assert_eq!(StatusCode::FORBIDDEN, resp.status);
     }
+
+    #[tokio::test]
+    async fn test_referer_restriction_allow_dry_run_and_step() {
+        let allow = RefererRestriction::new(
+            &toml::from_str::<PluginConf>(
+                r#"
+referer_list = ["allowed.example", "*.sub.example"]
+type = "allow"
+message = "blocked"
+"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(false, allow.config_key().is_empty());
+
+        async fn run(
+            plugin: &RefererRestriction,
+            step: PluginStep,
+            req: &str,
+        ) -> (RequestPluginResult, Ctx) {
+            let mock_io = Builder::new().read(req.as_bytes()).build();
+            let mut session = Session::new_h1(Box::new(mock_io));
+            session.read_request().await.unwrap();
+            let mut ctx = Ctx::default();
+            let res = plugin
+                .handle_request(step, &mut session, &mut ctx)
+                .await
+                .unwrap();
+            (res, ctx)
+        }
+
+        // Wrong step -> Skipped.
+        assert_eq!(
+            RequestPluginResult::Skipped,
+            run(&allow, PluginStep::ProxyUpstream, "GET / HTTP/1.1\r\n\r\n")
+                .await
+                .0
+        );
+        // Matching suffix referer -> Continue.
+        assert_eq!(
+            RequestPluginResult::Continue,
+            run(
+                &allow,
+                PluginStep::Request,
+                "GET / HTTP/1.1\r\nReferer: https://app.sub.example/p\r\n\r\n",
+            )
+            .await
+            .0
+        );
+        // Missing or unparsable referer in allow mode -> 403 custom message.
+        for req in [
+            "GET / HTTP/1.1\r\n\r\n",
+            "GET / HTTP/1.1\r\nReferer: not a url\r\n\r\n",
+        ] {
+            let (res, _) = run(&allow, PluginStep::Request, req).await;
+            let RequestPluginResult::Respond(resp) = res else {
+                panic!("expected 403 for {req}");
+            };
+            assert_eq!(StatusCode::FORBIDDEN, resp.status);
+            assert_eq!(Bytes::from_static(b"blocked"), resp.body);
+        }
+
+        // Dry-run allows denied request through and leaves a note on Ctx.
+        let dry = RefererRestriction::new(
+            &toml::from_str::<PluginConf>(
+                "referer_list = [\"allowed.example\"]\ntype = \"allow\"\ndry_run = true",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let (res, _) =
+            run(&dry, PluginStep::Request, "GET / HTTP/1.1\r\n\r\n").await;
+        assert_eq!(RequestPluginResult::Continue, res);
+    }
 }

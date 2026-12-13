@@ -279,3 +279,132 @@ mod imp {
 }
 
 pub use imp::LoadedCertificate;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pretty_assertions::assert_eq;
+    use rcgen::{
+        BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair,
+        PKCS_ECDSA_P256_SHA256, PKCS_RSA_SHA256,
+    };
+
+    fn ecdsa_chain_and_key() -> (Vec<Vec<u8>>, Vec<u8>) {
+        let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut ca_params =
+            CertificateParams::new(vec!["ca.test".to_string()]).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let ca_issuer = Issuer::from_params(&ca_params, &ca_key);
+
+        let leaf_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let leaf_params =
+            CertificateParams::new(vec!["leaf.test".to_string()]).unwrap();
+        let leaf_cert = leaf_params.signed_by(&leaf_key, &ca_issuer).unwrap();
+
+        (
+            vec![leaf_cert.pem().into_bytes(), ca_cert.pem().into_bytes()],
+            leaf_key.serialize_pem().into_bytes(),
+        )
+    }
+
+    #[test]
+    fn test_loaded_certificate_common_paths_and_errors() {
+        let (pems, key_pem) = ecdsa_chain_and_key();
+
+        // Empty certs rejected
+        assert_eq!(true, LoadedCertificate::from_pem(&[], &key_pem).is_err());
+        // Invalid cert PEM rejected
+        assert_eq!(
+            true,
+            LoadedCertificate::from_pem(&[b"not-a-cert".to_vec()], &key_pem)
+                .is_err()
+        );
+        // Invalid key PEM rejected
+        assert_eq!(
+            true,
+            LoadedCertificate::from_pem(&pems, b"not-a-key").is_err()
+        );
+        // Mismatched key rejected
+        let other_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        assert_eq!(
+            true,
+            LoadedCertificate::from_pem(
+                &pems,
+                other_key.serialize_pem().as_bytes()
+            )
+            .is_err()
+        );
+
+        // Valid ECDSA leaf + chain
+        let loaded = LoadedCertificate::from_pem(&pems, &key_pem).unwrap();
+        assert_eq!(false, loaded.is_rsa());
+        assert_eq!(true, !loaded.leaf_der().unwrap().is_empty());
+
+        assert_eq!(false, loaded.has_staple(100));
+        loaded.set_staple(Some((vec![1, 2, 3], 200)));
+        assert_eq!(true, loaded.has_staple(199));
+        assert_eq!(false, loaded.has_staple(200));
+        loaded.set_staple(None);
+        assert_eq!(false, loaded.has_staple(100));
+
+        // RSA key detection
+        let rsa_key = KeyPair::generate_for(&PKCS_RSA_SHA256).unwrap();
+        let rsa_params =
+            CertificateParams::new(vec!["rsa.test".to_string()]).unwrap();
+        let rsa_cert = rsa_params.self_signed(&rsa_key).unwrap();
+        let rsa_loaded = LoadedCertificate::from_pem(
+            &[rsa_cert.pem().into_bytes()],
+            rsa_key.serialize_pem().as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(true, rsa_loaded.is_rsa());
+    }
+
+    #[cfg(feature = "openssl")]
+    #[test]
+    fn test_loaded_certificate_openssl_specifics() {
+        use pingora::tls::ssl::{Ssl, SslContext, SslMethod};
+        use pingora::tls::x509::X509;
+
+        let (pems, key_pem) = ecdsa_chain_and_key();
+        let loaded = LoadedCertificate::from_pem(&pems, &key_pem).unwrap();
+
+        let leaf_x509 = X509::from_pem(&pems[0]).unwrap();
+        let ca_x509 = X509::from_pem(&pems[1]).unwrap();
+        assert_eq!(true, loaded.is_certificate(&leaf_x509));
+        assert_eq!(false, loaded.is_certificate(&ca_x509));
+
+        loaded.set_staple(Some((vec![9, 8, 7], 500)));
+        assert_eq!(vec![9, 8, 7], loaded.staple(499).unwrap().0);
+        assert_eq!(true, loaded.staple(500).is_none());
+
+        let ctx = SslContext::builder(SslMethod::tls_server())
+            .unwrap()
+            .build();
+        let mut ssl = Ssl::new(&ctx).unwrap();
+        loaded.apply(&mut ssl);
+        assert_eq!(true, ssl.certificate().is_some());
+    }
+
+    #[cfg(feature = "tls-rustls")]
+    #[test]
+    fn test_loaded_certificate_rustls_specifics() {
+        let (pems, key_pem) = ecdsa_chain_and_key();
+        let loaded = LoadedCertificate::from_pem(&pems, &key_pem).unwrap();
+
+        let base = loaded.certified_key();
+        assert_eq!(None, base.ocsp);
+
+        // Fresh OCSP staple is returned with CertifiedKey
+        let future = (pingap_core::now_sec() as i64) + 3600;
+        loaded.set_staple(Some((vec![4, 5, 6], future)));
+        let stapled = loaded.certified_key();
+        assert_eq!(Some(vec![4, 5, 6]), stapled.ocsp);
+
+        // Expired staple falls back to unstapled key
+        loaded.set_staple(Some((vec![4, 5, 6], 1)));
+        let expired = loaded.certified_key();
+        assert_eq!(None, expired.ocsp);
+    }
+}

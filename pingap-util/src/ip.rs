@@ -311,5 +311,18 @@ mod tests {
         };
         assert_eq!(Ok(true), v6_all.is_match("fe80::1"));
         assert_eq!(Ok(false), v6_all.is_match("8.8.8.8"));
+
+        // `::ffff:0:0/95` has prefix < 96 so it stays IPv6, while `::ffff:192.0.2.0/120` canonicalizes to IPv4.
+        let rules = IpRules::try_new(&[
+            "::ffff:0:0/95",
+            "::ffff:192.0.2.0/120",
+            "::ffff:10.0.0.5",
+        ])
+        .unwrap();
+        assert_eq!(Ok(true), rules.is_match("192.0.2.42"));
+        assert_eq!(Ok(true), rules.is_match("::ffff:192.0.2.42"));
+        assert_eq!(Ok(true), rules.is_match("10.0.0.5"));
+        assert_eq!(Ok(true), rules.is_match("::ffff:10.0.0.5"));
+        assert_eq!(Ok(false), rules.is_match("198.51.100.1"));
     }
 }

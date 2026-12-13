@@ -245,4 +245,51 @@ mod tests {
         }
         assert!(get_provider("together-0").is_none());
     }
+
+    #[test]
+    fn test_provider_upsert_replace_remove_if_same_and_shutdown() {
+        use opentelemetry::trace::TracerProvider;
+
+        let _guard = crate::tracer::OTEL_TEST_LOCK.blocking_lock();
+        let name = "provider-lifecycle-test";
+        let _ = remove_provider(name);
+
+        let p1 = SdkTracerProvider::builder().build();
+        let p2 = SdkTracerProvider::builder().build();
+        let prop1 = TextMapCompositePropagator::new(vec![]);
+        let prop2 = TextMapCompositePropagator::new(vec![]);
+
+        let (e1, prev1) = upsert_provider(
+            name,
+            Some("http://127.0.0.1:4317".to_string()),
+            p1,
+            prop1,
+        );
+        assert!(prev1.is_none());
+        assert_eq!(
+            Some("http://127.0.0.1:4317".to_string()),
+            provider_endpoint(name)
+        );
+
+        // Same-provider check ignores stale handle after upsert replaces it.
+        let (e2, prev2) = upsert_provider(
+            name,
+            Some("http://127.0.0.1:4318".to_string()),
+            p2,
+            prop2,
+        );
+        assert!(prev2.is_some());
+        assert!(prev2.unwrap().same_provider(&e1));
+        assert!(!e2.same_provider(&e1));
+        assert!(remove_provider_if_same(name, &e1).is_none());
+        assert!(get_provider(name).is_some());
+
+        let _ = e2.tracer("unit");
+        let _ = e2.propagator();
+        assert!(remove_provider_if_same(name, &e2).is_some());
+        assert!(e2.shutdown().is_ok());
+        assert!(get_provider(name).is_none());
+        assert!(provider_endpoint(name).is_none());
+        assert!(remove_provider("never-inserted").is_none());
+    }
 }

@@ -365,4 +365,49 @@ size = 10
         assert_eq!(true, result == RequestPluginResult::Continue);
         assert_eq!(10, state.state.request_id.unwrap_or_default().len());
     }
+
+    #[tokio::test]
+    async fn test_request_id_uuid_proxy_upstream_step_and_wrong_step() {
+        let plugin = RequestId::new(
+            &toml::from_str::<PluginConf>(
+                r#"
+step = "proxy_upstream"
+algorithm = "uuid"
+header_name = "x-trace-id"
+"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(PluginStep::ProxyUpstream, plugin.step());
+        assert_eq!(false, plugin.config_key().is_empty());
+
+        let mock_io = Builder::new().read(b"GET / HTTP/1.1\r\n\r\n").build();
+        let mut session = Session::new_h1(Box::new(mock_io));
+        session.read_request().await.unwrap();
+        let mut ctx = Ctx::default();
+        assert_eq!(
+            RequestPluginResult::Skipped,
+            plugin
+                .handle_request(PluginStep::Request, &mut session, &mut ctx)
+                .await
+                .unwrap()
+        );
+        assert_eq!(None, ctx.state.request_id);
+
+        assert_eq!(
+            RequestPluginResult::Continue,
+            plugin
+                .handle_request(
+                    PluginStep::ProxyUpstream,
+                    &mut session,
+                    &mut ctx,
+                )
+                .await
+                .unwrap()
+        );
+        let generated = ctx.state.request_id.unwrap();
+        // UUID v4 canonical string length is 36 characters.
+        assert_eq!(36, generated.len());
+    }
 }

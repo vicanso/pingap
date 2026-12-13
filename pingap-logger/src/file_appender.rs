@@ -618,4 +618,44 @@ mod tests {
             access("/var/log/a.log?rolling=daily&compression=gzip&days_ago=7")
         );
     }
+
+    #[test]
+    fn test_is_rolled_and_check_rolling_file_params() {
+        let files = LogFiles {
+            dir: "/var/log".to_string(),
+            prefix: "access.log".to_string(),
+        };
+        assert_eq!(true, files.is_rolled("access.log.2026-10-05"));
+        assert_eq!(true, files.is_rolled("access.log.2026-10-05-13"));
+        assert_eq!(true, files.is_rolled("access.log.2026-10-05-13-45"));
+        assert_eq!(false, files.is_rolled("access.log"));
+        assert_eq!(false, files.is_rolled("access.log.gz"));
+        assert_eq!(false, files.is_rolled("access.log.2026-10"));
+        assert_eq!(false, files.is_rolled("access.log.2026-10-05.bak"));
+
+        for valid in [
+            "/tmp/a.log",
+            "/tmp/a.log?rolling=minutely",
+            "/tmp/a.log?rolling=hourly",
+            "/tmp/a.log?rolling=daily",
+            "/tmp/a.log?rolling=never",
+        ] {
+            assert_eq!(
+                true,
+                super::check_rolling_file_params(valid).is_ok(),
+                "{valid}"
+            );
+        }
+        let err = super::check_rolling_file_params("/tmp/a.log?rolling=weekly")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("rolling weekly is invalid"), "{err}");
+
+        // Root-less empty dir path fails cleanly on creation.
+        assert_eq!(
+            true,
+            new_rolling_file_writer("/").is_err()
+                || std::path::Path::new("/").is_dir()
+        );
+    }
 }

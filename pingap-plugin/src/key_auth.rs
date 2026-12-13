@@ -573,4 +573,70 @@ hide_credentials = true
             session.req_header().uri.to_string()
         );
     }
+
+    #[tokio::test]
+    async fn test_key_auth_parse_errors_wrong_step_and_delay() {
+        for (conf, expected) in [
+            ("keys = [\"k\"]", "auth key is not allowed empty"),
+            (
+                "header = \"bad header\"\nkeys = [\"k\"]",
+                "invalid header name",
+            ),
+            ("header = \"X-Key\"", "auth keys can't be empty"),
+            (
+                "header = \"X-Key\"\nkeys = [\"k\"]\ndelay = \"bad\"",
+                "expected",
+            ),
+            (
+                "header = \"X-Key\"\nkeys = [\"k\"]\nstep = \"proxy_upstream\"",
+                "Invalid step",
+            ),
+        ] {
+            let err =
+                KeyAuth::new(&toml::from_str::<PluginConf>(conf).unwrap())
+                    .err()
+                    .unwrap()
+                    .to_string();
+            assert_eq!(
+                true,
+                err.contains(expected) || err.contains("duration"),
+                "{conf}: {err}"
+            );
+        }
+
+        let auth = KeyAuth::new(
+            &toml::from_str::<PluginConf>(
+                "header = \"X-Api-Key\"\nkeys = [\"s3cret\"]\ndelay = \"1ms\"",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(false, auth.config_key().is_empty());
+
+        let mock_io = Builder::new().read(b"GET / HTTP/1.1\r\n\r\n").build();
+        let mut session = Session::new_h1(Box::new(mock_io));
+        session.read_request().await.unwrap();
+        assert_eq!(
+            RequestPluginResult::Skipped,
+            auth.handle_request(
+                PluginStep::ProxyUpstream,
+                &mut session,
+                &mut Ctx::default(),
+            )
+            .await
+            .unwrap()
+        );
+        let RequestPluginResult::Respond(resp) = auth
+            .handle_request(
+                PluginStep::Request,
+                &mut session,
+                &mut Ctx::default(),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("missing key must return 401");
+        };
+        assert_eq!(401, resp.status.as_u16());
+    }
 }

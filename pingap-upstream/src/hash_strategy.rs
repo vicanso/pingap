@@ -202,5 +202,22 @@ mod tests {
             "/vicanso/pingap",
             HashStrategy::Path.get_value(&session, &mut none)
         );
+
+        // Missing header, cookie, and query fall back to an empty string.
+        assert_eq!(
+            "",
+            HashStrategy::Header("X-Missing".to_string())
+                .get_value(&session, &mut none)
+        );
+        assert_eq!(
+            "",
+            HashStrategy::Cookie("missing_cookie".to_string())
+                .get_value(&session, &mut none)
+        );
+        assert_eq!(
+            "",
+            HashStrategy::Query("missing_q".to_string())
+                .get_value(&session, &mut none)
+        );
     }
 }

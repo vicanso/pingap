@@ -1392,6 +1392,9 @@ mod tests {
     };
     use pretty_assertions::assert_eq;
 
+    static TRUSTED_PROXIES_TEST_LOCK: tokio::sync::Mutex<()> =
+        tokio::sync::Mutex::const_new(());
+
     /// Regression: a client could name a header the proxy set in its
     /// `Connection`, and the upstream never got it.
     #[test]
@@ -1829,6 +1832,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_get_client_ip() {
+        let _guard = TRUSTED_PROXIES_TEST_LOCK.lock().await;
         let session = new_test_session(
             &["X-Forwarded-For:192.168.1.1"],
             "/vicanso/pingap?size=1",
@@ -2696,5 +2700,39 @@ mod tests {
             Some("".to_string()),
             value(&ctx, "$proxy_protocol_tlv_0x01")
         );
+    }
+
+    #[test]
+    fn test_set_trusted_proxies_toggle_and_empty_list() {
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                set_trusted_proxies(&None);
+            }
+        }
+        let _guard = TRUSTED_PROXIES_TEST_LOCK.blocking_lock();
+        let _restore = Restore;
+
+        set_trusted_proxies(&Some(vec!["127.0.0.1".to_string()]));
+        assert_eq!(true, has_trusted_proxies());
+
+        // Passing an empty list disables trusted-proxy mode.
+        set_trusted_proxies(&Some(vec![]));
+        assert_eq!(false, has_trusted_proxies());
+
+        // Only invalid entries still enable the filter (fail closed).
+        set_trusted_proxies(&Some(vec!["not-valid".to_string()]));
+        assert_eq!(true, has_trusted_proxies());
+        let parsed = TRUSTED_PROXIES.load();
+        assert_eq!(
+            false,
+            parsed
+                .as_ref()
+                .unwrap()
+                .contains("127.0.0.1".parse().unwrap())
+        );
+
+        set_trusted_proxies(&None);
+        assert_eq!(false, has_trusted_proxies());
     }
 }

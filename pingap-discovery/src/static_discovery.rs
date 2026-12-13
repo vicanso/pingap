@@ -147,5 +147,25 @@ mod tests {
 
         backends.set_enable(&b2, true);
         assert_eq!(true, backends.ready(&b2));
+
+        // set_enable on unknown backend leaves existing readiness unchanged.
+        let unknown = Backend::new("127.0.0.1:9999").unwrap();
+        backends.set_enable(&unknown, false);
+        assert_eq!(true, backends.ready(&b2));
+        assert_eq!(false, backends.ready(&unknown));
+
+        // Empty discovery succeeds and lists zero backends.
+        let empty = crate::new_static_discovery(&crate::Discovery::new(vec![]))
+            .unwrap();
+        assert_eq!(true, empty.get_backend().is_empty());
+
+        // Invalid address is rejected by new_static_discovery.
+        assert_eq!(
+            true,
+            crate::new_static_discovery(&crate::Discovery::new(vec![
+                "unix:@abstract".to_string()
+            ]))
+            .is_err()
+        );
     }
 }

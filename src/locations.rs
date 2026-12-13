@@ -81,3 +81,51 @@ pub fn try_init_locations(
     LOCATION_PROVIDER.store(locations);
     Ok(updated_locations)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_location_provider_store_get_stats_and_invalid_init_guard() {
+        let local = Provider {
+            locations: ArcSwap::from_pointee(AHashMap::new()),
+        };
+        assert!(local.get("").is_none());
+        assert!(local.get("missing").is_none());
+        assert!(local.stats().is_empty());
+
+        let loc = Arc::new(
+            Location::new(
+                "api",
+                &LocationConf {
+                    path: Some("/v1".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        let mut map = AHashMap::new();
+        map.insert("api".to_string(), loc.clone());
+        local.store(map);
+
+        assert!(local.get("").is_none());
+        assert!(Arc::ptr_eq(&loc, &local.get("api").unwrap()));
+        let stats = local.stats();
+        assert_eq!(1, stats.len());
+        assert!(stats.contains_key("api"));
+
+        // Public global provider rejects empty names cleanly and fails on invalid
+        // config before overwriting any registered locations.
+        let global = new_location_provider();
+        assert!(global.get("").is_none());
+        let bad = HashMap::from([(
+            "invalid_loc".to_string(),
+            LocationConf {
+                path: Some("~(".to_string()),
+                ..Default::default()
+            },
+        )]);
+        assert!(try_init_locations(&bad).is_err());
+    }
+}

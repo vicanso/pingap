@@ -1538,4 +1538,122 @@ mod tests {
         assert!(new_http_proxy_tracer(SRV_1).is_none());
         assert!(new_http_proxy_tracer(SRV_2).is_none());
     }
+
+    #[test]
+    fn test_validate_endpoint_parse_query_params_and_reload_edges() {
+        assert_eq!(
+            "http://localhost:4318/v1/traces",
+            endpoint_without_query(
+                "http://localhost:4318/v1/traces?header=a:b#frag"
+            )
+        );
+        // Non-URL passes validate_endpoint directly to exporter builder.
+        assert!(validate_endpoint("not a url").is_ok());
+        assert!(validate_endpoint("http://localhost:4318?protocol=http&sampler=traceidratio&sample_ratio=0.25&header=X-Auth:tok").is_ok());
+
+        for bad in [
+            "http://localhost:4318?sampler=unknown",
+            "http://localhost:4318?sampler=traceidratio&sample_ratio=1.5",
+            "http://localhost:4318?sampler=traceidratio&sample_ratio=-0.1",
+            "http://localhost:4318?sample_ratio=0.5",
+            "http://localhost:4318?protocol=quic",
+            "http://localhost:4318?header=bad-header-without-colon",
+        ] {
+            assert!(validate_endpoint(bad).is_err(), "{bad}");
+        }
+
+        let svc = TracerService::new(
+            "qp",
+            "http://127.0.0.1:4318?protocol=http/protobuf&timeout=3s&max_queue_size=1024&scheduled_delay=2s&max_export_batch_size=128&max_export_timeout=4s&sampler=parentbased_traceidratio&sample_ratio=0.1&header=X-Token:abc&max_attributes=32&max_events=16&jaeger=1&baggage=1&compression=zstd",
+        );
+        assert_eq!(Duration::from_secs(3), svc.config.timeout);
+        assert_eq!(1024, svc.config.max_queue_size);
+        assert_eq!(Duration::from_secs(2), svc.config.scheduled_delay);
+        assert_eq!(128, svc.config.max_export_batch_size);
+        assert_eq!(Duration::from_secs(4), svc.config.max_export_timeout);
+        assert!(svc.config.max_export_timeout_set);
+        assert_eq!(0.1, svc.config.sample_ratio);
+        assert_eq!(ExportProtocol::Http, svc.config.protocol);
+        assert_eq!(
+            vec![("x-token".to_string(), "abc".to_string())],
+            svc.config.headers
+        );
+        assert_eq!(32, svc.config.max_attributes);
+        assert_eq!(16, svc.config.max_events);
+        assert!(svc.config.support_jaeger_propagator);
+        assert!(svc.config.support_baggage_propagator);
+        assert_eq!(Some(Compression::Zstd), svc.config.compression);
+        assert_eq!("http://127.0.0.1:4318/v1/traces", svc.http_endpoint());
+
+        let gzip_custom = TracerService::new(
+            "qp2",
+            "https://collector.example/custom?compression=gzip&protocol=http",
+        );
+        assert_eq!(Some(Compression::Gzip), gzip_custom.config.compression);
+        assert_eq!(
+            "https://collector.example/custom",
+            gzip_custom.http_endpoint()
+        );
+
+        let _guard = OTEL_TEST_LOCK.blocking_lock();
+        assert_eq!(Ok(false), reload_server_tracer("absent-srv", None));
+        assert!(
+            reload_server_tracer(
+                "bad-srv",
+                Some("http://127.0.0.1:4318?protocol=invalid")
+            )
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_loopback_otlp_http_span_export() {
+        use opentelemetry::trace::{Span, Tracer};
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let _guard = OTEL_TEST_LOCK.lock().await;
+        const SRV: &str = "loopback-otlp-http";
+        let _ = remove_server_tracer(SRV);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let received = Arc::new(Mutex::new(Vec::<String>::new()));
+        let received_srv = received.clone();
+        let handle = std::thread::spawn(move || {
+            listener.set_nonblocking(false).unwrap();
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                received_srv
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+
+        let endpoint = format!(
+            "http://{addr}?protocol=http&scheduled_delay=20ms&timeout=1s&header=X-Otel:secret"
+        );
+        assert_eq!(Ok(true), reload_server_tracer(SRV, Some(&endpoint)));
+        // Unchanged endpoint returns Ok(false).
+        assert_eq!(Ok(false), reload_server_tracer(SRV, Some(&endpoint)));
+
+        let tracer = new_http_proxy_tracer(SRV).unwrap();
+        let mut span = tracer.start("GET /loopback");
+        span.end();
+
+        // Force flush/shutdown via shutdown_all_providers on blocking pool or directly.
+        shutdown_all_providers();
+        let _ = handle.join();
+        let reqs = received.lock().unwrap();
+        assert!(!reqs.is_empty(), "expected OTLP HTTP request on loopback");
+        let head = reqs[0].to_ascii_lowercase();
+        assert!(head.contains("post /v1/traces"), "{head}");
+        assert!(head.contains("x-otel: secret"), "{head}");
+    }
 }

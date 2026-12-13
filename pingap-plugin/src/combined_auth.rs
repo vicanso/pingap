@@ -548,4 +548,89 @@ secret = "*"
             combined_auth.validate(&session, &mut from_peer("192.168.1.10"));
         assert_eq!(true, result.is_ok());
     }
+
+    #[tokio::test]
+    async fn test_combined_auth_parse_errors_handle_request_and_superuser() {
+        use pingap_core::{Plugin, RequestPluginResult};
+
+        for (conf, expected) in [
+            ("", "authorizations is empty"),
+            ("authorizations = \"bad\"", "authorizations is not array"),
+            (
+                "authorizations = [\"bad\"]",
+                "authorizations entries must be tables",
+            ),
+            (
+                "[[authorizations]]\nsecret = \"s\"\ndeviation = 10",
+                "app_id of an authorization is empty",
+            ),
+            (
+                "[[authorizations]]\napp_id = \"a\"\nsecret = \"s\"\ndeviation = 10\nip_list = [\"not-an-ip\"]",
+                "not-an-ip",
+            ),
+        ] {
+            let err =
+                CombinedAuth::new(&toml::from_str::<PluginConf>(conf).unwrap())
+                    .err()
+                    .unwrap()
+                    .to_string();
+            assert_eq!(true, err.contains(expected), "{conf}: {err}");
+        }
+
+        let auth = CombinedAuth::new(
+            &toml::from_str::<PluginConf>(
+                r#"
+[[authorizations]]
+app_id = "super"
+secret = "*"
+"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(false, auth.config_key().is_empty());
+
+        let mock_io = Builder::new()
+            .read(b"GET /?app_id=super HTTP/1.1\r\n\r\n")
+            .build();
+        let mut session = Session::new_h1(Box::new(mock_io));
+        session.read_request().await.unwrap();
+        assert_eq!(
+            RequestPluginResult::Skipped,
+            auth.handle_request(
+                PluginStep::ProxyUpstream,
+                &mut session,
+                &mut Ctx::default(),
+            )
+            .await
+            .unwrap()
+        );
+        assert_eq!(
+            RequestPluginResult::Continue,
+            auth.handle_request(
+                PluginStep::Request,
+                &mut session,
+                &mut Ctx::default(),
+            )
+            .await
+            .unwrap()
+        );
+
+        let mock_io = Builder::new().read(b"GET / HTTP/1.1\r\n\r\n").build();
+        let mut session = Session::new_h1(Box::new(mock_io));
+        session.read_request().await.unwrap();
+        let RequestPluginResult::Respond(resp) = auth
+            .handle_request(
+                PluginStep::Request,
+                &mut session,
+                &mut Ctx::default(),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("missing app_id must return 401");
+        };
+        assert_eq!(401, resp.status.as_u16());
+        assert_eq!(true, resp.headers.is_some());
+    }
 }

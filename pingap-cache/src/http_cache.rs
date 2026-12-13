@@ -2461,4 +2461,100 @@ mod tests {
         assert!(disk_cache_2.lookup(&ds0, &span).await.unwrap().is_none());
         assert!(disk_cache_2.lookup(&ds1, &span).await.unwrap().is_none());
     }
+
+    #[tokio::test]
+    async fn test_slice_base_matching_tags_and_hit_edge_cases() {
+        let mut tags = Vec::new();
+        push_cache_tag_tokens(" alpha , beta\t\nalpha  , , gamma ", &mut tags);
+        assert_eq!(vec!["alpha", "beta", "gamma"], tags);
+
+        assert_eq!(
+            false,
+            is_slice_of_base(
+                "ns",
+                "nsGET:a.com/f",
+                "other",
+                "otherGET:a.com/f",
+            )
+        );
+        assert_eq!(false, is_slice_of_base("ns", "nsGET:a.com/f", "ns", ""));
+        assert_eq!(
+            false,
+            is_slice_of_base("ns", "nsGET:a.com/f", "ns", "otherGET:a.com/f")
+        );
+        assert_eq!(
+            false,
+            is_slice_of_base("ns", "nsGET:a.com/f", "ns", "nsGET:a.com/f")
+        );
+        assert_eq!(
+            false,
+            is_slice_of_base("ns", "nsslice=meta", "ns", "nsGET:a.com/f",)
+        );
+        assert_eq!(
+            false,
+            is_slice_of_base(
+                "ns",
+                "nsslice=bad:GET:a.com/f",
+                "ns",
+                "nsGET:a.com/f",
+            )
+        );
+        assert_eq!(
+            true,
+            is_slice_of_base(
+                "ns",
+                "nsslice=meta:GET:a.com/f",
+                "ns",
+                "nsGET:a.com/f",
+            )
+        );
+        assert_eq!(
+            true,
+            is_slice_of_base(
+                "ns",
+                "nsslice=0-99:GET:a.com/f",
+                "ns",
+                "nsGET:a.com/f",
+            )
+        );
+
+        let not_a_hit = 42u32;
+        assert_eq!(false, is_hit_read_to_the_end(&not_a_hit));
+
+        let mem_storage = Arc::new(TinyUfoCache::new(CacheMode::Normal, 32));
+        let http_cache = HttpCache::new(None, mem_storage, 4096 * 32);
+        assert_eq!(4096 * 32, http_cache.max_size());
+        assert_eq!(true, http_cache.stats().is_none());
+        assert_eq!(
+            true,
+            http_cache.purge_namespace("ns").await.unwrap().is_none()
+        );
+        assert_eq!(
+            true,
+            http_cache
+                .purge_by_tags(None, &[])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        let mut empty_hit = CompleteHit {
+            body: Bytes::new(),
+            done: false,
+            range_start: 0,
+            range_end: 0,
+        };
+        assert_eq!(true, HandleHit::can_seek(&empty_hit));
+        assert_eq!(true, HandleHit::seek(&mut empty_hit, 0, None).is_err());
+        let first_piece = empty_hit.read_body().await.unwrap();
+        assert_eq!(Some(Bytes::new()), first_piece);
+        assert_eq!(true, is_hit_read_to_the_end(&empty_hit));
+        assert_eq!(None, empty_hit.read_body().await.unwrap());
+
+        let mut missing_disk =
+            DiskHit::new(PathBuf::from("/no/such/pingap/cache/object"), 0, 16);
+        assert_eq!(true, HandleHit::can_seek(&missing_disk));
+        assert_eq!(true, HandleHit::seek(&mut missing_disk, 16, None).is_err());
+        assert_eq!(true, missing_disk.read_body().await.is_err());
+    }
 }

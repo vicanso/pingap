@@ -1376,4 +1376,57 @@ mod tests {
                 .is_err()
         );
     }
+
+    #[test]
+    fn test_stream_escape_helpers_json_number_and_rfc3339_cache() {
+        // escape_text escapes control chars and DEL (\x7f)
+        let mut tbuf = BytesMut::from(&b"ok\x01\x7f\"\\"[..]);
+        escape_text(&mut tbuf, 0);
+        assert_eq!(r#"ok\x01\x7f\"\\"#, std::str::from_utf8(&tbuf).unwrap());
+
+        // escape_json handles invalid UTF-8 and control bytes
+        let mut jbuf = BytesMut::from(&b"p\r\n\t\x02\"\xff"[..]);
+        escape_json(&mut jbuf, 0);
+        assert_eq!(
+            r#"p\r\n\t\u0002\"\ufffd"#,
+            std::str::from_utf8(&jbuf).unwrap()
+        );
+
+        // is_json_number edge cases
+        assert_eq!(true, is_json_number(b"0"));
+        assert_eq!(true, is_json_number(b"-42.5"));
+        assert_eq!(false, is_json_number(b"01"));
+        assert_eq!(false, is_json_number(b"1."));
+        assert_eq!(false, is_json_number(b""));
+
+        // put_cached_rfc3339 hits same ms, updates intra-second ms, and refreshes on new sec
+        let slot = std::cell::Cell::new(CachedRfc3339::EMPTY);
+        let mut r1 = BytesMut::new();
+        let mut r2 = BytesMut::new();
+        let mut r3 = BytesMut::new();
+        assert_eq!(
+            true,
+            put_cached_rfc3339(&mut r1, 1_704_164_645_123, true, &slot)
+        );
+        assert_eq!(
+            true,
+            put_cached_rfc3339(&mut r2, 1_704_164_645_789, true, &slot)
+        );
+        assert_eq!(
+            true,
+            put_cached_rfc3339(&mut r3, 1_704_164_646_001, true, &slot)
+        );
+        assert_eq!(
+            "2024-01-02T03:04:05.123Z",
+            std::str::from_utf8(&r1).unwrap()
+        );
+        assert_eq!(
+            "2024-01-02T03:04:05.789Z",
+            std::str::from_utf8(&r2).unwrap()
+        );
+        assert_eq!(
+            "2024-01-02T03:04:06.001Z",
+            std::str::from_utf8(&r3).unwrap()
+        );
+    }
 }

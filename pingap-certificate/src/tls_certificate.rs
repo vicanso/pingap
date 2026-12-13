@@ -455,4 +455,39 @@ kknq2XUsBMCyIW1BqgLVEyeNxg==
             x509.subject().to_string()
         );
     }
+
+    #[test]
+    fn test_tls_certificate_errors_and_common_name_formatting() {
+        assert_eq!(
+            true,
+            TlsCertificate::try_from(&CertificateConf::default()).is_err()
+        );
+        assert_eq!(
+            true,
+            TlsCertificate::try_from(&CertificateConf {
+                tls_cert: Some("not-pem".to_string()),
+                tls_key: Some("not-key".to_string()),
+                ..Default::default()
+            })
+            .is_err()
+        );
+
+        let err = super::new_certificate_with_ca(
+            &TlsCertificate::default(),
+            "leaf.example.com",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("root ca is invalid"), "{err}");
+
+        assert_eq!(
+            "example.com",
+            TlsCertificate::format_common_name("example.com")
+        );
+        assert_eq!("::1", TlsCertificate::format_common_name("::1"));
+        assert_eq!(
+            "*.b.c.example.com",
+            TlsCertificate::format_common_name("a.b.c.example.com")
+        );
+    }
 }

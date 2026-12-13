@@ -395,5 +395,299 @@ mod tests {
             Ok(()) => panic!("a name that is only a zone was accepted"),
         };
         assert_eq!(true, err.contains("invalid record name"), "{err}");
+        let err = refused("file:///tmp/path");
+        assert_eq!(true, err.contains("host is required"), "{err}");
+    }
+
+    #[derive(Clone, Debug)]
+    struct TencentRecordedRequest {
+        method: String,
+        path: String,
+        headers: std::collections::HashMap<String, String>,
+        body: String,
+    }
+
+    fn verify_tencent_signature(
+        req: &TencentRecordedRequest,
+        expected_action: &str,
+    ) {
+        assert_eq!("POST", req.method);
+        assert_eq!("/", req.path);
+        assert_eq!(expected_action, req.headers["x-tc-action"]);
+        assert_eq!(super::API_VERSION, req.headers["x-tc-version"]);
+        assert_eq!(
+            "application/json; charset=utf-8",
+            req.headers["content-type"]
+        );
+
+        let ts: i64 = req.headers["x-tc-timestamp"].parse().unwrap();
+        let dt = time::OffsetDateTime::from_unix_timestamp(ts).unwrap();
+        let date = format!(
+            "{:04}-{:02}-{:02}",
+            dt.year(),
+            u8::from(dt.month()),
+            dt.day()
+        );
+        let host = &req.headers["host"];
+        let canonical_headers = format!(
+            "content-type:application/json; charset=utf-8\nhost:{host}\n"
+        );
+        let signed_headers = "content-type;host";
+        let canonical_request = format!(
+            "POST\n/\n\n{canonical_headers}\n{signed_headers}\n{}",
+            sha256_hex(req.body.as_bytes())
+        );
+        let credential_scope = format!("{date}/dnspod/tc3_request");
+        let string_to_sign = format!(
+            "TC3-HMAC-SHA256\n{ts}\n{credential_scope}\n{}",
+            sha256_hex(canonical_request.as_bytes())
+        );
+        let secret_date =
+            hmac_sha256(b"TC3tc-secret", date.as_bytes()).unwrap();
+        let secret_service = hmac_sha256(&secret_date, b"dnspod").unwrap();
+        let secret_signing =
+            hmac_sha256(&secret_service, b"tc3_request").unwrap();
+        let sig = hex::encode(
+            hmac_sha256(&secret_signing, string_to_sign.as_bytes()).unwrap(),
+        );
+        let expected_auth = format!(
+            "TC3-HMAC-SHA256 Credential=tc-id/{credential_scope}, SignedHeaders={signed_headers}, Signature={sig}"
+        );
+        assert_eq!(expected_auth, req.headers["authorization"]);
+    }
+
+    async fn read_tencent_request(
+        stream: &mut tokio::net::TcpStream,
+    ) -> TencentRecordedRequest {
+        use tokio::io::AsyncReadExt;
+
+        let mut buf = Vec::with_capacity(4096);
+        let mut tmp = [0u8; 2048];
+        let header_end = loop {
+            let n = stream.read(&mut tmp).await.unwrap();
+            assert!(n > 0);
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+        };
+        let header_text =
+            String::from_utf8_lossy(&buf[..header_end]).to_string();
+        let mut lines = header_text.split("\r\n");
+        let request_line = lines.next().unwrap_or_default();
+        let mut parts = request_line.split_whitespace();
+        let method = parts.next().unwrap_or_default().to_string();
+        let path = parts.next().unwrap_or_default().to_string();
+        let mut headers = std::collections::HashMap::new();
+        let mut content_length = 0usize;
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                let lower = k.to_ascii_lowercase();
+                if lower == "content-length" {
+                    content_length = v.trim().parse().unwrap_or(0);
+                }
+                headers.insert(lower, v.trim().to_string());
+            }
+        }
+        let body_start = header_end + 4;
+        while buf.len() < body_start + content_length {
+            let n = stream.read(&mut tmp).await.unwrap();
+            assert!(n > 0);
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        let body = String::from_utf8_lossy(
+            &buf[body_start..body_start + content_length],
+        )
+        .to_string();
+        TencentRecordedRequest {
+            method,
+            path,
+            headers,
+            body,
+        }
+    }
+
+    async fn spawn_tencent_server<F>(
+        handler: F,
+    ) -> (
+        String,
+        std::sync::Arc<tokio::sync::Mutex<Vec<TencentRecordedRequest>>>,
+    )
+    where
+        F: Fn(&TencentRecordedRequest) -> (&'static str, String)
+            + Send
+            + Sync
+            + 'static,
+    {
+        use std::sync::Arc;
+        use tokio::io::AsyncWriteExt;
+        use tokio::sync::Mutex;
+
+        let listener =
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let recorded_bg = recorded.clone();
+        let handler = Arc::new(handler);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let recorded_bg = recorded_bg.clone();
+                let handler = handler.clone();
+                tokio::spawn(async move {
+                    let req = read_tencent_request(&mut stream).await;
+                    let (status, body) = handler(&req);
+                    recorded_bg.lock().await.push(req);
+                    let reply = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        (base_url, recorded)
+    }
+
+    fn new_tencent_task(base_url: &str) -> TencentDnsTask {
+        let mut task = TencentDnsTask::new(&format!(
+            "{base_url}?access_key_id=tc-id&access_key_secret=tc-secret"
+        ))
+        .unwrap();
+        task.client = reqwest::Client::builder().no_proxy().build().unwrap();
+        task
+    }
+
+    #[tokio::test]
+    async fn test_tencent_dns_signed_lifecycle() {
+        let (base_url, requests) = spawn_tencent_server(|req| {
+            match req.headers.get("x-tc-action").map(String::as_str) {
+                Some("CreateRecord") => (
+                    "200 OK",
+                    r#"{"Response":{"RecordId":4242,"RequestId":"r1"}}"#
+                        .to_string(),
+                ),
+                Some("DeleteRecord") => {
+                    ("200 OK", r#"{"Response":{"RequestId":"r2"}}"#.to_string())
+                },
+                _ => ("400 Bad Request", "{}".to_string()),
+            }
+        })
+        .await;
+
+        let task = new_tencent_task(&base_url);
+        task.add_txt_record("_acme-challenge.sub.example.com", "val-tc")
+            .await
+            .unwrap();
+        task.done().await.unwrap();
+        task.done().await.unwrap();
+
+        let captured = requests.lock().await;
+        assert_eq!(2, captured.len());
+        verify_tencent_signature(&captured[0], "CreateRecord");
+        let create_body: serde_json::Value =
+            serde_json::from_str(&captured[0].body).unwrap();
+        assert_eq!("example.com", create_body["Domain"]);
+        assert_eq!("_acme-challenge.sub", create_body["SubDomain"]);
+        assert_eq!("TXT", create_body["RecordType"]);
+        assert_eq!("val-tc", create_body["Value"]);
+
+        verify_tencent_signature(&captured[1], "DeleteRecord");
+        let delete_body: serde_json::Value =
+            serde_json::from_str(&captured[1].body).unwrap();
+        assert_eq!("example.com", delete_body["Domain"]);
+        assert_eq!(4242, delete_body["RecordId"]);
+    }
+
+    #[tokio::test]
+    async fn test_tencent_dns_error_and_retry_branches() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // HTTP 500
+        let (base_url, _) = spawn_tencent_server(|_| {
+            ("500 Internal Server Error", "down".to_string())
+        })
+        .await;
+        let err = new_tencent_task(&base_url)
+            .add_txt_record("_acme-challenge.example.com", "v")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("HTTP Error: 500"), "{err}");
+
+        // Response.Error
+        let (base_url, _) = spawn_tencent_server(|_| {
+            (
+                "200 OK",
+                r#"{"Response":{"Error":{"Code":"AuthFailure","Message":"bad key"}}}"#
+                    .to_string(),
+            )
+        })
+        .await;
+        let err = new_tencent_task(&base_url)
+            .add_txt_record("_acme-challenge.example.com", "v")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("Tencent API Error: AuthFailure - bad key"),
+            "{err}"
+        );
+
+        // Missing RecordId
+        let (base_url, _) = spawn_tencent_server(|_| {
+            ("200 OK", r#"{"Response":{}}"#.to_string())
+        })
+        .await;
+        let err = new_tencent_task(&base_url)
+            .add_txt_record("_acme-challenge.example.com", "v")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("add dns fail, response is invalid"), "{err}");
+
+        // Malformed JSON
+        let (base_url, _) =
+            spawn_tencent_server(|_| ("200 OK", "not-json".to_string())).await;
+        assert_eq!(
+            true,
+            new_tencent_task(&base_url)
+                .add_txt_record("_acme-challenge.example.com", "v")
+                .await
+                .is_err()
+        );
+
+        // Delete failure retains domain & record id for retry
+        let delete_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let delete_calls_srv = delete_calls.clone();
+        let (base_url, _) = spawn_tencent_server(move |req| {
+            match req.headers.get("x-tc-action").map(String::as_str) {
+                Some("CreateRecord") => (
+                    "200 OK",
+                    r#"{"Response":{"RecordId":77}}"#.to_string(),
+                ),
+                Some("DeleteRecord") => {
+                    if delete_calls_srv.fetch_add(1, Ordering::SeqCst) == 0 {
+                        (
+                            "200 OK",
+                            r#"{"Response":{"Error":{"Code":"InternalError","Message":"retry"}}}"#
+                                .to_string(),
+                        )
+                    } else {
+                        ("200 OK", r#"{"Response":{}}"#.to_string())
+                    }
+                },
+                _ => ("400 Bad Request", "{}".to_string()),
+            }
+        })
+        .await;
+        let task = new_tencent_task(&base_url);
+        task.add_txt_record("_acme-challenge.example.com", "v")
+            .await
+            .unwrap();
+        let err = task.done().await.unwrap_err().to_string();
+        assert!(err.contains("InternalError"), "{err}");
+        task.done().await.unwrap();
+        task.done().await.unwrap();
+        assert_eq!(2, delete_calls.load(Ordering::SeqCst));
     }
 }

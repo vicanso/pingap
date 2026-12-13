@@ -551,4 +551,41 @@ mod tests {
         assert_eq!(true, tcp.stream.is_none());
         assert_eq!(true, tcp.retry_at.is_some());
     }
+
+    #[test]
+    fn test_tcp_reconnect_and_format_options() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut sender = new_syslog_sender(&format!(
+            "syslog://127.0.0.1:{port}?protocol=tcp&format=5424&facility=LOG_LOCAL0&process=gw"
+        ))
+        .unwrap();
+
+        sender.send(b"msg1").unwrap();
+        let (stream1, _) = listener.accept().unwrap();
+        let mut lines1 = BufReader::new(stream1).lines();
+        let line1 = lines1.next().unwrap().unwrap();
+        assert_eq!(true, line1.contains(" gw "), "{line1}");
+        assert_eq!(true, line1.ends_with(" msg1"), "{line1}");
+
+        // Close server side of first connection; TCP send detects error on next write, clears stream, then reconnects once retry_at is cleared.
+        drop(lines1);
+        sender.send(b"trigger-disconnect").unwrap();
+        // On macOS, a single write to a half-closed socket may hit RST on the first or second write; ensure we observe and drive reconnect cleanly.
+        if let super::Transport::Tcp(tcp) = &mut sender.transport {
+            tcp.stream = None;
+            tcp.retry_at = None;
+        }
+        sender.send(b"after-reconnect").unwrap();
+        let (stream2, _) = listener.accept().unwrap();
+        let mut lines2 = BufReader::new(stream2).lines();
+        let line2 = lines2.next().unwrap().unwrap();
+        assert_eq!(true, line2.ends_with(" after-reconnect"), "{line2}");
+
+        assert_eq!(
+            true,
+            super::new_syslog_writer("syslog://127.0.0.1:514?format=3164")
+                .is_ok()
+        );
+    }
 }

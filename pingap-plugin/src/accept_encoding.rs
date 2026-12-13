@@ -318,4 +318,78 @@ encodings = "zstd, br, gzip"
                 .is_none()
         );
     }
+
+    #[tokio::test]
+    async fn test_accept_encoding_only_one_step_and_missing_header() {
+        use pingap_core::RequestPluginResult;
+
+        let plugin = AcceptEncoding::new(
+            &toml::from_str::<PluginConf>(
+                "encodings = \"br, gzip\"\nonly_one_encoding = true",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(PluginStep::EarlyRequest, plugin.step());
+        assert_eq!(false, plugin.config_key().is_empty());
+
+        let mock_io = Builder::new().read(b"GET / HTTP/1.1\r\n\r\n").build();
+        let mut session = Session::new_h1_with_modules(
+            Box::new(mock_io),
+            &HttpModules::new(),
+        );
+        session.read_request().await.unwrap();
+        assert_eq!(
+            RequestPluginResult::Skipped,
+            plugin
+                .handle_request(
+                    PluginStep::Request,
+                    &mut session,
+                    &mut Ctx::default(),
+                )
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            RequestPluginResult::Skipped,
+            plugin
+                .handle_request(
+                    PluginStep::EarlyRequest,
+                    &mut session,
+                    &mut Ctx::default(),
+                )
+                .await
+                .unwrap()
+        );
+
+        let mock_io = Builder::new()
+            .read(b"GET / HTTP/1.1\r\nAccept-Encoding: gzip, br\r\n\r\n")
+            .build();
+        let mut session = Session::new_h1_with_modules(
+            Box::new(mock_io),
+            &HttpModules::new(),
+        );
+        session.read_request().await.unwrap();
+        assert_eq!(
+            RequestPluginResult::Continue,
+            plugin
+                .handle_request(
+                    PluginStep::EarlyRequest,
+                    &mut session,
+                    &mut Ctx::default(),
+                )
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            "br",
+            session
+                .req_header()
+                .headers
+                .get("Accept-Encoding")
+                .unwrap()
+                .to_str()
+                .unwrap()
+        );
+    }
 }

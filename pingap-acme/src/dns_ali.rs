@@ -619,4 +619,194 @@ mod tests {
         );
         assert_eq!("%2F%3D%26", percent_encode("/=&"));
     }
+
+    #[test]
+    fn test_ali_dns_url_and_error_code() {
+        assert_eq!(true, AliDnsTask::new("not a url").is_err());
+        for url in [
+            "https://alidns.aliyuncs.com/",
+            "https://alidns.aliyuncs.com/?access_key_id=id",
+            "https://alidns.aliyuncs.com/?access_key_secret=sec",
+            "https://alidns.aliyuncs.com/?access_key_id=&access_key_secret=sec",
+        ] {
+            let err = match AliDnsTask::new(url) {
+                Ok(_) => panic!("{url} should be rejected"),
+                Err(e) => e.to_string(),
+            };
+            assert!(
+                err.contains("access_key_id or access_key_secret is required"),
+                "{url}: {err}"
+            );
+        }
+
+        let task = AliDnsTask::new(
+            "https://alidns.aliyuncs.com/path?access_key_id=ak%2B&access_key_secret=sk%2F&extra=1",
+        )
+        .unwrap();
+        assert_eq!("https://alidns.aliyuncs.com", task.endpoint);
+        assert_eq!("ak+", task.access_key_id);
+        assert_eq!("sk/", task.access_key_secret);
+
+        assert_eq!(
+            Some("DomainRecordDuplicate".to_string()),
+            super::error_code(DUPLICATE)
+        );
+        assert_eq!(None, super::error_code("{}"));
+        assert_eq!(None, super::error_code("not-json"));
+    }
+
+    #[tokio::test]
+    async fn test_ali_dns_hmac_signature_and_error_branches() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use hmac::{Hmac, KeyInit, Mac};
+        use sha1::Sha1;
+        use std::collections::BTreeMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Closed port exercises `e.without_url()` without leaking credentials.
+        let closed =
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed.local_addr().unwrap();
+        drop(closed);
+        let mut offline_task = AliDnsTask::new(&format!(
+            "http://{closed_addr}/?access_key_id=leak-key&access_key_secret=leak-sec"
+        ))
+        .unwrap();
+        offline_task.client =
+            reqwest::Client::builder().no_proxy().build().unwrap();
+        let transport_err = offline_task
+            .add_txt_record("_acme-challenge.example.com", "val")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            false,
+            transport_err.contains("leak-key"),
+            "{transport_err}"
+        );
+        assert_eq!(
+            false,
+            transport_err.contains("leak-sec"),
+            "{transport_err}"
+        );
+
+        // Mock verifying HMAC-SHA1 signature and delete retry behavior.
+        let listener =
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let delete_attempts = Arc::new(AtomicUsize::new(0));
+        let delete_attempts_srv = delete_attempts.clone();
+        let sig_mismatch = Arc::new(Mutex::new(None::<String>));
+        let sig_mismatch_srv = sig_mismatch.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let delete_attempts_srv = delete_attempts_srv.clone();
+                let sig_mismatch_srv = sig_mismatch_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let target = head.split(' ').nth(1).unwrap_or_default();
+                    let query = target.split_once('?').map_or("", |(_, q)| q);
+                    let mut sorted = BTreeMap::new();
+                    let mut got_sig = String::new();
+                    for (k, v) in url::form_urlencoded::parse(query.as_bytes())
+                    {
+                        if k == "Signature" {
+                            got_sig = v.to_string();
+                        } else {
+                            sorted.insert(k.to_string(), v.to_string());
+                        }
+                    }
+                    let canonical = sorted
+                        .iter()
+                        .map(|(k, v)| {
+                            format!(
+                                "{}={}",
+                                percent_encode(k),
+                                percent_encode(v)
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("&");
+                    let string_to_sign =
+                        format!("GET&%2F&{}", percent_encode(&canonical));
+                    let mut mac =
+                        Hmac::<Sha1>::new_from_slice(b"my-sec&").unwrap();
+                    mac.update(string_to_sign.as_bytes());
+                    let expected_sig =
+                        STANDARD.encode(mac.finalize().into_bytes());
+                    if expected_sig != got_sig {
+                        *sig_mismatch_srv.lock().unwrap() = Some(format!(
+                            "expected {expected_sig}, got {got_sig}"
+                        ));
+                    }
+
+                    let action =
+                        sorted.get("Action").map(String::as_str).unwrap_or("");
+                    let (status, body) = match action {
+                        "AddDomainRecord" => {
+                            if sorted.get("Value").map(String::as_str)
+                                == Some("bad-json")
+                            {
+                                ("200 OK", "not-json".to_string())
+                            } else {
+                                (
+                                    "200 OK",
+                                    r#"{"RequestId":"r","RecordId":"rec-77"}"#
+                                        .to_string(),
+                                )
+                            }
+                        },
+                        "DeleteDomainRecord" => {
+                            if delete_attempts_srv
+                                .fetch_add(1, Ordering::SeqCst)
+                                == 0
+                            {
+                                (
+                                    "500 Internal Server Error",
+                                    r#"{"Code":"InternalError"}"#.to_string(),
+                                )
+                            } else {
+                                ("200 OK", r#"{"RequestId":"r"}"#.to_string())
+                            }
+                        },
+                        _ => ("400 Bad Request", "{}".to_string()),
+                    };
+                    let _ = stream
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let url = format!(
+            "http://{addr}/?access_key_id=my-ak&access_key_secret=my-sec"
+        );
+        let mut task = AliDnsTask::new(&url).unwrap();
+        task.client = reqwest::Client::builder().no_proxy().build().unwrap();
+        assert_eq!(
+            true,
+            task.add_txt_record("_acme-challenge.example.com", "bad-json")
+                .await
+                .is_err()
+        );
+        task.add_txt_record("_acme-challenge.example.com", "a b*c")
+            .await
+            .unwrap();
+        let del_err = task.done().await.unwrap_err().to_string();
+        assert!(del_err.contains("API Error: 500"), "{del_err}");
+        // Retry succeeds once server accepts and clears stored record id.
+        task.done().await.unwrap();
+        task.done().await.unwrap();
+        assert_eq!(2, delete_attempts.load(Ordering::SeqCst));
+        assert_eq!(None, *sig_mismatch.lock().unwrap());
+    }
 }

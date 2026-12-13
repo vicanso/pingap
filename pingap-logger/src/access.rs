@@ -1597,4 +1597,35 @@ mod tests {
             .unwrap()
         );
     }
+
+    #[tokio::test]
+    async fn test_access_presets_missing_fields_and_response_header_escaping() {
+        let input =
+            b"GET /items?q=a+b HTTP/1.1\r\nHost: api.example.com\r\n\r\n";
+        let mock_io = Builder::new().read(input).build();
+        let mut session = Session::new_h1(Box::new(mock_io));
+        session.read_request().await.unwrap();
+        let ctx = Ctx::default();
+
+        for preset in ["combined", "common", "tiny"] {
+            let parser = Parser::from(preset);
+            let line =
+                String::from_utf8(parser.format(&session, &ctx).to_vec())
+                    .unwrap();
+            assert_eq!(false, line.is_empty(), "{preset}");
+            assert_eq!(
+                true,
+                line.contains("GET") || line.contains("/items"),
+                "{preset}: {line}"
+            );
+        }
+
+        // Unset request/response headers, cookies and non-context fields render `-`, while unset context fields render empty in text templates.
+        let text = Parser::from(
+            "{>missing-req} {<missing-resp} {~missing-cookie} {referer} {user_agent} {:upstream_addr}",
+        );
+        let rendered =
+            String::from_utf8(text.format(&session, &ctx).to_vec()).unwrap();
+        assert_eq!("- - - - - ", rendered);
+    }
 }

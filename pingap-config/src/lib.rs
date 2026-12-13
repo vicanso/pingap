@@ -673,4 +673,30 @@ value = 'read_timeout = "7s"'
             resolved.upstreams["main"].read_timeout
         );
     }
+
+    #[tokio::test]
+    async fn test_load_missing_dir_returns_empty_and_invalid_toml_errors() {
+        // A directory with no matching files loads an empty config; an invalid TOML file returns Err naming it.
+        assert_eq!(
+            true,
+            load(std::path::Path::new("/no/such/pingap-missing-dir"))
+                .await
+                .unwrap()
+                .upstreams
+                .is_empty()
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("only.txt");
+        std::fs::write(&file, "ignored").unwrap();
+        assert_eq!(
+            true,
+            list_config_files(&dir.path().to_string_lossy(), "toml")
+                .unwrap()
+                .is_empty()
+        );
+        let bad_file = dir.path().join("broken.toml");
+        std::fs::write(&bad_file, "[upstreams.bad\naddrs = [").unwrap();
+        let err = load(dir.path()).await.unwrap_err().to_string();
+        assert!(err.contains("broken.toml"), "{err}");
+    }
 }

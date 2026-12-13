@@ -229,8 +229,12 @@ mod tests {
     }
     use pretty_assertions::assert_eq;
 
+    static SELF_SIGNED_TEST_LOCK: tokio::sync::Mutex<()> =
+        tokio::sync::Mutex::const_new(());
+
     #[tokio::test]
     async fn test_add_self_signed_certificate() {
+        let _guard = SELF_SIGNED_TEST_LOCK.lock().await;
         // spellchecker:off
         let pem = r#"-----BEGIN CERTIFICATE-----
 MIIENzCCAp+gAwIBAgIRALESVNFwfk4BBxPnZLHdLaMwDQYJKoZIhvcNAQELBQAw
@@ -365,5 +369,57 @@ kknq2XUsBMCyIW1BqgLVEyeNxg==
         );
         assert_eq!(true, get_self_signed_certificate(&over).is_none());
         assert_eq!(true, get_self_signed_certificate(&name).is_some());
+    }
+
+    #[tokio::test]
+    async fn test_self_signed_validity_interval_and_stale_eviction() {
+        let _guard = SELF_SIGNED_TEST_LOCK.lock().await;
+        // Non-interval tick skips cleanup cleanly.
+        assert_eq!(
+            false,
+            do_self_signed_certificate_validity(1).await.unwrap()
+        );
+        let svc = super::new_self_signed_certificate_validity_service();
+        assert_eq!(true, svc.execute(1).await.unwrap());
+
+        let key = rcgen::KeyPair::generate().unwrap();
+        let params =
+            rcgen::CertificateParams::new(vec!["stale.test".to_string()])
+                .unwrap();
+        let pem = params.self_signed(&key).unwrap().pem().into_bytes();
+        let key_pem = key.serialize_pem().into_bytes();
+        let future = (pingap_core::now_sec() + 10_000_000) as i64;
+
+        let unused = format!("unused-{}", nanoid::nanoid!(10));
+        add_self_signed_certificate(
+            unused.clone(),
+            LoadedCertificate::from_pem(std::slice::from_ref(&pem), &key_pem)
+                .unwrap(),
+            future,
+        );
+        let accessed = format!("used-{}", nanoid::nanoid!(10));
+        add_self_signed_certificate(
+            accessed.clone(),
+            LoadedCertificate::from_pem(&[pem], &key_pem).unwrap(),
+            future,
+        );
+
+        // First cycle marks unused entries stale; accessing keeps an entry alive.
+        let _ = get_self_signed_certificate(&accessed).unwrap();
+        assert_eq!(true, do_self_signed_certificate_validity(0).await.unwrap());
+        assert_eq!(true, get_self_signed_certificate(&unused).is_some());
+        // Wait: restore count=0 for unused before checking two-pass eviction without reading `unused`
+        let unused2 = format!("unused2-{}", nanoid::nanoid!(10));
+        let cert2 = LoadedCertificate::from_pem(
+            &[params.self_signed(&key).unwrap().pem().into_bytes()],
+            &key_pem,
+        )
+        .unwrap();
+        add_self_signed_certificate(unused2.clone(), cert2, future);
+        assert_eq!(true, do_self_signed_certificate_validity(0).await.unwrap());
+        let _ = get_self_signed_certificate(&accessed).unwrap();
+        assert_eq!(true, do_self_signed_certificate_validity(0).await.unwrap());
+        assert_eq!(true, get_self_signed_certificate(&unused2).is_none());
+        assert_eq!(true, get_self_signed_certificate(&accessed).is_some());
     }
 }

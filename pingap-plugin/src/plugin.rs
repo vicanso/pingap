@@ -208,4 +208,33 @@ mod tests {
         }
         assert_eq!(None, super::current_plugin_name());
     }
+
+    #[test]
+    fn test_factory_default_supported_sorted_and_missing_errors() {
+        let factory = PluginFactory::default();
+        assert_eq!(Vec::<String>::new(), factory.supported_plugins());
+
+        factory.register("z_plugin", failing("z")).unwrap();
+        factory.register("a_plugin", failing("a")).unwrap();
+        assert_eq!(
+            vec!["a_plugin".to_string(), "z_plugin".to_string()],
+            factory.supported_plugins()
+        );
+
+        let missing_category = PluginConf::new();
+        assert_eq!(
+            "Plugin unknown not found",
+            factory.create(&missing_category).err().unwrap().to_string()
+        );
+
+        let mut unknown_category = PluginConf::new();
+        unknown_category.insert(
+            "category".to_string(),
+            toml::Value::String("does_not_exist".to_string()),
+        );
+        assert_eq!(
+            "Plugin does_not_exist not found",
+            factory.create(&unknown_category).err().unwrap().to_string()
+        );
+    }
 }

@@ -787,5 +787,111 @@ mod tests {
                 UNIX_EPOCH + Duration::from_secs(1_760_000_000)
             )
         );
+        // End of day & 1900 non-leap rule / UNIX epoch+1 boundary checks via timestamp
+        assert_eq!(
+            "1970-01-01T23:59:59Z",
+            format_rfc3339_seconds(UNIX_EPOCH + Duration::from_secs(86_399))
+        );
+        assert_eq!(
+            "2020-02-29T12:00:00Z",
+            format_rfc3339_seconds(
+                UNIX_EPOCH + Duration::from_secs(1_582_977_600)
+            )
+        );
+    }
+
+    #[test]
+    fn test_duration_fractions_errors_and_serde_failures() {
+        // Day/Week/Month/Year fractions and micro/milli/min/hour
+        assert_eq!(
+            Duration::from_secs(SECONDS_PER_DAY / 2),
+            parse_duration("0.5d").unwrap()
+        );
+        assert_eq!(
+            Duration::from_secs(SECONDS_PER_WEEK / 2),
+            parse_duration("0.5w").unwrap()
+        );
+        assert_eq!(
+            Duration::from_secs(SECONDS_PER_MONTH / 2),
+            parse_duration("0.5M").unwrap()
+        );
+        assert_eq!(
+            Duration::from_secs(SECONDS_PER_YEAR / 2),
+            parse_duration("0.5y").unwrap()
+        );
+        assert_eq!(
+            Duration::from_micros(500),
+            parse_duration("0.5ms").unwrap()
+        );
+        assert_eq!(Duration::from_nanos(500), parse_duration("0.5µs").unwrap());
+        assert_eq!(Duration::from_secs(30), parse_duration("0.5m").unwrap());
+        assert_eq!(Duration::from_secs(1800), parse_duration("0.5h").unwrap());
+
+        // Subsec carry into full second
+        assert_eq!(
+            Duration::new(1, 500_000_000),
+            parse_duration("900ms 600ms").unwrap()
+        );
+
+        // Parse & Display errors for every DurationError variant
+        let empty = parse_duration("   ").unwrap_err();
+        assert_eq!(DurationError::Empty, empty);
+        assert!(empty.to_string().contains("empty"));
+
+        let no_num = parse_duration("abc").unwrap_err();
+        assert_eq!(DurationError::NumberExpected(0), no_num);
+        assert!(no_num.to_string().contains("expected number"));
+
+        let bad_char = parse_duration("1..2s").unwrap_err();
+        assert_eq!(
+            true,
+            matches!(bad_char, DurationError::InvalidCharacter(_))
+        );
+        assert!(bad_char.to_string().contains("invalid character"));
+
+        let missing_unit = parse_duration("42").unwrap_err();
+        assert_eq!(
+            true,
+            matches!(
+                missing_unit,
+                DurationError::UnknownUnit { ref unit, .. } if unit.is_empty()
+            )
+        );
+        assert!(missing_unit.to_string().contains("time unit needed"));
+
+        let bad_unit = parse_duration("5lightyears").unwrap_err();
+        assert_eq!(true, matches!(bad_unit, DurationError::UnknownUnit { .. }));
+        assert!(bad_unit.to_string().contains("unknown time unit"));
+
+        assert_eq!(
+            DurationError::NumberOverflow,
+            parse_duration("0.5ns").unwrap_err()
+        );
+        assert!(
+            DurationError::NumberOverflow
+                .to_string()
+                .contains("too large")
+        );
+        assert_eq!(
+            DurationError::NumberOverflow,
+            parse_duration("9999999999999999999999s").unwrap_err()
+        );
+
+        // Serde deserialization error paths
+        #[derive(Debug, Deserialize)]
+        #[allow(dead_code)]
+        struct BadCfg {
+            #[serde(with = "duration_serde")]
+            timeout: Duration,
+        }
+        assert_eq!(
+            true,
+            serde_json::from_str::<BadCfg>(r#"{"timeout":"not-a-dur"}"#)
+                .is_err()
+        );
+        assert_eq!(
+            true,
+            serde_json::from_str::<BadCfg>(r#"{"timeout":123}"#).is_err()
+        );
     }
 }

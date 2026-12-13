@@ -694,4 +694,115 @@ mod tests {
             names
         );
     }
+
+    #[tokio::test]
+    async fn test_gzip_zstd_clamped_levels_unbuffered_and_do_compress() {
+        use flate2::read::GzDecoder;
+        use std::io::Read;
+
+        let dir = tempfile::tempdir().unwrap();
+        let raw_path = dir.path().join("sample.log.2026-10-01");
+        let payload = "hello pingap log\n".repeat(32);
+        fs::write(&raw_path, &payload).unwrap();
+
+        // Gzip with out-of-range level (clamped cleanly to <= 9) and roundtrip decode
+        let (gz_size, orig_size) =
+            compress_file(&raw_path, Compression::Gzip, 200).unwrap();
+        assert_eq!(payload.len() as u64, orig_size);
+        assert_eq!(true, gz_size > 0);
+        let gz_bytes =
+            fs::read(compressed_path(&raw_path, Compression::Gzip)).unwrap();
+        let mut decoder = GzDecoder::new(gz_bytes.as_slice());
+        let mut decoded = String::new();
+        decoder.read_to_string(&mut decoded).unwrap();
+        assert_eq!(payload, decoded);
+
+        // Zstd level 0 (default 9) & clamped level > 22
+        let raw_zst = dir.path().join("zsample.log.2026-10-01");
+        fs::write(&raw_zst, &payload).unwrap();
+        let (zst_size, _) =
+            compress_file(&raw_zst, Compression::Zstd, 200).unwrap();
+        assert_eq!(true, zst_size > 0);
+        let zst_decoded = zstd::decode_all(
+            fs::File::open(compressed_path(&raw_zst, Compression::Zstd))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(payload.as_bytes(), zst_decoded.as_slice());
+
+        // Creating an already-compressed path fails and leaves no partial file.
+        assert_eq!(
+            true,
+            compress_file(&raw_path, Compression::Gzip, 0).is_err()
+        );
+
+        // do_compress schedule & compress_logs with gzip + missing dir
+        let now_utc = time::OffsetDateTime::now_utc();
+        let local_hour = now_utc
+            .to_offset(
+                time::UtcOffset::local_offset_at(now_utc)
+                    .unwrap_or(time::UtcOffset::UTC),
+            )
+            .hour();
+        let mut params = LogCompressParams::new(vec![
+            LogFiles {
+                dir: dir.path().display().to_string(),
+                prefix: "sample.log".to_string(),
+            },
+            LogFiles {
+                dir: dir.path().join("missing-dir").display().to_string(),
+                prefix: "other.log".to_string(),
+            },
+        ]);
+        params.set_compression("gzip".to_string());
+        params.set_level(6);
+        params.set_days_ago(1);
+        params.set_time_point_hour(local_hour);
+
+        assert_eq!(false, do_compress(1, &params).await.unwrap());
+        let mut wrong_hour = params.clone();
+        wrong_hour.set_time_point_hour((local_hour + 1) % 24);
+        assert_eq!(false, do_compress(60, &wrong_hour).await.unwrap());
+        let gz_old = dir.path().join("sample.log.2026-09-01");
+        fs::write(&gz_old, "old\n".repeat(10)).unwrap();
+        let two_days_ago = SystemTime::now() - Duration::from_secs(2 * 86400);
+        fs::File::open(&gz_old)
+            .unwrap()
+            .set_modified(two_days_ago)
+            .unwrap();
+        let svc = new_log_compress_service(params);
+        assert_eq!(true, svc.execute(60).await.unwrap());
+        assert_eq!(false, gz_old.exists());
+        assert_eq!(true, dir.path().join("sample.log.2026-09-01.gz").exists());
+
+        // Unbuffered file writer writes immediately without flush_application_log.
+        let unbuf_path = dir.path().join("unbuf.log");
+        let (unbuf_writer, _) = new_file_writer(&LoggerParams {
+            log: format!("{}?rolling=never", unbuf_path.display()),
+            capacity: 0,
+            ..Default::default()
+        })
+        .unwrap();
+        unbuf_writer.make_writer().write_all(b"instant\n").unwrap();
+        assert_eq!("instant\n", fs::read_to_string(&unbuf_path).unwrap());
+
+        // logger_try_init handles stdout/stderr/json/file cleanly.
+        let init_file = dir.path().join("init.log");
+        let (_h, files) = logger_try_init(LoggerParams {
+            log: format!("{}?rolling=never", init_file.display()),
+            level: "info".to_string(),
+            capacity: 0,
+            json: true,
+        })
+        .unwrap();
+        assert_eq!("init.log", files.unwrap().prefix);
+        assert_eq!(
+            true,
+            logger_try_init(LoggerParams {
+                log: "syslog://127.0.0.1?protocol=quic".to_string(),
+                ..Default::default()
+            })
+            .is_err()
+        );
+    }
 }

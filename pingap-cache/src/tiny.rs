@@ -342,4 +342,32 @@ mod tests {
         let _ = TinyUfoCache::new(CacheMode::Normal, 0);
         let _ = TinyUfoCache::new(CacheMode::Compact, 0);
     }
+
+    #[tokio::test]
+    async fn test_cache_mode_parse_and_tiny_ufo_remove_retire() {
+        use std::str::FromStr;
+
+        assert_eq!(CacheMode::Normal, CacheMode::default());
+        assert_eq!(CacheMode::Normal, CacheMode::from_str("normal").unwrap());
+        assert_eq!(CacheMode::Normal, CacheMode::from_str("DEFAULT").unwrap());
+        assert_eq!(CacheMode::Compact, CacheMode::from_str("Compact").unwrap());
+        assert_eq!(true, CacheMode::from_str("invalid").is_err());
+
+        let cache = TinyUfoCache::new(CacheMode::Normal, 16);
+        let obj = CacheObject {
+            meta: (Bytes::from_static(b"m0"), Bytes::from_static(b"m1")),
+            body: Bytes::from_static(b"data"),
+        };
+        cache.put("k-del", b"ns", obj.clone()).await.unwrap();
+        assert_eq!(true, cache.get("k-del", b"ns").await.unwrap().is_some());
+
+        assert_eq!(true, cache.remove("k-del", b"ns").await.unwrap().is_some());
+        assert_eq!(true, cache.remove("k-del", b"ns").await.unwrap().is_none());
+        assert_eq!(true, cache.get("k-del", b"ns").await.unwrap().is_none());
+
+        cache.put("k-keep", b"ns", obj).await.unwrap();
+        assert_eq!(true, cache.get("k-keep", b"ns").await.unwrap().is_some());
+        cache.retire();
+        assert_eq!(true, cache.get("k-keep", b"ns").await.unwrap().is_none());
+    }
 }

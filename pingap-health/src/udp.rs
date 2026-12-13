@@ -203,4 +203,70 @@ mod tests {
         let err = check.check(&backend).await.unwrap_err();
         assert_eq!(&pingora::ErrorType::HTTPStatus(500), err.etype());
     }
+
+    #[tokio::test]
+    async fn test_udp_health_check_mismatch_silent_no_expect_and_callbacks() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // Reply payload that does not start with expected prefix -> 500 error.
+        let responder = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let resp_addr = responder.local_addr().unwrap();
+        let resp_task = tokio::spawn(async move {
+            let mut buf = [0u8; 32];
+            let (_, peer) = responder.recv_from(&mut buf).await.unwrap();
+            responder.send_to(b"nope", peer).await.unwrap();
+        });
+        let mismatch_conf = HealthCheckConf::try_from(
+            "udp://udp_mismatch?send=ping&expect=pong&read_timeout=200ms&success=3&failure=4",
+        )
+        .unwrap();
+        let observed = Arc::new(AtomicBool::new(false));
+        struct Flag(Arc<AtomicBool>);
+        #[async_trait]
+        impl pingora::lb::health_check::HealthObserve for Flag {
+            async fn observe(&self, _: &Backend, healthy: bool) {
+                if !healthy {
+                    self.0.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+        let check = UdpHealthCheck::new(
+            "udp_mismatch",
+            &mismatch_conf,
+            Some(Box::new(Flag(observed.clone()))),
+        );
+        let backend = Backend::new(&resp_addr.to_string()).unwrap();
+        assert_eq!(
+            format!("udp_mismatch: {resp_addr}"),
+            check.backend_summary(&backend)
+        );
+        assert_eq!(3, check.health_threshold(true));
+        assert_eq!(4, check.health_threshold(false));
+        let err = check.check(&backend).await.unwrap_err();
+        assert_eq!(
+            true,
+            err.to_string().contains("unexpected response"),
+            "{err}"
+        );
+        check.health_status_change(&backend, false).await;
+        assert_eq!(true, observed.load(Ordering::SeqCst));
+        resp_task.await.unwrap();
+
+        // Without `expect`, silence within read_timeout is treated as healthy.
+        let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let silent_addr = silent.local_addr().unwrap();
+        let silent_conf =
+            HealthCheckConf::try_from("udp://udp_ok?read_timeout=30ms")
+                .unwrap();
+        let silent_check = UdpHealthCheck::new("udp_ok", &silent_conf, None);
+        let silent_backend = Backend::new(&silent_addr.to_string()).unwrap();
+        assert_eq!(
+            Ok(()),
+            silent_check
+                .check(&silent_backend)
+                .await
+                .map_err(|e| e.to_string())
+        );
+    }
 }

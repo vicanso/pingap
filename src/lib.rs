@@ -159,3 +159,28 @@ where
 {
     app::run_with_args(args)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_lib_plugin_factory_and_registration_guards() {
+        let supported = plugin_factory().supported_plugins();
+        for expected in ["ping", "admin", "health", "stats"] {
+            assert!(
+                supported.iter().any(|name| name == expected),
+                "missing plugin {expected} in {supported:?}"
+            );
+        }
+        assert!(!git_hash().is_empty());
+
+        // Registering an empty category or an already built-in category fails
+        // without altering the factory.
+        let empty_res = register_plugin("", |_| unreachable!());
+        assert!(empty_res.is_err());
+
+        let dup_res = register_plugin("ping", |_| unreachable!());
+        assert!(dup_res.is_err());
+    }
+}

@@ -1070,3 +1070,285 @@ async fn activate_rebuild_checks(plan: RebuildChecksPlan) {
         "upstream rebuild activation completed"
     );
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pingap_core::new_internal_error;
+    use pretty_assertions::assert_eq;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct StubProvider(HashMap<String, Arc<Upstream>>);
+
+    impl UpstreamProvider for StubProvider {
+        fn get(&self, name: &str) -> Option<Arc<Upstream>> {
+            self.0.get(name).cloned()
+        }
+
+        fn list(&self) -> Vec<(String, Arc<Upstream>)> {
+            self.0.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+        }
+    }
+
+    struct MockHealthCheck {
+        threshold: usize,
+        healthy: AtomicBool,
+        checks: AtomicUsize,
+        notifications: Mutex<Vec<(String, bool)>>,
+        fail_prefix: Option<&'static str>,
+    }
+
+    impl MockHealthCheck {
+        fn new(threshold: usize, healthy: bool) -> Self {
+            Self {
+                threshold,
+                healthy: AtomicBool::new(healthy),
+                checks: AtomicUsize::new(0),
+                notifications: Mutex::new(Vec::new()),
+                fail_prefix: None,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl HealthCheck for MockHealthCheck {
+        async fn check(&self, target: &Backend) -> pingora::Result<()> {
+            self.checks.fetch_add(1, Ordering::Relaxed);
+            if let Some(prefix) = self.fail_prefix
+                && target.addr.to_string().contains(prefix)
+            {
+                return Err(new_internal_error(500, "mock prefix fail"));
+            }
+            if self.healthy.load(Ordering::Relaxed) {
+                Ok(())
+            } else {
+                Err(new_internal_error(500, "mock unhealthy"))
+            }
+        }
+
+        async fn health_status_change(&self, target: &Backend, healthy: bool) {
+            self.notifications
+                .lock()
+                .unwrap()
+                .push((target.addr.to_string(), healthy));
+        }
+
+        fn backend_summary(&self, target: &Backend) -> String {
+            format!("mock:{}", target.addr)
+        }
+
+        fn health_threshold(&self, _success: bool) -> usize {
+            self.threshold
+        }
+    }
+
+    #[test]
+    fn test_health_probe_spec_from_conf() {
+        let conf = UpstreamConf {
+            health_check: Some("  http://example.com/health  ".to_string()),
+            send_proxy_protocol: Some("v2".to_string()),
+            client_cert: Some(" cert-pem ".to_string()),
+            client_key: Some(" key-pem ".to_string()),
+            sni: Some(" backend.example ".to_string()),
+            ..Default::default()
+        };
+        let spec = HealthProbeSpec::from_conf(&conf);
+        assert_eq!("http://example.com/health", spec.health_check);
+        assert_eq!(Some(ProxyProtocolVersion::V2), spec.send_proxy_protocol);
+        assert_eq!("cert-pem", spec.client_cert);
+        assert_eq!("key-pem", spec.client_key);
+        assert_eq!(true, spec.tls);
+
+        let plain = HealthProbeSpec::from_conf(&UpstreamConf::default());
+        assert_eq!("", plain.health_check);
+        assert_eq!(None, plain.send_proxy_protocol);
+        assert_eq!(false, plain.tls);
+    }
+
+    #[test]
+    fn test_backend_gate_state_machine() {
+        let gate = BackendGate::default();
+        let addr_a: BackendAddr = "127.0.0.1:8080".parse().unwrap();
+        let addr_b: BackendAddr = "127.0.0.1:8081".parse().unwrap();
+
+        gate.mark_probing_initial(std::slice::from_ref(&addr_a));
+        assert_eq!(true, gate.is_gated(&addr_a));
+        assert_eq!(
+            Some(UnverifiedState::ProbingInitial),
+            gate.state_of(&addr_a)
+        );
+        // ProbingInitial ignores check successes until transition.
+        assert_eq!(None, gate.on_check_success(&addr_a, 1));
+
+        gate.set_awaiting_passes(addr_a.clone(), true);
+        gate.on_check_success(&addr_a, 2);
+        assert_eq!(
+            Some(UnverifiedState::AwaitingPasses {
+                passes: 1,
+                notified_unhealthy: true,
+            }),
+            gate.state_of(&addr_a)
+        );
+        // Failure resets pass streak back to 0 without lifting the gate.
+        gate.on_check_failure(&addr_a);
+        assert_eq!(
+            Some(UnverifiedState::AwaitingPasses {
+                passes: 0,
+                notified_unhealthy: true,
+            }),
+            gate.state_of(&addr_a)
+        );
+        assert_eq!(None, gate.on_check_success(&addr_a, 2));
+        // Second pass reaches required threshold and returns notified flag.
+        assert_eq!(Some(true), gate.on_check_success(&addr_a, 2));
+        assert_eq!(false, gate.is_gated(&addr_a));
+
+        // Pingora marking unhealthy removes AwaitingPasses and reports notified.
+        gate.set_awaiting_passes(addr_a.clone(), true);
+        gate.set_awaiting_passes(addr_b.clone(), false);
+        gate.retain_addrs(&HashSet::from([addr_a.clone()]));
+        assert_eq!(false, gate.is_gated(&addr_b));
+        assert_eq!(Some(true), gate.on_pingora_marked_unhealthy(&addr_a));
+        assert_eq!(None, gate.on_pingora_marked_unhealthy(&addr_a));
+    }
+
+    #[tokio::test]
+    async fn test_shared_and_gated_health_check_transitions() {
+        let backend = Backend::new("127.0.0.1:9001").unwrap();
+        let inner = Arc::new(MockHealthCheck::new(2, true));
+        let shared = SharedHealthCheck(inner.clone());
+        assert_eq!(true, shared.check(&backend).await.is_ok());
+        assert_eq!("mock:127.0.0.1:9001", shared.backend_summary(&backend));
+        assert_eq!(2, shared.health_threshold(true));
+        shared.health_status_change(&backend, false).await;
+        assert_eq!(
+            vec![("127.0.0.1:9001".to_string(), false)],
+            *inner.notifications.lock().unwrap()
+        );
+        inner.notifications.lock().unwrap().clear();
+
+        let gate = Arc::new(BackendGate::default());
+        let enabler = Arc::new(BackendEnabler::new(None));
+        let gated = GatedHealthCheck {
+            inner: Box::new(SharedHealthCheck(inner.clone())),
+            gate: gate.clone(),
+            enabler,
+        };
+
+        // While ProbingInitial, inner check is bypassed and returns Ok.
+        let before = inner.checks.load(Ordering::Relaxed);
+        gate.mark_probing_initial(std::slice::from_ref(&backend.addr));
+        assert_eq!(true, gated.check(&backend).await.is_ok());
+        assert_eq!(before, inner.checks.load(Ordering::Relaxed));
+
+        // AwaitingPasses with notified_unhealthy=true emits recovery after 2 passes.
+        gate.set_awaiting_passes(backend.addr.clone(), true);
+        assert_eq!(true, gated.check(&backend).await.is_ok());
+        assert_eq!(true, gate.is_gated(&backend.addr));
+        inner.healthy.store(false, Ordering::Relaxed);
+        assert_eq!(true, gated.check(&backend).await.is_err());
+        inner.healthy.store(true, Ordering::Relaxed);
+        assert_eq!(true, gated.check(&backend).await.is_ok());
+        assert_eq!(true, gate.is_gated(&backend.addr));
+        assert_eq!(true, gated.check(&backend).await.is_ok());
+        assert_eq!(false, gate.is_gated(&backend.addr));
+        assert_eq!(
+            vec![("127.0.0.1:9001".to_string(), true)],
+            *inner.notifications.lock().unwrap()
+        );
+        inner.notifications.lock().unwrap().clear();
+
+        // If pingora marks unhealthy while gated & already notified, suppress duplicate.
+        gate.set_awaiting_passes(backend.addr.clone(), true);
+        gated.health_status_change(&backend, false).await;
+        assert_eq!(false, gate.is_gated(&backend.addr));
+        assert_eq!(true, inner.notifications.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_probe_added_backends_none_seq_and_parallel() {
+        let b1 = Backend::new("127.0.0.1:7001").unwrap();
+        let b2 = Backend::new("127.0.0.1:7002").unwrap();
+        let b3 = Backend::new("127.0.0.1:7003").unwrap();
+        let list = vec![b1.clone(), b2.clone(), b3.clone()];
+
+        let none_res = probe_added_backends(None, &list, false).await;
+        assert_eq!(
+            vec![(b1.clone(), true), (b2.clone(), true), (b3.clone(), true)],
+            none_res
+        );
+
+        let hc: Arc<dyn HealthCheck + Send + Sync> =
+            Arc::new(MockHealthCheck {
+                threshold: 1,
+                healthy: AtomicBool::new(true),
+                checks: AtomicUsize::new(0),
+                notifications: Mutex::new(Vec::new()),
+                fail_prefix: Some("7002"),
+            });
+
+        let seq = probe_added_backends(Some(&hc), &list, false).await;
+        let par = probe_added_backends(Some(&hc), &list, true).await;
+        let expected = vec![(b1, true), (b2, false), (b3, true)];
+        assert_eq!(expected, seq);
+        assert_eq!(expected, par);
+    }
+
+    #[tokio::test]
+    async fn test_prepare_upstreams_remark_update_reuse_and_empty_addrs_err() {
+        let mut conf = UpstreamConf {
+            addrs: vec!["127.0.0.1:8080".to_string()],
+            remark: Some("initial".to_string()),
+            ..Default::default()
+        };
+        let initial = Arc::new(Upstream::new("svc", &conf, None).unwrap());
+        let provider = Arc::new(StubProvider(HashMap::from([(
+            "svc".to_string(),
+            initial.clone(),
+        )])));
+
+        // Unchanged config reuses same Arc and does not mark updated.
+        let unchanged = prepare_upstreams(
+            &HashMap::from([("svc".to_string(), conf.clone())]),
+            provider.clone(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(true, unchanged.updated_upstreams().is_empty());
+        assert_eq!(
+            true,
+            Arc::ptr_eq(&initial, unchanged.upstreams().get("svc").unwrap())
+        );
+
+        // Remark-only change keeps the same Arc, marks updated, and refreshes key.
+        conf.remark = Some("updated-remark".to_string());
+        let expected_key = conf.hash_key();
+        let prepared = prepare_upstreams(
+            &HashMap::from([("svc".to_string(), conf.clone())]),
+            provider.clone(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(vec!["svc".to_string()], prepared.updated_upstreams());
+        let (map, updated) = prepared.activate().await;
+        assert_eq!(vec!["svc".to_string()], updated);
+        let kept = map.get("svc").unwrap();
+        assert_eq!(true, Arc::ptr_eq(&initial, kept));
+        assert_eq!(expected_key, kept.current_key());
+
+        // Static endpoint refresh with empty addrs fails cleanly without mutation.
+        let bad_conf = UpstreamConf {
+            addrs: vec![],
+            ..Default::default()
+        };
+        assert_eq!(
+            true,
+            prepare_upstreams(
+                &HashMap::from([("svc".to_string(), bad_conf)]),
+                provider,
+                None,
+            )
+            .is_err()
+        );
+    }
+}

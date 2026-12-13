@@ -317,5 +317,20 @@ mod tests {
             vec![("[::1]:80".to_string(), 1)],
             listed("::1", false).await
         );
+        assert_eq!(
+            vec![("[::1]:8443".to_string(), 5)],
+            listed("[::1]:8443 5", false).await
+        );
+        assert_eq!(
+            vec!["127.0.0.1:8443".parse::<std::net::SocketAddr>().unwrap()],
+            super::resolve_host_port("127.0.0.1", 8443)
+        );
+        assert_eq!(
+            true,
+            new_static_discovery(&Discovery::new(vec![
+                "unix:@abstract".to_string()
+            ]))
+            .is_err()
+        );
     }
 }

@@ -333,4 +333,69 @@ ip_list = [
                 .await
         );
     }
+
+    #[tokio::test]
+    async fn test_ip_restriction_dry_run_step_and_param_errors() {
+        assert_eq!(
+            true,
+            IpRestriction::new(
+                &toml::from_str::<PluginConf>(
+                    "type = \"deny\"\nip_list = [\"not-an-ip\"]",
+                )
+                .unwrap(),
+            )
+            .is_err()
+        );
+        assert_eq!(
+            true,
+            IpRestriction::new(
+                &toml::from_str::<PluginConf>(
+                    "type = \"block\"\nip_list = [\"10.0.0.1\"]",
+                )
+                .unwrap(),
+            )
+            .is_err()
+        );
+
+        let dry = IpRestriction::new(
+            &toml::from_str::<PluginConf>(
+                r#"
+type = "deny"
+ip_list = ["10.0.0.1"]
+message = "no access"
+dry_run = true
+"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(false, dry.config_key().is_empty());
+
+        let mock_io = Builder::new().read(b"GET / HTTP/1.1\r\n\r\n").build();
+        let mut session = Session::new_h1(Box::new(mock_io));
+        session.read_request().await.unwrap();
+        let mut ctx = Ctx {
+            conn: ConnectionInfo {
+                remote_addr: Some("10.0.0.1".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            RequestPluginResult::Skipped,
+            dry.handle_request(
+                PluginStep::ProxyUpstream,
+                &mut session,
+                &mut ctx
+            )
+            .await
+            .unwrap()
+        );
+        assert_eq!(
+            RequestPluginResult::Continue,
+            dry.handle_request(PluginStep::Request, &mut session, &mut ctx)
+                .await
+                .unwrap()
+        );
+    }
 }

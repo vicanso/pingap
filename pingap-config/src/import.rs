@@ -1572,4 +1572,53 @@ mod tests {
         assert_eq!(Some(true), srv.enabled_h2);
         assert_eq!(2, srv.locations.as_ref().unwrap().len());
     }
+
+    #[test]
+    fn test_nginx_and_caddy_syntax_errors_and_rewrites() {
+        // Unclosed quote and unclosed brace trigger parse errors in nginx.
+        assert_eq!(
+            true,
+            convert_nginx_to_toml("server { server_name \"unclosed; }")
+                .is_err()
+        );
+        assert_eq!(
+            true,
+            convert_nginx_to_toml("http { server { listen 80; }").is_err()
+        );
+        assert_eq!(true, convert_nginx_to_toml("http { } }").is_err());
+
+        // Unmatched braces in Caddyfile return errors.
+        assert_eq!(
+            true,
+            convert_caddy_to_toml("example.com {\n }\n }").is_err()
+        );
+        assert_eq!(true, convert_caddy_to_toml("example.com {\n}").is_ok());
+        assert_eq!(
+            true,
+            convert_caddy_to_toml("example.com {\n handle /a {\n}").is_err()
+        );
+
+        // Redirect/rewrite/compression directives
+        let nginx_extra = r#"
+        server {
+            listen 8080;
+            gzip on;
+            location /old {
+                return 301 https://example.com$request_uri;
+            }
+            location /app {
+                rewrite ^/app(.*)$ /$1 break;
+                proxy_pass https://127.0.0.1:8443;
+            }
+        }
+        "#;
+        let out = convert_nginx_to_toml(nginx_extra).unwrap();
+        let cfg = toml::from_str::<PingapTomlConfig>(&out.toml)
+            .unwrap()
+            .to_pingap_config(false)
+            .unwrap();
+        assert_eq!(true, cfg.locations.len() >= 2);
+        assert_eq!(1, cfg.plugins.len());
+        assert_eq!(true, cfg.locations.values().any(|l| l.rewrite.is_some()));
+    }
 }

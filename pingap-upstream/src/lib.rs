@@ -111,3 +111,97 @@ pub use backend_stats::{BackendStats, WindowStats};
 pub use hash_strategy::HashStrategy;
 pub use reload::{PreparedUpstreams, prepare_upstreams};
 pub use upstream::*;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pingap_config::UpstreamConf;
+    use pingap_discovery::TRANSPARENT_DISCOVERY;
+    use pretty_assertions::assert_eq;
+
+    struct VecProvider(Vec<(String, Arc<Upstream>)>);
+
+    impl UpstreamProvider for VecProvider {
+        fn get(&self, name: &str) -> Option<Arc<Upstream>> {
+            self.0
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.clone())
+        }
+
+        fn list(&self) -> Vec<(String, Arc<Upstream>)> {
+            self.0.clone()
+        }
+    }
+
+    #[test]
+    fn test_error_display_and_provider_default_methods() {
+        let err = Error::Common {
+            category: "static_discovery".to_string(),
+            message: "empty addrs".to_string(),
+        };
+        assert_eq!(
+            "Common error, category: static_discovery, empty addrs",
+            err.to_string()
+        );
+
+        let up_static = Arc::new(
+            Upstream::new(
+                "api",
+                &UpstreamConf {
+                    addrs: vec![
+                        "127.0.0.1:8080".to_string(),
+                        "127.0.0.1:8081".to_string(),
+                    ],
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap(),
+        );
+        let disabled = up_static
+            .get_backends()
+            .unwrap()
+            .get_backend()
+            .iter()
+            .find(|b| b.addr.to_string() == "127.0.0.1:8081")
+            .unwrap()
+            .clone();
+        up_static.set_enable_backend(&disabled, false);
+
+        // Transparent upstream has `get_backends() == None` -> 0/0 status.
+        let up_transparent = Arc::new(
+            Upstream::new(
+                "dyn",
+                &UpstreamConf {
+                    discovery: Some(TRANSPARENT_DISCOVERY.to_string()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap(),
+        );
+
+        let provider = VecProvider(vec![
+            ("api".to_string(), up_static),
+            ("dyn".to_string(), up_transparent),
+        ]);
+
+        let status = provider.healthy_status();
+        let api_status = status.get("api").unwrap();
+        assert_eq!(1, api_status.healthy);
+        assert_eq!(2, api_status.total);
+        assert_eq!(1, api_status.unhealthy_backends.len());
+        assert_eq!(true, api_status.unhealthy_backends[0].contains("8081"));
+
+        let dyn_status = status.get("dyn").unwrap();
+        assert_eq!(0, dyn_status.healthy);
+        assert_eq!(0, dyn_status.total);
+        assert_eq!(true, dyn_status.unhealthy_backends.is_empty());
+
+        let stats = provider.get_all_stats();
+        assert_eq!(2, stats.len());
+        assert_eq!(true, stats.contains_key("api"));
+        assert_eq!(true, stats.contains_key("dyn"));
+    }
+}

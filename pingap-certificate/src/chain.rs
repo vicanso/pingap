@@ -102,5 +102,27 @@ mod tests {
             );
         }
         assert_eq!(true, get_lets_encrypt_chain_certificate("A").is_none());
+        assert_eq!(true, get_lets_encrypt_chain_certificate("e5").is_some());
+
+        // parse_chain_certificate rejects invalid UTF-8, invalid PEM, and expired certs
+        assert_eq!(
+            true,
+            super::parse_chain_certificate(&[0xff, 0xfe]).is_none()
+        );
+        assert_eq!(
+            true,
+            super::parse_chain_certificate(b"not a pem").is_none()
+        );
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut expired =
+            rcgen::CertificateParams::new(vec!["expired.test".to_string()])
+                .unwrap();
+        expired.not_before = rcgen::date_time_ymd(2020, 1, 1);
+        expired.not_after = rcgen::date_time_ymd(2020, 2, 1);
+        let cert_pem = expired.self_signed(&key).unwrap().pem();
+        assert_eq!(
+            true,
+            super::parse_chain_certificate(cert_pem.as_bytes()).is_none()
+        );
     }
 }

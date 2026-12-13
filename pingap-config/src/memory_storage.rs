@@ -166,5 +166,18 @@ mod tests {
             let mode = std::fs::metadata(&file).unwrap().permissions().mode();
             assert_eq!(0o600, mode & 0o777);
         }
+
+        assert_eq!(true, storage.ensure_writable().is_ok());
+        assert_eq!(false, storage.support_events());
+        assert_eq!(true, storage.fetch_history("any").await.unwrap().is_none());
+        assert_eq!(
+            true,
+            storage
+                .try_acquire_lock("k", std::time::Duration::from_secs(1))
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(true, storage.retire("any").await.is_err());
     }
 }

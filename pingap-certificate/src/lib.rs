@@ -787,4 +787,68 @@ CRVQZGgOQL6WDg3tUUDXYOs=
         );
         assert_eq!(true, called.load(Ordering::Relaxed));
     }
+
+    #[test]
+    fn test_certificate_keys_pair_and_lookup_certificates() {
+        use super::{
+            CertificatePair, DEFAULT_SERVER_NAME, DynamicCertificates,
+            TlsCertificate, certificate_key, is_unused_certificate_key,
+            lookup_certificates, split_certificate_key, unused_certificate_key,
+        };
+        use pingap_config::CertificateConf;
+        use std::sync::Arc;
+
+        assert_eq!("a.test", certificate_key("a.test", false));
+        assert_eq!(("a.test", false), split_certificate_key("a.test"));
+        let rsa_k = certificate_key("a.test", true);
+        assert_eq!(("a.test", true), split_certificate_key(&rsa_k));
+
+        let unused = unused_certificate_key("site");
+        assert_eq!(true, is_unused_certificate_key(&unused));
+        assert_eq!(false, is_unused_certificate_key("site"));
+
+        let mk_cert = |rsa: bool| {
+            let alg = if rsa {
+                &rcgen::PKCS_RSA_SHA256
+            } else {
+                &rcgen::PKCS_ECDSA_P256_SHA256
+            };
+            let key = rcgen::KeyPair::generate_for(alg).unwrap();
+            let params = rcgen::CertificateParams::new(vec![
+                "*.example.com".to_string(),
+            ])
+            .unwrap();
+            let cert = params.self_signed(&key).unwrap();
+            Arc::new(
+                TlsCertificate::try_from(&CertificateConf {
+                    tls_cert: Some(cert.pem()),
+                    tls_key: Some(key.serialize_pem()),
+                    ..Default::default()
+                })
+                .unwrap(),
+            )
+        };
+
+        let ec_default = mk_cert(false);
+        let rsa_wild = mk_cert(true);
+        let empty = CertificatePair::default();
+        assert_eq!(true, empty.is_empty());
+        assert_eq!(true, empty.first().is_none());
+        assert_eq!(0, empty.iter().count());
+
+        let mut map = DynamicCertificates::new();
+        map.insert(DEFAULT_SERVER_NAME.to_string(), ec_default.clone());
+        map.insert(certificate_key("*.example.com", true), rsa_wild.clone());
+
+        // Wildcard RSA matches case-insensitively without falling back to ECDSA default.
+        let found = lookup_certificates(&map, "APP.Example.com");
+        assert_eq!(false, found.is_empty());
+        assert_eq!(true, found.other.is_none());
+        assert_eq!(true, Arc::ptr_eq(found.first().unwrap(), &rsa_wild));
+        assert_eq!(1, found.iter().count());
+
+        // Unknown host falls back to default certificate.
+        let fallback = lookup_certificates(&map, "unknown.org");
+        assert_eq!(true, Arc::ptr_eq(fallback.first().unwrap(), &ec_default));
+    }
 }

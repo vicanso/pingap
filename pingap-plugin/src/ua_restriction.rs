@@ -363,4 +363,81 @@ type = "deny"
         };
         assert_eq!(StatusCode::FORBIDDEN, resp.status);
     }
+
+    #[tokio::test]
+    async fn test_ua_restriction_allow_dry_run_step_and_errors() {
+        assert_eq!(
+            true,
+            UaRestriction::new(
+                &toml::from_str::<PluginConf>(r#"ua_list = ["("]"#).unwrap(),
+            )
+            .is_err()
+        );
+
+        let allow = UaRestriction::new(
+            &toml::from_str::<PluginConf>(
+                r#"
+ua_list = ["^GoodBot/"]
+type = "allow"
+message = "ua blocked"
+"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(false, allow.config_key().is_empty());
+
+        async fn run(
+            plugin: &UaRestriction,
+            step: PluginStep,
+            req: &str,
+        ) -> RequestPluginResult {
+            let mock_io = Builder::new().read(req.as_bytes()).build();
+            let mut session = Session::new_h1(Box::new(mock_io));
+            session.read_request().await.unwrap();
+            plugin
+                .handle_request(step, &mut session, &mut Ctx::default())
+                .await
+                .unwrap()
+        }
+
+        assert_eq!(
+            RequestPluginResult::Skipped,
+            run(&allow, PluginStep::ProxyUpstream, "GET / HTTP/1.1\r\n\r\n")
+                .await
+        );
+        assert_eq!(
+            RequestPluginResult::Continue,
+            run(
+                &allow,
+                PluginStep::Request,
+                "GET / HTTP/1.1\r\nUser-Agent: GoodBot/2.0\r\n\r\n",
+            )
+            .await
+        );
+        let RequestPluginResult::Respond(resp) =
+            run(&allow, PluginStep::Request, "GET / HTTP/1.1\r\n\r\n").await
+        else {
+            panic!("missing UA in allow mode must return 403");
+        };
+        assert_eq!(StatusCode::FORBIDDEN, resp.status);
+        assert_eq!(Bytes::from_static(b"ua blocked"), resp.body);
+
+        let dry = UaRestriction::new(
+            &toml::from_str::<PluginConf>(
+                "ua_list = [\"^Bad\"]\ntype = \"deny\"\ndry_run = true",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            RequestPluginResult::Continue,
+            run(
+                &dry,
+                PluginStep::Request,
+                "GET / HTTP/1.1\r\nUser-Agent: BadBot\r\n\r\n",
+            )
+            .await
+        );
+    }
 }

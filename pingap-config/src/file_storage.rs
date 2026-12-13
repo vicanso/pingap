@@ -1295,4 +1295,90 @@ addrs = ["127.0.0.1:5000"]
         );
         assert_eq!(false, storage.support_history());
     }
+
+    #[tokio::test]
+    async fn test_file_storage_list_keys_retire_and_write_atomic_fallback() {
+        let dir = tempdir().unwrap();
+        let conf_dir = dir.path().join("conf");
+        std::fs::create_dir_all(conf_dir.join("upstreams")).unwrap();
+        std::fs::create_dir_all(conf_dir.join("..data")).unwrap();
+        std::fs::write(conf_dir.join("..data/ignored.toml"), "[basic]\n")
+            .unwrap();
+        std::fs::write(
+            conf_dir.join("upstreams/api.toml"),
+            "[upstreams.api]\naddrs = [\"127.0.0.1:8080\"]\n",
+        )
+        .unwrap();
+
+        let dir_storage =
+            FileStorage::new(&conf_dir.to_string_lossy()).unwrap();
+        assert_eq!(
+            vec!["upstreams/api.toml".to_string()],
+            dir_storage.list_keys("").await.unwrap()
+        );
+        assert_eq!(
+            vec!["upstreams/api.toml".to_string()],
+            dir_storage.list_keys("upstreams").await.unwrap()
+        );
+        assert_eq!(
+            true,
+            dir_storage
+                .fetch_history("upstreams/api.toml")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // retire without history renames the file to `.toml.bak`.
+        let retired = dir_storage.retire("upstreams/api.toml").await.unwrap();
+        assert!(retired.contains("toml.bak"), "{retired}");
+        assert_eq!(false, conf_dir.join("upstreams/api.toml").exists());
+        assert_eq!(true, conf_dir.join("upstreams/api.toml.bak").exists());
+
+        // retire with history keeps history and deletes the live file.
+        let history_dir = dir.path().join("hist");
+        std::fs::write(
+            conf_dir.join("upstreams/web.toml"),
+            "[upstreams.web]\naddrs = [\"127.0.0.1:8081\"]\n",
+        )
+        .unwrap();
+        let mut with_hist =
+            FileStorage::new(&conf_dir.to_string_lossy()).unwrap();
+        with_hist
+            .with_history_path(&history_dir.to_string_lossy())
+            .unwrap();
+        let retired_hist =
+            with_hist.retire("upstreams/web.toml").await.unwrap();
+        assert!(retired_hist.contains("kept in history"), "{retired_hist}");
+        assert_eq!(false, conf_dir.join("upstreams/web.toml").exists());
+        let saved_hist = with_hist
+            .fetch_history("upstreams/web.toml")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(1, saved_hist.len());
+
+        // Single-file FileStorage returns empty keys for list_keys.
+        let single_file = dir.path().join("single.toml");
+        std::fs::write(&single_file, "[basic]\n").unwrap();
+        let single_storage =
+            FileStorage::new(&single_file.to_string_lossy()).unwrap();
+        assert_eq!(
+            true,
+            single_storage.list_keys("").await.unwrap().is_empty()
+        );
+
+        // write_atomic works both on creation and overwrite.
+        let target = dir.path().join("atomic.toml");
+        super::write_atomic(&target, "[basic]\nname = \"a\"\n")
+            .await
+            .unwrap();
+        super::write_atomic(&target, "[basic]\nname = \"b\"\n")
+            .await
+            .unwrap();
+        assert_eq!(
+            "[basic]\nname = \"b\"\n",
+            std::fs::read_to_string(&target).unwrap()
+        );
+    }
 }

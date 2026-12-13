@@ -263,4 +263,20 @@ mod tests {
         // Twelve nonce bytes and no ciphertext. URL-safe, no padding.
         assert_eq!(None, unseal(&key, "AQEBAQEBAQEBAQEB"));
     }
+
+    #[test]
+    fn test_aes_decrypt_rejects_non_utf8_plaintext() {
+        let key = "utf8-check-key";
+        let cipher = Aes256GcmSiv::new_from_slice(&generate_key(key)).unwrap();
+        let ct = cipher
+            .encrypt(&Nonce::from(PINGAP_NONCE), &[0xff, 0xfe, 0xfd][..])
+            .unwrap();
+        let encoded = base64_encode(ct);
+        match aes_decrypt(key, &encoded) {
+            Err(Error::Invalid { message }) => {
+                assert!(message.contains("utf-8"), "{message}");
+            },
+            other => panic!("expected UTF-8 Error::Invalid, got {other:?}"),
+        }
+    }
 }

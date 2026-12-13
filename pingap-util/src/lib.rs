@@ -527,4 +527,32 @@ CRVQZGgOQL6WDg3tUUDXYOs=
         };
         assert_eq!(false, blank.contains('['));
     }
+
+    #[test]
+    fn test_pem_valid_certificate_and_toml_nested_empty_pruning() {
+        let cert_pem =
+            "-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----\n";
+        let expected_encoded =
+            b"-----BEGIN CERTIFICATE-----\r\nAQID\r\n-----END CERTIFICATE-----\r\n"
+                .to_vec();
+        assert_eq!(
+            Some(vec![expected_encoded.clone()]),
+            convert_certificate_bytes(Some(cert_pem))
+        );
+        let parsed = convert_pem(cert_pem).unwrap();
+        assert_eq!(vec![expected_encoded], parsed);
+
+        // Non-PEM plain text returns Error::Invalid without panicking.
+        assert_eq!(true, convert_pem("just plain text\nline 2").is_err());
+
+        // Non-table top-level scalars and empty tables are omitted, while nested tables keep their parent alive.
+        let pruned = toml_omit_empty_value(
+            "top_scalar = 1\n[empty]\n[outer]\n[outer.inner]\n[keep]\nx = 1\n",
+        )
+        .unwrap();
+        assert_eq!(false, pruned.contains("top_scalar"));
+        assert_eq!(false, pruned.contains("[empty]"));
+        assert_eq!(true, pruned.contains("[outer.inner]"));
+        assert_eq!(true, pruned.contains("x = 1"));
+    }
 }

@@ -486,4 +486,68 @@ mod tests {
             conf.to_string()
         );
     }
+
+    #[test]
+    fn test_parse_from_conf_defaults_filtering_and_options() {
+        use super::{ERROR_TEMPLATE, parse_from_conf};
+        use pingap_config::{PingapConfig, ServerConf as CfgServerConf};
+
+        let mut cfg = PingapConfig::default();
+        cfg.basic.error_template = Some(String::new());
+        cfg.servers.insert(
+            "edge".to_string(),
+            CfgServerConf {
+                addr: "127.0.0.1:8080".to_string(),
+                locations: Some(vec!["api".to_string()]),
+                tls_client_ca: Some("   ".to_string()),
+                tls_client_auth: Some(" optional ".to_string()),
+                tls_client_crl: Some(" \t ".to_string()),
+                otlp_exporter: Some("  ".to_string()),
+                tcp_idle: Some(Duration::from_secs(30)),
+                enabled_h2: Some(true),
+                h1_pipelining: Some(true),
+                reuse_port: Some(true),
+                ..Default::default()
+            },
+        );
+        let parsed = parse_from_conf(cfg);
+        assert_eq!(1, parsed.len());
+        let srv = &parsed[0];
+        assert_eq!("edge", srv.name);
+        assert_eq!(false, srv.admin);
+        assert_eq!(vec!["api".to_string()], srv.locations);
+        assert_eq!(ERROR_TEMPLATE, srv.error_template);
+        assert_eq!(None, srv.tls_client_ca);
+        assert_eq!(true, srv.tls_client_auth_optional);
+        assert_eq!(None, srv.tls_client_crl);
+        assert_eq!(None, srv.otlp_exporter);
+        assert_eq!(true, srv.tcp_keepalive.is_some());
+        assert_eq!(true, srv.enabled_h2);
+        assert_eq!(true, srv.h1_pipelining);
+        assert_eq!(Some(true), srv.reuse_port);
+
+        let mut custom_cfg = PingapConfig::default();
+        custom_cfg.basic.error_template =
+            Some("custom:{{content}}".to_string());
+        custom_cfg.servers.insert(
+            "tls".to_string(),
+            CfgServerConf {
+                addr: "127.0.0.1:8443".to_string(),
+                tls_client_ca: Some("/etc/ca.pem".to_string()),
+                otlp_exporter: Some("http://127.0.0.1:4317".to_string()),
+                ..Default::default()
+            },
+        );
+        let parsed_custom = parse_from_conf(custom_cfg);
+        assert_eq!("custom:{{content}}", parsed_custom[0].error_template);
+        assert_eq!(
+            Some("/etc/ca.pem"),
+            parsed_custom[0].tls_client_ca.as_deref()
+        );
+        assert_eq!(false, parsed_custom[0].tls_client_auth_optional);
+        assert_eq!(
+            Some("http://127.0.0.1:4317"),
+            parsed_custom[0].otlp_exporter.as_deref()
+        );
+    }
 }

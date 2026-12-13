@@ -160,5 +160,37 @@ path = "/ping"
             .unwrap()
             .to_string();
         assert_eq!("Plugin ping invalid, message: path is required", err);
+
+        assert_eq!(false, ping.config_key().is_empty());
+
+        let mock_io =
+            Builder::new().read(b"GET /ping HTTP/1.1\r\n\r\n").build();
+        let mut session = Session::new_h1(Box::new(mock_io));
+        session.read_request().await.unwrap();
+        assert_eq!(
+            RequestPluginResult::Skipped,
+            ping.handle_request(
+                PluginStep::ProxyUpstream,
+                &mut session,
+                &mut Ctx::default(),
+            )
+            .await
+            .unwrap()
+        );
+
+        let mock_io =
+            Builder::new().read(b"GET /other HTTP/1.1\r\n\r\n").build();
+        let mut session = Session::new_h1(Box::new(mock_io));
+        session.read_request().await.unwrap();
+        assert_eq!(
+            RequestPluginResult::Continue,
+            ping.handle_request(
+                PluginStep::Request,
+                &mut session,
+                &mut Ctx::default(),
+            )
+            .await
+            .unwrap()
+        );
     }
 }

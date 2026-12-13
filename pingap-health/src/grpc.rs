@@ -641,4 +641,73 @@ mod tests {
                 .and_then(|value| value.to_str().ok())
         );
     }
+
+    #[tokio::test]
+    async fn test_grpc_status_names_thresholds_and_h2_error_responses() {
+        assert_eq!("UNKNOWN", serving_status_name(0));
+        assert_eq!("SERVING", serving_status_name(1));
+        assert_eq!("NOT_SERVING", serving_status_name(2));
+        assert_eq!("SERVICE_UNKNOWN", serving_status_name(3));
+        assert_eq!("unrecognised", serving_status_name(99));
+
+        let conf = HealthCheckConf::try_from(
+            "grpc://api.internal?success=4&failure=5",
+        )
+        .unwrap();
+        let hc = GrpcHealthCheck::new("grpc_svc", &conf, None);
+        assert_eq!(4, hc.health_threshold(true));
+        assert_eq!(5, hc.health_threshold(false));
+        let dummy = Backend::new("127.0.0.1:50051").unwrap();
+        assert_eq!("grpc_svc: 127.0.0.1:50051", hc.backend_summary(&dummy));
+
+        let spawn_h2_status = |status_bytes: &'static [u8]| async move {
+            let listener =
+                tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            tokio::spawn(async move {
+                if let Ok((mut stream, _)) = listener.accept().await {
+                    let mut buf = [0u8; 512];
+                    let _ = stream.read(&mut buf).await;
+                    // Empty server SETTINGS + SETTINGS ACK.
+                    let _ = stream
+                        .write_all(&[
+                            0, 0, 0, 4, 0, 0, 0, 0, 0, // SETTINGS
+                            0, 0, 0, 4, 1, 0, 0, 0, 0, // SETTINGS ACK
+                        ])
+                        .await;
+                    let mut frame = Vec::with_capacity(9 + status_bytes.len());
+                    frame.extend_from_slice(
+                        &(status_bytes.len() as u32).to_be_bytes()[1..],
+                    );
+                    frame.push(0x01); // HEADERS
+                    frame.push(0x05); // END_STREAM | END_HEADERS
+                    frame.extend_from_slice(&1u32.to_be_bytes());
+                    frame.extend_from_slice(status_bytes);
+                    let _ = stream.write_all(&frame).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(100))
+                        .await;
+                }
+            });
+            addr
+        };
+
+        // HTTP 503 on h2c fails with "got http status 503".
+        // HPACK literal without indexing: :status (0x08), len 3, "503"
+        let addr_503 = spawn_h2_status(b"\x08\x03503").await;
+        let err = check(&addr_503, "").await.unwrap_err();
+        assert_eq!(
+            true,
+            err.to_string().contains("got http status 503"),
+            "{err}"
+        );
+
+        // HTTP 200 without grpc-status trailer/header fails cleanly too.
+        let addr_no_status = spawn_h2_status(b"\x88").await;
+        let err = check(&addr_no_status, "").await.unwrap_err();
+        assert_eq!(
+            true,
+            err.to_string().contains("has no grpc-status"),
+            "{err}"
+        );
+    }
 }

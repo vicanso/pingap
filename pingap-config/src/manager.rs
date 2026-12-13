@@ -3320,4 +3320,184 @@ addrs = ["127.0.0.1:7080"]
                 .unwrap()
         );
     }
+
+    #[tokio::test]
+    async fn test_manager_cas_race_conflict_modify_and_load_category() {
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+
+        struct CasRaceStorage {
+            entries: Mutex<HashMap<String, String>>,
+            fail_cas: Mutex<bool>,
+        }
+
+        #[async_trait::async_trait]
+        impl Storage for CasRaceStorage {
+            async fn fetch(&self, key: &str) -> Result<String> {
+                if let Some(val) = self.entries.lock().unwrap().get(key) {
+                    return Ok(val.clone());
+                }
+                let mut combined = String::new();
+                for (k, v) in self.entries.lock().unwrap().iter() {
+                    if key.is_empty() || k.starts_with(key) {
+                        combined.push_str(v);
+                        combined.push('\n');
+                    }
+                }
+                Ok(combined)
+            }
+            async fn save(&self, key: &str, value: &str) -> Result<()> {
+                self.entries
+                    .lock()
+                    .unwrap()
+                    .insert(key.to_string(), value.to_string());
+                Ok(())
+            }
+            async fn delete(&self, key: &str) -> Result<()> {
+                self.entries.lock().unwrap().remove(key);
+                Ok(())
+            }
+            async fn fetch_entry(
+                &self,
+                key: &str,
+            ) -> Result<crate::StoredEntry> {
+                let data = self.entries.lock().unwrap().get(key).cloned();
+                Ok(crate::StoredEntry {
+                    revision: Some(if data.is_some() { 5 } else { 0 }),
+                    value: data,
+                })
+            }
+            async fn save_if_revision(
+                &self,
+                key: &str,
+                value: &str,
+                _expected_revision: Option<u64>,
+            ) -> Result<bool> {
+                if *self.fail_cas.lock().unwrap() {
+                    self.entries.lock().unwrap().insert(
+                        key.to_string(),
+                        "[upstreams.api]\naddrs = [\"127.0.0.1:9999\"]\n"
+                            .to_string(),
+                    );
+                    return Ok(false);
+                }
+                self.save(key, value).await?;
+                Ok(true)
+            }
+            async fn delete_if_revision(
+                &self,
+                key: &str,
+                _expected_revision: Option<u64>,
+            ) -> Result<bool> {
+                if *self.fail_cas.lock().unwrap() {
+                    self.entries.lock().unwrap().insert(
+                        key.to_string(),
+                        "[upstreams.api]\naddrs = [\"127.0.0.1:9998\"]\n"
+                            .to_string(),
+                    );
+                    return Ok(false);
+                }
+                self.delete(key).await?;
+                Ok(true)
+            }
+        }
+
+        let storage = Arc::new(CasRaceStorage {
+            entries: Mutex::new(HashMap::new()),
+            fail_cas: Mutex::new(true),
+        });
+        let manager =
+            ConfigManager::new(storage.clone(), ConfigMode::MultiByItem);
+
+        // Concurrent save_if_revision failure maps to Error::Conflict with latest stored value.
+        let up = crate::UpstreamConf {
+            addrs: vec!["127.0.0.1:8080".to_string()],
+            ..Default::default()
+        };
+        let conflict = manager
+            .update_checked_with_condition(
+                Category::Upstream,
+                "api",
+                &up,
+                None,
+                Some(&EntryCondition::Absent),
+            )
+            .await;
+        match conflict {
+            Err(Error::Conflict { detail }) => {
+                assert_eq!(Category::Upstream, detail.category);
+                assert_eq!("api", detail.name);
+                assert_eq!(true, detail.current_digest.is_some());
+            },
+            other => panic!("expected CAS update conflict, got {other:?}"),
+        }
+
+        // Concurrent delete_if_revision failure returns Error::Conflict.
+        let conflict_del = manager
+            .delete_with_condition(
+                Category::Upstream,
+                "api",
+                Some(&EntryCondition::AnyExisting),
+            )
+            .await;
+        assert_eq!(true, matches!(conflict_del, Err(Error::Conflict { .. })));
+
+        // Allow CAS to pass; modify returns false for absent or no-op, true on edit.
+        *storage.fail_cas.lock().unwrap() = false;
+        assert_eq!(
+            false,
+            manager
+                .modify::<crate::UpstreamConf, _>(
+                    Category::Upstream,
+                    "missing",
+                    |_| true
+                )
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            false,
+            manager
+                .modify::<crate::UpstreamConf, _>(
+                    Category::Upstream,
+                    "api",
+                    |_| false
+                )
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            true,
+            manager
+                .modify::<crate::UpstreamConf, _>(
+                    Category::Upstream,
+                    "api",
+                    |u| {
+                        u.addrs = vec!["127.0.0.1:7777".to_string()];
+                        true
+                    }
+                )
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            vec!["127.0.0.1:7777".to_string()],
+            manager
+                .get::<crate::UpstreamConf>(Category::Upstream, "api")
+                .await
+                .unwrap()
+                .unwrap()
+                .addrs
+        );
+
+        let cat = manager.load_category(Category::Upstream).await.unwrap();
+        assert_eq!(true, cat.get(&Category::Upstream, "api").is_some());
+        assert_eq!(
+            true,
+            manager
+                .ensure_entry_writable(Category::Upstream, "api")
+                .await
+                .is_ok()
+        );
+    }
 }
