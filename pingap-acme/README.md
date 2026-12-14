@@ -130,7 +130,7 @@ a day later.
 | `acme_ca` | string | A PEM file with the root the CA's own certificate is verified with, for a CA of one's own. Default: the roots of the system |
 | `acme_eab_kid`, `acme_eab_hmac` | string | External account binding: the key id and its HMAC key, as the CA gives them |
 | `acme_contact` | string | The e-mail addresses of the account, comma separated |
-| `acme_key_type` | string | The key of the certificate: `ecdsa` (P-256, the default) or `rsa` (2048 bits) |
+| `acme_key_type` | string | The key of the certificate: `ecdsa` (P-384, the default) or `rsa` (2048 bits) |
 | `is_default` | bool | Serve this certificate when SNI matches nothing |
 
 `buffer_days` is the renewal margin: with `30`, a 90-day Let's Encrypt
@@ -199,7 +199,7 @@ acme_ca = "/etc/pingap/internal-root.pem"
 - **`acme_contact`** goes into the account when it is made. An account that
   exists keeps the contacts it has.
 - **`acme_key_type = "rsa"`** orders a certificate with an RSA key of 2048
-  bits, for clients that can not do ECDSA. The default, `ecdsa`, is a P-256
+  bits, for clients that can not do ECDSA. The default, `ecdsa`, is a P-384
   key. For both at once, give the domain two entries with the same `domains`,
   one of them with `acme_key_type = "rsa"`: each is ordered and renewed by
   itself, and a handshake is signed with the one its client can verify (see

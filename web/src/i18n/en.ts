@@ -1186,7 +1186,7 @@ export default {
     acmeContactPlaceholder: "Input e-mail addresses, comma separated",
     acmeKeyType: "Key Type",
     acmeKeyTypeTips:
-      "The key of the certificate: ecdsa (P-256, the default) or rsa (2048 bits), for clients that can not do ECDSA.",
+      "The key of the certificate: ecdsa (P-384, the default) or rsa (2048 bits), for clients that can not do ECDSA.",
     ocspStapling: "OCSP Stapling",
     ocspStaplingTips:
       "Ask the OCSP responder the certificate names and send its answer along with the certificate, so clients do not have to ask the CA. Needs the issuer's certificate in the chain. Off by default.",

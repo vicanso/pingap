@@ -1101,7 +1101,7 @@ export default {
     acmeContactPlaceholder: "输入邮箱地址，多个用逗号分隔",
     acmeKeyType: "密钥类型",
     acmeKeyTypeTips:
-      "证书的密钥：ecdsa（P-256，默认）或 rsa（2048 位），用于不支持 ECDSA 的客户端。",
+      "证书的密钥：ecdsa（P-384，默认）或 rsa（2048 位），用于不支持 ECDSA 的客户端。",
     ocspStapling: "OCSP Stapling",
     ocspStaplingTips:
       "向证书里写明的 OCSP 响应服务查询，并在握手时把它的应答随证书一起发给客户端，客户端不必再去问 CA。证书链里需要有签发者的证书。默认关闭。",

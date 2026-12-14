@@ -42,6 +42,7 @@
 
 ### 证书与 ACME
 
+- **ACME 订单与 CA 动态签发叶证书的默认 ECDSA 密钥由 P-256 切换为 P-384。** 跟随 Let's Encrypt 的密码学建议（通过 `instant-acme 0.8.6` / `rcgen 0.14.12`），`acme_key_type = "ecdsa"`（及未设置时）以及 CA 动态签发的叶证书默认改用 P-384 密钥。已有证书在续期前不受影响，不支持 ECDSA 的客户端仍可继续使用 `acme_key_type = "rsa"`。
 - **使用 Let's Encrypt staging 环境申请证书会打印警告。** 当 `acme_directory` 为 `https://acme-staging-v02.api.letsencrypt.org/directory` 时，下单会打印警告提示签发的证书不被浏览器信任。
 - **`tls_alpn_challenge = true` 拒绝通配符域名、`dns_challenge` 与 `tls-rustls`。** 开启 RFC 8737 TLS-ALPN-01（见 [pingap-acme](../crates/acme.md)）时，若同时开启 `dns_challenge = true`、域名包含 `*.` 通配符，或运行在 `tls-rustls` 构建下（Pingora 的 rustls 监听器不支持多协议自定义 ALPN），会在配置校验阶段直接拒绝；请改用 `http-01` / `dns-01` 或 `openssl` 构建。
 - **单证书粒度双向 TLS 覆盖（`[certificates.*]` `tls_client_ca`、`tls_client_auth`、`tls_client_crl`）与无条件 `421` 连接复用防护。** `[certificates.*]` 条目可按 SNI 覆盖监听器的客户端校验 CA/模式/CRL，或在 `openssl` 构建下通过 `tls_client_auth = "none"` 显式豁免（`tls-rustls` 构建会在配置校验阶段拒绝单证书级字段，仅支持 `[servers.*]` / `[streams.*]` 监听器级双向 TLS 热更新）。共享同一域名或 `is_default = true` 的 RSA/ECDSA 双证书必须声明一致的客户端校验策略（`validate_dual_certificate_client_auth`）；激活 ACME `acme-tls/1` 挑战握手时会自动跳过客户端证书校验；无论是否开启 `strict_sni`，只要 TLS HTTP 请求的 `Host` 解析出的客户端校验策略与连接握手时的策略不一致（或解析为 `require` 但连接未出示通过校验的客户端证书），均直接返回 `421 Misdirected Request`。见 [pingap-certificate](../crates/certificate.md#按证书-sni-校验客户端证书-双向-tls)。

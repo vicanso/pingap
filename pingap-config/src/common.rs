@@ -251,7 +251,7 @@ pub struct CertificateConf {
     pub acme_eab_hmac: Option<String>,
     /// The e-mail addresses of the ACME account, comma separated.
     pub acme_contact: Option<String>,
-    /// The key of the certificate: `ecdsa` (P-256, the default) or `rsa`
+    /// The key of the certificate: `ecdsa` (P-384, the default) or `rsa`
     /// (2048 bits).
     pub acme_key_type: Option<String>,
     /// Staple the OCSP answer of the CA to the handshakes with this

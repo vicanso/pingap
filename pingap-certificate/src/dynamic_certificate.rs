@@ -2282,7 +2282,7 @@ aqcrKJfS+xaKWxXPiNlpBMG5
             id
         };
         const RSA_ONLY: &str = "RSA-PSS+SHA256:RSA+SHA256";
-        const ECDSA_ONLY: &str = "ECDSA+SHA256";
+        const ECDSA_ONLY: &str = "ECDSA+SHA384:ECDSA+SHA256";
 
         let both = default_certificates(&[false, true]);
         for tls12 in [false, true] {
@@ -2365,8 +2365,10 @@ aqcrKJfS+xaKWxXPiNlpBMG5
             SignatureScheme::RSA_PSS_SHA256,
             SignatureScheme::RSA_PKCS1_SHA256,
         ];
-        const ECDSA: &[SignatureScheme] =
-            &[SignatureScheme::ECDSA_NISTP256_SHA256];
+        const ECDSA: &[SignatureScheme] = &[
+            SignatureScheme::ECDSA_NISTP384_SHA384,
+            SignatureScheme::ECDSA_NISTP256_SHA256,
+        ];
         let either = [ECDSA, RSA].concat();
 
         // Whether the certificate for a client is the RSA one: a client

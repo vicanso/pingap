@@ -173,6 +173,14 @@ What is on `main` and in no release yet.
 
 ### Certificates & ACME
 
+- **Default ECDSA keys for ACME orders and CA-issued leaf certificates now
+  use P-384 instead of P-256.** Following Let's Encrypt's cryptography
+  recommendations (via `instant-acme 0.8.6` / `rcgen 0.14.12`),
+  `acme_key_type = "ecdsa"` (and unset `acme_key_type`) as well as
+  dynamically CA-issued leaf certificates now generate P-384 keys by default.
+  Existing certificates remain untouched until renewal, and
+  `acme_key_type = "rsa"` stays available for clients that cannot verify
+  ECDSA.
 - **ACME orders against Let's Encrypt staging log a warning.** Using
   `https://acme-staging-v02.api.letsencrypt.org/directory` logs a warning
   that issued certificates are not trusted by browsers.
