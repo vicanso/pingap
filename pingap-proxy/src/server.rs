@@ -251,6 +251,8 @@ pub struct ServerRuntime {
     pub total_drain_timeout: Option<Duration>,
     /// Maximum number of HTTP/1.x requests per downstream keep-alive connection
     pub keepalive_request_limit: Option<u32>,
+    /// Whether JA4 TLS ClientHello fingerprinting is active on this server
+    pub enabled_ja4: bool,
     /// Whether the `grpc-web` downstream bridge module is enabled
     pub enabled_grpc_web: bool,
     /// Pull-mode Prometheus scrape path when metrics are active without push mode
@@ -362,6 +364,7 @@ impl ServerRuntime {
             min_send_rate: conf.min_send_rate,
             total_drain_timeout: conf.total_drain_timeout,
             keepalive_request_limit: conf.keepalive_request_limit,
+            enabled_ja4: conf.ja4,
             enabled_grpc_web: conf
                 .modules
                 .iter()
@@ -656,7 +659,8 @@ pub struct Server {
     global_certificates: bool,
 
     /// The JA4 fingerprints of this server's open TLS connections, filled
-    /// before each handshake; `None` unless `ja4` is enabled.
+    /// before each handshake when `global_certificates` is enabled; `None`
+    /// on plain HTTP servers.
     ja4: Option<Arc<Ja4Store>>,
 
     /// Whether the listeners read the PROXY protocol header of a
@@ -719,6 +723,7 @@ struct ListenerParams {
     dynamic_cert: Option<GlobalCertificate>,
     tls: TlsSettingParams,
     ja4: Option<Arc<Ja4Store>>,
+    ja4_enabled: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     proxy_protocol: bool,
     proxy_protocol_tlvs: Option<Arc<ProxyProtocolTlvStore>>,
     ip_checker: Option<IpAllowCheck>,
@@ -740,6 +745,7 @@ impl ListenerParams {
             dynamic_cert,
             tls,
             ja4,
+            ja4_enabled,
             proxy_protocol,
             proxy_protocol_tlvs,
             ip_checker,
@@ -766,6 +772,7 @@ impl ListenerParams {
                 tlvs: proxy_protocol_tlvs,
                 ip_checker,
                 ja4: ja4.map(Ja4Collector::new),
+                ja4_enabled,
             }));
         }
         // support listen multi address
@@ -1211,7 +1218,9 @@ impl Server {
             threads: conf.threads,
             lets_encrypt_enabled: false,
             global_certificates: conf.global_certificates,
-            ja4: conf.ja4.then(|| Arc::new(Ja4Store::default())),
+            ja4: conf
+                .global_certificates
+                .then(|| Arc::new(Ja4Store::default())),
             proxy_protocol: conf.proxy_protocol,
             proxy_protocol_tlvs: conf
                 .proxy_protocol
@@ -1423,6 +1432,7 @@ impl Server {
         let runtime_for_acl = self.runtime.clone();
         let ip_checker: IpAllowCheck =
             Arc::new(move |ip| runtime_for_acl.load().is_ip_allowed(ip));
+        let runtime_for_ja4 = self.runtime.clone();
         let listeners = ListenerParams {
             name: name.clone(),
             addr,
@@ -1441,6 +1451,9 @@ impl Server {
                 client_auth_optional: self.tls_client_auth_optional,
             },
             ja4: self.ja4.clone(),
+            ja4_enabled: Some(Arc::new(move || {
+                runtime_for_ja4.load().enabled_ja4
+            })),
             proxy_protocol: self.proxy_protocol,
             proxy_protocol_tlvs: self.proxy_protocol_tlvs.clone(),
             ip_checker: Some(ip_checker.clone()),
@@ -1539,6 +1552,9 @@ impl Server {
         session
             .as_mut()
             .set_total_drain_timeout(runtime.total_drain_timeout);
+        if !runtime.enabled_ja4 {
+            ctx.conn.ja4 = None;
+        }
         if ctx.conn.requests_on_connection == 0 {
             ctx.conn.requests_on_connection = 1;
         }
@@ -1604,7 +1620,8 @@ impl Server {
                 // The fingerprint was filed under this connection's socket
                 // digest before its handshake. On reused HTTP/1 TLS connections
                 // `on_connection_reuse` has already restored `ctx.conn.ja4`.
-                if ctx.conn.ja4.is_none()
+                if runtime.enabled_ja4
+                    && ctx.conn.ja4.is_none()
                     && let Some(store) = &self.ja4
                     && let Some(socket_digest) = &digest.socket_digest
                 {
@@ -7747,6 +7764,7 @@ addr = "127.0.0.1:6188"
                 min_send_rate: current.min_send_rate,
                 total_drain_timeout: current.total_drain_timeout,
                 keepalive_request_limit: current.keepalive_request_limit,
+                enabled_ja4: current.enabled_ja4,
                 enabled_grpc_web: current.enabled_grpc_web,
                 #[cfg(feature = "tracing")]
                 prometheus_pull_path: current.prometheus_pull_path.clone(),
@@ -7998,6 +8016,7 @@ addr = "127.0.0.1:6188"
                 min_send_rate: current.min_send_rate,
                 total_drain_timeout: current.total_drain_timeout,
                 keepalive_request_limit: limit,
+                enabled_ja4: current.enabled_ja4,
                 enabled_grpc_web: current.enabled_grpc_web,
                 #[cfg(feature = "tracing")]
                 prometheus_pull_path: current.prometheus_pull_path.clone(),
@@ -8441,6 +8460,7 @@ addr = "127.0.0.1:6188"
         );
 
         let mut server = new_server();
+        server.update_runtime_for_test(|rt| rt.enabled_ja4 = true);
         let store = Arc::new(Ja4Store::default());
         server.ja4 = Some(store.clone());
 
@@ -12930,5 +12950,336 @@ locations = ["lo"]
         server.update_runtime_for_test(|rt| rt.prometheus_pull_path = None);
         server.logging(&mut session, None, &mut ctx).await;
         assert_eq!("0", in_flight());
+    }
+
+    #[tokio::test]
+    async fn test_ja4_hot_reload_allocates_tls_store_and_clears_reused_conn() {
+        use pingap_core::Ja4Fingerprint;
+        use pingap_core::ja4::testing::spec_example_body;
+
+        // A TLS server (`global_certificates = true`) allocates `Ja4Store`
+        // even when `ja4` starts as `false`, whereas a plain HTTP server does not.
+        let tls_toml = r#"
+[upstreams.up]
+addrs = ["127.0.0.1:9999"]
+[locations.lo]
+upstream = "up"
+path = "/"
+[servers.tls]
+addr = "127.0.0.1:0"
+locations = ["lo"]
+global_certificates = true
+ja4 = false
+"#;
+        let tls_server = new_server_from(tls_toml, None);
+        assert_eq!(true, tls_server.ja4.is_some());
+        assert_eq!(false, tls_server.runtime.load().enabled_ja4);
+
+        let plain_server = new_server();
+        assert_eq!(false, plain_server.ja4.is_some());
+
+        // Toggling `enabled_ja4` true -> false clears `ctx.conn.ja4` on a
+        // reused HTTP/1 keep-alive connection.
+        tls_server.update_runtime_for_test(|rt| rt.enabled_ja4 = true);
+        let fp = Arc::new(
+            Ja4Fingerprint::from_client_hello(&spec_example_body())
+                .expect("spec example"),
+        );
+        let req = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n";
+        let mock_io = Builder::new().read(req).build();
+        let mut session = Session::new_h1(Box::new(mock_io));
+        session.read_request().await.unwrap();
+
+        let mut ctx = Ctx::new();
+        ctx.conn.ja4 = Some(fp.clone());
+        let carried = tls_server
+            .persist_connection_context(&session, &ctx)
+            .expect("carried state");
+
+        let mut reused_enabled = Ctx::new();
+        tls_server.on_connection_reuse(
+            &mut session,
+            &mut reused_enabled,
+            carried,
+        );
+        tls_server.initialize_context(&mut session, &mut reused_enabled);
+        assert_eq!(
+            Some(fp.ja4()),
+            reused_enabled.conn.ja4.as_deref().map(|f| f.ja4())
+        );
+
+        let carried = tls_server
+            .persist_connection_context(&session, &reused_enabled)
+            .expect("carried state");
+        tls_server.update_runtime_for_test(|rt| rt.enabled_ja4 = false);
+        let mut reused_disabled = Ctx::new();
+        tls_server.on_connection_reuse(
+            &mut session,
+            &mut reused_disabled,
+            carried,
+        );
+        tls_server.initialize_context(&mut session, &mut reused_disabled);
+        assert_eq!(true, reused_disabled.conn.ja4.is_none());
+    }
+
+    #[cfg(feature = "openssl")]
+    #[tokio::test]
+    async fn test_openssl_loopback_ja4_hot_reload_on_tls_listener() {
+        use pingap_certificate::{
+            CertificateProvider, DynamicCertificates, TlsCertificate,
+            parse_certificates,
+        };
+        use pingap_config::CertificateConf;
+        use pingora::tls::ssl::{SslConnector, SslMethod, SslVerifyMode};
+        use std::io::{ErrorKind, Read, Write};
+        use std::sync::Mutex;
+
+        struct Cleanup {
+            server_name: String,
+            stop: tokio::sync::watch::Sender<bool>,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = self.stop.send(true);
+                SERVER_REGISTRY.write().remove(&self.server_name);
+            }
+        }
+
+        let (_, _, leaf_pem, leaf_key, _, _, _, _) =
+            build_server_test_ca_and_leaf("JA4 CA", &["*.ja4.test"], 104);
+
+        let seen_ja4: Arc<Mutex<Vec<Option<String>>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let seen_ja4_srv = seen_ja4.clone();
+        let be_addr = spawn_http_test_backend(move |mut stream| {
+            let seen_ja4_srv = seen_ja4_srv.clone();
+            async move {
+                use tokio::io::AsyncWriteExt;
+                loop {
+                    let req_text = read_http_head_and_body(&mut stream).await;
+                    if req_text.is_empty() {
+                        break;
+                    }
+                    let header_val = req_text.lines().find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("x-ja4")
+                            .then(|| v.trim().to_string())
+                    });
+                    seen_ja4_srv.lock().unwrap().push(header_val);
+                    if stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+                        )
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        })
+        .await;
+
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_addr = probe.local_addr().unwrap();
+        drop(probe);
+
+        let srv_name = format!("tls-ja4-reload-{}", next_test_id());
+        let toml_cfg = format!(
+            r#"
+[upstreams.up]
+addrs = ["{be_addr}"]
+
+[locations.lo]
+upstream = "up"
+path = "/"
+proxy_set_headers = ["X-Ja4: $ja4"]
+
+[servers.{srv_name}]
+addr = "{proxy_addr}"
+locations = ["lo"]
+global_certificates = true
+ja4 = false
+"#
+        );
+
+        let (certs, errs) = parse_certificates(&HashMap::from([(
+            "wild".to_string(),
+            CertificateConf {
+                domains: Some("*.ja4.test".to_string()),
+                tls_cert: Some(leaf_pem),
+                tls_key: Some(leaf_key),
+                is_default: Some(true),
+                ..Default::default()
+            },
+        )]));
+        assert!(errs.is_empty(), "{errs:?}");
+
+        struct StaticCerts(Arc<DynamicCertificates>);
+        impl CertificateProvider for StaticCerts {
+            fn get(&self, sni: &str) -> Option<Arc<TlsCertificate>> {
+                self.get_pair(sni).first().cloned()
+            }
+            fn get_pair(
+                &self,
+                sni: &str,
+            ) -> pingap_certificate::CertificatePair {
+                pingap_certificate::lookup_certificates(&self.0, sni)
+            }
+            fn list(&self) -> Arc<DynamicCertificates> {
+                self.0.clone()
+            }
+            fn store(&self, _data: DynamicCertificates) {}
+        }
+
+        let (server, server_name, pingap_conf) = build_multi_route_server(
+            &toml_cfg,
+            vec!["lo".to_string()],
+            Some(Arc::new(StaticCerts(Arc::new(certs)))),
+        );
+        let mut live_conf = parse_from_conf(pingap_conf).pop().unwrap();
+        let mut services = server
+            .run(Arc::new(configuration::ServerConf::default()))
+            .unwrap();
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let _cleanup = Cleanup {
+            server_name: server_name.clone(),
+            stop: stop_tx,
+        };
+        let srv_task = tokio::spawn(async move {
+            let (tx, _rx) = tokio::sync::watch::channel(false);
+            let notifier = pingora::services::ServiceReadyNotifier::new(tx);
+            #[cfg(unix)]
+            services.lb.start_service(None, stop_rx, 1, notifier).await;
+            #[cfg(not(unix))]
+            services.lb.start_service(stop_rx, 1, notifier).await;
+        });
+
+        let srv_name_c = server_name.clone();
+        tokio::task::spawn_blocking(move || {
+            let connect_tls = || {
+                let tcp = loop {
+                    match std::net::TcpStream::connect_timeout(
+                        &proxy_addr,
+                        Duration::from_secs(1),
+                    ) {
+                        Ok(s) => break s,
+                        Err(e) if e.kind() == ErrorKind::ConnectionRefused => {
+                            std::thread::sleep(Duration::from_millis(20));
+                        },
+                        Err(e) => panic!("connect failed: {e}"),
+                    }
+                };
+                let _ = tcp.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut connector =
+                    SslConnector::builder(SslMethod::tls()).unwrap();
+                connector.set_verify(SslVerifyMode::NONE);
+                let ssl = connector
+                    .build()
+                    .configure()
+                    .unwrap()
+                    .into_ssl("a.ja4.test")
+                    .unwrap();
+                ssl.connect(tcp).unwrap()
+            };
+
+            let read_frame = |tls: &mut pingora::tls::ssl::SslStream<
+                std::net::TcpStream,
+            >|
+             -> String {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 512];
+                let mut content_len: Option<usize> = None;
+                let mut head_end = 0usize;
+                loop {
+                    match tls.read(&mut tmp) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            buf.extend_from_slice(&tmp[..n]);
+                            if content_len.is_none()
+                                && let Some(pos) =
+                                    buf.windows(4).position(|w| w == b"\r\n\r\n")
+                            {
+                                head_end = pos + 4;
+                                let head = String::from_utf8_lossy(&buf[..pos]);
+                                content_len = Some(
+                                    head.lines()
+                                        .find_map(|l| {
+                                            let (k, v) = l.split_once(':')?;
+                                            k.eq_ignore_ascii_case(
+                                                "content-length",
+                                            )
+                                            .then(|| {
+                                                v.trim().parse::<usize>().ok()
+                                            })
+                                            .flatten()
+                                        })
+                                        .unwrap_or(0),
+                                );
+                            }
+                            if let Some(len) = content_len
+                                && buf.len() >= head_end + len
+                            {
+                                break;
+                            }
+                        },
+                    }
+                }
+                String::from_utf8_lossy(&buf).into_owned()
+            };
+
+            // Connection 1 with `ja4 = false`: no fingerprint forwarded.
+            let mut tls1 = connect_tls();
+            tls1.write_all(
+                b"GET / HTTP/1.1\r\nHost: a.ja4.test\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+            tls1.flush().unwrap();
+            let r1 = read_frame(&mut tls1);
+            assert!(r1.starts_with("HTTP/1.1 200 OK"), "{r1}");
+
+            // Enable `ja4 = true` live.
+            live_conf.ja4 = true;
+            assert_eq!(
+                true,
+                try_reload_server_runtime(&srv_name_c, &live_conf).unwrap()
+            );
+
+            // New TLS connection picks up JA4 fingerprint on first request.
+            let mut tls2 = connect_tls();
+            tls2.write_all(b"GET / HTTP/1.1\r\nHost: a.ja4.test\r\n\r\n")
+                .unwrap();
+            tls2.flush().unwrap();
+            let r2 = read_frame(&mut tls2);
+            assert!(r2.starts_with("HTTP/1.1 200 OK"), "{r2}");
+
+            // Disable `ja4 = false` live; reused keep-alive connection clears `$ja4`.
+            live_conf.ja4 = false;
+            assert_eq!(
+                true,
+                try_reload_server_runtime(&srv_name_c, &live_conf).unwrap()
+            );
+            tls2.write_all(
+                b"GET / HTTP/1.1\r\nHost: a.ja4.test\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+            tls2.flush().unwrap();
+            let r3 = read_frame(&mut tls2);
+            assert!(r3.starts_with("HTTP/1.1 200 OK"), "{r3}");
+        })
+        .await
+        .unwrap();
+
+        let recorded = seen_ja4.lock().unwrap().clone();
+        assert_eq!(3, recorded.len(), "{recorded:?}");
+        assert_eq!(Some("$ja4"), recorded[0].as_deref());
+        assert_eq!(
+            true,
+            recorded[1].as_deref().is_some_and(|v| v.starts_with('t'))
+        );
+        assert_eq!(Some("$ja4"), recorded[2].as_deref());
+
+        drop(_cleanup);
+        let _ = tokio::time::timeout(Duration::from_secs(2), srv_task).await;
     }
 }

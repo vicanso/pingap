@@ -319,7 +319,9 @@ async fn diff_and_update_config(
         .await
         .map_err(|e| e.to_string())??;
         crate::validate::check_build_keys(&new_config)?;
-        // The servers as they run: a reload leaves their `ja4` as it was.
+        // The servers as they run: `ja4` on a plain HTTP server awaits
+        // restart with `global_certificates`, while on a TLS server it
+        // hot-reloads in place below.
         crate::validate::check_settings_without_effect(
             &new_config,
             &config_manager.get_current_config(),
@@ -836,6 +838,20 @@ fn merge_server_client_auth_fields(
     changed
 }
 
+fn merge_server_ja4_field(
+    target: &mut pingap_config::ServerConf,
+    source: &pingap_config::ServerConf,
+) -> bool {
+    if target.global_certificates != Some(true)
+        || source.global_certificates != Some(true)
+        || target.ja4 == source.ja4
+    {
+        return false;
+    }
+    target.ja4 = source.ja4;
+    true
+}
+
 fn merge_server_runtime_fields(
     name: &str,
     target: &mut pingap_config::ServerConf,
@@ -919,6 +935,10 @@ fn merge_server_runtime_fields(
         any_changed = true;
         runtime_changed = true;
     }
+    if merge_server_ja4_field(target, source) {
+        any_changed = true;
+        runtime_changed = true;
+    }
     #[cfg(feature = "tracing")]
     if target.otlp_exporter != source.otlp_exporter {
         target.otlp_exporter.clone_from(&source.otlp_exporter);
@@ -962,6 +982,7 @@ fn restore_server_runtime_fields(
     target.tls_client_ca.clone_from(&source.tls_client_ca);
     target.tls_client_auth.clone_from(&source.tls_client_auth);
     target.tls_client_crl.clone_from(&source.tls_client_crl);
+    target.ja4 = source.ja4;
     #[cfg(feature = "tracing")]
     target.otlp_exporter.clone_from(&source.otlp_exporter);
     target.access_log.clone_from(&source.access_log);
@@ -6097,5 +6118,87 @@ locations = ["api"]
             None,
             manager.get_current_config().servers["web"].keepalive_request_limit
         );
+    }
+
+    #[tokio::test]
+    async fn test_apply_config_hot_reloads_server_ja4() {
+        let _lock = APPLY_CONFIG_TEST_LOCK.lock().await;
+        let _shutdown_lock =
+            crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
+        let _cert_lock = crate::certificates::CERTIFICATE_PROVIDER_TEST_LOCK
+            .lock()
+            .await;
+        let _reset = GlobalTestReset;
+
+        let base = test_pingap_config(
+            r#"
+[upstreams.api]
+addrs = ["127.0.0.1:9000"]
+
+[locations.api]
+upstream = "api"
+path = "/"
+
+[servers.web]
+addr = "127.0.0.1:18443"
+global_certificates = true
+locations = ["api"]
+"#,
+        );
+        let manager = std::sync::Arc::new(
+            pingap_config::new_memory_config_manager("", None),
+        );
+        manager.set_current_config(base.clone());
+
+        let mut ja4_on = base.clone();
+        ja4_on.servers.get_mut("web").unwrap().ja4 = Some(true);
+        assert_eq!(
+            Vec::<String>::new(),
+            super::preview_left_for_restart(&base, &ja4_on)
+        );
+        let restart_requested = super::apply_config_without_restart(
+            manager.clone(),
+            &ja4_on,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(false, restart_requested);
+        assert_eq!(Some(true), manager.get_current_config().servers["web"].ja4);
+        assert_eq!(
+            Vec::<String>::new(),
+            super::left_for_restart(
+                manager.get_current_config().as_ref(),
+                &ja4_on
+            )
+        );
+
+        let restart_requested =
+            super::apply_config_without_restart(manager.clone(), &base, true)
+                .await
+                .unwrap();
+        assert_eq!(false, restart_requested);
+        assert_eq!(None, manager.get_current_config().servers["web"].ja4);
+
+        // Switching `global_certificates` still requires a restart and does
+        // not merge `ja4` on a plain HTTP server.
+        let mut plain = base.clone();
+        plain.servers.get_mut("web").unwrap().global_certificates = None;
+        manager.set_current_config(plain.clone());
+        let left = super::preview_left_for_restart(&plain, &ja4_on).join("\n");
+        assert_eq!(
+            true,
+            left.contains("global_certificates") && left.contains("ja4"),
+            "expected global_certificates and ja4 in left_for_restart: {left}"
+        );
+        let restart_requested = super::apply_config_without_restart(
+            manager.clone(),
+            &ja4_on,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(true, restart_requested);
+        assert_eq!(None, manager.get_current_config().servers["web"].ja4);
     }
 }

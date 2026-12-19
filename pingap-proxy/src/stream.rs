@@ -1780,6 +1780,7 @@ impl StreamServer {
                 tlvs: tlvs_for_pre_tls,
                 ip_checker: Some(ip_checker),
                 ja4: None,
+                ja4_enabled: None,
             }));
         }
         for addr in addrs {

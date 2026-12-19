@@ -508,6 +508,7 @@ pub(crate) struct PreTls {
     pub tlvs: Option<Arc<ProxyProtocolTlvStore>>,
     pub ip_checker: Option<IpAllowCheck>,
     pub ja4: Option<Ja4Collector>,
+    pub ja4_enabled: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 impl PreTls {
@@ -533,7 +534,9 @@ impl PreTls {
                 format!("client ip {ip} denied before tls handshake"),
             ));
         }
-        if let Some(ja4) = &self.ja4 {
+        if self.ja4_enabled.as_ref().is_none_or(|enabled| enabled())
+            && let Some(ja4) = &self.ja4
+        {
             ja4.process(stream).await?;
         }
         Ok(())
@@ -1302,6 +1305,7 @@ mod tests {
                 ip != "192.0.2.10".parse::<IpAddr>().unwrap()
             })),
             ja4: None,
+            ja4_enabled: None,
         };
         let (mut stream, mut client) = connected_stream().await;
         client.write_all(&header).await.unwrap();
@@ -1328,6 +1332,7 @@ mod tests {
                 ip == "192.0.2.10".parse::<IpAddr>().unwrap()
             })),
             ja4: None,
+            ja4_enabled: None,
         };
         let (mut stream, mut client) = connected_stream().await;
         client.write_all(&header).await.unwrap();
@@ -1393,5 +1398,72 @@ mod tests {
         assert_eq!(2, inner.rounds.lock().unwrap().len());
         assert_eq!("192.0.2.10:44444", inner.rounds.lock().unwrap()[0].0);
         drop(digest);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_pre_tls_ja4_enabled_toggles_collection() {
+        use crate::ja4::Ja4Store;
+        use pingap_core::ja4::testing::{
+            client_hello_records, spec_example_body,
+        };
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::AsyncReadExt;
+
+        let store = Arc::new(Ja4Store::default());
+        let enabled = Arc::new(AtomicBool::new(false));
+        let enabled_flag = enabled.clone();
+        let pre_tls = PreTls {
+            proxy_protocol: false,
+            tlvs: None,
+            ip_checker: None,
+            ja4: Some(Ja4Collector::new(store.clone())),
+            ja4_enabled: Some(Arc::new(move || {
+                enabled_flag.load(Ordering::Relaxed)
+            })),
+        };
+
+        // When disabled, PreTls returns immediately without reading or storing.
+        let (mut stream, client) = connected_stream().await;
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            pre_tls.process_with(&mut stream, |_| false),
+        )
+        .await
+        .expect("ja4 disabled should not wait for ClientHello")
+        .unwrap();
+        let digest = stream.get_socket_digest().unwrap();
+        assert_eq!(true, store.get(&digest).is_none());
+        drop(client);
+
+        // Toggling enabled -> true records the JA4 fingerprint and replays bytes.
+        enabled.store(true, Ordering::Relaxed);
+        let record = client_hello_records(&spec_example_body(), 16 * 1024);
+        let (mut stream, mut client) = connected_stream().await;
+        client.write_all(&record).await.unwrap();
+        pre_tls.process_with(&mut stream, |_| false).await.unwrap();
+        let digest = stream.get_socket_digest().unwrap();
+        assert_eq!(
+            Some("t13d1516h2_8daaf6152771_e5627efa2ab1"),
+            store.get(&digest).as_deref().map(|f| f.ja4())
+        );
+        let mut replayed = vec![0u8; record.len()];
+        stream.read_exact(&mut replayed).await.unwrap();
+        assert_eq!(record, replayed);
+        drop(client);
+
+        // Toggling back -> false skips ClientHello pre-read again.
+        enabled.store(false, Ordering::Relaxed);
+        let (mut stream, client) = connected_stream().await;
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            pre_tls.process_with(&mut stream, |_| false),
+        )
+        .await
+        .expect("ja4 disabled again should not wait for ClientHello")
+        .unwrap();
+        let digest = stream.get_socket_digest().unwrap();
+        assert_eq!(true, store.get(&digest).is_none());
+        drop(client);
     }
 }
