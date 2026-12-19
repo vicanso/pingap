@@ -92,12 +92,23 @@ mod tests {
 
     #[test]
     fn test_cache_timing_histograms_record_observations() {
+        // `FileCache` tests run in parallel in the same binary and record into
+        // these process-global histograms, so the count may increase by more
+        // than 1 between the two reads.
         let before_read = CACHE_READING_TIME.get_sample_count();
         CACHE_READING_TIME.observe(0.002);
-        assert_eq!(before_read + 1, CACHE_READING_TIME.get_sample_count());
+        let after_read = CACHE_READING_TIME.get_sample_count();
+        assert!(
+            after_read > before_read,
+            "expected read sample count > {before_read}, got {after_read}",
+        );
 
         let before_write = CACHE_WRITING_TIME.get_sample_count();
         CACHE_WRITING_TIME.observe(0.015);
-        assert_eq!(before_write + 1, CACHE_WRITING_TIME.get_sample_count());
+        let after_write = CACHE_WRITING_TIME.get_sample_count();
+        assert!(
+            after_write > before_write,
+            "expected write sample count > {before_write}, got {after_write}",
+        );
     }
 }
