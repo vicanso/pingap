@@ -897,6 +897,19 @@ fn merge_server_runtime_fields(
         any_changed = true;
         runtime_changed = true;
     }
+    #[cfg(feature = "tracing")]
+    if target.prometheus_metrics != source.prometheus_metrics
+        && pingap_proxy::can_hot_reload_server_prometheus_metrics(
+            target.prometheus_metrics.as_ref(),
+            source.prometheus_metrics.as_ref(),
+        )
+    {
+        target
+            .prometheus_metrics
+            .clone_from(&source.prometheus_metrics);
+        any_changed = true;
+        runtime_changed = true;
+    }
     if merge_server_client_auth_fields(target, source) {
         any_changed = true;
         runtime_changed = true;
@@ -936,6 +949,10 @@ fn restore_server_runtime_fields(
     target.min_send_rate = source.min_send_rate;
     target.total_drain_timeout = source.total_drain_timeout;
     target.modules.clone_from(&source.modules);
+    #[cfg(feature = "tracing")]
+    target
+        .prometheus_metrics
+        .clone_from(&source.prometheus_metrics);
     target.tls_client_ca.clone_from(&source.tls_client_ca);
     target.tls_client_auth.clone_from(&source.tls_client_auth);
     target.tls_client_crl.clone_from(&source.tls_client_crl);
@@ -5898,6 +5915,111 @@ locations = ["api"]
                 manager.get_current_config().as_ref(),
                 &base
             )
+        );
+    }
+
+    #[cfg(feature = "tracing")]
+    #[tokio::test]
+    async fn test_apply_config_hot_reloads_pull_prometheus_metrics() {
+        let _lock = APPLY_CONFIG_TEST_LOCK.lock().await;
+        let _shutdown_lock =
+            crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
+        let _cert_lock = crate::certificates::CERTIFICATE_PROVIDER_TEST_LOCK
+            .lock()
+            .await;
+        let _reset = GlobalTestReset;
+
+        let base = test_pingap_config(
+            r#"
+[upstreams.api]
+addrs = ["127.0.0.1:9000"]
+
+[locations.api]
+upstream = "api"
+path = "/"
+
+[servers.web]
+addr = "127.0.0.1:18380"
+locations = ["api"]
+"#,
+        );
+        let manager = std::sync::Arc::new(
+            pingap_config::new_memory_config_manager("", None),
+        );
+        manager.set_current_config(base.clone());
+
+        // Enable pull metrics on `/metrics`.
+        let mut pull = base.clone();
+        pull.servers.get_mut("web").unwrap().prometheus_metrics =
+            Some("/metrics".to_string());
+        assert_eq!(
+            Vec::<String>::new(),
+            super::preview_left_for_restart(&base, &pull)
+        );
+        let restart_requested =
+            super::apply_config_without_restart(manager.clone(), &pull, false)
+                .await
+                .unwrap();
+        assert_eq!(false, restart_requested);
+        assert_eq!(
+            Some("/metrics".to_string()),
+            manager.get_current_config().servers["web"].prometheus_metrics
+        );
+
+        // Retarget pull path `/metrics` -> `/_prom`.
+        let mut retarget = pull.clone();
+        retarget.servers.get_mut("web").unwrap().prometheus_metrics =
+            Some("/_prom".to_string());
+        assert_eq!(
+            Vec::<String>::new(),
+            super::preview_left_for_restart(&pull, &retarget)
+        );
+        let restart_requested = super::apply_config_without_restart(
+            manager.clone(),
+            &retarget,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(false, restart_requested);
+        assert_eq!(
+            Some("/_prom".to_string()),
+            manager.get_current_config().servers["web"].prometheus_metrics
+        );
+
+        // Disable pull metrics `/_prom` -> None.
+        assert_eq!(
+            Vec::<String>::new(),
+            super::preview_left_for_restart(&retarget, &base)
+        );
+        let restart_requested =
+            super::apply_config_without_restart(manager.clone(), &base, false)
+                .await
+                .unwrap();
+        assert_eq!(false, restart_requested);
+        assert_eq!(
+            None,
+            manager.get_current_config().servers["web"].prometheus_metrics
+        );
+
+        // Push-mode URL changes must still request a restart.
+        let mut push = base.clone();
+        push.servers.get_mut("web").unwrap().prometheus_metrics =
+            Some("http://127.0.0.1:9091/metrics/job/pingap".to_string());
+        let left = super::preview_left_for_restart(&base, &push).join("\n");
+        assert_eq!(
+            true,
+            left.contains("prometheus_metrics"),
+            "expected prometheus_metrics in left_for_restart: {left}"
+        );
+        let restart_requested =
+            super::apply_config_without_restart(manager.clone(), &push, false)
+                .await
+                .unwrap();
+        assert_eq!(true, restart_requested);
+        assert_eq!(
+            None,
+            manager.get_current_config().servers["web"].prometheus_metrics
         );
     }
 }

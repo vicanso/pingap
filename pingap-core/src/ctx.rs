@@ -809,6 +809,8 @@ pub struct RequestState {
     /// slice segment fetch) that must not emit duplicate request metrics or
     /// access logs.
     pub internal_subrequest: bool,
+    /// Whether this request incremented the server's Prometheus in-flight gauge.
+    pub counted_in_prometheus: bool,
 }
 
 /// Components of the cache key that stand for something this request
