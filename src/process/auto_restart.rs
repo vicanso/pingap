@@ -489,6 +489,24 @@ fn copy_hot_reload_basic(
     target.auto_restart_check_interval = source.auto_restart_check_interval;
     target.error_template.clone_from(&source.error_template);
     target.upgrade_sock.clone_from(&source.upgrade_sock);
+    copy_hot_reload_docker_labels_basic(target, source);
+}
+
+fn copy_hot_reload_docker_labels_basic(
+    target: &mut pingap_config::BasicConf,
+    source: &pingap_config::BasicConf,
+) {
+    target
+        .docker_labels_server
+        .clone_from(&source.docker_labels_server);
+    target
+        .docker_labels_tls_server
+        .clone_from(&source.docker_labels_tls_server);
+    if crate::process::can_hot_reload_docker_labels_enabled(
+        source.docker_labels_enabled,
+    ) {
+        target.docker_labels_enabled = source.docker_labels_enabled;
+    }
 }
 
 fn sync_cold_start_upgrade_sock(
@@ -1213,6 +1231,10 @@ async fn apply_config_without_restart(
             new_config.basic.restart_ready_timeout;
         hot_reload_config.basic.auto_restart_check_interval =
             new_config.basic.auto_restart_check_interval;
+        copy_hot_reload_docker_labels_basic(
+            &mut hot_reload_config.basic,
+            &new_config.basic,
+        );
         sync_cold_start_upgrade_sock(
             &mut hot_reload_config.basic,
             &new_config.basic,
@@ -5473,5 +5495,224 @@ upgrade_sock = "/tmp/pingap_old.sock"
         .unwrap();
         assert_eq!(false, restart_requested);
         assert_eq!(None, manager.get_current_config().basic.upgrade_sock);
+    }
+
+    #[tokio::test]
+    async fn test_docker_labels_hot_reload_and_restart_gate() {
+        use pingap_discovery::DockerLabelRoute;
+
+        struct DockerResetGuard;
+        impl Drop for DockerResetGuard {
+            fn drop(&mut self) {
+                crate::process::set_docker_labels_service_running(false);
+                crate::process::set_docker_routes_for_test(Vec::new());
+                crate::process::clear_static_base_config_for_test();
+            }
+        }
+
+        let _lock = APPLY_CONFIG_TEST_LOCK.lock().await;
+        let _shutdown_lock =
+            crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
+        let _cert_lock = crate::certificates::CERTIFICATE_PROVIDER_TEST_LOCK
+            .lock()
+            .await;
+        let _docker_lock = crate::process::DOCKER_LABELS_TEST_LOCK.lock().await;
+        let _reset = GlobalTestReset;
+        let _docker_reset = DockerResetGuard;
+
+        crate::process::set_docker_labels_service_running(true);
+        crate::process::set_docker_routes_for_test(vec![
+            DockerLabelRoute {
+                name: "web".to_string(),
+                addrs: vec!["172.17.0.2:8080".to_string()],
+                hosts: vec!["web.example.com".to_string()],
+                path: Some("/".to_string()),
+                tls: None,
+                plugins: vec![],
+                server: None,
+                weight: None,
+            },
+            DockerLabelRoute {
+                name: "tls".to_string(),
+                addrs: vec!["172.17.0.3:8443".to_string()],
+                hosts: vec!["tls.example.com".to_string()],
+                path: Some("/".to_string()),
+                tls: Some("true".to_string()),
+                plugins: vec![],
+                server: None,
+                weight: None,
+            },
+        ]);
+
+        let base = test_pingap_config(
+            r#"
+[basic]
+docker_labels_enabled = true
+docker_labels_server = "http_a"
+docker_labels_tls_server = "https_a"
+
+[servers.http_a]
+addr = "127.0.0.1:18180"
+
+[servers.http_b]
+addr = "127.0.0.1:18181"
+
+[servers.https_a]
+addr = "127.0.0.1:18443"
+global_certificates = true
+
+[servers.https_b]
+addr = "127.0.0.1:18444"
+global_certificates = true
+"#,
+        );
+        let initial_effective = crate::process::overlay_docker_routes(&base);
+        let manager = std::sync::Arc::new(
+            pingap_config::new_memory_config_manager("", None),
+        );
+        manager.set_current_config(initial_effective.clone());
+        assert_eq!(
+            true,
+            manager.get_current_config().servers["http_a"]
+                .locations
+                .as_ref()
+                .is_some_and(|l| l.contains(&"docker_web".to_string()))
+        );
+        assert_eq!(
+            true,
+            manager.get_current_config().servers["https_a"]
+                .locations
+                .as_ref()
+                .is_some_and(|l| l.contains(&"docker_tls".to_string()))
+        );
+
+        // 1. Retargeting docker_labels_server / docker_labels_tls_server hot-reloads
+        // active DOCKER_ROUTES onto the new servers without restart.
+        let mut retargeted = base.clone();
+        retargeted.basic.docker_labels_server = Some("http_b".to_string());
+        retargeted.basic.docker_labels_tls_server = Some("https_b".to_string());
+        assert_eq!(
+            Vec::<String>::new(),
+            super::preview_left_for_restart(&base, &retargeted)
+        );
+        let retargeted_effective =
+            crate::process::overlay_docker_routes(&retargeted);
+        let restart_requested = super::apply_config_without_restart(
+            manager.clone(),
+            &retargeted_effective,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(false, restart_requested);
+        let current = manager.get_current_config();
+        assert_eq!(
+            Some("http_b"),
+            current.basic.docker_labels_server.as_deref()
+        );
+        assert_eq!(
+            Some("https_b"),
+            current.basic.docker_labels_tls_server.as_deref()
+        );
+        assert_eq!(None, current.servers["http_a"].locations);
+        assert_eq!(
+            true,
+            current.servers["http_b"]
+                .locations
+                .as_ref()
+                .is_some_and(|l| l.contains(&"docker_web".to_string()))
+        );
+        assert_eq!(None, current.servers["https_a"].locations);
+        assert_eq!(
+            true,
+            current.servers["https_b"]
+                .locations
+                .as_ref()
+                .is_some_and(|l| l.contains(&"docker_tls".to_string()))
+        );
+
+        // 2. Disabling docker_labels_enabled (Some(true) -> Some(false)) strips
+        // docker_* routes and leaves preview_left_for_restart empty.
+        let mut disabled = retargeted.clone();
+        disabled.basic.docker_labels_enabled = Some(false);
+        assert_eq!(
+            Vec::<String>::new(),
+            super::preview_left_for_restart(current.as_ref(), &disabled)
+        );
+        let disabled_effective =
+            crate::process::overlay_docker_routes(&disabled);
+        let restart_requested = super::apply_config_without_restart(
+            manager.clone(),
+            &disabled_effective,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(false, restart_requested);
+        let after_disable = manager.get_current_config();
+        assert_eq!(Some(false), after_disable.basic.docker_labels_enabled);
+        assert_eq!(false, after_disable.upstreams.contains_key("docker_web"));
+        assert_eq!(false, after_disable.locations.contains_key("docker_web"));
+        assert_eq!(false, after_disable.locations.contains_key("docker_tls"));
+        assert_eq!(None, after_disable.servers["http_b"].locations);
+        assert_eq!(None, after_disable.servers["https_b"].locations);
+
+        // 3. Re-enabling docker_labels_enabled when service is NOT running
+        // requires a restart and preserves docker_labels_enabled = Some(false).
+        crate::process::set_docker_labels_service_running(false);
+        let mut re_enabled = disabled.clone();
+        re_enabled.basic.docker_labels_enabled = Some(true);
+        let left =
+            super::preview_left_for_restart(&disabled, &re_enabled).join("\n");
+        assert_eq!(
+            true,
+            left.contains("docker_labels_enabled"),
+            "expected docker_labels_enabled in preview_left_for_restart: {left}"
+        );
+        let restart_requested = super::apply_config_without_restart(
+            manager.clone(),
+            &re_enabled,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(true, restart_requested);
+        assert_eq!(
+            Some(false),
+            manager.get_current_config().basic.docker_labels_enabled
+        );
+
+        // 4. Re-enabling when DockerLabelService IS running hot-reloads cleanly.
+        crate::process::set_docker_labels_service_running(true);
+        assert_eq!(
+            Vec::<String>::new(),
+            super::preview_left_for_restart(&disabled, &re_enabled)
+        );
+        let re_enabled_effective =
+            crate::process::overlay_docker_routes(&re_enabled);
+        let restart_requested = super::apply_config_without_restart(
+            manager.clone(),
+            &re_enabled_effective,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(false, restart_requested);
+        let after_reenable = manager.get_current_config();
+        assert_eq!(Some(true), after_reenable.basic.docker_labels_enabled);
+        assert_eq!(
+            true,
+            after_reenable.servers["http_b"]
+                .locations
+                .as_ref()
+                .is_some_and(|l| l.contains(&"docker_web".to_string()))
+        );
+        assert_eq!(
+            true,
+            after_reenable.servers["https_b"]
+                .locations
+                .as_ref()
+                .is_some_and(|l| l.contains(&"docker_tls".to_string()))
+        );
     }
 }

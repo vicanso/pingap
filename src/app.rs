@@ -1756,7 +1756,10 @@ fn run_with_parsed_args(args: Args) -> Result<(), Box<dyn Error>> {
         webhook::WebhookFlushService,
     ));
 
-    if config.basic.docker_labels_enabled.unwrap_or_default() && !args.cp {
+    let docker_labels_enabled =
+        config.basic.docker_labels_enabled.unwrap_or_default() && !args.cp;
+    process::set_docker_labels_service_running(docker_labels_enabled);
+    if docker_labels_enabled {
         my_server.add_service(background_service(
             "docker_labels",
             process::new_docker_label_service(config_manager.clone()),
