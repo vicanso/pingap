@@ -110,6 +110,12 @@ What is on `main` and in no release yet.
     access logs. Like `$tls_client_*`, when a `$proxy_protocol_*` variable is
     set on a header and no matching TLV is present on the connection, the
     header is written empty instead of forwarding a client-supplied value.
+- **`[servers.*]` now rejects `tls_cipher_list`, `tls_ciphersuites`,
+  `tls_min_version`, and `tls_max_version` when `global_certificates` is not
+  `true`.** Previously those options were silently ignored on non-TLS server
+  listeners; config validation (`pingap -t`, startup, and reload) now rejects
+  them unless `global_certificates = true`, matching `ja4`, `strict_sni`,
+  `tls_client_ca`, and `[streams.*]`.
 
 ### Reload, shutdown, and CLI
 

@@ -2057,6 +2057,7 @@ impl ServerConf {
         }
 
         self.validate_client_auth()?;
+        self.validate_tls_options()?;
 
         // The fingerprint comes from the ClientHello, which only a TLS
         // listener receives; on a plain one the option would do nothing.
@@ -2095,6 +2096,29 @@ impl ServerConf {
             self.tls_client_auth.as_deref(),
             self.tls_client_crl.as_deref(),
         )
+    }
+
+    /// Rejects TLS cipher/version options when the listener does not terminate
+    /// TLS (`global_certificates = true`).
+    fn validate_tls_options(&self) -> Result<()> {
+        if self.global_certificates.unwrap_or_default() {
+            return Ok(());
+        }
+        for (field, value) in [
+            ("tls_cipher_list", self.tls_cipher_list.as_deref()),
+            ("tls_ciphersuites", self.tls_ciphersuites.as_deref()),
+            ("tls_min_version", self.tls_min_version.as_deref()),
+            ("tls_max_version", self.tls_max_version.as_deref()),
+        ] {
+            if value.is_some_and(|s| !s.trim().is_empty()) {
+                return Err(Error::Invalid {
+                    message: format!(
+                        "{field} needs a TLS listener (global_certificates = true)"
+                    ),
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Hashes the contents of any on-disk `tls_client_ca` or `tls_client_crl`
@@ -5761,6 +5785,100 @@ upstream = "not-a-reference"
             "Invalid error strict_sni needs a TLS listener (global_certificates = true)",
             conf.validate().unwrap_err().to_string()
         );
+    }
+
+    #[test]
+    fn test_server_tls_options_require_global_certificates() {
+        for (field, value) in [
+            ("tls_cipher_list", "ECDHE-RSA-AES128-GCM-SHA256"),
+            ("tls_ciphersuites", "TLS_AES_128_GCM_SHA256"),
+            ("tls_min_version", "tlsv1.2"),
+            ("tls_max_version", "tlsv1.3"),
+        ] {
+            for global_certs in [None, Some(false)] {
+                let prefix = match global_certs {
+                    Some(false) => "global_certificates = false\n",
+                    _ => "",
+                };
+                let server: ServerConf = toml::from_str(&format!(
+                    "addr = \"127.0.0.1:3001\"\n{prefix}{field} = \"{value}\"\n"
+                ))
+                .unwrap();
+                assert_eq!(
+                    format!(
+                        "Invalid error {field} needs a TLS listener (global_certificates = true)"
+                    ),
+                    server.validate().unwrap_err().to_string(),
+                    "{field} with global_certificates={global_certs:?}"
+                );
+
+                // Also enforced via full PingapConfig::validate().
+                let config = convert_pingap_config(
+                    format!(
+                        "[servers.web]\naddr = \"127.0.0.1:3001\"\n{prefix}{field} = \"{value}\"\n"
+                    )
+                    .as_bytes(),
+                    false,
+                )
+                .unwrap();
+                assert_eq!(
+                    format!(
+                        "Invalid error {field} needs a TLS listener (global_certificates = true)"
+                    ),
+                    config.validate().unwrap_err().to_string(),
+                    "PingapConfig::validate {field} with global_certificates={global_certs:?}"
+                );
+            }
+        }
+
+        // Blank and whitespace-only values are ignored regardless of global_certificates.
+        for global_certs in [None, Some(false), Some(true)] {
+            let mut server = ServerConf {
+                addr: "127.0.0.1:3001".to_string(),
+                global_certificates: global_certs,
+                tls_cipher_list: Some(String::new()),
+                tls_ciphersuites: Some("   ".to_string()),
+                tls_min_version: Some("\t\n".to_string()),
+                tls_max_version: Some(" ".to_string()),
+                ..Default::default()
+            };
+            assert_eq!(true, server.validate().is_ok());
+
+            server.tls_cipher_list = Some(String::new());
+            server.tls_ciphersuites = None;
+            server.tls_min_version = Some(" ".to_string());
+            server.tls_max_version = None;
+            assert_eq!(true, server.validate().is_ok());
+        }
+
+        // Accepted when global_certificates = true.
+        let ok_server: ServerConf = toml::from_str(
+            r#"
+addr = "127.0.0.1:3443"
+global_certificates = true
+tls_cipher_list = "ECDHE-RSA-AES128-GCM-SHA256"
+tls_ciphersuites = "TLS_AES_128_GCM_SHA256"
+tls_min_version = "tlsv1.2"
+tls_max_version = "tlsv1.3"
+"#,
+        )
+        .unwrap();
+        assert_eq!(true, ok_server.validate().is_ok());
+
+        let ok_config = convert_pingap_config(
+            br#"
+[servers.web]
+addr = "127.0.0.1:3443"
+global_certificates = true
+tls_cipher_list = "ECDHE-RSA-AES128-GCM-SHA256"
+tls_ciphersuites = "TLS_AES_128_GCM_SHA256"
+tls_min_version = "tlsv1.2"
+tls_max_version = "tlsv1.3"
+"#,
+            false,
+        )
+        .unwrap();
+        assert_eq!(true, ok_config.validate().is_ok());
     }
 
     #[test]
