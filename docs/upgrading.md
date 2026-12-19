@@ -121,32 +121,53 @@ What is on `main` and in no release yet.
 
 - **More settings hot-reload in place** under `--autoreload` (and under
   `--autorestart` without triggering a process restart):
-  - `[basic]`: `log_level` (reloads the tracing filter live, including on
-    etcd watch updates), `trusted_proxies`, `error_template`, and
-    `shutdown_drain_delay`.
+  - `[basic]`: `name` and `labels` (atomically updating webhook/notification
+    metadata, dynamic `{$name}` / `{$label:<key>}` access log tags, and active
+    OpenTelemetry resource attributes on `tracing` builds), `log_level`
+    (reloads the tracing filter live, including on etcd watch updates),
+    `trusted_proxies`, `error_template`, `shutdown_drain_delay`,
+    `restart_ready_timeout`, `auto_restart_check_interval`,
+    `log_compress_algorithm` / `log_compress_level` / `log_compress_days_ago` /
+    `log_compress_time_point_hour`, `docker_labels_server` /
+    `docker_labels_tls_server`, `docker_labels_enabled` (disabling a running
+    service or keeping an active service; enabling `docker_labels_enabled`
+    when the service was not started at boot still requires a restart), and
+    `upgrade_sock` (syncs into the running snapshot without triggering a false
+    restart; the replacement handshake still uses the startup socket until a
+    cold stop/start).
   - `[servers.*]`: `locations`, `strict_sni`, `enable_server_timing`,
     `downstream_read_timeout`, `downstream_write_timeout`, `h1_pipelining`,
     `allow_ips`, `deny_ips`, `min_send_rate`, `total_drain_timeout`,
-    `tls_client_ca` / `tls_client_auth` / `tls_client_crl` (when
-    `global_certificates = true`, including on-disk CA/CRL file rotation),
-    `otlp_exporter` (on `tracing` builds, swapping the per-server OTLP tracer
-    and flushing any retiring `SdkTracerProvider` on a background OS thread),
-    `remark`, and sink-compatible `access_log` changes.
+    `keepalive_request_limit` (updates both new and open HTTP/1.x keep-alive
+    connections), `modules` (toggles `grpc-web` live), pull-mode
+    `prometheus_metrics` (switching scrape path or toggling pull mode live
+    without push mode), `ja4` (when `global_certificates = true`, collecting JA4
+    on new TLS connections when enabled and stopping `$ja4` immediately even on
+    reused connections when disabled), `tls_client_ca` / `tls_client_auth` /
+    `tls_client_crl` (when `global_certificates = true`, including on-disk
+    CA/CRL file rotation), `otlp_exporter` (on `tracing` builds, swapping the
+    per-server OTLP tracer and flushing any retiring `SdkTracerProvider` on a
+    background OS thread), `remark`, and any valid `access_log` change.
   - `[streams.*]`: `upstream`, `sni_routes`, `proxy_protocol`,
     `send_proxy_protocol`, `connect_timeout`, `idle_timeout`,
-    `sni_read_timeout`, `max_connections`, `udp_responses`, `allow_ips`, `deny_ips`,
-    `tls_client_ca` / `tls_client_auth` / `tls_client_crl` (when
+    `sni_read_timeout`, `max_connections`, `udp_responses`, `allow_ips`,
+    `deny_ips`, `tls_client_ca` / `tls_client_auth` / `tls_client_crl` (when
     `global_certificates = true` remains enabled, including on-disk CA/CRL
-    file rotation), `remark`, and sink-compatible `access_log` changes.
-  - **Sink-compatible `access_log` changes**: changing the format string,
-    switching to application-log output, or updating filter query
-    parameters (`skip`, `min_status`, `min_latency`, `sample`) applies live;
-    changing the output path or writer parameters (`rolling`, `keep`,
-    `channel_buffer`, `flush_timeout`, syslog transport options) still
-    requires a restart. Structural listener settings (`addr`, `protocol`,
-    `threads`, `reuse_port`, flipping `global_certificates` or changing TLS
-    version/cipher settings, added/removed servers or streams) also still require
-    a restart.
+    file rotation), `remark`, and any valid `access_log` change (TCP and UDP).
+  - **Full `access_log` hot reload & restart tracking**: changing format
+    strings, filter query parameters (`skip`, `min_status`, `min_latency`,
+    `sample`), application-log routing, enabling/disabling logging, or
+    switching output targets/files and writer parameters (`rolling`, `keep`,
+    `channel_buffer`, `flush_timeout`, syslog transport options) all apply
+    live — invalid new targets fail open without disturbing the active logger,
+    previous senders drain/flush on exit, relative paths resolve against the
+    captured working/startup directory, and dynamic file targets register with
+    log compression. Graceful restarts (`--autorestart`) also track the new
+    `basic.pid_file` during the readiness check when `pid_file` changes.
+    Structural listener settings (`addr`, `protocol`, `threads`, `reuse_port`,
+    flipping `global_certificates`, TLS version/cipher settings, push-mode
+    `prometheus_metrics`, starting `docker_labels_enabled` when off at boot,
+    and added/removed servers or streams) still require a restart.
 - **The `health` plugin answers `503` with `"draining":true` during graceful
   shutdown, with opt-in `basic.shutdown_drain_delay` for two-phase draining.**
   Once `SIGTERM` or `SIGQUIT` starts draining, readiness checks immediately
@@ -315,7 +336,9 @@ What is on `main` and in no release yet.
   process-wide registry helpers (`global_cluster_quota_registry`,
   `register_cluster_quota`, `drain_due_cluster_quota_events`,
   `apply_cluster_quota_event`), `ClusterQuotaEvent::event_id`,
-  `ClusterQuotaRegistry::register_or_get`, and `requeue_events`, and
+  `ClusterQuotaRegistry::register_or_get`, and `requeue_events`,
+  `get_identity` now returns `Arc<Identity>` (backed by atomic `ArcSwap`
+  updates via `set_identity`), `ConnectionInfo` adds `requests_on_connection: u32`, and
   `RequestState` /
   `CacheInfo` add `internal_subrequest`, `CacheSliceConfig`, `slice`, and
   `plain_base_keys` for segmented range caching.
@@ -329,8 +352,10 @@ What is on `main` and in no release yet.
   `CandidateIndices<'_>` (`Deref<Target = [usize]>` and `IntoIterator`)
   instead of `Vec<usize>`, returning borrowed pre-merged slices on single-bucket
   hits and inline `SmallVec` storage on multi-bucket merges.
-- **pingap-logger**: `Parser` adds `needs_latency`, and `StreamLogContext`,
-  `StreamLogParser`, and `StreamLogger` are added.
+- **pingap-logger**: `Parser` adds `needs_latency`, `open_async_logger` /
+  `is_file_log_target` and `new_dynamic_log_compress_service` are added
+  alongside `StreamLogContext`, `StreamLogParser`, and `StreamLogger`, and
+  `{$name}` / `{$label:<key>}` resolve dynamically from `get_identity()`.
 - **pingap-certificate**: `TlsSettingParams` adds `client_crl: Option<String>`,
   `tls_handshake_info` takes `client_auth_policy_id: u128` and `acme_alpn: bool`,
   `validate_streams_tls_for_backend` and
@@ -342,8 +367,10 @@ What is on `main` and in no release yet.
   `CertificateProvider::has_client_auth_overrides`, `resolve_host_client_auth`,
   `validate_dual_certificate_client_auth`) are added.
 - **pingap-otel**: adds `OtelService`, `set_resource_attributes`,
+  `current_resource_attributes`, `reload_resource_attributes`,
   `reload_server_tracer`, `remove_server_tracer`, and `shutdown_all_providers`
-  for live per-server exporter hot reload and graceful flushing.
+  for live per-server exporter / identity attribute hot reload and graceful
+  flushing.
 - **pingap** (root crate library entry point `src/lib.rs`): exposes
   `register_plugin`, `plugin_factory`, `run`, `run_with_args`, and re-exported
   plugin authoring types (`Plugin`, `PluginConf`, `Ctx`, `HttpResponse`,

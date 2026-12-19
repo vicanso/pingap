@@ -603,19 +603,27 @@ urls that carry keys (`webhook`, `sentry`, `*_url`), the value of headers like
 plugin logs at debug level.
 `--autoreload` swaps the configuration in place, which is what you want in
 containers. A change to a location takes effect in routing as well: the hosts
-and paths a server routes by are rebuilt whenever its locations change. What a
-reload cannot apply - the `addr`, the threads or the TLS settings of a server,
-a server that is added, most of `[basic]` - waits for a restart, and a process
-that never restarts by itself says so: a warning in the log and a
-`reload_config_fail` notification name what is waiting, once for the same set
-of changes. Until then the process goes on with what it was started with.
-`--autorestart` performs a zero-downtime graceful restart, which is
-what listener-level changes need. That restart hands over on readiness: the
-replacement reports over `<upgrade_sock>.ready` the moment it is ready to take
-the listening sockets, and only then does the old process signal itself to
-quit; `basic.restart_ready_timeout` (default 1m) bounds the wait, after which
-the restart is abandoned. `basic.working_directory` sets where the daemon
-`chdir`s.
+and paths a server routes by are rebuilt whenever its locations change. Most
+runtime fields of `[basic]` (`name`, `labels`, `log_level`, `trusted_proxies`,
+`error_template`, `shutdown_drain_delay`, `restart_ready_timeout`,
+`auto_restart_check_interval`, `log_compress_*`, `docker_labels_*`, webhook),
+`[servers.*]`, and `[streams.*]` — including `access_log` targets, `modules`,
+pull-mode `prometheus_metrics`, `keepalive_request_limit`, and `ja4` on
+existing TLS listeners — also hot-reload in place. What a reload cannot apply
+— such as the `addr`, threads, listener TLS cipher/version settings or toggling
+`global_certificates`, push-mode `prometheus_metrics`, enabling
+`docker_labels_enabled` when not running at boot, or a server/stream that is
+added or removed — waits for a restart, and a process that never restarts by
+itself says so: a warning in the log and a `reload_config_fail` notification
+name what is waiting, once for the same set of changes. Until then the process
+goes on with what it was started with. `--autorestart` performs a zero-downtime
+graceful restart, which is what listener-level changes need. That restart hands
+over on readiness: the replacement reports over `<upgrade_sock>.ready` the
+moment it is ready to take the listening sockets (and if `basic.pid_file`
+changed, readiness tracks the new target PID file), and only then does the old
+process signal itself to quit; `basic.restart_ready_timeout` (default 1m)
+bounds the wait, after which the restart is abandoned.
+`basic.working_directory` sets where the daemon `chdir`s.
 
 A restart is something a daemon does (`-d`, as `pingap.service` starts it), on
 Linux. It starts the replacement as a daemon and lets the running process
@@ -649,7 +657,8 @@ way out:
   running one sends to the path it was started with. So a restart tells the
   replacement which one that is (`PINGAP_UPGRADE_SOCK` in its environment),
   the replacement logs a warning when the configuration names another, and a
-  changed `upgrade_sock` applies once pingap is stopped and started. An
+  changed `upgrade_sock` applies once pingap is stopped and started (without
+  causing `--autorestart` or `left_for_restart` to request a restart). An
   upgrade by hand (`pingap -d -u` from a shell) is told nothing and goes by
   the configuration. After `upgrade_sock` was changed, stop and start pingap
   before such an upgrade, or give the new process the path in use, which the

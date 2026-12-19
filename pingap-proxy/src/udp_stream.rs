@@ -24,11 +24,13 @@
 use super::stream::{
     ActiveConnectionGuard, MAX_CONNECT_ATTEMPTS, StreamProvider, StreamRuntime,
     StreamSessionLog, UpstreamProcessingGuard, finish_stream_session,
-    try_acquire_connection,
+    register_stream_access_logger, try_acquire_connection,
 };
-use super::{Error, LOG_TARGET};
+use super::{ActiveAccessLogger, Error, LOG_TARGET};
 use ahash::AHashMap;
+use arc_swap::ArcSwap;
 use async_trait::async_trait;
+#[cfg(test)]
 use bytes::BytesMut;
 use parking_lot::Mutex;
 use pingap_config::StreamConf;
@@ -50,7 +52,6 @@ use std::time::{Duration, Instant};
 use tokio::io::Interest;
 use tokio::net::UdpSocket;
 use tokio::sync::Notify;
-use tokio::sync::mpsc::Sender;
 use tokio::time::Instant as TokioInstant;
 use tracing::{debug, error, info, warn};
 
@@ -443,8 +444,7 @@ struct UdpListenerState {
     reuse_port: bool,
     stream_provider: Arc<dyn StreamProvider>,
     upstream_provider: Arc<dyn UpstreamProvider>,
-    access_logger: Option<Sender<BytesMut>>,
-    startup_sink_key: Option<String>,
+    access_logger: Arc<ArcSwap<ActiveAccessLogger>>,
     active_sessions: Arc<AtomicUsize>,
     sessions: Arc<Mutex<AHashMap<SocketAddr, Arc<UdpSessionHandle>>>>,
     next_session_id: Arc<AtomicU64>,
@@ -864,10 +864,10 @@ async fn run_udp_session_replies(mut args: SessionReplyArgs) {
         .stream_provider
         .get(&args.state.name)
         .unwrap_or(args.initial_runtime);
+    let logger = args.state.access_logger.load();
     finish_stream_session(
         Some(&runtime),
-        args.state.access_logger.as_ref(),
-        args.state.startup_sink_key.as_deref(),
+        &logger,
         StreamSessionLog {
             stream: &args.state.name,
             started,
@@ -917,10 +917,10 @@ impl UdpListenerState {
 
     fn record_immediate_session(&self, info: ImmediateSession<'_>) {
         stream_connection_open(&self.name);
+        let logger = self.access_logger.load();
         finish_stream_session(
             info.runtime,
-            self.access_logger.as_ref(),
-            self.startup_sink_key.as_deref(),
+            &logger,
             StreamSessionLog {
                 stream: &self.name,
                 started: info.started,
@@ -1323,8 +1323,7 @@ pub(crate) struct UdpStreamService {
     reuse_port: bool,
     stream_provider: Arc<dyn StreamProvider>,
     upstream_provider: Arc<dyn UpstreamProvider>,
-    access_logger: Option<Sender<BytesMut>>,
-    startup_sink_key: Option<String>,
+    access_logger: Arc<ArcSwap<ActiveAccessLogger>>,
     active_sessions: Arc<AtomicUsize>,
 }
 
@@ -1372,7 +1371,6 @@ impl BackgroundService for UdpStreamService {
                 stream_provider: self.stream_provider.clone(),
                 upstream_provider: self.upstream_provider.clone(),
                 access_logger: self.access_logger.clone(),
-                startup_sink_key: self.startup_sink_key.clone(),
                 active_sessions: self.active_sessions.clone(),
                 sessions: Arc::new(Mutex::new(AHashMap::new())),
                 next_session_id: Arc::new(AtomicU64::new(1)),
@@ -1397,8 +1395,7 @@ pub(crate) fn build_udp_stream_service(
     conf: StreamConf,
     stream_provider: Arc<dyn StreamProvider>,
     upstream_provider: Arc<dyn UpstreamProvider>,
-    access_logger: Option<Sender<BytesMut>>,
-    startup_sink_key: Option<String>,
+    access_logger: Arc<ArcSwap<ActiveAccessLogger>>,
 ) -> Result<Box<dyn ServiceWithDependents>> {
     check_udp_stream(&name, &conf)?;
     let addrs = parse_udp_addrs(&name, &conf.addr)?;
@@ -1406,6 +1403,7 @@ pub(crate) fn build_udp_stream_service(
     let threads = conf
         .threads
         .map(|value| if value == 0 { num_cpus::get() } else { value });
+    register_stream_access_logger(name.clone(), access_logger.clone());
     let service = UdpStreamService {
         name: name.clone(),
         addrs,
@@ -1413,7 +1411,6 @@ pub(crate) fn build_udp_stream_service(
         stream_provider,
         upstream_provider,
         access_logger,
-        startup_sink_key,
         active_sessions: Arc::new(AtomicUsize::new(0)),
     };
     let mut bg =
@@ -1507,8 +1504,9 @@ mod tests {
             reuse_port: true,
             stream_provider,
             upstream_provider,
-            access_logger: None,
-            startup_sink_key: None,
+            access_logger: Arc::new(ArcSwap::from_pointee(
+                ActiveAccessLogger::default(),
+            )),
             active_sessions: active_sessions.clone(),
             sessions: Arc::new(Mutex::new(AHashMap::new())),
             next_session_id: Arc::new(AtomicU64::new(1)),
@@ -2254,8 +2252,9 @@ mod tests {
             reuse_port: true,
             stream_provider: StaticStreams::new(&stream_name, &conf),
             upstream_provider: Arc::new(StaticUpstreams(up_map)),
-            access_logger: None,
-            startup_sink_key: None,
+            access_logger: Arc::new(ArcSwap::from_pointee(
+                ActiveAccessLogger::default(),
+            )),
             active_sessions: active_sessions.clone(),
             sessions: Arc::new(Mutex::new(AHashMap::new())),
             next_session_id: Arc::new(AtomicU64::new(1)),
@@ -2360,8 +2359,9 @@ mod tests {
             reuse_port: true,
             stream_provider: StaticStreams::new(&stream_name, &conf),
             upstream_provider: Arc::new(StaticUpstreams(up_map)),
-            access_logger: None,
-            startup_sink_key: None,
+            access_logger: Arc::new(ArcSwap::from_pointee(
+                ActiveAccessLogger::default(),
+            )),
             active_sessions: Arc::new(AtomicUsize::new(1)),
             sessions: Arc::new(Mutex::new(AHashMap::new())),
             next_session_id: Arc::new(AtomicU64::new(1)),
@@ -2602,8 +2602,13 @@ mod tests {
             reuse_port: true,
             stream_provider: streams.clone(),
             upstream_provider: Arc::new(StaticUpstreams(up_map)),
-            access_logger: Some(log_tx),
-            startup_sink_key: None,
+            access_logger: Arc::new(ArcSwap::from_pointee(
+                ActiveAccessLogger {
+                    sink_key: None,
+                    to_application: false,
+                    sender: Some(log_tx),
+                },
+            )),
             active_sessions: active_sessions.clone(),
             sessions: Arc::new(Mutex::new(AHashMap::new())),
             next_session_id: Arc::new(AtomicU64::new(1)),
@@ -2740,8 +2745,9 @@ mod tests {
             reuse_port: true,
             stream_provider: StaticStreams::new(&stream_name, &zero_conf),
             upstream_provider: Arc::new(StaticUpstreams(up_map.clone())),
-            access_logger: None,
-            startup_sink_key: None,
+            access_logger: Arc::new(ArcSwap::from_pointee(
+                ActiveAccessLogger::default(),
+            )),
             active_sessions: Arc::new(AtomicUsize::new(0)),
         };
         let (stop_zero, rx_zero) = tokio::sync::watch::channel(false);
@@ -2775,8 +2781,9 @@ mod tests {
             reuse_port: true,
             stream_provider: StaticStreams::new(&stream_name, &v6_conf),
             upstream_provider: Arc::new(StaticUpstreams(up_map)),
-            access_logger: None,
-            startup_sink_key: None,
+            access_logger: Arc::new(ArcSwap::from_pointee(
+                ActiveAccessLogger::default(),
+            )),
             active_sessions: Arc::new(AtomicUsize::new(0)),
         };
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
@@ -2959,8 +2966,13 @@ mod tests {
             reuse_port: true,
             stream_provider: streams.clone(),
             upstream_provider: Arc::new(StaticUpstreams(up_map)),
-            access_logger: Some(log_tx),
-            startup_sink_key: None,
+            access_logger: Arc::new(ArcSwap::from_pointee(
+                ActiveAccessLogger {
+                    sink_key: None,
+                    to_application: false,
+                    sender: Some(log_tx),
+                },
+            )),
             active_sessions: Arc::new(AtomicUsize::new(0)),
             sessions: Arc::new(Mutex::new(AHashMap::new())),
             next_session_id: Arc::new(AtomicU64::new(1)),
@@ -3041,6 +3053,180 @@ mod tests {
 
         let _ = stop_tx.send(true);
         let _ = proxy_task.await;
+        be_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_udp_stream_access_log_sink_hot_reload() {
+        let _access_log_lock =
+            crate::access_log::ACCESS_LOG_TEST_LOCK.lock().await;
+
+        use crate::stream::{
+            StreamContext, StreamServer, prepare_stream_access_logger_reload,
+            remove_stream_access_logger_for_test,
+        };
+        use pingap_certificate::{
+            CertificateProvider, DynamicCertificates, TlsCertificate,
+        };
+        use pingora::server::configuration::ServerConf as PingoraServerConf;
+
+        struct EmptyCerts;
+        impl CertificateProvider for EmptyCerts {
+            fn get(&self, _sni: &str) -> Option<Arc<TlsCertificate>> {
+                None
+            }
+            fn list(&self) -> Arc<DynamicCertificates> {
+                Arc::new(AHashMap::new())
+            }
+            fn store(&self, _data: DynamicCertificates) {}
+        }
+        struct Cleanup(String);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                remove_stream_access_logger_for_test(&self.0);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let file_a = dir.path().join("udp_a.log");
+        let file_b = dir.path().join("udp_b.log");
+
+        let backend = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let be_addr = backend.local_addr().unwrap();
+        let be_task = tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            loop {
+                let Ok((n, peer)) = backend.recv_from(&mut buf).await else {
+                    break;
+                };
+                let _ = backend.send_to(&buf[..n], peer).await;
+            }
+        });
+
+        let probe = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = probe.local_addr().unwrap();
+        drop(probe);
+
+        let stream_name = format!("udp-log-reload-{}", std::process::id());
+        let _cleanup = Cleanup(stream_name.clone());
+        let mut up_map = AHashMap::new();
+        up_map.insert(
+            "udp_up".to_string(),
+            make_upstream("udp_up", &[be_addr.to_string()], None),
+        );
+        let base_conf = StreamConf {
+            addr: proxy_addr.to_string(),
+            protocol: Some("udp".to_string()),
+            upstream: Some("udp_up".to_string()),
+            udp_responses: Some(1),
+            ..Default::default()
+        };
+        let streams = StaticStreams::new(&stream_name, &base_conf);
+        let server = StreamServer::new(
+            stream_name.clone(),
+            base_conf.clone(),
+            StreamContext {
+                stream_provider: streams.clone(),
+                upstream_provider: Arc::new(StaticUpstreams(up_map)),
+                certificate_provider: Arc::new(EmptyCerts),
+                server_conf: Arc::new(PingoraServerConf::default()),
+                logger: None,
+            },
+        )
+        .unwrap();
+        let mut service = server.build_service().unwrap();
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let svc_task = tokio::spawn(async move {
+            let (tx, _rx) = tokio::sync::watch::channel(false);
+            let notifier = pingora::services::ServiceReadyNotifier::new(tx);
+            #[cfg(unix)]
+            service.start_service(None, stop_rx, 1, notifier).await;
+            #[cfg(not(unix))]
+            service.start_service(stop_rx, 1, notifier).await;
+        });
+
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let exchange_once = || async {
+            let mut rbuf = [0u8; 64];
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                let _ = client.send_to(b"q", proxy_addr).await;
+                if let Ok(Ok(_)) = tokio::time::timeout(
+                    Duration::from_millis(80),
+                    client.recv_from(&mut rbuf),
+                )
+                .await
+                {
+                    break;
+                }
+                assert!(tokio::time::Instant::now() < deadline);
+            }
+        };
+
+        let reload_conf = |access_log: Option<String>| {
+            let next = StreamConf {
+                access_log,
+                ..base_conf.clone()
+            };
+            let prepared = prepare_stream_access_logger_reload(
+                &stream_name,
+                next.access_log.as_ref(),
+            )
+            .unwrap()
+            .unwrap();
+            streams.swap(&stream_name, &next);
+            prepared.apply();
+        };
+
+        // Wait for UDP listener startup, then switch file_a -> "tiny" -> file_b -> None.
+        exchange_once().await;
+
+        reload_conf(Some(format!(
+            "{}?rolling=never {{stream}} {{result}}",
+            file_a.display()
+        )));
+        exchange_once().await;
+
+        reload_conf(Some("tiny".to_string()));
+        exchange_once().await;
+
+        reload_conf(Some(format!(
+            "{}?rolling=never {{stream}} {{result}}",
+            file_b.display()
+        )));
+        exchange_once().await;
+
+        reload_conf(None);
+        exchange_once().await;
+
+        let read_dir_file = |prefix: &str| -> String {
+            let mut out = String::new();
+            for entry in std::fs::read_dir(dir.path()).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_name().to_string_lossy().starts_with(prefix) {
+                    out.push_str(
+                        &std::fs::read_to_string(entry.path()).unwrap(),
+                    );
+                }
+            }
+            out
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let a = read_dir_file("udp_a.log");
+            let b = read_dir_file("udp_b.log");
+            if a.contains(&stream_name) && b.contains(&stream_name) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for UDP stream logs: a={a:?}, b={b:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let _ = stop_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), svc_task).await;
         be_task.abort();
     }
 }

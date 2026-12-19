@@ -17,7 +17,10 @@ use super::tracing::{
     finish_otel_upstream_span, initialize_telemetry, inject_telemetry_headers,
     inject_trace_context, set_otel_request_attrs,
 };
-use super::{ErrorTemplate, LOG_TARGET, ServerConf, set_append_proxy_headers};
+use super::{
+    ActiveAccessLogger, ErrorTemplate, LOG_TARGET, ServerConf,
+    set_append_proxy_headers,
+};
 use crate::ServerLocationsProvider;
 use crate::ja4::{Ja4Collector, Ja4Store};
 use crate::proxy_protocol::{
@@ -173,48 +176,6 @@ struct ServerCounters {
     accepted: AtomicU64,
     /// Counter tracking number of currently active request processing operations
     processing: AtomicI32,
-}
-
-/// Query parameter names on an access log target that only configure the
-/// per-request [`AccessLogFilter`] and do not affect the underlying writer task.
-const ACCESS_LOG_FILTER_PARAMS: &[&str] =
-    &["skip", "min_status", "min_latency", "sample"];
-
-/// Computes the sink identity for a server's `access_log` directive, returning
-/// `None` when lines go to the application log (or access logging is disabled)
-/// and `Some(sink_key)` when a dedicated writer task (`file`, `stdout`,
-/// `stderr`, or `syslog://`) is required.
-///
-/// Filter-only parameters (`skip`, `min_status`, `min_latency`, `sample`) are
-/// stripped so filter and format edits share the same `sink_key`, whereas path
-/// changes and writer parameters (`rolling`, `keep`, `channel_buffer`,
-/// `flush_timeout`, syslog transport params) produce a distinct key.
-pub fn access_log_sink_key(access_log: Option<&String>) -> Option<String> {
-    let (_, target) = parse_access_log_directive(access_log);
-    let target = target?;
-    let (base, query) = target.split_once('?').unwrap_or((target.as_str(), ""));
-    let normalized_base = match base {
-        "stdout" | "/dev/stdout" => "stdout",
-        "stderr" | "/dev/stderr" => "stderr",
-        _ => base,
-    };
-    let mut writer_params: Vec<&str> = query
-        .split('&')
-        .map(str::trim)
-        .filter(|pair| {
-            if pair.is_empty() {
-                return false;
-            }
-            let key = pair.split_once('=').map_or(*pair, |(k, _)| k).trim();
-            !key.is_empty() && !ACCESS_LOG_FILTER_PARAMS.contains(&key)
-        })
-        .collect();
-    writer_params.sort_unstable();
-    if writer_params.is_empty() {
-        Some(normalized_base.to_string())
-    } else {
-        Some(format!("{normalized_base}?{}", writer_params.join("&")))
-    }
 }
 
 /// Hot-reloadable per-server runtime fields swapped atomically via [`ArcSwap`].
@@ -400,7 +361,7 @@ pub fn can_hot_reload_server_prometheus_metrics(
 
 struct ServerReloadEntry {
     runtime: Arc<ArcSwap<ServerRuntime>>,
-    startup_sink_key: Option<String>,
+    access_logger: Arc<ArcSwap<ActiveAccessLogger>>,
     global_certificates: bool,
     tls: Arc<crate::ListenerTlsEntry>,
     prometheus_push_mode: bool,
@@ -416,22 +377,11 @@ static SERVER_REGISTRY: LazyLock<
 /// Returns whether changing `old_access_log` to `new_access_log` on server
 /// `name` can be hot-reloaded in place without restarting the process.
 pub fn can_hot_reload_server_access_log(
-    name: &str,
-    old_access_log: Option<&String>,
-    new_access_log: Option<&String>,
+    _name: &str,
+    _old_access_log: Option<&String>,
+    _new_access_log: Option<&String>,
 ) -> bool {
-    let new_sink_key = access_log_sink_key(new_access_log);
-    if new_sink_key.is_none() {
-        return true;
-    }
-    let old_sink_key = access_log_sink_key(old_access_log);
-    if new_sink_key == old_sink_key {
-        return true;
-    }
-    SERVER_REGISTRY
-        .read()
-        .get(name)
-        .is_some_and(|entry| entry.startup_sink_key == new_sink_key)
+    true
 }
 
 fn compile_server_client_auth(
@@ -494,22 +444,13 @@ pub fn try_reload_server_runtime(
 ) -> Result<bool> {
     let new_runtime = ServerRuntime::try_from_conf(conf)?;
     let new_client_auth = compile_server_client_auth(conf)?;
-    let new_sink_key = access_log_sink_key(conf.access_log.as_ref());
     #[cfg(feature = "tracing")]
     let prometheus_handle;
-    let (runtime_handle, global_certificates, tls_handle) = {
+    let (runtime_handle, access_logger_handle, global_certificates, tls_handle) = {
         let registry = SERVER_REGISTRY.read();
         let Some(entry) = registry.get(name) else {
             return Ok(false);
         };
-        if new_sink_key.is_some() && new_sink_key != entry.startup_sink_key {
-            return Err(Error::Common {
-                category: "access_log".to_string(),
-                message: format!(
-                    "server({name}) access_log sink changed and requires restart"
-                ),
-            });
-        }
         check_prometheus_reload_compatible(name, entry, conf)?;
         #[cfg(feature = "tracing")]
         {
@@ -517,10 +458,19 @@ pub fn try_reload_server_runtime(
         }
         (
             entry.runtime.clone(),
+            entry.access_logger.clone(),
             entry.global_certificates,
             entry.tls.clone(),
         )
     };
+    let prepared_logger = crate::prepare_access_logger_reload(
+        &access_logger_handle.load(),
+        conf.access_log.as_ref(),
+    )
+    .map_err(|message| Error::Common {
+        category: "access_log".to_string(),
+        message,
+    })?;
     #[cfg(feature = "tracing")]
     if new_runtime.prometheus_pull_path.is_some()
         && prometheus_handle.get().is_none()
@@ -537,6 +487,7 @@ pub fn try_reload_server_runtime(
             category: "otel".to_string(),
             message,
         })?;
+    prepared_logger.apply(&access_logger_handle);
     runtime_handle.store(Arc::new(new_runtime));
     if let Some(policy) = new_client_auth
         && global_certificates
@@ -610,9 +561,6 @@ pub struct Server {
 
     /// Hot-reloadable runtime fields swapped via `try_reload_server_runtime`
     runtime: Arc<ArcSwap<ServerRuntime>>,
-
-    /// Sink identity opened at startup (file/stdout/stderr/syslog), if any
-    startup_sink_key: Option<String>,
 
     /// Number of worker threads for request processing. None uses default.
     threads: Option<usize>,
@@ -701,8 +649,8 @@ pub struct Server {
     // config manager
     config_manager: Arc<ConfigManager>,
 
-    // logger
-    access_logger: Option<Sender<BytesMut>>,
+    // live swappable access logger
+    access_logger: Arc<ArcSwap<ActiveAccessLogger>>,
 }
 
 pub struct ServerServices {
@@ -1163,7 +1111,9 @@ impl Server {
     /// - Threading configuration
     pub fn new(conf: &ServerConf, ctx: AppContext) -> Result<Self> {
         debug!(target: LOG_TARGET, config = conf.to_string(), "new server");
-        let startup_sink_key = access_log_sink_key(conf.access_log.as_ref());
+        let access_logger = Arc::new(ArcSwap::from_pointee(
+            ActiveAccessLogger::from_conf(conf.access_log.as_ref(), ctx.logger),
+        ));
         let runtime = Arc::new(ArcSwap::from_pointee(
             ServerRuntime::try_from_conf(conf)?,
         ));
@@ -1206,7 +1156,6 @@ impl Server {
             counters: ServerCounters::default(),
             addr: conf.addr.clone(),
             runtime,
-            startup_sink_key,
             tls_cipher_list: conf.tls_cipher_list.clone(),
             tls_ciphersuites: conf.tls_ciphersuites.clone(),
             tls_min_version: conf.tls_min_version.clone(),
@@ -1243,7 +1192,7 @@ impl Server {
             upstream_provider: ctx.upstream_provider,
             plugin_provider: ctx.plugin_provider,
             certificate_provider: ctx.certificate_provider,
-            access_logger: ctx.logger,
+            access_logger,
             config_manager: ctx.config_manager,
         };
         Ok(s)
@@ -1359,7 +1308,7 @@ impl Server {
         };
         let entry = ServerReloadEntry {
             runtime: self.runtime.clone(),
-            startup_sink_key: self.startup_sink_key.clone(),
+            access_logger: self.access_logger.clone(),
             global_certificates: self.global_certificates,
             tls: Arc::new(crate::ListenerTlsEntry::new(
                 self.listener_client_auth.clone(),
@@ -2505,24 +2454,20 @@ fn close_unreusable_proxy_protocol_upstream(
 
 impl Server {
     fn write_access_log(&self, buf: BytesMut, to_application: bool) {
-        if (to_application && self.startup_sink_key.is_some())
-            || self.access_logger.is_none()
-        {
+        let logger = self.access_logger.load();
+        let Some(sender) = &logger.sender else {
             let msg = buf.as_bstr();
             info!(target: LOG_TARGET, "{msg}");
             return;
-        }
-        let Some(logger) = &self.access_logger else {
-            return;
         };
-        let Err(err) = logger.try_send(buf) else {
+        let Err(err) = sender.try_send(buf) else {
             return;
         };
         // At shutdown the async logger task stops taking lines (`Closed`):
         // write draining requests to the application log so final access lines
         // are preserved. Under live overload (`Full`), drop rather than block
         // Tokio worker threads on synchronous stdout/stderr writes.
-        if to_application
+        if (logger.to_application || to_application)
             && let tokio::sync::mpsc::error::TrySendError::Closed(msg) = err
         {
             info!(target: LOG_TARGET, "{}", msg.as_bstr());
@@ -4242,6 +4187,7 @@ impl ProxyHttp for Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::access_log_sink_key;
     use crate::server_conf::parse_from_conf;
     use ahash::AHashMap;
     use pingap_certificate::{DynamicCertificates, TlsCertificate};
@@ -7823,13 +7769,17 @@ addr = "127.0.0.1:6188"
 
     #[tokio::test]
     async fn test_write_access_log_overload_vs_shutdown() {
-        let mut server = new_server();
+        let server = new_server();
         server.update_runtime_for_test(|rt| {
             rt.access_log_to_application = true;
         });
 
         let (tx, rx) = tokio::sync::mpsc::channel::<BytesMut>(1);
-        server.access_logger = Some(tx);
+        server.access_logger.store(Arc::new(ActiveAccessLogger {
+            sink_key: None,
+            to_application: true,
+            sender: Some(tx),
+        }));
 
         let before = ACCESS_LOG_DROPPED.load(Ordering::Relaxed);
         // First message fills the channel without dropping.
@@ -8649,6 +8599,9 @@ addr = "127.0.0.1:6188"
 
     #[tokio::test]
     async fn test_server_runtime_hot_swap_and_access_log_routing() {
+        let _access_log_lock =
+            crate::access_log::ACCESS_LOG_TEST_LOCK.lock().await;
+
         struct Cleanup(&'static str);
         impl Drop for Cleanup {
             fn drop(&mut self) {
@@ -8765,7 +8718,7 @@ addr = "127.0.0.1:6188"
         let server_for_run = Server::new(
             &base_conf,
             AppContext {
-                logger: server.access_logger.clone(),
+                logger: server.access_logger.load().sender.clone(),
                 config_manager: server.config_manager.clone(),
                 server_locations_provider: server
                     .server_locations_provider
@@ -8781,18 +8734,20 @@ addr = "127.0.0.1:6188"
             .run(Arc::new(configuration::ServerConf::default()))
             .unwrap();
         assert_eq!(true, SERVER_REGISTRY.read().contains_key(SERVER_NAME));
-        // Point `server.runtime` to the registered server's ArcSwap so calling
-        // `server.logging` / `fail_to_proxy` observes the live swap too.
+        // Point `server.runtime` and `server.access_logger` to the registered
+        // server's handles so calling `server.logging` / `write_access_log`
+        // observes the live swap too.
         let mut live_server = server;
-        live_server.runtime = SERVER_REGISTRY
-            .read()
-            .get(SERVER_NAME)
-            .unwrap()
-            .runtime
-            .clone();
+        {
+            let registry = SERVER_REGISTRY.read();
+            let entry = registry.get(SERVER_NAME).unwrap();
+            live_server.runtime = entry.runtime.clone();
+            live_server.access_logger = entry.access_logger.clone();
+        }
         drop(runtime_ref);
 
-        // Compatible filter + format + runtime field updates swap in place.
+        // Compatible filter + format + runtime field updates swap in place
+        // and keep the existing startup sender channel.
         let same_sink_new_filter = format!(
             "{}?rolling=hourly&min_status=500 json",
             log_path.display()
@@ -8805,12 +8760,11 @@ addr = "127.0.0.1:6188"
                 Some(&same_sink_new_filter),
             )
         );
-        let new_file_sink = format!(
-            "{}?rolling=hourly tiny",
-            dir.path().join("other.log").display()
-        );
+        let file_b_path = dir.path().join("other.log");
+        let new_file_sink =
+            format!("{}?rolling=hourly tiny", file_b_path.display());
         assert_eq!(
-            false,
+            true,
             can_hot_reload_server_access_log(
                 SERVER_NAME,
                 base_conf.access_log.as_ref(),
@@ -8847,8 +8801,16 @@ addr = "127.0.0.1:6188"
             assert_eq!(false, rt.access_log_to_application);
             assert_eq!(true, rt.log_filter.is_some());
         }
+        live_server.write_access_log(
+            BytesMut::from("still-startup-rx"),
+            live_server.runtime.load().access_log_to_application,
+        );
+        assert_eq!(
+            BytesMut::from("still-startup-rx"),
+            rx.recv().await.unwrap()
+        );
 
-        // Invalid filter fails validation and leaves previous runtime intact.
+        // Invalid filter fails validation and leaves previous runtime & logger intact.
         let mut bad_conf = ServerConf {
             name: SERVER_NAME.to_string(),
             access_log: Some(format!(
@@ -8863,55 +8825,104 @@ addr = "127.0.0.1:6188"
         );
         assert_eq!(true, live_server.runtime.load().strict_sni);
 
-        // Incompatible sink is refused for registered server.
-        bad_conf.access_log = Some(new_file_sink);
-        assert_eq!(
-            true,
-            try_reload_server_runtime(SERVER_NAME, &bad_conf).is_err()
-        );
-
-        // Switching to application log stops sending lines to startup file channel.
+        // Switching to application log swaps away from startup file channel.
         let app_log = "tiny".to_string();
-        assert_eq!(
-            true,
-            can_hot_reload_server_access_log(
-                SERVER_NAME,
-                Some(&same_sink_new_filter),
-                Some(&app_log),
-            )
-        );
         base_conf.access_log = Some(app_log.clone());
         assert_eq!(
             true,
             try_reload_server_runtime(SERVER_NAME, &base_conf).unwrap()
         );
         assert_eq!(true, live_server.runtime.load().access_log_to_application);
+        assert_eq!(true, live_server.access_logger.load().to_application);
+        assert_eq!(true, live_server.access_logger.load().sender.is_some());
         live_server.write_access_log(
             BytesMut::from("to-app-log"),
             live_server.runtime.load().access_log_to_application,
         );
         assert_eq!(true, rx.try_recv().is_err());
 
-        // Switching back from application log to the startup sink is allowed!
-        assert_eq!(
-            true,
-            can_hot_reload_server_access_log(
-                SERVER_NAME,
-                Some(&app_log),
-                Some(&same_sink_new_filter),
-            )
-        );
-        base_conf.access_log = Some(same_sink_new_filter);
+        // Helper to read all matching rolled/plain file lines in `dir` by prefix.
+        let read_prefix = |prefix: &str| -> String {
+            let mut out = String::new();
+            for entry in std::fs::read_dir(dir.path()).unwrap() {
+                let entry = entry.unwrap();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with(prefix) {
+                    out.push_str(
+                        &std::fs::read_to_string(entry.path()).unwrap(),
+                    );
+                }
+            }
+            out
+        };
+
+        // Switching to a new file sink (`file_a`) writes real lines to `file_a`.
+        let file_a_path = dir.path().join("live_a.log");
+        let file_a_conf =
+            format!("{}?rolling=never tiny", file_a_path.display());
+        base_conf.access_log = Some(file_a_conf);
         assert_eq!(
             true,
             try_reload_server_runtime(SERVER_NAME, &base_conf).unwrap()
         );
         assert_eq!(false, live_server.runtime.load().access_log_to_application);
         live_server.write_access_log(
-            BytesMut::from("back-to-file"),
+            BytesMut::from("line-in-file-a\n"),
             live_server.runtime.load().access_log_to_application,
         );
-        assert_eq!(BytesMut::from("back-to-file"), rx.recv().await.unwrap());
+
+        // Switching from `file_a` -> `file_b` drops `file_a`'s sender (flushing it)
+        // and routes subsequent lines to `file_b`.
+        base_conf.access_log =
+            Some(format!("{}?rolling=never tiny", file_b_path.display()));
+        assert_eq!(
+            true,
+            try_reload_server_runtime(SERVER_NAME, &base_conf).unwrap()
+        );
+        live_server.write_access_log(
+            BytesMut::from("line-in-file-b\n"),
+            live_server.runtime.load().access_log_to_application,
+        );
+
+        // An unopenable sink fails cleanly and keeps `file_b` active!
+        let blocking_file = dir.path().join("not_a_dir");
+        std::fs::write(&blocking_file, b"x").unwrap();
+        bad_conf.access_log =
+            Some(format!("{}/bad.log tiny", blocking_file.display()));
+        assert_eq!(
+            true,
+            try_reload_server_runtime(SERVER_NAME, &bad_conf).is_err()
+        );
+        live_server.write_access_log(
+            BytesMut::from("still-in-file-b\n"),
+            live_server.runtime.load().access_log_to_application,
+        );
+
+        // Disabling `access_log` clears `ActiveAccessLogger` (`sender = None`),
+        // dropping `file_b`'s sender so it drains and flushes immediately.
+        base_conf.access_log = None;
+        assert_eq!(
+            true,
+            try_reload_server_runtime(SERVER_NAME, &base_conf).unwrap()
+        );
+        assert_eq!(true, live_server.access_logger.load().sender.is_none());
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let a = read_prefix("live_a.log");
+            let b = read_prefix("other.log");
+            if a.contains("line-in-file-a")
+                && b.contains("line-in-file-b")
+                && b.contains("still-in-file-b")
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for access logs: a={a:?}, b={b:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
 
         // Unregistered server returns Ok(false).
         assert_eq!(
@@ -8987,7 +8998,7 @@ addr = "127.0.0.1:6188"
             ..Default::default()
         };
         let run_ctx = AppContext {
-            logger: server.access_logger.clone(),
+            logger: server.access_logger.load().sender.clone(),
             config_manager,
             server_locations_provider: server.server_locations_provider.clone(),
             location_provider: server.location_provider.clone(),

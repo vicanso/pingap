@@ -24,10 +24,14 @@
 use super::proxy_protocol::{
     self, IpAllowCheck, PreTls, ProxyProtocolTlvStore,
 };
-use super::{Error, LOG_TARGET, access_log_sink_key};
+use super::{
+    ActiveAccessLogger, Error, LOG_TARGET, PreparedAccessLogger,
+    prepare_access_logger_reload,
+};
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 use ahash::AHashMap;
+use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use bstr::ByteSlice;
 use bytes::BytesMut;
@@ -818,18 +822,10 @@ pub(crate) struct StreamSessionLog<'a> {
     pub proxy_protocol_tlvs: Option<&'a ProxyProtocolTlvs>,
 }
 
-fn write_stream_access_log(
-    logger_tx: Option<&Sender<BytesMut>>,
-    startup_sink_key: Option<&str>,
-    to_application: bool,
-    buf: BytesMut,
-) {
-    if (to_application && startup_sink_key.is_some()) || logger_tx.is_none() {
+fn write_stream_access_log(logger: &ActiveAccessLogger, buf: BytesMut) {
+    let Some(sender) = &logger.sender else {
         let msg = buf.as_bstr();
         info!(target: STREAM_ACCESS_TARGET, "{msg}");
-        return;
-    }
-    let Some(sender) = logger_tx else {
         return;
     };
     if let Err(tokio::sync::mpsc::error::TrySendError::Closed(buf)) =
@@ -898,8 +894,7 @@ fn record_stream_error_recent_event(entry: &StreamSessionLog<'_>) {
 
 pub(crate) fn finish_stream_session(
     runtime: Option<&StreamRuntime>,
-    logger_tx: Option<&Sender<BytesMut>>,
-    startup_sink_key: Option<&str>,
+    logger: &ActiveAccessLogger,
     entry: StreamSessionLog<'_>,
 ) {
     record_stream_error_recent_event(&entry);
@@ -944,12 +939,7 @@ pub(crate) fn finish_stream_session(
             proxy_protocol_tlvs: entry.proxy_protocol_tlvs,
         };
         if let Some(line) = stream_logger.format_line(&log_ctx) {
-            write_stream_access_log(
-                logger_tx,
-                startup_sink_key,
-                rt.access_log_to_application,
-                line,
-            );
+            write_stream_access_log(logger, line);
         }
         return;
     }
@@ -999,8 +989,7 @@ pub struct StreamApp {
     terminated_tls: bool,
     tls_client_auth: Option<(Arc<dyn CertificateProvider>, ListenerClientAuth)>,
     proxy_protocol_tlvs: Option<Arc<ProxyProtocolTlvStore>>,
-    access_logger: Option<Sender<BytesMut>>,
-    startup_sink_key: Option<String>,
+    access_logger: Arc<ArcSwap<ActiveAccessLogger>>,
 }
 
 async fn relay_to_connected<D: AsyncRead + AsyncWrite + Unpin>(
@@ -1049,8 +1038,9 @@ impl StreamApp {
             terminated_tls: false,
             tls_client_auth: None,
             proxy_protocol_tlvs: None,
-            access_logger: None,
-            startup_sink_key: None,
+            access_logger: Arc::new(ArcSwap::from_pointee(
+                ActiveAccessLogger::default(),
+            )),
         }
     }
 
@@ -1081,14 +1071,27 @@ impl StreamApp {
         self
     }
 
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn with_access_logger(
         mut self,
         logger: Option<Sender<BytesMut>>,
-        startup_sink_key: Option<String>,
+    ) -> Self {
+        let state = ActiveAccessLogger {
+            sink_key: None,
+            to_application: false,
+            sender: logger,
+        };
+        self.access_logger = Arc::new(ArcSwap::from_pointee(state));
+        self
+    }
+
+    #[must_use]
+    fn with_access_logger_handle(
+        mut self,
+        logger: Arc<ArcSwap<ActiveAccessLogger>>,
     ) -> Self {
         self.access_logger = logger;
-        self.startup_sink_key = startup_sink_key;
         self
     }
 
@@ -1313,10 +1316,10 @@ impl StreamApp {
             if self.terminated_tls {
                 self.populate_terminated_tls_state(&*stream, &mut state);
             }
+            let logger = self.access_logger.load();
             finish_stream_session(
                 Some(&runtime),
-                self.access_logger.as_ref(),
-                self.startup_sink_key.as_deref(),
+                &logger,
                 StreamSessionLog {
                     stream: &self.name,
                     started,
@@ -1349,10 +1352,10 @@ impl StreamApp {
             )
             .await;
 
+        let logger = self.access_logger.load();
         finish_stream_session(
             Some(&runtime),
-            self.access_logger.as_ref(),
-            self.startup_sink_key.as_deref(),
+            &logger,
             StreamSessionLog {
                 stream: &self.name,
                 started,
@@ -1534,6 +1537,53 @@ static STREAM_TLS_REGISTRY: LazyLock<
     parking_lot::RwLock<AHashMap<String, Arc<crate::ListenerTlsEntry>>>,
 > = LazyLock::new(|| parking_lot::RwLock::new(AHashMap::new()));
 
+static STREAM_LOGGER_REGISTRY: LazyLock<
+    parking_lot::RwLock<AHashMap<String, Arc<ArcSwap<ActiveAccessLogger>>>>,
+> = LazyLock::new(|| parking_lot::RwLock::new(AHashMap::new()));
+
+pub(crate) fn register_stream_access_logger(
+    name: String,
+    handle: Arc<ArcSwap<ActiveAccessLogger>>,
+) {
+    STREAM_LOGGER_REGISTRY.write().insert(name, handle);
+}
+
+#[cfg(test)]
+pub(crate) fn remove_stream_access_logger_for_test(name: &str) {
+    STREAM_LOGGER_REGISTRY.write().remove(name);
+}
+
+/// Prepared access-log sink swap ready to apply atomically to a registered
+/// live TCP or UDP stream listener.
+pub struct PreparedStreamAccessLogger {
+    handle: Arc<ArcSwap<ActiveAccessLogger>>,
+    prepared: PreparedAccessLogger,
+}
+
+impl PreparedStreamAccessLogger {
+    /// Applies the prepared logger swap and starts any newly opened writer task.
+    pub fn apply(self) {
+        self.prepared.apply(&self.handle);
+    }
+}
+
+/// Validates and opens any new access-log sink required when stream `name`
+/// updates its `access_log` directive, without disturbing live logging yet.
+pub fn prepare_stream_access_logger_reload(
+    name: &str,
+    access_log: Option<&String>,
+) -> Result<Option<PreparedStreamAccessLogger>> {
+    let Some(handle) = STREAM_LOGGER_REGISTRY.read().get(name).cloned() else {
+        return Ok(None);
+    };
+    let prepared = prepare_access_logger_reload(&handle.load(), access_log)
+        .map_err(|message| Error::Common {
+            category: "access_log".to_string(),
+            message,
+        })?;
+    Ok(Some(PreparedStreamAccessLogger { handle, prepared }))
+}
+
 /// Precompiled TLS client auth update ready to commit to a live stream listener.
 pub struct PreparedStreamTlsReload {
     name: String,
@@ -1652,7 +1702,9 @@ impl StreamServer {
         ctx: StreamContext,
     ) -> Result<Self> {
         let runtime = StreamRuntime::try_from_conf(&name, &conf)?;
-        let startup_sink_key = access_log_sink_key(conf.access_log.as_ref());
+        let logger_handle = Arc::new(ArcSwap::from_pointee(
+            ActiveAccessLogger::from_conf(conf.access_log.as_ref(), ctx.logger),
+        ));
         let proxy_protocol_tlvs = (runtime.global_certificates
             && runtime.proxy_protocol)
             .then(|| Arc::new(ProxyProtocolTlvStore::default()));
@@ -1663,7 +1715,7 @@ impl StreamServer {
         )
         .with_terminated_tls(runtime.global_certificates)
         .with_proxy_protocol_tlvs(proxy_protocol_tlvs)
-        .with_access_logger(ctx.logger, startup_sink_key);
+        .with_access_logger_handle(logger_handle);
         Ok(Self {
             name,
             conf,
@@ -1690,7 +1742,6 @@ impl StreamServer {
                 self.app.stream_provider,
                 self.app.upstream_provider,
                 self.app.access_logger,
-                self.app.startup_sink_key,
             );
         }
         self.build_internal(true)
@@ -1758,6 +1809,7 @@ impl StreamServer {
         let stream_provider_for_acl = self.app.stream_provider.clone();
         let tlvs_for_pre_tls = self.app.proxy_protocol_tlvs.clone();
         let name_for_acl = self.name.clone();
+        let logger_handle = self.app.access_logger.clone();
         let app = if let Some(auth) = &listener_auth {
             self.app.with_tls_client_auth(Some((
                 self.certificate_provider.clone(),
@@ -1791,6 +1843,9 @@ impl StreamServer {
                 tls.as_ref(),
                 &self.server_conf,
             )?;
+        }
+        if announce {
+            register_stream_access_logger(self.name.clone(), logger_handle);
         }
         if announce && let Some(auth) = listener_auth {
             let entry = Arc::new(crate::ListenerTlsEntry::new(
@@ -2861,13 +2916,12 @@ mod tests {
             access_log: Some("/tmp/stream-test.log {\"stream\":\"{stream}\",\"sni\":\"{sni}\",\"upstream\":\"{upstream}\",\"pp_authority\":\"{pp_authority}\",\"pp_unique_id\":\"{pp_unique_id}\",\"result\":\"{result}\"}".to_string()),
             ..Default::default()
         };
-        let sink_key = access_log_sink_key(conf.access_log.as_ref());
         let mut app = StreamApp::new(
             "pp-tlv-stream".to_string(),
             StaticStreams::new("pp-tlv-stream", &conf),
             Arc::new(StaticUpstreams(ups)),
         )
-        .with_access_logger(Some(tx), sink_key);
+        .with_access_logger(Some(tx));
         app.is_trusted_proxy = |ip| ip.is_loopback();
         let app = Arc::new(app);
         let (proxy_addr, _stop) = spawn_stream_proxy(app);
@@ -3363,10 +3417,10 @@ mod tests {
         for result in
             ["ok", "client_eof", "ip_denied", "idle_timeout", "shutdown"]
         {
+            let logger = ActiveAccessLogger::default();
             finish_stream_session(
                 None,
-                None,
-                None,
+                &logger,
                 StreamSessionLog {
                     stream: non_err_stream,
                     started: Instant::now(),
@@ -3394,10 +3448,10 @@ mod tests {
             .any(|ev| ev.server.as_deref() == Some(non_err_stream))
         );
 
+        let logger = ActiveAccessLogger::default();
         finish_stream_session(
             None,
-            None,
-            None,
+            &logger,
             StreamSessionLog {
                 stream: err_stream,
                 started: Instant::now(),
@@ -4069,7 +4123,7 @@ mod tests {
                 StaticStreams::new(&max_stream_name, &max_conf),
                 Arc::new(StaticUpstreams(ups)),
             )
-            .with_access_logger(Some(log_tx1), None),
+            .with_access_logger(Some(log_tx1)),
         );
         let (max_proxy_addr, stop_max) = spawn_stream_proxy(max_app);
 
@@ -4148,7 +4202,7 @@ mod tests {
                 StaticStreams::new(&dead_stream_name, &dead_conf),
                 Arc::new(StaticUpstreams(dead_ups)),
             )
-            .with_access_logger(Some(log_tx2), None),
+            .with_access_logger(Some(log_tx2)),
         );
         let (dead_proxy_addr, stop_dead) = spawn_stream_proxy(dead_app);
 
@@ -4178,5 +4232,143 @@ mod tests {
         );
 
         let _ = stop_dead.send(true);
+    }
+
+    #[tokio::test]
+    async fn test_tcp_stream_access_log_sink_hot_reload() {
+        let _access_log_lock =
+            crate::access_log::ACCESS_LOG_TEST_LOCK.lock().await;
+
+        struct Cleanup(String);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                STREAM_LOGGER_REGISTRY.write().remove(&self.0);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let file_a = dir.path().join("tcp_a.log");
+        let file_b = dir.path().join("tcp_b.log");
+        let (up_addr, _up_task) = spawn_tagged_tcp_echo(b"TCP:").await;
+        let mut ups = AHashMap::new();
+        ups.insert(
+            "tcp_up".to_string(),
+            make_upstream("tcp_up", &[up_addr.to_string()], None),
+        );
+
+        let stream_name = format!("tcp-log-reload-{}", std::process::id());
+        let _cleanup = Cleanup(stream_name.clone());
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_addr = probe.local_addr().unwrap();
+        drop(probe);
+
+        let base_conf = StreamConf {
+            addr: proxy_addr.to_string(),
+            upstream: Some("tcp_up".to_string()),
+            ..Default::default()
+        };
+        let streams = StaticStreams::new(&stream_name, &base_conf);
+        let server = StreamServer::new(
+            stream_name.clone(),
+            base_conf.clone(),
+            StreamContext {
+                stream_provider: streams.clone(),
+                upstream_provider: Arc::new(StaticUpstreams(ups)),
+                certificate_provider: Arc::new(EmptyCerts),
+                server_conf: Arc::new(PingoraServerConf::default()),
+                logger: None,
+            },
+        )
+        .unwrap();
+        let mut service = server.build_service().unwrap();
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let srv_task = tokio::spawn(async move {
+            let (tx, _rx) = tokio::sync::watch::channel(false);
+            let notifier = pingora::services::ServiceReadyNotifier::new(tx);
+            #[cfg(unix)]
+            service.start_service(None, stop_rx, 1, notifier).await;
+            #[cfg(not(unix))]
+            service.start_service(stop_rx, 1, notifier).await;
+        });
+
+        let send_ping = |tag: &'static str| async move {
+            let mut client = loop {
+                match TcpStream::connect(proxy_addr).await {
+                    Ok(s) => break s,
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_millis(15)).await
+                    },
+                }
+            };
+            client.write_all(tag.as_bytes()).await.unwrap();
+            client.shutdown().await.unwrap();
+            let mut out = Vec::new();
+            client.read_to_end(&mut out).await.unwrap();
+        };
+
+        let reload_conf = |access_log: Option<String>| {
+            let next = StreamConf {
+                access_log,
+                ..base_conf.clone()
+            };
+            let prepared = prepare_stream_access_logger_reload(
+                &stream_name,
+                next.access_log.as_ref(),
+            )
+            .unwrap()
+            .unwrap();
+            streams.swap(&stream_name, &next);
+            prepared.apply();
+        };
+
+        // 1. None -> file_a
+        reload_conf(Some(format!(
+            "{}?rolling=never {{stream}} {{result}}",
+            file_a.display()
+        )));
+        send_ping("first").await;
+
+        // 2. file_a -> application ("tiny") -> file_b
+        reload_conf(Some("tiny".to_string()));
+        send_ping("app").await;
+
+        reload_conf(Some(format!(
+            "{}?rolling=never {{stream}} {{result}}",
+            file_b.display()
+        )));
+        send_ping("second").await;
+
+        // 3. file_b -> None (closes file_b sender, flushing buffered lines)
+        reload_conf(None);
+        send_ping("third").await;
+
+        let read_dir_file = |prefix: &str| -> String {
+            let mut out = String::new();
+            for entry in std::fs::read_dir(dir.path()).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_name().to_string_lossy().starts_with(prefix) {
+                    out.push_str(
+                        &std::fs::read_to_string(entry.path()).unwrap(),
+                    );
+                }
+            }
+            out
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let a = read_dir_file("tcp_a.log");
+            let b = read_dir_file("tcp_b.log");
+            if a.contains(&stream_name) && b.contains(&stream_name) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for TCP stream logs: a={a:?}, b={b:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let _ = stop_tx.send(true);
+        let _ = timeout(Duration::from_secs(2), srv_task).await;
     }
 }

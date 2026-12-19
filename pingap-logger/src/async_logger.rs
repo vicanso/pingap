@@ -261,10 +261,16 @@ pub fn check_access_log_target(target: &str) -> Result<()> {
     Ok(())
 }
 
-/// The access log task for `target`: a file path, `stdout`, `stderr` or a
-/// `syslog://` URL, each with its parameters after `?`, plus
-/// `channel_buffer` and `flush_timeout` for all of them.
-pub async fn new_async_logger(
+/// Returns whether `target` resolves to a file path rather than `stdout`,
+/// `stderr`, or a `syslog://` endpoint.
+pub fn is_file_log_target(target: &str) -> bool {
+    matches!(parse_log_target(target), LogTarget::File(_))
+}
+
+/// Synchronously opens and constructs the access log sink and background
+/// [`AsyncLoggerTask`] for `target`: a file path, `stdout`, `stderr`, or a
+/// `syslog://` URL, each with optional `?` writer parameters.
+pub fn open_async_logger(
     target: &str,
 ) -> Result<(Sender<BytesMut>, AsyncLoggerTask)> {
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
@@ -311,6 +317,15 @@ pub async fn new_async_logger(
     };
 
     Ok((tx, task))
+}
+
+/// The access log task for `target`: a file path, `stdout`, `stderr` or a
+/// `syslog://` URL, each with its parameters after `?`, plus
+/// `channel_buffer` and `flush_timeout` for all of them.
+pub async fn new_async_logger(
+    target: &str,
+) -> Result<(Sender<BytesMut>, AsyncLoggerTask)> {
+    open_async_logger(target)
 }
 
 /// How many lines wait for the application log before the request path

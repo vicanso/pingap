@@ -2876,6 +2876,36 @@ locations = ["api"]
     static APPLY_CONFIG_TEST_LOCK: tokio::sync::Mutex<()> =
         tokio::sync::Mutex::const_new(());
 
+    struct ApplyConfigTestGuard {
+        _reset: GlobalTestReset,
+        _upstream_lock: tokio::sync::MutexGuard<'static, ()>,
+        _stream_lock: tokio::sync::MutexGuard<'static, ()>,
+        _cert_lock: tokio::sync::MutexGuard<'static, ()>,
+        _shutdown_lock: tokio::sync::MutexGuard<'static, ()>,
+        _apply_lock: tokio::sync::MutexGuard<'static, ()>,
+    }
+
+    async fn lock_apply_config_test_state() -> ApplyConfigTestGuard {
+        let _apply_lock = APPLY_CONFIG_TEST_LOCK.lock().await;
+        let _shutdown_lock =
+            crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
+        let _cert_lock = crate::certificates::CERTIFICATE_PROVIDER_TEST_LOCK
+            .lock()
+            .await;
+        let _stream_lock =
+            crate::streams::STREAM_PROVIDER_TEST_LOCK.lock().await;
+        let _upstream_lock =
+            crate::upstreams::UPSTREAM_PROVIDER_TEST_LOCK.lock().await;
+        ApplyConfigTestGuard {
+            _reset: GlobalTestReset,
+            _upstream_lock,
+            _stream_lock,
+            _cert_lock,
+            _shutdown_lock,
+            _apply_lock,
+        }
+    }
+
     struct GlobalTestReset;
 
     impl Drop for GlobalTestReset {
@@ -2914,13 +2944,7 @@ locations = ["api"]
     #[tokio::test]
     async fn test_apply_config_hot_reloads_basic_log_level_and_trusted_proxies()
     {
-        let _lock = APPLY_CONFIG_TEST_LOCK.lock().await;
-        let _shutdown_lock =
-            crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
-        let _cert_lock = crate::certificates::CERTIFICATE_PROVIDER_TEST_LOCK
-            .lock()
-            .await;
-        let _reset = GlobalTestReset;
+        let _test_guard = lock_apply_config_test_state().await;
 
         let base = test_pingap_config(
             r#"
@@ -2993,13 +3017,7 @@ trusted_proxies = ["10.0.0.0/8"]
     #[tokio::test]
     async fn test_apply_config_restart_mode_skips_false_restarts_and_keeps_acme_http()
      {
-        let _lock = APPLY_CONFIG_TEST_LOCK.lock().await;
-        let _shutdown_lock =
-            crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
-        let _cert_lock = crate::certificates::CERTIFICATE_PROVIDER_TEST_LOCK
-            .lock()
-            .await;
-        let _reset = GlobalTestReset;
+        let _test_guard = lock_apply_config_test_state().await;
         super::set_acme_here(true, false);
 
         let (cert_1, key_1) = self_signed_pem("example.com");
@@ -3092,13 +3110,7 @@ log_level = "info"
     #[tokio::test]
     async fn test_apply_config_hot_reloads_server_runtime_and_keeps_listener_restarts()
      {
-        let _lock = APPLY_CONFIG_TEST_LOCK.lock().await;
-        let _shutdown_lock =
-            crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
-        let _cert_lock = crate::certificates::CERTIFICATE_PROVIDER_TEST_LOCK
-            .lock()
-            .await;
-        let _reset = GlobalTestReset;
+        let _test_guard = lock_apply_config_test_state().await;
 
         let dir = tempfile::tempdir().unwrap();
         let file_a = dir.path().join("a.log");
@@ -3265,11 +3277,16 @@ min_send_rate = "4096B"
             manager.get_current_config().servers["web"].enable_server_timing
         );
 
-        // 3. Switching access_log to a different file path leaves changes for restart.
+        // 3. Switching access_log to a different file path or toggling it off/on
+        // hot-reloads in place without leaving changes for restart.
         let mut new_file = tls_strict.clone();
         if let Some(web) = new_file.servers.get_mut("web") {
-            web.access_log = Some(access_b);
+            web.access_log = Some(access_b.clone());
         }
+        assert_eq!(
+            Vec::<String>::new(),
+            super::preview_left_for_restart(&tls_strict, &new_file)
+        );
         let restart_requested = super::apply_config_without_restart(
             manager.clone(),
             &new_file,
@@ -3277,13 +3294,35 @@ min_send_rate = "4096B"
         )
         .await
         .unwrap();
-        assert_eq!(true, restart_requested);
-        let left = super::left_for_restart(
-            manager.get_current_config().as_ref(),
-            &new_file,
+        assert_eq!(false, restart_requested);
+        assert_eq!(
+            Some(access_b),
+            manager.get_current_config().servers["web"].access_log
+        );
+        assert_eq!(
+            Vec::<String>::new(),
+            super::left_for_restart(
+                manager.get_current_config().as_ref(),
+                &new_file
+            )
+        );
+
+        let mut no_log = new_file.clone();
+        if let Some(web) = no_log.servers.get_mut("web") {
+            web.access_log = None;
+        }
+        let restart_requested = super::apply_config_without_restart(
+            manager.clone(),
+            &no_log,
+            false,
         )
-        .join("\n");
-        assert_eq!(true, left.contains("access_log"), "{left}");
+        .await
+        .unwrap();
+        assert_eq!(false, restart_requested);
+        assert_eq!(
+            None,
+            manager.get_current_config().servers["web"].access_log
+        );
 
         // 4. Changing `addr` still leaves changes for restart.
         let mut new_addr = tls_strict.clone();
@@ -3308,13 +3347,7 @@ min_send_rate = "4096B"
 
     #[tokio::test]
     async fn test_reload_streams_runtime_forgets_removed_stream_metrics() {
-        let _lock = APPLY_CONFIG_TEST_LOCK.lock().await;
-        let _shutdown_lock =
-            crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
-        let _cert_lock = crate::certificates::CERTIFICATE_PROVIDER_TEST_LOCK
-            .lock()
-            .await;
-        let _reset = GlobalTestReset;
+        let _test_guard = lock_apply_config_test_state().await;
 
         let pid = std::process::id();
         let keep_name = format!("reload-keep-{pid}");
@@ -3350,13 +3383,7 @@ min_send_rate = "4096B"
 
     #[tokio::test]
     async fn test_preview_left_for_restart_is_pure_and_accurate() {
-        let _lock = APPLY_CONFIG_TEST_LOCK.lock().await;
-        let _shutdown_lock =
-            crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
-        let _cert_lock = crate::certificates::CERTIFICATE_PROVIDER_TEST_LOCK
-            .lock()
-            .await;
-        let _reset = GlobalTestReset;
+        let _test_guard = lock_apply_config_test_state().await;
         super::set_acme_here(true, false);
 
         let base = test_pingap_config(
@@ -3520,13 +3547,7 @@ udp_responses = 1
 
     #[tokio::test]
     async fn test_apply_config_hot_reloads_shutdown_drain_delay() {
-        let _lock = APPLY_CONFIG_TEST_LOCK.lock().await;
-        let _shutdown_lock =
-            crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
-        let _cert_lock = crate::certificates::CERTIFICATE_PROVIDER_TEST_LOCK
-            .lock()
-            .await;
-        let _reset = GlobalTestReset;
+        let _test_guard = lock_apply_config_test_state().await;
         crate::process::set_shutdown_drain_delay(None);
 
         let base = test_pingap_config(
@@ -3611,13 +3632,7 @@ log_level = "info"
 
     #[tokio::test]
     async fn test_apply_config_hot_reloads_restart_ready_timeout() {
-        let _lock = APPLY_CONFIG_TEST_LOCK.lock().await;
-        let _shutdown_lock =
-            crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
-        let _cert_lock = crate::certificates::CERTIFICATE_PROVIDER_TEST_LOCK
-            .lock()
-            .await;
-        let _reset = GlobalTestReset;
+        let _test_guard = lock_apply_config_test_state().await;
         crate::process::set_restart_ready_timeout(None);
 
         let base = test_pingap_config(
@@ -3738,13 +3753,7 @@ log_level = "info"
 
     #[tokio::test]
     async fn test_apply_config_hot_reloads_auto_restart_check_interval() {
-        let _lock = APPLY_CONFIG_TEST_LOCK.lock().await;
-        let _shutdown_lock =
-            crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
-        let _cert_lock = crate::certificates::CERTIFICATE_PROVIDER_TEST_LOCK
-            .lock()
-            .await;
-        let _reset = GlobalTestReset;
+        let _test_guard = lock_apply_config_test_state().await;
 
         let base = test_pingap_config(
             r#"
@@ -3840,13 +3849,7 @@ log_level = "info"
             .0
         });
 
-        let _lock = APPLY_CONFIG_TEST_LOCK.lock().await;
-        let _shutdown_lock =
-            crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
-        let _cert_lock = crate::certificates::CERTIFICATE_PROVIDER_TEST_LOCK
-            .lock()
-            .await;
-        let _reset = GlobalTestReset;
+        let _test_guard = lock_apply_config_test_state().await;
 
         let dir = tempfile::tempdir().unwrap();
         let conf_path = dir.path().join("pingap.toml");
@@ -3985,13 +3988,7 @@ log_level = "info"
     #[tokio::test]
     async fn test_apply_config_hot_reloads_server_and_acme_certificate_remark()
     {
-        let _lock = APPLY_CONFIG_TEST_LOCK.lock().await;
-        let _shutdown_lock =
-            crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
-        let _cert_lock = crate::certificates::CERTIFICATE_PROVIDER_TEST_LOCK
-            .lock()
-            .await;
-        let _reset = GlobalTestReset;
+        let _test_guard = lock_apply_config_test_state().await;
         super::set_acme_here(true, false);
 
         let (cert_1, key_1) = self_signed_pem("example.com");
@@ -4087,13 +4084,7 @@ locations = ["api"]
 
     #[tokio::test]
     async fn test_apply_config_hot_reloads_server_and_stream_client_auth() {
-        let _lock = APPLY_CONFIG_TEST_LOCK.lock().await;
-        let _shutdown_lock =
-            crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
-        let _cert_lock = crate::certificates::CERTIFICATE_PROVIDER_TEST_LOCK
-            .lock()
-            .await;
-        let _reset = GlobalTestReset;
+        let _test_guard = lock_apply_config_test_state().await;
 
         let dir = tempfile::tempdir().unwrap();
         let (ca_pem, _) = self_signed_pem("ca.test");
@@ -4197,13 +4188,7 @@ tls_client_auth = "require"
     #[cfg(feature = "tracing")]
     #[tokio::test]
     async fn test_apply_config_hot_reloads_otlp_exporter() {
-        let _lock = APPLY_CONFIG_TEST_LOCK.lock().await;
-        let _shutdown_lock =
-            crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
-        let _cert_lock = crate::certificates::CERTIFICATE_PROVIDER_TEST_LOCK
-            .lock()
-            .await;
-        let _reset = GlobalTestReset;
+        let _test_guard = lock_apply_config_test_state().await;
 
         let base = test_pingap_config(
             r#"
@@ -4436,13 +4421,7 @@ locations = ["api"]
     async fn test_apply_config_per_sni_client_auth_and_dual_cert_rejection() {
         use pingap_certificate::rcgen;
 
-        let _lock = APPLY_CONFIG_TEST_LOCK.lock().await;
-        let _shutdown_lock =
-            crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
-        let _cert_lock = crate::certificates::CERTIFICATE_PROVIDER_TEST_LOCK
-            .lock()
-            .await;
-        let _reset = GlobalTestReset;
+        let _test_guard = lock_apply_config_test_state().await;
         try_update_certificates_except(&HashMap::new(), |_| false);
 
         let dir = tempfile::tempdir().unwrap();
@@ -4783,13 +4762,7 @@ global_certificates = true
             }
         }
 
-        let _lock = APPLY_CONFIG_TEST_LOCK.lock().await;
-        let _shutdown_lock =
-            crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
-        let _cert_lock = crate::certificates::CERTIFICATE_PROVIDER_TEST_LOCK
-            .lock()
-            .await;
-        let _reset = GlobalTestReset;
+        let _test_guard = lock_apply_config_test_state().await;
         pingap_certificate::install_default_crypto_provider();
         try_update_certificates_except(&HashMap::new(), |_| false);
 
@@ -5186,14 +5159,8 @@ tls_client_auth = "require"
             }
         }
 
-        let _lock = APPLY_CONFIG_TEST_LOCK.lock().await;
-        let _shutdown_lock =
-            crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
-        let _cert_lock = crate::certificates::CERTIFICATE_PROVIDER_TEST_LOCK
-            .lock()
-            .await;
+        let _test_guard = lock_apply_config_test_state().await;
         let _quota_lock = GLOBAL_CLUSTER_QUOTA_TEST_LOCK.lock().await;
-        let _reset = GlobalTestReset;
         let _plugin_cleanup = PluginCleanup;
 
         let empty = HashMap::new();
@@ -5540,13 +5507,7 @@ locations = ["api"]
 
     #[tokio::test]
     async fn test_upgrade_sock_change_does_not_request_restart() {
-        let _lock = APPLY_CONFIG_TEST_LOCK.lock().await;
-        let _shutdown_lock =
-            crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
-        let _cert_lock = crate::certificates::CERTIFICATE_PROVIDER_TEST_LOCK
-            .lock()
-            .await;
-        let _reset = GlobalTestReset;
+        let _test_guard = lock_apply_config_test_state().await;
 
         let base = test_pingap_config(
             r#"
@@ -5618,14 +5579,8 @@ upgrade_sock = "/tmp/pingap_old.sock"
             }
         }
 
-        let _lock = APPLY_CONFIG_TEST_LOCK.lock().await;
-        let _shutdown_lock =
-            crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
-        let _cert_lock = crate::certificates::CERTIFICATE_PROVIDER_TEST_LOCK
-            .lock()
-            .await;
+        let _test_guard = lock_apply_config_test_state().await;
         let _docker_lock = crate::process::DOCKER_LABELS_TEST_LOCK.lock().await;
-        let _reset = GlobalTestReset;
         let _docker_reset = DockerResetGuard;
 
         crate::process::set_docker_labels_service_running(true);
@@ -5826,13 +5781,7 @@ global_certificates = true
 
     #[tokio::test]
     async fn test_apply_config_hot_reloads_log_compress_settings() {
-        let _lock = APPLY_CONFIG_TEST_LOCK.lock().await;
-        let _shutdown_lock =
-            crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
-        let _cert_lock = crate::certificates::CERTIFICATE_PROVIDER_TEST_LOCK
-            .lock()
-            .await;
-        let _reset = GlobalTestReset;
+        let _test_guard = lock_apply_config_test_state().await;
 
         let base = test_pingap_config(
             r#"
@@ -5916,13 +5865,7 @@ log_level = "info"
 
     #[tokio::test]
     async fn test_apply_config_hot_reloads_server_modules() {
-        let _lock = APPLY_CONFIG_TEST_LOCK.lock().await;
-        let _shutdown_lock =
-            crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
-        let _cert_lock = crate::certificates::CERTIFICATE_PROVIDER_TEST_LOCK
-            .lock()
-            .await;
-        let _reset = GlobalTestReset;
+        let _test_guard = lock_apply_config_test_state().await;
 
         let base = test_pingap_config(
             r#"
@@ -5989,13 +5932,7 @@ locations = ["api"]
     #[cfg(feature = "tracing")]
     #[tokio::test]
     async fn test_apply_config_hot_reloads_pull_prometheus_metrics() {
-        let _lock = APPLY_CONFIG_TEST_LOCK.lock().await;
-        let _shutdown_lock =
-            crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
-        let _cert_lock = crate::certificates::CERTIFICATE_PROVIDER_TEST_LOCK
-            .lock()
-            .await;
-        let _reset = GlobalTestReset;
+        let _test_guard = lock_apply_config_test_state().await;
 
         let base = test_pingap_config(
             r#"
@@ -6093,13 +6030,7 @@ locations = ["api"]
 
     #[tokio::test]
     async fn test_apply_config_hot_reloads_keepalive_request_limit() {
-        let _lock = APPLY_CONFIG_TEST_LOCK.lock().await;
-        let _shutdown_lock =
-            crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
-        let _cert_lock = crate::certificates::CERTIFICATE_PROVIDER_TEST_LOCK
-            .lock()
-            .await;
-        let _reset = GlobalTestReset;
+        let _test_guard = lock_apply_config_test_state().await;
 
         let base = test_pingap_config(
             r#"
@@ -6163,13 +6094,7 @@ locations = ["api"]
 
     #[tokio::test]
     async fn test_apply_config_hot_reloads_server_ja4() {
-        let _lock = APPLY_CONFIG_TEST_LOCK.lock().await;
-        let _shutdown_lock =
-            crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
-        let _cert_lock = crate::certificates::CERTIFICATE_PROVIDER_TEST_LOCK
-            .lock()
-            .await;
-        let _reset = GlobalTestReset;
+        let _test_guard = lock_apply_config_test_state().await;
 
         let base = test_pingap_config(
             r#"
@@ -6245,13 +6170,7 @@ locations = ["api"]
 
     #[tokio::test]
     async fn test_apply_config_hot_reloads_basic_identity() {
-        let _lock = APPLY_CONFIG_TEST_LOCK.lock().await;
-        let _shutdown_lock =
-            crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
-        let _cert_lock = crate::certificates::CERTIFICATE_PROVIDER_TEST_LOCK
-            .lock()
-            .await;
-        let _reset = GlobalTestReset;
+        let _test_guard = lock_apply_config_test_state().await;
         pingap_core::set_identity(pingap_core::Identity::default());
 
         let base = test_pingap_config(
@@ -6334,5 +6253,78 @@ locations = ["api"]
             pingap_otel::current_resource_attributes()
         );
         assert_eq!(None, manager.get_current_config().basic.name);
+    }
+
+    #[tokio::test]
+    async fn test_apply_config_hot_reloads_stream_access_log_sink() {
+        struct StreamCleanup;
+        impl Drop for StreamCleanup {
+            fn drop(&mut self) {
+                let _ = try_init_streams(&HashMap::new());
+            }
+        }
+
+        let _test_guard = lock_apply_config_test_state().await;
+        let _cleanup = StreamCleanup;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file_a = dir.path().join("stream_a.log");
+        let file_b = dir.path().join("stream_b.log");
+
+        let base = test_pingap_config(
+            r#"
+[upstreams.tcp_up]
+addrs = ["127.0.0.1:9000"]
+
+[streams.edge]
+addr = "127.0.0.1:19443"
+upstream = "tcp_up"
+"#,
+        );
+        let _ = try_update_upstreams(&base.upstreams, None).await;
+        let _ = try_init_streams(&base.streams);
+
+        let manager = std::sync::Arc::new(
+            pingap_config::new_memory_config_manager("", None),
+        );
+        manager.set_current_config(base.clone());
+
+        let with_log = |access_log: Option<String>| {
+            let mut next = base.clone();
+            next.streams.get_mut("edge").unwrap().access_log = access_log;
+            next
+        };
+
+        let a_conf = with_log(Some(format!("{} tiny", file_a.display())));
+        let app_conf = with_log(Some("json".to_string()));
+        let b_conf =
+            with_log(Some(format!("{}?rolling=never short", file_b.display())));
+
+        for step in [&a_conf, &app_conf, &b_conf, &base] {
+            let cur = manager.get_current_config();
+            assert_eq!(
+                Vec::<String>::new(),
+                super::preview_left_for_restart(cur.as_ref(), step)
+            );
+            let restart_requested = super::apply_config_without_restart(
+                manager.clone(),
+                step,
+                false,
+            )
+            .await
+            .unwrap();
+            assert_eq!(false, restart_requested);
+            assert_eq!(
+                step.streams["edge"].access_log,
+                manager.get_current_config().streams["edge"].access_log
+            );
+            assert_eq!(
+                Vec::<String>::new(),
+                super::left_for_restart(
+                    manager.get_current_config().as_ref(),
+                    step
+                )
+            );
+        }
     }
 }

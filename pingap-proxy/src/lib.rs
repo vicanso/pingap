@@ -15,6 +15,7 @@
 use ahash::AHashMap;
 use std::sync::Arc;
 
+mod access_log;
 mod cache;
 mod error_template;
 mod headers;
@@ -29,6 +30,7 @@ mod tracing;
 mod udp_stream;
 static LOG_TARGET: &str = "pingap::proxy";
 
+pub use access_log::*;
 pub use error_template::ErrorTemplate;
 pub(crate) use headers::*;
 pub use server::*;

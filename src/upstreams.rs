@@ -182,6 +182,10 @@ pub fn remove_unconfigured_upstreams(
 }
 
 #[cfg(test)]
+pub(crate) static UPSTREAM_PROVIDER_TEST_LOCK: tokio::sync::Mutex<()> =
+    tokio::sync::Mutex::const_new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use pingap_core::UpstreamInstance;
@@ -191,6 +195,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_upstreams_endpoint_refresh_remark_and_rebuild() {
+        let _upstream_lock = UPSTREAM_PROVIDER_TEST_LOCK.lock().await;
+
         let listener_a = TcpListener::bind("127.0.0.1:0").unwrap();
         let listener_b = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr_a = listener_a.local_addr().unwrap().to_string();

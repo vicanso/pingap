@@ -321,13 +321,12 @@ fn plugin_texts(conf: &PluginConf) -> Vec<&String> {
 /// refused.
 ///
 /// `running` is what the servers were started with. A reload puts the
-/// plugins and the locations to use at once and hot-reloads `ja4` on
-/// servers that already listen over TLS; turning on TLS
+/// plugins, locations, and `access_log` sinks to use at once and hot-reloads
+/// `ja4` on servers that already listen over TLS; turning on TLS
 /// (`global_certificates = true`) and `ja4` together on a running plain-HTTP
 /// server still takes a restart. A server that is not in `running` does
 /// not listen yet.
 fn ja4_missing_reason_and_log<'a>(
-    name: &str,
     server: &'a pingap_config::ServerConf,
     running_server: Option<&'a pingap_config::ServerConf>,
 ) -> Option<(&'static str, &'a Option<String>)> {
@@ -337,18 +336,9 @@ fn ja4_missing_reason_and_log<'a>(
             &server.access_log,
         )),
         (true, Some(rs)) if !rs.global_certificates.unwrap_or_default() => {
-            let active_log = if pingap_proxy::can_hot_reload_server_access_log(
-                name,
-                rs.access_log.as_ref(),
-                server.access_log.as_ref(),
-            ) {
-                &server.access_log
-            } else {
-                &rs.access_log
-            };
             Some((
                 "which the server collects only after a restart (ja4 = true is not in effect yet)",
-                active_log,
+                &server.access_log,
             ))
         },
         (true, _) => None,
@@ -366,7 +356,7 @@ fn ja4_without_fingerprint(
         let server = &config.servers[name];
         let running_server = running.servers.get(name);
         let Some((why, access_log)) =
-            ja4_missing_reason_and_log(name, server, running_server)
+            ja4_missing_reason_and_log(server, running_server)
         else {
             continue;
         };
@@ -1174,21 +1164,20 @@ access_log = "{method} {uri} {:ja4}"
         );
 
         // Turning `global_certificates = true` + `ja4 = true` on a running
-        // plain-HTTP server awaits a restart; a non-hot-reloadable access_log
-        // sink change falls back to `rs.access_log`.
+        // plain-HTTP server awaits a restart, while any `access_log` sink or
+        // format hot-reloads in place immediately.
         running.servers.get_mut("tls").unwrap().global_certificates = None;
         config.servers.get_mut("tls").unwrap().access_log =
             Some("/tmp/tls-ja4.log {:ja4}".to_string());
         assert_eq!(
             vec![
+                "server(tls): the access log prints the JA4 fingerprint, which the server collects only after a restart (ja4 = true is not in effect yet)",
                 "server(tls): plugin(noScripts) of location(api) goes by the JA4 fingerprint, which the server collects only after a restart (ja4 = true is not in effect yet)",
                 "server(tls): plugin(perKind) of location(api) goes by the JA4 fingerprint, which the server collects only after a restart (ja4 = true is not in effect yet)",
             ],
             ja4_without_fingerprint(&config, &running)
         );
 
-        // A hot-reloadable `{:ja4}` access_log takes effect immediately while
-        // `ja4` still awaits restart when TLS itself awaits restart.
         config.servers.get_mut("tls").unwrap().access_log =
             Some("{:ja4}".to_string());
         assert_eq!(

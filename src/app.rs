@@ -29,7 +29,7 @@ use crate::streams::new_stream_provider;
 use crate::streams::try_init_streams;
 use crate::upstreams::new_upstream_provider;
 use crate::upstreams::{effective_upstreams_for_config, try_init_upstreams};
-use crate::{plugin, process, quick_start, streams, validate, webhook};
+use crate::{plugin, process, quick_start, validate, webhook};
 use bytes::BytesMut;
 use clap::Parser;
 use crossbeam_channel::Receiver;
@@ -47,8 +47,7 @@ use pingap_config::{ConfigManager, ETCD_PROTOCOL};
 use pingap_core::BackgroundTaskService;
 use pingap_logger::parse_access_log_directive;
 use pingap_logger::{
-    AsyncLoggerTask, LogCompressParams, new_async_logger,
-    new_dynamic_log_compress_service,
+    LogCompressParams, new_dynamic_log_compress_service, open_async_logger,
 };
 #[cfg(feature = "tracing")]
 use pingap_otel::OtelService;
@@ -741,39 +740,23 @@ fn sync_config(
     r
 }
 
-fn new_access_logger(
-    path: &str,
-) -> Receiver<
-    Result<
-        (tokio::sync::mpsc::Sender<BytesMut>, AsyncLoggerTask),
-        pingap_core::Error,
-    >,
-> {
-    let file = path.to_string();
-    let (s, r) = crossbeam_channel::bounded(0);
-    std::thread::spawn(move || {
-        match tokio::runtime::Runtime::new() {
-            Ok(rt) => {
-                let send = async move {
-                    let result = new_async_logger(&file).await;
-                    if let Err(e) = s.send(result) {
-                        // use println because log is not init
-                        println!("sender fail, {e}");
-                    }
-                };
-                rt.block_on(send);
-            },
-            Err(e) => {
-                if let Err(e) = s.send(Err(pingap_core::Error::Invalid {
-                    message: e.to_string(),
-                })) {
-                    // use println because log is not init
-                    println!("sender fail, {e}");
-                }
-            },
-        };
-    });
-    r
+struct AccessLogRuntimeService {
+    base_dir: Option<std::path::PathBuf>,
+}
+
+#[async_trait::async_trait]
+impl pingora::services::background::BackgroundService
+    for AccessLogRuntimeService
+{
+    async fn start(&self, mut shutdown: pingora::server::ShutdownWatch) {
+        pingap_proxy::set_access_log_base_dir(self.base_dir.clone());
+        pingap_proxy::register_access_log_runtime(
+            tokio::runtime::Handle::current(),
+            shutdown.clone(),
+        );
+        let _ = shutdown.changed().await;
+        pingap_proxy::clear_access_log_runtime();
+    }
 }
 
 /// The memory the caches may plan with: what the machine has available,
@@ -1050,8 +1033,7 @@ fn start_access_logger(
 ) -> Result<Option<tokio::sync::mpsc::Sender<BytesMut>>, Box<dyn Error>> {
     let (log_format, log_path) = parse_access_log_directive(access_log);
     if let Some(log_path) = log_path {
-        let r = new_access_logger(&log_path);
-        let (tx, task) = r.recv()??;
+        let (tx, task) = open_async_logger(&log_path)?;
         if let Some(files) = task.get_log_files() {
             application_log_paths.push(files);
         }
@@ -1682,16 +1664,29 @@ fn run_with_parsed_args(args: Args) -> Result<(), Box<dyn Error>> {
             .add_dependency(&bootstrap_handle);
     }
 
+    let access_log_base_dir = config
+        .basic
+        .working_directory
+        .as_deref()
+        .map(str::trim)
+        .filter(|dir| !dir.is_empty())
+        .map(std::path::PathBuf::from)
+        .map(|dir| {
+            if dir.is_relative() {
+                std::env::current_dir()
+                    .map_or_else(|_| dir.clone(), |cwd| cwd.join(&dir))
+            } else {
+                dir
+            }
+        })
+        .or_else(|| std::env::current_dir().ok());
+
     for (name, stream_conf) in config.streams.iter() {
         let stream_logger = start_access_logger(
             stream_conf.access_log.as_ref(),
             &mut my_server,
             &mut application_log_paths,
         )?;
-        streams::record_stream_startup_sink(
-            name,
-            stream_conf.access_log.as_ref(),
-        );
         let ctx = pingap_proxy::StreamContext {
             stream_provider: new_stream_provider(),
             upstream_provider: new_upstream_provider(),
@@ -1709,6 +1704,13 @@ fn run_with_parsed_args(args: Args) -> Result<(), Box<dyn Error>> {
             .add_dependency(&bootstrap_handle);
     }
 
+    pingap_proxy::set_access_log_files_hook(register_compressible_log_files);
+    my_server.add_service(background_service(
+        "access_log_runtime",
+        AccessLogRuntimeService {
+            base_dir: access_log_base_dir,
+        },
+    ));
     for files in application_log_paths {
         register_compressible_log_files(files);
     }
