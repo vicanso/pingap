@@ -1330,6 +1330,110 @@ case_reload() {
   expect "server keeps serving after remark hot-reload" 200 \
     "$(status -H 'Host: one.test' "http://127.0.0.1:$proxy/")"
 
+  # -t rejects tls_min_version on a plain HTTP server (requires global_certificates = true).
+  mkdir -p "$DIR/bad_tls_opts"
+  basic_conf "$DIR/bad_tls_opts"
+  printf '[servers.plain]\naddr = "127.0.0.1:%s"\ntls_min_version = "tlsv1.2"\n' "$proxy" >"$DIR/bad_tls_opts/servers.toml"
+  expect_match "plain HTTP server rejects tls_min_version on -t" \
+    'needs a TLS listener \(global_certificates = true\)' \
+    "$("$BIN" -t -c "$DIR/bad_tls_opts" 2>&1 | plain)"
+
+  runtime_reloads() {
+    plain <"$DIR/pingap.log" | grep -c 'reload server runtime success'
+  }
+  reloads_exceeded() {
+    [ "$(runtime_reloads)" -gt "$1" ]
+  }
+  has_access_log() {
+    grep -qs -- "$2" "$DIR/$1".log* 2>/dev/null
+  }
+
+  # Live HTTP server.access_log file sink switch (access_a -> access_b) under --autoreload.
+  local prev_reloads
+  prev_reloads=$(runtime_reloads)
+  put servers.toml '[servers.main]\naddr = "127.0.0.1:%s"\nlocations = ["one", "two"]\naccess_log = "%s/access_a.log?flush_timeout=100ms {path}"\n' "$proxy" "$DIR"
+  wait_for 10 reloads_exceeded "$prev_reloads"
+  status -H 'Host: one.test' "http://127.0.0.1:$proxy/sink-before" >/dev/null
+  wait_for 10 has_access_log access_a /sink-before
+  expect_match "pre-reload request flushed to access_a.log" '/sink-before' \
+    "$(cat "$DIR"/access_a.log* 2>/dev/null)"
+
+  prev_reloads=$(runtime_reloads)
+  put servers.toml '[servers.main]\naddr = "127.0.0.1:%s"\nlocations = ["one", "two"]\naccess_log = "%s/access_b.log?flush_timeout=100ms {path}"\n' "$proxy" "$DIR"
+  wait_for 10 reloads_exceeded "$prev_reloads"
+  status -H 'Host: one.test' "http://127.0.0.1:$proxy/sink-after" >/dev/null
+  wait_for 10 has_access_log access_b /sink-after
+  expect_match "post-reload request written to access_b.log" '/sink-after' \
+    "$(cat "$DIR"/access_b.log* 2>/dev/null)"
+  expect "post-reload request did not go to access_a.log" 0 \
+    "$(grep -hc '/sink-after' "$DIR"/access_a.log* 2>/dev/null | awk '{s+=$1} END{print s+0}')"
+  expect "access_log file sink switch emits zero restart warnings" 0 \
+    "$(plain <"$DIR/pingap.log" | grep -c 'takes a restart to apply')"
+
+  # Live server.keepalive_request_limit = 2 hot reload: 2nd HTTP/1.1 response closes connection.
+  prev_reloads=$(runtime_reloads)
+  put servers.toml '[servers.main]\naddr = "127.0.0.1:%s"\nlocations = ["one", "two"]\nkeepalive_request_limit = 2\n' "$proxy"
+  wait_for 10 reloads_exceeded "$prev_reloads"
+  expect "keepalive_request_limit = 2 hot-reloads and closes after 2nd request" ok "$(
+    python3 - "$proxy" <<'PY'
+import socket, sys
+
+port = int(sys.argv[1])
+
+def read_http_response(sock, buf):
+    while b"\r\n\r\n" not in buf:
+        chunk = sock.recv(4096)
+        assert chunk, "unexpected EOF reading headers"
+        buf += chunk
+    head, rest = buf.split(b"\r\n\r\n", 1)
+    lines = head.decode("latin1").split("\r\n")
+    status_line = lines[0]
+    headers = {}
+    for line in lines[1:]:
+        if ":" in line:
+            k, v = line.split(":", 1)
+            headers[k.strip().lower()] = v.strip().lower()
+    body_len = int(headers.get("content-length", "0"))
+    while len(rest) < body_len:
+        chunk = sock.recv(4096)
+        assert chunk, "unexpected EOF reading body"
+        rest += chunk
+    return status_line, headers, rest[:body_len], rest[body_len:]
+
+with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+    buf = b""
+    s.sendall(b"GET /ka-1 HTTP/1.1\r\nHost: one.test\r\n\r\n")
+    st1, hdr1, _, buf = read_http_response(s, buf)
+    assert st1.startswith("HTTP/1.1 200"), st1
+    assert hdr1.get("connection") != "close", hdr1
+
+    s.sendall(b"GET /ka-2 HTTP/1.1\r\nHost: one.test\r\n\r\n")
+    st2, hdr2, _, buf = read_http_response(s, buf)
+    assert st2.startswith("HTTP/1.1 200"), st2
+    assert hdr2.get("connection") == "close", hdr2
+    assert buf == b"", f"trailing bytes: {buf!r}"
+    assert s.recv(1024) == b"", "expected EOF after 2nd response"
+print("ok", end="")
+PY
+  )"
+  expect "keepalive_request_limit hot-reload emits zero restart warnings" 0 \
+    "$(plain <"$DIR/pingap.log" | grep -c 'takes a restart to apply')"
+
+  # basic.upgrade_sock change emits cold-start warning without 'takes a restart to apply'.
+  sed "s#^upgrade_sock = .*#upgrade_sock = \"$DIR/pingap_upgrade_next.sock\"#" "$DIR/c/basic.toml" >"$DIR/basic.next"
+  mv -f "$DIR/basic.next" "$DIR/c/basic.toml"
+  wait_for 10 grep -q 'basic.upgrade_sock only takes effect on a cold start' "$DIR/pingap.log"
+  expect_match "basic.upgrade_sock change emits cold-start warning" \
+    'basic\.upgrade_sock only takes effect on a cold start' \
+    "$(plain <"$DIR/pingap.log" | grep 'basic\.upgrade_sock')"
+  expect "basic.upgrade_sock change emits zero restart warnings" 0 \
+    "$(plain <"$DIR/pingap.log" | grep -c 'takes a restart to apply')"
+
+  # Restore clean servers.toml before testing listener address change.
+  prev_reloads=$(runtime_reloads)
+  put servers.toml '[servers.main]\naddr = "127.0.0.1:%s"\nlocations = ["one", "two"]\n' "$proxy"
+  wait_for 10 reloads_exceeded "$prev_reloads"
+
   # A change only a restart applies, in a process that never restarts by
   # itself: it says so, and goes on as it was started. The files are put
   # in place whole: a file read while it is written is another change.
@@ -1424,14 +1528,20 @@ case_webhook() {
   expect_match "a url that names no topic is a configuration error" \
     'the url of ntfy names no topic' "$("$BIN" -t -c "$DIR/bad" 2>&1 | plain)"
 
-  # The name and the labels are read when the process starts: a change
-  # of one waits for a restart, and is said to.
-  sed 's#"env:test"#"env:prod"#' "$DIR/c/basic.toml" >"$DIR/basic.next"
+  # basic.name and basic.labels hot-reload in place: subsequent webhooks and
+  # access log lines reflect the new identity without a restart warning.
+  sed -e 's#"edge-e2e"#"edge-live"#' -e 's#"env:test"#"env:prod"#' "$DIR/c/basic.toml" >"$DIR/basic.next"
   mv -f "$DIR/basic.next" "$DIR/c/basic.toml"
-  wait_for 10 grep -q 'takes a restart to apply' "$DIR/pingap.log"
-  expect_match "a label that is changed is reported as waiting for a restart" \
-    'takes a restart to apply.*env:prod' \
-    "$(plain <"$DIR/pingap.log" | grep 'takes a restart to apply')"
+  wait_for 15 grep -q '"title":"edge-live: diff_config"' "$DIR/hook.log"
+  out=$(grep '"title":"edge-live: diff_config"' "$DIR/hook.log" 2>/dev/null | head -1)
+  expect_match "hot-reloaded identity updates webhook title" '"title":"edge-live: diff_config"' "$out"
+  expect_match "hot-reloaded identity updates webhook env=prod tag" '"tags":\[[^]]*"env=prod"' "$out"
+  status "http://127.0.0.1:$proxy/who-after" >/dev/null
+  wait_for 10 grep -q 'edge-live sh-e2e - /who-after' "$DIR/pingap.log"
+  expect_match "access log reflects hot-reloaded basic.name and labels" \
+    'edge-live sh-e2e - /who-after' "$(plain <"$DIR/pingap.log" | grep '/who-after')"
+  expect "basic.name and basic.labels hot-reload without restart warning" 0 \
+    "$(plain <"$DIR/pingap.log" | grep -c 'takes a restart to apply')"
   unset E2E_CLUSTER
 }
 
@@ -3229,6 +3339,10 @@ path = "/outlier"
 upstream = "refresh_up"
 path = "/refresh"
 
+[locations.metrics_route]
+upstream = "origin_up"
+path = "/metrics"
+
 [locations.tls_root]
 upstream = "origin_up"
 path = "/"
@@ -3244,7 +3358,7 @@ EOT
     cat >"$DIR/c/servers.toml" <<EOT
 [servers.main]
 addr = "127.0.0.1:$http_proxy"
-locations = ["items_any", "items_read", "items_canary", "bypass_loc", "slice_loc", "llm_loc", "slow_loc", "refresh_loc"]
+locations = ["items_any", "items_read", "items_canary", "bypass_loc", "slice_loc", "llm_loc", "slow_loc", "refresh_loc", "metrics_route"]
 access_log = "{\"path\":\"{path}\",\"llm_prompt\":{:llm_prompt_tokens},\"llm_completion\":{:llm_completion_tokens},\"llm_total\":{:llm_total_tokens}}"
 
 [servers.tls_srv]
@@ -3259,7 +3373,7 @@ EOT
     cat >"$DIR/c/servers.toml" <<EOT
 [servers.main]
 addr = "127.0.0.1:$http_proxy"
-locations = ["items_any", "items_read", "items_canary", "bypass_loc", "slice_loc", "llm_loc", "slow_loc", "refresh_loc"]
+locations = ["items_any", "items_read", "items_canary", "bypass_loc", "slice_loc", "llm_loc", "slow_loc", "refresh_loc", "metrics_route"]
 access_log = "{\"path\":\"{path}\",\"llm_prompt\":{:llm_prompt_tokens},\"llm_completion\":{:llm_completion_tokens},\"llm_total\":{:llm_total_tokens}}"
 
 [servers.tls_srv]
@@ -3556,6 +3670,70 @@ PY
     expect_match "hot-reloaded otlp_exporter exports /v1/traces spans" '^POST /v1/traces len=[1-9]' \
       "$(head -1 "$DIR/otlp.log" 2>/dev/null)"
     expect "otlp_exporter hot-reload triggers no restart warning" 0 \
+      "$(plain <"$DIR/pingap.log" | grep -c 'takes a restart to apply')"
+
+    # Live pull-mode server.prometheus_metrics hot-reload: enable -> retarget -> disable.
+    v17_runtime_reloads() {
+      plain <"$DIR/pingap.log" | grep -c 'reload server runtime success'
+    }
+    v17_reloads_exceeded() {
+      [ "$(v17_runtime_reloads)" -gt "$1" ]
+    }
+    v17_set_prom() {
+      python3 - "$DIR/c/servers.toml" "$DIR/srv.next" "$1" <<'PY'
+import sys
+
+src_path, dst_path, val = sys.argv[1], sys.argv[2], sys.argv[3]
+lines = open(src_path).read().splitlines()
+out = []
+in_main = False
+inserted = False
+for line in lines:
+    if line.strip().startswith("["):
+        if in_main and val and not inserted:
+            out.append(f'prometheus_metrics = "{val}"')
+            inserted = True
+        in_main = line.strip() == "[servers.main]"
+    if in_main and line.strip().startswith("prometheus_metrics"):
+        continue
+    out.append(line)
+    if in_main and line.strip() == "[servers.main]" and val and not inserted:
+        out.append(f'prometheus_metrics = "{val}"')
+        inserted = True
+with open(dst_path, "w") as f:
+    f.write("\n".join(out) + "\n")
+PY
+      mv -f "$DIR/srv.next" "$DIR/c/servers.toml"
+    }
+
+    local v17_prev_reloads metrics_body
+    v17_prev_reloads=$(v17_runtime_reloads)
+    v17_set_prom "/metrics"
+    wait_for 10 v17_reloads_exceeded "$v17_prev_reloads"
+    status "http://127.0.0.1:$http_proxy/items" >/dev/null
+    metrics_body=$(body "http://127.0.0.1:$http_proxy/metrics")
+    expect "pull prometheus_metrics /metrics returns 200" 200 \
+      "$(status "http://127.0.0.1:$http_proxy/metrics")"
+    expect_match "pull prometheus_metrics /metrics serves pingap_http_requests_total" \
+      'pingap_http_requests_total' "$metrics_body"
+
+    v17_prev_reloads=$(v17_runtime_reloads)
+    v17_set_prom "/_prom"
+    wait_for 10 v17_reloads_exceeded "$v17_prev_reloads"
+    expect "retargeted prometheus_metrics /_prom returns 200" 200 \
+      "$(status "http://127.0.0.1:$http_proxy/_prom")"
+    expect_match "retargeted prometheus_metrics /_prom serves pingap_http_requests_total" \
+      'pingap_http_requests_total' "$(body "http://127.0.0.1:$http_proxy/_prom")"
+    expect "old /metrics path routes normally after retarget to /_prom" \
+      "200 GET:/metrics:" \
+      "$(status "http://127.0.0.1:$http_proxy/metrics") $(body "http://127.0.0.1:$http_proxy/metrics")"
+
+    v17_prev_reloads=$(v17_runtime_reloads)
+    v17_set_prom ""
+    wait_for 10 v17_reloads_exceeded "$v17_prev_reloads"
+    expect "disabled prometheus_metrics stops serving /_prom" 404 \
+      "$(status "http://127.0.0.1:$http_proxy/_prom")"
+    expect "prometheus_metrics hot-reload triggers no restart warning" 0 \
       "$(plain <"$DIR/pingap.log" | grep -c 'takes a restart to apply')"
   else
     mkdir -p "$DIR/otel_warn" && cp "$DIR"/c/*.toml "$DIR/otel_warn/"
