@@ -17,7 +17,7 @@
 use super::{AccessLogFilter, Error, check_access_log_target};
 use bytes::{BufMut, BytesMut};
 use pingap_core::{
-    HOST_NAME_TAG, ProxyProtocolTlvs, TlsClientCert, format_duration,
+    HOST_NAME_TAG, Identity, ProxyProtocolTlvs, TlsClientCert, format_duration,
     get_hostname, get_identity,
 };
 use std::cell::Cell;
@@ -58,6 +58,8 @@ pub struct StreamLogContext<'a> {
 #[derive(Debug, Clone, PartialEq)]
 enum StreamTagCategory {
     Fill,
+    IdentityName,
+    IdentityLabel,
     Stream,
     ClientAddr,
     ClientIp,
@@ -184,11 +186,13 @@ fn format_extra_tag(key: &str) -> Option<StreamTag> {
     if key.as_bytes() == HOST_NAME_TAG {
         Some(StreamTag::fill(get_hostname()))
     } else if value == "name" {
-        Some(StreamTag::fill(&get_identity().name))
+        Some(StreamTag::simple(StreamTagCategory::IdentityName))
     } else if let Some(label) = value.strip_prefix("label:") {
-        Some(StreamTag::fill(
-            get_identity().label(label).unwrap_or_default(),
-        ))
+        Some(StreamTag {
+            category: StreamTagCategory::IdentityLabel,
+            data: Some(label.to_string()),
+            json: JsonSlot::Literal,
+        })
     } else {
         Some(StreamTag::fill(&std::env::var(value).unwrap_or_default()))
     }
@@ -614,9 +618,21 @@ fn put_tag(
     tag: &StreamTag,
     ctx: &StreamLogContext<'_>,
     now_ms: Option<i64>,
+    identity: &Identity,
 ) -> bool {
     match &tag.category {
         StreamTagCategory::Fill => put_opt_str(buf, tag.data.as_deref()),
+        StreamTagCategory::IdentityName => {
+            put_value(buf, identity.name.as_bytes())
+        },
+        StreamTagCategory::IdentityLabel => {
+            let value = tag
+                .data
+                .as_deref()
+                .and_then(|key| identity.label(key))
+                .unwrap_or_default();
+            put_value(buf, value.as_bytes())
+        },
         StreamTagCategory::Stream => put_value(buf, ctx.stream.as_bytes()),
         StreamTagCategory::ClientAddr => {
             put_value(buf, ctx.client_addr.as_bytes())
@@ -683,10 +699,11 @@ fn put_json_tag(
     tag: &StreamTag,
     ctx: &StreamLogContext<'_>,
     now_ms: Option<i64>,
+    identity: &Identity,
 ) {
     let start = buf.len();
     if tag.json != JsonSlot::Value {
-        if put_tag(buf, tag, ctx, now_ms) {
+        if put_tag(buf, tag, ctx, now_ms, identity) {
             escape_json(buf, start);
         }
         return;
@@ -694,7 +711,7 @@ fn put_json_tag(
     match json_kind(&tag.category) {
         JsonKind::String => {
             buf.put_u8(b'"');
-            if put_tag(buf, tag, ctx, now_ms) {
+            if put_tag(buf, tag, ctx, now_ms, identity) {
                 escape_json(buf, start + 1);
                 buf.put_u8(b'"');
             } else {
@@ -703,7 +720,7 @@ fn put_json_tag(
             }
         },
         kind => {
-            let valid = put_tag(buf, tag, ctx, now_ms)
+            let valid = put_tag(buf, tag, ctx, now_ms, identity)
                 && match kind {
                     JsonKind::Bool => {
                         matches!(&buf[start..], b"true" | b"false")
@@ -756,8 +773,7 @@ fn push_json_opt_str_field(buf: &mut BytesMut, key: &str, value: Option<&str>) {
     }
 }
 
-fn push_json_identity(buf: &mut BytesMut) {
-    let identity = get_identity();
+fn push_json_identity(buf: &mut BytesMut, identity: &Identity) {
     if !identity.name.is_empty() {
         push_json_kv_str(buf, "name", &identity.name);
     }
@@ -775,7 +791,11 @@ fn push_json_identity(buf: &mut BytesMut) {
     }
 }
 
-fn format_json_preset(ctx: &StreamLogContext<'_>, now_ms: i64) -> BytesMut {
+fn format_json_preset(
+    ctx: &StreamLogContext<'_>,
+    now_ms: i64,
+    identity: &Identity,
+) -> BytesMut {
     let mut buf = BytesMut::with_capacity(384);
     buf.put_slice(b"{\"when\":\"");
     STREAM_LOCAL_RFC3339_CACHE
@@ -831,7 +851,7 @@ fn format_json_preset(ctx: &StreamLogContext<'_>, now_ms: i64) -> BytesMut {
             pp.aws_vpce_id.as_deref(),
         );
     }
-    push_json_identity(&mut buf);
+    push_json_identity(&mut buf, identity);
     buf.put_u8(b'}');
     buf
 }
@@ -907,11 +927,21 @@ impl StreamLogParser {
 
     /// Formats a stream connection log line without a trailing newline.
     pub fn format(&self, ctx: &StreamLogContext<'_>) -> BytesMut {
+        let identity = get_identity();
+        self.format_with_identity(ctx, &identity)
+    }
+
+    pub(crate) fn format_with_identity(
+        &self,
+        ctx: &StreamLogContext<'_>,
+        identity: &Identity,
+    ) -> BytesMut {
         let now_ms = self.needs_timestamp.then(current_now_ms);
         if self.preset_json {
             return format_json_preset(
                 ctx,
                 now_ms.unwrap_or_else(current_now_ms),
+                identity,
             );
         }
         let mut buf = BytesMut::with_capacity(self.capacity);
@@ -921,14 +951,17 @@ impl StreamLogParser {
                     buf.put_slice(data.as_bytes());
                 }
             } else if self.json {
-                put_json_tag(&mut buf, tag, ctx, now_ms);
+                put_json_tag(&mut buf, tag, ctx, now_ms, identity);
             } else {
                 let start = buf.len();
-                if put_tag(&mut buf, tag, ctx, now_ms) {
+                if put_tag(&mut buf, tag, ctx, now_ms, identity) {
                     if is_outside_text(&tag.category) {
                         escape_text(&mut buf, start);
                     }
-                } else {
+                } else if !matches!(
+                    tag.category,
+                    StreamTagCategory::IdentityLabel
+                ) {
                     buf.put_slice(EMPTY_FIELD);
                 }
             }
@@ -1428,5 +1461,74 @@ mod tests {
             "2024-01-02T03:04:06.001Z",
             std::str::from_utf8(&r3).unwrap()
         );
+    }
+
+    #[test]
+    fn test_stream_log_dynamic_identity_formatting() {
+        let ctx = StreamLogContext {
+            stream: "tcp_edge",
+            client_addr: "127.0.0.1:4000",
+            client_ip: "127.0.0.1",
+            upstream: "echo",
+            result: "ok",
+            ..Default::default()
+        };
+        let text_parser = StreamLogParser::from(
+            "{$name} {$label:cluster} {$label:region}- {stream}",
+        );
+        let custom_json_parser = StreamLogParser::from(
+            r#"{"name":{$name},"cluster":"{$label:cluster}","region":{$label:region}}"#,
+        );
+        let preset_json_parser = StreamLogParser::from("json");
+
+        let id_a = Identity::new(
+            Some("edge-a"),
+            vec![("cluster".to_string(), "sh-1".to_string())],
+        );
+        assert_eq!(
+            "edge-a sh-1 - tcp_edge",
+            String::from_utf8(
+                text_parser.format_with_identity(&ctx, &id_a).to_vec()
+            )
+            .unwrap()
+        );
+        let custom_a: serde_json::Value = serde_json::from_slice(
+            &custom_json_parser.format_with_identity(&ctx, &id_a),
+        )
+        .unwrap();
+        assert_eq!("edge-a", custom_a["name"]);
+        assert_eq!("sh-1", custom_a["cluster"]);
+        assert_eq!(serde_json::Value::Null, custom_a["region"]);
+        let preset_a: serde_json::Value = serde_json::from_slice(
+            &preset_json_parser.format_with_identity(&ctx, &id_a),
+        )
+        .unwrap();
+        assert_eq!("edge-a", preset_a["name"]);
+        assert_eq!("sh-1", preset_a["labels"]["cluster"]);
+
+        let id_b = Identity::new(
+            Some("edge-b"),
+            vec![("region".to_string(), "bj".to_string())],
+        );
+        assert_eq!(
+            "edge-b  bj- tcp_edge",
+            String::from_utf8(
+                text_parser.format_with_identity(&ctx, &id_b).to_vec()
+            )
+            .unwrap()
+        );
+        let custom_b: serde_json::Value = serde_json::from_slice(
+            &custom_json_parser.format_with_identity(&ctx, &id_b),
+        )
+        .unwrap();
+        assert_eq!("edge-b", custom_b["name"]);
+        assert_eq!("", custom_b["cluster"]);
+        assert_eq!("bj", custom_b["region"]);
+        let preset_b: serde_json::Value = serde_json::from_slice(
+            &preset_json_parser.format_with_identity(&ctx, &id_b),
+        )
+        .unwrap();
+        assert_eq!("edge-b", preset_b["name"]);
+        assert_eq!("bj", preset_b["labels"]["region"]);
     }
 }

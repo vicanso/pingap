@@ -484,6 +484,8 @@ fn copy_hot_reload_basic(
     target.webhook_secret.clone_from(&source.webhook_secret);
     target.webhook_template.clone_from(&source.webhook_template);
     target.webhook_retries = source.webhook_retries;
+    target.name.clone_from(&source.name);
+    target.labels.clone_from(&source.labels);
     target.log_level.clone_from(&source.log_level);
     target.trusted_proxies.clone_from(&source.trusted_proxies);
     target.shutdown_drain_delay = source.shutdown_drain_delay;
@@ -536,6 +538,27 @@ fn sync_cold_start_upgrade_sock(
         );
         target.upgrade_sock.clone_from(&source.upgrade_sock);
     }
+}
+
+fn reload_basic_identity(
+    target: &mut pingap_config::BasicConf,
+    source: &pingap_config::BasicConf,
+) -> Result<bool, String> {
+    if target.name == source.name && target.labels == source.labels {
+        return Ok(false);
+    }
+    let labels = pingap_core::parse_labels(
+        source.labels.as_deref().unwrap_or_default(),
+    )?;
+    let identity = pingap_core::Identity::new(source.name.as_deref(), labels);
+    #[cfg(feature = "tracing")]
+    pingap_otel::reload_resource_attributes(
+        crate::app::trace_attributes_from_identity(&identity),
+    )?;
+    pingap_core::set_identity(identity);
+    target.name.clone_from(&source.name);
+    target.labels.clone_from(&source.labels);
+    Ok(true)
 }
 
 /// Pure, side-effect-free preview of which changes between `current` and
@@ -1264,6 +1287,21 @@ async fn apply_config_without_restart(
         let mut should_reload_upstream = false;
         let mut should_reload_location = false;
         let mut should_reload_plugin = false;
+
+        // Identity goes first so webhook and reload notifications emitted
+        // during this reload already carry the updated name and labels.
+        match reload_basic_identity(
+            &mut hot_reload_config.basic,
+            &new_config.basic,
+        ) {
+            Ok(true) => info!(target: LOG_TARGET, "reload identity success"),
+            Ok(false) => {},
+            Err(error) => {
+                reload_fail_messages
+                    .push(format!("identity reload fail: {error}"));
+                error!(target: LOG_TARGET, error, "reload identity fail");
+            },
+        }
 
         // The webhook goes first, so the notifications for everything else
         // this change reloads already go out with the new settings.
@@ -2848,6 +2886,9 @@ locations = ["api"]
             pingap_core::set_trusted_proxies(&None);
             crate::process::set_shutdown_drain_delay(None);
             crate::process::set_restart_ready_timeout(None);
+            pingap_core::set_identity(pingap_core::Identity::default());
+            #[cfg(feature = "tracing")]
+            pingap_otel::set_resource_attributes(Vec::new());
             try_update_certificates_except(&HashMap::new(), |_| false);
         }
     }
@@ -6200,5 +6241,98 @@ locations = ["api"]
         .unwrap();
         assert_eq!(true, restart_requested);
         assert_eq!(None, manager.get_current_config().servers["web"].ja4);
+    }
+
+    #[tokio::test]
+    async fn test_apply_config_hot_reloads_basic_identity() {
+        let _lock = APPLY_CONFIG_TEST_LOCK.lock().await;
+        let _shutdown_lock =
+            crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
+        let _cert_lock = crate::certificates::CERTIFICATE_PROVIDER_TEST_LOCK
+            .lock()
+            .await;
+        let _reset = GlobalTestReset;
+        pingap_core::set_identity(pingap_core::Identity::default());
+
+        let base = test_pingap_config(
+            r#"
+[upstreams.api]
+addrs = ["127.0.0.1:9000"]
+
+[locations.api]
+upstream = "api"
+path = "/"
+
+[servers.web]
+addr = "127.0.0.1:18488"
+locations = ["api"]
+"#,
+        );
+        let manager = std::sync::Arc::new(
+            pingap_config::new_memory_config_manager("", None),
+        );
+        manager.set_current_config(base.clone());
+
+        let mut named = base.clone();
+        named.basic.name = Some("edge-sh".to_string());
+        named.basic.labels =
+            Some(vec!["cluster:sh-prod".to_string(), "env:prod".to_string()]);
+        assert_eq!(
+            Vec::<String>::new(),
+            super::preview_left_for_restart(&base, &named)
+        );
+
+        let restart_requested =
+            super::apply_config_without_restart(manager.clone(), &named, false)
+                .await
+                .unwrap();
+        assert_eq!(false, restart_requested);
+        let current_id = pingap_core::get_identity();
+        assert_eq!("edge-sh", current_id.name);
+        assert_eq!(Some("sh-prod"), current_id.label("cluster"));
+        assert_eq!(Some("prod"), current_id.label("env"));
+        #[cfg(feature = "tracing")]
+        assert_eq!(
+            vec![
+                ("cluster".to_string(), "sh-prod".to_string()),
+                ("env".to_string(), "prod".to_string()),
+                ("service.namespace".to_string(), "edge-sh".to_string()),
+                (
+                    "service.version".to_string(),
+                    env!("CARGO_PKG_VERSION").to_string(),
+                ),
+            ],
+            pingap_otel::current_resource_attributes()
+        );
+        assert_eq!(
+            Some("edge-sh".to_string()),
+            manager.get_current_config().basic.name
+        );
+        assert_eq!(
+            Vec::<String>::new(),
+            super::left_for_restart(
+                manager.get_current_config().as_ref(),
+                &named
+            )
+        );
+
+        // Clearing `basic.name` and `basic.labels` restores the default identity.
+        let restart_requested =
+            super::apply_config_without_restart(manager.clone(), &base, true)
+                .await
+                .unwrap();
+        assert_eq!(false, restart_requested);
+        let restored_id = pingap_core::get_identity();
+        assert_eq!("pingap", restored_id.name);
+        assert_eq!(true, restored_id.labels.is_empty());
+        #[cfg(feature = "tracing")]
+        assert_eq!(
+            vec![(
+                "service.version".to_string(),
+                env!("CARGO_PKG_VERSION").to_string(),
+            )],
+            pingap_otel::current_resource_attributes()
+        );
+        assert_eq!(None, manager.get_current_config().basic.name);
     }
 }

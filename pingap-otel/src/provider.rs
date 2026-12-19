@@ -135,6 +135,18 @@ pub(crate) fn provider_endpoint(name: &str) -> Option<String> {
         .and_then(|provider| provider.endpoint().map(str::to_string))
 }
 
+pub(crate) fn active_endpoints() -> Vec<(String, String)> {
+    TRACER_PROVIDER_MAP
+        .load()
+        .iter()
+        .filter_map(|(name, entry)| {
+            entry
+                .endpoint()
+                .map(|endpoint| (name.clone(), endpoint.to_string()))
+        })
+        .collect()
+}
+
 pub(crate) fn remove_provider(name: &str) -> Option<InstanceTracerProvider> {
     let _guard = PROVIDER_WRITE_LOCK
         .lock()

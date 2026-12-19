@@ -106,6 +106,22 @@ fn build_log_compress_params(
     Some(params)
 }
 
+#[cfg(feature = "tracing")]
+pub(crate) fn trace_attributes_from_identity(
+    identity: &pingap_core::Identity,
+) -> Vec<(String, String)> {
+    let mut attributes = identity.labels.clone();
+    if identity.is_named() {
+        attributes
+            .push(("service.namespace".to_string(), identity.name.clone()));
+    }
+    attributes.push((
+        "service.version".to_string(),
+        env!("CARGO_PKG_VERSION").to_string(),
+    ));
+    attributes
+}
+
 static TEMPLATE_CONFIG: &str = r###"
 [basic]
 log_level = "INFO"
@@ -1536,19 +1552,8 @@ fn run_with_parsed_args(args: Args) -> Result<(), Box<dyn Error>> {
     // What every span is from besides its service: the labels of the
     // deployment, its name where it has one of its own, and the version.
     #[cfg(feature = "tracing")]
-    let trace_attributes = {
-        let identity = pingap_core::get_identity();
-        let mut attributes = identity.labels.clone();
-        if identity.is_named() {
-            attributes
-                .push(("service.namespace".to_string(), identity.name.clone()));
-        }
-        attributes.push((
-            "service.version".to_string(),
-            env!("CARGO_PKG_VERSION").to_string(),
-        ));
-        attributes
-    };
+    let trace_attributes =
+        trace_attributes_from_identity(&pingap_core::get_identity());
     #[cfg(feature = "tracing")]
     {
         pingap_otel::set_resource_attributes(trace_attributes);

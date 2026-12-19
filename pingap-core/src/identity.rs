@@ -21,7 +21,8 @@
 //! are what tells: they go into notifications, into the access log where
 //! its format asks for them, and into the traces.
 
-use std::sync::{LazyLock, OnceLock};
+use arc_swap::ArcSwap;
+use std::sync::{Arc, LazyLock};
 
 /// What a deployment is called when its configuration does not say.
 pub const DEFAULT_IDENTITY_NAME: &str = "pingap";
@@ -91,19 +92,21 @@ pub fn parse_identity_name(name: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
-static IDENTITY: OnceLock<Identity> = OnceLock::new();
-static DEFAULT_IDENTITY: LazyLock<Identity> = LazyLock::new(Identity::default);
+static IDENTITY: LazyLock<ArcSwap<Identity>> =
+    LazyLock::new(|| ArcSwap::from_pointee(Identity::default()));
 
-/// Notes who this process is. Once, when it starts: what is told with it
-/// is put together from then on, and a second call changes nothing.
+/// Sets who this process is (`basic.name` and `basic.labels`).
+///
+/// Replaces any previous identity atomically so readers calling
+/// [`get_identity`] observe the update without restarting.
 pub fn set_identity(identity: Identity) {
-    IDENTITY.get_or_init(|| identity);
+    IDENTITY.store(Arc::new(identity));
 }
 
-/// Who this process is: what [`set_identity`] was given, `pingap` without
+/// Who this process is: what [`set_identity`] was given, or `pingap` without
 /// labels before that.
-pub fn get_identity() -> &'static Identity {
-    IDENTITY.get().unwrap_or(&DEFAULT_IDENTITY)
+pub fn get_identity() -> Arc<Identity> {
+    IDENTITY.load_full()
 }
 
 /// The labels of a deployment, as the configuration has them
@@ -197,6 +200,23 @@ mod tests {
         assert_eq!(true, parse_identity_name(Some(&"n".repeat(65))).is_err());
         // Before anything is noted: the default.
         assert_eq!("pingap", get_identity().name);
+
+        set_identity(identity.clone());
+        assert_eq!("edge-sh", get_identity().name);
+        assert_eq!(Some("sh-prod"), get_identity().label("cluster"));
+
+        let swapped = Identity::new(
+            Some("edge-bj"),
+            vec![("cluster".to_string(), "bj-prod".to_string())],
+        );
+        set_identity(swapped);
+        assert_eq!("edge-bj", get_identity().name);
+        assert_eq!(Some("bj-prod"), get_identity().label("cluster"));
+        assert_eq!(None, get_identity().label("env"));
+
+        set_identity(Identity::default());
+        assert_eq!("pingap", get_identity().name);
+        assert_eq!(true, get_identity().labels.is_empty());
     }
 
     #[test]

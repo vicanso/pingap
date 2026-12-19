@@ -14,7 +14,7 @@
 
 use bytes::{BufMut, BytesMut};
 use pingap_core::{
-    Ctx, CtxLogField, HOST_NAME_TAG, format_duration, get_hostname,
+    Ctx, CtxLogField, HOST_NAME_TAG, Identity, format_duration, get_hostname,
     get_identity,
 };
 use pingap_util::format_byte_size;
@@ -28,14 +28,16 @@ use time::{OffsetDateTime, UtcOffset};
 // Enum representing different types of log tags that can be used in the logging format
 #[derive(Debug, Clone, PartialEq)]
 pub enum TagCategory {
-    Fill,     // Static text
-    Host,     // Server hostname
-    Method,   // HTTP method (GET, POST, etc.)
-    Path,     // Request path
-    Proto,    // Protocol version
-    Query,    // Query parameters
-    Remote,   // Remote address
-    ClientIp, // Client IP address
+    Fill,          // Static text
+    IdentityName,  // Deployment name (`basic.name`)
+    IdentityLabel, // Deployment label (`basic.labels`)
+    Host,          // Server hostname
+    Method,        // HTTP method (GET, POST, etc.)
+    Path,          // Request path
+    Proto,         // Protocol version
+    Query,         // Query parameters
+    Remote,        // Remote address
+    ClientIp,      // Client IP address
     Scheme,
     Uri,
     Referrer,
@@ -134,11 +136,14 @@ fn format_extra_tag(key: &str) -> Option<Tag> {
                 Some(Tag::fill(get_hostname()))
             } else if value == "name" {
                 // What the deployment is called (`basic.name`).
-                Some(Tag::fill(&get_identity().name))
+                Some(Tag::simple(TagCategory::IdentityName))
             } else if let Some(label) = value.strip_prefix("label:") {
                 // One of its labels (`basic.labels`), nothing where it
                 // has no such label.
-                Some(Tag::fill(get_identity().label(label).unwrap_or_default()))
+                Some(Tag::new(
+                    TagCategory::IdentityLabel,
+                    Some(label.to_string()),
+                ))
             } else {
                 Some(Tag::fill(&std::env::var(value).unwrap_or_default()))
             }
@@ -289,8 +294,9 @@ impl From<&str> for Parser {
         let json = is_json_format(value);
         let mut tags = parse_tags(value);
         if json {
-            // `{$name}` placeholders were resolved to text while parsing,
-            // so they are escaped here, once, rather than on every line.
+            // Static placeholders (`{$hostname}`, `{$VAR}`) were resolved to
+            // Fill while parsing, so they are escaped here once. Identity
+            // tags are formatted dynamically from `get_identity()`.
             for tag in tags.iter_mut().filter(|tag| {
                 tag.category == TagCategory::Fill
                     && tag.json != JsonSlot::Literal
@@ -710,6 +716,7 @@ struct LineSource<'a> {
     session: &'a Session,
     req_header: &'a RequestHeader,
     ctx: &'a Ctx,
+    identity: &'a Identity,
     now_ms: Option<i64>,
     latency: Option<Duration>,
 }
@@ -728,6 +735,17 @@ impl LineSource<'_> {
                 buf,
                 tag.data.as_deref().unwrap_or_default().as_bytes(),
             ),
+            TagCategory::IdentityName => {
+                put_value(buf, self.identity.name.as_bytes())
+            },
+            TagCategory::IdentityLabel => {
+                let value = tag
+                    .data
+                    .as_deref()
+                    .and_then(|key| self.identity.label(key))
+                    .unwrap_or_default();
+                put_value(buf, value.as_bytes())
+            },
             TagCategory::Host => {
                 let host = pingap_core::get_host(req_header);
                 put_value(buf, host.unwrap_or_default().as_bytes())
@@ -930,6 +948,16 @@ impl Parser {
     /// control character in a value from the request is escaped; in a JSON
     /// format values are escaped and a missing one is empty or `null`.
     pub fn format(&self, session: &Session, ctx: &Ctx) -> BytesMut {
+        let identity = get_identity();
+        self.format_with_identity(session, ctx, &identity)
+    }
+
+    pub(crate) fn format_with_identity(
+        &self,
+        session: &Session,
+        ctx: &Ctx,
+        identity: &Identity,
+    ) -> BytesMut {
         let mut buf = BytesMut::with_capacity(self.capacity);
         // Only read each clock when a tag actually needs it.
         let now_ms = self.needs_timestamp.then(|| {
@@ -943,6 +971,7 @@ impl Parser {
             session,
             req_header: session.req_header(),
             ctx,
+            identity,
             now_ms,
             latency,
         };
@@ -959,7 +988,10 @@ impl Parser {
                     if is_outside_text(&tag.category) {
                         escape_text(&mut buf, start);
                     }
-                } else if !matches!(tag.category, TagCategory::Context(_)) {
+                } else if !matches!(
+                    tag.category,
+                    TagCategory::Context(_) | TagCategory::IdentityLabel
+                ) {
                     buf.put_slice(EMPTY_FIELD);
                 }
             }
@@ -1074,20 +1106,20 @@ mod tests {
         assert_eq!(false, env.data.unwrap().is_empty());
 
         // Which deployment a line is from: its name and its labels. This
-        // is the one test of the crate that says who the process is.
+        // is the one test of the crate that sets process-global identity.
         pingap_core::set_identity(pingap_core::Identity::new(
             Some("edge-sh"),
             vec![("cluster".to_string(), "sh-prod".to_string())],
         ));
-        let filled = |key: &str| {
-            let tag = format_extra_tag(key).unwrap();
-            assert_eq!(TagCategory::Fill, tag.category);
-            tag.data.unwrap()
-        };
-        assert_eq!("edge-sh", filled("{$name}"));
-        assert_eq!("sh-prod", filled("{$label:cluster}"));
-        // A label the deployment has none of prints nothing.
-        assert_eq!("", filled("{$label:region}"));
+        let name_tag = format_extra_tag("{$name}").unwrap();
+        assert_eq!(TagCategory::IdentityName, name_tag.category);
+        assert_eq!(None, name_tag.data);
+        let cluster_tag = format_extra_tag("{$label:cluster}").unwrap();
+        assert_eq!(TagCategory::IdentityLabel, cluster_tag.category);
+        assert_eq!(Some("cluster".to_string()), cluster_tag.data);
+        let region_tag = format_extra_tag("{$label:region}").unwrap();
+        assert_eq!(TagCategory::IdentityLabel, region_tag.category);
+        assert_eq!(Some("region".to_string()), region_tag.data);
     }
     #[test]
     fn test_parse_format() {
@@ -1627,5 +1659,62 @@ mod tests {
         let rendered =
             String::from_utf8(text.format(&session, &ctx).to_vec()).unwrap();
         assert_eq!("- - - - - ", rendered);
+    }
+
+    #[tokio::test]
+    async fn test_identity_tags_dynamic_formatting() {
+        let input = b"GET /health HTTP/1.1\r\nHost: api.example.com\r\n\r\n";
+        let mock_io = Builder::new().read(input).build();
+        let mut session = Session::new_h1(Box::new(mock_io));
+        session.read_request().await.unwrap();
+        let ctx = Ctx::default();
+
+        let text_parser =
+            Parser::from("{$name} {$label:cluster} {$label:region}- {method}");
+        let json_parser = Parser::from(
+            r#"{"name":{$name},"cluster":"{$label:cluster}","region":{$label:region}}"#,
+        );
+
+        let id_a = pingap_core::Identity::new(
+            Some("edge-a"),
+            vec![("cluster".to_string(), "sh-1".to_string())],
+        );
+        assert_eq!(
+            "edge-a sh-1 - GET",
+            String::from_utf8(
+                text_parser
+                    .format_with_identity(&session, &ctx, &id_a)
+                    .to_vec()
+            )
+            .unwrap()
+        );
+        let val_a: serde_json::Value = serde_json::from_slice(
+            &json_parser.format_with_identity(&session, &ctx, &id_a),
+        )
+        .unwrap();
+        assert_eq!("edge-a", val_a["name"]);
+        assert_eq!("sh-1", val_a["cluster"]);
+        assert_eq!(serde_json::Value::Null, val_a["region"]);
+
+        let id_b = pingap_core::Identity::new(
+            Some("edge-\"b"),
+            vec![("region".to_string(), "bj".to_string())],
+        );
+        assert_eq!(
+            "edge-\"b  bj- GET",
+            String::from_utf8(
+                text_parser
+                    .format_with_identity(&session, &ctx, &id_b)
+                    .to_vec()
+            )
+            .unwrap()
+        );
+        let val_b: serde_json::Value = serde_json::from_slice(
+            &json_parser.format_with_identity(&session, &ctx, &id_b),
+        )
+        .unwrap();
+        assert_eq!("edge-\"b", val_b["name"]);
+        assert_eq!("", val_b["cluster"]);
+        assert_eq!("bj", val_b["region"]);
     }
 }

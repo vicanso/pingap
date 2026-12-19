@@ -61,7 +61,8 @@ pub fn set_resource_attributes(attributes: Vec<(String, String)>) {
     *guard = attributes;
 }
 
-fn current_resource_attributes() -> Vec<(String, String)> {
+/// Returns the currently configured process-wide deployment resource attributes.
+pub fn current_resource_attributes() -> Vec<(String, String)> {
     RESOURCE_ATTRIBUTES
         .read()
         .unwrap_or_else(|e| e.into_inner())
@@ -811,6 +812,40 @@ pub fn remove_server_tracer(name: &str) -> bool {
     info!(target: LOG_TARGET, name, "opentelemetry exporter removed");
     spawn_provider_shutdown(name.to_string(), prev);
     true
+}
+
+/// Updates the process-wide deployment resource attributes and rebuilds every
+/// active server tracer provider so subsequent spans carry the new identity.
+///
+/// Returns `Ok(vec![])` when `attributes` matches the current resource
+/// attributes; otherwise returns the sorted names of the reloaded servers.
+pub fn reload_resource_attributes(
+    attributes: Vec<(String, String)>,
+) -> Result<Vec<String>, String> {
+    if attributes == current_resource_attributes() {
+        return Ok(Vec::new());
+    }
+    let mut active = provider::active_endpoints();
+    active.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut built = Vec::with_capacity(active.len());
+    for (name, endpoint) in active {
+        let service =
+            TracerService::new(&name, &endpoint).with_attributes(&attributes);
+        let (tracer_provider, propagator) = service.build_sdk_provider()?;
+        built.push((service, tracer_provider, propagator));
+    }
+    set_resource_attributes(attributes);
+    let mut reloaded = Vec::with_capacity(built.len());
+    for (service, tracer_provider, propagator) in built {
+        let name = service.name.clone();
+        let (_, prev) =
+            service.activate_provider(tracer_provider, propagator, true);
+        if let Some(prev) = prev {
+            spawn_provider_shutdown(name.clone(), prev);
+        }
+        reloaded.push(name);
+    }
+    Ok(reloaded)
 }
 
 /// Synchronously removes and shuts down all currently registered tracer
@@ -1655,5 +1690,123 @@ mod tests {
         let head = reqs[0].to_ascii_lowercase();
         assert!(head.contains("post /v1/traces"), "{head}");
         assert!(head.contains("x-otel: secret"), "{head}");
+    }
+
+    #[tokio::test]
+    async fn test_reload_resource_attributes_rebuilds_active_providers() {
+        use opentelemetry::trace::{Span, Tracer};
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let _guard = OTEL_TEST_LOCK.lock().await;
+        const SRV: &str = "reload-resource-attrs-srv";
+
+        struct Cleanup(&'static str);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = remove_server_tracer(self.0);
+                set_resource_attributes(Vec::new());
+            }
+        }
+        let _cleanup = Cleanup(SRV);
+        let _ = remove_server_tracer(SRV);
+
+        set_resource_attributes(vec![(
+            "service.namespace".to_string(),
+            "edge-initial".to_string(),
+        )]);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let bodies: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+        let bodies_srv = bodies.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = stop.clone();
+        let handle = std::thread::spawn(move || {
+            listener.set_nonblocking(false).unwrap();
+            while !stop_srv.load(Ordering::Relaxed) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                if stop_srv.load(Ordering::Relaxed) {
+                    break;
+                }
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let _ =
+                    stream.set_read_timeout(Some(Duration::from_millis(500)));
+                loop {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if buf.windows(4).any(|w| w == b"\r\n\r\n")
+                                && n < chunk.len()
+                            {
+                                break;
+                            }
+                        },
+                    }
+                }
+                if !buf.is_empty() {
+                    bodies_srv.lock().unwrap().push(buf);
+                }
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+
+        let endpoint = format!(
+            "http://{addr}?protocol=http&scheduled_delay=20ms&timeout=1s"
+        );
+        assert_eq!(Ok(true), reload_server_tracer(SRV, Some(&endpoint)));
+        let before = provider::get_provider(SRV).expect("active provider");
+
+        // Same attributes -> no-op, provider instance stays identical.
+        let reloaded_noop = reload_resource_attributes(vec![(
+            "service.namespace".to_string(),
+            "edge-initial".to_string(),
+        )])
+        .unwrap();
+        assert!(reloaded_noop.is_empty());
+        let after_noop = provider::get_provider(SRV).expect("active provider");
+        assert!(before.same_provider(&after_noop));
+
+        // New attributes -> active provider rebuilt and swapped.
+        let new_attrs = vec![
+            ("cluster".to_string(), "bj-prod".to_string()),
+            ("service.namespace".to_string(), "edge-reloaded".to_string()),
+        ];
+        let reloaded = reload_resource_attributes(new_attrs.clone()).unwrap();
+        assert_eq!(vec![SRV.to_string()], reloaded);
+        assert_eq!(new_attrs, current_resource_attributes());
+        let after_reload =
+            provider::get_provider(SRV).expect("reloaded provider");
+        assert!(!before.same_provider(&after_reload));
+
+        // Export a span on the reloaded provider and verify new attributes
+        // appear in the exported OTLP payload.
+        let tracer = new_http_proxy_tracer(SRV).unwrap();
+        let mut span = tracer.start("GET /reloaded-id");
+        span.end();
+        tokio::task::spawn_blocking(shutdown_all_providers)
+            .await
+            .unwrap();
+        stop.store(true, Ordering::Relaxed);
+        let _ = std::net::TcpStream::connect(addr);
+        let _ = handle.join();
+
+        let captured = bodies.lock().unwrap();
+        assert!(
+            captured.iter().any(|payload| payload
+                .windows(b"edge-reloaded".len())
+                .any(|w| w == b"edge-reloaded")
+                && payload.windows(b"bj-prod".len()).any(|w| w == b"bj-prod")),
+            "expected reloaded identity attributes in OTLP payload, got {} requests",
+            captured.len()
+        );
     }
 }
