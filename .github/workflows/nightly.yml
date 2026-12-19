@@ -31,7 +31,7 @@ jobs:
       commit: ${{ steps.decide.outputs.commit }}
       prev_sha: ${{ steps.decide.outputs.prev_sha }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 1
@@ -93,16 +93,16 @@ jobs:
     if: success() && needs.check.outputs.should_build == 'true'
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.check.outputs.commit }}
           persist-credentials: false
       - name: setup node
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
       - name: build-web
         run: make build-web
       - name: Install toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.98.1
           targets: aarch64-apple-darwin, x86_64-apple-darwin
@@ -138,7 +138,7 @@ jobs:
              ./pingap-darwin-x86-full.tar.gz \
              assets/
       - name: Upload artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nightly-macos
           path: assets/*
@@ -150,12 +150,12 @@ jobs:
     if: success() && needs.check.outputs.should_build == 'true'
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.check.outputs.commit }}
           persist-credentials: false
       - name: setup node
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
       - name: build-web
         run: make build-web
       - name: release
@@ -204,7 +204,7 @@ jobs:
             echo "no deb produced, skipping"
           fi
       - name: Upload artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nightly-linux-musl-x86
           path: assets/*
@@ -216,12 +216,12 @@ jobs:
     if: success() && needs.check.outputs.should_build == 'true'
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.check.outputs.commit }}
           persist-credentials: false
       - name: setup node
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
       - name: build-web
         run: make build-web
       - name: release
@@ -267,7 +267,7 @@ jobs:
             echo "no deb produced, skipping"
           fi
       - name: Upload artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nightly-linux-musl-aarch64
           path: assets/*
@@ -285,12 +285,12 @@ jobs:
           - { tag: "x86", runs-on: "ubuntu-22.04" }
           - { tag: "aarch64", runs-on: "ubuntu-22.04-arm" }
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.check.outputs.commit }}
           persist-credentials: false
       - name: setup node
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
       - name: build-web
         run: make build-web
       - name: Install build dependencies
@@ -298,7 +298,7 @@ jobs:
           sudo apt update
           sudo apt install -y cmake libclang-dev wget gnupg ca-certificates lsb-release --no-install-recommends protobuf-compiler libprotobuf-dev
       - name: Install toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.98.1
       - name: Run cargo release
@@ -327,7 +327,7 @@ jobs:
              ./pingap-linux-gnu-${{ matrix.platform.tag }}-rustls-full.tar.gz \
              assets/
       - name: Upload artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nightly-linux-gnu-${{ matrix.platform.tag }}
           path: assets/*
@@ -341,13 +341,13 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.check.outputs.commit }}
           fetch-depth: 0
           persist-credentials: false
       - name: Download built assets
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: ./nightly-assets
           merge-multiple: true
