@@ -323,6 +323,42 @@ pub fn new_log_compress_service(
     Box::new(LogCompressTask { params })
 }
 
+struct DynamicLogCompressTask<F> {
+    provider: F,
+}
+
+#[async_trait]
+impl<F> BackgroundTask for DynamicLogCompressTask<F>
+where
+    F: Fn() -> Option<LogCompressParams> + Send + Sync + 'static,
+{
+    async fn execute(&self, count: u32) -> Result<bool, ServiceError> {
+        let Some(mut params) = (self.provider)() else {
+            return Ok(false);
+        };
+        let compression = params.compression.trim();
+        if compression.is_empty() || params.logs.is_empty() {
+            return Ok(false);
+        }
+        if compression.len() != params.compression.len() {
+            params.compression = compression.to_string();
+        }
+        do_compress(count, &params).await
+    }
+}
+
+/// Creates a dynamic log compression task that reads parameters from
+/// `provider` on each tick so `basic.log_compress_*` and newly added log
+/// files take effect across reloads without a process restart.
+pub fn new_dynamic_log_compress_service<F>(
+    provider: F,
+) -> Box<dyn BackgroundTask>
+where
+    F: Fn() -> Option<LogCompressParams> + Send + Sync + 'static,
+{
+    Box::new(DynamicLogCompressTask { provider })
+}
+
 /// Parameters for logger configuration
 #[derive(Default, Debug)]
 pub struct LoggerParams {
@@ -804,5 +840,83 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn test_dynamic_log_compress_service() {
+        let dir = tempfile::tempdir().unwrap();
+        let now_utc = time::OffsetDateTime::now_utc();
+        let local_hour = now_utc
+            .to_offset(
+                time::UtcOffset::local_offset_at(now_utc)
+                    .unwrap_or(time::UtcOffset::UTC),
+            )
+            .hour();
+        let log_files = LogFiles {
+            dir: dir.path().display().to_string(),
+            prefix: "sample.log".to_string(),
+        };
+        let two_days_ago = SystemTime::now() - Duration::from_secs(2 * 86400);
+        let write_old = |name: &str| {
+            let path = dir.path().join(name);
+            fs::write(&path, "old log line\n".repeat(8)).unwrap();
+            fs::File::open(&path)
+                .unwrap()
+                .set_modified(two_days_ago)
+                .unwrap();
+            path
+        };
+
+        let state: Arc<Mutex<Option<LogCompressParams>>> =
+            Arc::new(Mutex::new(None));
+        let state_reader = state.clone();
+        let svc = new_dynamic_log_compress_service(move || {
+            state_reader.lock().clone()
+        });
+
+        // Disabled (None): leaves rolled logs untouched.
+        let f1 = write_old("sample.log.2026-09-01");
+        assert_eq!(false, svc.execute(60).await.unwrap());
+        assert_eq!(true, f1.exists());
+
+        // Enabled with gzip: compresses old logs.
+        let mut gz_params = LogCompressParams::new(vec![log_files.clone()]);
+        gz_params.set_compression("gzip".to_string());
+        gz_params.set_level(6);
+        gz_params.set_days_ago(1);
+        gz_params.set_time_point_hour(local_hour);
+        *state.lock() = Some(gz_params);
+        assert_eq!(true, svc.execute(60).await.unwrap());
+        assert_eq!(false, f1.exists());
+        assert_eq!(true, dir.path().join("sample.log.2026-09-01.gz").exists());
+
+        // Switched to zstd: compresses newly rolled logs as .zst.
+        let f2 = write_old("sample.log.2026-09-02");
+        let mut zst_params = LogCompressParams::new(vec![log_files.clone()]);
+        zst_params.set_compression("zstd".to_string());
+        zst_params.set_level(3);
+        zst_params.set_days_ago(1);
+        zst_params.set_time_point_hour(local_hour);
+        *state.lock() = Some(zst_params.clone());
+        assert_eq!(true, svc.execute(120).await.unwrap());
+        assert_eq!(false, f2.exists());
+        assert_eq!(true, dir.path().join("sample.log.2026-09-02.zst").exists());
+
+        // Switched to blank compression (disabled): no-op.
+        let f3 = write_old("sample.log.2026-09-03");
+        let mut blank_params = zst_params;
+        blank_params.set_compression("  ".to_string());
+        *state.lock() = Some(blank_params);
+        assert_eq!(false, svc.execute(180).await.unwrap());
+        assert_eq!(true, f3.exists());
+
+        // Empty logs list: no-op.
+        let mut empty_logs = LogCompressParams::new(Vec::new());
+        empty_logs.set_compression("gzip".to_string());
+        empty_logs.set_days_ago(1);
+        empty_logs.set_time_point_hour(local_hour);
+        *state.lock() = Some(empty_logs);
+        assert_eq!(false, svc.execute(240).await.unwrap());
+        assert_eq!(true, f3.exists());
     }
 }

@@ -48,7 +48,7 @@ use pingap_core::BackgroundTaskService;
 use pingap_logger::parse_access_log_directive;
 use pingap_logger::{
     AsyncLoggerTask, LogCompressParams, new_async_logger,
-    new_log_compress_service,
+    new_dynamic_log_compress_service,
 };
 #[cfg(feature = "tracing")]
 use pingap_otel::OtelService;
@@ -72,6 +72,39 @@ use std::time::Duration;
 use sysinfo::System;
 
 use tracing::{error, info, warn};
+
+static COMPRESSIBLE_LOG_FILES: std::sync::LazyLock<
+    parking_lot::RwLock<Vec<pingap_logger::LogFiles>>,
+> = std::sync::LazyLock::new(|| parking_lot::RwLock::new(Vec::new()));
+
+pub(crate) fn register_compressible_log_files(files: pingap_logger::LogFiles) {
+    let mut list = COMPRESSIBLE_LOG_FILES.write();
+    if !list.contains(&files) {
+        list.push(files);
+    }
+}
+
+fn snapshot_compressible_log_files() -> Vec<pingap_logger::LogFiles> {
+    COMPRESSIBLE_LOG_FILES.read().clone()
+}
+
+fn build_log_compress_params(
+    basic: &pingap_config::BasicConf,
+    logs: Vec<pingap_logger::LogFiles>,
+) -> Option<LogCompressParams> {
+    let algorithm = basic.log_compress_algorithm.as_deref()?.trim();
+    if algorithm.is_empty() || logs.is_empty() {
+        return None;
+    }
+    let mut params = LogCompressParams::new(logs);
+    params.set_compression(algorithm.to_string());
+    params.set_level(basic.log_compress_level.unwrap_or_default());
+    params.set_days_ago(basic.log_compress_days_ago.unwrap_or_default());
+    params.set_time_point_hour(
+        basic.log_compress_time_point_hour.unwrap_or_default(),
+    );
+    Some(params)
+}
 
 static TEMPLATE_CONFIG: &str = r###"
 [basic]
@@ -1671,30 +1704,20 @@ fn run_with_parsed_args(args: Args) -> Result<(), Box<dyn Error>> {
             .add_dependency(&bootstrap_handle);
     }
 
-    let basic_config = &config.basic;
-    if !application_log_paths.is_empty()
-        && basic_config.log_compress_algorithm.is_some()
-    {
-        let mut params = LogCompressParams::new(application_log_paths);
-        params.set_compression(
-            basic_config
-                .log_compress_algorithm
-                .clone()
-                .unwrap_or_default(),
-        );
-        params.set_level(basic_config.log_compress_level.unwrap_or_default());
-        params.set_days_ago(
-            basic_config.log_compress_days_ago.unwrap_or_default(),
-        );
-        params.set_time_point_hour(
-            basic_config
-                .log_compress_time_point_hour
-                .unwrap_or_default(),
-        );
-
-        simple_background_service
-            .add_task("log_compress", new_log_compress_service(params));
+    for files in application_log_paths {
+        register_compressible_log_files(files);
     }
+    let compress_config_manager = config_manager.clone();
+    simple_background_service.add_task(
+        "log_compress",
+        new_dynamic_log_compress_service(move || {
+            let current = compress_config_manager.get_current_config();
+            build_log_compress_params(
+                &current.basic,
+                snapshot_compressible_log_files(),
+            )
+        }),
+    );
     // A buffered application log is otherwise only written when the buffer
     // fills; this bounds the delay to one tick.
     if let Some(task) = pingap_logger::new_log_flush_service() {
@@ -2137,5 +2160,71 @@ value = 'addrs = ["127.0.0.1:9001"]'
         assert_eq!(true, parsed.daemon);
         assert_eq!(true, parsed.upgrade);
         assert_eq!(Some("/tmp/x.toml".to_string()), parsed.conf);
+    }
+
+    #[test]
+    fn test_compressible_log_files_registry_and_params() {
+        struct ClearGuard;
+        impl Drop for ClearGuard {
+            fn drop(&mut self) {
+                COMPRESSIBLE_LOG_FILES.write().clear();
+            }
+        }
+        static REGISTRY_LOCK: parking_lot::Mutex<()> =
+            parking_lot::Mutex::new(());
+
+        let _lock = REGISTRY_LOCK.lock();
+        COMPRESSIBLE_LOG_FILES.write().clear();
+        let _guard = ClearGuard;
+
+        let f1 = pingap_logger::LogFiles {
+            dir: "/var/log/pingap".to_string(),
+            prefix: "access.log".to_string(),
+        };
+        let f2 = pingap_logger::LogFiles {
+            dir: "/var/log/pingap".to_string(),
+            prefix: "stream.log".to_string(),
+        };
+        register_compressible_log_files(f1.clone());
+        register_compressible_log_files(f1.clone());
+        register_compressible_log_files(f2.clone());
+        assert_eq!(vec![f1, f2], snapshot_compressible_log_files());
+
+        let mut basic = pingap_config::BasicConf::default();
+        assert_eq!(
+            true,
+            build_log_compress_params(
+                &basic,
+                snapshot_compressible_log_files()
+            )
+            .is_none()
+        );
+        basic.log_compress_algorithm = Some("   ".to_string());
+        assert_eq!(
+            true,
+            build_log_compress_params(
+                &basic,
+                snapshot_compressible_log_files()
+            )
+            .is_none()
+        );
+        basic.log_compress_algorithm = Some("gzip".to_string());
+        basic.log_compress_level = Some(6);
+        basic.log_compress_days_ago = Some(3);
+        basic.log_compress_time_point_hour = Some(4);
+        assert_eq!(
+            true,
+            build_log_compress_params(&basic, Vec::new()).is_none()
+        );
+        let params = build_log_compress_params(
+            &basic,
+            snapshot_compressible_log_files(),
+        )
+        .expect("params must build");
+        let debug = format!("{params:?}");
+        assert_eq!(true, debug.contains("compression: \"gzip\""), "{debug}");
+        assert_eq!(true, debug.contains("level: 6"), "{debug}");
+        assert_eq!(true, debug.contains("days_ago: 3"), "{debug}");
+        assert_eq!(true, debug.contains("time_point_hour: 4"), "{debug}");
     }
 }

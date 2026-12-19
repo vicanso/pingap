@@ -490,6 +490,19 @@ fn copy_hot_reload_basic(
     target.error_template.clone_from(&source.error_template);
     target.upgrade_sock.clone_from(&source.upgrade_sock);
     copy_hot_reload_docker_labels_basic(target, source);
+    copy_hot_reload_log_compress_basic(target, source);
+}
+
+fn copy_hot_reload_log_compress_basic(
+    target: &mut pingap_config::BasicConf,
+    source: &pingap_config::BasicConf,
+) {
+    target
+        .log_compress_algorithm
+        .clone_from(&source.log_compress_algorithm);
+    target.log_compress_level = source.log_compress_level;
+    target.log_compress_days_ago = source.log_compress_days_ago;
+    target.log_compress_time_point_hour = source.log_compress_time_point_hour;
 }
 
 fn copy_hot_reload_docker_labels_basic(
@@ -1232,6 +1245,10 @@ async fn apply_config_without_restart(
         hot_reload_config.basic.auto_restart_check_interval =
             new_config.basic.auto_restart_check_interval;
         copy_hot_reload_docker_labels_basic(
+            &mut hot_reload_config.basic,
+            &new_config.basic,
+        );
+        copy_hot_reload_log_compress_basic(
             &mut hot_reload_config.basic,
             &new_config.basic,
         );
@@ -5714,5 +5731,95 @@ global_certificates = true
                 .as_ref()
                 .is_some_and(|l| l.contains(&"docker_tls".to_string()))
         );
+    }
+
+    #[tokio::test]
+    async fn test_apply_config_hot_reloads_log_compress_settings() {
+        let _lock = APPLY_CONFIG_TEST_LOCK.lock().await;
+        let _shutdown_lock =
+            crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
+        let _cert_lock = crate::certificates::CERTIFICATE_PROVIDER_TEST_LOCK
+            .lock()
+            .await;
+        let _reset = GlobalTestReset;
+
+        let base = test_pingap_config(
+            r#"
+[basic]
+log_level = "info"
+"#,
+        );
+        let manager = std::sync::Arc::new(
+            pingap_config::new_memory_config_manager("", None),
+        );
+        manager.set_current_config(base.clone());
+
+        let mut gzip_conf = base.clone();
+        gzip_conf.basic.log_compress_algorithm = Some("gzip".to_string());
+        gzip_conf.basic.log_compress_level = Some(6);
+        gzip_conf.basic.log_compress_days_ago = Some(3);
+        gzip_conf.basic.log_compress_time_point_hour = Some(2);
+
+        assert_eq!(
+            Vec::<String>::new(),
+            super::preview_left_for_restart(&base, &gzip_conf)
+        );
+        let restart_requested = super::apply_config_without_restart(
+            manager.clone(),
+            &gzip_conf,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(false, restart_requested);
+        let current = manager.get_current_config();
+        assert_eq!(
+            Some("gzip".to_string()),
+            current.basic.log_compress_algorithm
+        );
+        assert_eq!(Some(6), current.basic.log_compress_level);
+        assert_eq!(Some(3), current.basic.log_compress_days_ago);
+        assert_eq!(Some(2), current.basic.log_compress_time_point_hour);
+        assert_eq!(
+            Vec::<String>::new(),
+            super::left_for_restart(current.as_ref(), &gzip_conf)
+        );
+
+        let mut zstd_conf = gzip_conf.clone();
+        zstd_conf.basic.log_compress_algorithm = Some("zstd".to_string());
+        zstd_conf.basic.log_compress_level = Some(3);
+        zstd_conf.basic.log_compress_days_ago = Some(7);
+        zstd_conf.basic.log_compress_time_point_hour = Some(5);
+        assert_eq!(
+            Vec::<String>::new(),
+            super::preview_left_for_restart(current.as_ref(), &zstd_conf)
+        );
+        let restart_requested = super::apply_config_without_restart(
+            manager.clone(),
+            &zstd_conf,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(false, restart_requested);
+        let current = manager.get_current_config();
+        assert_eq!(
+            Some("zstd".to_string()),
+            current.basic.log_compress_algorithm
+        );
+        assert_eq!(Some(3), current.basic.log_compress_level);
+        assert_eq!(Some(7), current.basic.log_compress_days_ago);
+        assert_eq!(Some(5), current.basic.log_compress_time_point_hour);
+
+        let restart_requested =
+            super::apply_config_without_restart(manager.clone(), &base, false)
+                .await
+                .unwrap();
+        assert_eq!(false, restart_requested);
+        let cleared = manager.get_current_config();
+        assert_eq!(None, cleared.basic.log_compress_algorithm);
+        assert_eq!(None, cleared.basic.log_compress_level);
+        assert_eq!(None, cleared.basic.log_compress_days_ago);
+        assert_eq!(None, cleared.basic.log_compress_time_point_hour);
     }
 }
