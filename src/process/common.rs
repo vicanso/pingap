@@ -545,12 +545,14 @@ fn unbindable(held: &[ListenAddress], wanted: &[ListenAddress]) -> Vec<String> {
     failed
 }
 
-/// What the stored configuration listens on: the configuration a
-/// replacement would be started on.
+/// Loads the stored configuration, resolves references, and runs `map` on a
+/// blocking thread (since `$FILE:` reads and `get_pid_file` probing hit disk).
 #[cfg(unix)]
-async fn stored_listen_addresses(
-    planned: PlannedListenAddresses,
-) -> Result<Vec<ListenAddress>, String> {
+async fn with_stored_running_config<T, F>(map: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce(&PingapConfig) -> Result<T, String> + Send + 'static,
+{
     let manager = crate::config_manager::get_config_manager()
         .map_err(|e| e.to_string())?;
     let document = manager.load_all().await.map_err(|e| e.to_string())?;
@@ -559,10 +561,59 @@ async fn stored_listen_addresses(
         let config = document
             .to_running_config(pingap_config::MissingReference::Refuse)
             .map_err(|e| e.to_string())?;
-        planned(&config).map_err(|e| e.to_string())
+        map(&config)
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// What the stored configuration listens on: the configuration a
+/// replacement would be started on.
+#[cfg(unix)]
+async fn stored_listen_addresses(
+    planned: PlannedListenAddresses,
+) -> Result<Vec<ListenAddress>, String> {
+    with_stored_running_config(move |config| {
+        planned(config).map_err(|e| e.to_string())
+    })
+    .await
+}
+
+/// Resolves a replacement process's `pid_file` against `current_dir` when
+/// relative, because a running daemon's cwd is `/` while the replacement is
+/// spawned in `cmd.current_dir`.
+#[cfg(unix)]
+fn resolve_restart_pid_file(
+    pid_file: &str,
+    current_dir: Option<&Path>,
+) -> PathBuf {
+    let path = Path::new(pid_file);
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    if let Some(dir) = current_dir.filter(|d| d.is_dir()) {
+        return dir.join(path);
+    }
+    path.to_path_buf()
+}
+
+/// Returns `basic.pid_file` from the stored configuration that the
+/// replacement will load, falling back to `fallback` if loading fails.
+#[cfg(unix)]
+async fn stored_restart_pid_file(fallback: &str) -> String {
+    match with_stored_running_config(|config| Ok(config.basic.get_pid_file()))
+        .await
+    {
+        Ok(pid_file) => pid_file,
+        Err(error) => {
+            warn!(
+                target: LOG_TARGET,
+                error,
+                "unable to read stored basic.pid_file, falling back to running pid_file"
+            );
+            fallback.to_string()
+        },
+    }
 }
 
 /// Refuses a restart whose replacement could not listen on an address the
@@ -689,6 +740,10 @@ pub async fn restart_now() -> io::Result<()> {
         );
         return Err(e);
     }
+    let target_pid_file = resolve_restart_pid_file(
+        &stored_restart_pid_file(&cmd.pid_file).await,
+        cmd.current_dir.as_deref(),
+    );
     info!(target: LOG_TARGET, "pingap will restart");
     send_notification(NotificationData {
         category: "restart".to_string(),
@@ -737,7 +792,7 @@ pub async fn restart_now() -> io::Result<()> {
         child,
         new_pid,
         cmd.ready_timeout,
-        &cmd.pid_file,
+        &target_pid_file,
     )
     .await
     {
@@ -817,7 +872,7 @@ async fn wait_for_ready(
     mut child: process::Child,
     new_pid: u32,
     ready_timeout: Duration,
-    pid_file: &str,
+    pid_file: &Path,
 ) -> io::Result<()> {
     let deadline = tokio::time::Instant::now() + ready_timeout;
     let mut poll = tokio::time::interval(READY_POLL_INTERVAL);
@@ -882,7 +937,7 @@ async fn wait_for_ready(
 /// if it is not this process's own (pingora renames the old file away before
 /// forking, but be safe).
 #[cfg(unix)]
-fn daemon_pid_from(pid_file: &str) -> Option<i32> {
+fn daemon_pid_from(pid_file: &Path) -> Option<i32> {
     let pid: i32 = std::fs::read_to_string(pid_file)
         .ok()?
         .trim()
@@ -1021,7 +1076,7 @@ mod tests {
                 child,
                 new_pid,
                 Duration::from_secs(5),
-                "/nonexistent/pingap-test.pid",
+                Path::new("/nonexistent/pingap-test.pid"),
             ),
             notify_ready(&path),
         );
@@ -1372,7 +1427,7 @@ mod tests {
             child,
             new_pid,
             Duration::from_secs(5),
-            "/nonexistent/pingap-test.pid",
+            Path::new("/nonexistent/pingap-test.pid"),
         )
         .await
         .expect_err("must fail");
@@ -1395,7 +1450,7 @@ mod tests {
             child,
             new_pid,
             Duration::from_millis(500),
-            "/nonexistent/pingap-test.pid",
+            Path::new("/nonexistent/pingap-test.pid"),
         )
         .await
         .expect_err("must time out");
@@ -1464,5 +1519,85 @@ mod tests {
             failed.len(),
             "UDP does not hand over sockets, so released overlap must not excuse AddrInUse"
         );
+    }
+
+    #[test]
+    fn test_resolve_restart_pid_file() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            PathBuf::from("/var/run/pingap.pid"),
+            resolve_restart_pid_file("/var/run/pingap.pid", Some(dir.path()))
+        );
+        assert_eq!(
+            PathBuf::from("/var/run/pingap.pid"),
+            resolve_restart_pid_file("/var/run/pingap.pid", None)
+        );
+        assert_eq!(
+            dir.path().join("run/pingap.pid"),
+            resolve_restart_pid_file("run/pingap.pid", Some(dir.path()))
+        );
+        let missing = dir.path().join("missing");
+        assert_eq!(
+            PathBuf::from("run/pingap.pid"),
+            resolve_restart_pid_file("run/pingap.pid", Some(&missing))
+        );
+        assert_eq!(
+            PathBuf::from("run/pingap.pid"),
+            resolve_restart_pid_file("run/pingap.pid", None)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_ready_wait_watches_updated_pid_file() {
+        let mut dead_child = Command::new("true").spawn().unwrap();
+        let dead_pid = dead_child.id();
+        let _ = dead_child.wait().unwrap();
+        assert_eq!(false, process_is_running(dead_pid as i32));
+
+        let dir = tempfile::tempdir().unwrap();
+        let old_pid_file = dir.path().join("old.pid");
+        let new_pid_file = dir.path().join("new.pid");
+        std::fs::write(&old_pid_file, format!("{}\n", std::process::id()))
+            .unwrap();
+
+        let path = sock_path("updated-pid");
+        let listener = ReadyListener::bind(&path).unwrap();
+        let child = Command::new("sh")
+            .args([
+                "-c",
+                "printf '%s\\n' \"$1\" > \"$2\"",
+                "_",
+                &dead_pid.to_string(),
+                &new_pid_file.to_string_lossy(),
+            ])
+            .spawn()
+            .unwrap();
+        let new_pid = child.id();
+
+        let started = std::time::Instant::now();
+        let err = wait_for_ready(
+            listener,
+            child,
+            new_pid,
+            Duration::from_secs(5),
+            &new_pid_file,
+        )
+        .await
+        .expect_err("must detect dead daemon in new pid_file");
+        let elapsed = started.elapsed();
+
+        assert_eq!(
+            true,
+            err.to_string().contains(&format!(
+                "new daemon({dead_pid}) exited before it was ready"
+            )),
+            "{err}"
+        );
+        assert_eq!(
+            true,
+            elapsed < Duration::from_secs(1),
+            "expected immediate failure from new pid_file, took {elapsed:?}"
+        );
+        assert_eq!(None, daemon_pid_from(&old_pid_file));
     }
 }
