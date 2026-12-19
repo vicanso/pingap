@@ -892,6 +892,11 @@ fn merge_server_runtime_fields(
         any_changed = true;
         runtime_changed = true;
     }
+    if target.modules != source.modules {
+        target.modules.clone_from(&source.modules);
+        any_changed = true;
+        runtime_changed = true;
+    }
     if merge_server_client_auth_fields(target, source) {
         any_changed = true;
         runtime_changed = true;
@@ -930,6 +935,7 @@ fn restore_server_runtime_fields(
     target.deny_ips.clone_from(&source.deny_ips);
     target.min_send_rate = source.min_send_rate;
     target.total_drain_timeout = source.total_drain_timeout;
+    target.modules.clone_from(&source.modules);
     target.tls_client_ca.clone_from(&source.tls_client_ca);
     target.tls_client_auth.clone_from(&source.tls_client_auth);
     target.tls_client_crl.clone_from(&source.tls_client_crl);
@@ -5821,5 +5827,77 @@ log_level = "info"
         assert_eq!(None, cleared.basic.log_compress_level);
         assert_eq!(None, cleared.basic.log_compress_days_ago);
         assert_eq!(None, cleared.basic.log_compress_time_point_hour);
+    }
+
+    #[tokio::test]
+    async fn test_apply_config_hot_reloads_server_modules() {
+        let _lock = APPLY_CONFIG_TEST_LOCK.lock().await;
+        let _shutdown_lock =
+            crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
+        let _cert_lock = crate::certificates::CERTIFICATE_PROVIDER_TEST_LOCK
+            .lock()
+            .await;
+        let _reset = GlobalTestReset;
+
+        let base = test_pingap_config(
+            r#"
+[upstreams.api]
+addrs = ["127.0.0.1:9000"]
+
+[locations.api]
+upstream = "api"
+path = "/"
+grpc_web = true
+
+[servers.web]
+addr = "127.0.0.1:18280"
+locations = ["api"]
+"#,
+        );
+        let manager = std::sync::Arc::new(
+            pingap_config::new_memory_config_manager("", None),
+        );
+        manager.set_current_config(base.clone());
+
+        let mut enabled = base.clone();
+        enabled.servers.get_mut("web").unwrap().modules =
+            Some(vec!["grpc-web".to_string()]);
+        assert_eq!(
+            Vec::<String>::new(),
+            super::preview_left_for_restart(&base, &enabled)
+        );
+        let restart_requested = super::apply_config_without_restart(
+            manager.clone(),
+            &enabled,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(false, restart_requested);
+        assert_eq!(
+            Some(vec!["grpc-web".to_string()]),
+            manager.get_current_config().servers["web"].modules
+        );
+        assert_eq!(
+            Vec::<String>::new(),
+            super::left_for_restart(
+                manager.get_current_config().as_ref(),
+                &enabled
+            )
+        );
+
+        let restart_requested =
+            super::apply_config_without_restart(manager.clone(), &base, true)
+                .await
+                .unwrap();
+        assert_eq!(false, restart_requested);
+        assert_eq!(None, manager.get_current_config().servers["web"].modules);
+        assert_eq!(
+            Vec::<String>::new(),
+            super::left_for_restart(
+                manager.get_current_config().as_ref(),
+                &base
+            )
+        );
     }
 }

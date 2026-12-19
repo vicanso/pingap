@@ -246,6 +246,8 @@ pub struct ServerRuntime {
     pub min_send_rate: Option<usize>,
     /// Maximum total time spent draining a downstream response
     pub total_drain_timeout: Option<Duration>,
+    /// Whether the `grpc-web` downstream bridge module is enabled
+    pub enabled_grpc_web: bool,
     /// Whether OpenTelemetry request tracing is active on this server
     #[cfg(feature = "tracing")]
     pub enabled_otel: bool,
@@ -344,6 +346,11 @@ impl ServerRuntime {
             )?,
             min_send_rate: conf.min_send_rate,
             total_drain_timeout: conf.total_drain_timeout,
+            enabled_grpc_web: conf
+                .modules
+                .iter()
+                .flatten()
+                .any(|item| item == MODULE_GRPC_WEB),
             #[cfg(feature = "tracing")]
             enabled_otel,
         })
@@ -586,9 +593,6 @@ pub struct Server {
     /// Prometheus metrics endpoint path or push gateway URL
     #[cfg(feature = "tracing")]
     prometheus_metrics: String,
-
-    /// List of enabled modules (e.g. "grpc-web")
-    modules: Option<Vec<String>>,
 
     // server locations
     server_locations_provider: Arc<dyn ServerLocationsProvider>,
@@ -1135,7 +1139,6 @@ impl Server {
             prometheus_metrics,
             #[cfg(feature = "tracing")]
             prometheus,
-            modules: conf.modules.clone(),
             server_locations_provider: ctx.server_locations_provider,
             location_provider: ctx.location_provider,
             upstream_provider: ctx.upstream_provider,
@@ -1609,16 +1612,10 @@ impl Server {
 
         // initialize gRPC Web
         if location.support_grpc_web() {
-            let grpc_web = session
-                .downstream_modules_ctx
-                .get_mut::<GrpcWebBridge>()
-                .ok_or_else(|| {
-                    new_internal_error(
-                        500,
-                        "grpc web bridge module should be added",
-                    )
-                })?;
-            grpc_web.init();
+            init_grpc_web_module(
+                self.runtime.load().enabled_grpc_web,
+                session,
+            )?;
         }
 
         // The first step of the plugins. A plugin answering here is
@@ -1762,6 +1759,26 @@ impl Server {
 }
 
 const MODULE_GRPC_WEB: &str = "grpc-web";
+
+fn init_grpc_web_module(
+    enabled: bool,
+    session: &mut Session,
+) -> pingora::Result<()> {
+    if !enabled {
+        return Err(new_internal_error(
+            500,
+            "grpc web bridge module should be added",
+        ));
+    }
+    let grpc_web = session
+        .downstream_modules_ctx
+        .get_mut::<GrpcWebBridge>()
+        .ok_or_else(|| {
+            new_internal_error(500, "grpc web bridge module should be added")
+        })?;
+    grpc_web.init();
+    Ok(())
+}
 
 /// Sends the response that the plugin at `responder` answered a request
 /// with.
@@ -2541,12 +2558,9 @@ impl ProxyHttp for Server {
         defer!(debug!(target: LOG_TARGET, "<-- init downstream modules"););
         // Add disabled downstream compression module by default
         modules.add_module(ResponseCompressionBuilder::enable(0));
-
-        self.modules.iter().flatten().for_each(|item| {
-            if item == MODULE_GRPC_WEB {
-                modules.add_module(Box::new(GrpcWeb));
-            }
-        });
+        // Always register GrpcWebBridge (1-byte Disabled enum when unused)
+        // so `modules = ["grpc-web"]` can hot-reload without restarting.
+        modules.add_module(Box::new(GrpcWeb));
     }
     /// Handles early request processing before main request handling.
     /// Key responsibilities:
@@ -4377,6 +4391,17 @@ value = 'proxy_set_headers = ["name:value"]'
         let mut modules = HttpModules::new();
         server.init_downstream_modules(&mut modules);
         let ctx = modules.build_ctx();
+        assert_eq!(true, ctx.get::<ResponseCompression>().is_some());
+    }
+
+    #[test]
+    fn test_downstream_modules_always_register_grpc_web() {
+        let server = new_server();
+        assert_eq!(false, server.runtime.load().enabled_grpc_web);
+        let mut modules = HttpModules::new();
+        server.init_downstream_modules(&mut modules);
+        let ctx = modules.build_ctx();
+        assert_eq!(true, ctx.get::<GrpcWebBridge>().is_some());
         assert_eq!(true, ctx.get::<ResponseCompression>().is_some());
     }
 
@@ -7573,6 +7598,7 @@ addr = "127.0.0.1:6188"
                 deny_ips: current.deny_ips.clone(),
                 min_send_rate: current.min_send_rate,
                 total_drain_timeout: current.total_drain_timeout,
+                enabled_grpc_web: current.enabled_grpc_web,
                 #[cfg(feature = "tracing")]
                 enabled_otel: current.enabled_otel,
             };
@@ -12273,6 +12299,135 @@ locations = ["lo"]
         assert_eq!(false, runtime_handle.load().enabled_otel);
         assert!(pingap_otel::new_http_proxy_tracer(&server_name).is_none());
         assert!(send_ok().await.ends_with("ok"));
+
+        drop(_cleanup);
+        let _ = tokio::time::timeout(Duration::from_secs(2), srv_task).await;
+    }
+
+    #[tokio::test]
+    async fn test_live_server_modules_grpc_web_hot_reload() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct Cleanup(String, tokio::sync::watch::Sender<bool>);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = self.1.send(true);
+                SERVER_REGISTRY.write().remove(&self.0);
+            }
+        }
+
+        let seen_ct = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let seen_ct_srv = seen_ct.clone();
+        let be_addr = spawn_http_test_backend(move |mut stream| {
+            let seen_ct_srv = seen_ct_srv.clone();
+            async move {
+                let req = read_http_head_and_body(&mut stream).await;
+                let ct = req
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-type")
+                            .then(|| v.trim().to_string())
+                    })
+                    .unwrap_or_default();
+                seen_ct_srv.lock().push(ct);
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/grpc+proto\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            }
+        })
+        .await;
+
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_addr = probe.local_addr().unwrap();
+        drop(probe);
+
+        let srv_name = format!("grpc-web-reload-{}", next_test_id());
+        let toml_cfg = format!(
+            r#"
+[upstreams.up]
+addrs = ["{be_addr}"]
+
+[locations.lo]
+upstream = "up"
+path = "/"
+grpc_web = true
+
+[servers.{srv_name}]
+addr = "{proxy_addr}"
+locations = ["lo"]
+"#
+        );
+        let (server, server_name, pingap_conf) =
+            build_multi_route_server(&toml_cfg, vec!["lo".to_string()], None);
+        let runtime_handle = server.runtime.clone();
+        let mut live_conf = parse_from_conf(pingap_conf).pop().unwrap();
+        let mut services = server
+            .run(Arc::new(configuration::ServerConf::default()))
+            .unwrap();
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let _cleanup = Cleanup(server_name.clone(), stop_tx);
+        let srv_task = tokio::spawn(async move {
+            let (tx, _rx) = tokio::sync::watch::channel(false);
+            let notifier = pingora::services::ServiceReadyNotifier::new(tx);
+            #[cfg(unix)]
+            services.lb.start_service(None, stop_rx, 1, notifier).await;
+            #[cfg(not(unix))]
+            services.lb.start_service(stop_rx, 1, notifier).await;
+        });
+
+        let send_grpc_web = async || -> String {
+            let mut client = loop {
+                match tokio::net::TcpStream::connect(proxy_addr).await {
+                    Ok(s) => break s,
+                    Err(e)
+                        if e.kind()
+                            == std::io::ErrorKind::ConnectionRefused =>
+                    {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    },
+                    Err(e) => panic!("connect failed: {e}"),
+                }
+            };
+            client
+                .write_all(
+                    b"POST / HTTP/1.1\r\nHost: a\r\nContent-Type: application/grpc-web+proto\r\nContent-Length: 5\r\nConnection: close\r\n\r\n\0\0\0\0\0",
+                )
+                .await
+                .unwrap();
+            let mut out = Vec::new();
+            client.read_to_end(&mut out).await.unwrap();
+            String::from_utf8_lossy(&out).into_owned()
+        };
+
+        // Initially modules is None -> 500 error.
+        assert_eq!(false, runtime_handle.load().enabled_grpc_web);
+        let resp = send_grpc_web().await;
+        assert_eq!(true, resp.starts_with("HTTP/1.1 500"), "{resp}");
+        assert_eq!(0, seen_ct.lock().len());
+
+        // Hot-reload modules = ["grpc-web"] -> bridge activates.
+        live_conf.modules = Some(vec!["grpc-web".to_string()]);
+        assert_eq!(
+            true,
+            try_reload_server_runtime(&server_name, &live_conf).unwrap()
+        );
+        assert_eq!(true, runtime_handle.load().enabled_grpc_web);
+        let resp = send_grpc_web().await;
+        assert_eq!(true, resp.starts_with("HTTP/1.1 200"), "{resp}");
+        assert_eq!(vec!["application/grpc+proto".to_string()], *seen_ct.lock());
+
+        // Hot-reload modules = None -> returns 500 again.
+        live_conf.modules = None;
+        assert_eq!(
+            true,
+            try_reload_server_runtime(&server_name, &live_conf).unwrap()
+        );
+        assert_eq!(false, runtime_handle.load().enabled_grpc_web);
+        let resp = send_grpc_web().await;
+        assert_eq!(true, resp.starts_with("HTTP/1.1 500"), "{resp}");
 
         drop(_cleanup);
         let _ = tokio::time::timeout(Duration::from_secs(2), srv_task).await;
