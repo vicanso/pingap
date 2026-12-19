@@ -40,10 +40,7 @@ use pingap_config::{
     CertificateConf, ConfigManager, FILE_REFERENCE_PREFIX, MissingReference,
     Observer, PingapConfig, PingapTomlConfig, StreamConf,
 };
-use pingap_core::{
-    BackgroundTask, BackgroundTaskService, Error as ServiceError,
-    NotificationData, NotificationLevel,
-};
+use pingap_core::{NotificationData, NotificationLevel};
 use pingap_logger::LoggerReloadHandle;
 use pingap_logger::new_env_filter;
 use pingora::server::ShutdownWatch;
@@ -489,6 +486,7 @@ fn copy_hot_reload_basic(
     target.trusted_proxies.clone_from(&source.trusted_proxies);
     target.shutdown_drain_delay = source.shutdown_drain_delay;
     target.restart_ready_timeout = source.restart_ready_timeout;
+    target.auto_restart_check_interval = source.auto_restart_check_interval;
     target.error_template.clone_from(&source.error_template);
     target.upgrade_sock.clone_from(&source.upgrade_sock);
 }
@@ -1213,6 +1211,8 @@ async fn apply_config_without_restart(
             new_config.basic.shutdown_drain_delay;
         hot_reload_config.basic.restart_ready_timeout =
             new_config.basic.restart_ready_timeout;
+        hot_reload_config.basic.auto_restart_check_interval =
+            new_config.basic.auto_restart_check_interval;
         sync_cold_start_upgrade_sock(
             &mut hot_reload_config.basic,
             &new_config.basic,
@@ -1732,15 +1732,47 @@ async fn apply_config_without_restart(
     Ok(should_restart)
 }
 
-/// AutoRestart service manages configuration updates on a schedule
+static AUTO_RESTART_NAME: &str = "auto_restart";
+
+/// Computes `(tick_period, restart_unit)` from the configured check interval
+/// (or `fallback` when unset). `tick_period` is clamped to `[100ms, 10s]` so
+/// hot-reload checks still run at least every 10s, while full restarts run
+/// every `restart_unit` ticks.
+fn compute_poll_schedule(
+    configured: Option<Duration>,
+    fallback: Duration,
+) -> (Duration, u32) {
+    let interval = configured
+        .unwrap_or(fallback)
+        .max(Duration::from_millis(100));
+    let unit = Duration::from_secs(10);
+    let restart_unit = if interval > unit {
+        u32::try_from((interval.as_secs() / unit.as_secs()).max(1))
+            .unwrap_or(u32::MAX)
+    } else {
+        1
+    };
+    (interval.min(unit), restart_unit)
+}
+
+fn build_delayed_interval(period_duration: Duration) -> tokio::time::Interval {
+    let mut period = tokio::time::interval_at(
+        tokio::time::Instant::now() + period_duration,
+        period_duration,
+    );
+    period.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    period
+}
+
+/// AutoRestartService manages configuration updates on a schedule.
 ///
-/// The service alternates between hot reloads and full restarts based on:
-/// - restart_unit: Determines frequency of full restarts vs hot reloads
-/// - only_hot_reload: Forces hot reload only mode
-/// - count: Tracks intervals to coordinate restart timing
-struct AutoRestart {
-    /// How many intervals to wait before allowing a full restart (vs hot reload)
-    restart_unit: u32,
+/// The service re-reads `basic.auto_restart_check_interval` after each tick
+/// and alternates between hot reloads and full restarts based on:
+/// - `only_hot_reload`: forces hot-reload-only mode
+/// - `restart_unit`: determines how many ticks make one full restart interval
+pub struct AutoRestartService {
+    /// Fallback interval used when `basic.auto_restart_check_interval` is unset.
+    fallback_interval: Duration,
     /// If true, only perform hot reloads and never restart
     only_hot_reload: bool,
     /// Tracks if currently performing a hot reload
@@ -1756,13 +1788,7 @@ pub fn new_auto_restart_service(
     log_reload_handle: LoggerReloadHandle,
     interval: Duration,
     only_hot_reload: bool,
-) -> BackgroundTaskService {
-    let mut restart_unit = 1_u32;
-    let unit = Duration::from_secs(10);
-    if interval > unit {
-        restart_unit = (interval.as_secs() / unit.as_secs()) as u32;
-    }
-
+) -> AutoRestartService {
     let current_log_level = config_manager
         .get_current_config()
         .basic
@@ -1771,16 +1797,112 @@ pub fn new_auto_restart_service(
         .unwrap_or_default();
 
     ONLY_HOT_RELOAD.store(only_hot_reload, Ordering::Relaxed);
-    let task = Box::new(AutoRestart {
-        log_reload_handle,
-        config_manager,
-        running_hot_reload: AtomicBool::new(false),
+    AutoRestartService {
+        fallback_interval: interval,
         only_hot_reload,
-        restart_unit,
+        running_hot_reload: AtomicBool::new(false),
+        config_manager,
+        log_reload_handle,
         current_log_level: ArcSwap::from_pointee(current_log_level),
-    });
-    let name = "auto_restart";
-    BackgroundTaskService::new_single(name, interval.min(unit), name, task)
+    }
+}
+
+impl AutoRestartService {
+    fn current_schedule(&self) -> (Duration, u32) {
+        let configured = self
+            .config_manager
+            .get_current_config()
+            .basic
+            .auto_restart_check_interval;
+        compute_poll_schedule(configured, self.fallback_interval)
+    }
+
+    fn sync_schedule(
+        &self,
+        current_tick_period: &mut Duration,
+        restart_unit: &mut u32,
+        period: &mut tokio::time::Interval,
+    ) {
+        let (next_tick_period, next_restart_unit) = self.current_schedule();
+        *restart_unit = next_restart_unit;
+        if next_tick_period != *current_tick_period {
+            *current_tick_period = next_tick_period;
+            *period = build_delayed_interval(next_tick_period);
+        }
+    }
+
+    async fn run_tick(&self, count: u32, restart_unit: u32) {
+        // Calculate if this iteration should be hot reload only.
+        //
+        // `restart_unit` is how many check ticks make one full config interval
+        // (the service itself runs every min(interval, 10s)). Full restart is
+        // offered when `count` is a multiple of `restart_unit`.
+        //
+        // When interval <= 10s, `restart_unit == 1`, so every tick after the
+        // first is a full-restart opportunity — otherwise non-hot-reloadable
+        // changes (server addr, threads, ...) would never take effect.
+        //
+        // count=0 is always hot-reload-only so the first pass is gentle.
+        let hot_reload_only = self.only_hot_reload
+            || count == 0
+            || !count.is_multiple_of(restart_unit);
+        self.running_hot_reload
+            .store(hot_reload_only, Ordering::Relaxed);
+        if let Some(new_config) = run_diff_and_update_config(
+            self.config_manager.clone(),
+            hot_reload_only,
+        )
+        .await
+        {
+            reload_log_level(
+                &self.log_reload_handle,
+                &self.current_log_level,
+                &new_config,
+            );
+        }
+    }
+}
+
+#[async_trait]
+impl BackgroundService for AutoRestartService {
+    async fn start(&self, mut shutdown: ShutdownWatch) {
+        let (mut current_tick_period, mut restart_unit) =
+            self.current_schedule();
+        info!(
+            target: LOG_TARGET,
+            name = AUTO_RESTART_NAME,
+            interval = pingap_util::format_duration(current_tick_period)
+                .to_string(),
+            "background service is running",
+        );
+        if *shutdown.borrow() {
+            return;
+        }
+        let mut period = build_delayed_interval(current_tick_period);
+        let mut count: u32 = 0;
+
+        loop {
+            tokio::select! {
+                _ = shutdown.changed() => {
+                    info!(
+                        target: LOG_TARGET,
+                        name = AUTO_RESTART_NAME,
+                        "background service is shutting down"
+                    );
+                    break;
+                }
+                _ = period.tick() => {
+                    self.run_tick(count, restart_unit).await;
+                    count = count.wrapping_add(1);
+                    self.sync_schedule(
+                        &mut current_tick_period,
+                        &mut restart_unit,
+                        &mut period,
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// ConfigObserverService provides real-time config file monitoring
@@ -1871,6 +1993,108 @@ impl ConfigObserverService {
             Err(e) => (None, Err(e)),
         }
     }
+
+    fn effective_interval(&self) -> Duration {
+        self.config_manager
+            .get_current_config()
+            .basic
+            .auto_restart_check_interval
+            .unwrap_or(self.interval)
+            .max(Duration::from_millis(100))
+    }
+
+    fn maybe_reset_period(
+        &self,
+        current_interval: &mut Duration,
+        period: &mut tokio::time::Interval,
+    ) {
+        let effective = self.effective_interval();
+        if effective != *current_interval {
+            *current_interval = effective;
+            *period = build_delayed_interval(effective);
+        }
+    }
+
+    async fn run_poll_and_sync(
+        &self,
+        hot_reload_only: bool,
+        current_interval: &mut Duration,
+        period: &mut tokio::time::Interval,
+    ) {
+        if let Some(new_config) = run_diff_and_update_config(
+            self.config_manager.clone(),
+            hot_reload_only,
+        )
+        .await
+        {
+            reload_log_level(
+                &self.log_reload_handle,
+                &self.current_log_level,
+                &new_config,
+            );
+        }
+        self.maybe_reset_period(current_interval, period);
+    }
+
+    async fn handle_watch_result(
+        &self,
+        result: Result<WatchEvent, pingap_config::Error>,
+        watching_since: &mut Option<Instant>,
+        shutdown: &mut ShutdownWatch,
+        current_interval: &mut Duration,
+        period: &mut tokio::time::Interval,
+    ) -> bool {
+        let mut delay = self.delay.load(Ordering::Relaxed);
+        match result {
+            Ok(event) => {
+                match event {
+                    // Starting a watch does not show that it works: one that can
+                    // be started and then fails at once would come round every
+                    // 500ms, a connection and a full config read each time, if
+                    // this reset the delay.
+                    WatchEvent::Started => {
+                        *watching_since = Some(Instant::now());
+                    },
+                    // A change did come through it.
+                    WatchEvent::Changed => {
+                        if delay > MIN_DELAY {
+                            self.delay.store(MIN_DELAY, Ordering::Relaxed);
+                        }
+                    },
+                    // The acknowledgement of the watch is one of these, and
+                    // proves as little.
+                    WatchEvent::Idle => {},
+                }
+                if !matches!(event, WatchEvent::Idle) {
+                    // only hot reload for observe updated
+                    self.run_poll_and_sync(true, current_interval, period)
+                        .await;
+                }
+                false
+            },
+            Err(e) => {
+                error!(
+                    target: LOG_TARGET,
+                    error = %e,
+                    "observe updated fail"
+                );
+                // A watch that held for a while was a working one, events or
+                // not: the backoff starts over.
+                let held = watching_since
+                    .take()
+                    .is_some_and(|since| since.elapsed() >= WATCH_HELD);
+                if held {
+                    delay = MIN_DELAY;
+                }
+                if wait_backoff_or_shutdown(delay, shutdown).await {
+                    return true;
+                }
+                self.delay
+                    .store((delay * 2).min(MAX_DELAY), Ordering::Relaxed);
+                false
+            },
+        }
+    }
 }
 
 async fn wait_backoff_or_shutdown(
@@ -1892,7 +2116,8 @@ impl BackgroundService for ConfigObserverService {
         if !self.config_manager.support_observer() {
             return;
         }
-        let period_human = pingap_util::format_duration(self.interval);
+        let mut current_interval = self.effective_interval();
+        let period_human = pingap_util::format_duration(current_interval);
 
         info!(
             target: LOG_TARGET,
@@ -1900,7 +2125,7 @@ impl BackgroundService for ConfigObserverService {
             interval = period_human.to_string(),
             "background service is running",
         );
-        let mut period = interval(self.interval);
+        let mut period = interval(current_interval);
 
         // When the current watch was started.
         let mut watching_since: Option<Instant> = None;
@@ -1918,75 +2143,25 @@ impl BackgroundService for ConfigObserverService {
                 _ = period.tick() => {
                     // fetch and diff update
                     // some change may be restart
-                    if let Some(new_config) = run_diff_and_update_config(self.config_manager.clone(), self.only_hot_reload).await {
-                        reload_log_level(
-                            &self.log_reload_handle,
-                            &self.current_log_level,
-                            &new_config,
-                        );
-                    }
+                    self.run_poll_and_sync(
+                        self.only_hot_reload,
+                        &mut current_interval,
+                        &mut period,
+                    )
+                    .await;
                 }
                 (observer, result) = &mut next => {
-                    let mut delay = self.delay.load(Ordering::Relaxed);
-                    match result {
-                        Ok(event) => {
-                            match event {
-                                // Starting a watch does not show that it
-                                // works: one that can be started and then
-                                // fails at once would come round every
-                                // 500ms, a connection and a full config
-                                // read each time, if this reset the delay.
-                                WatchEvent::Started => {
-                                    watching_since = Some(Instant::now());
-                                },
-                                // A change did come through it.
-                                WatchEvent::Changed => {
-                                    if delay > MIN_DELAY {
-                                        self.delay.store(MIN_DELAY, Ordering::Relaxed);
-                                    }
-                                },
-                                // The acknowledgement of the watch is one
-                                // of these, and proves as little.
-                                WatchEvent::Idle => {},
-                            }
-                            if !matches!(event, WatchEvent::Idle) {
-                                // only hot reload for observe updated
-                                if let Some(new_config) =
-                                    run_diff_and_update_config(
-                                        self.config_manager.clone(),
-                                        true,
-                                    )
-                                    .await
-                                {
-                                    reload_log_level(
-                                        &self.log_reload_handle,
-                                        &self.current_log_level,
-                                        &new_config,
-                                    );
-                                }
-                            }
-                        },
-                        Err(e) => {
-                            error!(
-                               target: LOG_TARGET,
-                               error = %e,
-                               "observe updated fail"
-                            );
-                            // A watch that held for a while was a working
-                            // one, events or not: the backoff starts over.
-                            let held = watching_since
-                                .take()
-                                .is_some_and(|since| since.elapsed() >= WATCH_HELD);
-                            if held {
-                                delay = MIN_DELAY;
-                            }
-                            if wait_backoff_or_shutdown(delay, &mut shutdown)
-                                .await
-                            {
-                                break;
-                            }
-                            self.delay.store((delay * 2).min(MAX_DELAY), Ordering::Relaxed);
-                        }
+                    if self
+                        .handle_watch_result(
+                            result,
+                            &mut watching_since,
+                            &mut shutdown,
+                            &mut current_interval,
+                            &mut period,
+                        )
+                        .await
+                    {
+                        break;
                     }
                     next.set(self.next_change(observer));
                 }
@@ -2019,41 +2194,6 @@ async fn run_diff_and_update_config(
     reload_changed_certificate_files(&config_manager).await;
     reload_changed_listener_tls_files(&config_manager).await;
     new_config
-}
-
-#[async_trait]
-impl BackgroundTask for AutoRestart {
-    async fn execute(&self, count: u32) -> Result<bool, ServiceError> {
-        // Calculate if this iteration should be hot reload only.
-        //
-        // `restart_unit` is how many check ticks make one full config interval
-        // (the service itself runs every min(interval, 10s)). Full restart is
-        // offered when `count` is a multiple of `restart_unit`.
-        //
-        // When interval ≤ 10s, `restart_unit == 1`, so every tick after the
-        // first is a full-restart opportunity — otherwise non-hot-reloadable
-        // changes (server addr, threads, …) would never take effect.
-        //
-        // count=0 is always hot-reload-only so the first pass is gentle.
-        let hot_reload_only = self.only_hot_reload
-            || count == 0
-            || !count.is_multiple_of(self.restart_unit);
-        self.running_hot_reload
-            .store(hot_reload_only, Ordering::Relaxed);
-        if let Some(new_config) = run_diff_and_update_config(
-            self.config_manager.clone(),
-            hot_reload_only,
-        )
-        .await
-        {
-            reload_log_level(
-                &self.log_reload_handle,
-                &self.current_log_level,
-                &new_config,
-            );
-        }
-        Ok(true)
-    }
 }
 
 /// Applies the log level of `new_config` when it differs from the one in
@@ -3428,6 +3568,253 @@ log_level = "info"
             crate::process::DEFAULT_RESTART_READY_TIMEOUT,
             crate::process::restart_ready_timeout()
         );
+    }
+
+    #[test]
+    fn test_compute_poll_schedule() {
+        assert_eq!(
+            (Duration::from_millis(100), 1),
+            super::compute_poll_schedule(None, Duration::from_millis(50))
+        );
+        assert_eq!(
+            (Duration::from_secs(5), 1),
+            super::compute_poll_schedule(
+                Some(Duration::from_secs(5)),
+                Duration::from_secs(60),
+            )
+        );
+        assert_eq!(
+            (Duration::from_secs(10), 1),
+            super::compute_poll_schedule(
+                Some(Duration::from_secs(10)),
+                Duration::from_secs(60),
+            )
+        );
+        assert_eq!(
+            (Duration::from_secs(10), 3),
+            super::compute_poll_schedule(
+                Some(Duration::from_secs(30)),
+                Duration::from_secs(5),
+            )
+        );
+        assert_eq!(
+            (Duration::from_secs(10), 2),
+            super::compute_poll_schedule(
+                Some(Duration::from_secs(25)),
+                Duration::from_secs(5),
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn test_apply_config_hot_reloads_auto_restart_check_interval() {
+        let _lock = APPLY_CONFIG_TEST_LOCK.lock().await;
+        let _shutdown_lock =
+            crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
+        let _cert_lock = crate::certificates::CERTIFICATE_PROVIDER_TEST_LOCK
+            .lock()
+            .await;
+        let _reset = GlobalTestReset;
+
+        let base = test_pingap_config(
+            r#"
+[basic]
+log_level = "info"
+"#,
+        );
+        let manager = std::sync::Arc::new(
+            pingap_config::new_memory_config_manager("", None),
+        );
+        manager.set_current_config(base.clone());
+
+        let mut updated = base.clone();
+        updated.basic.auto_restart_check_interval =
+            Some(std::time::Duration::from_secs(15));
+        assert_eq!(
+            Vec::<String>::new(),
+            super::preview_left_for_restart(&base, &updated)
+        );
+        let restart_requested = super::apply_config_without_restart(
+            manager.clone(),
+            &updated,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(false, restart_requested);
+        assert_eq!(
+            Some(std::time::Duration::from_secs(15)),
+            manager
+                .get_current_config()
+                .basic
+                .auto_restart_check_interval
+        );
+
+        let mut shorter = updated.clone();
+        shorter.basic.auto_restart_check_interval =
+            Some(std::time::Duration::from_secs(2));
+        let restart_requested = super::apply_config_without_restart(
+            manager.clone(),
+            &shorter,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(false, restart_requested);
+        assert_eq!(
+            Vec::<String>::new(),
+            super::left_for_restart(
+                manager.get_current_config().as_ref(),
+                &shorter
+            )
+        );
+        assert_eq!(
+            Some(std::time::Duration::from_secs(2)),
+            manager
+                .get_current_config()
+                .basic
+                .auto_restart_check_interval
+        );
+
+        let restart_requested =
+            super::apply_config_without_restart(manager.clone(), &base, false)
+                .await
+                .unwrap();
+        assert_eq!(false, restart_requested);
+        assert_eq!(
+            None,
+            manager
+                .get_current_config()
+                .basic
+                .auto_restart_check_interval
+        );
+    }
+
+    #[tokio::test]
+    async fn test_auto_restart_service_reloads_interval_live() {
+        use pingap_config::MissingReference;
+        use pingora::services::background::BackgroundService;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        static SERVICE_LOG_HANDLE: std::sync::LazyLock<
+            pingap_logger::LoggerReloadHandle,
+        > = std::sync::LazyLock::new(|| {
+            pingap_logger::logger_try_init(pingap_logger::LoggerParams {
+                log: String::new(),
+                level: "error".to_string(),
+                capacity: 0,
+                json: false,
+            })
+            .unwrap()
+            .0
+        });
+
+        let _lock = APPLY_CONFIG_TEST_LOCK.lock().await;
+        let _shutdown_lock =
+            crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
+        let _cert_lock = crate::certificates::CERTIFICATE_PROVIDER_TEST_LOCK
+            .lock()
+            .await;
+        let _reset = GlobalTestReset;
+
+        let dir = tempfile::tempdir().unwrap();
+        let conf_path = dir.path().join("pingap.toml");
+        std::fs::write(
+            &conf_path,
+            "[basic]\nlog_level = \"error\"\nerror_template = \"v1\"\n",
+        )
+        .unwrap();
+
+        let manager = Arc::new(
+            pingap_config::new_file_config_manager(
+                &conf_path.to_string_lossy(),
+            )
+            .unwrap(),
+        );
+        let initial = manager
+            .load_all()
+            .await
+            .unwrap()
+            .to_running_config(MissingReference::Refuse)
+            .unwrap();
+        manager.set_current_config(initial);
+
+        // Next reload updates error_template and slows the check interval to 1s.
+        std::fs::write(
+            &conf_path,
+            "[basic]\nlog_level = \"error\"\nerror_template = \"v2\"\nauto_restart_check_interval = \"1s\"\n",
+        )
+        .unwrap();
+
+        let service = super::new_auto_restart_service(
+            manager.clone(),
+            SERVICE_LOG_HANDLE.clone(),
+            Duration::from_millis(100),
+            true,
+        );
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(async move {
+            service.start(shutdown_rx).await;
+        });
+
+        // Tick 0 runs on the 100ms fallback interval and picks up v2 + 1s.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            if manager
+                .get_current_config()
+                .basic
+                .auto_restart_check_interval
+                == Some(Duration::from_secs(1))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            Some(Duration::from_secs(1)),
+            manager
+                .get_current_config()
+                .basic
+                .auto_restart_check_interval
+        );
+        assert_eq!(
+            Some("v2".to_string()),
+            manager.get_current_config().basic.error_template
+        );
+
+        // Write v3; because the active period is now 1s, 250ms is too early.
+        std::fs::write(
+            &conf_path,
+            "[basic]\nlog_level = \"error\"\nerror_template = \"v3\"\nauto_restart_check_interval = \"1s\"\n",
+        )
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(
+            Some("v2".to_string()),
+            manager.get_current_config().basic.error_template
+        );
+
+        // Within ~1s of the rescheduled period, tick 1 picks up v3.
+        let v3_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < v3_deadline {
+            if manager.get_current_config().basic.error_template
+                == Some("v3".to_string())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(
+            Some("v3".to_string()),
+            manager.get_current_config().basic.error_template
+        );
+
+        shutdown_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("AutoRestartService must exit promptly on shutdown")
+            .unwrap();
     }
 
     #[test]

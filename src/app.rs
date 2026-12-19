@@ -1726,14 +1726,15 @@ fn run_with_parsed_args(args: Args) -> Result<(), Box<dyn Error>> {
                 ),
             ));
         } else {
-            let auto_restart_task = new_auto_restart_service(
-                config_manager.clone(),
-                reload_handle,
-                auto_restart_check_interval,
-                only_hot_reload,
-            );
-            let name = auto_restart_task.name().to_string();
-            my_server.add_service(background_service(&name, auto_restart_task));
+            my_server.add_service(background_service(
+                "auto_restart",
+                new_auto_restart_service(
+                    config_manager.clone(),
+                    reload_handle,
+                    auto_restart_check_interval,
+                    only_hot_reload,
+                ),
+            ));
         }
     }
 
