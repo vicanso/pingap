@@ -1,5 +1,5 @@
-# Dependabot for the workflow actions only: weekly, one PR per action that
-# has a newer tag at least 7 days old. test.yml gates whatever it opens.
+# Dependabot for the workflow actions only: monthly, one grouped PR for actions
+# that have a newer tag at least 7 days old. test.yml gates whatever it opens.
 #
 # Cargo is left out on purpose. Dependabot resolves without regard to
 # `rust-version`, so it would keep proposing kdl/sysinfo/time releases the
@@ -13,7 +13,10 @@ updates:
   - package-ecosystem: github-actions
     directory: /
     schedule:
-      interval: weekly
-      day: monday
+      interval: monthly
     cooldown:
       default-days: 7
+    groups:
+      github-actions:
+        patterns:
+          - "*"
