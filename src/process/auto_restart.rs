@@ -463,7 +463,10 @@ fn left_for_restart(
 }
 
 /// Copies the `basic` configuration fields that can be hot-reloaded without
-/// touching any global state (such as the active webhook sender).
+/// touching any global state (such as the active webhook sender). Also copies
+/// `upgrade_sock`, because a graceful restart inherits the active socket via
+/// `PINGAP_UPGRADE_SOCK` and cannot apply a new `upgrade_sock` without a cold
+/// start.
 fn copy_hot_reload_basic(
     target: &mut pingap_config::BasicConf,
     source: &pingap_config::BasicConf,
@@ -486,6 +489,21 @@ fn copy_hot_reload_basic(
     target.trusted_proxies.clone_from(&source.trusted_proxies);
     target.shutdown_drain_delay = source.shutdown_drain_delay;
     target.error_template.clone_from(&source.error_template);
+    target.upgrade_sock.clone_from(&source.upgrade_sock);
+}
+
+fn sync_cold_start_upgrade_sock(
+    target: &mut pingap_config::BasicConf,
+    source: &pingap_config::BasicConf,
+) {
+    if target.upgrade_sock != source.upgrade_sock {
+        warn!(
+            target: LOG_TARGET,
+            configured = ?source.upgrade_sock,
+            "basic.upgrade_sock only takes effect on a cold start; stop and start pingap to apply the new socket"
+        );
+        target.upgrade_sock.clone_from(&source.upgrade_sock);
+    }
 }
 
 /// Pure, side-effect-free preview of which changes between `current` and
@@ -1192,6 +1210,10 @@ async fn apply_config_without_restart(
             .clone_from(&new_config.basic.trusted_proxies);
         hot_reload_config.basic.shutdown_drain_delay =
             new_config.basic.shutdown_drain_delay;
+        sync_cold_start_upgrade_sock(
+            &mut hot_reload_config.basic,
+            &new_config.basic,
+        );
         let error_template_changed = hot_reload_config.basic.error_template
             != new_config.basic.error_template;
         if error_template_changed {
@@ -4896,5 +4918,72 @@ locations = ["api"]
             Vec::<String>::new(),
             super::left_for_restart(&running, &wanted)
         );
+    }
+
+    #[tokio::test]
+    async fn test_upgrade_sock_change_does_not_request_restart() {
+        let _lock = APPLY_CONFIG_TEST_LOCK.lock().await;
+        let _shutdown_lock =
+            crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
+        let _cert_lock = crate::certificates::CERTIFICATE_PROVIDER_TEST_LOCK
+            .lock()
+            .await;
+        let _reset = GlobalTestReset;
+
+        let base = test_pingap_config(
+            r#"
+[basic]
+log_level = "info"
+upgrade_sock = "/tmp/pingap_old.sock"
+"#,
+        );
+        let manager = std::sync::Arc::new(
+            pingap_config::new_memory_config_manager("", None),
+        );
+        manager.set_current_config(base.clone());
+
+        let mut changed = base.clone();
+        changed.basic.upgrade_sock = Some("/tmp/pingap_new.sock".to_string());
+        assert_eq!(
+            Vec::<String>::new(),
+            super::preview_left_for_restart(&base, &changed)
+        );
+
+        let restart_requested = super::apply_config_without_restart(
+            manager.clone(),
+            &changed,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(false, restart_requested);
+        assert_eq!(
+            Some("/tmp/pingap_new.sock".to_string()),
+            manager.get_current_config().basic.upgrade_sock
+        );
+        assert_eq!(
+            Vec::<String>::new(),
+            super::left_for_restart(
+                manager.get_current_config().as_ref(),
+                &changed
+            )
+        );
+
+        // Clearing upgrade_sock also leaves no restart pending.
+        let mut cleared = changed.clone();
+        cleared.basic.upgrade_sock = None;
+        assert_eq!(
+            Vec::<String>::new(),
+            super::preview_left_for_restart(&changed, &cleared)
+        );
+        let restart_requested = super::apply_config_without_restart(
+            manager.clone(),
+            &cleared,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(false, restart_requested);
+        assert_eq!(None, manager.get_current_config().basic.upgrade_sock);
     }
 }
