@@ -488,6 +488,7 @@ fn copy_hot_reload_basic(
     target.log_level.clone_from(&source.log_level);
     target.trusted_proxies.clone_from(&source.trusted_proxies);
     target.shutdown_drain_delay = source.shutdown_drain_delay;
+    target.restart_ready_timeout = source.restart_ready_timeout;
     target.error_template.clone_from(&source.error_template);
     target.upgrade_sock.clone_from(&source.upgrade_sock);
 }
@@ -1210,6 +1211,8 @@ async fn apply_config_without_restart(
             .clone_from(&new_config.basic.trusted_proxies);
         hot_reload_config.basic.shutdown_drain_delay =
             new_config.basic.shutdown_drain_delay;
+        hot_reload_config.basic.restart_ready_timeout =
+            new_config.basic.restart_ready_timeout;
         sync_cold_start_upgrade_sock(
             &mut hot_reload_config.basic,
             &new_config.basic,
@@ -1645,6 +1648,9 @@ async fn apply_config_without_restart(
         crate::process::set_shutdown_drain_delay(
             running_config.basic.shutdown_drain_delay,
         );
+        crate::process::set_restart_ready_timeout(
+            running_config.basic.restart_ready_timeout,
+        );
         config_manager.set_current_config(running_config);
         // Said once the entries are running: the service looks for them
         // there.
@@ -1679,6 +1685,9 @@ async fn apply_config_without_restart(
     // update current config to what is running now
     crate::process::set_shutdown_drain_delay(
         running_config.basic.shutdown_drain_delay,
+    );
+    crate::process::set_restart_ready_timeout(
+        running_config.basic.restart_ready_timeout,
     );
     config_manager.set_current_config(running_config);
     pingap_acme::hand_over(&handed_to_acme);
@@ -2609,6 +2618,7 @@ locations = ["api"]
                 .store(false, std::sync::atomic::Ordering::Relaxed);
             pingap_core::set_trusted_proxies(&None);
             crate::process::set_shutdown_drain_delay(None);
+            crate::process::set_restart_ready_timeout(None);
             try_update_certificates_except(&HashMap::new(), |_| false);
         }
     }
@@ -3326,6 +3336,97 @@ log_level = "info"
         assert_eq!(
             std::time::Duration::ZERO,
             crate::process::shutdown_drain_delay()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_apply_config_hot_reloads_restart_ready_timeout() {
+        let _lock = APPLY_CONFIG_TEST_LOCK.lock().await;
+        let _shutdown_lock =
+            crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
+        let _cert_lock = crate::certificates::CERTIFICATE_PROVIDER_TEST_LOCK
+            .lock()
+            .await;
+        let _reset = GlobalTestReset;
+        crate::process::set_restart_ready_timeout(None);
+
+        let base = test_pingap_config(
+            r#"
+[basic]
+log_level = "info"
+"#,
+        );
+        let manager = std::sync::Arc::new(
+            pingap_config::new_memory_config_manager("", None),
+        );
+        manager.set_current_config(base.clone());
+        assert_eq!(
+            crate::process::DEFAULT_RESTART_READY_TIMEOUT,
+            crate::process::restart_ready_timeout()
+        );
+
+        let mut with_timeout = base.clone();
+        with_timeout.basic.restart_ready_timeout =
+            Some(std::time::Duration::from_secs(15));
+        assert_eq!(
+            Vec::<String>::new(),
+            super::preview_left_for_restart(&base, &with_timeout)
+        );
+        let restart_requested = super::apply_config_without_restart(
+            manager.clone(),
+            &with_timeout,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(false, restart_requested);
+        assert_eq!(
+            Some(std::time::Duration::from_secs(15)),
+            manager.get_current_config().basic.restart_ready_timeout
+        );
+        assert_eq!(
+            std::time::Duration::from_secs(15),
+            crate::process::restart_ready_timeout()
+        );
+
+        // In restart mode (`hot_reload_only = false`), updating
+        // `restart_ready_timeout` applies in place with empty `left_for_restart`.
+        let mut shorter = with_timeout.clone();
+        shorter.basic.restart_ready_timeout =
+            Some(std::time::Duration::from_secs(5));
+        let restart_requested = super::apply_config_without_restart(
+            manager.clone(),
+            &shorter,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(false, restart_requested);
+        assert_eq!(
+            Vec::<String>::new(),
+            super::left_for_restart(
+                manager.get_current_config().as_ref(),
+                &shorter
+            )
+        );
+        assert_eq!(
+            std::time::Duration::from_secs(5),
+            crate::process::restart_ready_timeout()
+        );
+
+        // Clearing back to `None` resets to DEFAULT_RESTART_READY_TIMEOUT.
+        let restart_requested =
+            super::apply_config_without_restart(manager.clone(), &base, false)
+                .await
+                .unwrap();
+        assert_eq!(false, restart_requested);
+        assert_eq!(
+            None,
+            manager.get_current_config().basic.restart_ready_timeout
+        );
+        assert_eq!(
+            crate::process::DEFAULT_RESTART_READY_TIMEOUT,
+            crate::process::restart_ready_timeout()
         );
     }
 

@@ -21,7 +21,7 @@ use std::process;
 use std::process::{Command, Stdio};
 use std::sync::LazyLock;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::Duration;
 use tracing::{error, info, warn};
 
@@ -141,13 +141,34 @@ impl RestartProcessCommand {
 
 static CMD: OnceLock<RestartProcessCommand> = OnceLock::new();
 
+static RESTART_READY_TIMEOUT_MS: AtomicU64 =
+    AtomicU64::new(DEFAULT_RESTART_READY_TIMEOUT.as_millis() as u64);
+
+/// Updates how long [`restart_now`] waits for the replacement process to
+/// report readiness before abandoning the restart.
+pub fn set_restart_ready_timeout(timeout: Option<Duration>) {
+    let ms = timeout
+        .unwrap_or(DEFAULT_RESTART_READY_TIMEOUT)
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64;
+    RESTART_READY_TIMEOUT_MS.store(ms, Ordering::Release);
+}
+
+/// Returns how long [`restart_now`] waits for replacement readiness.
+pub fn restart_ready_timeout() -> Duration {
+    Duration::from_millis(RESTART_READY_TIMEOUT_MS.load(Ordering::Acquire))
+}
+
 /// Sets the command configuration used for process restarts.
 /// This configuration is stored statically and can only be set once.
 ///
 /// # Arguments
 /// * `data` - The restart command configuration to store
 pub fn set_restart_process_command(data: RestartProcessCommand) {
-    CMD.get_or_init(|| data);
+    let ready_timeout = data.ready_timeout;
+    if CMD.set(data).is_ok() {
+        set_restart_ready_timeout(Some(ready_timeout));
+    }
 }
 
 /// Why a process is not one that can be restarted by handing its
@@ -791,7 +812,7 @@ pub async fn restart_now() -> io::Result<()> {
         listener,
         child,
         new_pid,
-        cmd.ready_timeout,
+        restart_ready_timeout(),
         &target_pid_file,
     )
     .await
@@ -1599,5 +1620,42 @@ mod tests {
             "expected immediate failure from new pid_file, took {elapsed:?}"
         );
         assert_eq!(None, daemon_pid_from(&old_pid_file));
+    }
+
+    #[tokio::test]
+    async fn test_restart_ready_timeout() {
+        struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                set_restart_ready_timeout(None);
+            }
+        }
+
+        let _lock = crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
+        let _guard = ResetGuard;
+        set_restart_ready_timeout(None);
+        assert_eq!(DEFAULT_RESTART_READY_TIMEOUT, restart_ready_timeout());
+
+        set_restart_process_command(RestartProcessCommand {
+            ready_timeout: Duration::from_secs(25),
+            ..Default::default()
+        });
+        assert_eq!(Duration::from_secs(25), restart_ready_timeout());
+
+        // Subsequent calls when CMD is already initialized must not overwrite.
+        set_restart_process_command(RestartProcessCommand {
+            ready_timeout: Duration::from_secs(99),
+            ..Default::default()
+        });
+        assert_eq!(Duration::from_secs(25), restart_ready_timeout());
+
+        set_restart_ready_timeout(Some(Duration::from_secs(15)));
+        assert_eq!(Duration::from_secs(15), restart_ready_timeout());
+
+        set_restart_ready_timeout(None);
+        assert_eq!(DEFAULT_RESTART_READY_TIMEOUT, restart_ready_timeout());
+
+        set_restart_ready_timeout(Some(Duration::MAX));
+        assert_eq!(Duration::from_millis(u64::MAX), restart_ready_timeout());
     }
 }
