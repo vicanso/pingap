@@ -368,7 +368,6 @@ impl From<std::net::IpAddr> for AddrStr {
 }
 
 /// Information about a single client connection.
-#[derive(Default)]
 pub struct ConnectionInfo {
     /// A unique identifier for the connection.
     pub id: usize,
@@ -409,6 +408,30 @@ pub struct ConnectionInfo {
     pub proxy_protocol_tlvs: Option<Arc<ProxyProtocolTlvs>>,
     /// Indicates whether the connection was reused (e.g., HTTP keep-alive).
     pub reused: bool,
+    /// 1-based HTTP/1.x request index on the current downstream keep-alive connection.
+    pub requests_on_connection: u32,
+}
+
+impl Default for ConnectionInfo {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            client_ip: None,
+            remote_addr: None,
+            remote_port: None,
+            server_addr: None,
+            server_port: None,
+            tls_version: None,
+            tls_cipher: None,
+            tls_server_name: None,
+            ja4: None,
+            tls_client_cert: None,
+            tls_client_auth_policy_id: 0,
+            proxy_protocol_tlvs: None,
+            reused: false,
+            requests_on_connection: 1,
+        }
+    }
 }
 
 /// What is told about the certificate of a client: enough to say who it

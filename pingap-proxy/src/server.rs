@@ -151,8 +151,8 @@ fn is_interim_response(status: StatusCode) -> bool {
 /// Core HTTP proxy server implementation that handles request processing, caching, and monitoring.
 /// Manages server configuration, connection lifecycle, and integration with various modules.
 /// Carried from one HTTP/1 request to the next on the same downstream
-/// connection; its presence is the whole message.
-struct KeepaliveReuse;
+/// connection, preserving the 1-based request count across keep-alive reuses.
+struct KeepaliveReuse(u32);
 
 /// Carried across reused HTTP/1 connections so the next request restores
 /// pre-TLS fingerprints / PROXY v2 TLVs without locking the stores.
@@ -160,6 +160,7 @@ struct KeepaliveReuseState {
     ja4: Option<Arc<pingap_core::Ja4Fingerprint>>,
     proxy_protocol_tlvs: Option<Arc<ProxyProtocolTlvs>>,
     tls_client_auth_policy_id: u128,
+    requests_on_connection: u32,
 }
 
 /// Request counters for one [`Server`], isolated onto their own cache line
@@ -248,6 +249,8 @@ pub struct ServerRuntime {
     pub min_send_rate: Option<usize>,
     /// Maximum total time spent draining a downstream response
     pub total_drain_timeout: Option<Duration>,
+    /// Maximum number of HTTP/1.x requests per downstream keep-alive connection
+    pub keepalive_request_limit: Option<u32>,
     /// Whether the `grpc-web` downstream bridge module is enabled
     pub enabled_grpc_web: bool,
     /// Pull-mode Prometheus scrape path when metrics are active without push mode
@@ -358,6 +361,7 @@ impl ServerRuntime {
             )?,
             min_send_rate: conf.min_send_rate,
             total_drain_timeout: conf.total_drain_timeout,
+            keepalive_request_limit: conf.keepalive_request_limit,
             enabled_grpc_web: conf
                 .modules
                 .iter()
@@ -644,8 +648,6 @@ pub struct Server {
     h2_initial_connection_window_size: Option<u32>,
     /// Idle timeout for downstream HTTP/2 connections
     h2_idle_timeout: Option<Duration>,
-    /// Maximum number of HTTP/1.x requests per downstream keep-alive connection
-    keepalive_request_limit: Option<u32>,
 
     /// Whether Let's Encrypt certificate automation is enabled
     lets_encrypt_enabled: bool,
@@ -1221,7 +1223,6 @@ impl Server {
             h2_initial_connection_window_size: conf
                 .h2_initial_connection_window_size,
             h2_idle_timeout: conf.h2_idle_timeout,
-            keepalive_request_limit: conf.keepalive_request_limit,
             tcp_socket_options,
             prometheus_push_mode,
             #[cfg(feature = "tracing")]
@@ -1273,8 +1274,11 @@ impl Server {
         options.h2_idle_timeout = self.h2_idle_timeout;
         // pingora's keepalive_request_limit is passed to
         // set_keepalive_reuses_remaining (reuses *after* the first request).
-        options.keepalive_request_limit =
-            self.keepalive_request_limit.map(|n| n.saturating_sub(1));
+        options.keepalive_request_limit = self
+            .runtime
+            .load()
+            .keepalive_request_limit
+            .map(|n| n.saturating_sub(1));
         options
     }
     /// Lets this server answer ACME http-01 challenges at
@@ -1535,6 +1539,18 @@ impl Server {
         session
             .as_mut()
             .set_total_drain_timeout(runtime.total_drain_timeout);
+        if ctx.conn.requests_on_connection == 0 {
+            ctx.conn.requests_on_connection = 1;
+        }
+        if !session.is_http2() {
+            let reuses_remaining =
+                runtime.keepalive_request_limit.map(|limit| {
+                    limit.saturating_sub(ctx.conn.requests_on_connection)
+                });
+            session
+                .as_downstream_mut()
+                .set_keepalive_reuses_remaining(reuses_remaining);
+        }
 
         if let Some(stream) = session.stream() {
             ctx.conn.id = stream.id() as usize;
@@ -3003,6 +3019,7 @@ impl ProxyHttp for Server {
         _session: &Session,
         ctx: &Self::CTX,
     ) -> Option<Box<dyn Any + Send + Sync>> {
+        let requests_on_connection = ctx.conn.requests_on_connection.max(1);
         if ctx.conn.ja4.is_some()
             || ctx.conn.proxy_protocol_tlvs.is_some()
             || ctx.conn.tls_client_auth_policy_id != 0
@@ -3011,9 +3028,10 @@ impl ProxyHttp for Server {
                 ja4: ctx.conn.ja4.clone(),
                 proxy_protocol_tlvs: ctx.conn.proxy_protocol_tlvs.clone(),
                 tls_client_auth_policy_id: ctx.conn.tls_client_auth_policy_id,
+                requests_on_connection,
             }));
         }
-        Some(Box::new(KeepaliveReuse))
+        Some(Box::new(KeepaliveReuse(requests_on_connection)))
     }
 
     /// The exact HTTP/1 keepalive signal. It replaces the "connection older
@@ -3027,11 +3045,20 @@ impl ProxyHttp for Server {
         prev_ctx: Box<dyn Any + Send + Sync>,
     ) {
         ctx.conn.reused = true;
-        if let Ok(state) = prev_ctx.downcast::<KeepaliveReuseState>() {
-            ctx.conn.ja4 = state.ja4;
-            ctx.conn.proxy_protocol_tlvs = state.proxy_protocol_tlvs;
-            ctx.conn.tls_client_auth_policy_id =
-                state.tls_client_auth_policy_id;
+        match prev_ctx.downcast::<KeepaliveReuseState>() {
+            Ok(state) => {
+                ctx.conn.ja4 = state.ja4;
+                ctx.conn.proxy_protocol_tlvs = state.proxy_protocol_tlvs;
+                ctx.conn.tls_client_auth_policy_id =
+                    state.tls_client_auth_policy_id;
+                ctx.conn.requests_on_connection =
+                    state.requests_on_connection.saturating_add(1);
+            },
+            Err(prev_ctx) => {
+                if let Ok(reuse) = prev_ctx.downcast::<KeepaliveReuse>() {
+                    ctx.conn.requests_on_connection = reuse.0.saturating_add(1);
+                }
+            },
         }
     }
 
@@ -4464,12 +4491,14 @@ value = 'proxy_set_headers = ["name:value"]'
 
         // A fresh request knows nothing about reuse until pingora says so.
         assert_eq!(false, ctx.conn.reused);
+        assert_eq!(1, ctx.conn.requests_on_connection);
         // Always hand a marker back, or the next request's hook never runs.
         let carried = server
             .persist_connection_context(&session, &ctx)
             .expect("a marker must be carried to the next request");
         server.on_connection_reuse(&mut session, &mut ctx, carried);
         assert_eq!(true, ctx.conn.reused);
+        assert_eq!(2, ctx.conn.requests_on_connection);
     }
 
     #[test]
@@ -7717,6 +7746,7 @@ addr = "127.0.0.1:6188"
                 deny_ips: current.deny_ips.clone(),
                 min_send_rate: current.min_send_rate,
                 total_drain_timeout: current.total_drain_timeout,
+                keepalive_request_limit: current.keepalive_request_limit,
                 enabled_grpc_web: current.enabled_grpc_web,
                 #[cfg(feature = "tracing")]
                 prometheus_pull_path: current.prometheus_pull_path.clone(),
@@ -7857,9 +7887,16 @@ addr = "127.0.0.1:6188"
 
         async fn spawn_with_limit(
             limit: Option<u32>,
-        ) -> (tokio::net::TcpStream, tokio::task::JoinHandle<()>) {
-            let mut server = new_server_with(Some(Arc::new(PongProvider)));
-            server.keepalive_request_limit = limit;
+        ) -> (
+            tokio::net::TcpStream,
+            Arc<ArcSwap<ServerRuntime>>,
+            tokio::task::JoinHandle<()>,
+        ) {
+            let server = new_server_with(Some(Arc::new(PongProvider)));
+            server.update_runtime_for_test(|rt| {
+                rt.keepalive_request_limit = limit;
+            });
+            let runtime = server.runtime.clone();
             let options = server.http_server_options(false);
             let conf = Arc::new(configuration::ServerConf::default());
             let mut http_logic = http_proxy(&conf, server);
@@ -7884,21 +7921,23 @@ addr = "127.0.0.1:6188"
                 let (_tx, rx) = tokio::sync::watch::channel(false);
                 let _ = app.process_new(Box::new(stream), &rx).await;
             });
-            (client, task)
+            (client, runtime, task)
         }
 
         let req = b"GET /vicanso/pingap HTTP/1.1\r\nHost: test\r\n\r\n";
 
         // Limit of 0 clamps safely (saturating_sub(1) -> 0 reuses) and closes after the 1st request.
-        let mut zero_server = new_server_with(Some(Arc::new(PongProvider)));
-        zero_server.keepalive_request_limit = Some(0);
+        let zero_server = new_server_with(Some(Arc::new(PongProvider)));
+        zero_server.update_runtime_for_test(|rt| {
+            rt.keepalive_request_limit = Some(0);
+        });
         assert_eq!(
             Some(0),
             zero_server
                 .http_server_options(false)
                 .keepalive_request_limit
         );
-        let (mut client, task) = spawn_with_limit(Some(0)).await;
+        let (mut client, _rt, task) = spawn_with_limit(Some(0)).await;
         client.write_all(req).await.unwrap();
         let resp0 = read_one_response(&mut client).await.to_lowercase();
         assert_eq!(true, resp0.starts_with("http/1.1 200 ok"));
@@ -7908,7 +7947,7 @@ addr = "127.0.0.1:6188"
         task.await.unwrap();
 
         // Limit of 1 closes after the very first response.
-        let (mut client, task) = spawn_with_limit(Some(1)).await;
+        let (mut client, _rt, task) = spawn_with_limit(Some(1)).await;
         client.write_all(req).await.unwrap();
         let resp1 = read_one_response(&mut client).await.to_lowercase();
         assert_eq!(true, resp1.starts_with("http/1.1 200 ok"));
@@ -7917,7 +7956,7 @@ addr = "127.0.0.1:6188"
         task.await.unwrap();
 
         // Limit of 2 keeps alive after the 1st request and closes after the 2nd.
-        let (mut client, task) = spawn_with_limit(Some(2)).await;
+        let (mut client, _rt, task) = spawn_with_limit(Some(2)).await;
         client.write_all(req).await.unwrap();
         let resp1 = read_one_response(&mut client).await.to_lowercase();
         assert_eq!(true, resp1.starts_with("http/1.1 200 ok"));
@@ -7931,7 +7970,81 @@ addr = "127.0.0.1:6188"
         task.await.unwrap();
 
         // Unset limit keeps alive across multiple requests.
-        let (mut client, task) = spawn_with_limit(None).await;
+        let (mut client, _rt, task) = spawn_with_limit(None).await;
+        for _ in 0..2 {
+            client.write_all(req).await.unwrap();
+            let resp = read_one_response(&mut client).await.to_lowercase();
+            assert_eq!(true, resp.starts_with("http/1.1 200 ok"));
+            assert_eq!(false, resp.contains("connection: close"), "{resp}");
+        }
+        drop(client);
+        task.await.unwrap();
+
+        let update_limit = |runtime: &ArcSwap<ServerRuntime>,
+                            limit: Option<u32>| {
+            let current = runtime.load();
+            runtime.store(Arc::new(ServerRuntime {
+                log_parser: current.log_parser.clone(),
+                log_filter: None,
+                access_log_to_application: current.access_log_to_application,
+                error_template: current.error_template.clone(),
+                strict_sni: current.strict_sni,
+                enable_server_timing: current.enable_server_timing,
+                downstream_read_timeout: current.downstream_read_timeout,
+                downstream_write_timeout: current.downstream_write_timeout,
+                h1_pipelining: current.h1_pipelining,
+                allow_ips: current.allow_ips.clone(),
+                deny_ips: current.deny_ips.clone(),
+                min_send_rate: current.min_send_rate,
+                total_drain_timeout: current.total_drain_timeout,
+                keepalive_request_limit: limit,
+                enabled_grpc_web: current.enabled_grpc_web,
+                #[cfg(feature = "tracing")]
+                prometheus_pull_path: current.prometheus_pull_path.clone(),
+                #[cfg(feature = "tracing")]
+                enabled_otel: current.enabled_otel,
+            }));
+        };
+
+        // Hot-reload on open connection: None -> 2 requests -> reload Some(3) -> 3rd closes.
+        let (mut client, runtime, task) = spawn_with_limit(None).await;
+        for _ in 0..2 {
+            client.write_all(req).await.unwrap();
+            let resp = read_one_response(&mut client).await.to_lowercase();
+            assert_eq!(true, resp.starts_with("http/1.1 200 ok"));
+            assert_eq!(false, resp.contains("connection: close"), "{resp}");
+        }
+        update_limit(&runtime, Some(3));
+        client.write_all(req).await.unwrap();
+        let resp3 = read_one_response(&mut client).await.to_lowercase();
+        assert_eq!(true, resp3.starts_with("http/1.1 200 ok"));
+        assert_eq!(true, resp3.contains("connection: close"), "{resp3}");
+        assert_eq!(0, client.read(&mut eof).await.unwrap());
+        task.await.unwrap();
+
+        // Hot-reload limit below current connection request count (Some(1) after 2 requests).
+        let (mut client, runtime, task) = spawn_with_limit(None).await;
+        for _ in 0..2 {
+            client.write_all(req).await.unwrap();
+            let resp = read_one_response(&mut client).await.to_lowercase();
+            assert_eq!(true, resp.starts_with("http/1.1 200 ok"));
+            assert_eq!(false, resp.contains("connection: close"), "{resp}");
+        }
+        update_limit(&runtime, Some(1));
+        client.write_all(req).await.unwrap();
+        let resp3 = read_one_response(&mut client).await.to_lowercase();
+        assert_eq!(true, resp3.starts_with("http/1.1 200 ok"));
+        assert_eq!(true, resp3.contains("connection: close"), "{resp3}");
+        assert_eq!(0, client.read(&mut eof).await.unwrap());
+        task.await.unwrap();
+
+        // Hot-reload clearing limit (Some(2) -> None) restores keep-alive on 2nd+ requests.
+        let (mut client, runtime, task) = spawn_with_limit(Some(2)).await;
+        client.write_all(req).await.unwrap();
+        let resp1 = read_one_response(&mut client).await.to_lowercase();
+        assert_eq!(true, resp1.starts_with("http/1.1 200 ok"));
+        assert_eq!(false, resp1.contains("connection: close"), "{resp1}");
+        update_limit(&runtime, None);
         for _ in 0..2 {
             client.write_all(req).await.unwrap();
             let resp = read_one_response(&mut client).await.to_lowercase();
@@ -8322,7 +8435,10 @@ addr = "127.0.0.1:6188"
 
         assert!(std::mem::align_of::<ServerCounters>() >= 128);
         assert!(std::mem::size_of::<ServerCounters>() >= 128);
-        assert_eq!(0, std::mem::size_of::<KeepaliveReuse>());
+        assert_eq!(
+            std::mem::size_of::<u32>(),
+            std::mem::size_of::<KeepaliveReuse>()
+        );
 
         let mut server = new_server();
         let store = Arc::new(Ja4Store::default());
@@ -8352,6 +8468,7 @@ addr = "127.0.0.1:6188"
         let mut reused_ctx = Ctx::new();
         server.on_connection_reuse(&mut session, &mut reused_ctx, carried);
         assert_eq!(true, reused_ctx.conn.reused);
+        assert_eq!(2, reused_ctx.conn.requests_on_connection);
         assert_eq!(
             Some(fp.ja4()),
             reused_ctx.conn.ja4.as_deref().map(|f| f.ja4())

@@ -892,6 +892,11 @@ fn merge_server_runtime_fields(
         any_changed = true;
         runtime_changed = true;
     }
+    if target.keepalive_request_limit != source.keepalive_request_limit {
+        target.keepalive_request_limit = source.keepalive_request_limit;
+        any_changed = true;
+        runtime_changed = true;
+    }
     if target.modules != source.modules {
         target.modules.clone_from(&source.modules);
         any_changed = true;
@@ -948,6 +953,7 @@ fn restore_server_runtime_fields(
     target.deny_ips.clone_from(&source.deny_ips);
     target.min_send_rate = source.min_send_rate;
     target.total_drain_timeout = source.total_drain_timeout;
+    target.keepalive_request_limit = source.keepalive_request_limit;
     target.modules.clone_from(&source.modules);
     #[cfg(feature = "tracing")]
     target
@@ -6020,6 +6026,76 @@ locations = ["api"]
         assert_eq!(
             None,
             manager.get_current_config().servers["web"].prometheus_metrics
+        );
+    }
+
+    #[tokio::test]
+    async fn test_apply_config_hot_reloads_keepalive_request_limit() {
+        let _lock = APPLY_CONFIG_TEST_LOCK.lock().await;
+        let _shutdown_lock =
+            crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
+        let _cert_lock = crate::certificates::CERTIFICATE_PROVIDER_TEST_LOCK
+            .lock()
+            .await;
+        let _reset = GlobalTestReset;
+
+        let base = test_pingap_config(
+            r#"
+[upstreams.api]
+addrs = ["127.0.0.1:9000"]
+
+[locations.api]
+upstream = "api"
+path = "/"
+
+[servers.web]
+addr = "127.0.0.1:18480"
+locations = ["api"]
+"#,
+        );
+        let manager = std::sync::Arc::new(
+            pingap_config::new_memory_config_manager("", None),
+        );
+        manager.set_current_config(base.clone());
+
+        let mut limited = base.clone();
+        limited
+            .servers
+            .get_mut("web")
+            .unwrap()
+            .keepalive_request_limit = Some(3);
+        assert_eq!(
+            Vec::<String>::new(),
+            super::preview_left_for_restart(&base, &limited)
+        );
+        let restart_requested = super::apply_config_without_restart(
+            manager.clone(),
+            &limited,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(false, restart_requested);
+        assert_eq!(
+            Some(3),
+            manager.get_current_config().servers["web"].keepalive_request_limit
+        );
+        assert_eq!(
+            Vec::<String>::new(),
+            super::left_for_restart(
+                manager.get_current_config().as_ref(),
+                &limited
+            )
+        );
+
+        let restart_requested =
+            super::apply_config_without_restart(manager.clone(), &base, true)
+                .await
+                .unwrap();
+        assert_eq!(false, restart_requested);
+        assert_eq!(
+            None,
+            manager.get_current_config().servers["web"].keepalive_request_limit
         );
     }
 }
