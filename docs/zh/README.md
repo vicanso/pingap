@@ -47,6 +47,8 @@ docker compose up -d
 # 管理后台: http://localhost/pingap
 ```
 
+正式发布镜像标签有 `latest`、`full`、`rustls-full` 与 `<版本>[-full|-rustls-full]`；`main` 每日构建标签为 `nightly`、`nightly-full`、`nightly-rustls-full`（均提供 `-distroless` 变体）。
+
 ### 安装二进制
 
 ```bash

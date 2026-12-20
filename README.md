@@ -51,7 +51,7 @@ mkdir pingap_data
 docker compose up -d
 ```
 
-The admin is at http://localhost/pingap. Images are tagged `latest`, `full` and `rustls-full`, and `<version>`, `<version>-full`, `<version>-rustls-full` for a release. Each also has a `-distroless` twin without a shell, where `command` has to start with `pingap` as it does above.
+The admin is at http://localhost/pingap. Release images are tagged `latest`, `full` and `rustls-full` (as well as `<version>`, `<version>-full` and `<version>-rustls-full`); rolling daily builds from `main` are tagged `nightly`, `nightly-full` and `nightly-rustls-full`. Each also has a `-distroless` twin without a shell, where `command` has to start with `pingap` as it does above.
 
 ### Binary
 

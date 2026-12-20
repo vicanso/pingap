@@ -405,15 +405,10 @@ jobs:
           ./.github/workflows/upload_asset.sh ./pingap-windows.exe.zip $GITHUB_TOKEN
 
   docker:
-    # In a rehearsal the images are built and not pushed, without a login:
-    # test.yml builds the same Dockerfile on main, but only there, and
-    # only for a commit its tests have passed.
-    #
+    # In a rehearsal the images are built and not pushed, without a login.
     # The images of the two architectures are pushed under tags of this
-    # workflow's own (`release-amd64-full`), which `merge` puts together.
-    # They used to be the tags test.yml pushes for main (`amd64-full`), so
-    # an image of a commit on main that was pushed between the two jobs
-    # became a part of the version.
+    # workflow's own (`release-amd64-full`), separate from nightly's
+    # (`amd64-nightly-full`), and put together by `merge`.
     needs: [draft]
     timeout-minutes: 3600
     runs-on: ${{ matrix.platform.runs-on }}
@@ -537,26 +532,61 @@ jobs:
         with:
           username: ${{ secrets.DOCKER_HUB_USERNAME }}
           password: ${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}
-      - name: Extract version from Git tag
-        id: get_version
-        run: echo "VERSION=${GITHUB_REF_NAME#v}" >> $GITHUB_ENV
       - name: Create and push multi-arch manifest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
           if [ "${{ matrix.features }}" = "latest" ]; then
-            TAGS="-t ${{ env.IMAGE_NAME }}:${{ env.VERSION }}"
-            DISTROLESS_TAGS="-t ${{ env.IMAGE_NAME }}:${{ env.VERSION }}-distroless"
+            tags=(-t "${IMAGE_NAME}:${version}")
+            distroless_tags=(-t "${IMAGE_NAME}:${version}-distroless")
+            rolling_tag="latest"
           else
-            TAGS="-t ${{ env.IMAGE_NAME }}:${{ env.VERSION }}-${{ matrix.features }}"
-            DISTROLESS_TAGS="-t ${{ env.IMAGE_NAME }}:${{ env.VERSION }}-${{ matrix.features }}-distroless"
+            tags=(-t "${IMAGE_NAME}:${version}-${{ matrix.features }}")
+            distroless_tags=(-t "${IMAGE_NAME}:${version}-${{ matrix.features }}-distroless")
+            rolling_tag="${{ matrix.features }}"
           fi
+
+          update_latest="false"
+          case "${GITHUB_REF_NAME}" in
+            *-*)
+              echo "Pre-release tag ${GITHUB_REF_NAME}: skipping :${rolling_tag} update"
+              ;;
+            *)
+              highest_published="$(
+                gh api --paginate "repos/${GITHUB_REPOSITORY}/releases" \
+                  -q '.[] | select(.draft == false and .prerelease == false) | .tag_name' 2>/dev/null \
+                  | sed -n 's/^v\([0-9][0-9.]*\)$/\1/p' \
+                  | sort -V \
+                  | tail -n 1 || true
+              )"
+              if [ -z "${highest_published}" ]; then
+                update_latest="true"
+              else
+                newest="$(printf '%s\n%s\n' "${highest_published}" "${version}" | sort -V | tail -n 1)"
+                if [ "${newest}" = "${version}" ]; then
+                  update_latest="true"
+                else
+                  echo "Older release line (${version} < ${highest_published}): skipping :${rolling_tag} update"
+                fi
+              fi
+              ;;
+          esac
+
+          if [ "${update_latest}" = "true" ]; then
+            tags+=(-t "${IMAGE_NAME}:${rolling_tag}")
+            distroless_tags+=(-t "${IMAGE_NAME}:${rolling_tag}-distroless")
+          fi
+
           docker buildx imagetools create \
-            $TAGS \
-            ${{ env.IMAGE_NAME }}:release-amd64-${{ matrix.features }} \
-            ${{ env.IMAGE_NAME }}:release-arm64-${{ matrix.features }}
+            "${tags[@]}" \
+            "${IMAGE_NAME}:release-amd64-${{ matrix.features }}" \
+            "${IMAGE_NAME}:release-arm64-${{ matrix.features }}"
           docker buildx imagetools create \
-            $DISTROLESS_TAGS \
-            ${{ env.IMAGE_NAME }}:release-amd64-${{ matrix.features }}-distroless \
-            ${{ env.IMAGE_NAME }}:release-arm64-${{ matrix.features }}-distroless
+            "${distroless_tags[@]}" \
+            "${IMAGE_NAME}:release-amd64-${{ matrix.features }}-distroless" \
+            "${IMAGE_NAME}:release-arm64-${{ matrix.features }}-distroless"
 
   # Last, and only when everything before it succeeded: the draft becomes
   # the release, with every archive and every image it stands for in

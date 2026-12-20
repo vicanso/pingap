@@ -51,7 +51,7 @@ mkdir pingap_data
 docker compose up -d
 ```
 
-管理后台在 http://localhost/pingap。镜像标签有 `latest`、`full`、`rustls-full`，发布版本为 `<版本>`、`<版本>-full`、`<版本>-rustls-full`。每个标签都有对应的 `-distroless` 版本，里面没有 shell，`command` 必须像上面那样以 `pingap` 开头。
+管理后台在 http://localhost/pingap。正式发布镜像标签有 `latest`、`full`、`rustls-full`（以及固定版本号的 `<版本>`、`<版本>-full`、`<版本>-rustls-full`）；`main` 分支每日构建标签为 `nightly`、`nightly-full`、`nightly-rustls-full`。每个标签都有对应的 `-distroless` 版本，里面没有 shell，`command` 必须像上面那样以 `pingap` 开头。
 
 ### 二进制
 

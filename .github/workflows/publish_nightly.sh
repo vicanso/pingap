@@ -91,6 +91,9 @@ title="Nightly (${build_date})"
     echo ""
     echo '```bash'
     echo "curl -sSL https://raw.githubusercontent.com/${repo}/main/install.sh | PINGAP_VERSION=nightly sh"
+    echo ""
+    echo "# Docker: nightly, nightly-full, nightly-rustls-full (and -distroless variants)"
+    echo "docker pull vicanso/pingap:nightly"
     echo '```'
 } > "$notes"
 

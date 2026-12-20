@@ -3,25 +3,20 @@ on:
   push:
     # tags: ["v[0-9]+.[0-9]+.[0-9]+*"]
     branches: [main]
-  # Both run only the `linux` gate. The Docker jobs below publish the
-  # `:latest`/`:full` images and are guarded to pushes on main, otherwise
-  # a branch run would ship that branch as `latest`.
   pull_request:
     branches: [main]
   workflow_dispatch:
 
-# One run per ref. Superseded branch/PR runs are cancelled; main is not,
-# so a half-pushed image set cannot be left behind.
+# One run per ref; superseded runs are cancelled.
 concurrency:
   group: test-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
 
 env:
   CARGO_TERM_COLOR: always
-  IMAGE_NAME: vicanso/pingap
 
 jobs:
   linux:
@@ -191,147 +186,3 @@ jobs:
           cargo --version
           cargo build --release --features=full
           ls -lh target/release
-  build:
-    # Publishes vicanso/pingap:{amd64,arm64}-{latest,full,rustls-full}[-distroless].
-    # Main only: a
-    # pull_request or workflow_dispatch run must never push images.
-    #
-    # And only what `linux` has passed, on every toolchain of its matrix:
-    # `:latest` is what `docker compose pull` gets, and it used to be
-    # pushed while the tests of the same commit were still running, or
-    # had failed.
-    needs: [linux]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    timeout-minutes: 3600
-    runs-on: ${{ matrix.platform.runs-on }}
-    strategy:
-      matrix:
-        platform:
-          - { arch: "linux/amd64", tag: "amd64", runs-on: "ubuntu-22.04" }
-          - { arch: "linux/arm64", tag: "arm64", runs-on: "ubuntu-22.04-arm" }
-        features: ['latest', 'full', 'rustls-full']
-    steps:
-      - name: Free disk space
-        run: |
-          df -k /
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc \
-            /usr/local/.ghcup "$AGENT_TOOLSDIRECTORY"
-          # One per command: apt-get rejects a list with any unknown name.
-          for pkg in '^aspnetcore-.*' '^dotnet-.*' '^llvm-.*' 'php.*' '^mongodb-.*' \
-            '^mysql-.*' azure-cli google-chrome-stable firefox powershell mono-devel \
-            libgl1-mesa-dri google-cloud-sdk google-cloud-cli; do
-            sudo apt-get remove -y --fix-missing "$pkg" || true
-          done
-          sudo apt-get autoremove -y || true
-          sudo apt-get clean
-          sudo docker image prune --all --force || true
-          df -k /
-      - name: Change Swap Space
-        run: |
-          set -euo pipefail
-          swapon --show
-          df -lh
-
-          # The runner image boots with /swapfile already active, and
-          # fallocate refuses to resize a file that is in use as swap
-          # ("fallocate failed: Text file busy"). Turn the swap areas off and
-          # delete the file before allocating the bigger one.
-          export SWAP_FILE=/swapfile
-          sudo swapoff -a
-          sudo rm -f $SWAP_FILE
-          sudo fallocate -l 24G $SWAP_FILE
-          sudo chmod 600 $SWAP_FILE
-          sudo mkswap $SWAP_FILE
-          sudo swapon $SWAP_FILE
-      - name: Swap space report after modification
-        shell: bash
-        run: |
-          echo "Memory and swap:"
-          free -h
-          echo
-          swapon --show
-          df -lh
-          echo
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Set up Docker Buildx
-        id: buildx
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - name: Available platforms
-        run: echo ${{ steps.buildx.outputs.platforms }}
-      - name: Login to Docker Hub
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          username: ${{ secrets.DOCKER_HUB_USERNAME }}
-          password: ${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}
-      - name: Set build args
-        shell: bash
-        id: build_args
-        run: |
-          # `latest` is the plain default build. `rustls-full` is not a cargo
-          # feature name: it swaps the TLS backend, which needs the default
-          # `openssl` feature turned off.
-          case "${{ matrix.features }}" in
-            latest) ;;
-            rustls-full)
-              echo "BUILD_ARGS=--no-default-features --features=tls-rustls,full" >> $GITHUB_OUTPUT
-              ;;
-            *)
-              echo "BUILD_ARGS=--features=${{ matrix.features }}" >> $GITHUB_OUTPUT
-              ;;
-          esac
-      - name: Build and push
-        id: docker_build
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          file: ./Dockerfile
-          platforms: ${{ matrix.platform.arch }}
-          build-args: |
-            BUILD_ARGS=${{ steps.build_args.outputs.BUILD_ARGS }}
-          tags: ${{ env.IMAGE_NAME }}:${{ matrix.platform.tag }}-${{ matrix.features }}
-          push: true
-      # Same build args as above, so the cargo build is a cache hit.
-      - name: Build and push distroless
-        id: docker_build_distroless
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          file: ./Dockerfile
-          target: distroless
-          platforms: ${{ matrix.platform.arch }}
-          build-args: |
-            BUILD_ARGS=${{ steps.build_args.outputs.BUILD_ARGS }}
-          tags: ${{ env.IMAGE_NAME }}:${{ matrix.platform.tag }}-${{ matrix.features }}-distroless
-          push: true
-      - name: Image digest
-        run: |
-          echo "default: ${{ steps.docker_build.outputs.digest }}"
-          echo "distroless: ${{ steps.docker_build_distroless.outputs.digest }}"
-  merge:
-    # Same guard as `build`, spelled out rather than relying on `needs`
-    # to skip this job whenever `build` was skipped.
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-22.04
-    strategy:
-      matrix:
-        features: ['latest', 'full', 'rustls-full']
-    needs: [build] # 等待所有架构构建完成
-    steps:
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - name: Login to Docker Hub
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          username: ${{ secrets.DOCKER_HUB_USERNAME }}
-          password: ${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}
-      - name: Create and push multi-arch manifest
-        run: |
-          docker buildx imagetools create \
-            -t ${{ env.IMAGE_NAME }}:${{ matrix.features }} \
-            ${{ env.IMAGE_NAME }}:amd64-${{ matrix.features }} \
-            ${{ env.IMAGE_NAME }}:arm64-${{ matrix.features }}
-          docker buildx imagetools create \
-            -t ${{ env.IMAGE_NAME }}:${{ matrix.features }}-distroless \
-            ${{ env.IMAGE_NAME }}:amd64-${{ matrix.features }}-distroless \
-            ${{ env.IMAGE_NAME }}:arm64-${{ matrix.features }}-distroless

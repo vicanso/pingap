@@ -301,6 +301,8 @@ docker compose up -d
 # Admin UI: http://localhost/pingap
 ```
 
+Release images are tagged `latest`, `full`, `rustls-full` and `<version>[-full|-rustls-full]`; daily builds from `main` are tagged `nightly`, `nightly-full` and `nightly-rustls-full` (each with a `-distroless` variant).
+
 ### Install binary
 
 ```bash
@@ -524,6 +526,8 @@ mkdir pingap_data
 docker compose up -d
 # 管理后台: http://localhost/pingap
 ```
+
+正式发布镜像标签有 `latest`、`full`、`rustls-full` 与 `<版本>[-full|-rustls-full]`；`main` 每日构建标签为 `nightly`、`nightly-full`、`nightly-rustls-full`（均提供 `-distroless` 变体）。
 
 ### 安装二进制
 
