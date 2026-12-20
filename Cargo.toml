@@ -7,7 +7,7 @@ categories = ["network-programming", "web-programming::http-server"]
 keywords = ["proxy", "http", "gateway"]
 description = "A reverse proxy like nginx"
 license = "Apache-2.0"
-homepage = "https://github.com/vicanso/pingap"
+homepage = "https://pingap.io"
 repository = "https://github.com/vicanso/pingap"
 # Allowlist for the crates.io tarball. `dist/**` must appear here: it is
 # gitignored (produced by `make build-web`) but `rust-embed` in

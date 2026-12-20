@@ -4,7 +4,7 @@ version.workspace = true
 edition = "2024"
 authors = ["Tree Xie <tree.xie@outlook.com>"]
 license = "Apache-2.0"
-homepage = "https://github.com/vicanso/pingap"
+homepage = "https://pingap.io"
 repository = "https://github.com/vicanso/pingap"
 keywords = ["pingap", "plugin"]
 description = "Plugin for pingap"
@@ -15,11 +15,11 @@ name = "pingap_plugin"
 path = "src/lib.rs"
 
 [features]
-geo = ["dep:maxminddb"]
+geo = ["dep:maxminddb", "dep:tor-geoip"]
 
 [dependencies]
 # 0.46's MSRV is 1.91; pingap's floor is 1.96 so this is fine.
-tor-geoip = { workspace = true }
+tor-geoip = { workspace = true, optional = true }
 ahash = { workspace = true }
 arc-swap = { workspace = true }
 argon2 = { workspace = true }
