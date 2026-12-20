@@ -1,6 +1,8 @@
 import React from "react";
+import { Link, useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
 import { useShallow } from "zustand/react/shallow";
+import { LOCATIONS, UPSTREAMS } from "@/routers";
 import {
   Activity,
   CheckCircle2,
@@ -66,12 +68,7 @@ interface RouteMatchResponse {
 }
 
 type EventKindFilter =
-  | "all"
-  | "5xx"
-  | "slow"
-  | "stream_error"
-  | "dry_run"
-  | "reload_fail";
+  "all" | "5xx" | "slow" | "stream_error" | "dry_run" | "reload_fail";
 
 interface RecentEventItem {
   id: number;
@@ -142,18 +139,25 @@ function eventBadgeVariant(
 
 export default function Diagnostics() {
   const diagI18n = useI18n("diagnostics");
+  const [searchParams, setSearchParams] = useSearchParams();
   const [config] = useConfigState(useShallow((state) => [state.data]));
   const serverNames = React.useMemo(
     () => Object.keys(config.servers || {}).sort(),
     [config.servers],
   );
 
+  const serverParam = searchParams.get("server") || "";
+  const methodParam = searchParams.get("method") || "";
+  const hostParam = searchParams.get("host") || "";
+  const pathParam = searchParams.get("path") || "";
+  const autorunParam = searchParams.get("autorun") || "";
+
   // Route Match Simulator state
-  const [server, setServer] = React.useState("");
+  const [server, setServer] = React.useState(() => serverParam);
   const selectedServer = server || serverNames[0] || "";
-  const [method, setMethod] = React.useState("GET");
-  const [host, setHost] = React.useState("");
-  const [path, setPath] = React.useState("/");
+  const [method, setMethod] = React.useState(() => methodParam || "GET");
+  const [host, setHost] = React.useState(() => hostParam);
+  const [path, setPath] = React.useState(() => pathParam || "/");
   const [query, setQuery] = React.useState("");
   const [cookie, setCookie] = React.useState("");
   const [headersText, setHeadersText] = React.useState("");
@@ -161,6 +165,71 @@ export default function Diagnostics() {
   const [simResult, setSimResult] = React.useState<RouteMatchResponse | null>(
     null,
   );
+  const handledAutorunRef = React.useRef("");
+
+  React.useEffect(() => {
+    if (autorunParam !== "1" || serverNames.length === 0) {
+      return;
+    }
+    const targetServer =
+      serverParam && serverNames.includes(serverParam)
+        ? serverParam
+        : serverNames[0] || "";
+    const targetMethod = methodParam || "GET";
+    const targetHost = hostParam;
+    const targetPath = pathParam || "/";
+    const runKey = `${targetServer}|${targetMethod}|${targetHost}|${targetPath}`;
+    if (handledAutorunRef.current === runKey) {
+      return;
+    }
+    handledAutorunRef.current = runKey;
+
+    let active = true;
+    request
+      .post<RouteMatchResponse>("/debug/route-match", {
+        server: targetServer || undefined,
+        method: targetMethod,
+        host: targetHost.trim() || undefined,
+        path: targetPath.trim() || "/",
+      })
+      .then((res) => {
+        if (!active) {
+          return;
+        }
+        setServer(targetServer);
+        setMethod(targetMethod);
+        setHost(targetHost);
+        setPath(targetPath);
+        setSimResult(res.data);
+        setSearchParams(
+          (prev) => {
+            const next = new URLSearchParams(prev);
+            next.delete("autorun");
+            return next;
+          },
+          { replace: true },
+        );
+      })
+      .catch((err) => {
+        if (active) {
+          toast.error(diagI18n("simulateFail"), {
+            description: formatError(err),
+          });
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [
+    autorunParam,
+    serverParam,
+    methodParam,
+    hostParam,
+    pathParam,
+    serverNames,
+    setSearchParams,
+    diagI18n,
+  ]);
 
   const handleSimulate = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -181,7 +250,7 @@ export default function Diagnostics() {
       });
       setSimResult(res.data);
     } catch (err) {
-      toast(diagI18n("simulateFail"), {
+      toast.error(diagI18n("simulateFail"), {
         description: formatError(err),
       });
     } finally {
@@ -209,7 +278,7 @@ export default function Diagnostics() {
       );
       setEvents(res.data.events || []);
     } catch (err) {
-      toast(diagI18n("eventsFetchFail"), {
+      toast.error(diagI18n("eventsFetchFail"), {
         description: formatError(err),
       });
     } finally {
@@ -233,7 +302,7 @@ export default function Diagnostics() {
       })
       .catch((err) => {
         if (active) {
-          toast(diagI18n("eventsFetchFail"), {
+          toast.error(diagI18n("eventsFetchFail"), {
             description: formatError(err),
           });
         }
@@ -401,11 +470,18 @@ export default function Diagnostics() {
                       ) : (
                         <XCircle className="h-4 w-4 text-muted-foreground" />
                       )}
-                      {simResult.matched
-                        ? diagI18n("matchedLocation", {
+                      {simResult.matched ? (
+                        <Link
+                          to={`${LOCATIONS}?name=${encodeURIComponent(simResult.matched.name)}`}
+                          className="text-primary hover:underline"
+                        >
+                          {diagI18n("matchedLocation", {
                             name: simResult.matched.name,
-                          })
-                        : diagI18n("noRouteMatched")}
+                          })}
+                        </Link>
+                      ) : (
+                        diagI18n("noRouteMatched")
+                      )}
                     </CardTitle>
                     <Badge
                       variant="outline"
@@ -423,7 +499,16 @@ export default function Diagnostics() {
                         {diagI18n("upstreamLabel")}
                       </div>
                       <div className="font-mono font-medium break-all">
-                        {simResult.matched.upstream || "—"}
+                        {simResult.matched.upstream ? (
+                          <Link
+                            to={`${UPSTREAMS}?name=${encodeURIComponent(simResult.matched.upstream)}`}
+                            className="text-primary hover:underline"
+                          >
+                            {simResult.matched.upstream}
+                          </Link>
+                        ) : (
+                          "—"
+                        )}
                       </div>
                     </div>
                     <div>
@@ -431,7 +516,16 @@ export default function Diagnostics() {
                         {diagI18n("fallbackUpstreamLabel")}
                       </div>
                       <div className="font-mono font-medium break-all">
-                        {simResult.matched.fallback_upstream || "—"}
+                        {simResult.matched.fallback_upstream ? (
+                          <Link
+                            to={`${UPSTREAMS}?name=${encodeURIComponent(simResult.matched.fallback_upstream)}`}
+                            className="text-primary hover:underline"
+                          >
+                            {simResult.matched.fallback_upstream}
+                          </Link>
+                        ) : (
+                          "—"
+                        )}
                       </div>
                     </div>
                     <div>
@@ -507,7 +601,12 @@ export default function Diagnostics() {
                               className="max-w-[220px] truncate font-mono font-medium"
                               title={item.name}
                             >
-                              {item.name}
+                              <Link
+                                to={`${LOCATIONS}?name=${encodeURIComponent(item.name)}`}
+                                className="text-primary hover:underline"
+                              >
+                                {item.name}
+                              </Link>
                             </TableCell>
                             <TableCell className="figure text-right font-mono">
                               {item.weight}
@@ -516,7 +615,16 @@ export default function Diagnostics() {
                               className="max-w-[220px] truncate font-mono text-xs"
                               title={item.upstream || undefined}
                             >
-                              {item.upstream || "—"}
+                              {item.upstream ? (
+                                <Link
+                                  to={`${UPSTREAMS}?name=${encodeURIComponent(item.upstream)}`}
+                                  className="text-primary hover:underline"
+                                >
+                                  {item.upstream}
+                                </Link>
+                              ) : (
+                                "—"
+                              )}
                             </TableCell>
                             <TableCell>
                               <Badge
@@ -579,18 +687,17 @@ export default function Diagnostics() {
                       "reload_fail",
                     ] as const
                   ).map((kind) => (
-                      <Button
-                        key={kind}
-                        type="button"
-                        size="sm"
-                        variant={kindFilter === kind ? "default" : "ghost"}
-                        className="h-7 cursor-pointer px-2.5 text-xs"
-                        onClick={() => setKindFilter(kind)}
-                      >
-                        {kind === "all" ? diagI18n("filterAll") : kind}
-                      </Button>
-                    ),
-                  )}
+                    <Button
+                      key={kind}
+                      type="button"
+                      size="sm"
+                      variant={kindFilter === kind ? "default" : "ghost"}
+                      className="h-7 cursor-pointer px-2.5 text-xs"
+                      onClick={() => setKindFilter(kind)}
+                    >
+                      {kind === "all" ? diagI18n("filterAll") : kind}
+                    </Button>
+                  ))}
                 </div>
                 <div className="flex items-center gap-2 text-xs text-muted-foreground">
                   <Switch

@@ -2,6 +2,7 @@ import { z } from "zod";
 import sha256hash from "crypto-js/sha256";
 import hex from "crypto-js/enc-hex";
 import { isString } from "radash";
+import i18n from "@/i18n";
 
 import HTTPError from "./http-error";
 export function isError(err: Error | HTTPError | unknown, category: string) {
@@ -12,18 +13,26 @@ export function isError(err: Error | HTTPError | unknown, category: string) {
 }
 
 export function newZodNumber() {
-  const reg = /(^$)|(\d+)/i;
-  return z.string().regex(reg);
+  const reg = /^($|\$(?:ENV|FILE):.+|\d+)$/;
+  return z.string().regex(reg, {
+    error: () => i18n.t("validation.number"),
+  });
 }
 
 export function newZodBytes() {
-  const reg = /(^$)|([(\d+)|(\d+.\d+)]\s?[kmg]i?b)/i;
-  return z.string().regex(reg);
+  const reg =
+    /^($|\$(?:ENV|FILE):.+|0|\d+(?:\.\d+)?\s*(?:[kmgtp]i?b|b|[kmgtp]))$/i;
+  return z.string().regex(reg, {
+    error: () => i18n.t("validation.bytes"),
+  });
 }
 
 export function newZodDuration() {
-  const reg = /(^$)|(\d+[smhd])/i;
-  return z.string().regex(reg);
+  const reg =
+    /^($|\$(?:ENV|FILE):.+|0|(?:\d+(?:\.\d+)?\s*(?:nanos|nsec|ns|usec|us|µs|millis|msec|ms|seconds|second|secs|sec|s|minutes|minute|mins|min|m|hours|hour|hrs|hr|h|days|day|d|weeks|week|wks|wk|w|months|month|M|years|year|yrs|yr|y)\s*)+)$/;
+  return z.string().regex(reg, {
+    error: () => i18n.t("validation.duration"),
+  });
 }
 
 export function omitEmptyArrayString(data: Record<string, unknown>) {

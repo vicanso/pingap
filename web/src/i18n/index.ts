@@ -16,10 +16,12 @@ export function useI18n(namespace?: string) {
   const { t } = useTranslation();
   if (namespace) {
     return (key: string, options?: TOptions) => {
-      return t(`${namespace}.${key}`, options);
+      const fullKey = `${namespace}.${key}`;
+      return options ? t(fullKey, options) : t(fullKey);
     };
   }
-  return (key: string, options?: TOptions) => t(key, options);
+  return (key: string, options?: TOptions) =>
+    options ? t(key, options) : t(key);
 }
 
 i18n

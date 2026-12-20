@@ -1,3 +1,5 @@
+import { Check, LoaderCircle, PlugZap } from "lucide-react";
+import { toast } from "sonner";
 import { LoadingPage } from "@/components/loading";
 import useConfigState from "@/states/config";
 import { ExForm, ExFormItem } from "@/components/ex-form";
@@ -11,10 +13,18 @@ import {
   getPluginSteps,
 } from "@/constants";
 import { PLUGIN_FIELDS } from "@/plugin-fields";
-import { useSearchParams } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import { useShallow } from "zustand/react/shallow";
 import useBasicState from "@/states/basic";
-import { newZodDuration, omitEmptyArrayString } from "@/helpers/util";
+import {
+  formatError,
+  newZodDuration,
+  omitEmptyArrayString,
+} from "@/helpers/util";
+import {
+  getDeleteBlockers,
+  getPluginMountedLocations,
+} from "@/helpers/config-relations";
 import History from "@/pages/History";
 import { EntityBadge } from "@/components/config-entity-badge";
 import { PageShell } from "@/components/page-shell";
@@ -26,7 +36,13 @@ import {
 import { ConfigEntitySummary } from "@/components/config-entity-summary";
 import { sortIntoSections } from "@/components/ex-form-sections";
 import { PluginPresetDialog } from "@/components/plugin-preset-dialog";
-import { PLUGINS } from "@/routers";
+import { Button } from "@/components/ui/button";
+import {
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+} from "@/components/ui/popover";
+import { LOCATIONS, PLUGINS } from "@/routers";
 
 function getPluginConfig(
   name: string,
@@ -66,6 +82,8 @@ export default function Plugins() {
     (pluginConfig.category as string) || "",
   );
   const [draftName, setDraftName] = React.useState("");
+  const [mountOpen, setMountOpen] = React.useState(false);
+  const [mountingLoc, setMountingLoc] = React.useState<string | null>(null);
 
   if (!initialized) {
     return <LoadingPage />;
@@ -84,6 +102,15 @@ export default function Plugins() {
         key: "category",
         label: pluginI18n("category"),
         render: (value) => <EntityText value={value?.category as string} />,
+      },
+      {
+        key: "locations",
+        label: pluginI18n("locations"),
+        render: (_value, name) => (
+          <EntityText
+            value={getPluginMountedLocations(config, name).join(", ")}
+          />
+        ),
       },
     ];
     if (hasStep) {
@@ -243,6 +270,47 @@ export default function Plugins() {
     });
   };
 
+  const mountedLocations =
+    currentPlugin !== newPlugin
+      ? getPluginMountedLocations(config, currentPlugin)
+      : [];
+  const locationNames = Object.keys(config.locations || {}).sort();
+  const deleteBlockers =
+    currentPlugin !== newPlugin
+      ? getDeleteBlockers(config, "plugin", currentPlugin)
+      : [];
+
+  const handleToggleMountLocation = async (locName: string) => {
+    if (basicInfo.read_only || mountingLoc) {
+      return;
+    }
+    const locConf = config.locations?.[locName];
+    if (!locConf) {
+      return;
+    }
+    const currentList = locConf.plugins || [];
+    const hasPlugin = currentList.includes(currentPlugin);
+    const nextPlugins = hasPlugin
+      ? currentList.filter((p) => p !== currentPlugin)
+      : [...currentList, currentPlugin];
+    const nextData: Record<string, unknown> = {
+      ...locConf,
+      plugins: nextPlugins,
+    };
+    omitEmptyArrayString(nextData);
+    setMountingLoc(locName);
+    try {
+      await update("location", locName, nextData);
+      toast.success(pluginI18n("mountSaved"));
+    } catch (err) {
+      toast.error(i18n("saveConfigFail"), {
+        description: formatError(err),
+      });
+    } finally {
+      setMountingLoc(null);
+    }
+  };
+
   return (
     <PageShell
       title={pluginI18n("title")}
@@ -255,13 +323,59 @@ export default function Plugins() {
       }
       actions={
         currentPlugin !== newPlugin ? (
-          <History
-            category="plugin"
-            name={currentPlugin}
-            onRestore={async (data) => {
-              await update("plugin", currentPlugin, data);
-            }}
-          />
+          <div className="flex flex-wrap items-center gap-2">
+            {!basicInfo.read_only && locationNames.length > 0 && (
+              <Popover open={mountOpen} onOpenChange={setMountOpen}>
+                <PopoverTrigger asChild>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="cursor-pointer"
+                  >
+                    <PlugZap className="size-3.5" />
+                    {pluginI18n("mountToLocations")}
+                  </Button>
+                </PopoverTrigger>
+                <PopoverContent align="end" className="w-64 p-2">
+                  <p className="px-2 py-1 text-[11.5px] font-medium text-muted-foreground">
+                    {pluginI18n("mountHint")}
+                  </p>
+                  <div className="mt-1 max-h-56 space-y-0.5 overflow-y-auto overscroll-contain">
+                    {locationNames.map((locName) => {
+                      const mounted = mountedLocations.includes(locName);
+                      const busy = mountingLoc === locName;
+                      return (
+                        <button
+                          key={locName}
+                          type="button"
+                          disabled={mountingLoc !== null}
+                          onClick={() => handleToggleMountLocation(locName)}
+                          className="flex w-full cursor-pointer items-center justify-between gap-2 rounded px-2 py-1.5 text-left text-xs transition-colors hover:bg-accent disabled:opacity-60"
+                        >
+                          <span className="machine min-w-0 truncate">
+                            {locName}
+                          </span>
+                          {busy ? (
+                            <LoaderCircle className="size-3.5 shrink-0 animate-spin text-muted-foreground" />
+                          ) : mounted ? (
+                            <Check className="size-3.5 shrink-0 text-primary" />
+                          ) : null}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </PopoverContent>
+              </Popover>
+            )}
+            <History
+              category="plugin"
+              name={currentPlugin}
+              onRestore={async (data) => {
+                await update("plugin", currentPlugin, data);
+              }}
+            />
+          </div>
         ) : undefined
       }
     >
@@ -277,6 +391,26 @@ export default function Plugins() {
               value: currentPlugin,
               mono: true,
             },
+            ...(mountedLocations.length > 0
+              ? [
+                  {
+                    label: pluginI18n("locations"),
+                    value: (
+                      <span className="inline-flex flex-wrap justify-end gap-1">
+                        {mountedLocations.map((loc) => (
+                          <Link
+                            key={loc}
+                            to={`${LOCATIONS}?name=${encodeURIComponent(loc)}`}
+                            className="machine rounded border border-border bg-surface-subtle px-1.5 py-0.5 text-[11px] text-primary hover:underline"
+                          >
+                            {loc}
+                          </Link>
+                        ))}
+                      </span>
+                    ),
+                  },
+                ]
+              : []),
             // Surface a few scalar options so More Settings is not a black box.
             ...Object.entries(pluginConfig)
               .filter(([key, value]) => {
@@ -307,6 +441,7 @@ export default function Plugins() {
         items={items}
         schema={schema}
         defaultShow={defaultShow}
+        deleteBlockers={deleteBlockers}
         allowSave={
           currentPlugin === newPlugin &&
           Boolean(currentCategory) &&

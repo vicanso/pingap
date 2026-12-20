@@ -9,6 +9,7 @@ import {
 import { MainSidebar } from "@/components/sidebar-nav";
 import { MainHeader } from "@/components/header";
 import { CommandPalette } from "@/components/command-palette";
+import { QuickSiteWizard } from "@/components/quick-site-wizard";
 import Logo from "@/assets/pingap.png";
 import useBasicState from "@/states/basic";
 import { useShallow } from "zustand/react/shallow";
@@ -123,6 +124,10 @@ export default function Root() {
   const sidebarOpen = window.localStorage.getItem(key);
   const [open, setOpen] = useState(sidebarOpen == "true" || !sidebarOpen);
   const [commandOpen, setCommandOpen] = useState(false);
+  const [quickSiteOpen, setQuickSiteOpen] = useState(false);
+  const [quickSiteScenario, setQuickSiteScenario] = useState<
+    "proxy" | "static"
+  >("proxy");
   // The mobile sheet is always full width; ignore the desktop collapse state there.
   const isMobile = useIsCompact();
   const showBrand = open || isMobile;
@@ -149,7 +154,7 @@ export default function Root() {
         goToLogin();
         return;
       }
-      toast(t("fetchFail"), {
+      toast.error(t("fetchFail"), {
         description: formatError(err),
       });
     }
@@ -199,7 +204,22 @@ export default function Root() {
           <Outlet />
         </div>
       </SidebarInset>
-      <CommandPalette open={commandOpen} onOpenChange={setCommandOpen} />
+      <CommandPalette
+        open={commandOpen}
+        onOpenChange={setCommandOpen}
+        onOpenQuickSite={(scenario) => {
+          setQuickSiteScenario(scenario);
+          setQuickSiteOpen(true);
+        }}
+      />
+      {!basicInfo.read_only && (
+        <QuickSiteWizard
+          hideTrigger
+          open={quickSiteOpen}
+          onOpenChange={setQuickSiteOpen}
+          defaultScenario={quickSiteScenario}
+        />
+      )}
     </SidebarProvider>
   );
 }

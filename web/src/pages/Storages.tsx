@@ -4,7 +4,11 @@ import { ExForm, ExFormItem } from "@/components/ex-form";
 import { z } from "zod";
 import { useI18n } from "@/i18n";
 import { ExFormItemCategory, newStringOptions } from "@/constants";
-import { useSearchParams } from "react-router-dom";
+import {
+  getDeleteBlockers,
+  getStorageReferencingEntities,
+} from "@/helpers/config-relations";
+import { Link, useSearchParams } from "react-router-dom";
 import { useShallow } from "zustand/react/shallow";
 import History from "@/pages/History";
 import { EntityBadge } from "@/components/config-entity-badge";
@@ -160,6 +164,15 @@ export default function Storages() {
     });
   };
 
+  const referencingEntities =
+    currentStorage !== newStorage
+      ? getStorageReferencingEntities(config, currentStorage)
+      : [];
+  const deleteBlockers =
+    currentStorage !== newStorage
+      ? getDeleteBlockers(config, "storage", currentStorage)
+      : [];
+
   return (
     <PageShell
       title={storageI18n("title")}
@@ -196,6 +209,26 @@ export default function Storages() {
               label: storageI18n("secret"),
               value: storageConfig.secret ? "••••••" : "—",
             },
+            ...(referencingEntities.length > 0
+              ? [
+                  {
+                    label: storageI18n("referencedBy"),
+                    value: (
+                      <span className="inline-flex flex-wrap justify-end gap-1">
+                        {referencingEntities.map((ref) => (
+                          <Link
+                            key={`${ref.category}:${ref.name}`}
+                            to={ref.to}
+                            className="machine rounded border border-border bg-surface-subtle px-1.5 py-0.5 text-[11px] text-primary hover:underline"
+                          >
+                            {ref.category}:{ref.name}
+                          </Link>
+                        ))}
+                      </span>
+                    ),
+                  },
+                ]
+              : []),
           ]}
         />
       )}
@@ -204,6 +237,7 @@ export default function Storages() {
         key={`${currentStorage}-${version}`}
         items={items}
         schema={schema}
+        deleteBlockers={deleteBlockers}
         onRemove={currentStorage === newStorage ? undefined : onRemove}
         onSave={async (value) => {
           let name = currentStorage;

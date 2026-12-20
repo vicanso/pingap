@@ -31,6 +31,8 @@ export default {
   optionYes: "是",
   optionNo: "否",
   optionUnset: "未设置",
+  optionDefaultYes: "默认：是",
+  optionDefaultNo: "默认：否",
   importEmpty: "请先粘贴 TOML 配置再导入。",
   fetchTomlFailTitle: "加载toml配置失败",
   copyConfigFail: "复制配置失败",
@@ -40,6 +42,19 @@ export default {
   saveFailTitle: "保存配置失败",
   saveSuccessTitle: "保存配置成功",
   saveSuccessDescription: "配置已成功保存",
+  saveRestartRequiredTitle: "已保存 — 部分变更需重启生效",
+  saveRestartRequiredDescription: "待重启生效项：{{items}}",
+  holdToRemove: "长按确认删除",
+  holdingToRemove: "继续按住…",
+  holdToRemoveTips: "按住按钮 1.2 秒以永久删除该配置，松开即可取消。",
+  removeBlockedTitle: "仍被其他配置引用，无法直接删除",
+  removeBlockedTips: "请先前往以下关联配置解除引用后再删除：",
+  validation: {
+    number: "请输入非负整数，或 $ENV: / $FILE: 引用",
+    bytes: "字节大小格式无效（例如 10m、512kb、1GiB 或 0）",
+    duration: "时长格式无效（例如 500ms、10s、5m、1h 或 0）",
+    checkFields: "部分字段格式有误，请检查标红项后再保存。",
+  },
   removeFailTitle: "删除配置失败",
   removeSuccessTitle: "删除配置成功",
   removeSuccessDescription: "配置已成功删除",
@@ -77,6 +92,10 @@ export default {
     moveDown: "下移",
     reset: "重置修改",
     filterOptions: "筛选可选项…",
+    credentialPlaceholder: "输入 user:password 自动编码为 Base64",
+    addBase64: "编码并添加",
+    credentialEncoded: "已将 user:password 编码为 Base64 并添加",
+    credentialInvalid: "请按 user:password 格式输入账号与密码",
   },
   configPage: {
     importConfirmTitle: "确认导入并覆盖当前配置？",
@@ -153,7 +172,8 @@ export default {
     forceOverwrite: "强制覆盖保存",
     forceRemove: "强制删除",
     reloadedToast: "已刷新存储中的最新配置",
-    historyConflictToast: "该条目在恢复前已被并发修改，已刷新最新配置，请重新确认后再恢复。",
+    historyConflictToast:
+      "该条目在恢复前已被并发修改，已刷新最新配置，请重新确认后再恢复。",
   },
   quickSite: {
     trigger: "快速建站",
@@ -200,6 +220,21 @@ export default {
     createSuccessDescription:
       "已保存 Upstream {{upstream}}、Location {{location}} 与 Server {{server}}。",
     createFailTitle: "快速建站失败",
+    scenarioLabel: "站点类型",
+    scenarioProxy: "反向代理后端",
+    scenarioStatic: "静态站点 / SPA",
+    dirPathLabel: "静态文件目录路径",
+    dirPathPlaceholder: "/var/www/dist",
+    spaFallbackLabel: "单页应用路由回退 (index.html)",
+    spaFallbackHint:
+      "当访问路径不存在对应静态文件时回退到 index.html，适配 React / Vue 前端路由。",
+    autoIndexLabel: "开启目录索引浏览 (autoindex)",
+    autoIndexHint: "当目录下不存在 index.html 时生成目录文件列表页面。",
+    dirPathRequired: "请输入要托管的本地静态目录路径。",
+    nameExists: "名为“{{name}}”的配置已存在，请换用其他站点名称。",
+    cleanedUrlsNotice:
+      "已自动去除 http(s):// 前缀（Upstream 仅需填写 host:port）。",
+    testRoute: "测试路由匹配",
   },
   pluginPreset: {
     trigger: "策略预设与访问控制",
@@ -346,6 +381,21 @@ export default {
   },
   home: {
     dashboard: "仪表盘",
+    quickStartTitle: "快速开始 — 一分钟完成首个站点配置",
+    quickStartDesc:
+      "Pingap 通过 Server（监听端口）→ Location（路由与插件）→ Upstream（后端节点）串联流量，选择常见场景即可一键生成：",
+    quickStartProxyTitle: "反向代理后端服务",
+    quickStartProxyDesc:
+      "将本地或内网服务（Node / Go / Python / 容器）对外发布，支持自动申请 Let's Encrypt 证书、压缩与安全响应头。",
+    quickStartProxyCta: "创建反向代理",
+    quickStartStaticTitle: "托管静态文件 / 前端 SPA",
+    quickStartStaticDesc:
+      "直接托管构建后的前端静态目录（如 /var/www/dist），支持 React / Vue 单页应用路由回退。",
+    quickStartStaticCta: "创建静态站点",
+    quickStartImportTitle: "从 Nginx / Caddy 迁移导入",
+    quickStartImportDesc:
+      "粘贴现有的 nginx.conf 或 Caddyfile 配置片段，自动转换为 Pingap TOML 并预览差异后导入。",
+    quickStartImportCta: "转换并导入",
     basic: "基础信息",
     pid: "进程 ID",
     threads: "线程",
@@ -613,6 +663,8 @@ export default {
   },
   server: {
     title: "服务配置",
+    tls443Warning:
+      "当前监听包含 443 端口但未开启“全局证书”——请在 TLS 分组开启全局证书并配置证书，否则 HTTPS 握手将失败。",
     description: "配置服务的监听地址、TLS以及关联的Location",
     add: "新增服务",
     summary_one: "已配置 {{count}} 个服务",
@@ -843,6 +895,15 @@ export default {
   },
   location: {
     title: "路由配置",
+    servers: "挂载的服务",
+    unmountedBadge: "未挂载",
+    unmountedWarning:
+      "当前 Location 尚未挂载到任何 Server 的关联列表中，流量暂时无法命中此路由。",
+    attachServer: "挂载到 {{server}}",
+    mountOnSaveTitle: "保存时同时挂载到以下 Server",
+    mountOnSaveHint:
+      "选中的 Server 会自动将此 Location 加入路由列表，避免保存后忘挂载导致 404。",
+    testRoute: "测试路由",
     description: "配置请求的路由规则、上游服务与插件",
     add: "新增Location",
     summary_one: "已配置 {{count}} 个Location",
@@ -915,6 +976,11 @@ export default {
   },
   upstream: {
     title: "上游服务配置",
+    staticHostnameWarning:
+      "提示：static 服务发现仅在启动或重载时解析一次域名；若后端容器或云服务 IP 会动态变化，建议将服务发现切换为 dns。",
+    schemeInAddrWarning:
+      "上游地址只需填写 host:port（无需 http:// 或 https:// 前缀）；若后端为 HTTPS，请填写 :443 并在“协议与TLS”中配置 SNI。",
+    referencedBy: "被以下配置引用",
     description: "配置上游服务的节点地址、健康检查与连接参数",
     add: "新增上游服务",
     summary_one: "已配置 {{count}} 个上游服务",
@@ -1046,6 +1112,8 @@ export default {
   },
   certificate: {
     title: "证书配置",
+    noGlobalCertificatesWarning:
+      "当前没有任何 Server 或 Stream 开启“全局证书”；请在监听 443 的服务中将“全局证书”设为“是”，证书才会生效。",
     description: "配置TLS证书，支持手动配置或Acme自动申请",
     add: "新增证书",
     summary_one: "已配置 {{count}} 个证书",
@@ -1137,6 +1205,10 @@ export default {
   },
   plugin: {
     title: "插件配置",
+    locations: "已挂载路由",
+    mountToLocations: "挂载到路由",
+    mountHint: "勾选需要启用此插件的 Location：",
+    mountSaved: "已更新路由的插件挂载关系",
     description: "配置用于扩展请求与响应处理的插件",
     add: "新增插件",
     summary_one: "已配置 {{count}} 个插件",
@@ -1827,6 +1899,7 @@ export default {
   },
   storage: {
     title: "存储配置",
+    referencedBy: "被以下配置引用",
     description: "配置用于存放令牌等共享数据的键值存储",
     add: "新增存储",
     summary_one: "已配置 {{count}} 个存储",

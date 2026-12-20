@@ -39,7 +39,6 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
   Tooltip,
   TooltipContent,
-  TooltipProvider,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import request from "@/helpers/request";
@@ -122,7 +121,7 @@ export function MainHeader({
         await navigator.clipboard.writeText(data.value);
       }
     } catch (err) {
-      toast(t("aesFail"), {
+      toast.error(t("aesFail"), {
         description: formatError(err),
       });
     } finally {
@@ -135,12 +134,13 @@ export function MainHeader({
   const confirmRestart = async () => {
     // A restart that is refused says why: a new address that cannot be
     // bound, a replacement that did not come up.
+    const toastId = toast.loading(t("restartPending"));
     try {
-      toast(t("restartPending"));
       await restart();
-      toast(t("restartSuccess"));
+      toast.success(t("restartSuccess"), { id: toastId });
     } catch (err) {
-      toast(t("restartFail"), {
+      toast.error(t("restartFail"), {
+        id: toastId,
         description: formatError(err),
       });
     }
@@ -174,7 +174,7 @@ export function MainHeader({
       <button
         type="button"
         className={cn(
-          "cursor-pointer rounded-md px-2 py-1 text-[12.5px] font-medium transition-colors sm:px-3",
+          "cursor-pointer rounded-md px-2 py-1 text-[12.5px] font-medium transition-[color,background-color,transform] duration-150 ease-out active:scale-[0.98] sm:px-3",
           isZh
             ? "bg-card text-foreground"
             : "text-muted-foreground hover:text-foreground",
@@ -189,7 +189,7 @@ export function MainHeader({
       <button
         type="button"
         className={cn(
-          "cursor-pointer rounded-md px-2 py-1 text-[12.5px] font-medium transition-colors sm:px-3",
+          "cursor-pointer rounded-md px-2 py-1 text-[12.5px] font-medium transition-[color,background-color,transform] duration-150 ease-out active:scale-[0.98] sm:px-3",
           !isZh
             ? "bg-card text-foreground"
             : "text-muted-foreground hover:text-foreground",
@@ -252,7 +252,7 @@ export function MainHeader({
       await navigator.clipboard.writeText(value);
       toast.success(t("header.copied"));
     } catch (err) {
-      toast(t("copyConfigFail"), {
+      toast.error(t("copyConfigFail"), {
         description: formatError(err),
       });
     }
@@ -390,7 +390,7 @@ export function MainHeader({
               key={mode}
               type="button"
               className={cn(
-                "cursor-pointer rounded-md px-3 py-1 text-xs font-medium transition-colors",
+                "cursor-pointer rounded-md px-3 py-1 text-xs font-medium transition-[color,background-color,transform] duration-150 ease-out active:scale-[0.98]",
                 aesType === mode
                   ? "bg-card text-foreground"
                   : "text-muted-foreground hover:text-foreground",
@@ -512,7 +512,7 @@ export function MainHeader({
               key={mode}
               type="button"
               className={cn(
-                "cursor-pointer rounded-md px-3 py-1 text-xs font-medium transition-colors",
+                "cursor-pointer rounded-md px-3 py-1 text-xs font-medium transition-[color,background-color,transform] duration-150 ease-out active:scale-[0.98]",
                 base64Type === mode
                   ? "bg-card text-foreground"
                   : "text-muted-foreground hover:text-foreground",
@@ -585,98 +585,96 @@ export function MainHeader({
   );
 
   return (
-    <TooltipProvider delayDuration={200}>
-      <header
-        className={cn(
-          "flex h-[calc(3rem+env(safe-area-inset-top))] min-h-12 shrink-0 items-center gap-1.5 bg-background pt-[env(safe-area-inset-top)] pr-[max(0.75rem,env(safe-area-inset-right))] pl-[max(0.75rem,env(safe-area-inset-left))] sm:gap-2 sm:pr-[max(1.25rem,env(safe-area-inset-right))] sm:pl-[max(1.25rem,env(safe-area-inset-left))]",
-          className,
-        )}
-      >
-        <SidebarTrigger className={cn(iconBtnClass, "-ml-0.5")} />
-        <div className="mx-1 h-4 w-px shrink-0 bg-border" />
-        {liveReadout}
-        <div className="flex-1" />
-        <div className="flex items-center gap-1 sm:gap-2">
-          {onOpenCommandPalette && (
-            <>
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon"
-                className={cn(iconBtnClass, "md:hidden")}
-                aria-label={t("header.search")}
-                onClick={onOpenCommandPalette}
-              >
-                <Search className="size-4" strokeWidth={1.8} />
-              </Button>
-              <button
-                type="button"
-                onClick={onOpenCommandPalette}
-                className="hidden h-8 cursor-pointer items-center gap-2 rounded-md border border-border bg-card/70 px-2.5 text-xs text-muted-foreground transition-colors hover:bg-card hover:text-foreground md:inline-flex"
-              >
-                <Search className="size-3.5 shrink-0" />
-                <span>{t("header.search")}</span>
-                <kbd className="machine rounded border border-border bg-muted px-1 py-0.5 text-[10px] leading-none">
-                  ⌘K
-                </kbd>
-              </button>
-            </>
-          )}
-          {/* Language pill is wide; on phones it moves into Settings. */}
-          <div className="hidden sm:block">{languageSwitch}</div>
-          {devSlot}
-          <Popover>
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <PopoverTrigger asChild>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon"
-                    className={iconBtnClass}
-                    aria-label={t("header.tools")}
-                  >
-                    <Wrench className="size-4" strokeWidth={1.8} />
-                  </Button>
-                </PopoverTrigger>
-              </TooltipTrigger>
-              <TooltipContent side="bottom">{t("header.tools")}</TooltipContent>
-            </Tooltip>
-            <PopoverContent
-              className="w-[min(400px,calc(100vw-2rem))]"
-              align="end"
+    <header
+      className={cn(
+        "flex h-[calc(3rem+env(safe-area-inset-top))] min-h-12 shrink-0 items-center gap-1.5 bg-background pt-[env(safe-area-inset-top)] pr-[max(0.75rem,env(safe-area-inset-right))] pl-[max(0.75rem,env(safe-area-inset-left))] sm:gap-2 sm:pr-[max(1.25rem,env(safe-area-inset-right))] sm:pl-[max(1.25rem,env(safe-area-inset-left))]",
+        className,
+      )}
+    >
+      <SidebarTrigger className={cn(iconBtnClass, "-ml-0.5")} />
+      <div className="mx-1 h-4 w-px shrink-0 bg-border" />
+      {liveReadout}
+      <div className="flex-1" />
+      <div className="flex items-center gap-1 sm:gap-2">
+        {onOpenCommandPalette && (
+          <>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              className={cn(iconBtnClass, "md:hidden")}
+              aria-label={t("header.search")}
+              onClick={onOpenCommandPalette}
             >
-              <Tabs defaultValue="base64" className="w-full">
-                <TabsList className="grid w-full grid-cols-2">
-                  <TabsTrigger value="base64">Base64</TabsTrigger>
-                  <TabsTrigger value="aes">AES</TabsTrigger>
-                </TabsList>
-                {base64Tab}
-                {aesTab}
-              </Tabs>
-            </PopoverContent>
-          </Popover>
+              <Search className="size-4" strokeWidth={1.8} />
+            </Button>
+            <button
+              type="button"
+              onClick={onOpenCommandPalette}
+              className="hidden h-8 cursor-pointer items-center gap-2 rounded-md border border-border bg-card/70 px-2.5 text-xs text-muted-foreground transition-[color,background-color,transform] duration-150 ease-out hover:bg-card hover:text-foreground active:scale-[0.98] md:inline-flex"
+            >
+              <Search className="size-3.5 shrink-0" />
+              <span>{t("header.search")}</span>
+              <kbd className="machine rounded border border-border bg-muted px-1 py-0.5 text-[10px] leading-none">
+                ⌘K
+              </kbd>
+            </button>
+          </>
+        )}
+        {/* Language pill is wide; on phones it moves into Settings. */}
+        <div className="hidden sm:block">{languageSwitch}</div>
+        {devSlot}
+        <Popover>
           <Tooltip>
             <TooltipTrigger asChild>
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon"
-                className={iconBtnClass}
-                aria-label={t("header.config")}
-                onClick={(e) => {
-                  e.preventDefault();
-                  goToConfig();
-                }}
-              >
-                <FileCode2 className="size-4" strokeWidth={1.8} />
-              </Button>
+              <PopoverTrigger asChild>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  className={iconBtnClass}
+                  aria-label={t("header.tools")}
+                >
+                  <Wrench className="size-4" strokeWidth={1.8} />
+                </Button>
+              </PopoverTrigger>
             </TooltipTrigger>
-            <TooltipContent side="bottom">{t("header.config")}</TooltipContent>
+            <TooltipContent side="bottom">{t("header.tools")}</TooltipContent>
           </Tooltip>
-          {settingsMenu}
-        </div>
-      </header>
-    </TooltipProvider>
+          <PopoverContent
+            className="w-[min(400px,calc(100vw-2rem))]"
+            align="end"
+          >
+            <Tabs defaultValue="base64" className="w-full">
+              <TabsList className="grid w-full grid-cols-2">
+                <TabsTrigger value="base64">Base64</TabsTrigger>
+                <TabsTrigger value="aes">AES</TabsTrigger>
+              </TabsList>
+              {base64Tab}
+              {aesTab}
+            </Tabs>
+          </PopoverContent>
+        </Popover>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              className={iconBtnClass}
+              aria-label={t("header.config")}
+              onClick={(e) => {
+                e.preventDefault();
+                goToConfig();
+              }}
+            >
+              <FileCode2 className="size-4" strokeWidth={1.8} />
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent side="bottom">{t("header.config")}</TooltipContent>
+        </Tooltip>
+        {settingsMenu}
+      </div>
+    </header>
   );
 }

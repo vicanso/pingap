@@ -24,7 +24,7 @@ import {
 import { ConfigEntitySummary } from "@/components/config-entity-summary";
 import { sortIntoSections } from "@/components/ex-form-sections";
 import { CERTIFICATES } from "@/routers";
-import { Check } from "lucide-react";
+import { AlertTriangle, Check } from "lucide-react";
 import React from "react";
 
 function getCertificateConfig(
@@ -297,7 +297,7 @@ export default function Certificates() {
       defaultValue: certificateConfig.is_default,
       span: 3,
       category: ExFormItemCategory.RADIOS,
-      options: newBooleanOptions(),
+      options: newBooleanOptions(false),
     },
     {
       name: "dns_challenge",
@@ -307,7 +307,7 @@ export default function Certificates() {
       defaultValue: certificateConfig.dns_challenge,
       span: 3,
       category: ExFormItemCategory.RADIOS,
-      options: newBooleanOptions(),
+      options: newBooleanOptions(false),
     },
     {
       name: "tls_alpn_challenge",
@@ -318,7 +318,7 @@ export default function Certificates() {
       defaultValue: certificateConfig.tls_alpn_challenge,
       span: 3,
       category: ExFormItemCategory.RADIOS,
-      options: newBooleanOptions(),
+      options: newBooleanOptions(false),
     },
     {
       name: "dns_provider",
@@ -355,7 +355,7 @@ export default function Certificates() {
       defaultValue: certificateConfig.is_ca,
       span: 3,
       category: ExFormItemCategory.RADIOS,
-      options: newBooleanOptions(),
+      options: newBooleanOptions(false),
     },
     {
       name: "buffer_days",
@@ -447,7 +447,7 @@ export default function Certificates() {
       defaultValue: certificateConfig.ocsp_stapling,
       span: 6,
       category: ExFormItemCategory.RADIOS,
-      options: newBooleanOptions(),
+      options: newBooleanOptions(false),
     },
     {
       name: "remark",
@@ -557,6 +557,13 @@ export default function Certificates() {
   };
 
   const info = infos[currentCertificate];
+  const serverEntries = Object.values(config.servers || {});
+  const streamEntries = Object.values(config.streams || {});
+  const hasAnyListeners = serverEntries.length > 0 || streamEntries.length > 0;
+  const anyGlobalCert =
+    serverEntries.some((s) => s?.global_certificates) ||
+    streamEntries.some((s) => s?.global_certificates);
+  const showNoGlobalCertWarning = hasAnyListeners && !anyGlobalCert;
 
   return (
     <PageShell
@@ -660,6 +667,15 @@ export default function Certificates() {
             },
           ]}
         />
+      )}
+      {showNoGlobalCertWarning && (
+        <div
+          role="status"
+          className="mb-4 flex items-start gap-2.5 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-700 dark:text-amber-300"
+        >
+          <AlertTriangle className="mt-0.5 size-4 shrink-0" />
+          <span>{certificateI18n("noGlobalCertificatesWarning")}</span>
+        </div>
       )}
       <ExForm
         category="certificate"

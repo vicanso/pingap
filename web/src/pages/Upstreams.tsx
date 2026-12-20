@@ -1,5 +1,5 @@
 import React from "react";
-import { TriangleAlert } from "lucide-react";
+import { Info, TriangleAlert } from "lucide-react";
 import { LoadingPage } from "@/components/loading";
 import { useI18n } from "@/i18n";
 import useConfigState, { Upstream } from "@/states/config";
@@ -16,7 +16,12 @@ import {
   newZodDuration,
   omitEmptyArrayString,
 } from "@/helpers/util";
-import { useSearchParams } from "react-router-dom";
+import {
+  getDeleteBlockers,
+  getUpstreamReferencingEntities,
+  upstreamHasHostnameWithStaticDiscovery,
+} from "@/helpers/config-relations";
+import { Link, useSearchParams } from "react-router-dom";
 import { useShallow } from "zustand/react/shallow";
 import History from "@/pages/History";
 import { EntityBadge } from "@/components/config-entity-badge";
@@ -199,6 +204,9 @@ export default function Upstreams() {
 
   const upstreamConfig = getUpstreamConfig(currentUpstream, config.upstreams);
 
+  const healthTarget =
+    currentUpstream === newUpstream ? "backend" : currentUpstream;
+
   const items: ExFormItem[] = [
     {
       name: "addrs",
@@ -280,6 +288,12 @@ export default function Upstreams() {
       defaultValue: upstreamConfig.algo,
       span: 3,
       category: ExFormItemCategory.TEXT,
+      presets: [
+        { label: "round_robin", value: "round_robin" },
+        { label: "hash:cookie:SESSIONID", value: "hash:cookie:SESSIONID" },
+        { label: "hash:ip", value: "hash:ip" },
+        { label: "least_conn", value: "least_conn" },
+      ],
     },
     {
       name: "fail_open",
@@ -290,7 +304,7 @@ export default function Upstreams() {
       defaultValue: upstreamConfig.fail_open,
       span: 3,
       category: ExFormItemCategory.RADIOS,
-      options: newBooleanOptions(),
+      options: newBooleanOptions(false),
     },
     {
       name: "slow_start",
@@ -310,6 +324,16 @@ export default function Upstreams() {
       defaultValue: upstreamConfig.health_check,
       span: 3,
       category: ExFormItemCategory.TEXT,
+      presets: [
+        {
+          label: `http://${healthTarget}/health`,
+          value: `http://${healthTarget}/health`,
+        },
+        {
+          label: `tcp://${healthTarget}?connection_timeout=3s`,
+          value: `tcp://${healthTarget}?connection_timeout=3s`,
+        },
+      ],
     },
     {
       name: "connection_timeout",
@@ -496,6 +520,7 @@ export default function Upstreams() {
       defaultValue: upstreamConfig.sni,
       span: 3,
       category: ExFormItemCategory.TEXT,
+      presets: [{ label: "$host", value: "$host" }],
     },
     {
       name: "verify_cert",
@@ -561,7 +586,7 @@ export default function Upstreams() {
       defaultValue: upstreamConfig.ipv4_only,
       span: 6,
       category: ExFormItemCategory.RADIOS,
-      options: newBooleanOptions(),
+      options: newBooleanOptions(false),
     },
     {
       name: "enable_tracer",
@@ -571,7 +596,7 @@ export default function Upstreams() {
       defaultValue: upstreamConfig.enable_tracer,
       span: 3,
       category: ExFormItemCategory.RADIOS,
-      options: newBooleanOptions(),
+      options: newBooleanOptions(false),
     },
     {
       name: "enable_backend_stats",
@@ -669,7 +694,7 @@ export default function Upstreams() {
       defaultValue: upstreamConfig.tcp_fast_open,
       span: 3,
       category: ExFormItemCategory.RADIOS,
-      options: newBooleanOptions(),
+      options: newBooleanOptions(false),
     },
     {
       name: "tcp_user_timeout",
@@ -794,8 +819,26 @@ export default function Upstreams() {
   ) as string[] | undefined;
   const liveSni = ("sni" in livePatch ? livePatch.sni : upstreamConfig.sni) as
     string | undefined;
+  const liveDiscovery = (
+    "discovery" in livePatch ? livePatch.discovery : upstreamConfig.discovery
+  ) as string | undefined;
   const showPort443SniWarning =
     hasPort443(liveAddrs) && !(liveSni || "").trim();
+  const showSchemeInAddrWarning = (liveAddrs || []).some((entry) =>
+    /^https?:\/\//i.test(entry.trim()),
+  );
+  const showStaticHostnameHint = upstreamHasHostnameWithStaticDiscovery(
+    liveAddrs,
+    liveDiscovery,
+  );
+  const referencingEntities =
+    currentUpstream !== newUpstream
+      ? getUpstreamReferencingEntities(config, currentUpstream)
+      : [];
+  const deleteBlockers =
+    currentUpstream !== newUpstream
+      ? getDeleteBlockers(config, "upstream", currentUpstream)
+      : [];
 
   return (
     <PageShell
@@ -853,13 +896,51 @@ export default function Upstreams() {
                 return status ? `${status.healthy} / ${status.total}` : "—";
               })(),
             },
+            ...(referencingEntities.length > 0
+              ? [
+                  {
+                    label: upstreamI18n("referencedBy"),
+                    value: (
+                      <span className="inline-flex flex-wrap justify-end gap-1">
+                        {referencingEntities.map((ref) => (
+                          <Link
+                            key={`${ref.category}:${ref.name}`}
+                            to={ref.to}
+                            className="machine rounded border border-border bg-surface-subtle px-1.5 py-0.5 text-[11px] text-primary hover:underline"
+                          >
+                            {ref.category}:{ref.name}
+                          </Link>
+                        ))}
+                      </span>
+                    ),
+                  },
+                ]
+              : []),
           ]}
         />
+      )}
+      {showSchemeInAddrWarning && (
+        <div
+          role="alert"
+          className="mb-4 flex items-start gap-2.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs text-amber-800 dark:text-amber-200"
+        >
+          <TriangleAlert className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400" />
+          <span>{upstreamI18n("schemeInAddrWarning")}</span>
+        </div>
+      )}
+      {showStaticHostnameHint && (
+        <div
+          role="status"
+          className="mb-4 flex items-start gap-2.5 rounded-lg border border-border bg-surface-subtle px-4 py-3 text-xs text-muted-foreground"
+        >
+          <Info className="mt-0.5 size-4 shrink-0 text-primary" />
+          <span>{upstreamI18n("staticHostnameWarning")}</span>
+        </div>
       )}
       {showPort443SniWarning && (
         <div
           role="alert"
-          className="mb-4 flex items-start gap-2.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-sm text-amber-800 dark:text-amber-200"
+          className="mb-4 flex items-start gap-2.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs text-amber-800 dark:text-amber-200"
         >
           <TriangleAlert className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400" />
           <span>{upstreamI18n("sniPort443Warning")}</span>
@@ -871,6 +952,7 @@ export default function Upstreams() {
         items={items}
         schema={schema}
         defaultShow={defaultShow}
+        deleteBlockers={deleteBlockers}
         onValueChange={(patch) => setLiveState({ scope: patchScope, patch })}
         onRemove={currentUpstream === newUpstream ? undefined : onRemove}
         onSave={async (value) => {

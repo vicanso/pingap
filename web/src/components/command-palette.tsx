@@ -7,12 +7,15 @@ import {
   AppWindow,
   Container,
   FileCode2,
+  FileUp,
+  FolderOpen,
   LayoutDashboard,
   Network,
   PlugZap,
   Plus,
   Server,
   ShieldCheck,
+  Sparkles,
   TrendingUpDown,
   Webhook,
 } from "lucide-react";
@@ -46,11 +49,17 @@ import {
 interface CommandPaletteProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  onOpenQuickSite?: (scenario: "proxy" | "static") => void;
 }
 
-export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
+export function CommandPalette({
+  open,
+  onOpenChange,
+  onOpenQuickSite,
+}: CommandPaletteProps) {
   const { t } = useTranslation();
   const cmdI18n = useI18n("commandPalette");
+  const homeI18n = useI18n("home");
   const navI18n = useI18n("nav");
   const serverI18n = useI18n("server");
   const streamI18n = useI18n("stream");
@@ -270,6 +279,34 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
   const creates = basicInfo.read_only
     ? []
     : [
+        ...(onOpenQuickSite
+          ? [
+              {
+                label: homeI18n("quickStartProxyTitle"),
+                onSelect: () => {
+                  onOpenChange(false);
+                  onOpenQuickSite("proxy");
+                },
+                icon: Sparkles,
+                keywords: ["quick", "site", "proxy", "wizard", "new"],
+              },
+              {
+                label: homeI18n("quickStartStaticTitle"),
+                onSelect: () => {
+                  onOpenChange(false);
+                  onOpenQuickSite("static");
+                },
+                icon: FolderOpen,
+                keywords: ["quick", "static", "spa", "directory", "new"],
+              },
+            ]
+          : []),
+        {
+          label: homeI18n("quickStartImportTitle"),
+          to: `${CONFIG}?tab=import&format=nginx`,
+          icon: FileUp,
+          keywords: ["import", "migrate", "nginx", "caddy", "toml"],
+        },
         {
           label: serverI18n("add"),
           to: `${SERVERS}?name=*`,
@@ -393,18 +430,27 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
           <>
             <CommandSeparator />
             <CommandGroup heading={cmdI18n("createGroup")}>
-              {creates.map((item) => (
-                <CommandItem
-                  key={item.to}
-                  value={`create ${item.label}`}
-                  keywords={item.keywords}
-                  className="cursor-pointer"
-                  onSelect={() => go(item.to)}
-                >
-                  <Plus className="size-4 shrink-0" />
-                  <span>{item.label}</span>
-                </CommandItem>
-              ))}
+              {creates.map((item) => {
+                const Icon = "icon" in item && item.icon ? item.icon : Plus;
+                return (
+                  <CommandItem
+                    key={item.label}
+                    value={`create ${item.label}`}
+                    keywords={item.keywords}
+                    className="cursor-pointer"
+                    onSelect={() => {
+                      if ("onSelect" in item && item.onSelect) {
+                        item.onSelect();
+                      } else if (item.to) {
+                        go(item.to);
+                      }
+                    }}
+                  >
+                    <Icon className="size-4 shrink-0" />
+                    <span>{item.label}</span>
+                  </CommandItem>
+                );
+              })}
             </CommandGroup>
           </>
         )}

@@ -20,6 +20,7 @@ import {
 
 interface InputSelectProps extends React.HTMLAttributes<HTMLDivElement> {
   defaultValue?: string;
+  value?: string;
   name: string;
   selectPlaceholder: string;
   inputPlaceholder: string;
@@ -31,6 +32,7 @@ export const InputSelect = React.forwardRef<HTMLDivElement, InputSelectProps>(
   (
     {
       defaultValue = "",
+      value,
       onValueChange,
       options,
       selectPlaceholder,
@@ -42,11 +44,27 @@ export const InputSelect = React.forwardRef<HTMLDivElement, InputSelectProps>(
     ref,
   ) => {
     const { t } = useTranslation();
-    const initialInOptions =
-      !defaultValue ||
-      Boolean(options?.some((option) => option.value == defaultValue));
-    const [isInputMode, setIsInputMode] = React.useState(!initialInOptions);
-    const [currentValue, setCurrentValue] = React.useState(defaultValue || "");
+    const resolvedInitial = value !== undefined ? value : defaultValue;
+    const isInOptions = React.useCallback(
+      (candidate: string) =>
+        !candidate ||
+        Boolean(options?.some((option) => option.value == candidate)),
+      [options],
+    );
+    const [isInputMode, setIsInputMode] = React.useState(
+      () => !isInOptions(resolvedInitial),
+    );
+    const [currentValue, setCurrentValue] = React.useState(
+      resolvedInitial || "",
+    );
+
+    React.useEffect(() => {
+      if (value === undefined || value === currentValue) {
+        return;
+      }
+      setCurrentValue(value);
+      setIsInputMode(!isInOptions(value));
+    }, [value, currentValue, isInOptions]);
 
     const toggleLabel = isInputMode
       ? t("formControls.presetSelectTips")

@@ -1,8 +1,4 @@
-import {
-  createHashRouter,
-  Navigate,
-  useParams,
-} from "react-router-dom";
+import { createHashRouter, Navigate, useParams } from "react-router-dom";
 import { lazy, Suspense, type ReactNode } from "react";
 import Root from "@/pages/Root";
 import RouteError from "@/pages/RouteError";
@@ -47,9 +43,7 @@ function suspense(element: ReactNode) {
  */
 function RedirectNamedEntity({ base }: { base: string }) {
   const { name } = useParams();
-  const target = name
-    ? `${base}?name=${encodeURIComponent(name)}`
-    : base;
+  const target = name ? `${base}?name=${encodeURIComponent(name)}` : base;
   return <Navigate to={target} replace />;
 }
 

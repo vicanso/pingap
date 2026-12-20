@@ -5,9 +5,12 @@ import {
   CircleHelp,
   RotateCcw,
   GitCompare,
+  AlertTriangle,
 } from "lucide-react";
 import { ConfigConflictDialog } from "@/components/config-conflict-dialog";
 import { ConfigDiffDialog } from "@/components/config-diff-dialog";
+import { HoldDeleteButton } from "@/components/hold-delete-button";
+import type { EntityReference } from "@/helpers/config-relations";
 import useConfigState, {
   type ConfigConflictDetail,
   type ConfigDiffResult,
@@ -36,7 +39,7 @@ import {
   FormField,
 } from "@/components/ui/form";
 import { zodResolver } from "@hookform/resolvers/zod";
-import { useForm } from "react-hook-form";
+import { type FieldValues, type Resolver, useForm } from "react-hook-form";
 import { z } from "zod";
 import { MultiSelect } from "@/components/multi-select";
 import { Button } from "@/components/ui/button";
@@ -59,10 +62,9 @@ import useBasicState from "@/states/basic";
 import {
   Tooltip,
   TooltipContent,
-  TooltipProvider,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
-import { useBlocker } from "react-router-dom";
+import { Link, useBlocker } from "react-router-dom";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -120,36 +122,92 @@ export interface ExFormItem {
   section?: string;
   /** Short help shown as a ? tooltip on the label. */
   tips?: string;
+  /** One-click preset chips rendered below TEXT / INPUT_SELECT inputs. */
+  presets?: { label: string; value: string }[];
+  /** Show an inline user:password -> Base64 encoder helper on TEXTS inputs. */
+  credentialHelper?: boolean;
   defaultValue: string[] | string | number | boolean | null | undefined;
 }
 
 function FieldLabel({ label, tips }: { label: string; tips?: string }) {
+  const [pinnedOpen, setPinnedOpen] = React.useState(false);
+
   if (!tips) {
     return <FormLabel>{label}</FormLabel>;
   }
   // Keep the help control outside <FormLabel> so it is not folded into the
-  // input's accessible name ("Threads Help").
+  // input's accessible name ("Threads Help"). Click/tap pins inline text so
+  // mobile/touch users can read guidance while typing.
   return (
-    <div className="flex items-center gap-1.5">
-      <FormLabel className="!mt-0">{label}</FormLabel>
-      <Tooltip>
-        <TooltipTrigger asChild>
-          <button
-            type="button"
-            className="inline-flex size-4 shrink-0 cursor-help items-center justify-center rounded-sm text-muted-foreground outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
-            aria-label="Help"
-            onClick={(e) => e.preventDefault()}
+    <div>
+      <div className="flex items-center gap-1.5">
+        <FormLabel className="!mt-0">{label}</FormLabel>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <button
+              type="button"
+              aria-expanded={pinnedOpen}
+              className={cn(
+                "inline-flex size-4 shrink-0 cursor-help items-center justify-center rounded-sm outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring",
+                pinnedOpen
+                  ? "text-primary"
+                  : "text-muted-foreground hover:text-foreground",
+              )}
+              aria-label="Help"
+              onClick={(e) => {
+                e.preventDefault();
+                setPinnedOpen((prev) => !prev);
+              }}
+            >
+              <CircleHelp className="size-3.5" strokeWidth={1.8} />
+            </button>
+          </TooltipTrigger>
+          <TooltipContent
+            side="top"
+            className="max-w-xs border border-border bg-popover text-xs leading-relaxed text-popover-foreground shadow-md"
           >
-            <CircleHelp className="size-3.5" strokeWidth={1.8} />
-          </button>
-        </TooltipTrigger>
-        <TooltipContent
-          side="top"
-          className="max-w-xs border border-border bg-popover text-xs leading-relaxed text-popover-foreground shadow-md"
-        >
+            {tips}
+          </TooltipContent>
+        </Tooltip>
+      </div>
+      {pinnedOpen && (
+        <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
           {tips}
-        </TooltipContent>
-      </Tooltip>
+        </p>
+      )}
+    </div>
+  );
+}
+
+function PresetChips({
+  presets,
+  currentValue,
+  onPick,
+}: {
+  presets: { label: string; value: string }[];
+  currentValue?: string;
+  onPick: (value: string) => void;
+}) {
+  return (
+    <div className="flex flex-wrap items-center gap-1.5 pt-1">
+      {presets.map((preset) => {
+        const active = currentValue === preset.value;
+        return (
+          <button
+            key={`${preset.label}-${preset.value}`}
+            type="button"
+            onClick={() => onPick(preset.value)}
+            className={cn(
+              "machine cursor-pointer rounded border px-2 py-0.5 text-[11px] transition-[color,background-color,border-color,transform] duration-150 ease-out active:scale-[0.98]",
+              active
+                ? "border-primary/50 bg-primary/10 text-foreground"
+                : "border-border bg-surface-subtle text-muted-foreground hover:border-primary/45 hover:text-foreground",
+            )}
+          >
+            {preset.label}
+          </button>
+        );
+      })}
     </div>
   );
 }
@@ -168,6 +226,7 @@ interface ExFormProps {
   onlyModified?: boolean;
   allowSave?: boolean;
   cols?: number;
+  deleteBlockers?: EntityReference[];
   onSave?: FormContextValue["onSave"];
   onValueChange?: FormContextValue["onValueChange"];
   onRemove?: FormContextValue["onRemove"];
@@ -180,6 +239,7 @@ export function ExForm({
   defaultShow = 0,
   onlyModified,
   allowSave = false,
+  deleteBlockers,
   onSave,
   onRemove,
   onValueChange,
@@ -189,7 +249,9 @@ export function ExForm({
   const isMobile = useIsMobile();
   // An account that may not change anything has no use for the buttons
   // that do.
-  const readOnly = useBasicState((state) => state.data.read_only);
+  const basicInfo = useBasicState((state) => state.data);
+  const restartProcess = useBasicState((state) => state.restart);
+  const readOnly = basicInfo.read_only;
   // One column on phones so span-3/6 fields don't squeeze into unreadably
   // narrow halves of a still-six-column grid.
   const effectiveCols = isMobile ? 1 : cols;
@@ -206,6 +268,7 @@ export function ExForm({
   const [showCount, setShowCount] = React.useState(showCountDefaultValue);
   const [processing, setProcessing] = React.useState(false);
   const [previewing, setPreviewing] = React.useState(false);
+  const [removeOpen, setRemoveOpen] = React.useState(false);
   const [diffOpen, setDiffOpen] = React.useState(false);
   const [diffResult, setDiffResult] = React.useState<ConfigDiffResult | null>(
     null,
@@ -270,9 +333,8 @@ export function ExForm({
     setUpdatedCount(Object.keys(nextValues).length);
     onValueChange?.(nextValues);
   };
-  const form = useForm({
-    // @ts-expect-error - zodResolver has complex type constraints that are difficult to satisfy with dynamic schemas
-    resolver: zodResolver(schema as z.ZodSchema<Record<string, unknown>>),
+  const form = useForm<FieldValues>({
+    resolver: zodResolver(schema as never) as unknown as Resolver<FieldValues>,
     defaultValues,
   });
   const dirty = !readOnly && updatedCount > 0;
@@ -313,14 +375,16 @@ export function ExForm({
       return;
     }
     if (isCreateForm) {
-      await runCreateOnly(() => onSave(payload));
+      await runCreateOnly(() => onSave(payload), category);
     } else {
       await onSave(payload);
     }
   };
 
   // 2. Define a submit handler.
-  async function onSubmit(): Promise<boolean> {
+  async function onSubmit(
+    knownDiff?: ConfigDiffResult | null,
+  ): Promise<boolean> {
     if (!onSave || processing) {
       return false;
     }
@@ -328,13 +392,54 @@ export function ExForm({
     setProcessing(true);
     leavingOnPurpose.current = true;
     try {
+      const preview =
+        knownDiff !== undefined
+          ? knownDiff
+          : category
+            ? await captureDryRun(() => invokeSave(data))
+            : null;
       await invokeSave(data);
       updatedValuesRef.current = {};
       setUpdatedValues({});
       setUpdatedCount(0);
-      toast(t("saveSuccessTitle"), {
-        description: t("saveSuccessDescription"),
-      });
+      if (
+        preview &&
+        (preview.restart_required ||
+          (preview.left_for_restart?.length ?? 0) > 0)
+      ) {
+        const itemsList = (preview.left_for_restart || [])
+          .slice(0, 2)
+          .join(", ");
+        toast.warning(t("saveRestartRequiredTitle"), {
+          description: itemsList
+            ? t("saveRestartRequiredDescription", { items: itemsList })
+            : t("diffDialog.restartRequiredDesc"),
+          action: !basicInfo.restart_unsupported
+            ? {
+                label: t("restart"),
+                onClick: () => {
+                  const toastId = toast.loading(t("restartPending"));
+                  restartProcess()
+                    .then(() =>
+                      toast.success(t("restartSuccess"), { id: toastId }),
+                    )
+                    .catch((err) =>
+                      toast.error(t("restartFail"), {
+                        id: toastId,
+                        description: formatError(err),
+                      }),
+                    );
+                },
+              }
+            : undefined,
+        });
+      } else {
+        toast.success(t("saveSuccessTitle"), {
+          description: preview
+            ? t("diffDialog.hotReloadOk")
+            : t("saveSuccessDescription"),
+        });
+      }
       return true;
     } catch (err) {
       if (isConfigConflictError(err)) {
@@ -347,7 +452,7 @@ export function ExForm({
         setConflictOpen(true);
         return false;
       }
-      toast(t("saveConfigFail"), {
+      toast.error(t("saveConfigFail"), {
         description: formatError(err),
       });
       return false;
@@ -357,12 +462,60 @@ export function ExForm({
     }
   }
 
+  function onInvalid(errors: Record<string, unknown>) {
+    const errorKeys = Object.keys(errors);
+    if (
+      defaultShow > 0 &&
+      showCount < maxCount &&
+      errorKeys.some((key) => {
+        const idx = items.findIndex((item) => item.name === key);
+        return idx >= showCount;
+      })
+    ) {
+      setShowCount(maxCount);
+    }
+    toast.error(t("validation.checkFields"));
+  }
+
+  const shortcutSubmitRef = React.useRef<() => void>(() => {});
+  React.useEffect(() => {
+    shortcutSubmitRef.current = () => {
+      if (
+        !onSave ||
+        readOnly ||
+        (updatedCount === 0 && !allowSave) ||
+        processing ||
+        previewing ||
+        diffOpen ||
+        conflictOpen
+      ) {
+        return;
+      }
+      void form.handleSubmit(() => onSubmit(), onInvalid)();
+    };
+  });
+
+  React.useEffect(() => {
+    if (!onSave || readOnly) {
+      return;
+    }
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        shortcutSubmitRef.current();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [onSave, readOnly]);
+
   async function handlePreviewDiff() {
     if (!onSave || processing || previewing) {
       return;
     }
     const valid = await form.trigger();
     if (!valid) {
+      onInvalid(form.formState.errors);
       return;
     }
     const data = buildPayload();
@@ -373,7 +526,7 @@ export function ExForm({
         setDiffResult(result);
         setDiffOpen(true);
       } else {
-        await onSubmit();
+        await onSubmit(null);
       }
     } catch (err) {
       if (isConfigConflictError(err)) {
@@ -385,7 +538,7 @@ export function ExForm({
         setConflictOpen(true);
         return;
       }
-      toast(t("diffDialog.previewFail"), {
+      toast.error(t("diffDialog.previewFail"), {
         description: formatError(err),
       });
     } finally {
@@ -401,7 +554,7 @@ export function ExForm({
     leavingOnPurpose.current = true;
     try {
       await onRemove();
-      toast(t("removeSuccessTitle"), {
+      toast.success(t("removeSuccessTitle"), {
         description: t("removeSuccessDescription"),
       });
     } catch (err) {
@@ -413,7 +566,7 @@ export function ExForm({
         setConflictOpen(true);
         return;
       }
-      toast(t("removeFailTitle"), {
+      toast.error(t("removeFailTitle"), {
         description: formatError(err),
       });
     } finally {
@@ -459,12 +612,12 @@ export function ExForm({
           updatedValuesRef.current = {};
           setUpdatedValues({});
           setUpdatedCount(0);
-          toast(t("saveSuccessTitle"), {
+          toast.success(t("saveSuccessTitle"), {
             description: t("saveSuccessDescription"),
           });
         } else if (conflictState.action === "remove" && onRemove) {
           await onRemove();
-          toast(t("removeSuccessTitle"), {
+          toast.success(t("removeSuccessTitle"), {
             description: t("removeSuccessDescription"),
           });
         }
@@ -472,7 +625,7 @@ export function ExForm({
       setConflictOpen(false);
       setConflictState(null);
     } catch (err) {
-      toast(
+      toast.error(
         conflictState.action === "remove"
           ? t("removeFailTitle")
           : t("saveConfigFail"),
@@ -561,7 +714,7 @@ export function ExForm({
                         key={id}
                         htmlFor={id}
                         className={cn(
-                          "inline-flex cursor-pointer items-center gap-2 rounded-md border px-3 py-1.5 text-[13px] font-normal transition-colors",
+                          "inline-flex cursor-pointer items-center gap-2 rounded-md border px-3 py-1.5 text-[13px] font-normal transition-[color,background-color,border-color,transform] duration-150 ease-out active:scale-[0.98]",
                           checked
                             ? "border-primary/60 bg-primary/[0.06] font-medium text-foreground"
                             : "border-border bg-card text-muted-foreground hover:border-foreground/25 hover:text-foreground",
@@ -610,6 +763,9 @@ export function ExForm({
                         defaultValue={(item.defaultValue || []) as string[]}
                         options={options || []}
                         onValueChange={(values) => {
+                          form.setValue(item.name, values, {
+                            shouldValidate: form.formState.isSubmitted,
+                          });
                           setUpdated(item.name, values);
                         }}
                         placeholder={item.placeholder}
@@ -668,16 +824,31 @@ export function ExForm({
                     <FormControl>
                       <InputSelect
                         defaultValue={item.defaultValue as string}
+                        value={(field.value as string) ?? ""}
                         name={item.name}
                         selectPlaceholder={placeholders[0]}
                         inputPlaceholder={placeholders[1]}
                         onValueChange={(option) => {
-                          form.setValue(item.name, option);
+                          form.setValue(item.name, option, {
+                            shouldValidate: form.formState.isSubmitted,
+                          });
                           setUpdated(item.name, option);
                         }}
                         options={item.options}
                       />
                     </FormControl>
+                    {!readOnly && !item.readOnly && item.presets?.length ? (
+                      <PresetChips
+                        presets={item.presets}
+                        currentValue={(field.value as string) ?? ""}
+                        onPick={(val) => {
+                          form.setValue(item.name, val, {
+                            shouldValidate: true,
+                          });
+                          setUpdated(item.name, val);
+                        }}
+                      />
+                    ) : null}
                     <FormMessage />
                   </FormItem>
                 );
@@ -700,6 +871,9 @@ export function ExForm({
                           if (item.nullAsEmpty && !value) {
                             value = null;
                           }
+                          form.setValue(item.name, value, {
+                            shouldValidate: form.formState.isSubmitted,
+                          });
                           setUpdated(item.name, value);
                         }}
                       />
@@ -766,7 +940,11 @@ export function ExForm({
                       <Inputs
                         defaultValue={(item.defaultValue || []) as string[]}
                         placeholder={item.placeholder}
+                        credentialHelper={item.credentialHelper}
                         onValueChange={(values) => {
+                          form.setValue(item.name, values, {
+                            shouldValidate: form.formState.isSubmitted,
+                          });
                           setUpdated(item.name, values);
                         }}
                       />
@@ -780,6 +958,7 @@ export function ExForm({
                   return {
                     label: item.label,
                     value: item.value as string,
+                    badge: item.badge,
                   };
                 });
                 return (
@@ -790,6 +969,9 @@ export function ExForm({
                         options={options || []}
                         defaultValue={(item.defaultValue || []) as string[]}
                         onValueChange={(values) => {
+                          form.setValue(item.name, values, {
+                            shouldValidate: form.formState.isSubmitted,
+                          });
                           setUpdated(item.name, values);
                         }}
                       />
@@ -822,6 +1004,9 @@ export function ExForm({
                       <CombinedAuths
                         defaultValue={item.defaultValue as []}
                         onValueChange={(value) => {
+                          form.setValue(item.name, value, {
+                            shouldValidate: form.formState.isSubmitted,
+                          });
                           setUpdated(item.name, value);
                         }}
                       />
@@ -853,6 +1038,18 @@ export function ExForm({
                         ref={field.ref}
                       />
                     </FormControl>
+                    {!readOnly && !item.readOnly && item.presets?.length ? (
+                      <PresetChips
+                        presets={item.presets}
+                        currentValue={(field.value as string) ?? ""}
+                        onPick={(val) => {
+                          form.setValue(item.name, val, {
+                            shouldValidate: true,
+                          });
+                          setUpdated(item.name, val);
+                        }}
+                      />
+                    ) : null}
                     <FormMessage />
                   </FormItem>
                 );
@@ -899,18 +1096,17 @@ export function ExForm({
   }
 
   return (
-    <TooltipProvider delayDuration={200}>
-      <Form {...form}>
-        {/* 因为col-span是动态生成，因此先引入，否则tailwind并未编译该类 */}
-        <span className="col-span-1 col-span-2 col-span-3 col-span-4 col-span-5 col-span-6 col-span-full" />
-        <form
-          // Built inside the handler, not during render: onSubmit now touches a
-          // ref, and calling handleSubmit() while rendering would read it there.
-          onSubmit={(e) => form.handleSubmit(onSubmit)(e)}
-          className="relative space-y-0"
-        >
-          <div key={resetNonce} className="space-y-4">
-            {/*
+    <Form {...form}>
+      {/* 因为col-span是动态生成，因此先引入，否则tailwind并未编译该类 */}
+      <span className="col-span-1 col-span-2 col-span-3 col-span-4 col-span-5 col-span-6 col-span-full" />
+      <form
+        // Built inside the handler, not during render: onSubmit now touches a
+        // ref, and calling handleSubmit() while rendering would read it there.
+        onSubmit={(e) => form.handleSubmit(() => onSubmit(), onInvalid)(e)}
+        className="relative space-y-0"
+      >
+        <div key={resetNonce} className="space-y-4">
+          {/*
             The template is inline, not `grid-cols-${cols}`: that class is built
             at runtime so tailwind never emits a rule for it, leaving the grid
             with no explicit columns. Spans then created implicit columns of
@@ -918,210 +1114,245 @@ export function ExForm({
             against the empty explicit grid, so section headers spanned one
             column instead of the row.
           */}
-            {sectionGroups.map((group, groupIdx) => (
-              <section
-                key={group.title || `section-${groupIdx}`}
-                className="overflow-hidden rounded-lg border border-border bg-card"
-              >
-                {group.title && (
-                  <div className="border-b border-border bg-surface-subtle px-5 py-3">
-                    <h3 className="region-label">{group.title}</h3>
-                  </div>
-                )}
-                <div
-                  className="grid gap-x-8 gap-y-5 p-5 sm:p-6"
-                  style={{
-                    gridTemplateColumns: `repeat(${effectiveCols}, minmax(0, 1fr))`,
-                  }}
-                >
-                  {group.fields}
-                </div>
-              </section>
-            ))}
-          </div>
-
-          {(onSave || onRemove || showButton) && (
-            <div
-              className={cn(
-                "sticky bottom-2 z-10 mt-4 flex flex-wrap items-center gap-2 rounded-lg border border-border bg-card/90 px-3 py-2.5 backdrop-blur-md sm:gap-3 sm:px-4 sm:py-3",
-                // Keep the bar clear of the home indicator on notched phones.
-                "pb-[max(0.625rem,env(safe-area-inset-bottom))] sm:pb-[max(0.75rem,env(safe-area-inset-bottom))]",
-                dirty &&
-                  "border-primary/45 shadow-sm ring-1 ring-primary/20",
-              )}
+          {sectionGroups.map((group, groupIdx) => (
+            <section
+              key={group.title || `section-${groupIdx}`}
+              className="overflow-hidden rounded-lg border border-border bg-card"
             >
-              {dirty && (
-                <div className="machine hidden items-center rounded-full border border-primary/30 bg-primary/12 px-2.5 py-0.5 text-[11.5px] font-medium text-primary sm:inline-flex">
-                  {updatedCount} {t("modified") || "modified"}
+              {group.title && (
+                <div className="border-b border-border bg-surface-subtle px-5 py-3">
+                  <h3 className="region-label">{group.title}</h3>
                 </div>
               )}
-              {readOnly && (onSave || onRemove) && (
-                <span className="text-sm text-muted-foreground">
-                  {t("readOnlyTips")}
-                </span>
-              )}
-              {onSave && !readOnly && updatedCount > 0 && (
-                <Button
-                  type="button"
-                  variant="outline"
-                  className="h-8 cursor-pointer px-2.5 text-xs has-[>svg]:px-2.5 sm:h-9 sm:px-4 sm:text-sm sm:has-[>svg]:px-3"
-                  disabled={processing || previewing}
-                  onClick={() => {
-                    form.reset(defaultValues);
-                    updatedValuesRef.current = {};
-                    setUpdatedValues({});
-                    setUpdatedCount(0);
-                    setResetNonce((prev) => prev + 1);
-                    onValueChange?.({});
-                  }}
-                >
-                  <RotateCcw className="mr-1 size-3 sm:mr-1.5 sm:size-3.5" />
-                  {t("formControls.reset")}
-                </Button>
-              )}
-              {onSave && !readOnly && updatedCount > 0 && category && (
-                <Button
-                  type="button"
-                  variant="outline"
-                  className="h-8 cursor-pointer px-2.5 text-xs has-[>svg]:px-2.5 sm:h-9 sm:px-4 sm:text-sm sm:has-[>svg]:px-3"
-                  disabled={processing || previewing}
-                  onClick={() => {
-                    void handlePreviewDiff();
-                  }}
-                >
-                  {previewing ? (
-                    <LoaderCircle className="mr-1 size-3 animate-spin sm:mr-1.5 sm:size-3.5" />
+              <div
+                className="grid gap-x-8 gap-y-5 p-5 sm:p-6"
+                style={{
+                  gridTemplateColumns: `repeat(${effectiveCols}, minmax(0, 1fr))`,
+                }}
+              >
+                {group.fields}
+              </div>
+            </section>
+          ))}
+        </div>
+
+        {(onSave || onRemove || showButton) && (
+          <div
+            className={cn(
+              "sticky bottom-2 z-10 mt-4 flex flex-wrap items-center gap-2 rounded-lg border border-border bg-card/90 px-3 py-2.5 backdrop-blur-md sm:gap-3 sm:px-4 sm:py-3",
+              // Keep the bar clear of the home indicator on notched phones.
+              "pb-[max(0.625rem,env(safe-area-inset-bottom))] sm:pb-[max(0.75rem,env(safe-area-inset-bottom))]",
+              dirty && "border-primary/45 shadow-sm ring-1 ring-primary/20",
+            )}
+          >
+            {dirty && (
+              <div className="machine hidden items-center rounded-full border border-primary/30 bg-primary/12 px-2.5 py-0.5 text-[11.5px] font-medium text-primary sm:inline-flex">
+                {updatedCount} {t("modified") || "modified"}
+              </div>
+            )}
+            {readOnly && (onSave || onRemove) && (
+              <span className="text-sm text-muted-foreground">
+                {t("readOnlyTips")}
+              </span>
+            )}
+            {onSave && !readOnly && updatedCount > 0 && (
+              <Button
+                type="button"
+                variant="outline"
+                className="h-8 cursor-pointer px-2.5 text-xs has-[>svg]:px-2.5 sm:h-9 sm:px-4 sm:text-sm sm:has-[>svg]:px-3"
+                disabled={processing || previewing}
+                onClick={() => {
+                  form.reset(defaultValues);
+                  updatedValuesRef.current = {};
+                  setUpdatedValues({});
+                  setUpdatedCount(0);
+                  setResetNonce((prev) => prev + 1);
+                  onValueChange?.({});
+                }}
+              >
+                <RotateCcw className="mr-1 size-3 sm:mr-1.5 sm:size-3.5" />
+                {t("formControls.reset")}
+              </Button>
+            )}
+            {onSave && !readOnly && updatedCount > 0 && category && (
+              <Button
+                type="button"
+                variant="outline"
+                className="h-8 cursor-pointer px-2.5 text-xs has-[>svg]:px-2.5 sm:h-9 sm:px-4 sm:text-sm sm:has-[>svg]:px-3"
+                disabled={processing || previewing}
+                onClick={() => {
+                  void handlePreviewDiff();
+                }}
+              >
+                {previewing ? (
+                  <LoaderCircle className="mr-1 size-3 animate-spin sm:mr-1.5 sm:size-3.5" />
+                ) : (
+                  <GitCompare className="mr-1 size-3 sm:mr-1.5 sm:size-3.5" />
+                )}
+                {t("diffDialog.previewButton")}
+              </Button>
+            )}
+            {onSave && !readOnly && (
+              <Button
+                className="h-8 cursor-pointer px-2.5 text-xs has-[>svg]:px-2.5 sm:h-9 sm:min-w-[120px] sm:px-4 sm:text-sm sm:has-[>svg]:px-3"
+                type="submit"
+                disabled={
+                  (updatedCount === 0 && !allowSave) || processing || previewing
+                }
+              >
+                {processing && (
+                  <LoaderCircle className="mr-1.5 inline h-3.5 w-3.5 animate-spin sm:mr-2 sm:h-4 sm:w-4" />
+                )}
+                {t("save")}
+                {updatedCount > 0 && (
+                  <span className="ml-1.5 rounded bg-primary-foreground/20 px-1.5 text-xs">
+                    {updatedCount}
+                  </span>
+                )}
+                {(updatedCount > 0 || allowSave) &&
+                  !processing &&
+                  !previewing && (
+                    <kbd className="machine ml-1.5 hidden rounded bg-primary-foreground/15 px-1 py-0.5 text-[10px] font-normal sm:inline">
+                      ⌘S
+                    </kbd>
+                  )}
+              </Button>
+            )}
+            {onRemove && !readOnly && (
+              <Popover open={removeOpen} onOpenChange={setRemoveOpen}>
+                <PopoverTrigger asChild>
+                  <Button
+                    variant="outline"
+                    type="button"
+                    className="h-8 cursor-pointer px-2.5 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive has-[>svg]:px-2.5 sm:h-9 sm:min-w-[100px] sm:px-4 sm:text-sm sm:has-[>svg]:px-3"
+                  >
+                    {processing && (
+                      <LoaderCircle className="mr-1.5 inline h-3.5 w-3.5 animate-spin sm:mr-2 sm:h-4 sm:w-4" />
+                    )}
+                    {t("remove")}
+                  </Button>
+                </PopoverTrigger>
+                <PopoverContent className="w-72" align="start">
+                  {deleteBlockers && deleteBlockers.length > 0 ? (
+                    <div className="grid gap-2.5">
+                      <div className="flex items-start gap-2">
+                        <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warn" />
+                        <div className="space-y-1">
+                          <h4 className="text-sm font-medium leading-none">
+                            {t("removeBlockedTitle")}
+                          </h4>
+                          <p className="text-xs leading-relaxed text-muted-foreground">
+                            {t("removeBlockedTips")}
+                          </p>
+                        </div>
+                      </div>
+                      <div className="max-h-40 space-y-1 overflow-y-auto overscroll-contain rounded-md border border-border bg-surface-subtle p-1.5">
+                        {deleteBlockers.map((ref) => (
+                          <Link
+                            key={`${ref.category}:${ref.name}`}
+                            to={ref.to}
+                            onClick={() => setRemoveOpen(false)}
+                            className="flex items-center justify-between gap-2 rounded px-2 py-1 text-xs transition-colors hover:bg-accent"
+                          >
+                            <span className="machine min-w-0 truncate font-medium text-foreground">
+                              {ref.name}
+                            </span>
+                            <span className="shrink-0 rounded border border-border bg-card px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                              {ref.category}
+                            </span>
+                          </Link>
+                        ))}
+                      </div>
+                    </div>
                   ) : (
-                    <GitCompare className="mr-1 size-3 sm:mr-1.5 sm:size-3.5" />
-                  )}
-                  {t("diffDialog.previewButton")}
-                </Button>
-              )}
-              {onSave && !readOnly && (
-                <Button
-                  className="h-8 cursor-pointer px-2.5 text-xs has-[>svg]:px-2.5 sm:h-9 sm:min-w-[120px] sm:px-4 sm:text-sm sm:has-[>svg]:px-3"
-                  type="submit"
-                  disabled={
-                    (updatedCount === 0 && !allowSave) ||
-                    processing ||
-                    previewing
-                  }
-                >
-                  {processing && (
-                    <LoaderCircle className="mr-1.5 inline h-3.5 w-3.5 animate-spin sm:mr-2 sm:h-4 sm:w-4" />
-                  )}
-                  {t("save")}
-                  {updatedCount > 0 && (
-                    <span className="ml-1.5 rounded bg-primary-foreground/20 px-1.5 text-xs">
-                      {updatedCount}
-                    </span>
-                  )}
-                </Button>
-              )}
-              {onRemove && !readOnly && (
-                <Popover>
-                  <PopoverTrigger asChild>
-                    <Button
-                      variant="outline"
-                      type="button"
-                      className="h-8 cursor-pointer px-2.5 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive has-[>svg]:px-2.5 sm:h-9 sm:min-w-[100px] sm:px-4 sm:text-sm sm:has-[>svg]:px-3"
-                    >
-                      {processing && (
-                        <LoaderCircle className="mr-1.5 inline h-3.5 w-3.5 animate-spin sm:mr-2 sm:h-4 sm:w-4" />
-                      )}
-                      {t("remove")}
-                    </Button>
-                  </PopoverTrigger>
-                  <PopoverContent className="w-64" align="start">
                     <div className="grid gap-3">
                       <div className="space-y-1">
-                        <h4 className="font-medium leading-none">
+                        <h4 className="text-sm font-medium leading-none">
                           {t("removeConfirm")}
                         </h4>
-                        <p className="text-sm text-muted-foreground">
-                          {t("removeTips")}
+                        <p className="text-xs leading-relaxed text-muted-foreground">
+                          {t("holdToRemoveTips")}
                         </p>
                       </div>
-                      <Button
-                        size="sm"
-                        variant="destructive"
-                        className="cursor-pointer"
-                        onClick={async () => {
+                      <HoldDeleteButton
+                        label={t("holdToRemove")}
+                        holdingLabel={t("holdingToRemove")}
+                        loading={processing}
+                        onConfirm={async () => {
                           await handleRemove();
+                          setRemoveOpen(false);
                         }}
-                      >
-                        {t("confirm")}
-                      </Button>
+                      />
                     </div>
-                  </PopoverContent>
-                </Popover>
-              )}
-              {showButton && <div className="ml-auto">{showButton}</div>}
-            </div>
-          )}
-        </form>
+                  )}
+                </PopoverContent>
+              </Popover>
+            )}
+            {showButton && <div className="ml-auto">{showButton}</div>}
+          </div>
+        )}
+      </form>
 
-        <AlertDialog
-          open={blocker.state === "blocked"}
-          onOpenChange={(open) => {
-            if (!open) {
-              blocker.reset?.();
-            }
-          }}
-        >
-          <AlertDialogContent>
-            <AlertDialogHeader>
-              <AlertDialogTitle>{t("unsavedTitle")}</AlertDialogTitle>
-              <AlertDialogDescription>
-                {t("unsavedDescription")}
-              </AlertDialogDescription>
-            </AlertDialogHeader>
-            <AlertDialogFooter>
-              <AlertDialogCancel
-                className="cursor-pointer"
-                onClick={() => blocker.reset?.()}
-              >
-                {t("cancel")}
-              </AlertDialogCancel>
-              <AlertDialogAction
-                className="cursor-pointer"
-                onClick={() => blocker.proceed?.()}
-              >
-                {t("leave")}
-              </AlertDialogAction>
-            </AlertDialogFooter>
-          </AlertDialogContent>
-        </AlertDialog>
+      <AlertDialog
+        open={blocker.state === "blocked"}
+        onOpenChange={(open) => {
+          if (!open) {
+            blocker.reset?.();
+          }
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{t("unsavedTitle")}</AlertDialogTitle>
+            <AlertDialogDescription>
+              {t("unsavedDescription")}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel
+              className="cursor-pointer"
+              onClick={() => blocker.reset?.()}
+            >
+              {t("cancel")}
+            </AlertDialogCancel>
+            <AlertDialogAction
+              className="cursor-pointer"
+              onClick={() => blocker.proceed?.()}
+            >
+              {t("leave")}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
-        <ConfigDiffDialog
-          open={diffOpen}
-          onOpenChange={setDiffOpen}
-          result={diffResult}
-          confirmLabel={t("diffDialog.confirmSave")}
-          applying={processing}
-          onConfirm={async () => {
-            const ok = await onSubmit();
-            if (ok) {
-              setDiffOpen(false);
-            }
-          }}
-        />
+      <ConfigDiffDialog
+        open={diffOpen}
+        onOpenChange={setDiffOpen}
+        result={diffResult}
+        confirmLabel={t("diffDialog.confirmSave")}
+        applying={processing}
+        onConfirm={async () => {
+          const ok = await onSubmit(diffResult);
+          if (ok) {
+            setDiffOpen(false);
+          }
+        }}
+      />
 
-        <ConfigConflictDialog
-          open={conflictOpen}
-          onOpenChange={(open) => {
-            if (!conflictBusy) {
-              setConflictOpen(open);
-            }
-          }}
-          conflict={conflictState?.detail || null}
-          action={conflictState?.action || "save"}
-          pendingPayload={conflictState?.localPayload}
-          busy={conflictBusy}
-          onReload={handleReloadConflict}
-          onForce={handleForceConflict}
-        />
-      </Form>
-    </TooltipProvider>
+      <ConfigConflictDialog
+        open={conflictOpen}
+        onOpenChange={(open) => {
+          if (!conflictBusy) {
+            setConflictOpen(open);
+          }
+        }}
+        conflict={conflictState?.detail || null}
+        action={conflictState?.action || "save"}
+        pendingPayload={conflictState?.localPayload}
+        busy={conflictBusy}
+        onReload={handleReloadConflict}
+        onForce={handleForceConflict}
+      />
+    </Form>
   );
 }

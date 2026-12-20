@@ -32,6 +32,8 @@ export default {
   optionYes: "Yes",
   optionNo: "No",
   optionUnset: "Unset",
+  optionDefaultYes: "Default: Yes",
+  optionDefaultNo: "Default: No",
   importEmpty: "Paste a TOML document before importing.",
   fetchTomlFailTitle: "Fetch Toml Fail",
   copyConfigFail: "Copy Config Fail",
@@ -41,6 +43,20 @@ export default {
   saveFailTitle: "Save Config Fail",
   saveSuccessTitle: "Save Config Success",
   saveSuccessDescription: "Config is saved to storage",
+  saveRestartRequiredTitle: "Saved — restart required to take full effect",
+  saveRestartRequiredDescription: "Pending restart: {{items}}",
+  holdToRemove: "Hold to delete",
+  holdingToRemove: "Keep holding…",
+  holdToRemoveTips: "Press and hold for 1.2s to permanently delete this entry.",
+  removeBlockedTitle: "Cannot delete while referenced",
+  removeBlockedTips:
+    "Detach this entry from the following configurations first:",
+  validation: {
+    number: "Must be a non-negative integer or $ENV: / $FILE: reference",
+    bytes: "Invalid byte size (e.g. 10m, 512kb, 1GiB, or 0)",
+    duration: "Invalid duration (e.g. 500ms, 10s, 5m, 1h, or 0)",
+    checkFields: "Please check highlighted fields before saving.",
+  },
   removeFailTitle: "Remove Config Fail",
   removeSuccessTitle: "Remove Config Success",
   removeSuccessDescription: "Config is removed from storage",
@@ -79,6 +95,10 @@ export default {
     moveDown: "Move down",
     reset: "Reset",
     filterOptions: "Filter options…",
+    credentialPlaceholder: "user:password → auto Base64 encode",
+    addBase64: "Encode & Add",
+    credentialEncoded: "Encoded user:password as Base64",
+    credentialInvalid: "Enter credentials in user:password format",
   },
   configPage: {
     importConfirmTitle: "Import and overwrite current config?",
@@ -206,6 +226,23 @@ export default {
     createSuccessDescription:
       "Saved upstream {{upstream}}, location {{location}}, and server {{server}}.",
     createFailTitle: "Quick Site Failed",
+    scenarioLabel: "Site Scenario",
+    scenarioProxy: "Reverse Proxy",
+    scenarioStatic: "Static Files / SPA",
+    dirPathLabel: "Local Directory Path",
+    dirPathPlaceholder: "/var/www/dist",
+    spaFallbackLabel: "SPA History Fallback (index.html)",
+    spaFallbackHint:
+      "Serve index.html when a client-side route does not match a file on disk.",
+    autoIndexLabel: "Directory Listing (autoindex)",
+    autoIndexHint:
+      "Render an HTML file listing when a directory has no index.html.",
+    dirPathRequired: "Please enter the local directory path to serve.",
+    nameExists:
+      "An entry named '{{name}}' already exists. Choose a distinct site name.",
+    cleanedUrlsNotice:
+      "Stripped http(s):// prefix — Pingap upstreams take host:port.",
+    testRoute: "Test Route",
   },
   pluginPreset: {
     trigger: "Presets & Access Lists",
@@ -359,6 +396,21 @@ export default {
   },
   home: {
     dashboard: "Dashboard",
+    quickStartTitle: "Quick Start — set up your first route",
+    quickStartDesc:
+      "Pingap connects Server (port) → Location (route & plugins) → Upstream (backend). Pick a scenario to wire them up automatically:",
+    quickStartProxyTitle: "Reverse Proxy to Backend",
+    quickStartProxyDesc:
+      "Expose a local or internal HTTP service (Node, Go, Python, Docker) with optional Auto HTTPS, compression, and security headers.",
+    quickStartProxyCta: "Create Proxy Site",
+    quickStartStaticTitle: "Host Static Files / SPA",
+    quickStartStaticDesc:
+      "Serve a built frontend directory (/var/www/dist) directly from Pingap with optional SPA index.html fallback.",
+    quickStartStaticCta: "Create Static Site",
+    quickStartImportTitle: "Migrate nginx.conf / Caddyfile",
+    quickStartImportDesc:
+      "Paste an existing nginx.conf or Caddyfile snippet to convert, preview the TOML diff, and import.",
+    quickStartImportCta: "Convert & Import",
     basic: "Basic Information",
     pid: "Process Id",
     threads: "Threads",
@@ -549,8 +601,7 @@ export default {
     gracefulShutdownTimeoutTips:
       "Max time to drain in-flight requests during graceful shutdown.",
     shutdownDrainDelay: "Shutdown Drain Delay",
-    shutdownDrainDelayPlaceholder:
-      "Input pre-drain delay on SIGTERM(e.g. 10s)",
+    shutdownDrainDelayPlaceholder: "Input pre-drain delay on SIGTERM(e.g. 10s)",
     shutdownDrainDelayTips:
       "Optional delay after SIGTERM before closing listeners. While waiting, /health answers 503 with draining: true so load balancers can pull the instance out of rotation. Leave empty to close listeners immediately.",
     autoRestartCheckInterval: "Auto Restart Check Interval",
@@ -649,6 +700,8 @@ export default {
   },
   server: {
     title: "Server",
+    tls443Warning:
+      "Listening on port 443 without Global Certificates enabled — enable Global Certificates in the TLS section (and add a Certificate) so HTTPS handshakes succeed.",
     description:
       "Configure the listen address, tls and locations of the server",
     add: "New Server",
@@ -895,6 +948,15 @@ export default {
   },
   location: {
     title: "Location",
+    servers: "Mounted Servers",
+    unmountedBadge: "Unmounted",
+    unmountedWarning:
+      "This Location is not mounted on any Server yet, so no live traffic can reach it.",
+    attachServer: "Mount to {{server}}",
+    mountOnSaveTitle: "Mount to Server(s) on Save",
+    mountOnSaveHint:
+      "Selected servers will start routing traffic to this location immediately.",
+    testRoute: "Test Route",
     description:
       "Configure the routing rules, upstream and plugins of the location",
     add: "New Location",
@@ -976,6 +1038,11 @@ export default {
   },
   upstream: {
     title: "Upstream",
+    staticHostnameWarning:
+      "Tip: Static discovery resolves hostnames only once at startup/reload. Switch Service Discovery to 'dns' if backend IPs rotate.",
+    schemeInAddrWarning:
+      "Upstream addresses take host:port (or IP:port) without http:// or https://. For HTTPS backends, use port 443 and set SNI in Protocol & TLS.",
+    referencedBy: "Referenced By",
     description:
       "Configure the address list, health check and connection options of the upstream",
     add: "New Upstream",
@@ -1130,6 +1197,8 @@ export default {
   },
   certificate: {
     title: "Certificate",
+    noGlobalCertificatesWarning:
+      "No Server or Stream currently has Global Certificates enabled. Enable 'Global Certificates' on your :443 Server so Pingap serves certificates configured here.",
     description: "Configure tls certificates, issued manually or via acme",
     add: "New Certificate",
     summary_one: "{{count}} certificate configured",
@@ -1222,6 +1291,10 @@ export default {
   },
   plugin: {
     title: "Plugin",
+    locations: "Mounted Locations",
+    mountToLocations: "Mount to Location",
+    mountHint: "Toggle locations executing this plugin:",
+    mountSaved: "Updated location plugin binding",
     description: "Configure plugins to extend request and response handling",
     add: "New Plugin",
     summary_one: "{{count}} plugin configured",
@@ -1907,7 +1980,8 @@ export default {
     tokenQuotaClusterSyncTips:
       "Asynchronously synchronize post-debit token deltas across peers via etcd (ignored when max = 0). Degrades cleanly to local enforcement when etcd is unavailable.",
     tokenQuotaSyncInterval: "Sync Interval",
-    tokenQuotaSyncIntervalPlaceholder: "Cluster sync flush interval, default: 1s",
+    tokenQuotaSyncIntervalPlaceholder:
+      "Cluster sync flush interval, default: 1s",
     tokenQuotaSyncIntervalTips:
       "Minimum 100ms. Controls how often local token deltas are batched to etcd when cluster_sync is enabled.",
     credentialPoolMode: "Rotation Mode",
@@ -1943,6 +2017,7 @@ export default {
   },
   storage: {
     title: "Storage",
+    referencedBy: "Included By",
     description: "Configure key-value storage for tokens and shared data",
     add: "New Storage",
     summary_one: "{{count}} storage configured",

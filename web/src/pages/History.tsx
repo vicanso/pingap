@@ -46,7 +46,6 @@ import {
 import {
   Tooltip,
   TooltipContent,
-  TooltipProvider,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { ConfigDiffDialog } from "@/components/config-diff-dialog";
@@ -95,7 +94,7 @@ export default function HistoryPage(props: {
       const data = await getHistory(props.category, props.name);
       setHistory(data);
     } catch (err) {
-      toast(formatError(err));
+      toast.error(formatError(err));
     } finally {
       setFetching(false);
     }
@@ -228,28 +227,24 @@ export default function HistoryPage(props: {
   return (
     <>
       <Sheet open={open} onOpenChange={setOpen}>
-        <TooltipProvider delayDuration={200}>
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <SheetTrigger asChild>
-                <Button
-                  variant="outline"
-                  size="icon"
-                  className="size-8 cursor-pointer text-muted-foreground hover:text-foreground"
-                  aria-label={historyI18n("title")}
-                  onClick={() => {
-                    fetchHistory();
-                  }}
-                >
-                  <HistoryIcon className="size-4" />
-                </Button>
-              </SheetTrigger>
-            </TooltipTrigger>
-            <TooltipContent side="bottom">
-              {historyI18n("title")}
-            </TooltipContent>
-          </Tooltip>
-        </TooltipProvider>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <SheetTrigger asChild>
+              <Button
+                variant="outline"
+                size="icon"
+                className="size-8 cursor-pointer text-muted-foreground hover:text-foreground"
+                aria-label={historyI18n("title")}
+                onClick={() => {
+                  fetchHistory();
+                }}
+              >
+                <HistoryIcon className="size-4" />
+              </Button>
+            </SheetTrigger>
+          </TooltipTrigger>
+          <TooltipContent side="bottom">{historyI18n("title")}</TooltipContent>
+        </Tooltip>
         <SheetContent className="flex flex-col !p-0">
           <div className="shrink-0 border-b border-border px-6 py-5">
             <SheetHeader>

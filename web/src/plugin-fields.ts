@@ -112,6 +112,7 @@ export const PLUGIN_FIELDS: Partial<
       defaultValue: (conf.authorizations || []) as string[],
       span: 6,
       category: ExFormItemCategory.TEXTS,
+      credentialHelper: true,
     },
     {
       name: "readonly_authorizations",
@@ -121,6 +122,7 @@ export const PLUGIN_FIELDS: Partial<
       defaultValue: (conf.readonly_authorizations || []) as string[],
       span: 6,
       category: ExFormItemCategory.TEXTS,
+      credentialHelper: true,
     },
     {
       name: "tokens",
@@ -789,6 +791,7 @@ export const PLUGIN_FIELDS: Partial<
       defaultValue: conf.authorizations as string[],
       span: 6,
       category: ExFormItemCategory.TEXTS,
+      credentialHelper: true,
     },
     {
       name: "htpasswd",
@@ -2151,7 +2154,11 @@ export const PLUGIN_FIELDS: Partial<
       defaultValue: (conf.tag as string) || "",
       span: 2,
       category: ExFormItemCategory.SELECT,
-      options: newStringOptions(["ip", "header", "cookie", "query"], true, true),
+      options: newStringOptions(
+        ["ip", "header", "cookie", "query"],
+        true,
+        true,
+      ),
     },
     {
       name: "key",

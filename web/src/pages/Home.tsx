@@ -1,9 +1,18 @@
 import useConfigState, { compareLocationsByPriority } from "@/states/config";
-import { CheckCircle2, ChevronRight, Plus } from "lucide-react";
+import {
+  CheckCircle2,
+  ChevronRight,
+  FileUp,
+  FolderOpen,
+  Globe,
+  Plus,
+  Sparkles,
+} from "lucide-react";
 import { Link } from "react-router-dom";
 import { cn } from "@/lib/utils";
 import {
   CERTIFICATES,
+  CONFIG,
   HOME,
   LOCATIONS,
   PLUGINS,
@@ -29,6 +38,7 @@ import {
   type PathStage,
 } from "@/components/traffic-path";
 import { TrafficPanel } from "@/components/traffic-panel";
+import { Button } from "@/components/ui/button";
 import { QuickSiteWizard } from "@/components/quick-site-wizard";
 
 interface Summary {
@@ -66,6 +76,10 @@ interface Alert {
 
 export default function Home() {
   const homeI18n = useI18n("home");
+  const [wizardOpen, setWizardOpen] = React.useState(false);
+  const [wizardScenario, setWizardScenario] = React.useState<
+    "proxy" | "static"
+  >("proxy");
   const [config, initialized, certificateInfos, getCertificateInfos] =
     useConfigState(
       useShallow((state) => [
@@ -637,6 +651,108 @@ export default function Home() {
         )
       }
     >
+      {!basicInfo.read_only &&
+        (serverSummary.length === 0 || locationSummary.length === 0) &&
+        streamSummary.length === 0 && (
+          <section className="mb-4 overflow-hidden rounded-lg border border-border bg-card">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-surface-subtle px-4 py-3 sm:px-5">
+              <div>
+                <h2 className="text-sm font-medium text-foreground">
+                  {homeI18n("quickStartTitle")}
+                </h2>
+                <p className="mt-0.5 text-xs text-muted-foreground">
+                  {homeI18n("quickStartDesc")}
+                </p>
+              </div>
+              <Sparkles className="size-4 shrink-0 text-primary" />
+            </div>
+            <div className="grid grid-cols-1 divide-y divide-border md:grid-cols-3 md:divide-x md:divide-y-0">
+              <div className="flex flex-col justify-between gap-3 p-4 sm:p-5">
+                <div className="space-y-1">
+                  <div className="flex items-center gap-2 text-sm font-medium text-foreground">
+                    <Globe className="size-4 text-primary" />
+                    <span>{homeI18n("quickStartProxyTitle")}</span>
+                  </div>
+                  <p className="text-xs leading-relaxed text-muted-foreground">
+                    {homeI18n("quickStartProxyDesc")}
+                  </p>
+                </div>
+                <div>
+                  <Button
+                    type="button"
+                    size="sm"
+                    className="cursor-pointer"
+                    onClick={() => {
+                      setWizardScenario("proxy");
+                      setWizardOpen(true);
+                    }}
+                  >
+                    {homeI18n("quickStartProxyCta")}
+                  </Button>
+                </div>
+              </div>
+
+              <div className="flex flex-col justify-between gap-3 p-4 sm:p-5">
+                <div className="space-y-1">
+                  <div className="flex items-center gap-2 text-sm font-medium text-foreground">
+                    <FolderOpen className="size-4 text-primary" />
+                    <span>{homeI18n("quickStartStaticTitle")}</span>
+                  </div>
+                  <p className="text-xs leading-relaxed text-muted-foreground">
+                    {homeI18n("quickStartStaticDesc")}
+                  </p>
+                </div>
+                <div>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="cursor-pointer"
+                    onClick={() => {
+                      setWizardScenario("static");
+                      setWizardOpen(true);
+                    }}
+                  >
+                    {homeI18n("quickStartStaticCta")}
+                  </Button>
+                </div>
+              </div>
+
+              <div className="flex flex-col justify-between gap-3 p-4 sm:p-5">
+                <div className="space-y-1">
+                  <div className="flex items-center gap-2 text-sm font-medium text-foreground">
+                    <FileUp className="size-4 text-primary" />
+                    <span>{homeI18n("quickStartImportTitle")}</span>
+                  </div>
+                  <p className="text-xs leading-relaxed text-muted-foreground">
+                    {homeI18n("quickStartImportDesc")}
+                  </p>
+                </div>
+                <div>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="cursor-pointer"
+                    asChild
+                  >
+                    <Link to={`${CONFIG}?tab=import&format=nginx`}>
+                      {homeI18n("quickStartImportCta")}
+                    </Link>
+                  </Button>
+                </div>
+              </div>
+            </div>
+          </section>
+        )}
+
+      <QuickSiteWizard
+        hideTrigger
+        open={wizardOpen}
+        onOpenChange={setWizardOpen}
+        defaultScenario={wizardScenario}
+      />
+
       <TrafficPath
         title={homeI18n("pathTitle")}
         meta={pathMeta}

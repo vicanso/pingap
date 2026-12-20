@@ -79,6 +79,7 @@ class DryRunCaptured extends Error {
 let dryRunActive = false;
 let forceWriteActive = false;
 let createOnlyActive = false;
+let createOnlyCategory: string | null = null;
 
 export interface Upstream {
   addrs: string[];
@@ -461,7 +462,10 @@ interface ConfigState {
     data: Record<string, unknown>,
   ) => Promise<void>;
   runForceWrite: (runSave: () => Promise<void>) => Promise<void>;
-  runCreateOnly: (runSave: () => Promise<void>) => Promise<void>;
+  runCreateOnly: (
+    runSave: () => Promise<void>,
+    onlyCategory?: string,
+  ) => Promise<void>;
   captureDryRun: (
     runSave: () => Promise<void>,
   ) => Promise<ConfigDiffResult | null>;
@@ -575,7 +579,12 @@ const useConfigState = create<ConfigState>()((set, get) => ({
     const encodedName = encodeURIComponent(name);
     const headers: Record<string, string> = {};
     if (!forceWriteActive && get().initialized) {
-      if (createOnlyActive && category !== "basic" && category !== "pingap") {
+      if (
+        createOnlyActive &&
+        (!createOnlyCategory || createOnlyCategory === category) &&
+        category !== "basic" &&
+        category !== "pingap"
+      ) {
         headers["If-None-Match"] = "*";
       } else {
         const digest = get().getEntryDigest(category, name);
@@ -612,12 +621,17 @@ const useConfigState = create<ConfigState>()((set, get) => ({
       forceWriteActive = false;
     }
   },
-  runCreateOnly: async (runSave: () => Promise<void>) => {
+  runCreateOnly: async (
+    runSave: () => Promise<void>,
+    onlyCategory?: string,
+  ) => {
     createOnlyActive = true;
+    createOnlyCategory = onlyCategory || null;
     try {
       await runSave();
     } finally {
       createOnlyActive = false;
+      createOnlyCategory = null;
     }
   },
   captureDryRun: async (runSave: () => Promise<void>) => {

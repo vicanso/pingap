@@ -604,7 +604,7 @@ export function PluginPresetDialog({
                         key={key}
                         type="button"
                         onClick={() => handleRecipeChange(key)}
-                        className={`min-w-0 cursor-pointer rounded-md border p-2.5 text-left transition-colors ${
+                        className={`min-w-0 cursor-pointer rounded-md border p-2.5 text-left transition-[border-color,background-color,transform] duration-150 ease-out active:scale-[0.98] ${
                           recipe === key
                             ? "border-primary bg-primary/5"
                             : "border-border hover:bg-accent/50"

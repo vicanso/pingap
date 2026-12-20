@@ -41,6 +41,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { PageShell } from "@/components/page-shell";
 import { goToHome } from "@/routers";
 import React from "react";
+import { useSearchParams } from "react-router-dom";
 import useBasicState from "@/states/basic";
 import { ConfigDiffDialog } from "@/components/config-diff-dialog";
 import { Loading } from "@/components/loading";
@@ -156,12 +157,10 @@ function CodePanel({
 
 export default function Config() {
   const { t } = useTranslation();
-  const [activeTab, setActiveTab] = React.useState<ConfigTabValue>("original");
+  const [searchParams, setSearchParams] = useSearchParams();
   const [importing, setImporting] = React.useState(false);
   const [previewingImport, setPreviewingImport] = React.useState(false);
   const [converting, setConverting] = React.useState(false);
-  const [importFormat, setImportFormat] =
-    React.useState<ImportSourceFormat>("toml");
   const [sourceText, setSourceText] = React.useState("");
   const [convertWarnings, setConvertWarnings] = React.useState<string[]>([]);
   const [importText, setImportText] = React.useState("");
@@ -203,6 +202,49 @@ export default function Config() {
   // An import replaces the configuration: not for an account that may
   // only look.
   const readOnly = useBasicState((state) => state.data.read_only);
+  const validTabs: ConfigTabValue[] = readOnly
+    ? ["original", "full", "hcl", "kdl", "snapshots"]
+    : ["original", "full", "hcl", "kdl", "snapshots", "import"];
+  const tabParam = searchParams.get("tab") as ConfigTabValue | null;
+  const activeTab: ConfigTabValue =
+    tabParam && validTabs.includes(tabParam) ? tabParam : "original";
+  const setActiveTab = React.useCallback(
+    (next: ConfigTabValue) => {
+      setSearchParams(
+        (prev) => {
+          const updated = new URLSearchParams(prev);
+          updated.set("tab", next);
+          return updated;
+        },
+        { replace: true },
+      );
+    },
+    [setSearchParams],
+  );
+
+  const validFormats: ImportSourceFormat[] = [
+    "toml",
+    "hcl",
+    "kdl",
+    "nginx",
+    "caddy",
+  ];
+  const formatParam = searchParams.get("format") as ImportSourceFormat | null;
+  const importFormat: ImportSourceFormat =
+    formatParam && validFormats.includes(formatParam) ? formatParam : "toml";
+  const setImportFormat = React.useCallback(
+    (next: ImportSourceFormat) => {
+      setSearchParams(
+        (prev) => {
+          const updated = new URLSearchParams(prev);
+          updated.set("format", next);
+          return updated;
+        },
+        { replace: true },
+      );
+    },
+    [setSearchParams],
+  );
   const [
     fetchFullConfig,
     importToml,
@@ -233,7 +275,7 @@ export default function Config() {
       const list = await getSnapshots();
       setSnapshots(list);
     } catch (err) {
-      toast(t("fetchFail"), {
+      toast.error(t("fetchFail"), {
         description: formatError(err),
       });
     } finally {
@@ -245,7 +287,7 @@ export default function Config() {
     try {
       await fetchFullConfig();
     } catch (err) {
-      toast(t("fetchFail"), {
+      toast.error(t("fetchFail"), {
         description: formatError(err),
       });
     }
@@ -253,7 +295,7 @@ export default function Config() {
       const list = await getSnapshots();
       setSnapshots(list);
     } catch (err) {
-      toast(t("fetchFail"), {
+      toast.error(t("fetchFail"), {
         description: formatError(err),
       });
     }
@@ -262,10 +304,10 @@ export default function Config() {
   const copyContent = async (value: string) => {
     try {
       await navigator.clipboard.writeText(value);
-      toast(t("copyConfigSuccess"));
+      toast.success(t("copyConfigSuccess"));
       return true;
     } catch (err) {
-      toast(t("copyConfigFail"), {
+      toast.error(t("copyConfigFail"), {
         description: formatError(err),
       });
       return false;
@@ -310,7 +352,7 @@ export default function Config() {
       setImportText(res.data.toml || "");
       setConvertWarnings(res.data.warnings || []);
     } catch (err) {
-      toast(t("configPage.convertFail"), {
+      toast.error(t("configPage.convertFail"), {
         description: formatError(err),
       });
     } finally {
@@ -329,7 +371,7 @@ export default function Config() {
     }
     const trimmed = importText.trim();
     if (!trimmed) {
-      toast(t("importFail"), {
+      toast.error(t("importFail"), {
         description: t("importEmpty"),
       });
       return;
@@ -340,7 +382,7 @@ export default function Config() {
       setImportDiffResult(result);
       setImportDiffOpen(true);
     } catch (err) {
-      toast(t("diffDialog.previewFail"), {
+      toast.error(t("diffDialog.previewFail"), {
         description: formatError(err),
       });
     } finally {
@@ -354,7 +396,7 @@ export default function Config() {
     }
     const trimmed = importText.trim();
     if (!trimmed) {
-      toast(t("importFail"), {
+      toast.error(t("importFail"), {
         description: t("importEmpty"),
       });
       return;
@@ -363,14 +405,14 @@ export default function Config() {
     try {
       await importToml(trimmed, effectiveImportFormat);
       setImportDiffOpen(false);
-      toast(t("importSuccess"), {
+      toast.success(t("importSuccess"), {
         description: t("importSuccessDescription"),
       });
       // An import replaces the whole config, so nothing on this page still
       // describes what is running. Reload it and show the dashboard.
       goToHome();
     } catch (err) {
-      toast(t("importFail"), {
+      toast.error(t("importFail"), {
         description: formatError(err),
       });
     } finally {
@@ -450,7 +492,7 @@ export default function Config() {
         setImportText(content);
       }
     } catch (err) {
-      toast(t("configPage.loadFileFail"), {
+      toast.error(t("configPage.loadFileFail"), {
         description: formatError(err),
       });
     }

@@ -58,6 +58,27 @@ export const KvInputs = React.forwardRef<HTMLDivElement, KvInputsProps>(
     const [inputs, setInputs] = React.useState(() =>
       buildKvRows(defaultValue, separator),
     );
+    const keyRefs = React.useRef<Map<string, HTMLInputElement>>(new Map());
+    const valueRefs = React.useRef<Map<string, HTMLInputElement>>(new Map());
+    const pendingFocus = React.useRef<{
+      id: string;
+      field: "key" | "value";
+    } | null>(null);
+
+    React.useEffect(() => {
+      const target = pendingFocus.current;
+      if (!target) {
+        return;
+      }
+      const el =
+        target.field === "key"
+          ? keyRefs.current.get(target.id)
+          : valueRefs.current.get(target.id);
+      if (el) {
+        pendingFocus.current = null;
+        el.focus();
+      }
+    }, [inputs]);
 
     const emit = (rows: KvRow[]) => {
       const values: string[] = [];
@@ -86,16 +107,24 @@ export const KvInputs = React.forwardRef<HTMLDivElement, KvInputsProps>(
       emit(next);
     };
 
-    const addRow = () => {
-      setInputs((prev) => [...prev, { id: random(), key: "", value: "" }]);
+    const addRow = (focusNew = true) => {
+      const id = random();
+      if (focusNew) {
+        pendingFocus.current = { id, field: "key" };
+      }
+      setInputs((prev) => [...prev, { id, key: "", value: "" }]);
     };
 
-    const removeRow = (index: number) => {
+    const removeRow = (index: number, focusPrev = false) => {
       if (inputs.length === 1) {
         const cleared = [{ ...inputs[0], key: "", value: "" }];
         setInputs(cleared);
         emit(cleared);
         return;
+      }
+      const prevRow = focusPrev ? inputs[Math.max(0, index - 1)] : undefined;
+      if (prevRow) {
+        pendingFocus.current = { id: prevRow.id, field: "value" };
       }
       const next = inputs.filter((_, idx) => idx !== index);
       setInputs(next);
@@ -111,6 +140,13 @@ export const KvInputs = React.forwardRef<HTMLDivElement, KvInputsProps>(
           <div key={item.id} className="flex items-center gap-2">
             <div className={wideKey ? "min-w-0 flex-[3]" : "min-w-0 flex-1"}>
               <Input
+                ref={(el) => {
+                  if (el) {
+                    keyRefs.current.set(item.id, el);
+                  } else {
+                    keyRefs.current.delete(item.id);
+                  }
+                }}
                 type="text"
                 className="machine"
                 placeholder={keyPlaceholder}
@@ -119,7 +155,15 @@ export const KvInputs = React.forwardRef<HTMLDivElement, KvInputsProps>(
                 onKeyDown={(e) => {
                   if (e.key === "Enter") {
                     e.preventDefault();
-                    addRow();
+                    addRow(true);
+                  } else if (
+                    e.key === "Backspace" &&
+                    !item.key &&
+                    !item.value &&
+                    inputs.length > 1
+                  ) {
+                    e.preventDefault();
+                    removeRow(index, true);
                   }
                 }}
               />
@@ -131,6 +175,13 @@ export const KvInputs = React.forwardRef<HTMLDivElement, KvInputsProps>(
             )}
             <div className="min-w-0 flex-1">
               <Input
+                ref={(el) => {
+                  if (el) {
+                    valueRefs.current.set(item.id, el);
+                  } else {
+                    valueRefs.current.delete(item.id);
+                  }
+                }}
                 type="text"
                 className="machine"
                 placeholder={valuePlaceholder}
@@ -139,7 +190,7 @@ export const KvInputs = React.forwardRef<HTMLDivElement, KvInputsProps>(
                 onKeyDown={(e) => {
                   if (e.key === "Enter") {
                     e.preventDefault();
-                    addRow();
+                    addRow(true);
                   }
                 }}
               />
@@ -161,7 +212,7 @@ export const KvInputs = React.forwardRef<HTMLDivElement, KvInputsProps>(
           variant="outline"
           size="sm"
           className="h-8 cursor-pointer gap-1.5 text-xs"
-          onClick={addRow}
+          onClick={() => addRow(true)}
         >
           <Plus className="size-3.5" />
           {t("formControls.addItem")}

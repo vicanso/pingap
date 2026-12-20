@@ -13,6 +13,7 @@ interface SortCheckboxsProps extends React.HTMLAttributes<HTMLDivElement> {
   options: {
     label: string;
     value: string;
+    badge?: string;
   }[];
 }
 
@@ -24,9 +25,11 @@ export const SortCheckboxs = React.forwardRef<
   const [selectedItems, setSelectedItems] = React.useState(defaultValue);
   const [filter, setFilter] = React.useState("");
 
-  const labelByValue = React.useMemo(() => {
-    const map = new Map<string, string>();
-    options.forEach((opt) => map.set(opt.value, opt.label));
+  const optionByValue = React.useMemo(() => {
+    const map = new Map<string, { label: string; badge?: string }>();
+    options.forEach((opt) =>
+      map.set(opt.value, { label: opt.label, badge: opt.badge }),
+    );
     return map;
   }, [options]);
 
@@ -127,7 +130,14 @@ export const SortCheckboxs = React.forwardRef<
                       handleSelect(item.value, state === true)
                     }
                   />
-                  <span className="truncate font-medium">{item.label}</span>
+                  <span className="min-w-0 flex-1 truncate font-medium">
+                    {item.label}
+                  </span>
+                  {item.badge && (
+                    <span className="machine shrink-0 rounded border border-border bg-muted/60 px-1.5 py-0.5 text-[10.5px] text-muted-foreground">
+                      {item.badge}
+                    </span>
+                  )}
                 </label>
               );
             })
@@ -159,8 +169,13 @@ export const SortCheckboxs = React.forwardRef<
                   {index + 1}.
                 </span>
                 <span className="machine min-w-0 flex-1 truncate">
-                  {labelByValue.get(value) || value}
+                  {optionByValue.get(value)?.label || value}
                 </span>
+                {optionByValue.get(value)?.badge && (
+                  <span className="machine hidden shrink-0 rounded border border-border bg-muted/60 px-1.5 py-0.5 text-[10px] text-muted-foreground sm:inline-flex">
+                    {optionByValue.get(value)?.badge}
+                  </span>
+                )}
                 <div className="flex shrink-0 items-center gap-0.5">
                   <Button
                     type="button"

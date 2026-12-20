@@ -351,6 +351,9 @@
     --tw-exit-scale: 1 !important;
   }
 
+  button:active,
+  [role="button"]:active,
+  label:active,
   [data-slot="button"]:active {
     transform: none !important;
   }

@@ -44,7 +44,7 @@ export default function Login() {
       await fetchConfig();
       goToHome();
     } catch (err) {
-      toast(loginI18n("fail"), {
+      toast.error(loginI18n("fail"), {
         description: formatError(err),
       });
     } finally {
@@ -74,7 +74,7 @@ export default function Login() {
                 aria-pressed={isZh}
                 onClick={() => i18n.changeLanguage("zh")}
                 className={cn(
-                  "cursor-pointer rounded-sm px-1.5 py-0.5 font-medium transition-colors",
+                  "cursor-pointer rounded-sm px-1.5 py-0.5 font-medium transition-[color,background-color,transform] duration-150 ease-out active:scale-[0.98]",
                   isZh
                     ? "bg-card text-foreground shadow-2xs"
                     : "text-muted-foreground hover:text-foreground",
@@ -87,7 +87,7 @@ export default function Login() {
                 aria-pressed={!isZh}
                 onClick={() => i18n.changeLanguage("en")}
                 className={cn(
-                  "cursor-pointer rounded-sm px-1.5 py-0.5 font-medium transition-colors",
+                  "cursor-pointer rounded-sm px-1.5 py-0.5 font-medium transition-[color,background-color,transform] duration-150 ease-out active:scale-[0.98]",
                   !isZh
                     ? "bg-card text-foreground shadow-2xs"
                     : "text-muted-foreground hover:text-foreground",
@@ -114,7 +114,7 @@ export default function Login() {
                     title={label}
                     onClick={() => setTheme(id)}
                     className={cn(
-                      "cursor-pointer rounded-sm p-1 transition-colors",
+                      "cursor-pointer rounded-sm p-1 transition-[color,background-color,transform] duration-150 ease-out active:scale-[0.98]",
                       active
                         ? "bg-card text-foreground shadow-2xs"
                         : "text-muted-foreground hover:text-foreground",

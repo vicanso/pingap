@@ -105,7 +105,7 @@ export default function Basic() {
       span: 3,
       section: sec.core,
       category: ExFormItemCategory.RADIOS,
-      options: newBooleanOptions(),
+      options: newBooleanOptions(true),
     },
     {
       name: "listener_tasks_per_fd",
@@ -197,7 +197,7 @@ export default function Basic() {
       span: 3,
       section: sec.logging,
       category: ExFormItemCategory.RADIOS,
-      options: newBooleanOptions(),
+      options: newBooleanOptions(false),
     },
     {
       name: "log_buffered_size",
@@ -508,7 +508,7 @@ export default function Basic() {
     span: 6,
     section: sec.advanced,
     category: ExFormItemCategory.RADIOS,
-    options: newBooleanOptions(),
+    options: newBooleanOptions(false),
   });
 
   items.push({

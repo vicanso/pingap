@@ -2,6 +2,7 @@ export interface ExFormOption {
   label: string;
   option: string;
   value: string | number | boolean | null;
+  badge?: string;
 }
 import { pascal } from "radash";
 import i18n from "@/i18n";
@@ -65,7 +66,18 @@ export function getPluginSteps(category: string) {
   return defaultPluginSteps;
 }
 
-export function newBooleanOptions() {
+export function getPrimaryPluginStepLabel(category: string): string {
+  const steps = getPluginSteps(category);
+  return steps[0]?.option || "request";
+}
+
+export function newBooleanOptions(defaultHint?: boolean) {
+  const unsetLabel =
+    defaultHint === true
+      ? `${i18n.t("optionUnset")} (${i18n.t("optionDefaultYes")})`
+      : defaultHint === false
+        ? `${i18n.t("optionUnset")} (${i18n.t("optionDefaultNo")})`
+        : i18n.t("optionUnset");
   const options: ExFormOption[] = [
     {
       label: i18n.t("optionYes"),
@@ -79,7 +91,7 @@ export function newBooleanOptions() {
     },
     {
       // Optional / unset — distinct from an explicit No.
-      label: i18n.t("optionUnset"),
+      label: unsetLabel,
       option: "none",
       value: null,
     },

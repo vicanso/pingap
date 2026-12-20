@@ -180,7 +180,7 @@ export function PluginCategoryPicker({
                 disabled={disabled}
                 onClick={() => setGroup(def.id)}
                 className={cn(
-                  "inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2 py-1 text-[12px] transition-colors",
+                  "inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2 py-1 text-[12px] transition-[color,background-color,border-color,transform] duration-150 ease-out active:scale-[0.98]",
                   active
                     ? "border-foreground/30 bg-foreground/8 font-medium text-foreground"
                     : "border-border bg-card text-muted-foreground hover:border-border/80 hover:text-foreground",
@@ -211,7 +211,7 @@ export function PluginCategoryPicker({
                 onClick={() => onChange(item.slug)}
                 aria-pressed={selected}
                 className={cn(
-                  "group flex cursor-pointer items-center justify-between gap-2 rounded-md border px-3 py-2 text-left transition-colors",
+                  "group flex cursor-pointer items-center justify-between gap-2 rounded-md border px-3 py-2 text-left transition-[border-color,background-color,box-shadow,transform] duration-150 ease-out active:scale-[0.98]",
                   selected
                     ? "border-primary bg-primary/[0.06] ring-1 ring-primary/20"
                     : "border-border bg-card hover:border-foreground/25 hover:bg-accent/40",

@@ -288,7 +288,7 @@ export default function Streams() {
       defaultValue: streamConfig.proxy_protocol,
       span: 3,
       category: ExFormItemCategory.RADIOS,
-      options: newBooleanOptions(),
+      options: newBooleanOptions(false),
     },
     {
       name: "send_proxy_protocol",
@@ -320,7 +320,7 @@ export default function Streams() {
       defaultValue: streamConfig.global_certificates,
       span: 6,
       category: ExFormItemCategory.RADIOS,
-      options: newBooleanOptions(),
+      options: newBooleanOptions(false),
     },
     {
       name: "tls_cipher_list",
@@ -504,7 +504,7 @@ export default function Streams() {
       defaultValue: streamConfig.reuse_port,
       span: 2,
       category: ExFormItemCategory.RADIOS,
-      options: newBooleanOptions(),
+      options: newBooleanOptions(false),
     },
     {
       name: "tcp_fastopen",

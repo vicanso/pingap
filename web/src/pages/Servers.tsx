@@ -1,3 +1,5 @@
+import React from "react";
+import { AlertTriangle } from "lucide-react";
 import { LoadingPage } from "@/components/loading";
 import useBasicState from "@/states/basic";
 import useConfigState, {
@@ -18,7 +20,8 @@ import {
   newZodDuration,
   omitEmptyArrayString,
 } from "@/helpers/util";
-import { useSearchParams } from "react-router-dom";
+import { serverHasPort443WithoutTls } from "@/helpers/config-relations";
+import { Link, useSearchParams } from "react-router-dom";
 import { useShallow } from "zustand/react/shallow";
 import History from "@/pages/History";
 import { EntityBadge } from "@/components/config-entity-badge";
@@ -26,7 +29,7 @@ import { PageShell } from "@/components/page-shell";
 import { ConfigEntityList, EntityText } from "@/components/config-entity-list";
 import { ConfigEntitySummary } from "@/components/config-entity-summary";
 import { QuickSiteWizard } from "@/components/quick-site-wizard";
-import { SERVERS } from "@/routers";
+import { LOCATIONS, SERVERS } from "@/routers";
 
 function getServerConfig(name: string, servers?: Record<string, Server>) {
   if (!servers) {
@@ -69,6 +72,11 @@ export default function Servers() {
 
   // No `name` in the url means the category overview, `*` means the create form.
   const currentServer = searchParams.get("name") || "";
+  const patchScope = `${currentServer}-${version}`;
+  const [liveState, setLiveState] = React.useState<{
+    scope: string;
+    patch: Record<string, unknown>;
+  }>({ scope: patchScope, patch: {} });
 
   if (!initialized) {
     return <LoadingPage />;
@@ -146,6 +154,11 @@ export default function Servers() {
       defaultValue: serverConfig.addr,
       span: 3,
       category: ExFormItemCategory.TEXT,
+      presets: [
+        { label: "0.0.0.0:80", value: "0.0.0.0:80" },
+        { label: "0.0.0.0:443", value: "0.0.0.0:443" },
+        { label: "127.0.0.1:8080", value: "127.0.0.1:8080" },
+      ],
     },
     {
       name: "locations",
@@ -176,7 +189,7 @@ export default function Servers() {
       defaultValue: serverConfig.global_certificates,
       span: 2,
       category: ExFormItemCategory.RADIOS,
-      options: newBooleanOptions(),
+      options: newBooleanOptions(false),
     },
     {
       name: "strict_sni",
@@ -187,7 +200,7 @@ export default function Servers() {
       defaultValue: serverConfig.strict_sni,
       span: 2,
       category: ExFormItemCategory.RADIOS,
-      options: newBooleanOptions(),
+      options: newBooleanOptions(false),
     },
     {
       name: "ja4",
@@ -198,7 +211,7 @@ export default function Servers() {
       defaultValue: serverConfig.ja4,
       span: 2,
       category: ExFormItemCategory.RADIOS,
-      options: newBooleanOptions(),
+      options: newBooleanOptions(false),
     },
     {
       name: "access_log",
@@ -209,6 +222,12 @@ export default function Servers() {
       defaultValue: serverConfig.access_log,
       span: 6,
       category: ExFormItemCategory.TEXT,
+      presets: [
+        { label: "combined", value: "combined" },
+        { label: "json", value: "json" },
+        { label: "short", value: "short" },
+        { label: "tiny", value: "tiny" },
+      ],
     },
     {
       name: "enabled_h2",
@@ -218,7 +237,7 @@ export default function Servers() {
       defaultValue: serverConfig.enabled_h2,
       span: 3,
       category: ExFormItemCategory.RADIOS,
-      options: newBooleanOptions(),
+      options: newBooleanOptions(false),
     },
     // Downstream HTTP/2 SETTINGS. Empty keeps pingora's bounded defaults
     // (100 streams, 64 KiB header list).
@@ -258,7 +277,7 @@ export default function Servers() {
       defaultValue: serverConfig.h1_pipelining,
       span: 3,
       category: ExFormItemCategory.RADIOS,
-      options: newBooleanOptions(),
+      options: newBooleanOptions(false),
     },
     {
       name: "keepalive_request_limit",
@@ -296,7 +315,7 @@ export default function Servers() {
       defaultValue: serverConfig.enable_server_timing,
       span: 6,
       category: ExFormItemCategory.RADIOS,
-      options: newBooleanOptions(),
+      options: newBooleanOptions(false),
     },
     {
       name: "downstream_read_timeout",
@@ -364,7 +383,7 @@ export default function Servers() {
       defaultValue: serverConfig.reuse_port,
       span: 3,
       category: ExFormItemCategory.RADIOS,
-      options: newBooleanOptions(),
+      options: newBooleanOptions(false),
     },
     {
       name: "proxy_protocol",
@@ -375,7 +394,7 @@ export default function Servers() {
       defaultValue: serverConfig.proxy_protocol,
       span: 3,
       category: ExFormItemCategory.RADIOS,
-      options: newBooleanOptions(),
+      options: newBooleanOptions(false),
     },
     {
       name: "modules",
@@ -598,6 +617,21 @@ export default function Servers() {
     });
   };
 
+  const livePatch = liveState.scope === patchScope ? liveState.patch : {};
+  const liveAddr = (
+    "addr" in livePatch ? livePatch.addr : serverConfig.addr
+  ) as string | undefined;
+  const liveGlobalCerts = (
+    "global_certificates" in livePatch
+      ? livePatch.global_certificates
+      : serverConfig.global_certificates
+  ) as boolean | null | undefined;
+  const showPort443NoTls = serverHasPort443WithoutTls(
+    liveAddr,
+    liveGlobalCerts,
+    serverConfig.tls_cert,
+  );
+
   return (
     <PageShell
       title={serverI18n("title")}
@@ -626,7 +660,20 @@ export default function Servers() {
             { label: serverI18n("addr"), value: serverConfig.addr, mono: true },
             {
               label: serverI18n("locations"),
-              value: (serverConfig.locations || []).join(", ") || undefined,
+              value:
+                (serverConfig.locations || []).length > 0 ? (
+                  <span className="inline-flex flex-wrap justify-end gap-1">
+                    {(serverConfig.locations || []).map((loc) => (
+                      <Link
+                        key={loc}
+                        to={`${LOCATIONS}?name=${encodeURIComponent(loc)}`}
+                        className="machine rounded border border-border bg-surface-subtle px-1.5 py-0.5 text-[11px] text-primary hover:underline"
+                      >
+                        {loc}
+                      </Link>
+                    ))}
+                  </span>
+                ) : undefined,
             },
             {
               label: serverI18n("threads"),
@@ -645,12 +692,24 @@ export default function Servers() {
           ]}
         />
       )}
+      {showPort443NoTls && (
+        <div
+          role="status"
+          className="mb-4 flex items-start gap-2.5 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-700 dark:text-amber-300"
+        >
+          <AlertTriangle className="mt-0.5 size-4 shrink-0" />
+          <span>{serverI18n("tls443Warning")}</span>
+        </div>
+      )}
       <ExForm
         category="server"
         key={`${currentServer}-${version}`}
         items={items}
         schema={schema}
         defaultShow={defaultShow}
+        onValueChange={(patch) => {
+          setLiveState({ scope: patchScope, patch });
+        }}
         onRemove={currentServer === newServer ? undefined : onRemove}
         onSave={async (value) => {
           let name = currentServer;

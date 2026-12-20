@@ -119,7 +119,9 @@ This document captures the visual language, layout resilience rules, mobile-nati
   - Popovers, dropdowns, selects, tooltips: `150ms` enter / `100ms` exit (`--ease-out`).
   - Modal dialogs & alert dialogs: `200ms` enter / `150ms` exit (`--ease-out`).
   - Sheets / mobile drawer: `300ms` enter / `200ms` exit (`--ease-drawer`).
+  - Select popups (`SelectContent`): default to `position="popper"` so Radix emits `--radix-select-content-transform-origin` and menus open from the trigger rather than floating unanchored.
   - Buttons (`variant !== "link"`): crisp tactile `active:scale-[0.98]` at `150ms` (`--ease-out`).
+  - Destructive entity deletes (`HoldDeleteButton`): asymmetric `clip-path` fill (`1200ms linear` while holding vs `200ms var(--ease-out)` snap-back on release, degrading to an opacity cross-fade under `prefers-reduced-motion: reduce`), paired with pre-flight `deleteBlockers` links when other entries still reference the item.
   <!-- 2026-11-28: improve-animations pass across index.css, ui/{button,sheet,dialog,alert-dialog,popover,dropdown-menu,select,tooltip}.tsx -->
 
 - **`prefers-reduced-motion: reduce` removes spatial movement (`translate` / `scale`) without blinding opacity/state feedback.**
@@ -138,9 +140,12 @@ This document captures the visual language, layout resilience rules, mobile-nati
   Hosts, paths, queries, cookies, config textareas, filter/command inputs, and account login set `autoCapitalize="none" autoCorrect="off" spellCheck={false}` plus appropriate `enterKeyHint` (`search` / `next` / `go`).
   <!-- 2026-11-28: mobile-native pass in Login.tsx, command.tsx, sidebar-nav.tsx, config-entity-list.tsx, Config.tsx, Diagnostics.tsx -->
 
-- **Sidebar tooltips allow a brief `150ms` intent delay (`delayDuration={150}`).**
-  Prevents accidental tooltip flashing when sweeping across collapsed rail icons (`ui/sidebar.tsx`).
-  <!-- 2026-11-28: remove-animations / polish pass in web/src/components/ui/sidebar.tsx -->
+- **Tooltips share one root warmup window and support click-to-pin help on touch.**
+  A single root `<TooltipProvider delayDuration={180} skipDelayDuration={300}>` in `App.tsx` shares intent warmup across tooltips, while `TooltipContent` scopes enter transitions to `data-[state=delayed-open]` so moving across subsequent icons (`instant-open`) opens at `0ms`. On `ExForm` labels (`FieldLabel`), clicking/tapping the `?` button pins the guidance inline for mobile and keyboard users.
+  <!-- 2026-11-28: remove-animations / polish pass; refined in single-root tooltip + pin-help pass -->
+
+- **Toasts carry semantic status chrome and update in place across async lifecycles.**
+  `<Toaster closeButton />` styles semantic `success` / `info` / `warning` / `error` status icons via CSS variables (`text-ok`, `text-primary`, `text-warn`, `text-down`), and multi-step actions such as restart confirmation or post-save dry-run feedback morph one toast (`toast.loading` → `toast.success` / `toast.error` with `{ id }`) instead of stacking disconnected alerts.
 
 ---
 
