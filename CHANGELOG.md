@@ -1,5 +1,51 @@
 # Changelog
 
+## [0.18.0](https://github.com/vicanso/pingap/compare/v0.17.0..v0.18.0) - 2026-12-20
+
+### ⛰️  Features
+
+- *(admin,config)* Add per-entry digest optimistic concurrency across API, UI, and MCP - ([f370414](https://github.com/vicanso/pingap/commit/f3704144267f012e44c3b9e3042e73466e15a267))
+- *(cache,proxy)* Add bypass_range and segmented cache slice support - ([4cb4647](https://github.com/vicanso/pingap/commit/4cb4647240e2bdd8b7f1eb7709bba9ecbc126702))
+- *(core,logger,otel,reload)* Support hot reload for basic.name and basic.labels - ([50d64d1](https://github.com/vicanso/pingap/commit/50d64d17a0ffe5f09790dec83d5d7cd56c1ad837))
+- *(core,plugin)* Add etcd-backed async cluster quota delta sync - ([ec5f214](https://github.com/vicanso/pingap/commit/ec5f214eef5afc4a5b6ba6fec4ee844c456b5bb4))
+- *(location,config)* Add match_methods predicate and tie-break equal weights by predicate count - ([298f5e7](https://github.com/vicanso/pingap/commit/298f5e7774c54bbb57d4172790b35371cc951ced))
+- *(otel,core)* Isolate recent event rings by kind and hot-reload otlp_exporter - ([c9281bc](https://github.com/vicanso/pingap/commit/c9281bc62a787df47638f45cd6d6f7bbbb36988f))
+- *(plugin,proxy)* Add token_quota and credential_pool AI gateway plugins - ([011fd78](https://github.com/vicanso/pingap/commit/011fd78fbef649c4063f0c2158aeee5fb130f06c))
+- *(proxy)* Support hot reload for server.keepalive_request_limit - ([ca66045](https://github.com/vicanso/pingap/commit/ca66045004c1c0c56ce32c638d05ce859aff942a))
+- *(proxy)* Support hot reload for pull-mode server.prometheus_metrics - ([3f538af](https://github.com/vicanso/pingap/commit/3f538af7a641d335a54f5d4b433a5fceb60fdd02))
+- *(proxy)* Support hot reload for server.modules (grpc-web) - ([46cc8c2](https://github.com/vicanso/pingap/commit/46cc8c24693630d54028d826f43777ed174a58ff))
+- *(proxy,lib)* Add Layer 4 UDP stream proxy and custom plugin library entry point - ([1433ae6](https://github.com/vicanso/pingap/commit/1433ae64168fb6c20fe7b18026829d5a1b32f33c))
+- *(proxy,logger,reload)* Support hot reload for server and stream access_log sinks - ([51d7ac0](https://github.com/vicanso/pingap/commit/51d7ac09f8780f158e21feb4d56cb76eafc33a71))
+- *(proxy,reload)* Support hot reload for server.ja4 on TLS listeners - ([218d7fb](https://github.com/vicanso/pingap/commit/218d7fb14ea6b8a12f1339fe06ea5f821f950493))
+- *(reload)* Support hot reload for basic.log_compress_* settings - ([de69aab](https://github.com/vicanso/pingap/commit/de69aabdac94cd49087212075b37de408395c5c6))
+- *(reload)* Support hot reload for docker label routing settings - ([50dfb6a](https://github.com/vicanso/pingap/commit/50dfb6ab4310460718981a7e0ebf8fcadabee92d))
+- *(reload)* Support hot reload for basic.auto_restart_check_interval - ([4fe9cf9](https://github.com/vicanso/pingap/commit/4fe9cf9d0ffb88a18d8908828357e110005414a8))
+- *(reload)* Support hot reload for basic.restart_ready_timeout - ([39d39be](https://github.com/vicanso/pingap/commit/39d39be5c341242c7bd51aa94bc3ae76b3292735))
+- *(tls,proxy)* Support per-SNI client certificate auth and mTLS hot reload - ([84e0035](https://github.com/vicanso/pingap/commit/84e003517fb2f31ba87268c0ce7bd8da037cb1a0))
+- *(upstream,discovery)* Refresh static endpoints in place and migrate state on rebuild - ([de6f990](https://github.com/vicanso/pingap/commit/de6f990c927f7fbf4aa0f6f02ae35c923db91d5d))
+- *(upstream,proxy)* Add slow outlier header threshold and H2 ping keep-alive - ([2e7bfb6](https://github.com/vicanso/pingap/commit/2e7bfb6bd540a3b8d3b4a317c8853be99cd13035))
+
+### 🐛 Bug Fixes
+
+- *(config)* Require global_certificates for server TLS cipher and version options - ([7a05559](https://github.com/vicanso/pingap/commit/7a05559d7dc482959744824a6975a06b7c0dca2c))
+- *(core)* Keep a custom Cache-Control on streamed responses - ([cd75d62](https://github.com/vicanso/pingap/commit/cd75d6292ad967f257b7874505c33df466a79074))
+- *(process)* Watch target pid_file from stored config during graceful restart - ([81b644c](https://github.com/vicanso/pingap/commit/81b644c72976df68a703038e4e143140df0fde91))
+- *(proxy,config,test)* Fix v0.17.0 edge-case regressions and complete release test coverage - ([175a18d](https://github.com/vicanso/pingap/commit/175a18d96425c51d5c217590af5cf607e550c382))
+- *(proxy,tls,core)* Harden UDP stream handover, per-SNI mTLS, cluster quota sync, and library entry - ([4a13c38](https://github.com/vicanso/pingap/commit/4a13c387004b07828e38d62ab29c5d874148b932))
+- *(reload)* Avoid futile graceful restart when basic.upgrade_sock changes - ([6a1fb1c](https://github.com/vicanso/pingap/commit/6a1fb1c861cbef513557f35c5ef48b40eae928c9))
+
+### 🧪 Testing
+
+- *(cache)* Make cache timing histogram test resilient to parallel runs - ([010f35d](https://github.com/vicanso/pingap/commit/010f35df1a5a727806412741473d94d117ba7fbf))
+- *(cache)* Make cold-read single-flight test deterministic under preemption - ([c8ebb9e](https://github.com/vicanso/pingap/commit/c8ebb9e29bb1a2bc735d9c3102f9c26f58acb20c))
+- *(e2e)* Cover expanded config hot reload and TLS listener validation - ([522373f](https://github.com/vicanso/pingap/commit/522373f66d2645b4e18a0ac5a22fc2a4c8220a96))
+- Fill missing unit tests across workspace crates - ([6c48696](https://github.com/vicanso/pingap/commit/6c48696786ee0294aa060d464a37fefda270b3a5))
+
+### ⚙️ Miscellaneous Tasks
+
+- Pin nightly actions, refresh SHAs, and group Dependabot monthly - ([cc1252b](https://github.com/vicanso/pingap/commit/cc1252bfa7fc0a737e9d309da3c7bb7e3ede77b4))
+- Pin actions to commit SHAs - ([0cba0df](https://github.com/vicanso/pingap/commit/0cba0df1f480d9cf3f87bb021452c473551eaa5a))
+
 ## [0.17.0](https://github.com/vicanso/pingap/compare/v0.16.2..v0.17.0) - 2026-12-04
 
 ### ⛰️  Features
