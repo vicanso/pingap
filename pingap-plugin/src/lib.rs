@@ -475,6 +475,7 @@ pub fn unread_keys(conf: &PluginConf) -> Vec<String> {
     match get_str_conf(conf, "category").as_str() {
         "credential_pool" => credential_pool::unread_keys(conf),
         "limit" => limit::unread_keys(conf),
+        "llm_router" => llm_router::unread_keys(conf),
         "token_quota" => token_quota::unread_keys(conf),
         _ => vec![],
     }
@@ -709,6 +710,39 @@ macro_rules! register_plugin {
     };
 }
 
+/// Returns whether `session` is a `POST` request with a JSON `Content-Type`
+/// and no non-identity `Content-Encoding`.
+pub(crate) fn is_json_post_request(session: &Session) -> bool {
+    let header = session.req_header();
+    if header.method != http::Method::POST {
+        return false;
+    }
+    if let Some(enc) = header
+        .headers
+        .get(http::header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        && !enc.eq_ignore_ascii_case("identity")
+    {
+        return false;
+    }
+    let Some(ct) = header
+        .headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    let mime = ct
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    mime == "application/json" || mime.ends_with("+json")
+}
+
 mod accept_encoding;
 mod bandwidth_limit;
 mod basic_auth;
@@ -729,6 +763,7 @@ mod ja4_restriction;
 mod jwt;
 mod key_auth;
 mod limit;
+mod llm_router;
 mod maintenance;
 mod mirror;
 mod mock;
@@ -774,6 +809,7 @@ fn register_builtin_plugins(factory: &plugin::PluginFactory) {
     jwt::register(factory);
     key_auth::register(factory);
     limit::register(factory);
+    llm_router::register(factory);
     maintenance::register(factory);
     mirror::register(factory);
     mock::register(factory);
@@ -822,6 +858,7 @@ mod tests {
             "jwt",
             "key_auth",
             "limit",
+            "llm_router",
             "maintenance",
             "mirror",
             "mock",

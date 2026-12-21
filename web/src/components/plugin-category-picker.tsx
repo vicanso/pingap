@@ -34,6 +34,7 @@ const CATEGORY_TO_GROUP: Record<string, PluginGroupId> = {
   [PluginCategory.CACHE]: "traffic",
   [PluginCategory.REDIRECT]: "traffic",
   [PluginCategory.TRAFFIC_SPLITTING]: "traffic",
+  [PluginCategory.LLM_ROUTER]: "traffic",
   [PluginCategory.MIRROR]: "traffic",
   [PluginCategory.MAINTENANCE]: "traffic",
   [PluginCategory.ERROR_PAGE]: "traffic",

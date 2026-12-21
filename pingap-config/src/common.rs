@@ -110,6 +110,8 @@ pub enum PluginCategory {
     TokenQuota,
     /// Weighted upstream API credential pool with cooldown and retry
     CredentialPool,
+    /// Request-based LLM model routing and virtual model alias rewriting
+    LlmRouter,
 }
 impl Serialize for PluginCategory {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
@@ -3884,16 +3886,70 @@ impl PingapConfig {
     }
 
     /// The upstreams that plugins send requests to, with the name of the
-    /// plugin: the `upstream` of each `traffic_splitting` plugin.
+    /// plugin: the `upstream` of each `traffic_splitting` plugin, plus the
+    /// `default_upstream`, `rules`, and `fallback_models` targets of each
+    /// `llm_router` plugin.
     fn plugin_upstreams(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.plugins.iter().filter_map(|(name, plugin)| {
+        fn parse_rule_upstream(rule: &str) -> Option<&str> {
+            let (_, rhs) = rule.split_once("->")?;
+            let upstream = rhs.split_once('=').map_or(rhs, |(u, _)| u).trim();
+            (!upstream.is_empty() && !is_reference(upstream))
+                .then_some(upstream)
+        }
+
+        fn parse_fallback_upstream(item: &str) -> Option<&str> {
+            let (upstream, _) = item.split_once('=')?;
+            let upstream = upstream.trim();
+            (!upstream.is_empty() && !is_reference(upstream))
+                .then_some(upstream)
+        }
+
+        fn extract(plugin: &PluginConf) -> Vec<&str> {
             let text =
                 |key: &str| plugin.get(key).and_then(|value| value.as_str());
-            if text("category") != Some("traffic_splitting") {
-                return None;
+            match text("category") {
+                Some("traffic_splitting") => text("upstream")
+                    .filter(|item| !item.is_empty())
+                    .into_iter()
+                    .collect(),
+                Some("llm_router") => {
+                    let mut refs = Vec::new();
+                    if let Some(upstream) = text("default_upstream")
+                        .map(str::trim)
+                        .filter(|item| !item.is_empty() && !is_reference(item))
+                    {
+                        refs.push(upstream);
+                    }
+                    if let Some(rules) =
+                        plugin.get("rules").and_then(|v| v.as_array())
+                    {
+                        refs.extend(
+                            rules
+                                .iter()
+                                .filter_map(|v| v.as_str())
+                                .filter_map(parse_rule_upstream),
+                        );
+                    }
+                    if let Some(fallbacks) =
+                        plugin.get("fallback_models").and_then(|v| v.as_array())
+                    {
+                        refs.extend(
+                            fallbacks
+                                .iter()
+                                .filter_map(|v| v.as_str())
+                                .filter_map(parse_fallback_upstream),
+                        );
+                    }
+                    refs
+                },
+                _ => Vec::new(),
             }
-            let upstream = text("upstream").filter(|item| !item.is_empty())?;
-            Some((name.as_str(), upstream))
+        }
+
+        self.plugins.iter().flat_map(|(name, plugin)| {
+            extract(plugin)
+                .into_iter()
+                .map(move |upstream| (name.as_str(), upstream))
         })
     }
     /// Drops from [`PingapConfig::referenced`] what no entry holds any
@@ -4551,6 +4607,7 @@ EHjKf0Dweb4ppL4ddgeAKU5V0qn76K2fFaE=
             (PluginCategory::RequestId, "request_id"),
             (PluginCategory::TokenQuota, "token_quota"),
             (PluginCategory::CredentialPool, "credential_pool"),
+            (PluginCategory::LlmRouter, "llm_router"),
         ] {
             let tmp = TmpPluginCategory {
                 category: category.clone(),
@@ -5871,6 +5928,75 @@ upstream = "not-a-reference"
                 .to_string()
         );
         config.check_removable(CATEGORY_UPSTREAM, "main").unwrap();
+    }
+
+    #[test]
+    fn test_llm_router_upstream_references_validated_and_blocked() {
+        let build = |extra: &str| {
+            PingapConfig::new(
+                format!(
+                    r#"
+[upstreams.openai]
+addrs = ["127.0.0.1:5000"]
+
+[upstreams.anthropic]
+addrs = ["127.0.0.1:5001"]
+
+[upstreams.fallback]
+addrs = ["127.0.0.1:5002"]
+
+[plugins.router]
+category = "llm_router"
+{extra}
+"#
+                )
+                .as_bytes(),
+                false,
+            )
+            .unwrap()
+        };
+
+        assert_eq!(
+            "Invalid error plugin(router): upstream(missing_up) is not found",
+            build("rules = [\"gpt-* -> missing_up\"]")
+                .validate()
+                .unwrap_err()
+                .to_string()
+        );
+        assert_eq!(
+            "Invalid error plugin(router): upstream(missing_def) is not found",
+            build("default_upstream = \"missing_def\"")
+                .validate()
+                .unwrap_err()
+                .to_string()
+        );
+        assert_eq!(
+            "Invalid error plugin(router): upstream(missing_fb) is not found",
+            build("fallback_models = [\"missing_fb = gpt-4o-mini\"]")
+                .validate()
+                .unwrap_err()
+                .to_string()
+        );
+
+        let valid = build(
+            r#"
+rules = ["claude-* -> anthropic = claude-3-5-sonnet", "gpt-* -> openai"]
+default_upstream = "fallback"
+fallback_models = ["fallback = gpt-4o-mini"]
+"#,
+        );
+        valid.validate().unwrap();
+        for used in ["openai", "anthropic", "fallback"] {
+            assert_eq!(
+                format!(
+                    "Invalid error upstream({used}) is in used by plugin(router)"
+                ),
+                valid
+                    .check_removable(CATEGORY_UPSTREAM, used)
+                    .unwrap_err()
+                    .to_string()
+            );
+        }
     }
 
     /// Regression: an `access_log` without a placeholder was taken for a

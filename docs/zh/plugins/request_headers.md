@@ -49,6 +49,7 @@ location 可以用 `proxy_set_headers`、`proxy_add_headers` 为上游设置和�
 | `$proxy_protocol_alpn` / `$proxy_protocol_authority` / `$proxy_protocol_unique_id` / `$proxy_protocol_netns` | 入站 [PROXY protocol](../crates/proxy.md#proxy-protocol) v2 TLV 字段（`ALPN`、`AUTHORITY`、可打印 ASCII 或小写十六进制的 `UNIQUE_ID`、`NETNS`）。连接上没有时为空值，照样设置并覆盖客户端自带值 |
 | `$proxy_protocol_tls_version` / `$proxy_protocol_tls_cn` / `$proxy_protocol_tls_cipher` | 入站 PROXY protocol v2 `SSL` 子 TLV（`version`、客户端证书 `CN`、`cipher`）。没有时为空值 |
 | `$proxy_protocol_aws_vpce_id` | 入站 PROXY protocol v2 `0xEA`（`0x01`）TLV 中的 AWS VPC Endpoint ID。没有时为空值 |
+| `$llm_model` | 由 `llm_router` 提取的请求目标大模型名称（`ctx.features.llm_model`） |
 | `$proxy_protocol_tlv_<type>` | 按十六进制（`0x..`）或十进制类型号读取的入站 PROXY protocol v2 TLV（如 `$proxy_protocol_tlv_0xE1`），返回可打印 ASCII 或 `0x<hex>`。没有时为空值 |
 | `$proxy_add_x_forwarded_for` | 已有的 `X-Forwarded-For` 加上客户端地址 |
 | `$http_<name>` | 请求头 `<name>` 的值；下划线代表连字符，`$http_user_agent` 读取的是 `User-Agent` |

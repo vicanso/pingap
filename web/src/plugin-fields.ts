@@ -2390,4 +2390,69 @@ export const PLUGIN_FIELDS: Partial<
       category: ExFormItemCategory.TEXTS,
     },
   ],
+  [PluginCategory.LLM_ROUTER]: (conf, t) => [
+    {
+      name: "model_header",
+      label: t("llmRouterModelHeader"),
+      placeholder: t("llmRouterModelHeaderPlaceholder"),
+      tips: t("llmRouterModelHeaderTips"),
+      defaultValue: (conf.model_header as string) || "",
+      span: 3,
+      category: ExFormItemCategory.TEXT,
+    },
+    {
+      name: "path_model",
+      label: t("llmRouterPathModel"),
+      placeholder: "",
+      tips: t("llmRouterPathModelTips"),
+      defaultValue: conf.path_model as boolean,
+      span: 3,
+      category: ExFormItemCategory.RADIOS,
+      options: newBooleanOptions(),
+    },
+    {
+      name: "default_upstream",
+      label: t("llmRouterDefaultUpstream"),
+      placeholder: t("llmRouterDefaultUpstreamPlaceholder"),
+      tips: t("llmRouterDefaultUpstreamTips"),
+      defaultValue: (conf.default_upstream as string) || "",
+      span: 3,
+      category: ExFormItemCategory.TEXT,
+    },
+    {
+      name: "max_body_bytes",
+      label: t("llmRouterMaxBodyBytes"),
+      placeholder: t("llmRouterMaxBodyBytesPlaceholder"),
+      tips: t("llmRouterMaxBodyBytesTips"),
+      defaultValue: conf.max_body_bytes as number,
+      span: 3,
+      category: ExFormItemCategory.NUMBER,
+    },
+    {
+      name: "rules",
+      label: t("llmRouterRules"),
+      placeholder: t("llmRouterRulesPlaceholder"),
+      tips: t("llmRouterRulesTips"),
+      defaultValue: Array.isArray(conf.rules)
+        ? (conf.rules as string[])
+        : conf.rules
+          ? [String(conf.rules)]
+          : [],
+      span: 6,
+      category: ExFormItemCategory.TEXTS,
+    },
+    {
+      name: "fallback_models",
+      label: t("llmRouterFallbackModels"),
+      placeholder: t("llmRouterFallbackModelsPlaceholder"),
+      tips: t("llmRouterFallbackModelsTips"),
+      defaultValue: Array.isArray(conf.fallback_models)
+        ? (conf.fallback_models as string[])
+        : conf.fallback_models
+          ? [String(conf.fallback_models)]
+          : [],
+      span: 6,
+      category: ExFormItemCategory.TEXTS,
+    },
+  ],
 };

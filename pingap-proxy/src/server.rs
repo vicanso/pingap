@@ -3445,20 +3445,32 @@ impl ProxyHttp for Server {
                 upstream_response,
             );
         }
-        if let Some(hooks) = ctx
-            .features
-            .as_mut()
-            .and_then(|f| f.upstream_attempt_hooks.as_mut())
+        ctx.set_attempt_request_body_override(None);
+        let mut attempt_body: Option<Bytes> = None;
+        if let Some(features) = ctx.features.as_mut()
+            && let Some(hooks) = features.upstream_attempt_hooks.as_mut()
         {
             let upstream_name = ctx.upstream.name.as_ref();
+            let base_override = features.request_body_override.as_deref();
             for hook in hooks.iter_mut() {
                 hook.prepare_upstream_request(
                     upstream_name,
                     upstream_response,
                 )?;
+                let current_body = attempt_body.as_deref().or(base_override);
+                if let Some(next_body) =
+                    hook.prepare_upstream_body(upstream_name, current_body)
+                {
+                    attempt_body = Some(next_body);
+                }
             }
         }
-        if let Some(len) = ctx.request_body_override().map(bytes::Bytes::len) {
+        if attempt_body.is_some() {
+            ctx.set_attempt_request_body_override(attempt_body);
+        }
+        if let Some(len) =
+            ctx.effective_request_body_override().map(bytes::Bytes::len)
+        {
             let _ = upstream_response.insert_header(
                 http::header::CONTENT_LENGTH,
                 itoa::Buffer::new().format(len),
@@ -3528,7 +3540,9 @@ impl ProxyHttp for Server {
                 handler.handle(body.as_ref(), end_of_stream)?;
             }
         }
-        if let Some(override_body) = ctx.request_body_override().cloned() {
+        if let Some(override_body) =
+            ctx.effective_request_body_override().cloned()
+        {
             if end_of_stream || body.is_none() {
                 *body = Some(override_body);
             } else {
@@ -14972,5 +14986,112 @@ locations = ["lo"]
         }
 
         proxy_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_prepare_upstream_body_attempt_hook_resets_across_attempts() {
+        struct ModelRewriteHook;
+        impl pingap_core::UpstreamAttemptHook for ModelRewriteHook {
+            fn prepare_upstream_request(
+                &mut self,
+                _upstream_name: &str,
+                _upstream_request: &mut RequestHeader,
+            ) -> pingora::Result<()> {
+                Ok(())
+            }
+
+            fn prepare_upstream_body(
+                &mut self,
+                upstream_name: &str,
+                current_body: Option<&[u8]>,
+            ) -> Option<Bytes> {
+                if upstream_name != "backup" {
+                    return None;
+                }
+                let src = current_body.unwrap_or_default();
+                let replaced = std::str::from_utf8(src)
+                    .ok()?
+                    .replace("primary-model", "backup-model");
+                Some(Bytes::from(replaced))
+            }
+        }
+
+        let server = new_server_from(TEST_TOML, None);
+        let mock_io = Builder::new()
+            .read(b"POST /v1/chat HTTP/1.1\r\nHost: api.example\r\nContent-Length: 25\r\n\r\n")
+            .build();
+        let mut session = Session::new_h1(Box::new(mock_io));
+        session.read_request().await.unwrap();
+
+        let mut ctx = Ctx::default();
+        let base_override =
+            Bytes::from_static(br#"{"model":"primary-model","stream":true}"#);
+        ctx.set_request_body_override(base_override.clone());
+        ctx.push_upstream_attempt_hook(Box::new(ModelRewriteHook));
+
+        // Attempt 1: primary uses the base override unchanged.
+        ctx.upstream.name = "primary".into();
+        let mut req1 = RequestHeader::build("POST", b"/v1/chat", None).unwrap();
+        server
+            .upstream_request_filter(&mut session, &mut req1, &mut ctx)
+            .await
+            .unwrap();
+        assert_eq!(
+            Some(base_override.len().to_string()),
+            req1.headers
+                .get(http::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+        );
+        let mut body1 = Some(Bytes::from_static(b"{}"));
+        server
+            .request_body_filter(&mut session, &mut body1, true, &mut ctx)
+            .await
+            .unwrap();
+        assert_eq!(Some(base_override.clone()), body1);
+
+        // Attempt 2: backup gets per-attempt rewritten body and Content-Length.
+        ctx.upstream.name = "backup".into();
+        let mut req2 = RequestHeader::build("POST", b"/v1/chat", None).unwrap();
+        server
+            .upstream_request_filter(&mut session, &mut req2, &mut ctx)
+            .await
+            .unwrap();
+        let expected_backup =
+            Bytes::from_static(br#"{"model":"backup-model","stream":true}"#);
+        assert_eq!(
+            Some(expected_backup.len().to_string()),
+            req2.headers
+                .get(http::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+        );
+        let mut body2 = Some(Bytes::from_static(b"{}"));
+        server
+            .request_body_filter(&mut session, &mut body2, true, &mut ctx)
+            .await
+            .unwrap();
+        assert_eq!(Some(expected_backup), body2);
+
+        // Attempt 3: switching back to primary resets per-attempt override to base.
+        ctx.upstream.name = "primary".into();
+        let mut req3 = RequestHeader::build("POST", b"/v1/chat", None).unwrap();
+        server
+            .upstream_request_filter(&mut session, &mut req3, &mut ctx)
+            .await
+            .unwrap();
+        assert_eq!(
+            Some(base_override.len().to_string()),
+            req3.headers
+                .get(http::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+        );
+        let mut body3 = Some(Bytes::from_static(b"{}"));
+        server
+            .request_body_filter(&mut session, &mut body3, true, &mut ctx)
+            .await
+            .unwrap();
+        assert_eq!(Some(base_override), body3);
     }
 }

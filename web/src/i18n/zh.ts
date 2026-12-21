@@ -1932,6 +1932,30 @@ export default {
     credentialPoolUpstreamsPlaceholder: "Upstream 名称，例如 openai_primary",
     credentialPoolUpstreamsTips:
       "仅对列出的 upstream 注入凭据并触发冷却重试（配置了 fallback_upstream 或 traffic_splitting 时建议指定）。留空则作用于所有 upstream。",
+    llmRouterModelHeader: "模型请求头",
+    llmRouterModelHeaderPlaceholder: "可选请求头名称，例如 X-LLM-Model",
+    llmRouterModelHeaderTips:
+      "若存在且非空，优先从该请求头提取模型名，再检查 URI 路径与 JSON 请求体。",
+    llmRouterPathModel: "从路径提取模型",
+    llmRouterPathModelTips:
+      "未从请求头命中时，尝试从 Gemini 风格路径 /models/{model}:... 提取模型名（默认开启）。",
+    llmRouterDefaultUpstream: "默认 Upstream",
+    llmRouterDefaultUpstreamPlaceholder: "未命中规则时的可选默认 Upstream 名称",
+    llmRouterDefaultUpstreamTips:
+      "没有任何规则匹配或未提取到模型时路由到此 Upstream；留空则保持 Location 原配置。",
+    llmRouterMaxBodyBytes: "最大缓冲请求体字节数",
+    llmRouterMaxBodyBytesPlaceholder: "默认 65536（最大 64 KiB）",
+    llmRouterMaxBodyBytesTips:
+      "用于读取与改写 JSON \"model\" 字段的最大缓冲字节数（上限 65536；设为 0 可禁用请求体检查）。",
+    llmRouterRules: "路由规则",
+    llmRouterRulesPlaceholder:
+      '例如 "claude-* -> anthropic" 或 "smart -> openai = gpt-4o"',
+    llmRouterRulesTips:
+      "按顺序匹配精确模型、prefix* 前缀或 * 兜底；末尾附加 \"= <model>\" 可将虚拟模型改写为目标模型。",
+    llmRouterFallbackModels: "故障回退模型映射",
+    llmRouterFallbackModelsPlaceholder: "upstream = model，例如 backup = qwen-plus",
+    llmRouterFallbackModelsTips:
+      "当请求路由或故障转移至指定 upstream 时，改写为该 upstream 对应的模型名称。",
     remark: "备注",
   },
   storage: {

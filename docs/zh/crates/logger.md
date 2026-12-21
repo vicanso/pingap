@@ -165,6 +165,7 @@ let parser = Parser::from(format);
 | `cache_lookup_time` | 缓存查找耗时 |
 | `cache_lock_time` | 等待缓存锁的耗时 |
 | `service_time` | 从请求开始到写日志 |
+| `llm_model` | `llm_router` 从请求中提取的目标大模型名称 |
 | `llm_prompt_tokens` | `token_quota` 从上游大模型响应或 SSE 流提取的输入/提示词 Token 数 |
 | `llm_completion_tokens` | `token_quota` 提取的输出/补全 Token 数 |
 | `llm_total_tokens` | `token_quota` 提取的总 Token 数 |

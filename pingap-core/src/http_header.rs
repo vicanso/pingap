@@ -65,6 +65,7 @@ const PROXY_PROTOCOL_TLS_CN_TAG: &[u8] = b"$proxy_protocol_tls_cn";
 const PROXY_PROTOCOL_TLS_CIPHER_TAG: &[u8] = b"$proxy_protocol_tls_cipher";
 const PROXY_PROTOCOL_AWS_VPCE_ID_TAG: &[u8] = b"$proxy_protocol_aws_vpce_id";
 const PROXY_PROTOCOL_TLV_PREFIX: &[u8] = b"$proxy_protocol_tlv_";
+const LLM_MODEL_TAG: &[u8] = b"$llm_model";
 
 // Define static HeaderValues for HTTP and HTTPS schemes to avoid re-creation.
 static SCHEME_HTTPS: HeaderValue = HeaderValue::from_static("https");
@@ -261,7 +262,7 @@ pub fn resolve_static_header_value(value: HeaderValue) -> HeaderValue {
     if buf == HOST_NAME_TAG {
         return HeaderValue::from_str(get_hostname()).unwrap_or(value);
     }
-    let request_tags: [&[u8]; 26] = [
+    let request_tags: [&[u8]; 27] = [
         HOST_TAG,
         SCHEME_TAG,
         REMOTE_ADDR_TAG,
@@ -288,6 +289,7 @@ pub fn resolve_static_header_value(value: HeaderValue) -> HeaderValue {
         PROXY_PROTOCOL_TLS_CN_TAG,
         PROXY_PROTOCOL_TLS_CIPHER_TAG,
         PROXY_PROTOCOL_AWS_VPCE_ID_TAG,
+        LLM_MODEL_TAG,
     ];
     if request_tags.contains(&buf)
         || buf.starts_with(b"$http_")
@@ -496,6 +498,11 @@ pub fn convert_header_value(
                 tlvs.aws_vpce_id.as_deref()
             }))
         },
+        LLM_MODEL_TAG => ctx
+            .features
+            .as_ref()
+            .and_then(|f| f.llm_model.as_deref())
+            .and_then(to_header_value),
         // The port that goes with the scheme above: the one the proxy
         // names, or the default of the scheme it names. Without either it
         // is the port of this listener, as it has always been.
@@ -2817,5 +2824,29 @@ mod tests {
         ctx.conn.remote_addr = Some("192.0.2.99".into());
         assert_eq!("198.51.100.7", ensure_client_ip(&xff_session, &mut ctx));
         assert_eq!(Some("198.51.100.7"), ctx.conn.client_ip.as_deref());
+    }
+
+    #[tokio::test]
+    async fn test_llm_model_header_variable() {
+        let session = new_test_session(&[], "/").await;
+        let unresolved = HeaderValue::from_static("$llm_model");
+        assert_eq!(
+            unresolved.as_bytes(),
+            resolve_static_header_value(unresolved.clone()).as_bytes()
+        );
+
+        let mut ctx = Ctx::default();
+        assert_eq!(None, convert_header_value(&unresolved, &session, &ctx));
+        ctx.features.get_or_insert_default().llm_model =
+            Some(Arc::from("claude-3-7-sonnet"));
+        assert_eq!(
+            Some(HeaderValue::from_static("claude-3-7-sonnet")),
+            convert_header_value(&unresolved, &session, &ctx)
+        );
+        let log_var = HeaderValue::from_static(":llm_model");
+        assert_eq!(
+            Some(HeaderValue::from_static("claude-3-7-sonnet")),
+            convert_header_value(&log_var, &session, &ctx)
+        );
     }
 }

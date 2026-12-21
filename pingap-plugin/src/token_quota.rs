@@ -19,7 +19,7 @@ use super::{
 };
 use async_trait::async_trait;
 use bytes::Bytes;
-use http::header::{CONTENT_ENCODING, CONTENT_TYPE, RETRY_AFTER};
+use http::header::{CONTENT_TYPE, RETRY_AFTER};
 use http::{HeaderName, HeaderValue, StatusCode};
 use pingap_config::{PluginCategory, PluginConf};
 use pingap_core::{
@@ -562,37 +562,6 @@ fn parse_weight(value: &PluginConf, key: &str) -> Result<f64> {
     Ok(weight)
 }
 
-fn is_json_post_request(session: &Session) -> bool {
-    let header = session.req_header();
-    if header.method != http::Method::POST {
-        return false;
-    }
-    if let Some(enc) = header
-        .headers
-        .get(CONTENT_ENCODING)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        && !enc.eq_ignore_ascii_case("identity")
-    {
-        return false;
-    }
-    let Some(ct) = header
-        .headers
-        .get(CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-    else {
-        return false;
-    };
-    let mime = ct
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    mime == "application/json" || mime.ends_with("+json")
-}
-
 fn inject_stream_usage_json(body: &[u8]) -> Option<Bytes> {
     let mut value: serde_json::Value = serde_json::from_slice(body).ok()?;
     let obj = value.as_object_mut()?;
@@ -862,7 +831,7 @@ impl TokenQuota {
         session: &mut Session,
         ctx: &mut Ctx,
     ) -> pingora::Result<()> {
-        if !self.ensure_stream_usage || !is_json_post_request(session) {
+        if !self.ensure_stream_usage || !crate::is_json_post_request(session) {
             return Ok(());
         }
         let source = if let Some(existing) = ctx.request_body_override() {

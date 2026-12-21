@@ -48,7 +48,7 @@ Pingap 将 `pingap-proxy/src/server.rs` 中的 pingora 回调映射为五个 `Pl
 | `upstream_response` | 上游响应头到达时 | 改写上游头、响应体变换 |
 | `response` | 响应头即将发往下游时 | 添加响应头、正文替换 |
 
-代理只在 `Plugin::step()` 等于当前回调时调用 `handle_request`，默认是 `request`。这些插件读取 `step`，可以在 `request` 或 `proxy_upstream` 运行：`credential_pool`、`directory`、`limit`、`mirror`、`mock`、`request_headers`、`request_id`、`stats`、`token_quota`。其他值是配置错误（`pingap -t` 报 `Invalid step(...)`）。不读取 `step` 的插件固定在它自己的步骤：`request`，以及 `accept_encoding`、`compression`、`image_optim` 的 `early_request`。
+代理只在 `Plugin::step()` 等于当前回调时调用 `handle_request`，默认是 `request`。这些插件读取 `step`，可以在 `request` 或 `proxy_upstream` 运行：`credential_pool`、`directory`、`limit`、`llm_router`、`mirror`、`mock`、`request_headers`、`request_id`、`stats`、`token_quota`。其他值是配置错误（`pingap -t` 报 `Invalid step(...)`）。不读取 `step` 的插件固定在它自己的步骤：`request`，以及 `accept_encoding`、`compression`、`image_optim` 的 `early_request`。
 
 请求步骤插件的返回值：
 
@@ -90,6 +90,7 @@ Pingap 将 `pingap-proxy/src/server.rs` 中的 pingora 回调映射为五个 `Pl
 | --- | --- | --- |
 | `limit` | 速率限制与并发限制 | [limit](./limit.md) |
 | `token_quota` | 滑动窗口 LLM Token 配额与零缓冲用量可观测 | [token_quota](./token_quota.md) |
+| `llm_router` | 基于模型名的 LLM 智能路由与虚拟别名改写 | [llm_router](./llm_router.md) |
 | `traffic_splitting` | 将部分流量导向另一 upstream | [traffic_splitting](./traffic_splitting.md) |
 | `mirror` | 把请求复制一份发到另一个地址，响应丢弃 | [mirror](./mirror.md) |
 | `cache` | HTTP 缓存，支持 `PURGE` | [cache](./cache.md) |

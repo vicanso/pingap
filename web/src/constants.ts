@@ -52,6 +52,7 @@ export function getPluginSteps(category: string) {
   pluginSupportSteps[PluginCategory.HEALTH] = [0];
   pluginSupportSteps[PluginCategory.TOKEN_QUOTA] = [0, 1];
   pluginSupportSteps[PluginCategory.CREDENTIAL_POOL] = [0, 1];
+  pluginSupportSteps[PluginCategory.LLM_ROUTER] = [0, 1];
 
   const steps = pluginSupportSteps[category];
   if (steps) {
@@ -184,4 +185,5 @@ export enum PluginCategory {
   HEALTH = "health",
   TOKEN_QUOTA = "token_quota",
   CREDENTIAL_POOL = "credential_pool",
+  LLM_ROUTER = "llm_router",
 }

@@ -62,6 +62,7 @@ A value that is one of these, and nothing else, is replaced:
 | `$proxy_protocol_alpn` / `$proxy_protocol_authority` / `$proxy_protocol_unique_id` / `$proxy_protocol_netns` | Inbound [PROXY protocol](../../pingap-proxy/README.md#proxy-protocol) v2 TLVs (`ALPN`, `AUTHORITY`, `UNIQUE_ID` as printable ASCII or lowercase hex, `NETNS`). Empty when absent, overwriting any client-sent value |
 | `$proxy_protocol_tls_version` / `$proxy_protocol_tls_cn` / `$proxy_protocol_tls_cipher` | Inbound PROXY protocol v2 `SSL` sub-TLVs (`version`, client cert `CN`, `cipher`). Empty when absent |
 | `$proxy_protocol_aws_vpce_id` | AWS VPC Endpoint ID from an inbound PROXY protocol v2 `0xEA` (`0x01`) TLV. Empty when absent |
+| `$llm_model` | Requested LLM model extracted by `llm_router` (`ctx.features.llm_model`) |
 | `$proxy_protocol_tlv_<type>` | Inbound PROXY protocol v2 TLV by hex (`0x..`) or decimal type ID (e.g. `$proxy_protocol_tlv_0xE1`), as printable ASCII or `0x<hex>`. Empty when absent |
 | `$proxy_add_x_forwarded_for` | Existing `X-Forwarded-For` plus the client address |
 | `$http_<name>` | Value of request header `<name>`; underscores stand for dashes, so `$http_user_agent` reads `User-Agent` |

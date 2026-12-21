@@ -1416,9 +1416,14 @@ pub struct Features {
     pub plain_response_body: Option<PlainBody>,
     /// Token consumption extracted from an upstream LLM response or SSE stream.
     pub llm_usage: Option<LlmTokenUsage>,
+    /// Requested LLM model extracted from request header, path, or JSON body.
+    pub llm_model: Option<Arc<str>>,
     /// Rewritten request body payload replacing the original client body when
     /// forwarding to upstreams across attempts.
     pub request_body_override: Option<Bytes>,
+    /// Per-attempt request body override produced right before an attempt
+    /// dispatches, taking precedence over `request_body_override` for that attempt.
+    pub attempt_request_body_override: Option<Bytes>,
     /// Per-attempt hooks invoked before each upstream request is sent and when
     /// the upstream response status arrives.
     pub upstream_attempt_hooks: Option<Vec<Box<dyn UpstreamAttemptHook>>>,
@@ -1461,6 +1466,21 @@ pub trait UpstreamAttemptHook: Send + Sync {
         upstream_name: &str,
         upstream_request: &mut RequestHeader,
     ) -> pingora::Result<()>;
+
+    /// Optionally produces a per-attempt replacement request body for
+    /// `upstream_name`.
+    ///
+    /// Returning `Some(body)` overrides any earlier hook output or
+    /// `request_body_override` for the current upstream attempt only; subsequent
+    /// hooks on the same attempt receive the updated bytes in `current_body`.
+    fn prepare_upstream_body(
+        &mut self,
+        upstream_name: &str,
+        current_body: Option<&[u8]>,
+    ) -> Option<Bytes> {
+        let _ = (upstream_name, current_body);
+        None
+    }
 
     /// Inspects the upstream HTTP `status` returned by `upstream_name` before
     /// body processing and returns whether the proxy should retry with a fresh
@@ -1710,6 +1730,8 @@ pub enum CtxLogField {
     ProxyProtocolTlsCipher,
     /// `proxy_protocol_aws_vpce_id`: AWS VPC Endpoint ID from inbound PROXY protocol v2 AWS TLV.
     ProxyProtocolAwsVpceId,
+    /// `llm_model`: requested LLM model extracted from the request.
+    LlmModel,
     /// `llm_prompt_tokens`: prompt/input tokens reported by an upstream LLM.
     LlmPromptTokens,
     /// `llm_completion_tokens`: completion/output tokens reported by an upstream LLM.
@@ -2049,6 +2071,31 @@ impl Ctx {
         self.features
             .as_ref()
             .and_then(|f| f.request_body_override.as_ref())
+    }
+
+    /// Sets or clears the per-attempt request body override for the current
+    /// upstream attempt.
+    #[inline]
+    pub fn set_attempt_request_body_override(&mut self, body: Option<Bytes>) {
+        if let Some(features) = self.features.as_mut() {
+            features.attempt_request_body_override = body;
+        } else if let Some(body) = body {
+            self.features
+                .get_or_insert_default()
+                .attempt_request_body_override = Some(body);
+        }
+    }
+
+    /// Returns the effective replacement request body for the current upstream
+    /// attempt, preferring the per-attempt override over
+    /// [`Self::request_body_override`].
+    #[inline]
+    pub fn effective_request_body_override(&self) -> Option<&Bytes> {
+        self.features.as_ref().and_then(|f| {
+            f.attempt_request_body_override
+                .as_ref()
+                .or(f.request_body_override.as_ref())
+        })
     }
 
     /// Says that a plugin reads the body of the answer to this request on
@@ -2510,6 +2557,13 @@ impl Ctx {
                 self.conn.proxy_protocol_tlvs.as_deref(),
                 |tlvs| tlvs.aws_vpce_id.as_deref(),
             ),
+            CtxLogField::LlmModel => {
+                if let Some(model) =
+                    self.features.as_ref().and_then(|f| f.llm_model.as_deref())
+                {
+                    buf.extend(model.as_bytes());
+                }
+            },
             CtxLogField::LlmPromptTokens => {
                 if let Some(v) = self
                     .features
@@ -4252,10 +4306,35 @@ mod tests {
         // Ctx::set_request_body_override & request_body_override roundtrip.
         let mut ctx = Ctx::default();
         assert_eq!(None, ctx.request_body_override());
+        assert_eq!(None, ctx.effective_request_body_override());
         ctx.set_request_body_override(Bytes::from_static(b"{\"stream\":true}"));
         assert_eq!(
             Some(&Bytes::from_static(b"{\"stream\":true}")),
             ctx.request_body_override()
         );
+        assert_eq!(
+            Some(&Bytes::from_static(b"{\"stream\":true}")),
+            ctx.effective_request_body_override()
+        );
+        ctx.set_attempt_request_body_override(Some(Bytes::from_static(
+            b"{\"model\":\"fallback\"}",
+        )));
+        assert_eq!(
+            Some(&Bytes::from_static(b"{\"model\":\"fallback\"}")),
+            ctx.effective_request_body_override()
+        );
+        ctx.set_attempt_request_body_override(None);
+        assert_eq!(
+            Some(&Bytes::from_static(b"{\"stream\":true}")),
+            ctx.effective_request_body_override()
+        );
+
+        let mut buf = BytesMut::new();
+        ctx.append_log_value(&mut buf, "llm_model");
+        assert_eq!(b"", buf.as_ref());
+        ctx.features.get_or_insert_default().llm_model =
+            Some(Arc::from("gpt-4o-mini"));
+        ctx.append_log_value(&mut buf, "llm_model");
+        assert_eq!(b"gpt-4o-mini", buf.as_ref());
     }
 }

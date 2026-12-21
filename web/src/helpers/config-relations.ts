@@ -101,7 +101,27 @@ export function getUpstreamReferencingEntities(
       cat === "health" &&
       Array.isArray(plugin?.upstreams) &&
       plugin.upstreams.includes(upstreamName);
-    if (matchTrafficSplit || matchMirror || matchHealth) {
+    const matchLlmRouter =
+      cat === "llm_router" &&
+      (plugin?.default_upstream === upstreamName ||
+        (Array.isArray(plugin?.rules) &&
+          plugin.rules.some((rule) => {
+            if (typeof rule !== "string") return false;
+            const arrow = rule.indexOf("->");
+            if (arrow === -1) return false;
+            const rhs = rule.slice(arrow + 2);
+            const eq = rhs.indexOf("=");
+            const target = (eq === -1 ? rhs : rhs.slice(0, eq)).trim();
+            return target === upstreamName;
+          })) ||
+        (Array.isArray(plugin?.fallback_models) &&
+          plugin.fallback_models.some((entry) => {
+            if (typeof entry !== "string") return false;
+            const eq = entry.indexOf("=");
+            if (eq === -1) return false;
+            return entry.slice(0, eq).trim() === upstreamName;
+          })));
+    if (matchTrafficSplit || matchMirror || matchHealth || matchLlmRouter) {
       refs.push({
         category: "plugin",
         name,

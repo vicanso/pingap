@@ -1649,6 +1649,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_llm_model_access_log_formatting() {
+        let input =
+            b"POST /v1/chat/completions HTTP/1.1\r\nHost: ai.example\r\n\r\n";
+        let mock_io = Builder::new().read(input).build();
+        let mut session = Session::new_h1(Box::new(mock_io));
+        session.read_request().await.unwrap();
+
+        let text_parser = Parser::from("model={:llm_model}");
+        let json_value_parser = Parser::from(r#"{"model":{:llm_model}}"#);
+        let json_string_parser = Parser::from(r#"{"model":"{:llm_model}"}"#);
+
+        let empty_ctx = Ctx::default();
+        assert_eq!(
+            "model=",
+            std::str::from_utf8(&text_parser.format(&session, &empty_ctx))
+                .unwrap()
+        );
+        assert_eq!(
+            r#"{"model":null}"#,
+            std::str::from_utf8(
+                &json_value_parser.format(&session, &empty_ctx)
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            r#"{"model":""}"#,
+            std::str::from_utf8(
+                &json_string_parser.format(&session, &empty_ctx)
+            )
+            .unwrap()
+        );
+
+        let mut ctx = Ctx::default();
+        ctx.features.get_or_insert_default().llm_model =
+            Some(std::sync::Arc::from("gpt-4o-mini"));
+        assert_eq!(
+            "model=gpt-4o-mini",
+            std::str::from_utf8(&text_parser.format(&session, &ctx)).unwrap()
+        );
+        assert_eq!(
+            r#"{"model":"gpt-4o-mini"}"#,
+            std::str::from_utf8(&json_value_parser.format(&session, &ctx))
+                .unwrap()
+        );
+        assert_eq!(
+            r#"{"model":"gpt-4o-mini"}"#,
+            std::str::from_utf8(&json_string_parser.format(&session, &ctx))
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
     async fn test_access_presets_missing_fields_and_response_header_escaping() {
         let input =
             b"GET /items?q=a+b HTTP/1.1\r\nHost: api.example.com\r\n\r\n";

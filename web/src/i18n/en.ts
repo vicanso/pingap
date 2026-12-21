@@ -2052,6 +2052,30 @@ export default {
       "Upstream name, e.g. openai_primary",
     credentialPoolUpstreamsTips:
       "Scope credential injection and cooldown to these upstreams (recommended with fallback_upstream or traffic_splitting). Leave empty to apply to every upstream.",
+    llmRouterModelHeader: "Model Header",
+    llmRouterModelHeaderPlaceholder: "Optional request header, e.g. X-LLM-Model",
+    llmRouterModelHeaderTips:
+      "Read the requested model from this header first when present and non-empty before checking URI path or JSON body.",
+    llmRouterPathModel: "Path Model",
+    llmRouterPathModelTips:
+      "Extract Gemini-style /models/{model}:... from the URI path when no model header matched (default: enabled).",
+    llmRouterDefaultUpstream: "Default Upstream",
+    llmRouterDefaultUpstreamPlaceholder: "Optional fallback upstream name",
+    llmRouterDefaultUpstreamTips:
+      "Route here when no rule matches or no model is extracted; otherwise keep the location upstream.",
+    llmRouterMaxBodyBytes: "Max Body Bytes",
+    llmRouterMaxBodyBytesPlaceholder: "Default: 65536 (max 64 KiB)",
+    llmRouterMaxBodyBytesTips:
+      "Maximum JSON request body size to buffer for extracting/rewriting \"model\" (clamped to 65536; 0 disables body inspection).",
+    llmRouterRules: "Routing Rules",
+    llmRouterRulesPlaceholder:
+      'e.g. "claude-* -> anthropic" or "smart -> openai = gpt-4o"',
+    llmRouterRulesTips:
+      "Ordered rules matching exact, prefix*, or * catch-all; append \"= <model>\" to rewrite a virtual model alias.",
+    llmRouterFallbackModels: "Fallback Models",
+    llmRouterFallbackModelsPlaceholder: "upstream = model, e.g. backup = qwen-plus",
+    llmRouterFallbackModelsTips:
+      "Per-upstream model rewrites applied when the proxy routes or fails over to that upstream.",
     remark: "Remark",
   },
   storage: {

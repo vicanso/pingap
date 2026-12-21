@@ -77,8 +77,9 @@ Pingap maps the pingora callbacks in `pingap-proxy/src/server.rs` onto five
 
 The proxy calls `handle_request` only when `Plugin::step()` is that callback.
 The default is `request`. These plugins read `step` and can run at `request`
-or `proxy_upstream`: `credential_pool`, `directory`, `limit`, `mirror`, `mock`,
-`request_headers`, `request_id`, `stats` and `token_quota`. Any other value is a
+or `proxy_upstream`: `credential_pool`, `directory`, `limit`, `llm_router`, `mirror`,
+`mock`, `request_headers`, `request_id`, `stats` and `token_quota`. Any other
+value is a
 configuration error (`Invalid step(...)` from `pingap -t`). A plugin that
 does not read `step` runs at the step it pins: `request`, or `early_request`
 for `accept_encoding`, `compression` and `image_optim`.
@@ -123,6 +124,7 @@ Each request-step plugin returns one of three results:
 | --- | --- | --- |
 | `limit` | Rate limiting and concurrency limiting | [docs/limit.md](docs/limit.md) |
 | `token_quota` | Sliding-window LLM token budget and zero-buffering usage telemetry | [docs/token_quota.md](docs/token_quota.md) |
+| `llm_router` | Model-based LLM routing and virtual model alias rewriting | [docs/llm_router.md](docs/llm_router.md) |
 | `traffic_splitting` | Send a share of traffic to a different upstream | [docs/traffic_splitting.md](docs/traffic_splitting.md) |
 | `mirror` | Send a copy of the requests to a second address, and drop its answers | [docs/mirror.md](docs/mirror.md) |
 | `cache` | HTTP caching with `PURGE` support | [docs/cache.md](docs/cache.md) |

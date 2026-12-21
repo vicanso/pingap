@@ -50,6 +50,7 @@ function pluginSidebar(prefix: string, labels: {
       items: [
         { text: "limit", link: `${prefix}/plugins/limit` },
         { text: "token_quota", link: `${prefix}/plugins/token_quota` },
+        { text: "llm_router", link: `${prefix}/plugins/llm_router` },
         { text: "bandwidth_limit", link: `${prefix}/plugins/bandwidth_limit` },
         { text: "traffic_splitting", link: `${prefix}/plugins/traffic_splitting` },
         { text: "mirror", link: `${prefix}/plugins/mirror` },
