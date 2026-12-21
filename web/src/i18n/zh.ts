@@ -1895,6 +1895,10 @@ export default {
       '密钥与可选权重（如 "sk-live 3" 或 "$ENV:OPENAI_KEY 1"）',
     credentialPoolCredentialsTips:
       "配置差异与只读管理视图会自动遮蔽；可在密钥末尾附加空格与正整数权重实现加权轮换。",
+    credentialPoolUpstreams: "Upstream 列表",
+    credentialPoolUpstreamsPlaceholder: "Upstream 名称，例如 openai_primary",
+    credentialPoolUpstreamsTips:
+      "仅对列出的 upstream 注入凭据并触发冷却重试（配置了 fallback_upstream 或 traffic_splitting 时建议指定）。留空则作用于所有 upstream。",
     remark: "备注",
   },
   storage: {

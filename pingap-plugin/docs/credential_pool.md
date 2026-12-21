@@ -20,21 +20,24 @@ Weighted upstream API key pool with automatic cooldown and per-attempt retry.
 | `query_param` | string | — | Query parameter name when `target = "query"` (e.g. `key` for Gemini). **Required** when `target = "query"`. |
 | `cooldown` | duration | `30s` | How long a rejected key is skipped before becoming eligible again (`0s` disables cooldown while preserving retry). |
 | `cooldown_status_codes` | string / list&lt;string&gt; | `["429", "401", "403"]` | Upstream `400..599` HTTP status codes that cool down the active key and retry another healthy credential. |
+| `upstreams` | list&lt;string&gt; | `[]` (all upstreams) | Optional upstream names this pool applies to. When non-empty, attempts targeting any other upstream (such as a location's `fallback_upstream` or a `traffic_splitting` upstream) skip credential injection and cooldown. Leave unset or empty to apply to every upstream. |
 | `step` | string | `request` | `request` or `proxy_upstream` (`proxy_upstream` skips rotation on cache hits). |
 
 ## Retry & Secret Handling Notes
 
+- **Upstream scoping on failover / traffic splitting**: Set `upstreams` whenever a location pairs `credential_pool` with `fallback_upstream` or `traffic_splitting`. Attempts routed to another upstream leave outbound credentials untouched and never cool down this pool's keys. You can mount multiple `credential_pool` plugins with distinct `upstreams` on the same location to supply separate key pools per provider.
 - **Non-idempotent `POST` retry**: Standard upstream status retries (`location.retry_status_codes`) only retry idempotent methods (`GET`, `HEAD`, etc.). When `credential_pool` triggers a credential switch and Pingora's `64 KiB` retry body buffer has not overflowed, Pingap replays `POST` LLM requests (such as `/v1/chat/completions`) cleanly with the next healthy credential and skips penalizing the backend IP/host.
 - **Retry budget**: Shares `location.max_retries` (defaults to `1` retry when unset) and `location.max_retry_window`.
 - **Fallback if every key is cooling down**: Picks the candidate whose cooldown expires soonest so traffic keeps flowing instead of failing closed unnecessarily.
 
 ## Examples
 
-OpenAI / Anthropic header rotation with weights and cooldown:
+OpenAI / Anthropic header rotation scoped to the primary upstream:
 
 ```toml
 [plugins.openai_keys]
 category = "credential_pool"
+upstreams = ["openai_primary"]
 credentials = [
   "$ENV:OPENAI_KEY_PRIMARY 3",
   "$ENV:OPENAI_KEY_BACKUP 1",

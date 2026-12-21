@@ -1412,19 +1412,23 @@ pub enum UpstreamAttemptAction {
 /// Per-request hook invoked on every upstream attempt before headers are sent
 /// and when the upstream response status arrives.
 pub trait UpstreamAttemptHook: Send + Sync {
-    /// Mutates `upstream_request` right before it is sent on the current attempt.
+    /// Mutates `upstream_request` right before it is sent on the current
+    /// attempt targeting `upstream_name`.
     fn prepare_upstream_request(
         &mut self,
+        upstream_name: &str,
         upstream_request: &mut RequestHeader,
     ) -> pingora::Result<()>;
 
-    /// Inspects the upstream HTTP `status` before body processing and returns
-    /// whether the proxy should retry with a fresh credential.
+    /// Inspects the upstream HTTP `status` returned by `upstream_name` before
+    /// body processing and returns whether the proxy should retry with a fresh
+    /// credential.
     fn on_upstream_status(
         &mut self,
+        upstream_name: &str,
         status: StatusCode,
     ) -> UpstreamAttemptAction {
-        let _ = status;
+        let _ = (upstream_name, status);
         UpstreamAttemptAction::None
     }
 }

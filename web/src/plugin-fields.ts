@@ -2328,5 +2328,18 @@ export const PLUGIN_FIELDS: Partial<
       span: 6,
       category: ExFormItemCategory.TEXTS,
     },
+    {
+      name: "upstreams",
+      label: t("credentialPoolUpstreams"),
+      placeholder: t("credentialPoolUpstreamsPlaceholder"),
+      tips: t("credentialPoolUpstreamsTips"),
+      defaultValue: Array.isArray(conf.upstreams)
+        ? (conf.upstreams as string[])
+        : conf.upstreams
+          ? [String(conf.upstreams)]
+          : [],
+      span: 6,
+      category: ExFormItemCategory.TEXTS,
+    },
   ],
 };

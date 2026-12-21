@@ -62,6 +62,7 @@ struct PoolState {
     entries: Vec<CredentialEntry>,
     mode: RotationMode,
     target: CredentialTarget,
+    upstreams: Vec<String>,
     cooldown_ms: u64,
     cooldown_statuses: Vec<u16>,
     rr_cursor: AtomicUsize,
@@ -81,6 +82,7 @@ impl std::fmt::Debug for CredentialPool {
             .field("step", &self.plugin_step)
             .field("mode", &self.pool.mode)
             .field("target", &self.pool.target)
+            .field("upstreams", &self.pool.upstreams)
             .field("entries", &self.pool.entries.len())
             .field("cooldown_ms", &self.pool.cooldown_ms)
             .finish()
@@ -222,6 +224,20 @@ fn parse_cooldown_statuses(value: &PluginConf) -> Result<Vec<u16>> {
     Ok(codes)
 }
 
+fn parse_upstreams(value: &PluginConf) -> Result<Vec<String>> {
+    let mut upstreams = Vec::new();
+    for raw in get_str_slice_conf(value, "upstreams") {
+        let name = raw.trim();
+        if name.is_empty() {
+            return Err(invalid_error("upstreams entry must not be empty"));
+        }
+        if !upstreams.iter().any(|existing| existing == name) {
+            upstreams.push(name.to_string());
+        }
+    }
+    Ok(upstreams)
+}
+
 fn build_entries(
     raw_creds: Vec<String>,
     target: &CredentialTarget,
@@ -275,6 +291,7 @@ impl TryFrom<&PluginConf> for CredentialPool {
         )?;
         let mode = parse_mode(value)?;
         let (target, prefix) = parse_target_and_header(value)?;
+        let upstreams = parse_upstreams(value)?;
         let cooldown_ms = parse_cooldown_ms(value)?;
         let cooldown_statuses = parse_cooldown_statuses(value)?;
         let raw_creds = get_str_slice_conf(value, "credentials");
@@ -287,6 +304,7 @@ impl TryFrom<&PluginConf> for CredentialPool {
                 entries,
                 mode,
                 target,
+                upstreams,
                 cooldown_ms,
                 cooldown_statuses,
                 rr_cursor: AtomicUsize::new(0),
@@ -322,6 +340,14 @@ pub(crate) fn unread_keys(value: &PluginConf) -> Vec<String> {
 }
 
 impl PoolState {
+    fn applies_to_upstream(&self, upstream_name: &str) -> bool {
+        self.upstreams.is_empty()
+            || self
+                .upstreams
+                .iter()
+                .any(|configured| configured == upstream_name)
+    }
+
     fn is_healthy(&self, idx: usize, now: u64) -> bool {
         self.entries[idx].cooled_until_ms.load(Ordering::Relaxed) <= now
     }
@@ -427,8 +453,13 @@ struct CredentialAttemptHook {
 impl UpstreamAttemptHook for CredentialAttemptHook {
     fn prepare_upstream_request(
         &mut self,
+        upstream_name: &str,
         upstream_request: &mut RequestHeader,
     ) -> pingora::Result<()> {
+        if !self.pool.applies_to_upstream(upstream_name) {
+            self.current = None;
+            return Ok(());
+        }
         let idx = self.pool.select_next(&self.attempted, now_ms());
         self.current = Some(idx);
         if !self.attempted.contains(&idx) {
@@ -453,8 +484,13 @@ impl UpstreamAttemptHook for CredentialAttemptHook {
 
     fn on_upstream_status(
         &mut self,
+        upstream_name: &str,
         status: StatusCode,
     ) -> UpstreamAttemptAction {
+        if !self.pool.applies_to_upstream(upstream_name) {
+            self.current = None;
+            return UpstreamAttemptAction::None;
+        }
         if !self.pool.is_cooldown_status(status.as_u16()) {
             return UpstreamAttemptAction::None;
         }
@@ -564,6 +600,50 @@ credentials = ["sk-1"]"#
             ))
             .is_err()
         );
+        assert_eq!(
+            true,
+            CredentialPool::new(&parse_conf(
+                r#"category = "credential_pool"
+upstreams = [""]
+credentials = ["sk-1"]"#
+            ))
+            .is_err()
+        );
+        assert_eq!(
+            true,
+            CredentialPool::new(&parse_conf(
+                r#"category = "credential_pool"
+upstreams = ["openai_primary", "   "]
+credentials = ["sk-1"]"#
+            ))
+            .is_err()
+        );
+        assert_eq!(
+            true,
+            CredentialPool::new(&parse_conf(
+                r#"category = "credential_pool"
+upstreams = "   "
+credentials = ["sk-1"]"#
+            ))
+            .is_err()
+        );
+        let deduped = CredentialPool::new(&parse_conf(
+            r#"category = "credential_pool"
+upstreams = [" openai_primary ", "openai_primary", "openai_canary"]
+credentials = ["sk-1"]"#,
+        ))
+        .unwrap();
+        assert_eq!(
+            vec!["openai_primary".to_string(), "openai_canary".to_string()],
+            deduped.pool.upstreams
+        );
+        let empty_list = CredentialPool::new(&parse_conf(
+            r#"category = "credential_pool"
+upstreams = []
+credentials = ["sk-1"]"#,
+        ))
+        .unwrap();
+        assert_eq!(true, empty_list.pool.upstreams.is_empty());
         // Secret containing invalid header control byte must not be echoed in the error.
         let err = CredentialPool::new(&parse_conf(
             "category = \"credential_pool\"\ncredentials = [\"sk-bad\\nsecret\"]",
@@ -631,7 +711,7 @@ credentials = ["sk-primary 3", "sk-secondary 1"]"#,
                 .as_mut()
                 .unwrap();
             hooks[0]
-                .prepare_upstream_request(&mut upstream_req)
+                .prepare_upstream_request("openai", &mut upstream_req)
                 .unwrap();
             picked.push(
                 upstream_req
@@ -677,7 +757,7 @@ credentials = ["ant-key-1"]"#,
             .upstream_attempt_hooks
             .as_mut()
             .unwrap()[0]
-            .prepare_upstream_request(&mut up_req)
+            .prepare_upstream_request("anthropic", &mut up_req)
             .unwrap();
         assert_eq!(
             "ant-key-1",
@@ -720,7 +800,8 @@ credentials = ["k1 100", "k2 1"]"#,
             .upstream_attempt_hooks
             .as_mut()
             .unwrap()[0];
-        hook.prepare_upstream_request(&mut up_req).unwrap();
+        hook.prepare_upstream_request("gemini", &mut up_req)
+            .unwrap();
         assert_eq!(
             "/models/gemini:generateContent?alt=sse&key=k1",
             up_req.uri.path_and_query().unwrap().as_str()
@@ -729,7 +810,7 @@ credentials = ["k1 100", "k2 1"]"#,
         // Attempt 1 hits 429 -> cools k1 down and asks proxy to retry with k2.
         assert_eq!(
             UpstreamAttemptAction::RetryWithFreshCredential,
-            hook.on_upstream_status(StatusCode::TOO_MANY_REQUESTS)
+            hook.on_upstream_status("gemini", StatusCode::TOO_MANY_REQUESTS)
         );
         // Second attempt selects k2 and replaces k1 cleanly.
         let mut retry_req = RequestHeader::build(
@@ -738,7 +819,8 @@ credentials = ["k1 100", "k2 1"]"#,
             None,
         )
         .unwrap();
-        hook.prepare_upstream_request(&mut retry_req).unwrap();
+        hook.prepare_upstream_request("gemini", &mut retry_req)
+            .unwrap();
         assert_eq!(
             "/models/gemini:generateContent?alt=sse&key=k2",
             retry_req.uri.path_and_query().unwrap().as_str()
@@ -747,7 +829,7 @@ credentials = ["k1 100", "k2 1"]"#,
         // If k2 also returns 401, no healthy unattempted credentials remain -> stop retrying.
         assert_eq!(
             UpstreamAttemptAction::None,
-            hook.on_upstream_status(StatusCode::UNAUTHORIZED)
+            hook.on_upstream_status("gemini", StatusCode::UNAUTHORIZED)
         );
 
         // Once cooldown expires, k1 becomes healthy again.
@@ -800,7 +882,8 @@ credentials = ["k1", "k2", "k3"]"#,
             .unwrap()[0];
         let mut up_req =
             RequestHeader::build("POST", b"/v1/chat", None).unwrap();
-        hook.prepare_upstream_request(&mut up_req).unwrap();
+        hook.prepare_upstream_request("openai", &mut up_req)
+            .unwrap();
         assert_eq!(
             "Bearer k2",
             up_req
@@ -812,7 +895,7 @@ credentials = ["k1", "k2", "k3"]"#,
         );
         assert_eq!(
             UpstreamAttemptAction::None,
-            hook.on_upstream_status(StatusCode::TOO_MANY_REQUESTS)
+            hook.on_upstream_status("openai", StatusCode::TOO_MANY_REQUESTS)
         );
     }
 
@@ -849,28 +932,28 @@ credentials = ["k1", "k2", "k3"]"#,
             .unwrap()[0];
 
         let mut req1 = RequestHeader::build("POST", b"/v1/chat", None).unwrap();
-        hook.prepare_upstream_request(&mut req1).unwrap();
+        hook.prepare_upstream_request("openai", &mut req1).unwrap();
         assert_eq!(
             "Bearer k2",
             req1.headers.get("authorization").unwrap().to_str().unwrap()
         );
         assert_eq!(
             UpstreamAttemptAction::RetryWithFreshCredential,
-            hook.on_upstream_status(StatusCode::FORBIDDEN)
+            hook.on_upstream_status("openai", StatusCode::FORBIDDEN)
         );
         assert!(
             pool.pool.entries[1].cooled_until_ms.load(Ordering::Relaxed) >= now
         );
 
         let mut req2 = RequestHeader::build("POST", b"/v1/chat", None).unwrap();
-        hook.prepare_upstream_request(&mut req2).unwrap();
+        hook.prepare_upstream_request("openai", &mut req2).unwrap();
         assert_eq!(
             "Bearer k3",
             req2.headers.get("authorization").unwrap().to_str().unwrap()
         );
         assert_eq!(
             UpstreamAttemptAction::None,
-            hook.on_upstream_status(StatusCode::OK)
+            hook.on_upstream_status("openai", StatusCode::OK)
         );
         assert_eq!(
             0,
@@ -938,7 +1021,9 @@ credentials = ["k1 100", "k2 1"]"#,
             .unwrap()[0];
         let mut r1_a1 =
             RequestHeader::build("POST", b"/v1/chat", None).unwrap();
-        hook1.prepare_upstream_request(&mut r1_a1).unwrap();
+        hook1
+            .prepare_upstream_request("openai", &mut r1_a1)
+            .unwrap();
         assert_eq!(
             "Bearer k1",
             r1_a1
@@ -950,7 +1035,7 @@ credentials = ["k1 100", "k2 1"]"#,
         );
         assert_eq!(
             UpstreamAttemptAction::RetryWithFreshCredential,
-            hook1.on_upstream_status(StatusCode::TOO_MANY_REQUESTS)
+            hook1.on_upstream_status("openai", StatusCode::TOO_MANY_REQUESTS)
         );
         assert_eq!(
             0,
@@ -960,7 +1045,9 @@ credentials = ["k1 100", "k2 1"]"#,
         );
         let mut r1_a2 =
             RequestHeader::build("POST", b"/v1/chat", None).unwrap();
-        hook1.prepare_upstream_request(&mut r1_a2).unwrap();
+        hook1
+            .prepare_upstream_request("openai", &mut r1_a2)
+            .unwrap();
         assert_eq!(
             "Bearer k2",
             r1_a2
@@ -981,7 +1068,9 @@ credentials = ["k1 100", "k2 1"]"#,
             .unwrap()[0];
         let mut r2_a1 =
             RequestHeader::build("POST", b"/v1/chat", None).unwrap();
-        hook2.prepare_upstream_request(&mut r2_a1).unwrap();
+        hook2
+            .prepare_upstream_request("openai", &mut r2_a1)
+            .unwrap();
         assert_eq!(
             "Bearer k1",
             r2_a1
@@ -1020,7 +1109,7 @@ credentials = ["raw-secret-1"]"#,
             .upstream_attempt_hooks
             .as_mut()
             .unwrap()[0]
-            .prepare_upstream_request(&mut up_req)
+            .prepare_upstream_request("openai", &mut up_req)
             .unwrap();
         assert_eq!(
             "raw-secret-1",
@@ -1069,12 +1158,288 @@ credentials = ["k1"]"#,
                 .upstream_attempt_hooks
                 .as_mut()
                 .unwrap()[0]
-                .prepare_upstream_request(&mut req)
+                .prepare_upstream_request("gemini", &mut req)
                 .unwrap();
             assert_eq!(
                 expected_uri,
                 req.uri.path_and_query().unwrap().as_str()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_upstreams_scoping_and_failover_isolation() {
+        let start_request = async |pool: &CredentialPool| {
+            let mock_io = Builder::new()
+                .read(b"POST /v1/chat/completions HTTP/1.1\r\nHost: api.example\r\n\r\n")
+                .build();
+            let mut session = Session::new_h1(Box::new(mock_io));
+            session.read_request().await.unwrap();
+            let mut ctx = Ctx::default();
+            pool.handle_request(PluginStep::Request, &mut session, &mut ctx)
+                .await
+                .unwrap();
+            ctx
+        };
+
+        // 1. Unset / empty `upstreams` applies to any upstream (including fallback).
+        let unscoped = CredentialPool::new(&parse_conf(
+            r#"category = "credential_pool"
+credentials = ["sk-any-1", "sk-any-2"]"#,
+        ))
+        .unwrap();
+        let mut ctx_unscoped = start_request(&unscoped).await;
+        let hook_unscoped = &mut ctx_unscoped
+            .features
+            .as_mut()
+            .unwrap()
+            .upstream_attempt_hooks
+            .as_mut()
+            .unwrap()[0];
+        let mut any_req =
+            RequestHeader::build("POST", b"/v1/chat/completions", None)
+                .unwrap();
+        hook_unscoped
+            .prepare_upstream_request("openai_fallback", &mut any_req)
+            .unwrap();
+        assert_eq!(
+            "Bearer sk-any-1",
+            any_req
+                .headers
+                .get("authorization")
+                .unwrap()
+                .to_str()
+                .unwrap()
+        );
+        assert_eq!(
+            UpstreamAttemptAction::RetryWithFreshCredential,
+            hook_unscoped.on_upstream_status(
+                "openai_fallback",
+                StatusCode::TOO_MANY_REQUESTS,
+            )
+        );
+        assert!(
+            unscoped.pool.entries[0]
+                .cooled_until_ms
+                .load(Ordering::Relaxed)
+                > 0
+        );
+
+        // 2. Scoped `upstreams` injects & cools down for matching upstream and
+        //    skips injection/cooldown on fallback/other upstream using the same hook.
+        let scoped = CredentialPool::new(&parse_conf(
+            r#"category = "credential_pool"
+upstreams = ["openai_primary"]
+cooldown = "30s"
+credentials = ["sk-primary-1", "sk-primary-2"]"#,
+        ))
+        .unwrap();
+        let mut ctx_scoped = start_request(&scoped).await;
+        let hook = &mut ctx_scoped
+            .features
+            .as_mut()
+            .unwrap()
+            .upstream_attempt_hooks
+            .as_mut()
+            .unwrap()[0];
+
+        // Primary upstream matches -> injects sk-primary-1 and 429 cools it down.
+        let mut primary_req =
+            RequestHeader::build("POST", b"/v1/chat/completions", None)
+                .unwrap();
+        hook.prepare_upstream_request("openai_primary", &mut primary_req)
+            .unwrap();
+        assert_eq!(
+            "Bearer sk-primary-1",
+            primary_req
+                .headers
+                .get("authorization")
+                .unwrap()
+                .to_str()
+                .unwrap()
+        );
+        assert_eq!(
+            UpstreamAttemptAction::RetryWithFreshCredential,
+            hook.on_upstream_status(
+                "openai_primary",
+                StatusCode::TOO_MANY_REQUESTS,
+            )
+        );
+        assert!(
+            scoped.pool.entries[0]
+                .cooled_until_ms
+                .load(Ordering::Relaxed)
+                > 0
+        );
+        assert_eq!(
+            0,
+            scoped.pool.entries[1]
+                .cooled_until_ms
+                .load(Ordering::Relaxed)
+        );
+
+        // Failover to `openai_fallback` using the same CredentialAttemptHook:
+        // must reset `current = None`, skip injection, leave cursor untouched,
+        // and skip cooling down sk-primary-2 on 429.
+        let cursor_before = scoped.pool.rr_cursor.load(Ordering::Relaxed);
+        let mut fallback_req =
+            RequestHeader::build("POST", b"/v1/chat/completions", None)
+                .unwrap();
+        hook.prepare_upstream_request("openai_fallback", &mut fallback_req)
+            .unwrap();
+        assert_eq!(None, fallback_req.headers.get("authorization"));
+        assert_eq!(
+            cursor_before,
+            scoped.pool.rr_cursor.load(Ordering::Relaxed)
+        );
+        assert_eq!(
+            UpstreamAttemptAction::None,
+            hook.on_upstream_status(
+                "openai_fallback",
+                StatusCode::TOO_MANY_REQUESTS,
+            )
+        );
+        assert_eq!(
+            0,
+            scoped.pool.entries[1]
+                .cooled_until_ms
+                .load(Ordering::Relaxed)
+        );
+
+        // Direct `on_upstream_status` mismatch after primary `prepare` must reset
+        // `self.current` and NOT cool down the previously selected primary key.
+        let scoped_direct = CredentialPool::new(&parse_conf(
+            r#"category = "credential_pool"
+upstreams = ["openai_primary"]
+cooldown = "30s"
+credentials = ["sk-primary-1", "sk-primary-2"]"#,
+        ))
+        .unwrap();
+        let mut ctx_direct = start_request(&scoped_direct).await;
+        let hook_direct = &mut ctx_direct
+            .features
+            .as_mut()
+            .unwrap()
+            .upstream_attempt_hooks
+            .as_mut()
+            .unwrap()[0];
+        let mut req_p1 =
+            RequestHeader::build("POST", b"/v1/chat/completions", None)
+                .unwrap();
+        hook_direct
+            .prepare_upstream_request("openai_primary", &mut req_p1)
+            .unwrap();
+        assert_eq!(
+            "Bearer sk-primary-1",
+            req_p1
+                .headers
+                .get("authorization")
+                .unwrap()
+                .to_str()
+                .unwrap()
+        );
+        assert_eq!(
+            UpstreamAttemptAction::None,
+            hook_direct
+                .on_upstream_status("openai_canary", StatusCode::UNAUTHORIZED)
+        );
+        assert_eq!(
+            0,
+            scoped_direct.pool.entries[0]
+                .cooled_until_ms
+                .load(Ordering::Relaxed)
+        );
+        // Subsequent status for primary after mismatch must NOT cool down
+        // `sk-primary-1` because `self.current` was reset to `None`.
+        assert_eq!(
+            UpstreamAttemptAction::RetryWithFreshCredential,
+            hook_direct
+                .on_upstream_status("openai_primary", StatusCode::UNAUTHORIZED)
+        );
+        assert_eq!(
+            0,
+            scoped_direct.pool.entries[0]
+                .cooled_until_ms
+                .load(Ordering::Relaxed)
+        );
+
+        // 3. Query-target pool scoped to `gemini_primary` skips `gemini_fallback`.
+        let scoped_query = CredentialPool::new(&parse_conf(
+            r#"category = "credential_pool"
+upstreams = ["gemini_primary"]
+target = "query"
+query_param = "key"
+credentials = ["gem-1"]"#,
+        ))
+        .unwrap();
+        let mut ctx_query = start_request(&scoped_query).await;
+        let hook_query = &mut ctx_query
+            .features
+            .as_mut()
+            .unwrap()
+            .upstream_attempt_hooks
+            .as_mut()
+            .unwrap()[0];
+        let mut q_fallback = RequestHeader::build(
+            "POST",
+            b"/models/gemini:generateContent?alt=sse",
+            None,
+        )
+        .unwrap();
+        hook_query
+            .prepare_upstream_request("gemini_fallback", &mut q_fallback)
+            .unwrap();
+        assert_eq!(
+            "/models/gemini:generateContent?alt=sse",
+            q_fallback.uri.path_and_query().unwrap().as_str()
+        );
+
+        // 4. Two scoped pools on one request only touch their own upstream.
+        let pool_a = CredentialPool::new(&parse_conf(
+            r#"category = "credential_pool"
+upstreams = ["primary"]
+credentials = ["key-a"]"#,
+        ))
+        .unwrap();
+        let pool_b = CredentialPool::new(&parse_conf(
+            r#"category = "credential_pool"
+upstreams = ["fallback"]
+header = "x-api-key"
+credentials = ["key-b"]"#,
+        ))
+        .unwrap();
+        let mock_io = Builder::new()
+            .read(b"POST /v1/chat/completions HTTP/1.1\r\nHost: api.example\r\n\r\n")
+            .build();
+        let mut session = Session::new_h1(Box::new(mock_io));
+        session.read_request().await.unwrap();
+        let mut ctx_multi = Ctx::default();
+        pool_a
+            .handle_request(PluginStep::Request, &mut session, &mut ctx_multi)
+            .await
+            .unwrap();
+        pool_b
+            .handle_request(PluginStep::Request, &mut session, &mut ctx_multi)
+            .await
+            .unwrap();
+        let hooks = ctx_multi
+            .features
+            .as_mut()
+            .unwrap()
+            .upstream_attempt_hooks
+            .as_mut()
+            .unwrap();
+        let mut req_fb =
+            RequestHeader::build("POST", b"/v1/chat/completions", None)
+                .unwrap();
+        for hook in hooks.iter_mut() {
+            hook.prepare_upstream_request("fallback", &mut req_fb)
+                .unwrap();
+        }
+        assert_eq!(None, req_fb.headers.get("authorization"));
+        assert_eq!(
+            "key-b",
+            req_fb.headers.get("x-api-key").unwrap().to_str().unwrap()
+        );
     }
 }

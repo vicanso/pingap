@@ -28,6 +28,7 @@ remark = "Per-API-key LLM token quota (100k tokens/min) and usage telemetry"
 
 [plugins.ai_credential_pool]
 category = "credential_pool"
+upstreams = ["openai_primary"]
 # Replace placeholders with "$ENV:OPENAI_API_KEY_1 3" and
 # "$ENV:OPENAI_API_KEY_2 1" in production.
 credentials = [

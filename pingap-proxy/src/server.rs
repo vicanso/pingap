@@ -881,8 +881,9 @@ fn should_retry_credential(
         .as_mut()
         .and_then(|f| f.upstream_attempt_hooks.as_mut())
     {
+        let upstream_name = ctx.upstream.name.as_ref();
         for hook in hooks.iter_mut() {
-            if hook.on_upstream_status(status)
+            if hook.on_upstream_status(upstream_name, status)
                 == pingap_core::UpstreamAttemptAction::RetryWithFreshCredential
             {
                 wants_retry = true;
@@ -3221,8 +3222,12 @@ impl ProxyHttp for Server {
             .as_mut()
             .and_then(|f| f.upstream_attempt_hooks.as_mut())
         {
+            let upstream_name = ctx.upstream.name.as_ref();
             for hook in hooks.iter_mut() {
-                hook.prepare_upstream_request(upstream_response)?;
+                hook.prepare_upstream_request(
+                    upstream_name,
+                    upstream_response,
+                )?;
             }
         }
         ctx.upstream.header_wait_started_at = ctx
@@ -10785,12 +10790,16 @@ locations = ["lo"]
      {
         struct MockCredHook {
             attempt: usize,
+            seen_prepare: Arc<parking_lot::Mutex<Vec<String>>>,
+            seen_status: Arc<parking_lot::Mutex<Vec<String>>>,
         }
         impl pingap_core::UpstreamAttemptHook for MockCredHook {
             fn prepare_upstream_request(
                 &mut self,
+                upstream_name: &str,
                 upstream_request: &mut RequestHeader,
             ) -> pingora::Result<()> {
+                self.seen_prepare.lock().push(upstream_name.to_string());
                 self.attempt += 1;
                 let value = if self.attempt == 1 {
                     "Bearer k1"
@@ -10803,8 +10812,10 @@ locations = ["lo"]
 
             fn on_upstream_status(
                 &mut self,
+                upstream_name: &str,
                 status: StatusCode,
             ) -> pingap_core::UpstreamAttemptAction {
+                self.seen_status.lock().push(upstream_name.to_string());
                 if status == StatusCode::TOO_MANY_REQUESTS && self.attempt == 1
                 {
                     pingap_core::UpstreamAttemptAction::RetryWithFreshCredential
@@ -10820,9 +10831,16 @@ locations = ["lo"]
         let mut session = Session::new_h1(Box::new(mock_io));
         session.read_request().await.unwrap();
 
+        let seen_prepare = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let seen_status = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let mut ctx = Ctx::default();
+        ctx.upstream.name = "openai_primary".into();
         ctx.upstream.address = "127.0.0.1:9000".into();
-        ctx.push_upstream_attempt_hook(Box::new(MockCredHook { attempt: 0 }));
+        ctx.push_upstream_attempt_hook(Box::new(MockCredHook {
+            attempt: 0,
+            seen_prepare: seen_prepare.clone(),
+            seen_status: seen_status.clone(),
+        }));
 
         // Attempt 1 header mutation sets `Bearer k1`.
         let mut up_req1 =
@@ -10860,6 +10878,153 @@ locations = ["lo"]
             .await
             .unwrap();
         assert_eq!("Bearer k2", up_req2.headers.get("authorization").unwrap());
+
+        // Failover / upstream switch passes the new upstream name to hooks.
+        ctx.upstream.name = "openai_fallback".into();
+        let mut up_req3 =
+            RequestHeader::build("POST", b"/v1/chat/completions", None)
+                .unwrap();
+        server
+            .upstream_request_filter(&mut session, &mut up_req3, &mut ctx)
+            .await
+            .unwrap();
+        let mut resp200 = ResponseHeader::build(200, None).unwrap();
+        server
+            .upstream_response_filter(&mut session, &mut resp200, &mut ctx)
+            .await
+            .unwrap();
+        assert_eq!(
+            vec![
+                "openai_primary".to_string(),
+                "openai_primary".to_string(),
+                "openai_fallback".to_string(),
+            ],
+            *seen_prepare.lock()
+        );
+        assert_eq!(
+            vec!["openai_primary".to_string(), "openai_fallback".to_string(),],
+            *seen_status.lock()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_upstream_attempt_hook_receives_upstream_name_across_failover()
+    {
+        struct ScopedMockHook {
+            events: Arc<parking_lot::Mutex<Vec<(String, String)>>>,
+        }
+        impl pingap_core::UpstreamAttemptHook for ScopedMockHook {
+            fn prepare_upstream_request(
+                &mut self,
+                upstream_name: &str,
+                upstream_request: &mut RequestHeader,
+            ) -> pingora::Result<()> {
+                self.events
+                    .lock()
+                    .push(("prepare".to_string(), upstream_name.to_string()));
+                if upstream_name == "charts" {
+                    let _ = upstream_request
+                        .insert_header("authorization", "Bearer primary-key");
+                }
+                Ok(())
+            }
+
+            fn on_upstream_status(
+                &mut self,
+                upstream_name: &str,
+                status: StatusCode,
+            ) -> pingap_core::UpstreamAttemptAction {
+                self.events.lock().push((
+                    format!("status:{}", status.as_u16()),
+                    upstream_name.to_string(),
+                ));
+                pingap_core::UpstreamAttemptAction::None
+            }
+        }
+
+        let server = new_server_from(
+            &TEST_TOML.replace(
+                "upstream = \"charts\"",
+                "upstream = \"charts\"\nfallback_upstream = \"diving\"",
+            ),
+            None,
+        );
+        let mock_io = Builder::new()
+            .read(
+                b"POST /vicanso/pingap HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}",
+            )
+            .build();
+        let mut session = Session::new_h1(Box::new(mock_io));
+        session.read_request().await.unwrap();
+        let mut ctx = Ctx::default();
+        server
+            .early_request_filter(&mut session, &mut ctx)
+            .await
+            .unwrap();
+
+        let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        ctx.push_upstream_attempt_hook(Box::new(ScopedMockHook {
+            events: events.clone(),
+        }));
+
+        // First attempt targets primary upstream `charts`.
+        let peer = server.upstream_peer(&mut session, &mut ctx).await.unwrap();
+        assert_eq!("charts", &*ctx.upstream.name);
+        let mut primary_req =
+            RequestHeader::build("POST", b"/vicanso/pingap", None).unwrap();
+        server
+            .upstream_request_filter(&mut session, &mut primary_req, &mut ctx)
+            .await
+            .unwrap();
+        assert_eq!(
+            Some("Bearer primary-key"),
+            primary_req
+                .headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+        );
+
+        // Connect failure triggers fallback to `diving`.
+        let retry = server
+            .fail_to_connect(
+                &mut session,
+                &peer,
+                &mut ctx,
+                pingora::Error::new_up(pingora::ErrorType::ConnectRefused),
+            )
+            .retry();
+        assert_eq!(true, retry);
+        let _fallback_peer =
+            server.upstream_peer(&mut session, &mut ctx).await.unwrap();
+        assert_eq!("diving", &*ctx.upstream.name);
+
+        let mut fallback_req =
+            RequestHeader::build("POST", b"/vicanso/pingap", None).unwrap();
+        server
+            .upstream_request_filter(&mut session, &mut fallback_req, &mut ctx)
+            .await
+            .unwrap();
+        assert_eq!(None, fallback_req.headers.get("authorization"));
+
+        let mut fallback_resp = ResponseHeader::build(429, None).unwrap();
+        server
+            .upstream_response_filter(
+                &mut session,
+                &mut fallback_resp,
+                &mut ctx,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            vec![
+                ("prepare".to_string(), "charts".to_string()),
+                ("prepare".to_string(), "diving".to_string()),
+                ("status:429".to_string(), "diving".to_string()),
+            ],
+            *events.lock()
+        );
+        server.logging(&mut session, None, &mut ctx).await;
     }
 
     fn next_test_id() -> u64 {
@@ -11970,12 +12135,14 @@ locations = ["loc_methods", "loc_only_get", "loc_fallback"]
         impl pingap_core::UpstreamAttemptHook for CooldownHook {
             fn prepare_upstream_request(
                 &mut self,
+                _upstream_name: &str,
                 _upstream_request: &mut RequestHeader,
             ) -> pingora::Result<()> {
                 Ok(())
             }
             fn on_upstream_status(
                 &mut self,
+                _upstream_name: &str,
                 status: StatusCode,
             ) -> pingap_core::UpstreamAttemptAction {
                 if status == StatusCode::TOO_MANY_REQUESTS {

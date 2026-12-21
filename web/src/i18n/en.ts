@@ -2013,6 +2013,11 @@ export default {
       'Secret with optional weight (e.g. "sk-live 3" or "$ENV:OPENAI_KEY 1")',
     credentialPoolCredentialsTips:
       "Upstream API keys masked in diffs and read-only admin views; append whitespace + weight (>= 1) for weighted rotation.",
+    credentialPoolUpstreams: "Upstreams",
+    credentialPoolUpstreamsPlaceholder:
+      "Upstream name, e.g. openai_primary",
+    credentialPoolUpstreamsTips:
+      "Scope credential injection and cooldown to these upstreams (recommended with fallback_upstream or traffic_splitting). Leave empty to apply to every upstream.",
     remark: "Remark",
   },
   storage: {
