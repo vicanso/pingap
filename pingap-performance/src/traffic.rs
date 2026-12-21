@@ -907,6 +907,7 @@ mod tests {
                 (("tls_mux".to_string(), "tx"), 1024),
                 (("tls_mux".to_string(), "rx"), 2048),
             ],
+            ..Default::default()
         };
         let snapshot = traffic.snapshot_with(1_000_000, stream_snap, 42);
         assert_eq!(42, snapshot.cache_memory_evictions);

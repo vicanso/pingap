@@ -330,6 +330,7 @@ pub struct Prometheus {
     stream_bytes_total: IntCounterVec,
     stream_connections_seen: Mutex<HashMap<(String, String, String), u64>>,
     stream_bytes_seen: Mutex<HashMap<(String, &'static str), u64>>,
+    stream_generations_seen: Mutex<HashMap<String, u64>>,
 }
 
 /// A counter of this registry that follows a count kept for the whole
@@ -1009,41 +1010,198 @@ impl Prometheus {
     }
 
     fn refresh_stream_metrics(&self) {
+        let mut generations_seen = self.stream_generations_seen.lock();
         let snapshot = super::stream_metrics_snapshot();
+        self.refresh_stream_metrics_locked(&mut generations_seen, &snapshot);
+    }
+
+    #[cfg(test)]
+    fn refresh_stream_metrics_from(
+        &self,
+        snapshot: &super::StreamMetricsSnapshot,
+    ) {
+        let mut generations_seen = self.stream_generations_seen.lock();
+        self.refresh_stream_metrics_locked(&mut generations_seen, snapshot);
+    }
+
+    fn refresh_stream_metrics_locked(
+        &self,
+        generations_seen: &mut HashMap<String, u64>,
+        snapshot: &super::StreamMetricsSnapshot,
+    ) {
+        let active_streams: HashSet<&str> = snapshot
+            .active
+            .iter()
+            .map(|(stream, _)| stream.as_str())
+            .collect();
+        let (changed_streams, stale_streams) = Self::sync_stream_generations(
+            generations_seen,
+            &active_streams,
+            snapshot,
+        );
+
         self.stream_active_connections.reset();
-        for (stream, active) in snapshot.active {
+        for (stream, active) in &snapshot.active {
+            if stale_streams.contains(stream.as_str()) {
+                continue;
+            }
             self.stream_active_connections
                 .with_label_values(&[stream.as_str()])
-                .set(active);
+                .set(*active);
         }
-        {
-            let mut seen = self.stream_connections_seen.lock();
-            for ((stream, upstream, result), total) in snapshot.connections {
-                let key = (stream, upstream, result);
-                let prev = seen.get(&key).copied().unwrap_or(0);
-                if total > prev {
-                    self.stream_connections_total
-                        .with_label_values(&[
-                            key.0.as_str(),
-                            key.1.as_str(),
-                            key.2.as_str(),
-                        ])
-                        .inc_by(total - prev);
-                    seen.insert(key, total);
-                }
+
+        self.refresh_stream_connections(
+            snapshot,
+            &active_streams,
+            &changed_streams,
+            &stale_streams,
+        );
+        self.refresh_stream_bytes(
+            snapshot,
+            &active_streams,
+            &changed_streams,
+            &stale_streams,
+        );
+    }
+
+    fn sync_stream_generations<'a>(
+        generations_seen: &mut HashMap<String, u64>,
+        active_streams: &HashSet<&str>,
+        snapshot: &'a super::StreamMetricsSnapshot,
+    ) -> (HashSet<&'a str>, HashSet<&'a str>) {
+        generations_seen
+            .retain(|stream, _| active_streams.contains(stream.as_str()));
+        let mut changed_streams = HashSet::new();
+        let mut stale_streams = HashSet::new();
+        for (stream, generation) in &snapshot.generations {
+            if !active_streams.contains(stream.as_str()) {
+                continue;
+            }
+            match generations_seen.get_mut(stream) {
+                Some(prev) if *generation > *prev => {
+                    *prev = *generation;
+                    changed_streams.insert(stream.as_str());
+                },
+                Some(prev) if *generation < *prev => {
+                    stale_streams.insert(stream.as_str());
+                },
+                Some(_) => {},
+                None => {
+                    generations_seen.insert(stream.clone(), *generation);
+                },
             }
         }
-        {
-            let mut seen = self.stream_bytes_seen.lock();
-            for ((stream, direction), total) in snapshot.bytes {
-                let key = (stream, direction);
-                let prev = seen.get(&key).copied().unwrap_or(0);
-                if total > prev {
-                    self.stream_bytes_total
-                        .with_label_values(&[key.0.as_str(), key.1])
-                        .inc_by(total - prev);
-                    seen.insert(key, total);
+        (changed_streams, stale_streams)
+    }
+
+    fn prune_stream_seen<K>(
+        seen: &mut HashMap<K, u64>,
+        active_streams: &HashSet<&str>,
+        changed_streams: &HashSet<&str>,
+        stream_of: impl Fn(&K) -> &str,
+        is_current: impl Fn(&K) -> bool,
+        remove_series: impl Fn(&K),
+    ) {
+        seen.retain(|key, _| {
+            let stream = stream_of(key);
+            if !active_streams.contains(stream) {
+                remove_series(key);
+                return false;
+            }
+            if changed_streams.contains(stream) {
+                if !is_current(key) {
+                    remove_series(key);
                 }
+                return false;
+            }
+            true
+        });
+    }
+
+    fn refresh_stream_connections(
+        &self,
+        snapshot: &super::StreamMetricsSnapshot,
+        active_streams: &HashSet<&str>,
+        changed_streams: &HashSet<&str>,
+        stale_streams: &HashSet<&str>,
+    ) {
+        let mut seen = self.stream_connections_seen.lock();
+        let current_keys: HashSet<(&str, &str, &str)> = snapshot
+            .connections
+            .iter()
+            .map(|((s, u, r), _)| (s.as_str(), u.as_str(), r.as_str()))
+            .collect();
+        Self::prune_stream_seen(
+            &mut seen,
+            active_streams,
+            changed_streams,
+            |(s, _, _)| s.as_str(),
+            |(s, u, r)| {
+                current_keys.contains(&(s.as_str(), u.as_str(), r.as_str()))
+            },
+            |(s, u, r)| {
+                let _ = self.stream_connections_total.remove_label_values(&[
+                    s.as_str(),
+                    u.as_str(),
+                    r.as_str(),
+                ]);
+            },
+        );
+        for ((stream, upstream, result), total) in &snapshot.connections {
+            if stale_streams.contains(stream.as_str()) {
+                continue;
+            }
+            let key = (stream.clone(), upstream.clone(), result.clone());
+            let prev = seen.get(&key).copied().unwrap_or(0);
+            if *total > prev {
+                self.stream_connections_total
+                    .with_label_values(&[
+                        stream.as_str(),
+                        upstream.as_str(),
+                        result.as_str(),
+                    ])
+                    .inc_by(*total - prev);
+                seen.insert(key, *total);
+            }
+        }
+    }
+
+    fn refresh_stream_bytes(
+        &self,
+        snapshot: &super::StreamMetricsSnapshot,
+        active_streams: &HashSet<&str>,
+        changed_streams: &HashSet<&str>,
+        stale_streams: &HashSet<&str>,
+    ) {
+        let mut seen = self.stream_bytes_seen.lock();
+        let current_keys: HashSet<(&str, &str)> = snapshot
+            .bytes
+            .iter()
+            .map(|((s, d), _)| (s.as_str(), *d))
+            .collect();
+        Self::prune_stream_seen(
+            &mut seen,
+            active_streams,
+            changed_streams,
+            |(s, _)| s.as_str(),
+            |(s, d)| current_keys.contains(&(s.as_str(), *d)),
+            |(s, d)| {
+                let _ = self
+                    .stream_bytes_total
+                    .remove_label_values(&[s.as_str(), *d]);
+            },
+        );
+        for ((stream, direction), total) in &snapshot.bytes {
+            if stale_streams.contains(stream.as_str()) {
+                continue;
+            }
+            let key = (stream.clone(), *direction);
+            let prev = seen.get(&key).copied().unwrap_or(0);
+            if *total > prev {
+                self.stream_bytes_total
+                    .with_label_values(&[stream.as_str(), *direction])
+                    .inc_by(*total - prev);
+                seen.insert(key, *total);
             }
         }
     }
@@ -2093,6 +2251,7 @@ pub fn new_prometheus(server: &str) -> Result<Prometheus> {
         stream_bytes_total,
         stream_connections_seen: Mutex::new(HashMap::new()),
         stream_bytes_seen: Mutex::new(HashMap::new()),
+        stream_generations_seen: Mutex::new(HashMap::new()),
         http_responses_status,
         cache_responses,
         upstream_errors,
@@ -2866,6 +3025,239 @@ mod tests {
                 &buf,
                 "pingap_stream_bytes_total{",
                 &["direction=\"rx\"", &format!("stream=\"{name}\"")]
+            ),
+            "{buf}"
+        );
+    }
+
+    fn gather_text(p: &Prometheus) -> String {
+        let encoder = TextEncoder::new();
+        let mut out = Vec::new();
+        encoder.encode(&p.r.gather(), &mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn test_stream_prometheus_prunes_removed_streams() {
+        let p = new_prometheus("pingap").unwrap();
+        let metrics = crate::stream_metrics::StreamMetrics::new();
+
+        metrics.open("kept");
+        metrics.close("kept", "up_kept", "ok", 100, 200);
+        metrics.open("gone");
+        metrics.close("gone", "up_gone", "ok", 300, 400);
+
+        p.refresh_stream_metrics_from(&metrics.snapshot());
+        let buf = gather_text(&p);
+        assert_eq!(
+            Some("1".to_string()),
+            metric_value(
+                &buf,
+                "pingap_stream_connections_total{",
+                &["stream=\"gone\"", "upstream=\"up_gone\"", "result=\"ok\""]
+            ),
+            "{buf}"
+        );
+        assert_eq!(
+            Some("300".to_string()),
+            metric_value(
+                &buf,
+                "pingap_stream_bytes_total{",
+                &["stream=\"gone\"", "direction=\"tx\""]
+            ),
+            "{buf}"
+        );
+
+        metrics.forget_removed(&["kept"]);
+        p.refresh_stream_metrics_from(&metrics.snapshot());
+        let buf = gather_text(&p);
+        assert_eq!(false, buf.contains("stream=\"gone\""), "{buf}");
+        assert_eq!(
+            false,
+            p.stream_connections_seen
+                .lock()
+                .keys()
+                .any(|(s, _, _)| s == "gone")
+        );
+        assert_eq!(
+            false,
+            p.stream_bytes_seen.lock().keys().any(|(s, _)| s == "gone")
+        );
+        assert_eq!(
+            false,
+            p.stream_generations_seen.lock().contains_key("gone")
+        );
+
+        assert_eq!(
+            Some("1".to_string()),
+            metric_value(
+                &buf,
+                "pingap_stream_connections_total{",
+                &["stream=\"kept\"", "upstream=\"up_kept\"", "result=\"ok\""]
+            ),
+            "{buf}"
+        );
+        assert_eq!(
+            Some("100".to_string()),
+            metric_value(
+                &buf,
+                "pingap_stream_bytes_total{",
+                &["stream=\"kept\"", "direction=\"tx\""]
+            ),
+            "{buf}"
+        );
+    }
+
+    #[test]
+    fn test_stream_prometheus_recreate_same_name_across_and_between_scrapes() {
+        let p = new_prometheus("pingap").unwrap();
+        let metrics = crate::stream_metrics::StreamMetrics::new();
+
+        // Part A: recreate across an intervening scrape.
+        for _ in 0..3 {
+            metrics.open("echo");
+            metrics.close("echo", "up", "ok", 512, 1024);
+        }
+        p.refresh_stream_metrics_from(&metrics.snapshot());
+        let buf = gather_text(&p);
+        assert_eq!(
+            Some("3".to_string()),
+            metric_value(
+                &buf,
+                "pingap_stream_connections_total{",
+                &["stream=\"echo\"", "upstream=\"up\"", "result=\"ok\""]
+            )
+        );
+        assert_eq!(
+            Some("1536".to_string()),
+            metric_value(
+                &buf,
+                "pingap_stream_bytes_total{",
+                &["stream=\"echo\"", "direction=\"tx\""]
+            )
+        );
+
+        // Remove and scrape once while absent: series and seen maps are pruned.
+        metrics.forget_removed(&[]);
+        p.refresh_stream_metrics_from(&metrics.snapshot());
+        let buf = gather_text(&p);
+        assert_eq!(false, buf.contains("stream=\"echo\""), "{buf}");
+        assert_eq!(true, p.stream_connections_seen.lock().is_empty());
+        assert_eq!(true, p.stream_bytes_seen.lock().is_empty());
+
+        // Recreate with the same name and record counts starting from 1.
+        metrics.open("echo");
+        metrics.close("echo", "up", "ok", 64, 128);
+        p.refresh_stream_metrics_from(&metrics.snapshot());
+        let buf = gather_text(&p);
+        assert_eq!(
+            Some("1".to_string()),
+            metric_value(
+                &buf,
+                "pingap_stream_connections_total{",
+                &["stream=\"echo\"", "upstream=\"up\"", "result=\"ok\""]
+            )
+        );
+        assert_eq!(
+            Some("64".to_string()),
+            metric_value(
+                &buf,
+                "pingap_stream_bytes_total{",
+                &["stream=\"echo\"", "direction=\"tx\""]
+            )
+        );
+
+        // Part B: delete and recreate between two scrapes (no intervening scrape).
+        for _ in 0..4 {
+            metrics.open("echo");
+            metrics.close("echo", "up", "ok", 109, 218);
+        }
+        metrics.open("echo");
+        metrics.close("echo", "old_up", "err", 0, 0);
+        p.refresh_stream_metrics_from(&metrics.snapshot());
+        let buf = gather_text(&p);
+        assert_eq!(
+            Some("5".to_string()),
+            metric_value(
+                &buf,
+                "pingap_stream_connections_total{",
+                &["stream=\"echo\"", "upstream=\"up\"", "result=\"ok\""]
+            )
+        );
+        assert_eq!(
+            Some("500".to_string()),
+            metric_value(
+                &buf,
+                "pingap_stream_bytes_total{",
+                &["stream=\"echo\"", "direction=\"tx\""]
+            )
+        );
+
+        // Forget and recreate "echo" before the next scrape; new counts start at 1
+        // and must increment immediately rather than stalling on `total > prev`.
+        metrics.forget_removed(&[]);
+        metrics.open("echo");
+        metrics.close("echo", "up", "ok", 100, 200);
+        p.refresh_stream_metrics_from(&metrics.snapshot());
+        let buf = gather_text(&p);
+        assert_eq!(
+            Some("6".to_string()),
+            metric_value(
+                &buf,
+                "pingap_stream_connections_total{",
+                &["stream=\"echo\"", "upstream=\"up\"", "result=\"ok\""]
+            ),
+            "{buf}"
+        );
+        assert_eq!(
+            Some("600".to_string()),
+            metric_value(
+                &buf,
+                "pingap_stream_bytes_total{",
+                &["stream=\"echo\"", "direction=\"tx\""]
+            ),
+            "{buf}"
+        );
+        assert_eq!(
+            Some("1200".to_string()),
+            metric_value(
+                &buf,
+                "pingap_stream_bytes_total{",
+                &["stream=\"echo\"", "direction=\"rx\""]
+            ),
+            "{buf}"
+        );
+        // Orphaned label from the previous generation is pruned too.
+        assert_eq!(
+            None,
+            metric_value(
+                &buf,
+                "pingap_stream_connections_total{",
+                &["stream=\"echo\"", "upstream=\"old_up\""]
+            ),
+            "{buf}"
+        );
+
+        // Subsequent connections in the new generation continue incrementing.
+        metrics.open("echo");
+        metrics.close("echo", "up", "ok", 50, 50);
+        p.refresh_stream_metrics_from(&metrics.snapshot());
+        let buf = gather_text(&p);
+        assert_eq!(
+            Some("7".to_string()),
+            metric_value(
+                &buf,
+                "pingap_stream_connections_total{",
+                &["stream=\"echo\"", "upstream=\"up\"", "result=\"ok\""]
+            ),
+            "{buf}"
+        );
+        assert_eq!(
+            Some("650".to_string()),
+            metric_value(
+                &buf,
+                "pingap_stream_bytes_total{",
+                &["stream=\"echo\"", "direction=\"tx\""]
             ),
             "{buf}"
         );

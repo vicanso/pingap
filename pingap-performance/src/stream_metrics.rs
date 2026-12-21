@@ -23,8 +23,8 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 
 #[repr(align(128))]
-#[derive(Default)]
 struct StreamEntry {
+    generation: u64,
     active: AtomicI64,
     tx_bytes: AtomicU64,
     rx_bytes: AtomicU64,
@@ -32,6 +32,16 @@ struct StreamEntry {
 }
 
 impl StreamEntry {
+    fn new(generation: u64) -> Self {
+        Self {
+            generation,
+            active: AtomicI64::new(0),
+            tx_bytes: AtomicU64::new(0),
+            rx_bytes: AtomicU64::new(0),
+            outcomes: ArcSwap::from_pointee(AHashMap::new()),
+        }
+    }
+
     fn record_outcome(&self, upstream: &str, result: &str) {
         let outcomes = self.outcomes.load();
         if let Some(counter) = outcomes
@@ -64,13 +74,15 @@ impl StreamEntry {
     }
 }
 
-struct StreamMetrics {
+pub(crate) struct StreamMetrics {
+    next_generation: AtomicU64,
     entries: ArcSwap<AHashMap<String, Arc<StreamEntry>>>,
 }
 
 impl StreamMetrics {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
+            next_generation: AtomicU64::new(1),
             entries: ArcSwap::from_pointee(AHashMap::new()),
         }
     }
@@ -82,11 +94,16 @@ impl StreamMetrics {
             return;
         }
         drop(current);
-        let created = Arc::new(StreamEntry::default());
+        // Allocate the monotonic generation inside `or_insert_with` so a
+        // recreated stream always receives a sequence strictly newer than any
+        // previously forgotten entry for the same name.
         self.entries.rcu(|current| {
             let mut next = current.as_ref().clone();
-            next.entry(stream.to_string())
-                .or_insert_with(|| created.clone());
+            next.entry(stream.to_string()).or_insert_with(|| {
+                Arc::new(StreamEntry::new(
+                    self.next_generation.fetch_add(1, Ordering::Relaxed),
+                ))
+            });
             next
         });
         if let Some(entry) = self.entries.load().get(stream) {
@@ -94,7 +111,7 @@ impl StreamMetrics {
         }
     }
 
-    fn open(&self, stream: &str) {
+    pub(crate) fn open(&self, stream: &str) {
         if stream.is_empty() {
             return;
         }
@@ -103,7 +120,7 @@ impl StreamMetrics {
         });
     }
 
-    fn close(
+    pub(crate) fn close(
         &self,
         stream: &str,
         upstream: &str,
@@ -130,18 +147,22 @@ impl StreamMetrics {
         });
     }
 
-    fn snapshot(&self) -> StreamMetricsSnapshot {
+    pub(crate) fn snapshot(&self) -> StreamMetricsSnapshot {
         let entries = self.entries.load();
         let mut snapshot = StreamMetricsSnapshot {
             active: Vec::with_capacity(entries.len()),
             connections: Vec::new(),
             bytes: Vec::with_capacity(entries.len() * 2),
+            generations: Vec::with_capacity(entries.len()),
         };
         for (stream, entry) in entries.iter() {
             snapshot.active.push((
                 stream.clone(),
                 entry.active.load(Ordering::Relaxed).max(0),
             ));
+            snapshot
+                .generations
+                .push((stream.clone(), entry.generation));
             let tx = entry.tx_bytes.load(Ordering::Relaxed);
             if tx > 0 {
                 snapshot.bytes.push(((stream.clone(), "tx"), tx));
@@ -163,7 +184,7 @@ impl StreamMetrics {
         snapshot
     }
 
-    fn forget_removed(&self, active_names: &[&str]) {
+    pub(crate) fn forget_removed(&self, active_names: &[&str]) {
         let current = self.entries.load();
         let has_removed = current
             .keys()
@@ -183,9 +204,15 @@ impl StreamMetrics {
 /// Point-in-time snapshot of L4 stream metrics exported during Prometheus scrapes.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct StreamMetricsSnapshot {
+    /// Active connection count per stream name.
     pub active: Vec<(String, i64)>,
+    /// Cumulative closed connection count per `(stream, upstream, result)`.
     pub connections: Vec<((String, String, String), u64)>,
+    /// Cumulative byte count per `(stream, direction)` (`"tx"` or `"rx"`).
     pub bytes: Vec<((String, &'static str), u64)>,
+    /// Monotonic generation ID per stream entry, bumped whenever a stream is
+    /// recreated after removal.
+    pub generations: Vec<(String, u64)>,
 }
 
 static STREAM_METRICS: LazyLock<StreamMetrics> =
@@ -360,6 +387,58 @@ mod tests {
         assert_eq!(
             false,
             global_snap.active.iter().any(|(s, _)| s == &global_gone)
+        );
+    }
+
+    #[test]
+    fn test_stream_generation_increments_on_recreation() {
+        let metrics = StreamMetrics::new();
+        let gen_of = |snap: &StreamMetricsSnapshot, name: &str| {
+            snap.generations
+                .iter()
+                .find(|(s, _)| s == name)
+                .map(|(_, g)| *g)
+        };
+
+        metrics.open("alpha");
+        metrics.close("alpha", "up", "ok", 10, 20);
+        metrics.open("beta");
+        metrics.close("beta", "up", "ok", 5, 5);
+
+        let snap1 = metrics.snapshot();
+        let alpha_gen1 = gen_of(&snap1, "alpha").unwrap();
+        let beta_gen1 = gen_of(&snap1, "beta").unwrap();
+        assert!(alpha_gen1 >= 1);
+        assert!(beta_gen1 > alpha_gen1);
+
+        // Retaining "beta" preserves its generation; removing "alpha" drops it.
+        metrics.forget_removed(&["beta"]);
+        let snap2 = metrics.snapshot();
+        assert_eq!(None, gen_of(&snap2, "alpha"));
+        assert_eq!(Some(beta_gen1), gen_of(&snap2, "beta"));
+
+        // Recreating "alpha" allocates a strictly newer generation and resets
+        // its connection/byte totals.
+        metrics.open("alpha");
+        metrics.close("alpha", "up", "ok", 3, 4);
+        let snap3 = metrics.snapshot();
+        let alpha_gen2 = gen_of(&snap3, "alpha").unwrap();
+        assert!(alpha_gen2 > beta_gen1);
+        assert_eq!(
+            Some(1),
+            snap3
+                .connections
+                .iter()
+                .find(|((s, u, r), _)| s == "alpha" && u == "up" && r == "ok")
+                .map(|(_, c)| *c)
+        );
+        assert_eq!(
+            Some(3),
+            snap3
+                .bytes
+                .iter()
+                .find(|((s, d), _)| s == "alpha" && *d == "tx")
+                .map(|(_, b)| *b)
         );
     }
 }
