@@ -14,9 +14,11 @@
 
 use tracing::error;
 
-// Avoid musl's default allocator due to lackluster performance
-// https://nickb.dev/blog/default-musl-allocator-considered-harmful-to-performance
-#[cfg(target_env = "musl")]
+// Use mimalloc on Linux (both musl and glibc) and macOS to reduce lock
+// contention and fragmentation across multi-threaded Tokio/Rayon workers,
+// and to avoid musl's slow default allocator. Windows stays on the system
+// allocator. Kept in `main.rs` so library users and tests stay unaffected.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
