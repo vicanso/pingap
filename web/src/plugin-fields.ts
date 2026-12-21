@@ -2066,7 +2066,7 @@ export const PLUGIN_FIELDS: Partial<
       label: t("imageOptimPngQuality"),
       placeholder: t("imageOptimPngQualityPlaceholder"),
       defaultValue: conf.png_quality as number,
-      span: 3,
+      span: 2,
       category: ExFormItemCategory.NUMBER,
     },
     {
@@ -2074,7 +2074,16 @@ export const PLUGIN_FIELDS: Partial<
       label: t("imageOptimJpegQuality"),
       placeholder: t("imageOptimJpegQualityPlaceholder"),
       defaultValue: conf.jpeg_quality as number,
-      span: 3,
+      span: 2,
+      category: ExFormItemCategory.NUMBER,
+    },
+    {
+      name: "webp_quality",
+      label: t("imageOptimWebpQuality"),
+      placeholder: t("imageOptimWebpQualityPlaceholder"),
+      tips: t("imageOptimWebpQualityTips"),
+      defaultValue: conf.webp_quality as number,
+      span: 2,
       category: ExFormItemCategory.NUMBER,
     },
     {

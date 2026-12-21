@@ -15,7 +15,7 @@
 use crate::quantize::quantize;
 use image::ImageEncoder;
 use image::codecs::avif;
-use image::codecs::webp;
+use image::codecs::webp as image_webp;
 use image::{ImageFormat, ImageReader, Limits, RgbaImage};
 use lodepng::Bitmap;
 use rgb::{ComponentBytes, RGBA8};
@@ -24,6 +24,8 @@ use std::{ffi::OsStr, io::Cursor};
 
 /// The longest side of an image that is converted.
 pub(crate) const MAX_DIMENSION: u32 = 16_384;
+/// Maximum side supported by libwebp.
+const WEBP_MAX_DIMENSION: u32 = 16_383;
 /// The most pixels of an image that is converted: an 8K frame fits, and
 /// decoded it takes 160MB at four bytes a pixel.
 pub(crate) const MAX_PIXELS: u64 = 40_000_000;
@@ -35,12 +37,18 @@ pub enum ImageError {
     #[snafu(display("Image is too large, {width}x{height}"))]
     TooLarge { width: u32, height: u32 },
     #[snafu(display(
+        "Global pixel budget exceeded, pixels:{pixels}, limit:{limit}"
+    ))]
+    PixelBudgetExceeded { pixels: usize, limit: usize },
+    #[snafu(display(
         "Handle image fail, category:{category}, message:{source}"
     ))]
     Image {
         category: String,
         source: image::ImageError,
     },
+    #[snafu(display("Handle webp encode fail, {code:?}"))]
+    Webp { code: ::webp::WebPEncodingError },
     #[snafu(display("Image of {width}x{height} has {pixels} pixels"))]
     Size {
         width: usize,
@@ -95,14 +103,14 @@ impl From<RgbaImage> for ImageInfo {
     }
 }
 
-/// Decodes `data` into pixels.
-///
-/// The size is read from the header and checked before anything is
-/// decoded. A few kilobytes of png can describe an image of gigabytes, and
-/// decoding it took the memory for all of them; a side beyond what jpeg
-/// can hold made the jpeg encoder give up by panicking, which a release
-/// build turns into an abort of the whole process.
-pub(crate) fn load_image(data: &[u8], ext: &str) -> Result<ImageInfo> {
+/// Parsed image header dimensions validated before allocating a pixel buffer.
+pub(crate) struct ImageHeader {
+    format: ImageFormat,
+    pub(crate) pixels: usize,
+}
+
+/// Reads the container header and validates dimensions before decoding pixels.
+pub(crate) fn inspect_image(data: &[u8], ext: &str) -> Result<ImageHeader> {
     let format = image::guess_format(data).or_else(|_| {
         ImageFormat::from_extension(OsStr::new(ext))
             .ok_or(ImageError::NotSupported)
@@ -112,15 +120,26 @@ pub(crate) fn load_image(data: &[u8], ext: &str) -> Result<ImageInfo> {
         .context(ImageSnafu {
             category: "load_image",
         })?;
+    let pixels_u64 = u64::from(width) * u64::from(height);
     if width == 0
         || height == 0
         || width > MAX_DIMENSION
         || height > MAX_DIMENSION
-        || width as u64 * height as u64 > MAX_PIXELS
+        || pixels_u64 > MAX_PIXELS
     {
         return Err(ImageError::TooLarge { width, height });
     }
-    let mut reader = ImageReader::with_format(Cursor::new(data), format);
+    let pixels = usize::try_from(pixels_u64)
+        .map_err(|_| ImageError::TooLarge { width, height })?;
+    Ok(ImageHeader { format, pixels })
+}
+
+/// Decodes `data` into RGBA pixels using a previously validated [`ImageHeader`].
+pub(crate) fn decode_image(
+    data: &[u8],
+    header: &ImageHeader,
+) -> Result<ImageInfo> {
+    let mut reader = ImageReader::with_format(Cursor::new(data), header.format);
     // The decoder's own working memory, on top of the pixels.
     let mut limits = Limits::default();
     limits.max_image_width = Some(MAX_DIMENSION);
@@ -131,6 +150,12 @@ pub(crate) fn load_image(data: &[u8], ext: &str) -> Result<ImageInfo> {
         category: "load_image",
     })?;
     Ok(di.into_rgba8().into())
+}
+
+#[cfg(test)]
+pub(crate) fn load_image(data: &[u8], ext: &str) -> Result<ImageInfo> {
+    let header = inspect_image(data, ext)?;
+    decode_image(data, &header)
 }
 
 /// Encodes the image as a png of a palette, 256 colours at most. The
@@ -202,22 +227,40 @@ pub(crate) fn optimize_avif(
     Ok(w)
 }
 
-pub(crate) fn optimize_webp(info: &ImageInfo, _quality: u8) -> Result<Vec<u8>> {
-    let mut w = Vec::with_capacity(info.buffer.len() / 2);
-
-    let img = webp::WebPEncoder::new_lossless(&mut w);
-
-    img.encode(
-        info.buffer.as_bytes(),
-        info.width as u32,
-        info.height as u32,
-        image::ColorType::Rgba8.into(),
-    )
-    .context(ImageSnafu {
-        category: "webp_encode",
-    })?;
-
-    Ok(w)
+pub(crate) fn optimize_webp(info: &ImageInfo, quality: u8) -> Result<Vec<u8>> {
+    let width =
+        u32::try_from(info.width).map_err(|_| ImageError::TooLarge {
+            width: u32::MAX,
+            height: u32::MAX,
+        })?;
+    let height =
+        u32::try_from(info.height).map_err(|_| ImageError::TooLarge {
+            width: u32::MAX,
+            height: u32::MAX,
+        })?;
+    if quality >= 100 {
+        let mut w = Vec::with_capacity(info.buffer.len() / 2);
+        let img = image_webp::WebPEncoder::new_lossless(&mut w);
+        img.encode(
+            info.buffer.as_bytes(),
+            width,
+            height,
+            image::ColorType::Rgba8.into(),
+        )
+        .context(ImageSnafu {
+            category: "webp_encode",
+        })?;
+        return Ok(w);
+    }
+    if width > WEBP_MAX_DIMENSION || height > WEBP_MAX_DIMENSION {
+        return Err(ImageError::TooLarge { width, height });
+    }
+    let encoder =
+        ::webp::Encoder::from_rgba(info.buffer.as_bytes(), width, height);
+    let encoded = encoder
+        .encode_simple(false, f32::from(quality))
+        .map_err(|code| ImageError::Webp { code })?;
+    Ok(encoded.to_vec())
 }
 
 #[cfg(test)]
@@ -393,6 +436,49 @@ mod tests {
         assert_eq!(
             Some(image::ImageFormat::Avif),
             image::guess_format(&out).ok()
+        );
+    }
+
+    #[test]
+    fn test_webp_lossy_and_lossless() {
+        // Smooth multi-thousand-color image with organic gradients (not a small
+        // modulo palette) so lossy WebP achieves clear size reductions over lossless.
+        let wide = RgbaImage::from_fn(240, 160, |x, y| {
+            let fx = f32::from(x as u16) / 240.0;
+            let fy = f32::from(y as u16) / 160.0;
+            let wave = ((fx * 12.0).sin() * (fy * 10.0).cos() * 24.0) as i32;
+            let r =
+                (i32::from(x as u16) * 255 / 240 + wave).clamp(0, 255) as u8;
+            let g =
+                (i32::from(y as u16) * 255 / 160 - wave).clamp(0, 255) as u8;
+            let b = (((i32::from(x as u16) + i32::from(y as u16)) * 255 / 400)
+                + wave / 2)
+                .clamp(0, 255) as u8;
+            image::Rgba([r, g, b, 255])
+        });
+        let info: ImageInfo = wide.into();
+        let lossless = optimize_webp(&info, 100).unwrap();
+        let lossy_80 = optimize_webp(&info, 80).unwrap();
+        let lossy_30 = optimize_webp(&info, 30).unwrap();
+        for encoded in [&lossless, &lossy_80, &lossy_30] {
+            assert_eq!(
+                Some(image::ImageFormat::WebP),
+                image::guess_format(encoded).ok()
+            );
+            let decoded = load_image(encoded, "webp").unwrap();
+            assert_eq!((240, 160), (decoded.width, decoded.height));
+        }
+        assert!(
+            lossy_80.len() < lossless.len(),
+            "lossy_80={} lossless={}",
+            lossy_80.len(),
+            lossless.len()
+        );
+        assert!(
+            lossy_30.len() < lossy_80.len(),
+            "lossy_30={} lossy_80={}",
+            lossy_30.len(),
+            lossy_80.len()
         );
     }
 }

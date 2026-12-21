@@ -1930,6 +1930,10 @@ export default {
     imageOptimPngQualityPlaceholder: "Input the png quality(e.g. 80)",
     imageOptimJpegQuality: "Jpeg Quality",
     imageOptimJpegQualityPlaceholder: "Input the jpeg quality(e.g. 80)",
+    imageOptimWebpQuality: "WebP Quality",
+    imageOptimWebpQualityPlaceholder: "Input the webp quality(e.g. 80)",
+    imageOptimWebpQualityTips:
+      "1-99 uses lossy WebP encoding (libwebp); 100 uses lossless WebP. Default: 80.",
     imageOptimAvifQuality: "Avif Quality",
     imageOptimAvifQualityPlaceholder: "Input the avif quality(e.g. 75)",
     imageOptimAvifSpeed: "Avif Speed",

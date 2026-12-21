@@ -19,11 +19,12 @@ cargo build --features=imageoptim
 | --- | --- | --- | --- |
 | `category` | string | — | Must be `image_optim`. |
 | `output_types` | string | `""` | Comma-separated target formats in order of preference, e.g. `avif,webp`. Each is one of `avif`, `webp`, `jpeg`, `png`; anything else is a configuration error. |
-| `png_quality` | int | `90` | 1–100: how close to the original the palette of a png has to be, see [PNG](#png). Unset or `0` is the default; any other value outside the range is a configuration error, for this and the three below. (They used to be cast to a byte first, so `300` passed as `44`.) |
+| `png_quality` | int | `90` | 1–100: how close to the original the palette of a png has to be, see [PNG](#png). Unset or `0` is the default; any other value outside the range is a configuration error, for this and the quality/speed keys below. (They used to be cast to a byte first, so `300` passed as `44`.) |
 | `jpeg_quality` | int | `80` | 1–100. |
+| `webp_quality` | int | `80` | 1–100. Values `1–99` encode lossy WebP (`libwebp`); `100` encodes lossless WebP. |
 | `avif_quality` | int | `75` | 1–100. |
 | `avif_speed` | int | `3` | 1–10. Higher is faster and larger. |
-| `max_concurrent` | int | `2 * CPU cores` | Maximum number of concurrent in-flight image optimizations per plugin instance (1–1024). Unset or `0` selects the default (`2 * available_parallelism()`, falling back to `8` if unknown); any other value outside `1..=1024` is a configuration error. When saturated, requests fail open and pass through unmodified (and are not cached). |
+| `max_concurrent` | int | `2 * CPU cores` | Maximum number of concurrent in-flight image optimizations per plugin instance (1–1024). Unset or `0` selects the default (`2 * available_parallelism()`, falling back to `8` if unknown); any other value outside `1..=1024` is a configuration error. When saturated (or when the process-wide 160M-pixel decode/encode budget is saturated), requests fail open and pass through unmodified (and are not cached). |
 
 Only `200` upstream responses of type `image/png` or `image/jpeg` are
 candidates. Everything else passes through untouched, and so does an image
@@ -37,6 +38,7 @@ category = "image_optim"
 output_types = "avif,webp"
 png_quality = 85
 jpeg_quality = 80
+webp_quality = 80
 avif_quality = 70
 avif_speed = 4
 
@@ -86,11 +88,14 @@ The body is collected and converted once it is complete. What goes out is
 always an image:
 
 - The original is sent, as it came, when it cannot be converted: it does not
-  decode, or it is larger than 16384 pixels on a side or 40 million pixels in
-  all. The size is read from the image header before anything is decoded, so a
-  small file describing a huge image costs nothing.
-- An upstream that sends no `Content-Length` is collected up to 20 MB. Beyond
-  that the body is passed on as it arrives.
+  decode, it is larger than 16384 pixels on a side or 40 million pixels in
+  all, or the process-wide 160M-pixel concurrent decode/encode budget is
+  saturated. The size is read from the image header before anything is decoded,
+  so a small file describing a huge image or an over-budget frame costs no
+  pixel allocation.
+- Response buffer pre-allocation from `Content-Length` is capped at 64 KiB
+  before body bytes arrive, while upstreams that send no `Content-Length` are
+  collected up to 20 MB (beyond that the body is passed on as it arrives).
 
 In both cases the `Content-Type` has already been sent and names the target
 format, while the body is the original. Browsers go by the content of an image
@@ -155,7 +160,9 @@ to be.
 - `avif_speed` is the main knob. `1`–`2` produce the smallest files at a cost
   that is only reasonable behind a cache; `4`–`6` is a sane live default.
 - `max_concurrent` bounds how many images (up to 20 MB buffered each) can be
-  optimized concurrently; under burst traffic beyond that limit, extra requests
-  fail open to passthrough without buffering or polluting the cache.
+  optimized concurrently per instance, and a process-wide 160M-pixel budget
+  bounds combined concurrent pixel decoding/encoding across instances; under
+  burst traffic beyond either limit, extra requests fail open to passthrough
+  without buffering or polluting the cache.
 - The `Accept` check is a substring test against `image/<type>`, so
   `output_types = "webp"` matches an `Accept` containing `image/webp`.

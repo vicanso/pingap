@@ -36,6 +36,7 @@ snafu = { workspace = true }
 # `block_in_place`, which only the multi-thread runtime has
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 tracing = { workspace = true }
+webp = { workspace = true }
 
 [dev-dependencies]
 pretty_assertions = { workspace = true }

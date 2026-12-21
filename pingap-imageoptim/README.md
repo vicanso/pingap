@@ -35,6 +35,7 @@ category = "image_optim"
 output_types = "avif,webp"
 png_quality = 85
 jpeg_quality = 80
+webp_quality = 80
 avif_quality = 70
 avif_speed = 4
 ```
@@ -42,8 +43,9 @@ avif_speed = 4
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `output_types` | string | `""` | Comma-separated target formats. Each becomes `image/<format>` and is matched against the client's `Accept`. |
-| `png_quality` | int | `90` | 1–100: how close to the original the palette of a png has to be. Unset or `0` is the default, any other value outside the range is a configuration error (also for the three below). |
+| `png_quality` | int | `90` | 1–100: how close to the original the palette of a png has to be. Unset or `0` is the default, any other value outside the range is a configuration error (also for the quality keys below). |
 | `jpeg_quality` | int | `80` | 1–100. |
+| `webp_quality` | int | `80` | 1–100 (`1–99` uses lossy WebP via `libwebp`; `100` uses lossless WebP). |
 | `avif_quality` | int | `75` | 1–100. |
 | `avif_speed` | int | `3` | 1–10. Higher is faster to encode and produces larger files. |
 
@@ -58,8 +60,7 @@ Full plugin documentation, including the cache interaction, is in
 2. **`upstream_response` step** — if the response is PNG or JPEG and the client
    accepts one of `output_types`, a body modifier is installed and the response
    is re-framed as chunked.
-3. **`upstream_response_body` step** — the body is buffered and re-encoded, and
-   `Content-Type` is updated to the chosen format.
+3. **`upstream_response_body` step** — the body is buffered (pre-sized up to 64 KiB from `Content-Length`, capped at 20 MB total) and re-encoded under a process-wide 160M-pixel concurrent decode/encode budget (`OPTIM_POOL`), and `Content-Type` is updated to the chosen format.
 
 ## Underlying encoders
 
@@ -67,7 +68,8 @@ Full plugin documentation, including the cache interaction, is in
 | --- | --- | --- |
 | PNG | `color_quant` (the palette) + `lodepng` (the file) | MIT, Zlib |
 | JPEG | `mozjpeg` | IJG, Zlib, BSD-3-Clause |
-| WebP / AVIF | `image` (with the `webp` and `avif` features; `ravif` and `rav1e` for AVIF) | MIT or Apache-2.0, BSD-3-Clause, BSD-2-Clause |
+| WebP | `webp` (`libwebp` for lossy `1–99`) + `image` (`webp` feature for decoding / lossless `100`) | MIT or Apache-2.0, BSD-3-Clause |
+| AVIF | `image` (`avif` feature; `ravif` and `rav1e`) | MIT or Apache-2.0, BSD-3-Clause, BSD-2-Clause |
 
 Some of these compile native code, which is why the crate is optional: it makes
 the default build noticeably slower and larger.

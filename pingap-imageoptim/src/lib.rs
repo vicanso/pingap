@@ -13,8 +13,8 @@
 // limitations under the License.
 
 use crate::optimizer::{
-    ImageError, load_image, optimize_avif, optimize_jpeg, optimize_png,
-    optimize_webp,
+    ImageError, decode_image, inspect_image, optimize_avif, optimize_jpeg,
+    optimize_png, optimize_webp,
 };
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
@@ -45,6 +45,14 @@ const PLUGIN_ID: &str = "_image_optimize_";
 /// The largest original that is converted, in bytes. A larger one is
 /// passed on as it is.
 const MAX_IMAGE_SIZE: usize = 20 * 1024 * 1024;
+/// Cap initial response buffer pre-allocation from `Content-Length` so headers
+/// alone cannot reserve up to `MAX_IMAGE_SIZE` before body bytes arrive.
+const INITIAL_BUFFER_CAP: usize = 64 * 1024;
+/// Process-wide ceiling on concurrently decoded/encoding image pixels across
+/// all `ImageOptim` instances and `OPTIM_POOL` workers (~4 concurrent 8K frames).
+const MAX_GLOBAL_INFLIGHT_PIXELS: usize = 160_000_000;
+
+static GLOBAL_INFLIGHT_PIXELS: AtomicUsize = AtomicUsize::new(0);
 
 /// The formats an image can be converted to.
 const OUTPUT_FORMATS: &[&str] = &["avif", "webp", "jpeg", "png"];
@@ -84,8 +92,45 @@ fn has_non_convertible_static_extension(path: &str) -> bool {
 
 fn buffer_for_content_length(content_length: Option<usize>) -> BytesMut {
     match content_length {
-        Some(cl) => BytesMut::with_capacity(cl.min(MAX_IMAGE_SIZE)),
+        Some(cl) => BytesMut::with_capacity(cl.min(INITIAL_BUFFER_CAP)),
         None => BytesMut::new(),
+    }
+}
+
+struct PixelBudgetGuard {
+    counter: &'static AtomicUsize,
+    pixels: usize,
+}
+
+impl PixelBudgetGuard {
+    fn try_acquire(
+        counter: &'static AtomicUsize,
+        pixels: usize,
+        limit: usize,
+    ) -> Option<Self> {
+        if pixels == 0 {
+            return None;
+        }
+        counter
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                // Never starve a single valid image (<= MAX_PIXELS) when idle;
+                // enforce `limit` once at least one image is active.
+                if current == 0 {
+                    Some(pixels)
+                } else {
+                    current.checked_add(pixels).filter(|&next| next <= limit)
+                }
+            })
+            .ok()
+            .map(|_| Self { counter, pixels })
+    }
+}
+
+impl Drop for PixelBudgetGuard {
+    fn drop(&mut self) {
+        if self.pixels > 0 {
+            self.counter.fetch_sub(self.pixels, Ordering::Release);
+        }
     }
 }
 
@@ -145,6 +190,8 @@ struct ImageOptimizer {
     /// Released once optimization completes, falls back to passthrough, or
     /// the request is dropped.
     in_flight: Option<InFlightGuard>,
+    global_pixels: &'static AtomicUsize,
+    max_global_pixels: usize,
 }
 
 /// Runs `f`, a long computation, inside the bounded `OPTIM_POOL` without
@@ -165,7 +212,17 @@ fn run_blocking<T: Send>(f: impl FnOnce() -> T + Send) -> T {
 
 impl ImageOptimizer {
     fn optimize(&self, data: &[u8]) -> Result<Vec<u8>, ImageError> {
-        let info = load_image(data, &self.image_type)?;
+        let header = inspect_image(data, &self.image_type)?;
+        let _pixel_guard = PixelBudgetGuard::try_acquire(
+            self.global_pixels,
+            header.pixels,
+            self.max_global_pixels,
+        )
+        .ok_or(ImageError::PixelBudgetExceeded {
+            pixels: header.pixels,
+            limit: self.max_global_pixels,
+        })?;
+        let info = decode_image(data, &header)?;
         match self.format_type.as_str() {
             "jpeg" => optimize_jpeg(&info, self.jpeg_quality),
             "avif" => optimize_avif(&info, self.avif_quality, self.avif_speed),
@@ -267,8 +324,11 @@ pub struct ImageOptim {
     jpeg_quality: u8,
     avif_quality: u8,
     avif_speed: u8,
+    webp_quality: u8,
     max_concurrent: usize,
     in_flight: Arc<AtomicUsize>,
+    global_pixels: &'static AtomicUsize,
+    max_global_pixels: usize,
 }
 
 /// Every selection of `mimes`, the empty one first, each in sorted order.
@@ -356,6 +416,7 @@ impl TryFrom<&PluginConf> for ImageOptim {
         let jpeg_quality = level("jpeg_quality", 100, 80)?;
         let avif_quality = level("avif_quality", 100, 75)?;
         let avif_speed = level("avif_speed", 10, 3)?;
+        let webp_quality = level("webp_quality", 100, 80)?;
         let max_concurrent = parse_max_concurrent(value)?;
         Ok(Self {
             hash_value,
@@ -371,8 +432,11 @@ impl TryFrom<&PluginConf> for ImageOptim {
             jpeg_quality,
             avif_quality,
             avif_speed,
+            webp_quality,
             max_concurrent,
             in_flight: Arc::new(AtomicUsize::new(0)),
+            global_pixels: &GLOBAL_INFLIGHT_PIXELS,
+            max_global_pixels: MAX_GLOBAL_INFLIGHT_PIXELS,
         })
     }
 }
@@ -489,6 +553,13 @@ impl Plugin for ImageOptim {
             return Ok(ResponsePluginResult::Unchanged);
         };
 
+        if self.global_pixels.load(Ordering::Acquire) >= self.max_global_pixels
+        {
+            if session.cache.enabled() {
+                session.cache.disable(NoCacheReason::Deferred);
+            }
+            return Ok(ResponsePluginResult::Unchanged);
+        }
         let Some(guard) =
             InFlightGuard::try_acquire(&self.in_flight, self.max_concurrent)
         else {
@@ -533,12 +604,13 @@ impl Plugin for ImageOptim {
                 jpeg_quality: self.jpeg_quality,
                 avif_quality: self.avif_quality,
                 avif_speed: self.avif_speed,
-                // only support lossless
-                webp_quality: 100,
+                webp_quality: self.webp_quality,
                 format_type,
                 buffer: buffer_for_content_length(content_length),
                 passthrough: false,
                 in_flight: Some(guard),
+                global_pixels: self.global_pixels,
+                max_global_pixels: self.max_global_pixels,
             }),
         );
         Ok(ResponsePluginResult::Modified)
@@ -644,6 +716,7 @@ png_quality = 90
         assert_eq!(80, optim.jpeg_quality);
         assert_eq!(75, optim.avif_quality);
         assert_eq!(3, optim.avif_speed);
+        assert_eq!(80, optim.webp_quality);
     }
 
     /// The validator of an image this plugin may have encoded anew is a
@@ -688,6 +761,8 @@ png_quality = 90
             "avif_quality = -1",
             "avif_speed = 11",
             "avif_speed = 266",
+            "webp_quality = 101",
+            "webp_quality = -1",
         ] {
             let message =
                 build(conf).err().map(|e| e.to_string()).unwrap_or_default();
@@ -696,21 +771,30 @@ png_quality = 90
         // Unset or 0 is the default, the ends of the range are in it.
         let optim = build("jpeg_quality = 0").unwrap();
         assert_eq!(
-            (90, 80, 75, 3),
+            (90, 80, 75, 3, 80),
             (
                 optim.png_quality,
                 optim.jpeg_quality,
                 optim.avif_quality,
-                optim.avif_speed
+                optim.avif_speed,
+                optim.webp_quality
             )
         );
-        let optim =
-            build("png_quality = 1\njpeg_quality = 100\navif_speed = 10")
-                .unwrap();
+        let optim = build(
+            "png_quality = 1\njpeg_quality = 100\navif_speed = 10\nwebp_quality = 1",
+        )
+        .unwrap();
         assert_eq!(
-            (1, 100, 10),
-            (optim.png_quality, optim.jpeg_quality, optim.avif_speed)
+            (1, 100, 10, 1),
+            (
+                optim.png_quality,
+                optim.jpeg_quality,
+                optim.avif_speed,
+                optim.webp_quality
+            )
         );
+        let optim = build("webp_quality = 100").unwrap();
+        assert_eq!(100, optim.webp_quality);
     }
 
     #[tokio::test]
@@ -1083,6 +1167,8 @@ png_quality = 90
             buffer: BytesMut::new(),
             passthrough: false,
             in_flight: None,
+            global_pixels: Box::leak(Box::new(AtomicUsize::new(0))),
+            max_global_pixels: MAX_GLOBAL_INFLIGHT_PIXELS,
         };
         let png = sample_png();
 
@@ -1196,6 +1282,8 @@ png_quality = 90
                 buffer: BytesMut::new(),
                 passthrough: false,
                 in_flight: None,
+                global_pixels: Box::leak(Box::new(AtomicUsize::new(0))),
+                max_global_pixels: MAX_GLOBAL_INFLIGHT_PIXELS,
             };
             let mut body = Some(Bytes::from(png));
             optimizer.handle(&session, &mut body, true).unwrap();
@@ -1335,11 +1423,15 @@ png_quality = 90
     async fn test_image_optimize_buffer_presized_from_content_length() {
         assert_eq!(0, buffer_for_content_length(None).capacity());
         assert_eq!(
-            2 * 1024 * 1024,
+            16 * 1024,
+            buffer_for_content_length(Some(16 * 1024)).capacity()
+        );
+        assert_eq!(
+            INITIAL_BUFFER_CAP,
             buffer_for_content_length(Some(2 * 1024 * 1024)).capacity()
         );
         assert_eq!(
-            MAX_IMAGE_SIZE,
+            INITIAL_BUFFER_CAP,
             buffer_for_content_length(Some(MAX_IMAGE_SIZE + 128)).capacity()
         );
 
@@ -1579,5 +1671,150 @@ max_concurrent = 2
         assert_eq!(true, deferred >= 1, "deferred={deferred}");
         assert_eq!(storm_size, converted + deferred);
         assert_eq!(0, optim.in_flight.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn test_image_optimize_global_pixel_budget_and_webp_quality() {
+        use pingora::cache::{CachePhase, MemCache};
+        static MEM_CACHE: LazyLock<MemCache> = LazyLock::new(MemCache::new);
+
+        // 1. PixelBudgetGuard allows a solitary image even above limit when idle,
+        //    rejects concurrent additions over limit, and releases on drop.
+        let counter: &'static AtomicUsize =
+            Box::leak(Box::new(AtomicUsize::new(0)));
+        let solitary = PixelBudgetGuard::try_acquire(counter, 120, 100);
+        assert_eq!(true, solitary.is_some());
+        assert_eq!(120, counter.load(Ordering::Acquire));
+        assert_eq!(
+            true,
+            PixelBudgetGuard::try_acquire(counter, 1, 100).is_none()
+        );
+        drop(solitary);
+        assert_eq!(0, counter.load(Ordering::Acquire));
+
+        let g1 = PixelBudgetGuard::try_acquire(counter, 60, 100).unwrap();
+        assert_eq!(60, counter.load(Ordering::Acquire));
+        assert_eq!(
+            true,
+            PixelBudgetGuard::try_acquire(counter, 50, 100).is_none()
+        );
+        let g2 = PixelBudgetGuard::try_acquire(counter, 40, 100).unwrap();
+        assert_eq!(100, counter.load(Ordering::Acquire));
+        drop(g1);
+        assert_eq!(40, counter.load(Ordering::Acquire));
+        drop(g2);
+        assert_eq!(0, counter.load(Ordering::Acquire));
+
+        // 2. When global pixel budget is already saturated, handle_upstream_response
+        //    fails open (`Unchanged` + `NoCacheReason::Deferred`) without altering headers.
+        let mut optim = ImageOptim::try_from(
+            &toml::from_str::<PluginConf>(
+                "category = \"image_optim\"\noutput_types = \"webp\"\nwebp_quality = 70",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let plugin_pixels: &'static AtomicUsize =
+            Box::leak(Box::new(AtomicUsize::new(0)));
+        optim.global_pixels = plugin_pixels;
+        optim.max_global_pixels = 64;
+        assert_eq!(70, optim.webp_quality);
+
+        let held =
+            PixelBudgetGuard::try_acquire(plugin_pixels, 64, 64).unwrap();
+        let mut s_sat = new_session("image/webp").await;
+        s_sat.cache.enable(&*MEM_CACHE, None, None, None, None);
+        let mut ctx_sat = Ctx::default();
+        let mut resp_sat = ResponseHeader::build(200, None).unwrap();
+        resp_sat.insert_header("content-type", "image/png").unwrap();
+        resp_sat.insert_header("content-length", "256").unwrap();
+        assert_eq!(
+            ResponsePluginResult::Unchanged,
+            optim
+                .handle_upstream_response(
+                    &mut s_sat,
+                    &mut ctx_sat,
+                    &mut resp_sat
+                )
+                .unwrap()
+        );
+        assert_eq!(
+            CachePhase::Disabled(NoCacheReason::Deferred),
+            s_sat.cache.phase()
+        );
+        assert_eq!(
+            Some("image/png"),
+            resp_sat
+                .headers
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+        );
+
+        // 3. Even if `handle_upstream_response` passed while under budget (e.g. 40/64),
+        //    an image whose header dimensions (8x6 = 48 pixels -> 40 + 48 > 64) exceed the
+        //    remaining pixel budget rejects decoding cleanly and falls back to `original`.
+        drop(held);
+        let held_partial =
+            PixelBudgetGuard::try_acquire(plugin_pixels, 40, 64).unwrap();
+        let mut s_mid = new_session("image/webp").await;
+        let mut ctx_mid = Ctx::default();
+        let mut resp_mid = ResponseHeader::build(200, None).unwrap();
+        resp_mid.insert_header("content-type", "image/png").unwrap();
+        assert_eq!(
+            ResponsePluginResult::Modified,
+            optim
+                .handle_upstream_response(
+                    &mut s_mid,
+                    &mut ctx_mid,
+                    &mut resp_mid
+                )
+                .unwrap()
+        );
+        let png = Bytes::from(sample_png());
+        let mut body_mid = Some(png.clone());
+        assert_eq!(
+            ResponseBodyPluginResult::FullyReplaced,
+            optim
+                .handle_upstream_response_body(
+                    &mut s_mid,
+                    &mut ctx_mid,
+                    &mut body_mid,
+                    true,
+                )
+                .unwrap()
+        );
+        assert_eq!(Some(png.clone()), body_mid);
+        assert_eq!(40, plugin_pixels.load(Ordering::Acquire));
+
+        // 4. Releasing the global guard lets the next request encode lossy WebP (`webp_quality = 70`).
+        drop(held_partial);
+        assert_eq!(0, plugin_pixels.load(Ordering::Acquire));
+        let mut s_ok = new_session("image/webp").await;
+        let mut ctx_ok = Ctx::default();
+        let mut resp_ok = ResponseHeader::build(200, None).unwrap();
+        resp_ok.insert_header("content-type", "image/png").unwrap();
+        assert_eq!(
+            ResponsePluginResult::Modified,
+            optim
+                .handle_upstream_response(&mut s_ok, &mut ctx_ok, &mut resp_ok)
+                .unwrap()
+        );
+        let mut body_ok = Some(png);
+        assert_eq!(
+            ResponseBodyPluginResult::FullyReplaced,
+            optim
+                .handle_upstream_response_body(
+                    &mut s_ok,
+                    &mut ctx_ok,
+                    &mut body_ok,
+                    true,
+                )
+                .unwrap()
+        );
+        assert_eq!(
+            Some(image::ImageFormat::WebP),
+            image::guess_format(&body_ok.unwrap()).ok()
+        );
+        assert_eq!(0, plugin_pixels.load(Ordering::Acquire));
     }
 }

@@ -1816,6 +1816,10 @@ export default {
     imageOptimPngQualityPlaceholder: "输入png质量(如 90)",
     imageOptimJpegQuality: "Jpeg质量",
     imageOptimJpegQualityPlaceholder: "输入jpeg质量(如 80)",
+    imageOptimWebpQuality: "WebP质量",
+    imageOptimWebpQualityPlaceholder: "输入webp质量(如 80)",
+    imageOptimWebpQualityTips:
+      "1-99 使用有损 WebP 编码（libwebp）；100 使用无损 WebP。默认: 80。",
     imageOptimAvifQuality: "Avif质量",
     imageOptimAvifQualityPlaceholder: "输入avif质量(如 75)",
     imageOptimAvifSpeed: "Avif速度",

@@ -31,6 +31,7 @@ category = "image_optim"
 output_types = "avif,webp"
 png_quality = 85
 jpeg_quality = 80
+webp_quality = 80
 avif_quality = 70
 avif_speed = 4
 ```
@@ -38,8 +39,9 @@ avif_speed = 4
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `output_types` | string | `""` | 逗号分隔的目标格式。每个变为 `image/<format>` 并与客户端 `Accept` 匹配。 |
-| `png_quality` | int | `90` | 1–100：png 的调色板要与原图接近到什么程度。不设置或 `0` 表示默认值，其他越界的值是配置错误（下面三项同样如此）。 |
+| `png_quality` | int | `90` | 1–100：png 的调色板要与原图接近到什么程度。不设置或 `0` 表示默认值，其他越界的值是配置错误（下面各项质量与速度配置同样如此）。 |
 | `jpeg_quality` | int | `80` | 1–100。 |
+| `webp_quality` | int | `80` | 1–100（`1–99` 通过 `libwebp` 进行有损 WebP 编码；`100` 使用无损 WebP 编码）。 |
 | `avif_quality` | int | `75` | 1–100。 |
 | `avif_speed` | int | `3` | 1–10。越高编码越快、文件越大。 |
 
@@ -49,7 +51,7 @@ avif_speed = 4
 
 1. **`request` 步骤** — 检查客户端 `Accept`。客户端接受的每个已配置输出 MIME 类型排序后追加到缓存键，使支持 AVIF 与旧客户端得到不同缓存条目。
 2. **`upstream_response` 步骤** — 若响应为 PNG 或 JPEG 且客户端接受 `output_types` 之一，安装正文修改器并将响应改为 chunked。
-3. **`upstream_response_body` 步骤** — 缓冲并重编码正文，更新 `Content-Type` 为所选格式。
+3. **`upstream_response_body` 步骤** — 按最高 64 KiB 的 `Content-Length` 初始预分配缓冲并累计正文（单图上限 20 MB），在进程级 1.6 亿像素并发解码/编码预算下完成重编码，更新 `Content-Type` 为所选格式。
 
 ## 底层编码器
 
@@ -57,7 +59,8 @@ avif_speed = 4
 | --- | --- | --- |
 | PNG | `color_quant`（调色板）+ `lodepng`（文件） | MIT、Zlib |
 | JPEG | `mozjpeg` | IJG、Zlib、BSD-3-Clause |
-| WebP / AVIF | `image`（带 `webp` 与 `avif` features；AVIF 用 `ravif` 和 `rav1e`） | MIT 或 Apache-2.0、BSD-3-Clause、BSD-2-Clause |
+| WebP | `webp`（`1–99` 有损使用 `libwebp`）+ `image`（`webp` feature 解码与 `100` 无损） | MIT 或 Apache-2.0、BSD-3-Clause |
+| AVIF | `image`（`avif` feature；`ravif` 和 `rav1e`） | MIT 或 Apache-2.0、BSD-3-Clause、BSD-2-Clause |
 
 部分会编译原生代码，因此本 crate 可选：会使默认构建明显更慢、更大。
 
