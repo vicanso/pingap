@@ -75,8 +75,14 @@ pub fn remove_acme_alpn_cert(domain: &str) {
 
 #[cfg(feature = "openssl")]
 fn get_acme_alpn_cert(domain: &str) -> Option<Arc<LoadedCertificate>> {
+    let trimmed = domain.trim();
+    if !trimmed.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        return ACME_ALPN_CERTS
+            .get(trimmed)
+            .map(|entry| Arc::clone(entry.value()));
+    }
     ACME_ALPN_CERTS
-        .get(&domain.trim().to_ascii_lowercase())
+        .get(&trimmed.to_ascii_lowercase())
         .map(|entry| Arc::clone(entry.value()))
 }
 
@@ -102,12 +108,20 @@ fn find_alpn_protocol<'a>(
 }
 
 #[cfg(feature = "openssl")]
-fn normalize_sni_for_policy(sni: Option<&str>) -> Option<String> {
+fn normalize_sni_digest(sni: Option<&str>) -> Option<[u8; 32]> {
     let sni = sni?.trim().trim_end_matches('.');
     if sni.is_empty() {
         return None;
     }
-    Some(sni.to_ascii_lowercase())
+    use sha2::Digest;
+    if !sni.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        return Some(sha2::Sha256::digest(sni.as_bytes()).into());
+    }
+    let mut hasher = sha2::Sha256::new();
+    for byte in sni.as_bytes() {
+        hasher.update([byte.to_ascii_lowercase()]);
+    }
+    Some(hasher.finalize().into())
 }
 
 #[cfg(feature = "openssl")]
@@ -119,7 +133,7 @@ fn mark_acme_alpn_session(ssl: &mut SslRef) {
         AppliedPolicy {
             policy_id: 0,
             is_require: false,
-            evaluated_sni: None,
+            evaluated_sni_digest: None,
             acme_alpn: true,
         },
     );
@@ -725,11 +739,11 @@ fn convert_tls_version(version: Option<&str>) -> Result<Option<SslVersion>> {
 }
 
 #[cfg(feature = "openssl")]
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 struct AppliedPolicy {
     policy_id: u128,
     is_require: bool,
-    evaluated_sni: Option<String>,
+    evaluated_sni_digest: Option<[u8; 32]>,
     acme_alpn: bool,
 }
 
@@ -752,7 +766,7 @@ static APPLIED_POLICY: std::sync::LazyLock<Option<AppliedPolicyData>> =
         let index = Ssl::new_ex_index::<AppliedPolicy>().ok()?;
         Some(AppliedPolicyData {
             set: Box::new(move |ssl, applied| ssl.set_ex_data(index, applied)),
-            get: Box::new(move |ssl| ssl.ex_data(index).cloned()),
+            get: Box::new(move |ssl| ssl.ex_data(index).copied()),
         })
     });
 
@@ -828,8 +842,10 @@ struct PolicyContextCache {
     provider: Arc<dyn CertificateProvider>,
     listener_auth: ListenerClientAuth,
     self_weak: std::sync::Weak<Self>,
-    contexts: parking_lot::Mutex<AHashMap<u128, SslContext>>,
-    acme_context: parking_lot::Mutex<Option<SslContext>>,
+    contexts: arc_swap::ArcSwap<AHashMap<u128, SslContext>>,
+    disabled_context: std::sync::OnceLock<SslContext>,
+    acme_context: std::sync::OnceLock<SslContext>,
+    build_lock: parking_lot::Mutex<()>,
 }
 
 #[cfg(feature = "openssl")]
@@ -864,8 +880,10 @@ impl PolicyContextCache {
             provider,
             listener_auth,
             self_weak: self_weak.clone(),
-            contexts: parking_lot::Mutex::new(AHashMap::new()),
-            acme_context: parking_lot::Mutex::new(None),
+            contexts: arc_swap::ArcSwap::from_pointee(AHashMap::new()),
+            disabled_context: std::sync::OnceLock::new(),
+            acme_context: std::sync::OnceLock::new(),
+            build_lock: parking_lot::Mutex::new(()),
         })
     }
 
@@ -901,38 +919,71 @@ impl PolicyContextCache {
         Ok(acceptor.build().into_context())
     }
 
+    fn get_or_try_build_singleton(
+        &self,
+        slot: &std::sync::OnceLock<SslContext>,
+        sid_ctx: &[u8],
+        acme: bool,
+    ) -> Result<SslContext> {
+        if let Some(existing) = slot.get() {
+            return Ok(existing.clone());
+        }
+        let _guard = self.build_lock.lock();
+        if let Some(existing) = slot.get() {
+            return Ok(existing.clone());
+        }
+        let ctx = self.build_context_with(sid_ctx, acme)?;
+        let _ = slot.set(ctx.clone());
+        Ok(ctx)
+    }
+
+    fn get_or_try_build_verify(
+        &self,
+        key: u128,
+        sid_ctx: &[u8],
+    ) -> Result<SslContext> {
+        if let Some(existing) = self.contexts.load().get(&key) {
+            return Ok(existing.clone());
+        }
+        let _guard = self.build_lock.lock();
+        let current = self.contexts.load();
+        if let Some(existing) = current.get(&key) {
+            return Ok(existing.clone());
+        }
+        let ctx = self.build_context_with(sid_ctx, false)?;
+        let mut next = if current.len() >= MAX_POLICY_CONTEXTS {
+            AHashMap::new()
+        } else {
+            (**current).clone()
+        };
+        next.insert(key, ctx.clone());
+        self.contexts.store(Arc::new(next));
+        Ok(ctx)
+    }
+
     fn get_or_try_build(
         &self,
         policy: &ClientAuthPolicy,
     ) -> Result<SslContext> {
-        let key = policy.policy_id();
-        if let Some(existing) = self.contexts.lock().get(&key) {
-            return Ok(existing.clone());
+        match policy {
+            ClientAuthPolicy::Disabled => self.get_or_try_build_singleton(
+                &self.disabled_context,
+                b"pingap:none",
+                false,
+            ),
+            ClientAuthPolicy::Verify(auth) => self.get_or_try_build_verify(
+                auth.policy_id,
+                &auth.session_id_context,
+            ),
         }
-        let sid_ctx: &[u8] = match policy {
-            ClientAuthPolicy::Disabled => b"pingap:none",
-            ClientAuthPolicy::Verify(auth) => &auth.session_id_context,
-        };
-        let ctx = self.build_context_with(sid_ctx, false)?;
-        let mut cache = self.contexts.lock();
-        if cache.len() >= MAX_POLICY_CONTEXTS && !cache.contains_key(&key) {
-            cache.clear();
-        }
-        cache.insert(key, ctx.clone());
-        Ok(ctx)
     }
 
     fn get_or_try_build_acme(&self) -> Result<SslContext> {
-        if let Some(existing) = self.acme_context.lock().as_ref() {
-            return Ok(existing.clone());
-        }
-        let ctx = self.build_context_with(b"pingap:acme", true)?;
-        let mut slot = self.acme_context.lock();
-        if let Some(existing) = slot.as_ref() {
-            return Ok(existing.clone());
-        }
-        *slot = Some(ctx.clone());
-        Ok(ctx)
+        self.get_or_try_build_singleton(
+            &self.acme_context,
+            b"pingap:acme",
+            true,
+        )
     }
 }
 
@@ -940,7 +991,7 @@ impl PolicyContextCache {
 fn apply_ssl_verify_policy(
     ssl: &mut SslRef,
     policy: &ClientAuthPolicy,
-    evaluated_sni: Option<String>,
+    evaluated_sni_digest: Option<[u8; 32]>,
 ) -> std::result::Result<(), pingora::tls::error::ErrorStack> {
     match policy {
         ClientAuthPolicy::Disabled => {
@@ -950,7 +1001,7 @@ fn apply_ssl_verify_policy(
                 AppliedPolicy {
                     policy_id: 0,
                     is_require: false,
-                    evaluated_sni,
+                    evaluated_sni_digest: None,
                     acme_alpn: false,
                 },
             );
@@ -966,7 +1017,7 @@ fn apply_ssl_verify_policy(
                 AppliedPolicy {
                     policy_id: auth.policy_id,
                     is_require: auth.mode == ClientAuthMode::Require,
-                    evaluated_sni,
+                    evaluated_sni_digest,
                     acme_alpn: false,
                 },
             );
@@ -1039,45 +1090,66 @@ fn client_hello_is_acme_alpn_only(ssl: &SslRef) -> bool {
 }
 
 #[cfg(feature = "openssl")]
-fn apply_sni_client_auth(
+fn can_skip_client_auth_switch(ssl: &SslRef) -> bool {
+    APPLIED_POLICY.is_some() && get_applied_policy(ssl).is_none()
+}
+
+#[cfg(feature = "openssl")]
+fn finish_client_hello_cert(
     provider: &dyn CertificateProvider,
-    listener_auth: &ListenerClientAuth,
+    ssl: &mut SslRef,
+    had_cert: bool,
+) {
+    if had_cert {
+        apply_selected_certificates(provider, ssl);
+    } else {
+        // `SSL_set_SSL_CTX` resets `ssl->cert`, clearing Pingora's
+        // `raw_cert_block` suspension hook installed by `start_accept`.
+        pingora::tls::ext::suspend_when_need_ssl_cert(ssl);
+    }
+}
+
+#[cfg(feature = "openssl")]
+fn apply_acme_alpn_context(
+    provider: &dyn CertificateProvider,
     cache: &PolicyContextCache,
     ssl: &mut SslRef,
 ) -> bool {
-    let sni = client_hello_sni(ssl).map(str::to_string);
-    let is_acme_challenge = client_hello_is_acme_alpn_only(ssl)
-        && sni.as_deref().and_then(get_acme_alpn_cert).is_some();
-    if is_acme_challenge {
-        let acme_ctx = match cache.get_or_try_build_acme() {
-            Ok(ctx) => ctx,
-            Err(err) => {
-                error!(target: LOG_TARGET, error = %err, "build ACME context fail");
-                return false;
-            },
-        };
-        let had_cert = ssl.certificate().is_some();
-        if let Err(err) = ssl.set_ssl_context(&acme_ctx) {
-            error!(target: LOG_TARGET, error = %err, "switch ACME SSL context fail");
+    let acme_ctx = match cache.get_or_try_build_acme() {
+        Ok(ctx) => ctx,
+        Err(err) => {
+            error!(target: LOG_TARGET, error = %err, "build ACME context fail");
             return false;
-        }
-        mark_acme_alpn_session(ssl);
-        if had_cert {
-            apply_selected_certificates(provider, ssl);
-        } else {
-            pingora::tls::ext::suspend_when_need_ssl_cert(ssl);
-        }
+        },
+    };
+    let had_cert = ssl.certificate().is_some();
+    if let Err(err) = ssl.set_ssl_context(&acme_ctx) {
+        error!(target: LOG_TARGET, error = %err, "switch ACME SSL context fail");
+        return false;
+    }
+    mark_acme_alpn_session(ssl);
+    finish_client_hello_cert(provider, ssl, had_cert);
+    true
+}
+
+#[cfg(feature = "openssl")]
+fn apply_resolved_client_auth(
+    provider: &dyn CertificateProvider,
+    listener_policy: &ClientAuthPolicy,
+    cache: &PolicyContextCache,
+    ssl: &mut SslRef,
+) -> bool {
+    let sni = client_hello_sni(ssl);
+    let policy =
+        crate::resolve_host_client_auth(provider, listener_policy, sni);
+    if matches!(policy, ClientAuthPolicy::Disabled)
+        && can_skip_client_auth_switch(ssl)
+    {
         return true;
     }
-    let evaluated_sni = normalize_sni_for_policy(sni.as_deref());
-    let policy = {
-        let listener_policy = listener_auth.load();
-        crate::resolve_host_client_auth(
-            provider,
-            &listener_policy,
-            sni.as_deref(),
-        )
-    };
+    let evaluated_sni_digest = matches!(policy, ClientAuthPolicy::Verify(_))
+        .then(|| normalize_sni_digest(sni))
+        .flatten();
     let policy_ctx = match cache.get_or_try_build(&policy) {
         Ok(ctx) => ctx,
         Err(err) => {
@@ -1090,18 +1162,36 @@ fn apply_sni_client_auth(
         error!(target: LOG_TARGET, error = %err, "switch SNI SSL context fail");
         return false;
     }
-    if let Err(err) = apply_ssl_verify_policy(ssl, &policy, evaluated_sni) {
+    if let Err(err) =
+        apply_ssl_verify_policy(ssl, &policy, evaluated_sni_digest)
+    {
         error!(target: LOG_TARGET, error = %err, "apply SNI client auth policy fail");
         return false;
     }
-    if had_cert {
-        apply_selected_certificates(provider, ssl);
-    } else {
-        // `SSL_set_SSL_CTX` resets `ssl->cert`, clearing Pingora's
-        // `raw_cert_block` suspension hook installed by `start_accept`.
-        pingora::tls::ext::suspend_when_need_ssl_cert(ssl);
-    }
+    finish_client_hello_cert(provider, ssl, had_cert);
     true
+}
+
+#[cfg(feature = "openssl")]
+fn apply_sni_client_auth(
+    provider: &dyn CertificateProvider,
+    listener_auth: &ListenerClientAuth,
+    cache: &PolicyContextCache,
+    ssl: &mut SslRef,
+) -> bool {
+    if client_hello_is_acme_alpn_only(ssl)
+        && client_hello_sni(ssl).and_then(get_acme_alpn_cert).is_some()
+    {
+        return apply_acme_alpn_context(provider, cache, ssl);
+    }
+    let listener_policy = listener_auth.load();
+    if matches!(&**listener_policy, ClientAuthPolicy::Disabled)
+        && !provider.has_client_auth_overrides()
+        && can_skip_client_auth_switch(ssl)
+    {
+        return true;
+    }
+    apply_resolved_client_auth(provider, &listener_policy, cache, ssl)
 }
 
 fn select_provider_certificates(
@@ -1259,8 +1349,9 @@ impl GlobalCertificate {
             max_version,
         };
         apply_base_tls_settings(&mut tls_settings, &base)?;
+        tls_settings.set_verify(SslVerifyMode::NONE);
         tls_settings
-            .set_session_id_context(b"pingap:init")
+            .set_session_id_context(b"pingap:none")
             .map_err(|e| client_ca_error(name, e))?;
 
         let cache = PolicyContextCache::new_arc(
@@ -1380,12 +1471,13 @@ impl pingora::listeners::TlsAccept for GlobalCertificate {
         });
         let applied = get_applied_policy(ssl);
         let acme_alpn = applied.as_ref().is_some_and(|a| a.acme_alpn);
-        let actual_sni = normalize_sni_for_policy(server_name);
         let effective_policy_id = if acme_alpn {
             0
         } else if let Some(applied) = applied {
-            if applied.evaluated_sni != actual_sni
+            if applied.policy_id == 0
                 || (applied.is_require && client_cert.is_none())
+                || applied.evaluated_sni_digest
+                    != normalize_sni_digest(server_name)
             {
                 0
             } else {
@@ -4571,5 +4663,624 @@ aqcrKJfS+xaKWxXPiNlpBMG5
             assert_eq!(true, ok);
             assert_eq!(p_admin, info.unwrap().client_auth_policy_id);
         });
+    }
+
+    #[cfg(feature = "openssl")]
+    #[test]
+    fn test_openssl_non_mtls_fast_path_resumption_acme_hrr_and_hot_reload() {
+        use crate::{ClientAuthPolicy, ListenerClientAuth};
+        use arc_swap::ArcSwap;
+        use pingora::protocols::l4::stream::Stream as L4Stream;
+        use pingora::protocols::tls::server::handshake_with_callback;
+        use pingora::tls::pkey::PKey;
+        use pingora::tls::ssl::{
+            SslAcceptor, SslConnector, SslMethod, SslSession,
+            SslSessionCacheMode, SslVerifyMode, SslVersion,
+        };
+        use pingora::tls::x509::X509;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::AsyncWriteExt;
+
+        struct FastStore {
+            certs: ArcSwap<DynamicCertificates>,
+            flip_to_require_on_first_override_check:
+                Option<(ListenerClientAuth, ClientAuthPolicy, AtomicBool)>,
+        }
+
+        impl CertificateProvider for FastStore {
+            fn get(&self, sni: &str) -> Option<Arc<TlsCertificate>> {
+                self.get_pair(sni).first().cloned()
+            }
+            fn get_pair(&self, sni: &str) -> crate::CertificatePair {
+                crate::lookup_certificates(&self.certs.load(), sni)
+            }
+            fn list(&self) -> Arc<DynamicCertificates> {
+                self.certs.load_full()
+            }
+            fn store(&self, data: DynamicCertificates) {
+                self.certs.store(Arc::new(data));
+            }
+            fn has_client_auth_overrides(&self) -> bool {
+                if let Some((auth, target, flipped)) =
+                    &self.flip_to_require_on_first_override_check
+                    && !flipped.swap(true, Ordering::AcqRel)
+                {
+                    auth.store(target.clone());
+                }
+                false
+            }
+        }
+
+        struct AcmeGuard(&'static str);
+        impl Drop for AcmeGuard {
+            fn drop(&mut self) {
+                remove_acme_alpn_cert(self.0);
+            }
+        }
+
+        const FAST_DOMAIN: &str = "fast-path.example.test";
+        let _acme_guard = AcmeGuard(FAST_DOMAIN);
+
+        let (fast_pem, fast_key, fast_der) =
+            generate_self_signed_leaf(FAST_DOMAIN, 301);
+        let (def_pem, def_key, def_der) =
+            generate_self_signed_leaf("default-fast.test", 302);
+        let (acme_pem, acme_key, acme_der) =
+            generate_self_signed_leaf(FAST_DOMAIN, 303);
+
+        let configs = HashMap::from([
+            (
+                "fast".to_string(),
+                CertificateConf {
+                    domains: Some(FAST_DOMAIN.to_string()),
+                    tls_cert: Some(fast_pem),
+                    tls_key: Some(fast_key),
+                    ..Default::default()
+                },
+            ),
+            (
+                "default".to_string(),
+                CertificateConf {
+                    is_default: Some(true),
+                    tls_cert: Some(def_pem),
+                    tls_key: Some(def_key),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let (certs, errors) = parse_certificates(&configs);
+        assert_eq!(true, errors.is_empty(), "{errors:?}");
+        let provider = Arc::new(FastStore {
+            certs: ArcSwap::from_pointee(certs),
+            flip_to_require_on_first_override_check: None,
+        });
+        assert_eq!(false, provider.has_client_auth_overrides());
+
+        let (ca_pem, ca_key) = build_test_ca("fast-ca.test");
+        let issuer = rcgen::Issuer::from_ca_cert_pem(&ca_pem, &ca_key).unwrap();
+        let (client_pem, client_key) =
+            sign_test_client(&issuer, "fast-client", 5001);
+
+        let listener_auth = ListenerClientAuth::disabled();
+        let certificates = GlobalCertificate::new(provider.clone())
+            .with_listener_auth(listener_auth.clone());
+        let mut tls_settings = certificates
+            .new_tls_settings(&TlsSettingParams {
+                server_name: "web".to_string(),
+                enabled_h2: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let acceptor = std::mem::replace(
+            &mut *tls_settings,
+            SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap(),
+        )
+        .build();
+
+        let make_connector =
+            |ver: SslVersion,
+             client_auth: Option<(&str, &str)>,
+             groups: Option<&str>| {
+                let mut builder =
+                    SslConnector::builder(SslMethod::tls()).unwrap();
+                builder.set_verify(SslVerifyMode::NONE);
+                builder.set_min_proto_version(Some(ver)).unwrap();
+                builder.set_max_proto_version(Some(ver)).unwrap();
+                if let Some(groups) = groups {
+                    builder.set_groups_list(groups).unwrap();
+                }
+                if let Some((cert_pem, key_pem)) = client_auth {
+                    let cert = X509::from_pem(cert_pem.as_bytes()).unwrap();
+                    let key =
+                        PKey::private_key_from_pem(key_pem.as_bytes()).unwrap();
+                    builder.set_certificate(&cert).unwrap();
+                    builder.set_private_key(&key).unwrap();
+                }
+                let captured = Arc::new(parking_lot::Mutex::new(None));
+                builder.set_session_cache_mode(SslSessionCacheMode::CLIENT);
+                let slot = Arc::clone(&captured);
+                builder.set_new_session_callback(move |_, sess| {
+                    *slot.lock() = Some(sess);
+                });
+                (builder.build(), captured)
+            };
+
+        let tls13_no_cert = make_connector(SslVersion::TLS1_3, None, None);
+        let tls13_valid_cert = make_connector(
+            SslVersion::TLS1_3,
+            Some((&client_pem, &client_key)),
+            None,
+        );
+        let tls12_no_cert = make_connector(SslVersion::TLS1_2, None, None);
+        let tls13_hrr_client =
+            make_connector(SslVersion::TLS1_3, None, Some("X25519:P-256"));
+
+        struct HandshakeOutcome {
+            ok: bool,
+            info: Option<TlsHandshakeInfo>,
+            session: Option<SslSession>,
+            reused: bool,
+            peer_cert_der: Vec<u8>,
+            alpn: Option<Vec<u8>>,
+            applied_present: bool,
+        }
+
+        let run_handshake = async |acceptor: &SslAcceptor,
+                                   certs_cb: &GlobalCertificate,
+                                   sni: &str,
+                                   alpn: &'static [u8],
+                                   client_pair: &(
+            SslConnector,
+            Arc<parking_lot::Mutex<Option<SslSession>>>,
+        ),
+                                   resume_from: Option<SslSession>|
+               -> HandshakeOutcome {
+            use std::io::Read;
+
+            let listener =
+                tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let acceptor_srv = acceptor.clone();
+            let certs_cb = certs_cb.clone();
+            let server = tokio::spawn(async move {
+                let (tcp_stream, _) = listener.accept().await.unwrap();
+                match handshake_with_callback(
+                    &acceptor_srv,
+                    L4Stream::from(tcp_stream),
+                    &certs_cb,
+                )
+                .await
+                {
+                    Ok(mut tls) => {
+                        let srv_reused = tls.ssl().session_reused();
+                        let applied_present =
+                            get_applied_policy(tls.ssl()).is_some();
+                        let info = tls.ssl_digest().and_then(|d| {
+                            d.extension.get::<TlsHandshakeInfo>().cloned()
+                        });
+                        let _ = tls.write_all(b"ok").await;
+                        let _ = tls.flush().await;
+                        let _ = tls.shutdown().await;
+                        tokio::time::sleep(std::time::Duration::from_millis(
+                            10,
+                        ))
+                        .await;
+                        (true, info, srv_reused, applied_present)
+                    },
+                    Err(_) => (false, None, false, false),
+                }
+            });
+
+            let connector = client_pair.0.clone();
+            let slot = Arc::clone(&client_pair.1);
+            *slot.lock() = None;
+            let sni = sni.to_string();
+            let client_task = tokio::task::spawn_blocking(move || {
+                let config = connector.configure().unwrap();
+                let mut ssl = config.into_ssl(&sni).unwrap();
+                ssl.set_alpn_protos(alpn).unwrap();
+                if let Some(sess) = resume_from {
+                    // SAFETY: `sess` was produced by the same client SslConnector format.
+                    unsafe {
+                        ssl.set_session(&sess).unwrap();
+                    }
+                }
+                let tcp = std::net::TcpStream::connect(addr).unwrap();
+                let (ok, reused, der, selected_alpn) = match ssl.connect(tcp) {
+                    Ok(mut tls) => {
+                        let reused = tls.ssl().session_reused();
+                        let der = tls
+                            .ssl()
+                            .peer_certificate()
+                            .and_then(|c| c.to_der().ok())
+                            .unwrap_or_default();
+                        let selected = tls
+                            .ssl()
+                            .selected_alpn_protocol()
+                            .map(<[u8]>::to_vec);
+                        let mut buf = [0u8; 2];
+                        let ok =
+                            tls.read_exact(&mut buf).is_ok() && &buf == b"ok";
+                        let _ = tls.shutdown();
+                        (ok, reused, der, selected)
+                    },
+                    Err(_) => (false, false, Vec::new(), None),
+                };
+                (ok, slot.lock().take(), reused, der, selected_alpn)
+            });
+
+            let (srv_ok, info, srv_reused, applied_present) =
+                server.await.unwrap();
+            let (cli_ok, session, cli_reused, peer_cert_der, alpn) =
+                client_task.await.unwrap();
+            HandshakeOutcome {
+                ok: srv_ok && cli_ok,
+                info,
+                session,
+                reused: srv_reused && cli_reused,
+                peer_cert_der,
+                alpn,
+                applied_present,
+            }
+        };
+
+        let req_policy =
+            ClientAuthPolicy::from_listener("web", Some(&ca_pem), false, None)
+                .unwrap();
+        let req_id = req_policy.policy_id();
+        let opt_policy =
+            ClientAuthPolicy::from_listener("web", Some(&ca_pem), true, None)
+                .unwrap();
+        let opt_id = opt_policy.policy_id();
+        assert_ne!(0, req_id);
+        assert_ne!(0, opt_id);
+
+        tokio_test::block_on(async {
+            // 1. TLS 1.3 fast path: skips set_applied_policy/set_ssl_context,
+            //    selects SNI/default cert, negotiates h2, and resumes tickets.
+            let out = run_handshake(
+                &acceptor,
+                &certificates,
+                FAST_DOMAIN,
+                b"\x02h2\x08http/1.1",
+                &tls13_no_cert,
+                None,
+            )
+            .await;
+            assert_eq!(true, out.ok);
+            assert_eq!(false, out.applied_present);
+            assert_eq!(fast_der, out.peer_cert_der);
+            assert_eq!(Some(b"h2".to_vec()), out.alpn);
+            let info = out.info.unwrap();
+            assert_eq!(Some(FAST_DOMAIN), info.server_name.as_deref());
+            assert_eq!(0, info.client_auth_policy_id);
+            assert_eq!(false, info.acme_alpn);
+            let tls13_ticket = out.session.expect("fast path TLS 1.3 ticket");
+
+            let resumed = run_handshake(
+                &acceptor,
+                &certificates,
+                FAST_DOMAIN,
+                b"\x02h2\x08http/1.1",
+                &tls13_no_cert,
+                Some(tls13_ticket.clone()),
+            )
+            .await;
+            assert_eq!(
+                (true, true, false),
+                (resumed.ok, resumed.reused, resumed.applied_present)
+            );
+            assert_eq!(0, resumed.info.unwrap().client_auth_policy_id);
+
+            let alt = run_handshake(
+                &acceptor,
+                &certificates,
+                "alt.example.test",
+                b"\x02h2\x08http/1.1",
+                &tls13_no_cert,
+                None,
+            )
+            .await;
+            assert_eq!(true, alt.ok);
+            assert_eq!(def_der, alt.peer_cert_der);
+            assert_eq!(false, alt.applied_present);
+
+            // 2. TLS 1.2 fast path + resumption.
+            let tls12_first = run_handshake(
+                &acceptor,
+                &certificates,
+                FAST_DOMAIN,
+                b"\x08http/1.1",
+                &tls12_no_cert,
+                None,
+            )
+            .await;
+            assert_eq!(true, tls12_first.ok);
+            assert_eq!(false, tls12_first.applied_present);
+            assert_eq!(fast_der, tls12_first.peer_cert_der);
+            assert_eq!(0, tls12_first.info.unwrap().client_auth_policy_id);
+            let tls12_sess =
+                tls12_first.session.expect("fast path TLS 1.2 session");
+            let tls12_resumed = run_handshake(
+                &acceptor,
+                &certificates,
+                FAST_DOMAIN,
+                b"\x08http/1.1",
+                &tls12_no_cert,
+                Some(tls12_sess),
+            )
+            .await;
+            assert_eq!(
+                (true, true, false),
+                (
+                    tls12_resumed.ok,
+                    tls12_resumed.reused,
+                    tls12_resumed.applied_present,
+                )
+            );
+            assert_eq!(
+                0,
+                tls12_resumed.info.map_or(0, |i| i.client_auth_policy_id)
+            );
+
+            // 3. `acme-tls/1` works on a non-mTLS listener without breaking normal ALPN.
+            set_acme_alpn_cert(
+                FAST_DOMAIN,
+                acme_pem.as_bytes(),
+                acme_key.as_bytes(),
+            )
+            .unwrap();
+            let acme_out = run_handshake(
+                &acceptor,
+                &certificates,
+                FAST_DOMAIN,
+                b"\x0aacme-tls/1",
+                &tls13_no_cert,
+                None,
+            )
+            .await;
+            remove_acme_alpn_cert(FAST_DOMAIN);
+            assert_eq!(true, acme_out.ok);
+            assert_eq!(true, acme_out.applied_present);
+            assert_eq!(acme_der, acme_out.peer_cert_der);
+            assert_eq!(Some(ACME_TLS_ALPN_PROTOCOL.to_vec()), acme_out.alpn);
+            let acme_info = acme_out.info.unwrap();
+            assert_eq!(true, acme_info.acme_alpn);
+            assert_eq!(0, acme_info.client_auth_policy_id);
+
+            // 4. TLS 1.3 HelloRetryRequest (client offers X25519 key_share, server
+            //    only enables P-256) keeps fast-path and certificate selection intact.
+            let mut hrr_settings = certificates
+                .new_tls_settings(&TlsSettingParams {
+                    server_name: "web-hrr".to_string(),
+                    enabled_h2: true,
+                    ..Default::default()
+                })
+                .unwrap();
+            hrr_settings.set_groups_list("P-256").unwrap();
+            let hrr_acceptor = std::mem::replace(
+                &mut *hrr_settings,
+                SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap(),
+            )
+            .build();
+            let hrr_ok = run_handshake(
+                &hrr_acceptor,
+                &certificates,
+                FAST_DOMAIN,
+                b"\x02h2\x08http/1.1",
+                &tls13_hrr_client,
+                None,
+            )
+            .await;
+            assert_eq!(true, hrr_ok.ok);
+            assert_eq!(false, hrr_ok.applied_present);
+            assert_eq!(fast_der, hrr_ok.peer_cert_der);
+            assert_eq!(0, hrr_ok.info.unwrap().client_auth_policy_id);
+
+            // HRR when listener_auth reloads from Disabled -> Require after ClientHello #1
+            // must enforce Require on ClientHello #2 rather than staying bypassed.
+            let hrr_auth = ListenerClientAuth::disabled();
+            let flip_provider = Arc::new(FastStore {
+                certs: ArcSwap::from_pointee(parse_certificates(&configs).0),
+                flip_to_require_on_first_override_check: Some((
+                    hrr_auth.clone(),
+                    req_policy.clone(),
+                    AtomicBool::new(false),
+                )),
+            });
+            let flip_certs = GlobalCertificate::new(flip_provider)
+                .with_listener_auth(hrr_auth.clone());
+            let mut flip_settings = flip_certs
+                .new_tls_settings(&TlsSettingParams {
+                    server_name: "web-hrr-flip".to_string(),
+                    enabled_h2: true,
+                    ..Default::default()
+                })
+                .unwrap();
+            flip_settings.set_groups_list("P-256").unwrap();
+            let flip_acceptor = std::mem::replace(
+                &mut *flip_settings,
+                SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap(),
+            )
+            .build();
+            let hrr_flipped = run_handshake(
+                &flip_acceptor,
+                &flip_certs,
+                FAST_DOMAIN,
+                b"\x02h2\x08http/1.1",
+                &tls13_hrr_client,
+                None,
+            )
+            .await;
+            assert_eq!(false, hrr_flipped.ok);
+            assert_eq!(req_id, hrr_auth.load().policy_id());
+
+            // 5. Hot reload Disabled -> Require -> Optional -> Disabled on the live Acceptor:
+            //    old Disabled tickets cannot resume under Require, and Reload back to Disabled
+            //    restores the fast path.
+            listener_auth.store(req_policy);
+            let rejected = run_handshake(
+                &acceptor,
+                &certificates,
+                FAST_DOMAIN,
+                b"\x02h2\x08http/1.1",
+                &tls13_no_cert,
+                Some(tls13_ticket),
+            )
+            .await;
+            assert_eq!(false, rejected.ok);
+
+            let mtls_ok = run_handshake(
+                &acceptor,
+                &certificates,
+                FAST_DOMAIN,
+                b"\x02h2\x08http/1.1",
+                &tls13_valid_cert,
+                None,
+            )
+            .await;
+            assert_eq!(true, mtls_ok.ok);
+            assert_eq!(true, mtls_ok.applied_present);
+            let mtls_info = mtls_ok.info.unwrap();
+            assert_eq!(req_id, mtls_info.client_auth_policy_id);
+            assert_eq!(true, mtls_info.client_cert.is_some());
+            let mtls_ticket = mtls_ok.session.expect("mTLS TLS 1.3 ticket");
+
+            listener_auth.store(opt_policy);
+            let opt_out = run_handshake(
+                &acceptor,
+                &certificates,
+                FAST_DOMAIN,
+                b"\x02h2\x08http/1.1",
+                &tls13_no_cert,
+                None,
+            )
+            .await;
+            assert_eq!(true, opt_out.ok);
+            assert_eq!(true, opt_out.applied_present);
+            assert_eq!(opt_id, opt_out.info.unwrap().client_auth_policy_id);
+
+            listener_auth.store(ClientAuthPolicy::Disabled);
+            let back_fast = run_handshake(
+                &acceptor,
+                &certificates,
+                FAST_DOMAIN,
+                b"\x02h2\x08http/1.1",
+                &tls13_no_cert,
+                Some(mtls_ticket),
+            )
+            .await;
+            assert_eq!(
+                (true, false, false),
+                (back_fast.ok, back_fast.reused, back_fast.applied_present)
+            );
+            assert_eq!(0, back_fast.info.unwrap().client_auth_policy_id);
+        });
+    }
+
+    #[cfg(feature = "openssl")]
+    #[test]
+    fn test_policy_context_cache_lock_free_concurrent_hits_and_eviction() {
+        use crate::{ClientAuthPolicy, ListenerClientAuth};
+        use std::collections::HashSet;
+
+        let base = BaseTlsConfig {
+            server_name: "cache-test".to_string(),
+            enabled_h2: true,
+            cipher_list: None,
+            cipher_suites: None,
+            min_version: None,
+            max_version: None,
+        };
+        let cache = PolicyContextCache::new_arc(
+            base,
+            Arc::new(NoCertificates),
+            ListenerClientAuth::disabled(),
+        );
+
+        let disabled_1 =
+            cache.get_or_try_build(&ClientAuthPolicy::Disabled).unwrap();
+        let disabled_2 =
+            cache.get_or_try_build(&ClientAuthPolicy::Disabled).unwrap();
+        let disabled_ptr = std::ptr::from_ref(&*disabled_1) as usize;
+        assert_eq!(disabled_ptr, std::ptr::from_ref(&*disabled_2) as usize);
+
+        let acme_1 = cache.get_or_try_build_acme().unwrap();
+        let acme_2 = cache.get_or_try_build_acme().unwrap();
+        let acme_ptr = std::ptr::from_ref(&*acme_1) as usize;
+        assert_eq!(acme_ptr, std::ptr::from_ref(&*acme_2) as usize);
+        assert_ne!(disabled_ptr, acme_ptr);
+
+        let policies: Vec<ClientAuthPolicy> = (0..4)
+            .map(|idx| {
+                let (ca_pem, _) = build_test_ca(&format!("ca-{idx}.test"));
+                ClientAuthPolicy::from_listener(
+                    "cache-test",
+                    Some(&ca_pem),
+                    false,
+                    None,
+                )
+                .unwrap()
+            })
+            .collect();
+
+        // Concurrent cold misses followed by lock-free hits must yield the
+        // exact same `SSL_CTX *` pointer for every policy across all threads.
+        let thread_results: Vec<Vec<Vec<usize>>> =
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..8)
+                    .map(|_| {
+                        let cache = Arc::clone(&cache);
+                        let policies = &policies;
+                        scope.spawn(move || {
+                            let mut seen = vec![Vec::new(); policies.len()];
+                            for _ in 0..50 {
+                                for (idx, policy) in policies.iter().enumerate()
+                                {
+                                    let ctx =
+                                        cache.get_or_try_build(policy).unwrap();
+                                    seen[idx].push(
+                                        std::ptr::from_ref(&*ctx) as usize
+                                    );
+                                }
+                            }
+                            seen
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+
+        let mut distinct_per_policy = vec![HashSet::new(); policies.len()];
+        for seen_by_thread in thread_results {
+            for (idx, ptrs) in seen_by_thread.into_iter().enumerate() {
+                distinct_per_policy[idx].extend(ptrs);
+            }
+        }
+        for set in &distinct_per_policy {
+            assert_eq!(1, set.len());
+        }
+
+        // Fill up to `MAX_POLICY_CONTEXTS` and verify eviction bounds the map
+        // without clearing the `Disabled` or ACME singletons.
+        for i in 0..=(MAX_POLICY_CONTEXTS * 2) {
+            let key = 10_000_u128 + i as u128;
+            let mut sid_ctx = [0u8; 32];
+            sid_ctx[..8].copy_from_slice(&i.to_be_bytes());
+            let _ = cache.get_or_try_build_verify(key, &sid_ctx).unwrap();
+            let count = cache.contexts.load().len();
+            assert_eq!(true, (1..=MAX_POLICY_CONTEXTS).contains(&count));
+        }
+        assert_eq!(
+            disabled_ptr,
+            std::ptr::from_ref(
+                &*cache.get_or_try_build(&ClientAuthPolicy::Disabled).unwrap()
+            ) as usize
+        );
+        assert_eq!(
+            acme_ptr,
+            std::ptr::from_ref(&*cache.get_or_try_build_acme().unwrap())
+                as usize
+        );
     }
 }
