@@ -31,10 +31,10 @@ use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
 use std::borrow::Cow;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, warn};
 
 type Result<T, E = Error> = std::result::Result<T, E>;
@@ -49,6 +49,8 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 /// is said. Those of a target that does not answer are waited for, each
 /// for the timeout, and are not to pile up without end.
 const DEFAULT_MAX_INFLIGHT: usize = 100;
+/// Default total buffered request-body memory cap per Mirror instance (64 MiB).
+const DEFAULT_MAX_BUFFER_MEMORY: usize = 64 * 1024 * 1024;
 
 /// The headers of a request that are not for the mirror: they are of the
 /// connection it came on, or say how its body is framed, which the copy
@@ -94,6 +96,8 @@ pub struct Mirror {
     /// this is nothing.
     max_body_size: usize,
     inflight: Arc<Semaphore>,
+    buffered_bytes: Arc<AtomicUsize>,
+    max_buffer_memory: usize,
     /// Copies that could not be sent or were not answered, for a line in
     /// the log now and then.
     failed: Arc<AtomicU64>,
@@ -227,6 +231,8 @@ impl TryFrom<&PluginConf> for Mirror {
             methods,
             max_body_size,
             inflight: Arc::new(Semaphore::new(max_inflight)),
+            buffered_bytes: Arc::new(AtomicUsize::new(0)),
+            max_buffer_memory: DEFAULT_MAX_BUFFER_MEMORY,
             failed: Arc::new(AtomicU64::new(0)),
             compare: get_bool_conf(value, "compare"),
             differed: Arc::new(AtomicU64::new(0)),
@@ -281,6 +287,60 @@ impl Drop for Comparison {
     }
 }
 
+struct BufferBudget {
+    used: Arc<AtomicUsize>,
+    reserved: usize,
+    limit: usize,
+}
+
+impl BufferBudget {
+    fn new(used: Arc<AtomicUsize>, limit: usize) -> Self {
+        Self {
+            used,
+            reserved: 0,
+            limit,
+        }
+    }
+
+    fn try_reserve(&mut self, bytes: usize) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        let ok = self
+            .used
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                cur.checked_add(bytes).filter(|&next| next <= self.limit)
+            })
+            .is_ok();
+        if ok {
+            self.reserved += bytes;
+        }
+        ok
+    }
+
+    fn release(&mut self) {
+        if self.reserved > 0 {
+            self.used.fetch_sub(self.reserved, Ordering::Release);
+            self.reserved = 0;
+        }
+    }
+
+    fn take(&mut self) -> Self {
+        let reserved = std::mem::take(&mut self.reserved);
+        Self {
+            used: self.used.clone(),
+            reserved,
+            limit: self.limit,
+        }
+    }
+}
+
+impl Drop for BufferBudget {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 /// A copy of a request that is ready to go, but for its body.
 struct Copy {
     client: reqwest::Client,
@@ -288,36 +348,25 @@ struct Copy {
     url: String,
     headers: HeaderMap,
     failed: Arc<AtomicU64>,
-    /// The copies that are under way, of which this is one from the
-    /// moment it is sent until it is answered.
-    inflight: Arc<Semaphore>,
+    /// Permit bounding active body uploads and in-flight mirror HTTP requests.
+    permit: OwnedSemaphorePermit,
     comparison: Option<Arc<Comparison>>,
 }
 
 impl Copy {
-    /// Sends it, from a task of its own: nobody waits for it. Unless as
-    /// many as may be under way are: then this one is not sent.
-    ///
-    /// Its place is taken here and not when the request comes in. Taken
-    /// then, a client that was slow to send its body held a place for
-    /// as long as it liked, which no timeout ends, and a hundred of
-    /// those were the end of mirroring.
-    fn send(self, body: Option<Bytes>) {
-        let Ok(permit) = self.inflight.clone().try_acquire_owned() else {
-            debug!(category = CATEGORY, "too many mirrored requests in flight");
-            return;
-        };
+    /// Sends it, from a task of its own: nobody waits for it.
+    fn send(self, body: Option<Bytes>, budget: Option<BufferBudget>) {
         tokio::spawn(async move {
-            let _permit = permit;
             let Self {
                 client,
                 method,
                 url,
                 headers,
                 failed,
-                inflight: _,
+                permit,
                 comparison,
             } = self;
+            let _permit = permit;
             let mut request = client.request(method, &url).headers(headers);
             if let Some(body) = body {
                 request = request.body(body);
@@ -326,7 +375,10 @@ impl Copy {
             // be used for the next copy, a piece at a time: none of it
             // is kept, however long it is.
             let result = async {
-                let mut response = request.send().await?;
+                let mut response = {
+                    let _budget = budget;
+                    request.send().await?
+                };
                 if let Some(comparison) = &comparison {
                     let _ = comparison.mirror.set(response.status());
                 }
@@ -365,6 +417,15 @@ struct BodyCopy {
     copy: Option<Copy>,
     buffer: BytesMut,
     max: usize,
+    budget: BufferBudget,
+}
+
+impl BodyCopy {
+    fn abandon(&mut self) {
+        self.copy = None;
+        self.buffer = BytesMut::new();
+        self.budget.release();
+    }
 }
 
 impl HandleRequestBody for BodyCopy {
@@ -377,17 +438,24 @@ impl HandleRequestBody for BodyCopy {
             return Ok(());
         }
         if let Some(body) = body {
-            // More than is kept: the request is not mirrored, and what
-            // was kept of it is let go.
-            if self.buffer.len() + body.len() > self.max {
-                self.copy = None;
-                self.buffer = BytesMut::new();
+            // More than `max_body_size` or the shared memory budget: abandon
+            // mirroring and release the permit and buffered bytes at once.
+            if self
+                .buffer
+                .len()
+                .checked_add(body.len())
+                .is_none_or(|len| len > self.max)
+                || !self.budget.try_reserve(body.len())
+            {
+                self.abandon();
                 return Ok(());
             }
             self.buffer.extend_from_slice(body);
         }
         if end_of_stream && let Some(copy) = self.copy.take() {
-            copy.send(Some(std::mem::take(&mut self.buffer).freeze()));
+            let bytes = std::mem::take(&mut self.buffer).freeze();
+            let budget = self.budget.take();
+            copy.send(Some(bytes), Some(budget));
         }
         Ok(())
     }
@@ -396,6 +464,7 @@ impl HandleRequestBody for BodyCopy {
     /// sent is not sent again, and one that was given up stays given up.
     fn restart(&mut self) {
         self.buffer.clear();
+        self.budget.release();
     }
 }
 
@@ -513,6 +582,10 @@ impl Plugin for Mirror {
         {
             return Ok(RequestPluginResult::Skipped);
         }
+        let Ok(permit) = self.inflight.clone().try_acquire_owned() else {
+            debug!(category = CATEGORY, "too many mirrored requests in flight");
+            return Ok(RequestPluginResult::Continue);
+        };
         let header = session.req_header();
         let target = header
             .uri
@@ -536,26 +609,24 @@ impl Plugin for Mirror {
             url: format!("{}{target}", self.target),
             headers: self.copy_headers(session, ctx),
             failed: self.failed.clone(),
-            inflight: self.inflight.clone(),
+            permit,
             comparison: comparison.clone(),
         };
         if let Some(comparison) = comparison {
             ctx.set_plugin_value(&self.comparison_key, comparison);
-        }
-        // A body is not kept for a mirror that has all it can take: the
-        // copy would be made, held for as long as the upload lasts, and
-        // dropped when it is to be sent.
-        if has_body && self.inflight.available_permits() == 0 {
-            return Ok(RequestPluginResult::Continue);
         }
         if has_body {
             ctx.add_request_body_handler(Box::new(BodyCopy {
                 copy: Some(copy),
                 buffer: BytesMut::new(),
                 max: self.max_body_size,
+                budget: BufferBudget::new(
+                    self.buffered_bytes.clone(),
+                    self.max_buffer_memory,
+                ),
             }));
         } else {
-            copy.send(None);
+            copy.send(None, None);
         }
         Ok(RequestPluginResult::Continue)
     }
@@ -962,19 +1033,24 @@ mod tests {
                 .and_then(|mut handlers| handlers.pop())
         };
         let mut copy = handler(&plugin).await.unwrap();
-        // A body that is on its way holds no place among the copies that
-        // are under way: a client that is slow with it held one for as
-        // long as it liked.
-        assert_eq!(DEFAULT_MAX_INFLIGHT, plugin.inflight.available_permits());
+        // An active body upload holds a permit upfront so slow clients cannot
+        // bypass `max_inflight`.
+        assert_eq!(
+            DEFAULT_MAX_INFLIGHT - 1,
+            plugin.inflight.available_permits()
+        );
         // A first try at the upstream that got some of the body, and
         // then the one that gets all of it.
         copy.handle(Some(&Bytes::from_static(b"{\"id\"")), false)
             .unwrap();
+        assert_eq!(5, plugin.buffered_bytes.load(Ordering::Relaxed));
         copy.restart();
+        assert_eq!(0, plugin.buffered_bytes.load(Ordering::Relaxed));
         copy.handle(Some(&Bytes::from_static(b"{\"id\"")), false)
             .unwrap();
         copy.handle(Some(&Bytes::from_static(b":1}")), false)
             .unwrap();
+        assert_eq!(8, plugin.buffered_bytes.load(Ordering::Relaxed));
         copy.handle(None, true).unwrap();
         let received = tokio::time::timeout(Duration::from_secs(5), received)
             .await
@@ -995,22 +1071,41 @@ mod tests {
             received.to_lowercase().contains("content-length: 8\r\n"),
             "{received}"
         );
+        for _ in 0..100 {
+            if plugin.inflight.available_permits() == DEFAULT_MAX_INFLIGHT
+                && plugin.buffered_bytes.load(Ordering::Relaxed) == 0
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(DEFAULT_MAX_INFLIGHT, plugin.inflight.available_permits());
+        assert_eq!(0, plugin.buffered_bytes.load(Ordering::Relaxed));
         // Sent once: the body going by again sends nothing.
         copy.restart();
         copy.handle(Some(&Bytes::from_static(b"{\"id\":1}")), true)
             .unwrap();
+        assert_eq!(0, plugin.buffered_bytes.load(Ordering::Relaxed));
 
-        // More than is kept: given up, and nothing is sent when it ends.
+        // More than is kept: given up, permit and budget are freed at once,
+        // and nothing is sent when it ends.
         let (addr, received) = target().await;
         let plugin = new_plugin(&format!(
             "target = \"http://{addr}\"\nmethods = [\"POST\"]\nmax_body_size = \"16b\""
         ))
         .unwrap();
         let mut copy = handler(&plugin).await.unwrap();
+        assert_eq!(
+            DEFAULT_MAX_INFLIGHT - 1,
+            plugin.inflight.available_permits()
+        );
         copy.handle(Some(&Bytes::from(vec![b'a'; 10])), false)
             .unwrap();
+        assert_eq!(10, plugin.buffered_bytes.load(Ordering::Relaxed));
         copy.handle(Some(&Bytes::from(vec![b'a'; 7])), false)
             .unwrap();
+        assert_eq!(DEFAULT_MAX_INFLIGHT, plugin.inflight.available_permits());
+        assert_eq!(0, plugin.buffered_bytes.load(Ordering::Relaxed));
         copy.handle(None, true).unwrap();
         assert_eq!(
             true,
@@ -1082,5 +1177,195 @@ mod tests {
                 .and_then(|features| features.request_body_handlers)
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn test_mirror_slow_body_holds_inflight_permit_and_recovers() {
+        let (addr, received) = target().await;
+        let plugin = new_plugin(&format!(
+            "target = \"http://{addr}\"\nmax_inflight = 1\nmethods = [\"GET\", \"POST\"]\nmax_body_size = \"1kb\""
+        ))
+        .unwrap();
+
+        let start_post = async |plugin: &Mirror| {
+            let mut session = new_session(
+                "POST /slow HTTP/1.1\r\nHost: app.test\r\nTransfer-Encoding: chunked\r\n\r\n",
+            )
+            .await;
+            let mut ctx = Ctx::default();
+            plugin
+                .handle_request(PluginStep::Request, &mut session, &mut ctx)
+                .await
+                .unwrap();
+            ctx
+        };
+
+        // Active slow POST upload claims the single permit immediately.
+        let mut ctx1 = start_post(&plugin).await;
+        assert_eq!(0, plugin.inflight.available_permits());
+        let h1 = &mut ctx1
+            .features
+            .as_mut()
+            .unwrap()
+            .request_body_handlers
+            .as_mut()
+            .unwrap()[0];
+        h1.handle(Some(&Bytes::from_static(b"slow-")), false)
+            .unwrap();
+        assert_eq!(5, plugin.buffered_bytes.load(Ordering::Relaxed));
+
+        // Second concurrent POST is rejected upfront with no body handler or budget used.
+        let ctx2 = start_post(&plugin).await;
+        assert_eq!(
+            true,
+            ctx2.features
+                .and_then(|f| f.request_body_handlers)
+                .is_none()
+        );
+        assert_eq!(5, plugin.buffered_bytes.load(Ordering::Relaxed));
+
+        // Concurrent GET is also rejected while slow body upload is still in progress.
+        let mut get_session =
+            new_session("GET /fast HTTP/1.1\r\nHost: app.test\r\n\r\n").await;
+        plugin
+            .handle_request(
+                PluginStep::Request,
+                &mut get_session,
+                &mut Ctx::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(0, plugin.inflight.available_permits());
+
+        // Dropping an unfinished upload restores its permit and buffered bytes.
+        drop(ctx1);
+        assert_eq!(1, plugin.inflight.available_permits());
+        assert_eq!(0, plugin.buffered_bytes.load(Ordering::Relaxed));
+
+        // Once recovered, a subsequent POST upload acquires the permit and sends cleanly.
+        let mut ctx3 = start_post(&plugin).await;
+        assert_eq!(0, plugin.inflight.available_permits());
+        let h3 = &mut ctx3
+            .features
+            .as_mut()
+            .unwrap()
+            .request_body_handlers
+            .as_mut()
+            .unwrap()[0];
+        h3.handle(Some(&Bytes::from_static(b"ok")), true).unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(5), received)
+            .await
+            .expect("the recovered copy is sent")
+            .unwrap();
+        assert_eq!(true, got.ends_with("\r\n\r\nok"), "{got}");
+        for _ in 0..100 {
+            if plugin.inflight.available_permits() == 1
+                && plugin.buffered_bytes.load(Ordering::Relaxed) == 0
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(1, plugin.inflight.available_permits());
+        assert_eq!(0, plugin.buffered_bytes.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn test_mirror_buffer_budget_exhaustion_and_recovery() {
+        let (addr, received) = target().await;
+        let mut plugin = new_plugin(&format!(
+            "target = \"http://{addr}\"\nmax_inflight = 4\nmethods = [\"POST\"]\nmax_body_size = \"64b\""
+        ))
+        .unwrap();
+        assert_eq!(DEFAULT_MAX_BUFFER_MEMORY, plugin.max_buffer_memory);
+        plugin.max_buffer_memory = 16;
+
+        let start_post = async |plugin: &Mirror| {
+            let mut session = new_session(
+                "POST /budget HTTP/1.1\r\nHost: app.test\r\nTransfer-Encoding: chunked\r\n\r\n",
+            )
+            .await;
+            let mut ctx = Ctx::default();
+            plugin
+                .handle_request(PluginStep::Request, &mut session, &mut ctx)
+                .await
+                .unwrap();
+            ctx
+        };
+
+        // Request 1 reserves 10 of 16 bytes.
+        let mut ctx1 = start_post(&plugin).await;
+        assert_eq!(3, plugin.inflight.available_permits());
+        let h1 = &mut ctx1
+            .features
+            .as_mut()
+            .unwrap()
+            .request_body_handlers
+            .as_mut()
+            .unwrap()[0];
+        h1.handle(Some(&Bytes::from(vec![b'a'; 10])), false)
+            .unwrap();
+        assert_eq!(10, plugin.buffered_bytes.load(Ordering::Relaxed));
+
+        // Request 2 reserves 4 bytes (14/16), then fails a 4-byte chunk (14 + 4 > 16):
+        // it aborts cleanly and releases both its 4-byte reservation and its permit.
+        let mut ctx2 = start_post(&plugin).await;
+        assert_eq!(2, plugin.inflight.available_permits());
+        let h2 = &mut ctx2
+            .features
+            .as_mut()
+            .unwrap()
+            .request_body_handlers
+            .as_mut()
+            .unwrap()[0];
+        h2.handle(Some(&Bytes::from(vec![b'b'; 4])), false).unwrap();
+        assert_eq!(14, plugin.buffered_bytes.load(Ordering::Relaxed));
+        h2.handle(Some(&Bytes::from(vec![b'b'; 4])), false).unwrap();
+        assert_eq!(10, plugin.buffered_bytes.load(Ordering::Relaxed));
+        assert_eq!(3, plugin.inflight.available_permits());
+        h2.handle(None, true).unwrap();
+
+        // Request 1 restarts on upstream retry: its 10 bytes release before replay
+        // and never double-count.
+        h1.restart();
+        assert_eq!(0, plugin.buffered_bytes.load(Ordering::Relaxed));
+        assert_eq!(3, plugin.inflight.available_permits());
+        h1.handle(Some(&Bytes::from(vec![b'a'; 10])), false)
+            .unwrap();
+        assert_eq!(10, plugin.buffered_bytes.load(Ordering::Relaxed));
+        h1.handle(Some(&Bytes::from_static(b"ok")), true).unwrap();
+
+        let got = tokio::time::timeout(Duration::from_secs(5), received)
+            .await
+            .expect("the retried copy is sent")
+            .unwrap();
+        assert_eq!(true, got.ends_with("\r\n\r\naaaaaaaaaaok"), "{got}");
+        for _ in 0..100 {
+            if plugin.inflight.available_permits() == 4
+                && plugin.buffered_bytes.load(Ordering::Relaxed) == 0
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(4, plugin.inflight.available_permits());
+        assert_eq!(0, plugin.buffered_bytes.load(Ordering::Relaxed));
+
+        // Dropping an active upload releases its BufferBudget reservation.
+        let mut ctx3 = start_post(&plugin).await;
+        let h3 = &mut ctx3
+            .features
+            .as_mut()
+            .unwrap()
+            .request_body_handlers
+            .as_mut()
+            .unwrap()[0];
+        h3.handle(Some(&Bytes::from(vec![b'c'; 12])), false)
+            .unwrap();
+        assert_eq!(12, plugin.buffered_bytes.load(Ordering::Relaxed));
+        assert_eq!(3, plugin.inflight.available_permits());
+        drop(ctx3);
+        assert_eq!(0, plugin.buffered_bytes.load(Ordering::Relaxed));
+        assert_eq!(4, plugin.inflight.available_permits());
     }
 }
