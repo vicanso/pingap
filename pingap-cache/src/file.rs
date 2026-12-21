@@ -46,6 +46,12 @@ static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 enum ColdReadState {
     Pending,
     Hit(CacheObject),
+    Disk {
+        meta: BinaryMeta,
+        body_offset: u64,
+        body_len: usize,
+        file: Option<Arc<std::fs::File>>,
+    },
     Miss,
     IoError(std::io::ErrorKind, String),
     Cancelled,
@@ -188,6 +194,8 @@ const INITIAL_SCAN_ENTRY_LIMIT: usize = 1024;
 const TOUCH_BATCH_SIZE: usize = 64;
 /// Delay before flushing a smaller batch of pending `atime` updates.
 const TOUCH_FLUSH_DELAY: Duration = Duration::from_millis(50);
+/// Hard cap on queued `atime` path updates when disk flushes stall.
+const MAX_PENDING_TOUCHES: usize = 4096;
 
 /// Staging buffer threshold (128 KiB) before dispatching streaming `.tmp` writes.
 const STREAMING_STAGE_SIZE: usize = 128 * 1024;
@@ -825,13 +833,69 @@ fn remove_corrupt_cache_file(
 
 enum ColdHitInspect {
     Miss,
-    FallbackToGet,
+    Memory {
+        obj: CacheObject,
+        fits_hot: bool,
+    },
     Disk {
         meta: BinaryMeta,
         body_offset: u64,
         body_len: usize,
-        file: Option<std::fs::File>,
+        file: Option<Arc<std::fs::File>>,
     },
+}
+
+fn read_exact_checked(
+    src: &mut std::fs::File,
+    buf: &mut [u8],
+    reason: &'static str,
+) -> std::io::Result<std::result::Result<(), &'static str>> {
+    use std::io::{ErrorKind, Read};
+    match src.read_exact(buf) {
+        Ok(()) => Ok(Ok(())),
+        Err(e) if e.kind() == ErrorKind::UnexpectedEof => Ok(Err(reason)),
+        Err(e) => Err(e),
+    }
+}
+
+type InspectPayload = ((Bytes, Bytes), Option<Bytes>);
+
+fn read_inspect_payload_sync(
+    src: &mut std::fs::File,
+    meta0_len: usize,
+    meta1_len: usize,
+    body_len: Option<usize>,
+) -> std::io::Result<std::result::Result<InspectPayload, &'static str>> {
+    let mut meta0 = vec![0u8; meta0_len];
+    let mut meta1 = vec![0u8; meta1_len];
+    if let Err(reason) = read_exact_checked(
+        src,
+        &mut meta0,
+        "cache object truncated while reading metadata",
+    )? {
+        return Ok(Err(reason));
+    }
+    if let Err(reason) = read_exact_checked(
+        src,
+        &mut meta1,
+        "cache object truncated while reading metadata",
+    )? {
+        return Ok(Err(reason));
+    }
+    let body = if let Some(len) = body_len {
+        let mut buf = vec![0u8; len];
+        if let Err(reason) = read_exact_checked(
+            src,
+            &mut buf,
+            "cache object truncated while reading body",
+        )? {
+            return Ok(Err(reason));
+        }
+        Some(Bytes::from(buf))
+    } else {
+        None
+    };
+    Ok(Ok(((Bytes::from(meta0), Bytes::from(meta1)), body)))
 }
 
 fn read_cache_header_sync(
@@ -875,7 +939,7 @@ fn inspect_cache_file_sync(
     hot_max_weight: u16,
     hot_cache_max: usize,
 ) -> std::io::Result<ColdHitInspect> {
-    use std::io::{ErrorKind, Read};
+    use std::io::ErrorKind;
     let mut src = match std::fs::File::open(file) {
         Ok(f) => f,
         Err(e) if e.kind() == ErrorKind::NotFound => {
@@ -912,26 +976,17 @@ fn inspect_cache_file_sync(
             let weight = super::http_cache::payload_weight(payload_len);
             weight < hot_max_weight && (weight as usize) <= hot_cache_max
         });
-    if fits_hot || body_len_u64 <= super::http_cache::HIT_CHUNK_SIZE as u64 {
-        return Ok(ColdHitInspect::FallbackToGet);
-    }
 
-    let mut meta0 = vec![0u8; meta0_len];
-    let mut meta1 = vec![0u8; meta1_len];
-    match src
-        .read_exact(&mut meta0)
-        .and_then(|()| src.read_exact(&mut meta1))
-    {
-        Ok(()) => Ok(ColdHitInspect::Disk {
-            meta: (Bytes::from(meta0), Bytes::from(meta1)),
-            body_offset,
-            body_len,
-            #[cfg(unix)]
-            file: Some(src),
-            #[cfg(not(unix))]
-            file: None,
-        }),
-        Err(e) if e.kind() == ErrorKind::UnexpectedEof => {
+    let read_body =
+        fits_hot || body_len_u64 <= super::http_cache::HIT_CHUNK_SIZE as u64;
+    let payload = match read_inspect_payload_sync(
+        &mut src,
+        meta0_len,
+        meta1_len,
+        read_body.then_some(body_len),
+    )? {
+        Ok(payload) => payload,
+        Err(reason) => {
             drop(src);
             remove_corrupt_cache_file(
                 file,
@@ -939,11 +994,25 @@ fn inspect_cache_file_sync(
                 has_budget,
                 current_size,
                 file_len,
-                "cache object truncated while reading metadata",
+                reason,
             );
-            Ok(ColdHitInspect::Miss)
+            return Ok(ColdHitInspect::Miss);
         },
-        Err(e) => Err(e),
+    };
+    match payload {
+        (meta, Some(body)) => Ok(ColdHitInspect::Memory {
+            obj: CacheObject { meta, body },
+            fits_hot,
+        }),
+        (meta, None) => Ok(ColdHitInspect::Disk {
+            meta,
+            body_offset,
+            body_len,
+            #[cfg(unix)]
+            file: Some(Arc::new(src)),
+            #[cfg(not(unix))]
+            file: None,
+        }),
     }
 }
 
@@ -1043,26 +1112,62 @@ fn clear_files_sync(
     }
 }
 
+async fn wait_cold_read_state(
+    rx: &mut watch::Receiver<ColdReadState>,
+) -> ColdReadState {
+    loop {
+        let state = rx.borrow_and_update().clone();
+        if !matches!(state, ColdReadState::Pending) {
+            return state;
+        }
+        if rx.changed().await.is_err() {
+            return ColdReadState::Cancelled;
+        }
+    }
+}
+
 async fn wait_cold_read(
     rx: &mut watch::Receiver<ColdReadState>,
 ) -> Option<Result<Option<CacheObject>>> {
-    loop {
-        let state = rx.borrow_and_update().clone();
-        match state {
-            ColdReadState::Pending => {
-                if rx.changed().await.is_err() {
-                    return None;
-                }
+    match wait_cold_read_state(rx).await {
+        ColdReadState::Hit(obj) => Some(Ok(Some(obj))),
+        ColdReadState::Miss => Some(Ok(None)),
+        ColdReadState::IoError(kind, msg) => Some(Err(Error::Io {
+            source: std::io::Error::new(kind, msg),
+        })),
+        ColdReadState::Disk { .. }
+        | ColdReadState::Cancelled
+        | ColdReadState::Pending => None,
+    }
+}
+
+async fn wait_cold_read_hit(
+    rx: &mut watch::Receiver<ColdReadState>,
+    file_path: &Path,
+) -> Option<Result<Option<(BinaryMeta, HitBody)>>> {
+    match wait_cold_read_state(rx).await {
+        ColdReadState::Hit(obj) => {
+            Some(Ok(Some((obj.meta, HitBody::Memory(obj.body)))))
+        },
+        ColdReadState::Disk {
+            meta,
+            body_offset,
+            body_len,
+            file,
+        } => Some(Ok(Some((
+            meta,
+            HitBody::Disk {
+                path: file_path.to_path_buf(),
+                body_offset,
+                body_len,
+                file,
             },
-            ColdReadState::Hit(obj) => return Some(Ok(Some(obj))),
-            ColdReadState::Miss => return Some(Ok(None)),
-            ColdReadState::IoError(kind, msg) => {
-                return Some(Err(Error::Io {
-                    source: std::io::Error::new(kind, msg),
-                }));
-            },
-            ColdReadState::Cancelled => return None,
-        }
+        )))),
+        ColdReadState::Miss => Some(Ok(None)),
+        ColdReadState::IoError(kind, msg) => Some(Err(Error::Io {
+            source: std::io::Error::new(kind, msg),
+        })),
+        ColdReadState::Cancelled | ColdReadState::Pending => None,
     }
 }
 
@@ -1432,6 +1537,130 @@ impl FileCache {
         Ok(obj)
     }
 
+    async fn run_cold_read_hit_leader(
+        &self,
+        key: &str,
+        ns: &str,
+        file: &Path,
+        guard: ColdReadGuard<'_>,
+    ) -> Result<Option<(BinaryMeta, HitBody)>> {
+        if let Some(obj) = self.get_hot(key) {
+            self.touch(key, ns);
+            guard.publish(ColdReadState::Hit(obj.clone()));
+            return Ok(Some((obj.meta, HitBody::Memory(obj.body))));
+        }
+
+        #[cfg(feature = "tracing")]
+        let start = SystemTime::now();
+
+        let count = self.reading.fetch_add(1, Ordering::Relaxed);
+        defer!(self.reading.fetch_sub(1, Ordering::Relaxed););
+        if self.reading_max > 0 && count >= self.reading_max {
+            debug!(
+                target: LOG_TARGET,
+                key,
+                max = self.reading_max,
+                "file cache read over quota, treat as miss"
+            );
+            guard.publish(ColdReadState::Miss);
+            return Ok(None);
+        }
+
+        #[cfg(test)]
+        self.cold_disk_reads.fetch_add(1, Ordering::Relaxed);
+
+        #[cfg(test)]
+        let gate = self.cold_read_gate.lock().take();
+        #[cfg(test)]
+        if let Some(mut gate) = gate {
+            let _ = gate.entered_tx.send(true);
+            while !*gate.release_rx.borrow_and_update() {
+                if gate.release_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        }
+
+        let file_path = file.to_path_buf();
+        let has_budget = self.has_budget();
+        let current_size = self.current_size.clone();
+        let key_owned = key.to_string();
+        let has_hot = self.cache.is_some();
+        let hot_max_weight = self.cache_file_max_weight;
+        let hot_cache_max = self.cache_max;
+        let inspect = tokio::task::spawn_blocking(move || {
+            inspect_cache_file_sync(
+                &file_path,
+                &key_owned,
+                has_budget,
+                &current_size,
+                has_hot,
+                hot_max_weight,
+                hot_cache_max,
+            )
+        })
+        .await
+        .map_err(|e| Error::Invalid {
+            message: format!("file cache lookup_hit task failed: {e}"),
+        })?;
+        #[cfg(feature = "tracing")]
+        self.read_time.observe(elapsed_second(start));
+
+        let inspect = match inspect {
+            Ok(inspect) => inspect,
+            Err(e) => {
+                guard.publish(ColdReadState::IoError(e.kind(), e.to_string()));
+                return Err(Error::Io { source: e });
+            },
+        };
+
+        match inspect {
+            ColdHitInspect::Miss => {
+                guard.publish(ColdReadState::Miss);
+                Ok(None)
+            },
+            ColdHitInspect::Memory { obj, fits_hot } => {
+                if fits_hot && guard.is_current() {
+                    self.put_hot(key, &obj);
+                }
+                self.touch(key, ns);
+                guard.publish(ColdReadState::Hit(obj.clone()));
+                Ok(Some((obj.meta, HitBody::Memory(obj.body))))
+            },
+            ColdHitInspect::Disk {
+                meta,
+                body_offset,
+                body_len,
+                file: file_handle,
+            } => {
+                self.touch(key, ns);
+                guard.publish(ColdReadState::Disk {
+                    meta: meta.clone(),
+                    body_offset,
+                    body_len,
+                    file: file_handle.clone(),
+                });
+                debug!(
+                    target: LOG_TARGET,
+                    key,
+                    namespace = ns,
+                    body_offset,
+                    body_len,
+                    "lookup disk cache hit"
+                );
+                Ok(Some((
+                    meta,
+                    HitBody::Disk {
+                        path: file.to_path_buf(),
+                        body_offset,
+                        body_len,
+                        file: file_handle,
+                    },
+                )))
+            },
+        }
+    }
+
     fn apply_hot_meta(
         &self,
         key: &str,
@@ -1500,7 +1729,13 @@ impl FileCache {
     }
 
     fn schedule_touch_flush(&self, file: PathBuf) {
-        self.pending_touches.lock().push(file);
+        {
+            let mut pending = self.pending_touches.lock();
+            if pending.len() >= MAX_PENDING_TOUCHES {
+                return;
+            }
+            pending.push(file);
+        }
         if self
             .touch_flushing
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -2182,84 +2417,31 @@ impl HttpCacheStorage for FileCache {
         }
 
         let file = self.get_file_path(key, ns);
-        let inspect = {
-            #[cfg(feature = "tracing")]
-            let start = SystemTime::now();
-            let count = self.reading.fetch_add(1, Ordering::Relaxed);
-            defer!(self.reading.fetch_sub(1, Ordering::Relaxed););
-            if self.reading_max > 0 && count >= self.reading_max {
-                debug!(
-                    target: LOG_TARGET,
-                    key,
-                    max = self.reading_max,
-                    "file cache read over quota, treat as miss"
-                );
-                return Ok(None);
+        loop {
+            match self.acquire_cold_read_role(&file) {
+                ColdReadRole::Follower(mut rx) => {
+                    match wait_cold_read_hit(&mut rx, &file).await {
+                        Some(Ok(Some(hit))) => {
+                            self.touch(key, ns);
+                            debug!(
+                                target: LOG_TARGET,
+                                key,
+                                namespace = ns,
+                                "lookup cache from coalesced cold read"
+                            );
+                            return Ok(Some(hit));
+                        },
+                        Some(Ok(None)) => return Ok(None),
+                        Some(Err(e)) => return Err(e),
+                        None => continue,
+                    }
+                },
+                ColdReadRole::Leader(guard) => {
+                    return self
+                        .run_cold_read_hit_leader(key, ns, &file, guard)
+                        .await;
+                },
             }
-
-            let file_path = file.clone();
-            let has_budget = self.has_budget();
-            let current_size = self.current_size.clone();
-            let key_owned = key.to_string();
-            let has_hot = self.cache.is_some();
-            let hot_max_weight = self.cache_file_max_weight;
-            let hot_cache_max = self.cache_max;
-            let outcome = tokio::task::spawn_blocking(move || {
-                inspect_cache_file_sync(
-                    &file_path,
-                    &key_owned,
-                    has_budget,
-                    &current_size,
-                    has_hot,
-                    hot_max_weight,
-                    hot_cache_max,
-                )
-            })
-            .await
-            .map_err(|e| Error::Invalid {
-                message: format!("file cache lookup_hit task failed: {e}"),
-            })?
-            .map_err(|e| Error::Io { source: e })?;
-            #[cfg(feature = "tracing")]
-            if !matches!(outcome, ColdHitInspect::FallbackToGet) {
-                self.read_time.observe(elapsed_second(start));
-            }
-            outcome
-        };
-
-        match inspect {
-            ColdHitInspect::Miss => Ok(None),
-            ColdHitInspect::FallbackToGet => Ok(self
-                .get(key, namespace)
-                .await?
-                .map(|obj| (obj.meta, HitBody::Memory(obj.body)))),
-            ColdHitInspect::Disk {
-                meta,
-                body_offset,
-                body_len,
-                file: file_handle,
-            } => {
-                #[cfg(test)]
-                self.cold_disk_reads.fetch_add(1, Ordering::Relaxed);
-                self.touch(key, ns);
-                debug!(
-                    target: LOG_TARGET,
-                    key,
-                    namespace = ns,
-                    body_offset,
-                    body_len,
-                    "lookup disk cache hit"
-                );
-                Ok(Some((
-                    meta,
-                    HitBody::Disk {
-                        path: file,
-                        body_offset,
-                        body_len,
-                        file: file_handle,
-                    },
-                )))
-            },
         }
     }
     /// Stores a cache object both in TinyUfo cache and on disk.
@@ -4102,7 +4284,7 @@ mod tests {
         assert_eq!(vec![false, false, true], full_ends);
         assert_eq!(large_body, full_buf);
 
-        // 4. Objects fitting the hot layer or <= 64 KiB fall back to `get` + `CompleteHit`.
+        // 4. Objects fitting the hot layer or <= 64 KiB load in one pass as `CompleteHit`.
         let hot_cfg = format!("{}?cache_max=100", dir.path().to_str().unwrap());
         let hot_reader = Arc::new(FileCache::new(&hot_cfg).unwrap());
         let mut medium_key = CacheKey::new("ns", "/medium-fits-hot");
@@ -4131,12 +4313,144 @@ mod tests {
             true,
             mem_hit.as_any().downcast_ref::<CompleteHit>().is_some()
         );
+        assert_eq!(1, hot_reader.cold_disk_reads.load(Ordering::Relaxed));
         assert_eq!(true, hot_reader.get_hot(&medium_key.combined()).is_some());
         let mut mem_buf = vec![];
         while let Some(piece) = mem_hit.read_body().await.unwrap() {
             mem_buf.extend_from_slice(&piece);
         }
         assert_eq!(medium_body, mem_buf);
+    }
+
+    #[tokio::test]
+    async fn test_lookup_hit_single_pass_small_and_fits_hot_coalescing() {
+        let dir = tempdir().unwrap();
+
+        // 1. Without TinyUFO (`cache_max=0`), `<= HIT_CHUNK_SIZE` cold hit reads
+        //    meta + body in one pass (1 `cold_disk_reads`) and coalesces concurrent callers.
+        let cfg_no_hot =
+            format!("{}?cache_max=0", dir.path().to_str().unwrap());
+        let writer = FileCache::new(&cfg_no_hot).unwrap();
+        let small_key = key("single-pass-small");
+        let small_obj = CacheObject {
+            meta: (Bytes::from_static(b"s0"), Bytes::from_static(b"s1")),
+            body: Bytes::from(vec![11u8; 16 * 1024]),
+        };
+        writer
+            .put(&small_key, b"ns", small_obj.clone())
+            .await
+            .unwrap();
+        let small_path = writer.get_file_path(&small_key, "ns");
+
+        let reader_no_hot = Arc::new(FileCache::new(&cfg_no_hot).unwrap());
+        let (entered_rx, release_tx) = reader_no_hot.install_cold_read_gate();
+        let barrier = Arc::new(tokio::sync::Barrier::new(8));
+        let mut handles = Vec::with_capacity(8);
+        for _ in 0..8 {
+            let r = reader_no_hot.clone();
+            let b = barrier.clone();
+            let k = small_key.clone();
+            handles.push(tokio::spawn(async move {
+                b.wait().await;
+                r.lookup_hit(&k, b"ns").await
+            }));
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut rx = entered_rx;
+            while !*rx.borrow_and_update() {
+                rx.changed().await.unwrap();
+            }
+            while reader_no_hot.cold_read_receiver_count(&small_path) < 7 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("followers subscribed");
+        let _ = release_tx.send(true);
+        for handle in handles {
+            let (meta, body) = handle.await.unwrap().unwrap().unwrap();
+            assert_eq!(small_obj.meta, meta);
+            assert_eq!(HitBody::Memory(small_obj.body.clone()), body);
+        }
+        assert_eq!(1, reader_no_hot.cold_disk_reads.load(Ordering::Relaxed));
+
+        // 2. With TinyUFO (`cache_max=100`), a `fits_hot` > 64 KiB object
+        //    coalesces concurrent `lookup_hit` calls into one disk read,
+        //    populates TinyUFO once, and serves subsequent hits from memory.
+        let cfg_hot = format!("{}?cache_max=100", dir.path().to_str().unwrap());
+        let hot_writer = FileCache::new(&cfg_hot).unwrap();
+        let hot_key = key("single-pass-hot");
+        let hot_obj = CacheObject {
+            meta: (Bytes::from_static(b"h0"), Bytes::from_static(b"h1")),
+            body: Bytes::from(vec![29u8; 80 * 1024]),
+        };
+        hot_writer
+            .put(&hot_key, b"ns", hot_obj.clone())
+            .await
+            .unwrap();
+        let hot_path = hot_writer.get_file_path(&hot_key, "ns");
+
+        let hot_reader = Arc::new(FileCache::new(&cfg_hot).unwrap());
+        let (entered_rx, release_tx) = hot_reader.install_cold_read_gate();
+        let barrier = Arc::new(tokio::sync::Barrier::new(8));
+        let mut hot_handles = Vec::with_capacity(8);
+        for _ in 0..8 {
+            let r = hot_reader.clone();
+            let b = barrier.clone();
+            let k = hot_key.clone();
+            hot_handles.push(tokio::spawn(async move {
+                b.wait().await;
+                r.lookup_hit(&k, b"ns").await
+            }));
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut rx = entered_rx;
+            while !*rx.borrow_and_update() {
+                rx.changed().await.unwrap();
+            }
+            while hot_reader.cold_read_receiver_count(&hot_path) < 7 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("followers subscribed");
+        let _ = release_tx.send(true);
+        for handle in hot_handles {
+            let (meta, body) = handle.await.unwrap().unwrap().unwrap();
+            assert_eq!(hot_obj.meta, meta);
+            assert_eq!(HitBody::Memory(hot_obj.body.clone()), body);
+        }
+        assert_eq!(1, hot_reader.cold_disk_reads.load(Ordering::Relaxed));
+        assert_eq!(true, hot_reader.get_hot(&hot_key).is_some());
+
+        // Subsequent hit serves from TinyUFO without touching disk.
+        let (meta, body) = hot_reader
+            .lookup_hit(&hot_key, b"ns")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(hot_obj.meta, meta);
+        assert_eq!(HitBody::Memory(hot_obj.body), body);
+        assert_eq!(1, hot_reader.cold_disk_reads.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn test_pending_touches_capped_at_max() {
+        let dir = tempdir().unwrap();
+        let cfg = format!("{}?cache_max=10", dir.path().to_str().unwrap());
+        let cache = FileCache::new(&cfg).unwrap();
+
+        // Simulate an already-active flush task so `schedule_touch_flush`
+        // queues hints without spawning/flushing while we saturate the cap.
+        cache.touch_flushing.store(true, Ordering::SeqCst);
+        for idx in 0..(MAX_PENDING_TOUCHES + 256) {
+            cache.schedule_touch_flush(PathBuf::from(format!("touch-{idx}")));
+        }
+        assert_eq!(MAX_PENDING_TOUCHES, cache.pending_touches.lock().len());
+
+        cache.touch_flushing.store(false, Ordering::SeqCst);
+        flush_pending_touches_sync(&cache.pending_touches);
+        assert_eq!(0, cache.pending_touches.lock().len());
     }
 
     #[tokio::test]

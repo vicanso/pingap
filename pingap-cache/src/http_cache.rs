@@ -52,7 +52,7 @@ pub enum HitBody {
         path: PathBuf,
         body_offset: u64,
         body_len: usize,
-        file: Option<std::fs::File>,
+        file: Option<Arc<std::fs::File>>,
     },
 }
 
@@ -1137,6 +1137,8 @@ impl HttpCache {
 /// long as all of it takes at the rate, and all of it at once after that.
 /// A piece of this size is what a read from an upstream brings.
 pub(crate) const HIT_CHUNK_SIZE: usize = 64 * 1024;
+/// Read-ahead window size for [`DiskHit`] (4x [`HIT_CHUNK_SIZE`]).
+pub(crate) const DISK_READAHEAD_SIZE: usize = 4 * HIT_CHUNK_SIZE;
 
 /// Handles cache hits by managing access to cached content
 pub struct CompleteHit {
@@ -1156,11 +1158,18 @@ pub struct DiskHit {
     path: PathBuf,
     body_offset: u64,
     body_len: usize,
+    #[cfg(unix)]
+    file: Option<Arc<std::fs::File>>,
+    #[cfg(not(unix))]
     file: Option<std::fs::File>,
+    #[cfg(not(unix))]
     needs_seek: bool,
+    buffered: Bytes,
     done: bool,
     range_start: usize,
     range_end: usize,
+    #[cfg(test)]
+    blocking_reads: usize,
 }
 
 /// Whether `hit` - the handler of a response found in a storage of this
@@ -1260,20 +1269,28 @@ impl DiskHit {
     /// `file` is `None`.
     pub fn from_file(
         path: PathBuf,
-        file: Option<std::fs::File>,
+        file: Option<Arc<std::fs::File>>,
         body_offset: u64,
         body_len: usize,
     ) -> Self {
-        let needs_seek = file.is_none();
+        #[cfg(not(unix))]
+        let _ = &file;
         Self {
             path,
             body_offset,
             body_len,
+            #[cfg(unix)]
             file,
-            needs_seek,
+            #[cfg(not(unix))]
+            file: None,
+            #[cfg(not(unix))]
+            needs_seek: true,
+            buffered: Bytes::new(),
             done: false,
             range_start: 0,
             range_end: body_len,
+            #[cfg(test)]
+            blocking_reads: 0,
         }
     }
 
@@ -1289,27 +1306,53 @@ impl DiskHit {
         self.range_start = start;
         self.range_end =
             end.map_or(self.range_end, |e| std::cmp::min(self.body_len, e));
-        self.needs_seek = true;
+        self.buffered = Bytes::new();
+        #[cfg(not(unix))]
+        {
+            self.needs_seek = true;
+        }
         // seek resets read so that one handler can be used for multiple ranges
         self.done = false;
         Ok(())
     }
-}
 
-#[async_trait]
-impl HandleHit for DiskHit {
-    async fn read_body(&mut self) -> pingora::Result<Option<Bytes>> {
-        if self.done || self.range_start >= self.range_end {
-            self.done = true;
-            return Ok(None);
+    #[cfg(unix)]
+    async fn read_ahead_chunk(
+        &mut self,
+        target_offset: u64,
+        read_len: usize,
+    ) -> Result<Bytes> {
+        let path = self.path.clone();
+        let file = self.file.clone();
+        let (file, buf) = tokio::task::spawn_blocking(move || {
+            let f = match file {
+                Some(f) => f,
+                None => Arc::new(std::fs::File::open(&path)?),
+            };
+            let buf = read_at_exact(&f, read_len, target_offset)?;
+            Ok::<_, std::io::Error>((f, buf))
+        })
+        .await
+        .map_err(|e| Error::Invalid {
+            message: format!("disk cache read task failed: {e}"),
+        })?
+        .map_err(|source| Error::Io { source })?;
+
+        if self.file.is_none() {
+            self.file = Some(file);
         }
-        let len = (self.range_end - self.range_start).min(HIT_CHUNK_SIZE);
-        let target_offset =
-            self.body_offset.saturating_add(self.range_start as u64);
+        Ok(Bytes::from(buf))
+    }
+
+    #[cfg(not(unix))]
+    async fn read_ahead_chunk(
+        &mut self,
+        target_offset: u64,
+        read_len: usize,
+    ) -> Result<Bytes> {
         let path = self.path.clone();
         let file = self.file.take();
         let needs_seek = self.needs_seek;
-
         let (file, buf) = tokio::task::spawn_blocking(move || {
             use std::io::{Read, Seek, SeekFrom};
             let mut f = match file {
@@ -1325,7 +1368,7 @@ impl HandleHit for DiskHit {
                     f
                 },
             };
-            let mut buf = vec![0u8; len];
+            let mut buf = vec![0u8; read_len];
             f.read_exact(&mut buf)?;
             Ok::<_, std::io::Error>((f, buf))
         })
@@ -1337,9 +1380,60 @@ impl HandleHit for DiskHit {
 
         self.file = Some(file);
         self.needs_seek = false;
-        self.range_start += len;
+        Ok(Bytes::from(buf))
+    }
+}
+
+#[cfg(unix)]
+fn read_at_exact(
+    file: &std::fs::File,
+    len: usize,
+    target_offset: u64,
+) -> std::io::Result<Vec<u8>> {
+    use std::os::unix::fs::FileExt;
+    let mut buf = vec![0u8; len];
+    let mut filled = 0usize;
+    while filled < len {
+        let offset = target_offset.saturating_add(filled as u64);
+        match file.read_at(&mut buf[filled..], offset) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF reading cache file",
+                ));
+            },
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(buf)
+}
+
+#[async_trait]
+impl HandleHit for DiskHit {
+    async fn read_body(&mut self) -> pingora::Result<Option<Bytes>> {
+        if self.done || self.range_start >= self.range_end {
+            self.done = true;
+            return Ok(None);
+        }
+        if self.buffered.is_empty() {
+            let remaining = self.range_end - self.range_start;
+            let read_len = remaining.min(DISK_READAHEAD_SIZE);
+            let target_offset =
+                self.body_offset.saturating_add(self.range_start as u64);
+            #[cfg(test)]
+            {
+                self.blocking_reads += 1;
+            }
+            self.buffered =
+                self.read_ahead_chunk(target_offset, read_len).await?;
+        }
+        let chunk_len = self.buffered.len().min(HIT_CHUNK_SIZE);
+        let piece = self.buffered.split_to(chunk_len);
+        self.range_start += chunk_len;
         self.done = self.range_start >= self.range_end;
-        Ok(Some(Bytes::from(buf)))
+        Ok(Some(piece))
     }
 
     async fn finish(
@@ -2318,6 +2412,58 @@ mod tests {
         let tail2 = handle.read_body().await.unwrap().unwrap();
         assert_eq!(&content[149_995..], tail2.as_ref());
         assert_eq!(true, handle.seek(150_000, None).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_disk_hit_readahead_and_seek_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("disk-readahead.bin");
+        let prefix = b"HDR_PREFIX_";
+        let body: Vec<u8> =
+            (0..600_000u32).map(|n| ((n * 13) % 251) as u8).collect();
+        let mut raw = Vec::with_capacity(prefix.len() + body.len());
+        raw.extend_from_slice(prefix);
+        raw.extend_from_slice(&body);
+        std::fs::write(&path, &raw).unwrap();
+
+        let opened = Arc::new(std::fs::File::open(&path).unwrap());
+        let mut hit = DiskHit::from_file(
+            path.clone(),
+            Some(opened),
+            prefix.len() as u64,
+            body.len(),
+        );
+        // On Unix, `pread` with the retained `Arc<File>` survives unlink and
+        // reads up to `DISK_READAHEAD_SIZE` (256 KiB) per blocking task.
+        if cfg!(unix) {
+            std::fs::remove_file(&path).unwrap();
+        }
+
+        let mut chunks = Vec::new();
+        while let Some(piece) = hit.read_body().await.unwrap() {
+            chunks.push(piece);
+        }
+        assert_eq!(10, chunks.len());
+        assert_eq!(3, hit.blocking_reads);
+        assert_eq!(body, chunks.concat());
+
+        // Seeking mid-stream drops any buffered read-ahead slice so subsequent
+        // reads start cleanly at the new offset.
+        hit.seek(0, Some(300_000)).unwrap();
+        let first_piece = hit.read_body().await.unwrap().unwrap();
+        assert_eq!(HIT_CHUNK_SIZE, first_piece.len());
+        assert_eq!(&body[..HIT_CHUNK_SIZE], first_piece.as_ref());
+        assert_eq!(false, hit.buffered.is_empty());
+        assert_eq!(4, hit.blocking_reads);
+
+        hit.seek(100_000, Some(180_000)).unwrap();
+        assert_eq!(true, hit.buffered.is_empty());
+        let mut seek_chunks = Vec::new();
+        while let Some(piece) = hit.read_body().await.unwrap() {
+            seek_chunks.push(piece);
+        }
+        assert_eq!(&body[100_000..180_000], seek_chunks.concat().as_slice());
+        assert_eq!(5, hit.blocking_reads);
     }
 
     #[test]
