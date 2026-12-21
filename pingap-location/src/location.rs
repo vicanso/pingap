@@ -602,6 +602,14 @@ pub struct Location {
     /// on idempotent requests before response headers are sent downstream.
     retry_status_codes: Box<[u16]>,
 
+    /// Whether buffered non-idempotent requests may be retried before response
+    /// headers are written downstream when Pingora's retry buffer stays intact.
+    retry_non_idempotent: bool,
+
+    /// Whether exhausted primary retries or pre-header upstream errors may
+    /// fail over once to `fallback_upstream`.
+    fallback_on_status: bool,
+
     /// What the requests of this location wait for the upstream, where it
     /// is not what the upstream says for everyone: see
     /// [`Location::apply_timeouts`].
@@ -808,6 +816,8 @@ impl Location {
             max_retries: conf.max_retries,
             max_retry_window: conf.max_retry_window,
             retry_status_codes,
+            retry_non_idempotent: conf.retry_non_idempotent.unwrap_or_default(),
+            fallback_on_status: conf.fallback_on_status.unwrap_or_default(),
             connection_timeout: conf.connection_timeout,
             read_timeout: conf.read_timeout,
             write_timeout: conf.write_timeout,
@@ -1074,6 +1084,12 @@ impl LocationInstance for Location {
     }
     fn should_retry_status(&self, status: u16) -> bool {
         Location::should_retry_status(self, status)
+    }
+    fn retry_non_idempotent(&self) -> bool {
+        self.retry_non_idempotent
+    }
+    fn fallback_on_status(&self) -> bool {
+        self.fallback_on_status
     }
     fn on_response(&self) {
         self.counters.processing.fetch_sub(1, Ordering::Relaxed);
@@ -2280,6 +2296,8 @@ mod tests {
         let default_lo = Location::new("lo", &LocationConf::default()).unwrap();
         assert!(default_lo.retry_status_codes().is_empty());
         assert!(!default_lo.should_retry_status(502));
+        assert_eq!(false, default_lo.retry_non_idempotent());
+        assert_eq!(false, default_lo.fallback_on_status());
 
         let configured = Location::new(
             "lo",
@@ -2287,10 +2305,14 @@ mod tests {
                 retry_status_codes: Some(
                     " 502 , 503, 502, 504 , 429 ".to_string(),
                 ),
+                retry_non_idempotent: Some(true),
+                fallback_on_status: Some(true),
                 ..Default::default()
             },
         )
         .unwrap();
+        assert_eq!(true, configured.retry_non_idempotent());
+        assert_eq!(true, configured.fallback_on_status());
         assert_eq!(&[502, 503, 504, 429], configured.retry_status_codes());
         assert!(configured.should_retry_status(502));
         assert!(configured.should_retry_status(503));

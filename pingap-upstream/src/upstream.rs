@@ -707,6 +707,12 @@ pub struct Upstream {
     /// Whether to use TLS for connections to backend servers
     tls: bool,
 
+    /// Optional pre-validated HTTP `Host` header override sent to backends.
+    host_header: Option<http::HeaderValue>,
+
+    /// Matching pre-parsed URI authority for [`Self::host_header`].
+    host_authority: Option<http::uri::Authority>,
+
     /// Server Name Indication value for TLS connections
     /// Special value "$host" means use the request's Host header
     sni: String,
@@ -1868,6 +1874,33 @@ impl Upstream {
             category: "new_upstream".to_string(),
             message,
         };
+        let (host_header, host_authority) = if let Some(raw) =
+            conf.host.as_deref()
+        {
+            if raw.trim().is_empty()
+                || raw.starts_with('$')
+                || raw.contains('@')
+            {
+                return Err(invalid(format!(
+                    "upstream host {raw:?} is invalid"
+                )));
+            }
+            let header = http::HeaderValue::from_str(raw).map_err(|e| {
+                invalid(format!("upstream host {raw:?} is invalid: {e}"))
+            })?;
+            let authority =
+                raw.parse::<http::uri::Authority>().map_err(|e| {
+                    invalid(format!("upstream host {raw:?} is invalid: {e}"))
+                })?;
+            if authority.as_str() != raw {
+                return Err(invalid(format!(
+                    "upstream host {raw:?} is invalid"
+                )));
+            }
+            (Some(header), Some(authority))
+        } else {
+            (None, None)
+        };
 
         let alpn = match conf.alpn.as_deref().map(str::to_uppercase).as_deref()
         {
@@ -1944,6 +1977,8 @@ impl Upstream {
             health_probe_spec: HealthProbeSpec::from_conf(conf),
             parallel_health_check: built.parallel_health_check,
             update_lock: tokio::sync::Mutex::new(()),
+            host_header,
+            host_authority,
             tls,
             sni,
             lb: built.lb,
@@ -3093,6 +3128,12 @@ impl UpstreamInstance for Upstream {
     }
     fn sends_proxy_protocol(&self) -> bool {
         self.send_proxy_protocol.is_some()
+    }
+    fn host_header(&self) -> Option<&http::HeaderValue> {
+        self.host_header.as_ref()
+    }
+    fn host_authority(&self) -> Option<&http::uri::Authority> {
+        self.host_authority.as_ref()
     }
     fn on_transport_failure(&self, address: &str) {
         let Some(backend_stats) = &self.backend_stats else {
@@ -8041,5 +8082,53 @@ mod tests {
         assert!(!updated.gate.is_gated(&backend_2.addr));
         assert!(backends.ready(backend_2));
         assert_eq!(Some(b2), peer_with_key(&updated, &target_key).await);
+    }
+
+    #[test]
+    fn test_upstream_host_header_and_authority_validation() {
+        let up = Upstream::new(
+            "host-override",
+            &UpstreamConf {
+                addrs: vec!["127.0.0.1:8080".to_string()],
+                host: Some("api.internal:8443".to_string()),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            Some("api.internal:8443"),
+            up.host_header().and_then(|v| v.to_str().ok())
+        );
+        assert_eq!(
+            Some("api.internal:8443"),
+            up.host_authority().map(|a| a.as_str())
+        );
+
+        let none = Upstream::new(
+            "no-host",
+            &UpstreamConf {
+                addrs: vec!["127.0.0.1:8080".to_string()],
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(None, none.host_header());
+        assert_eq!(None, none.host_authority());
+
+        assert_eq!(
+            true,
+            Upstream::new(
+                "bad-host",
+                &UpstreamConf {
+                    addrs: vec!["127.0.0.1:8080".to_string()],
+                    host: Some("user@bad.internal".to_string()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .is_err()
+        );
     }
 }

@@ -953,7 +953,13 @@ export default {
     retryStatusCodes: "重试状态码",
     retryStatusCodesPlaceholder: "输入触发重试的状态码(如 502,503,504)",
     retryStatusCodesTips:
-      "逗号分隔的 4xx/5xx 上游状态码（如 502,503,504,429），仅对幂等请求且尚未向下游发送响应头时触发重试。受 max_retries（未配置时默认 1）与 max_retry_window 约束；上游已返回响应时不会转到备用上游。",
+      "逗号分隔的 4xx/5xx 上游状态码（如 502,503,504,429），尚未向下游发送响应头时对幂等请求（或在开启“重试非幂等请求”时对完整缓冲的非幂等请求）触发重试。受 max_retries（未配置时默认 1）与 max_retry_window 约束。",
+    retryNonIdempotent: "重试非幂等请求",
+    retryNonIdempotentTips:
+      "显式开启后，当请求体完整保存在 Pingora 重试缓冲区（<= 64 KiB）且尚未向下游写入响应头时，允许 POST 等非幂等请求在 retry_status_codes 或响应头前上游错误时重试。默认关闭。",
+    fallbackOnStatus: "状态码/错误转备用上游",
+    fallbackOnStatusTips:
+      "显式开启且配置了 fallback_upstream 时，在主上游重试耗尽（命中 retry_status_codes 或响应头前读/超时/断连错误）后转到 fallback_upstream 重试一次。默认关闭。",
     connectionTimeout: "连接超时",
     connectionTimeoutPlaceholder: "连接上游的超时，例如 3s",
     readTimeout: "读超时",
@@ -1064,6 +1070,10 @@ export default {
     h2PingInterval: "H2 心跳探活间隔",
     h2PingIntervalPlaceholder:
       "输入上游 HTTP/2 PING 心跳探测间隔（如 15s），仅 H2/H2H1 有效",
+    host: "Host 请求头覆盖",
+    hostPlaceholder: "可选的上游 Host 头或 authority（如 api.internal:8443）",
+    hostTips:
+      "覆盖发往该上游的 Host 请求头及 URI authority（若 location 通过 proxy_set_headers 显式设置了 Host，则仍以 location 为准）。",
     sni: "Sni",
     sniPlaceholder: "输入sni的名称（如 api.example.com 或 $host）",
     sniTips:

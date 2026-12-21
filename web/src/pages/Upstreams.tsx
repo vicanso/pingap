@@ -512,6 +512,16 @@ export default function Upstreams() {
       options: newBooleanOptions(),
     },
     {
+      name: "host",
+      section: sec.tls,
+      label: upstreamI18n("host"),
+      placeholder: upstreamI18n("hostPlaceholder"),
+      tips: upstreamI18n("hostTips"),
+      defaultValue: upstreamConfig.host,
+      span: 6,
+      category: ExFormItemCategory.TEXT,
+    },
+    {
       name: "sni",
       section: sec.tls,
       label: upstreamI18n("sni"),

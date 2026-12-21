@@ -608,6 +608,16 @@ pub trait UpstreamInstance: Send + Sync {
     fn sends_proxy_protocol(&self) -> bool {
         false
     }
+    /// Pre-validated `Host` header override configured on this upstream
+    /// (`UpstreamConf::host`), when set.
+    fn host_header(&self) -> Option<&HeaderValue> {
+        None
+    }
+    /// Pre-parsed URI authority matching [`Self::host_header`], used when
+    /// rewriting outgoing request URIs that carry an authority (such as HTTP/2).
+    fn host_authority(&self) -> Option<&http::uri::Authority> {
+        None
+    }
 }
 
 /// Trait for location instance
@@ -660,6 +670,18 @@ pub trait LocationInstance: Send + Sync {
     /// Returns whether an upstream response HTTP status code is eligible for
     /// retrying on this location (`retry_status_codes`).
     fn should_retry_status(&self, _status: u16) -> bool {
+        false
+    }
+    /// Whether buffered non-idempotent requests (such as `POST`) may be
+    /// retried on `retry_status_codes` or pre-header upstream errors while the
+    /// retry buffer has not been truncated (`LocationConf::retry_non_idempotent`).
+    fn retry_non_idempotent(&self) -> bool {
+        false
+    }
+    /// Whether a request may fail over once to [`Self::fallback_upstream`]
+    /// after primary upstream retries are exhausted on `retry_status_codes` or a
+    /// pre-header upstream error (`LocationConf::fallback_on_status`).
+    fn fallback_on_status(&self) -> bool {
         false
     }
 }

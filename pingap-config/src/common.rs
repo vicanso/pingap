@@ -729,6 +729,11 @@ pub struct UpstreamConf {
     #[serde(with = "pingap_util::duration_serde")]
     pub slow_start: Option<Duration>,
 
+    /// Optional HTTP `Host` header (and URI authority) sent to backends of this
+    /// upstream, overriding the client's `Host` unless a location header rule
+    /// replaces it.
+    pub host: Option<String>,
+
     /// Server Name Indication for TLS connections
     pub sni: Option<String>,
 
@@ -950,6 +955,9 @@ impl Validate for UpstreamConf {
         // Validate max h2 streams
         self.validate_max_h2_streams()?;
 
+        // Validate optional Host header override
+        self.validate_host()?;
+
         // Validate the HTTP/1 upgrade policy name
         self.validate_h1_upgrade()?;
 
@@ -1024,6 +1032,28 @@ impl Validate for UpstreamConf {
 }
 
 impl UpstreamConf {
+    fn validate_host(&self) -> Result<()> {
+        let Some(host) = self.host.as_deref() else {
+            return Ok(());
+        };
+        if is_reference(host) {
+            return Ok(());
+        }
+        let valid = !host.trim().is_empty()
+            && !host.starts_with('$')
+            && !host.contains('@')
+            && http::HeaderValue::from_str(host).is_ok()
+            && host
+                .parse::<http::uri::Authority>()
+                .is_ok_and(|auth| auth.as_str() == host);
+        if !valid {
+            return Err(Error::Invalid {
+                message: format!("upstream host {host:?} is invalid"),
+            });
+        }
+        Ok(())
+    }
+
     /// Determines the appropriate service discovery mechanism:
     /// - Returns configured discovery if set
     /// - Returns DNS discovery if any address contains a hostname
@@ -1456,6 +1486,17 @@ pub struct LocationConf {
     /// Comma-separated upstream HTTP status codes (400..=599) on which an
     /// idempotent request is retried before response headers are sent downstream.
     pub retry_status_codes: Option<String>,
+
+    /// Whether buffered non-idempotent requests (such as `POST`) may be
+    /// retried on `retry_status_codes` or pre-header `error_while_proxy`
+    /// errors while Pingora's retry buffer has not been truncated. Defaults
+    /// to `false` when unset.
+    pub retry_non_idempotent: Option<bool>,
+
+    /// Whether a request may fail over once to `fallback_upstream` after
+    /// primary upstream retries are exhausted on `retry_status_codes` or a
+    /// pre-header `error_while_proxy` error. Defaults to `false` when unset.
+    pub fallback_on_status: Option<bool>,
 
     /// Timeout for establishing a connection to the upstream, for the
     /// requests of this location, in place of the upstream's own.
@@ -7198,5 +7239,80 @@ upstream = "u"
         )
         .unwrap();
         assert_eq!(true, paired.validate().is_ok());
+    }
+
+    #[test]
+    fn test_upstream_host_and_location_retry_fallback_opts() {
+        assert_eq!(None, UpstreamConf::default().host);
+        assert_eq!(None, LocationConf::default().retry_non_idempotent);
+        assert_eq!(None, LocationConf::default().fallback_on_status);
+
+        for ok_host in [
+            "backend.internal",
+            "backend.internal:8443",
+            "[::1]:8443",
+            "127.0.0.1:8080",
+            "$ENV:UPSTREAM_HOST",
+        ] {
+            let cfg = UpstreamConf {
+                addrs: vec!["127.0.0.1:8080".to_string()],
+                host: Some(ok_host.to_string()),
+                ..Default::default()
+            };
+            assert_eq!(true, cfg.validate().is_ok(), "{ok_host:?}");
+        }
+
+        for bad_host in [
+            "",
+            "   ",
+            "bad host",
+            " a.com ",
+            "a.com\r\nb",
+            "a.com\n",
+            "user@a.com",
+            "http://a.com",
+            "a.com/path",
+            "$host",
+        ] {
+            let cfg = UpstreamConf {
+                addrs: vec!["127.0.0.1:8080".to_string()],
+                host: Some(bad_host.to_string()),
+                ..Default::default()
+            };
+            let err = cfg.validate().expect_err(bad_host).to_string();
+            assert_eq!(
+                true,
+                err.contains("upstream host"),
+                "{bad_host:?}: {err}"
+            );
+        }
+
+        let loc_cfg = convert_pingap_config(
+            br#"
+[upstreams.primary]
+addrs = ["127.0.0.1:8080"]
+host = "primary.internal"
+
+[upstreams.backup]
+addrs = ["127.0.0.1:8081"]
+host = "backup.internal:8443"
+
+[locations.api]
+upstream = "primary"
+fallback_upstream = "backup"
+retry_status_codes = "429,503"
+retry_non_idempotent = true
+fallback_on_status = true
+"#,
+            false,
+        )
+        .unwrap();
+        loc_cfg.validate().unwrap();
+        assert_eq!(
+            Some("primary.internal".to_string()),
+            loc_cfg.upstreams["primary"].host
+        );
+        assert_eq!(Some(true), loc_cfg.locations["api"].retry_non_idempotent);
+        assert_eq!(Some(true), loc_cfg.locations["api"].fallback_on_status);
     }
 }

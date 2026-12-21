@@ -1972,6 +1972,7 @@ sni_routes = { "api.example.com" = "tls_api", "*.app.example.com" = "tls_api" }
         let toml_input = r#"
 [upstreams.backend]
 addrs = ["127.0.0.1:8080"]
+host = "backend.internal:8443"
 slow_start = "30s"
 
 [locations.api]
@@ -1979,12 +1980,18 @@ upstream = "backend"
 path = "/api"
 max_retries = 2
 retry_status_codes = "502,503,504,429"
+retry_non_idempotent = true
+fallback_on_status = true
 "#;
         let hcl = convert_toml_to_hcl(toml_input).unwrap();
         let toml_back = convert_hcl_to_toml(&hcl).unwrap();
         let config =
             convert_pingap_config(toml_back.as_bytes(), false).unwrap();
         config.validate().unwrap();
+        assert_eq!(
+            Some("backend.internal:8443".to_string()),
+            config.upstreams["backend"].host
+        );
         assert_eq!(
             Some(std::time::Duration::from_secs(30)),
             config.upstreams["backend"].slow_start
@@ -1993,6 +2000,8 @@ retry_status_codes = "502,503,504,429"
             Some("502,503,504,429".to_string()),
             config.locations["api"].retry_status_codes
         );
+        assert_eq!(Some(true), config.locations["api"].retry_non_idempotent);
+        assert_eq!(Some(true), config.locations["api"].fallback_on_status);
     }
 
     #[test]

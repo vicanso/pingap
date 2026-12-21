@@ -45,6 +45,7 @@ use pingap_core::HttpResponse;
 use pingap_core::LocationInstance;
 use pingap_core::PluginProvider;
 use pingap_core::ProxyProtocolTlvs;
+use pingap_core::UpstreamInstance;
 use pingap_core::new_internal_error;
 use pingap_core::{
     CompressionStat, Ctx, PluginChainFlags, PluginStep, RequestPluginResult,
@@ -883,6 +884,25 @@ impl ListenerParams {
     }
 }
 
+#[inline]
+fn request_method_retryable(session: &Session, ctx: &Ctx) -> bool {
+    session.req_header().method.is_idempotent()
+        || (ctx
+            .upstream
+            .location_instance
+            .as_deref()
+            .is_some_and(LocationInstance::retry_non_idempotent)
+            && !session.as_ref().retry_buffer_truncated()
+            && session.response_written().is_none())
+}
+
+#[inline]
+fn within_retry_window(ctx: &Ctx) -> bool {
+    ctx.upstream
+        .max_retry_window
+        .is_none_or(|w| ctx.timing.created_at.elapsed() <= w)
+}
+
 /// Whether an upstream HTTP response `status` should trigger a retry on
 /// another backend under `retry_status_codes`.
 fn should_retry_upstream_status(
@@ -892,18 +912,117 @@ fn should_retry_upstream_status(
 ) -> bool {
     session.subrequest_ctx.is_none()
         && session.response_written().is_none()
-        && session.req_header().method.is_idempotent()
+        && !ctx.upstream.fallback
+        && request_method_retryable(session, ctx)
         && !session.as_ref().retry_buffer_truncated()
         && ctx
             .upstream
             .location_instance
             .as_ref()
             .is_some_and(|loc| loc.should_retry_status(status.as_u16()))
-        && ctx
-            .upstream
-            .max_retry_window
-            .is_none_or(|w| ctx.timing.created_at.elapsed() <= w)
+        && within_retry_window(ctx)
         && ctx.upstream.retries < ctx.upstream.max_retries.unwrap_or(1)
+}
+
+/// Whether an upstream HTTP response `status` matching `retry_status_codes`
+/// should fail over once to `fallback_upstream` when primary retries are
+/// exhausted (`LocationConf::fallback_on_status`).
+fn should_fallback_on_status(
+    session: &Session,
+    ctx: &Ctx,
+    status: StatusCode,
+) -> bool {
+    let Some(location) = ctx.upstream.location_instance.as_deref() else {
+        return false;
+    };
+    location.fallback_on_status()
+        && !ctx.upstream.fallback
+        && !location.fallback_upstream().is_empty()
+        && session.subrequest_ctx.is_none()
+        && session.response_written().is_none()
+        && request_method_retryable(session, ctx)
+        && !session.as_ref().retry_buffer_truncated()
+        && location.should_retry_status(status.as_u16())
+        && within_retry_window(ctx)
+}
+
+fn is_pre_header_fallback_error(
+    e: &pingora::Error,
+    session: &Session,
+    ctx: &Ctx,
+    retrying_status: bool,
+) -> bool {
+    if session.subrequest_ctx.is_some()
+        || session.response_written().is_some()
+        || session.as_ref().retry_buffer_truncated()
+    {
+        return false;
+    }
+    if retrying_status {
+        return true;
+    }
+    e.esource() == &pingora::ErrorSource::Upstream
+        && ctx.upstream.status.is_none()
+        && (matches!(
+            e.etype(),
+            pingora::ErrorType::ReadTimedout
+                | pingora::ErrorType::WriteTimedout
+                | pingora::ErrorType::ConnectionClosed
+                | pingora::ErrorType::ReadError
+                | pingora::ErrorType::WriteError
+                | pingora::ErrorType::H2Error
+                | pingora::ErrorType::InvalidH2
+        ) || *e.etype()
+            == pingora::protocols::http::v2::client::PING_TIMEDOUT)
+}
+
+fn should_fallback_in_error_while_proxy(
+    e: &pingora::Error,
+    session: &Session,
+    ctx: &Ctx,
+    connection_only: bool,
+    retrying_status: bool,
+) -> bool {
+    if connection_only || ctx.upstream.fallback || !within_retry_window(ctx) {
+        return false;
+    }
+    let Some(location) = ctx.upstream.location_instance.as_deref() else {
+        return false;
+    };
+    if !location.fallback_on_status()
+        || location.fallback_upstream().is_empty()
+        || !request_method_retryable(session, ctx)
+    {
+        return false;
+    }
+    is_pre_header_fallback_error(e, session, ctx, retrying_status)
+}
+
+fn apply_upstream_host_override(
+    upstream: Option<&dyn UpstreamInstance>,
+    upstream_request: &mut RequestHeader,
+) -> pingora::Result<()> {
+    let Some(host_header) = upstream.and_then(UpstreamInstance::host_header)
+    else {
+        return Ok(());
+    };
+    upstream_request
+        .insert_header(http::header::HOST, host_header.clone())
+        .map_err(|e| new_internal_error(500, e))?;
+    if upstream_request.uri.authority().is_some() {
+        let authority =
+            match upstream.and_then(UpstreamInstance::host_authority) {
+                Some(authority) => authority.clone(),
+                None => http::uri::Authority::try_from(host_header.as_bytes())
+                    .map_err(|e| new_internal_error(500, e))?,
+            };
+        let mut parts = upstream_request.uri.clone().into_parts();
+        parts.authority = Some(authority);
+        let uri = http::Uri::from_parts(parts)
+            .map_err(|e| new_internal_error(500, e))?;
+        upstream_request.set_uri(uri);
+    }
+    Ok(())
 }
 
 /// Evaluates all [`pingap_core::UpstreamAttemptHook`]s against `status` (even
@@ -2971,7 +3090,12 @@ impl ProxyHttp for Server {
             )
         };
         let location = ctx.upstream.location_instance.clone();
-        let fallback = if ctx.upstream.status_retried {
+        let fallback = if ctx.upstream.status_retried
+            && !ctx.upstream.fallback
+            && !location
+                .as_deref()
+                .is_some_and(LocationInstance::fallback_on_status)
+        {
             None
         } else {
             location
@@ -3208,8 +3332,7 @@ impl ProxyHttp for Server {
         // or not (a POST), so it is read before the retry is decided.
         let stale_connection =
             client_reused && matches!(e.retry, pingora::RetryType::ReusedOnly);
-        if (!retrying_credential
-            && !session.req_header().method.is_idempotent())
+        if (!retrying_credential && !request_method_retryable(session, ctx))
             || session.as_ref().retry_buffer_truncated()
         {
             e.set_retry(false);
@@ -3245,6 +3368,19 @@ impl ProxyHttp for Server {
             connection_only,
             retrying_status,
         );
+        if !e.retry()
+            && should_fallback_in_error_while_proxy(
+                &e,
+                session,
+                ctx,
+                connection_only,
+                retrying_status,
+            )
+        {
+            ctx.upstream.fallback = true;
+            ctx.upstream.retries = ctx.upstream.retries.saturating_add(1);
+            e.set_retry(true);
+        }
         if e.retry() {
             ctx.upstream.status = None;
             ctx.upstream.header_wait_started_at = None;
@@ -3281,9 +3417,14 @@ impl ProxyHttp for Server {
         // With no retry of the upstream left, or none set, the fallback of
         // the location, once: nothing of the request has been sent yet,
         // whatever its method.
-        let may_fall_back = within_window
+        let may_fall_back = within_retry_window(ctx)
             && !ctx.upstream.fallback
-            && !ctx.upstream.status_retried
+            && (!ctx.upstream.status_retried
+                || ctx
+                    .upstream
+                    .location_instance
+                    .as_deref()
+                    .is_some_and(LocationInstance::fallback_on_status))
             && ctx.upstream.location_instance.as_ref().is_some_and(
                 |location| !location.fallback_upstream().is_empty(),
             );
@@ -3314,6 +3455,10 @@ impl ProxyHttp for Server {
         // Ahead of the location's headers, which may say otherwise.
         #[cfg(feature = "tracing")]
         inject_trace_context(&self.name, ctx, upstream_response);
+        apply_upstream_host_override(
+            ctx.upstream.upstream_instance.as_deref(),
+            upstream_response,
+        )?;
         set_append_proxy_headers(session, ctx, upstream_response);
         close_unreusable_proxy_protocol_upstream(
             session,
@@ -3753,6 +3898,7 @@ impl ProxyHttp for Server {
                 ctx,
                 upstream_response.status,
             )
+            || should_fallback_on_status(session, ctx, upstream_response.status)
         {
             ctx.state.retrying_credential = retry_cred;
             ctx.upstream.status_retried = true;
@@ -13872,5 +14018,619 @@ ja4 = false
 
         drop(_cleanup);
         let _ = tokio::time::timeout(Duration::from_secs(2), srv_task).await;
+    }
+
+    fn new_multi_server_from(toml_data: &str) -> Server {
+        let pingap_conf = PingapConfig::new(toml_data.as_ref(), false).unwrap();
+        let locations: AHashMap<String, Arc<Location>> = pingap_conf
+            .locations
+            .iter()
+            .map(|(name, conf)| {
+                (name.clone(), Arc::new(Location::new(name, conf).unwrap()))
+            })
+            .collect();
+        let upstreams: AHashMap<String, Arc<Upstream>> = pingap_conf
+            .upstreams
+            .iter()
+            .map(|(name, conf)| {
+                (
+                    name.clone(),
+                    Arc::new(Upstream::new(name, conf, None).unwrap()),
+                )
+            })
+            .collect();
+
+        struct NoopPlugin;
+        impl Plugin for NoopPlugin {}
+        struct TmpPluginLoader;
+        impl PluginProvider for TmpPluginLoader {
+            fn get(&self, _name: &str) -> Option<Arc<dyn Plugin>> {
+                Some(Arc::new(NoopPlugin))
+            }
+        }
+        struct MapLocationLoader(AHashMap<String, Arc<Location>>);
+        impl LocationProvider for MapLocationLoader {
+            fn get(&self, name: &str) -> Option<Arc<Location>> {
+                self.0.get(name).cloned()
+            }
+            fn stats(&self) -> HashMap<String, LocationStats> {
+                HashMap::new()
+            }
+        }
+        struct MapUpstreamLoader(AHashMap<String, Arc<Upstream>>);
+        impl UpstreamProvider for MapUpstreamLoader {
+            fn get(&self, name: &str) -> Option<Arc<Upstream>> {
+                self.0.get(name).cloned()
+            }
+            fn list(&self) -> Vec<(String, Arc<Upstream>)> {
+                self.0.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+            }
+        }
+        struct MapServerLocationsLoader(Arc<crate::ServerLocationRoute>);
+        impl ServerLocationsProvider for MapServerLocationsLoader {
+            fn get(
+                &self,
+                _name: &str,
+            ) -> Option<Arc<crate::ServerLocationRoute>> {
+                Some(self.0.clone())
+            }
+        }
+        struct EmptyCertLoader;
+        impl CertificateProvider for EmptyCertLoader {
+            fn get(&self, _sni: &str) -> Option<Arc<TlsCertificate>> {
+                None
+            }
+            fn list(&self) -> Arc<DynamicCertificates> {
+                Arc::new(AHashMap::new())
+            }
+            fn store(&self, _data: DynamicCertificates) {}
+        }
+
+        let confs = parse_from_conf(pingap_conf);
+        let route = Arc::new(crate::ServerLocationRoute::build(
+            confs[0].locations.clone(),
+            |name| locations.get(name).cloned(),
+        ));
+        let file = tempfile::NamedTempFile::with_suffix(".toml").unwrap();
+        Server::new(
+            &confs[0],
+            AppContext {
+                logger: None,
+                config_manager: Arc::new(
+                    new_file_config_manager(&file.path().to_string_lossy())
+                        .unwrap(),
+                ),
+                server_locations_provider: Arc::new(MapServerLocationsLoader(
+                    route,
+                )),
+                location_provider: Arc::new(MapLocationLoader(locations)),
+                upstream_provider: Arc::new(MapUpstreamLoader(upstreams)),
+                plugin_provider: Arc::new(TmpPluginLoader),
+                certificate_provider: Arc::new(EmptyCertLoader),
+            },
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_upstream_host_override_h1_h2_priority_and_failover() {
+        let toml = r#"
+[upstreams.primary]
+addrs = ["127.0.0.1:5000"]
+host = "primary.internal"
+
+[upstreams.backup]
+addrs = ["127.0.0.1:5001"]
+host = "backup.internal:8443"
+
+[upstreams.plain]
+addrs = ["127.0.0.1:5002"]
+
+[locations.lo_override]
+upstream = "primary"
+fallback_upstream = "backup"
+path = "/with-host"
+
+[locations.lo_set_wins]
+upstream = "primary"
+proxy_set_headers = ["Host: location.override.example"]
+path = "/loc-wins"
+
+[locations.lo_plain]
+upstream = "plain"
+path = "/plain"
+
+[servers.test]
+addr = "127.0.0.1:0"
+locations = ["lo_override", "lo_set_wins", "lo_plain"]
+"#;
+        let server = new_multi_server_from(toml);
+
+        // 1. Primary upstream `host` overrides H1 `Host` header.
+        let (mut s1, _c1) = new_duplex_session(
+            "GET /with-host HTTP/1.1\r\nHost: client.example.com\r\n\r\n",
+        )
+        .await;
+        let mut ctx1 = Ctx::default();
+        server
+            .early_request_filter(&mut s1, &mut ctx1)
+            .await
+            .unwrap();
+        let _ = server.upstream_peer(&mut s1, &mut ctx1).await.unwrap();
+        let mut req1 = s1.req_header().clone();
+        server
+            .upstream_request_filter(&mut s1, &mut req1, &mut ctx1)
+            .await
+            .unwrap();
+        assert_eq!(
+            Some("primary.internal"),
+            req1.headers
+                .get(http::header::HOST)
+                .and_then(|v| v.to_str().ok())
+        );
+
+        // 2. HTTP/2 / absolute URI authority is updated together with `Host`.
+        let mut req_h2 =
+            RequestHeader::build("GET", b"/with-host", None).unwrap();
+        req_h2.set_version(http::Version::HTTP_2);
+        req_h2.set_uri(http::Uri::from_static(
+            "https://client.example.com/with-host?x=1",
+        ));
+        server
+            .upstream_request_filter(&mut s1, &mut req_h2, &mut ctx1)
+            .await
+            .unwrap();
+        assert_eq!(
+            Some("primary.internal"),
+            req_h2
+                .headers
+                .get(http::header::HOST)
+                .and_then(|v| v.to_str().ok())
+        );
+        assert_eq!(
+            Some("primary.internal"),
+            req_h2.uri.authority().map(|a| a.as_str())
+        );
+
+        // 3. Switching upstream via fallback or traffic splitting applies the
+        //    new target's configured `Host`.
+        ctx1.upstream.fallback = true;
+        let _ = server.upstream_peer(&mut s1, &mut ctx1).await.unwrap();
+        assert_eq!("backup", ctx1.upstream.name.as_ref());
+        let mut req_backup = s1.req_header().clone();
+        server
+            .upstream_request_filter(&mut s1, &mut req_backup, &mut ctx1)
+            .await
+            .unwrap();
+        assert_eq!(
+            Some("backup.internal:8443"),
+            req_backup
+                .headers
+                .get(http::header::HOST)
+                .and_then(|v| v.to_str().ok())
+        );
+
+        let mut ctx_split = Ctx::default();
+        server
+            .early_request_filter(&mut s1, &mut ctx_split)
+            .await
+            .unwrap();
+        ctx_split.upstream.name = "plain".into();
+        let _ = server.upstream_peer(&mut s1, &mut ctx_split).await.unwrap();
+        let mut req_plain = s1.req_header().clone();
+        server
+            .upstream_request_filter(&mut s1, &mut req_plain, &mut ctx_split)
+            .await
+            .unwrap();
+        assert_eq!(
+            Some("client.example.com"),
+            req_plain
+                .headers
+                .get(http::header::HOST)
+                .and_then(|v| v.to_str().ok())
+        );
+
+        // 4. Location `proxy_set_headers` `Host` runs after upstream `host` and wins.
+        let (mut s2, _c2) = new_duplex_session(
+            "GET /loc-wins HTTP/1.1\r\nHost: client.example.com\r\n\r\n",
+        )
+        .await;
+        let mut ctx2 = Ctx::default();
+        server
+            .early_request_filter(&mut s2, &mut ctx2)
+            .await
+            .unwrap();
+        let _ = server.upstream_peer(&mut s2, &mut ctx2).await.unwrap();
+        let mut req2 = s2.req_header().clone();
+        server
+            .upstream_request_filter(&mut s2, &mut req2, &mut ctx2)
+            .await
+            .unwrap();
+        assert_eq!(
+            Some("location.override.example"),
+            req2.headers
+                .get(http::header::HOST)
+                .and_then(|v| v.to_str().ok())
+        );
+    }
+
+    #[tokio::test]
+    async fn test_retry_non_idempotent_buffered_vs_truncated_and_default() {
+        use pingora::upstreams::peer::HttpPeer;
+        use pingora::{Error, ErrorType, RetryType};
+
+        let base_toml = r#"
+[upstreams.charts]
+addrs = ["127.0.0.1:5000", "127.0.0.1:5001"]
+
+[locations.lo]
+upstream = "charts"
+path = "/"
+max_retries = 1
+retry_status_codes = "503"
+
+[servers.test]
+addr = "127.0.0.1:0"
+locations = ["lo"]
+"#;
+        // Default (`retry_non_idempotent` unset): POST is NOT retried on 503
+        // or on reused stale connections.
+        let default_srv = new_server_from(base_toml, None);
+        let req_post = b"POST /submit HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\n\r\nping";
+        let mock_default = Builder::new().read(req_post).build();
+        let mut s_default = Session::new_h1(Box::new(mock_default));
+        s_default.read_request().await.unwrap();
+        let mut ctx_default = Ctx::default();
+        default_srv
+            .early_request_filter(&mut s_default, &mut ctx_default)
+            .await
+            .unwrap();
+        let mut resp503 = ResponseHeader::build(503, None).unwrap();
+        default_srv
+            .upstream_response_filter(
+                &mut s_default,
+                &mut resp503,
+                &mut ctx_default,
+            )
+            .await
+            .unwrap();
+        assert_eq!(false, ctx_default.state.retrying_status);
+
+        let peer = HttpPeer::new("127.0.0.1:5000", false, String::new());
+        let mut stale_err = Error::new_up(ErrorType::ConnectionClosed);
+        stale_err.retry = RetryType::ReusedOnly;
+        let out_default = default_srv.error_while_proxy(
+            &peer,
+            &mut s_default,
+            stale_err,
+            &mut ctx_default,
+            true,
+        );
+        assert_eq!(false, out_default.retry());
+
+        // Opt-in `retry_non_idempotent = true` retries buffered POST on 503.
+        let opt_in_toml = base_toml.replace(
+            "retry_status_codes = \"503\"",
+            "retry_status_codes = \"503\"\nretry_non_idempotent = true",
+        );
+        let opt_srv = new_server_from(&opt_in_toml, None);
+        let mock_post = Builder::new().read(req_post).build();
+        let mut s_post = Session::new_h1(Box::new(mock_post));
+        s_post.read_request().await.unwrap();
+        s_post.as_mut().enable_retry_buffering();
+        assert_eq!(
+            Some(bytes::Bytes::from_static(b"ping")),
+            s_post.read_request_body().await.unwrap()
+        );
+        assert_eq!(false, s_post.as_ref().retry_buffer_truncated());
+
+        let mut ctx_post = Ctx::default();
+        opt_srv
+            .early_request_filter(&mut s_post, &mut ctx_post)
+            .await
+            .unwrap();
+        let _ = opt_srv
+            .upstream_peer(&mut s_post, &mut ctx_post)
+            .await
+            .unwrap();
+        let err_status = opt_srv
+            .upstream_response_filter(&mut s_post, &mut resp503, &mut ctx_post)
+            .await
+            .unwrap_err();
+        assert_eq!(true, ctx_post.state.retrying_status);
+        let out_post = opt_srv.error_while_proxy(
+            &peer,
+            &mut s_post,
+            err_status,
+            &mut ctx_post,
+            false,
+        );
+        assert_eq!(true, out_post.retry());
+        assert_eq!(1, ctx_post.upstream.retries);
+
+        // Truncated POST body (> 64 KiB) is NOT retried even with `retry_non_idempotent = true`.
+        let big_body = vec![b'x'; 70 * 1024];
+        let mut req_big = format!(
+            "POST /upload HTTP/1.1\r\nHost: a\r\nContent-Length: {}\r\n\r\n",
+            big_body.len()
+        )
+        .into_bytes();
+        req_big.extend_from_slice(&big_body);
+        let mock_big = Builder::new().read(&req_big).build();
+        let mut s_big = Session::new_h1(Box::new(mock_big));
+        s_big.read_request().await.unwrap();
+        s_big.as_mut().enable_retry_buffering();
+        while s_big.read_request_body().await.unwrap().is_some() {}
+        assert_eq!(true, s_big.as_ref().retry_buffer_truncated());
+
+        let mut ctx_big = Ctx::default();
+        opt_srv
+            .early_request_filter(&mut s_big, &mut ctx_big)
+            .await
+            .unwrap();
+        let mut resp503_big = ResponseHeader::build(503, None).unwrap();
+        opt_srv
+            .upstream_response_filter(
+                &mut s_big,
+                &mut resp503_big,
+                &mut ctx_big,
+            )
+            .await
+            .unwrap();
+        assert_eq!(false, ctx_big.state.retrying_status);
+    }
+
+    #[tokio::test]
+    async fn test_fallback_on_status_live_http_and_pre_header_error_failover() {
+        use pingora::apps::ServerApp;
+        use pingora::protocols::GetSocketDigest;
+        use pingora::protocols::l4::stream::Stream as L4Stream;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn spawn_one_shot_http<F, Fut>(handler: F) -> String
+        where
+            F: Fn(tokio::net::TcpStream) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = ()> + Send + 'static,
+        {
+            let listener =
+                tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handler = Arc::new(handler);
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let h = handler.clone();
+                    tokio::spawn(async move { h(stream).await });
+                }
+            });
+            addr.to_string()
+        }
+
+        async fn read_http_req_with_body(
+            stream: &mut tokio::net::TcpStream,
+        ) -> String {
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_len = 0usize;
+            loop {
+                let n = stream.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if header_end.is_none()
+                    && let Some(pos) =
+                        buf.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    header_end = Some(pos + 4);
+                    let head = String::from_utf8_lossy(&buf[..pos]);
+                    content_len = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                }
+                if let Some(end) = header_end
+                    && buf.len() >= end + content_len
+                {
+                    break;
+                }
+            }
+            String::from_utf8_lossy(&buf).into_owned()
+        }
+
+        async fn send_http(addr: std::net::SocketAddr, raw: &str) -> String {
+            let mut client =
+                tokio::net::TcpStream::connect(addr).await.unwrap();
+            client.write_all(raw.as_bytes()).await.unwrap();
+            let mut out = Vec::new();
+            client.read_to_end(&mut out).await.unwrap();
+            String::from_utf8_lossy(&out).into_owned()
+        }
+
+        let primary_reqs =
+            Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let backup_reqs =
+            Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let p_seen = primary_reqs.clone();
+        let b_seen = backup_reqs.clone();
+
+        // Primary returns 429 on `/post-429`, returns 503 on `/get-503` and `/no-fallback`,
+        // sleeps past `read_timeout` on `/timeout`, and drops immediately on `/drop`.
+        let primary_addr = spawn_one_shot_http(move |mut stream| {
+            let seen = p_seen.clone();
+            async move {
+                let req = read_http_req_with_body(&mut stream).await;
+                let first_line = req.lines().next().unwrap_or("").to_string();
+                seen.lock().push(req.clone());
+                if first_line.contains("/drop") {
+                    drop(stream);
+                    return;
+                }
+                if first_line.contains("/timeout") {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    return;
+                }
+                let status = if first_line.contains("/post-429") {
+                    "429 Too Many Requests"
+                } else {
+                    "503 Service Unavailable"
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: 7\r\nConnection: close\r\n\r\nprimary"
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        })
+        .await;
+
+        let backup_fail_mode =
+            Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let b_fail = backup_fail_mode.clone();
+        let backup_addr = spawn_one_shot_http(move |mut stream| {
+            let seen = b_seen.clone();
+            let fail_mode = b_fail.clone();
+            async move {
+                let req = read_http_req_with_body(&mut stream).await;
+                seen.lock().push(req);
+                if fail_mode.load(Ordering::Relaxed) {
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 6\r\nConnection: close\r\n\r\nb-down")
+                        .await;
+                } else {
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nbackup")
+                        .await;
+                }
+            }
+        })
+        .await;
+
+        let toml = format!(
+            r#"
+[upstreams.primary]
+addrs = ["{primary_addr}"]
+host = "primary.llm.internal"
+read_timeout = "80ms"
+
+[upstreams.backup]
+addrs = ["{backup_addr}"]
+host = "backup.llm.internal"
+
+[locations.lo_opt_in]
+upstream = "primary"
+fallback_upstream = "backup"
+path = "/api/"
+max_retries = 0
+retry_status_codes = "429,503"
+retry_non_idempotent = true
+fallback_on_status = true
+
+[locations.lo_default]
+upstream = "primary"
+fallback_upstream = "backup"
+path = "/default"
+retry_status_codes = "503"
+
+[servers.proxy]
+addr = "127.0.0.1:0"
+locations = ["lo_opt_in", "lo_default"]
+"#,
+        );
+        let server = new_multi_server_from(&toml);
+        let conf = Arc::new(configuration::ServerConf::default());
+        let mut http_logic = http_proxy(&conf, server);
+        http_logic.server_options = Some(HttpServerOptions::default());
+        let app = Arc::new(http_logic);
+        let listener =
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let proxy_task = tokio::spawn(async move {
+            while let Ok((accepted, _)) = listener.accept().await {
+                let app = app.clone();
+                let rx = rx.clone();
+                tokio::spawn(async move {
+                    let mut stream = L4Stream::from(accepted);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::io::AsRawFd;
+                        let fd = stream.as_raw_fd();
+                        stream.set_socket_digest(
+                            pingora::protocols::SocketDigest::from_raw_fd(fd),
+                        );
+                    }
+                    let _ = app.process_new(Box::new(stream), &rx).await;
+                });
+            }
+        });
+
+        // 1. Live POST -> primary gets Host `primary.llm.internal` and returns 429;
+        //    proxy fails over once to `backup` with Host `backup.llm.internal` and intact body.
+        let r1 = send_http(
+            proxy_addr,
+            "POST /api/post-429 HTTP/1.1\r\nHost: edge.test\r\nContent-Length: 11\r\nConnection: close\r\n\r\nhello-world",
+        )
+        .await;
+        assert!(r1.starts_with("HTTP/1.1 200 OK"), "{r1}");
+        assert!(r1.ends_with("backup"), "{r1}");
+        assert_eq!(1, primary_reqs.lock().len());
+        assert_eq!(1, backup_reqs.lock().len());
+        assert!(primary_reqs.lock()[0].contains("primary.llm.internal"));
+        assert!(backup_reqs.lock()[0].contains("backup.llm.internal"));
+        assert!(backup_reqs.lock()[0].ends_with("hello-world"));
+
+        // 2. Live GET -> 503 on primary fails over to `backup`.
+        let r2 = send_http(
+            proxy_addr,
+            "GET /api/get-503 HTTP/1.1\r\nHost: edge.test\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(r2.starts_with("HTTP/1.1 200 OK"), "{r2}");
+        assert!(r2.ends_with("backup"), "{r2}");
+
+        // 3. Pre-header disconnect & read timeout fail over once to `backup`.
+        let r3 = send_http(
+            proxy_addr,
+            "POST /api/drop HTTP/1.1\r\nHost: edge.test\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndrop",
+        )
+        .await;
+        assert!(r3.starts_with("HTTP/1.1 200 OK"), "{r3}");
+        let r4 = send_http(
+            proxy_addr,
+            "GET /api/timeout HTTP/1.1\r\nHost: edge.test\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(r4.starts_with("HTTP/1.1 200 OK"), "{r4}");
+
+        // 4. Fallback returns 503: tried ONCE, never loops back or falls back twice.
+        let p_before = primary_reqs.lock().len();
+        let b_before = backup_reqs.lock().len();
+        backup_fail_mode.store(true, Ordering::Relaxed);
+        let r5 = send_http(
+            proxy_addr,
+            "GET /api/get-503 HTTP/1.1\r\nHost: edge.test\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(r5.starts_with("HTTP/1.1 503 Service Unavailable"), "{r5}");
+        assert_eq!(p_before + 1, primary_reqs.lock().len());
+        assert_eq!(b_before + 1, backup_reqs.lock().len());
+        backup_fail_mode.store(false, Ordering::Relaxed);
+
+        // 5. Default location (`fallback_on_status` unset): 503 does NOT fall back.
+        let b_before_def = backup_reqs.lock().len();
+        let r6 = send_http(
+            proxy_addr,
+            "GET /default/no-fallback HTTP/1.1\r\nHost: edge.test\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(r6.starts_with("HTTP/1.1 503 Service Unavailable"), "{r6}");
+        assert_eq!(b_before_def, backup_reqs.lock().len());
+
+        proxy_task.abort();
     }
 }

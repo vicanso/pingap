@@ -43,6 +43,7 @@
   - **连接超时**：连接、读、写与空闲超时的细粒度控制。
   - **TCP 控制**：TCP keepalive、缓冲区大小与 TCP Fast Open 等高级选项。`tcp_idle`、`tcp_interval`、`tcp_probe_count`、`tcp_user_timeout`（仅 Linux）只要配置了其中一项就开启 keepalive，没有配置的项取内核默认值（7200s、75s、探测 9 次），所以 `tcp_user_timeout` 可以单独使用。空闲时间和间隔至少 `1s`，探测次数在 1 到 16 之间。
   - **请求头策略**：默认按 RFC 9110 的要求，在请求到达后端前剥离 hop-by-hop 头与 `Connection` 提名的头，且只转发 WebSocket 升级。每条规则都可按上游单独放宽（`strip_hop_by_hop`、`strip_connection_nominated`、`reject_malformed_connection_nominations`、`h1_upgrade`），供仍依赖旧透传行为的后端使用，例如 Docker `attach`/`exec` 或 h2c 升级。
+  - **按上游覆盖 `Host`（`host`）**：在 upstream 上设置 `host`（校验为不含 userinfo 的非空合法 `HeaderValue` 与 URI `Authority`）后，Pingap 会在应用 location 的 `proxy_set_headers` / `proxy_add_headers` **之前** 将发往该上游的请求 `Host` 头与 URI authority（适用于 HTTP/2 与绝对 URI）设为该值；因此 location 显式设置的 `Host` 仍优先生效，同时主上游、`fallback_upstream` 与 `traffic_splitting` 目标可各自使用独立的后端域名。
   - **向后端发送 PROXY protocol**：`send_proxy_protocol = "v1"`（一行文本）或 `"v2"`（二进制）让发往后端的每条连接都以 PROXY protocol 头开始，说明这条连接是替哪个客户端建立的：客户端从哪里来，连到了本代理的哪个地址。用于会读这个头的后端（nginx 的 `listen 8080 proxy_protocol;`、HAProxy 的 `bind ... accept-proxy`、另一个开了 `proxy_protocol = true` 的 pingap），它们从连接本身得到客户端地址，不需要信任 `X-Forwarded-For`。不读这个头的后端会把它当成格式错误的请求，所以两边要么都开，要么都不开。不配置则不发送。
     - 头在连接上所有内容之前，包括配了 `sni` 的上游的 TLS 握手；HTTP/1.1 和 HTTP/2 的后端都会发送。
     - 源地址是请求所在连接的对端地址，也就是 `$remote_addr`，不会取 `X-Forwarded-For` 或 `X-Real-IP` 里的地址：前面有 CDN 时，后端得到的是 CDN 的地址。在开了 `proxy_protocol = true` 的 server 上，它是负载均衡器在头里给出的地址，所以客户端地址可以经过两层一路传下去。目的地址是连接到达的本代理地址，不是 server 读到的头里的目的地址。

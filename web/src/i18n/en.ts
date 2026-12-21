@@ -1015,7 +1015,13 @@ export default {
     retryStatusCodesPlaceholder:
       "Input status codes to retry(e.g. 502,503,504)",
     retryStatusCodesTips:
-      "Comma-separated 4xx/5xx upstream status codes (e.g. 502,503,504,429) that trigger a retry on idempotent requests before response headers are sent downstream. Uses max_retries (defaults to 1 when unset) and max_retry_window; never falls back to fallback_upstream.",
+      "Comma-separated 4xx/5xx upstream status codes (e.g. 502,503,504,429) that trigger a retry on idempotent requests (or buffered non-idempotent requests when Retry Non-Idempotent is enabled) before response headers are sent downstream. Uses max_retries (defaults to 1 when unset) and max_retry_window.",
+    retryNonIdempotent: "Retry Non-Idempotent",
+    retryNonIdempotentTips:
+      "Opt in to retrying buffered non-idempotent requests (e.g. POST <= 64 KiB) on retry_status_codes or pre-header upstream errors while no response headers have been written downstream. Default is false.",
+    fallbackOnStatus: "Fallback On Status",
+    fallbackOnStatusTips:
+      "Opt in to failing over once to fallback_upstream when primary upstream retries are exhausted on retry_status_codes or a pre-header read/timeout/connection error. Default is false.",
     connectionTimeout: "Connection Timeout",
     connectionTimeoutPlaceholder: "Time to connect to the upstream, e.g. 3s",
     readTimeout: "Read Timeout",
@@ -1138,6 +1144,10 @@ export default {
     h2PingInterval: "H2 Ping Interval",
     h2PingIntervalPlaceholder:
       "Input HTTP/2 PING keep-alive interval for H2/H2H1 upstreams, e.g. 15s",
+    host: "Host Header Override",
+    hostPlaceholder: "Optional Host header / authority (e.g. api.internal:8443)",
+    hostTips:
+      "Overrides the outbound Host header and URI authority sent to this upstream unless a location proxy_set_headers Host rule replaces it.",
     sni: "Sni",
     sniPlaceholder:
       "Input server name indication (e.g. api.example.com or $host)",

@@ -91,6 +91,7 @@ export interface Upstream {
   algo?: string;
   fail_open?: boolean;
   slow_start?: string;
+  host?: string;
   sni?: string;
   alpn?: string;
   max_h2_streams?: number;
@@ -144,6 +145,8 @@ export interface Location {
   max_retries?: number;
   max_retry_window?: string;
   retry_status_codes?: string;
+  retry_non_idempotent?: boolean;
+  fallback_on_status?: boolean;
   connection_timeout?: string;
   read_timeout?: string;
   write_timeout?: string;

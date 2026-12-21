@@ -106,6 +106,17 @@ upstream = "charts"
 # Default `none`
 # retry_status_codes = "502,503,504"
 
+# Opt in to retrying buffered non-idempotent requests (e.g. POST <= 64 KiB)
+# on `retry_status_codes` or pre-header `error_while_proxy` failures while
+# no response headers have been written downstream. Default `false`
+# retry_non_idempotent = false
+
+# Opt in to failing over once to `fallback_upstream` when primary retries are
+# exhausted on `retry_status_codes` or a pre-header `error_while_proxy` failure
+# while the retry buffer is intact and no response headers were sent downstream.
+# Default `false`
+# fallback_on_status = false
+
 # Another upstream for the requests the upstream cannot take: it has no
 # backend to give (none healthy, circuits open), or the connection failed
 # and no retry is left. Tried once; a response the upstream sent is never
