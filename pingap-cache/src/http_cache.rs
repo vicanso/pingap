@@ -35,7 +35,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::SystemTime;
-use tracing::{error, info};
+use tracing::{debug, error, info};
 
 /// The two halves of a serialized `CacheMeta`. `Bytes` so that parsing a
 /// cache file and cloning an object out of the memory layer copy nothing.
@@ -91,7 +91,10 @@ pub struct CacheObject {
     pub body: Bytes,
 }
 
-// Maximum size for a single cached object (40MB)
+// Maximum size for a single cached object (40MB). Entries at or above this
+// threshold saturate `payload_weight` to `u16::MAX` (~256 MiB) so memory caches
+// sized up to 256 MiB reject them without evicting existing hot entries; larger
+// memory caches enforce the `u16::MAX * PAGE_SIZE` byte ceiling separately.
 static MAX_OBJECT_CACHE_SIZE: usize = 10 * 1024 * PAGE_SIZE;
 
 /// Computes the TinyUFO page weight for a serialized cache payload
@@ -335,6 +338,12 @@ pub trait HttpCacheStorage: Sync + Send {
     /// Maximum body size (bytes) eligible for the hot in-memory layer, or
     /// `None` when streaming miss writes are not used.
     fn max_hot_body_bytes(&self) -> Option<usize> {
+        None
+    }
+
+    /// Maximum total object size (`meta0 + meta1 + body`, in bytes) this
+    /// backend can store, or `None` when no upfront byte cap applies.
+    fn max_cacheable_bytes(&self) -> Option<usize> {
         None
     }
 
@@ -1398,6 +1407,8 @@ pub struct ObjectMissHandler {
     streaming_checked: bool,
     /// Active streaming writer once spilled out of `BytesMut`
     writer: Option<Box<dyn StreamingMissWriter>>,
+    /// Whether this miss exceeded `max_cacheable_bytes` and was discarded
+    discarded: bool,
     /// Cache key for storing the final object
     key: String,
     /// Primary key for storing the final object
@@ -1413,9 +1424,34 @@ pub struct ObjectMissHandler {
 }
 
 impl ObjectMissHandler {
+    fn total_payload_with_incoming(&self, incoming_len: usize) -> u64 {
+        let meta_len =
+            self.meta.0.len().saturating_add(self.meta.1.len()) as u64;
+        let accumulated = self.body_bytes.saturating_add(incoming_len) as u64;
+        let known_or_accumulated = self
+            .content_length
+            .map_or(accumulated, |cl| cl.max(accumulated));
+        meta_len.saturating_add(known_or_accumulated)
+    }
+
+    fn exceeds_max_cacheable_bytes(&self, incoming_len: usize) -> bool {
+        self.cache.max_cacheable_bytes().is_some_and(|max_bytes| {
+            self.total_payload_with_incoming(incoming_len) > max_bytes as u64
+        })
+    }
+
+    fn discard_buffering(&mut self) {
+        self.discarded = true;
+        self.body = BytesMut::new();
+        self.writer = None;
+    }
+
     fn should_spill_on_write(&self, incoming_len: usize) -> bool {
+        if self.discarded || self.exceeds_max_cacheable_bytes(incoming_len) {
+            return false;
+        }
         let meta_len = self.meta.0.len().saturating_add(self.meta.1.len());
-        let accumulated = (self.body.len().saturating_add(incoming_len)) as u64;
+        let accumulated = self.body_bytes.saturating_add(incoming_len) as u64;
         let known_or_accumulated = self
             .content_length
             .map_or(accumulated, |cl| cl.max(accumulated));
@@ -1461,14 +1497,23 @@ impl HandleMiss for ObjectMissHandler {
         data: bytes::Bytes,
         _eof: bool,
     ) -> pingora::Result<()> {
-        self.body_bytes = self.body_bytes.saturating_add(data.len());
+        if self.discarded {
+            return Ok(());
+        }
+        let incoming_len = data.len();
+        if self.exceeds_max_cacheable_bytes(incoming_len) {
+            self.discard_buffering();
+            return Ok(());
+        }
+        let should_spill = !self.streaming_checked
+            && self.writer.is_none()
+            && self.should_spill_on_write(incoming_len);
+        self.body_bytes = self.body_bytes.saturating_add(incoming_len);
         if let Some(writer) = self.writer.as_mut() {
             writer.write_chunk(data).await?;
             return Ok(());
         }
-        let data = if !self.streaming_checked
-            && self.should_spill_on_write(data.len())
-        {
+        let data = if should_spill {
             self.streaming_checked = true;
             match self.try_spill_to_writer(data).await? {
                 Some(remaining) => remaining,
@@ -1482,6 +1527,17 @@ impl HandleMiss for ObjectMissHandler {
     }
 
     async fn finish(mut self: Box<Self>) -> pingora::Result<MissFinishType> {
+        if self.discarded || self.exceeds_max_cacheable_bytes(0) {
+            self.discard_buffering();
+            debug!(
+                target: LOG_TARGET,
+                key = self.key,
+                primary_key = self.primary_key,
+                namespace = std::str::from_utf8(&self.namespace).ok(),
+                "discard oversized cache miss object"
+            );
+            return Ok(MissFinishType::Created(0));
+        }
         // The same bytes `CacheObject::get_weight` counts. pingora's
         // eviction admits an entry by this size (`eviction = true` on
         // the memory cache). The body alone under-counted every entry
@@ -1521,6 +1577,77 @@ impl HandleMiss for ObjectMissHandler {
         }
 
         Ok(MissFinishType::Created(size))
+    }
+}
+
+impl HttpCache {
+    async fn build_miss_handler(
+        &self,
+        key: &CacheKey,
+        meta: &CacheMeta,
+    ) -> pingora::Result<ObjectMissHandler> {
+        let content_length = parse_content_length(meta);
+        let hash = key.combined();
+        let (meta0, meta1) = meta.serialize()?;
+        let meta_len = meta0.len().saturating_add(meta1.len());
+        let binary_meta: BinaryMeta = (meta0.into(), meta1.into());
+        let namespace = key.user_tag().as_bytes().to_vec();
+        let discarded =
+            self.cache.max_cacheable_bytes().is_some_and(|max_bytes| {
+                meta_len > max_bytes
+                    || content_length.is_some_and(|cl| {
+                        (meta_len as u64).saturating_add(cl) > max_bytes as u64
+                    })
+            });
+
+        let (writer, streaming_checked) = if !discarded
+            && let Some(cl) = content_length
+            && should_spill_payload(
+                self.cache.max_hot_body_bytes(),
+                meta_len,
+                cl,
+            ) {
+            let writer = self
+                .cache
+                .begin_streaming_put(
+                    &hash,
+                    &namespace,
+                    binary_meta.clone(),
+                    Some(cl),
+                )
+                .await?;
+            (writer, true)
+        } else {
+            (None, false)
+        };
+
+        // Size the body buffer from Content-Length when there is one, capped
+        // at the largest object worth caching: the header is the origin's
+        // word, not a reason to reserve gigabytes up front. Skip preallocation
+        // when streaming directly to disk or when already discarded.
+        let capacity = if discarded || writer.is_some() {
+            0
+        } else {
+            content_length
+                .and_then(|cl| usize::try_from(cl).ok())
+                .unwrap_or(5 * 1024)
+                .min(MAX_OBJECT_CACHE_SIZE)
+        };
+        Ok(ObjectMissHandler {
+            meta: binary_meta,
+            key: hash,
+            primary_key: key.primary_key_str().unwrap_or_default().to_string(),
+            namespace,
+            tags: parse_cache_tags(meta),
+            meta_index: Some(self.meta_index.clone()),
+            cache: self.cache.clone(),
+            body: BytesMut::with_capacity(capacity),
+            body_bytes: 0,
+            content_length,
+            streaming_checked,
+            writer,
+            discarded,
+        })
     }
 }
 
@@ -1581,60 +1708,7 @@ impl Storage for HttpCache {
         meta: &CacheMeta,
         _trace: &SpanHandle,
     ) -> pingora::Result<MissHandler> {
-        let content_length = parse_content_length(meta);
-        let hash = key.combined();
-        let (meta0, meta1) = meta.serialize()?;
-        let meta_len = meta0.len().saturating_add(meta1.len());
-        let binary_meta: BinaryMeta = (meta0.into(), meta1.into());
-        let namespace = key.user_tag().as_bytes().to_vec();
-
-        let (writer, streaming_checked) = if let Some(cl) = content_length
-            && should_spill_payload(
-                self.cache.max_hot_body_bytes(),
-                meta_len,
-                cl,
-            ) {
-            let writer = self
-                .cache
-                .begin_streaming_put(
-                    &hash,
-                    &namespace,
-                    binary_meta.clone(),
-                    Some(cl),
-                )
-                .await?;
-            (writer, true)
-        } else {
-            (None, false)
-        };
-
-        // Size the body buffer from Content-Length when there is one, capped
-        // at the largest object worth caching: the header is the origin's
-        // word, not a reason to reserve gigabytes up front. Skip preallocation
-        // when streaming directly to disk.
-        let capacity = if writer.is_some() {
-            0
-        } else {
-            content_length
-                .and_then(|cl| usize::try_from(cl).ok())
-                .unwrap_or(5 * 1024)
-                .min(MAX_OBJECT_CACHE_SIZE)
-        };
-        let miss_handler = ObjectMissHandler {
-            meta: binary_meta,
-            key: hash,
-            primary_key: key.primary_key_str().unwrap_or_default().to_string(),
-            namespace,
-            tags: parse_cache_tags(meta),
-            meta_index: Some(self.meta_index.clone()),
-            cache: self.cache.clone(),
-            body: BytesMut::with_capacity(capacity),
-            body_bytes: 0,
-            content_length,
-            streaming_checked,
-            writer,
-        };
-        Ok(Box::new(miss_handler))
+        Ok(Box::new(self.build_miss_handler(key, meta).await?))
     }
 
     async fn purge(
@@ -1913,6 +1987,7 @@ mod tests {
             content_length: None,
             streaming_checked: false,
             writer: None,
+            discarded: false,
             key: key.to_string(),
             primary_key: "".to_string(),
             namespace: b"".to_vec(),
@@ -1935,6 +2010,179 @@ mod tests {
 
         let data = cache.get(key, b"").await.unwrap().unwrap();
         assert_eq!("Hello World!", std::str::from_utf8(&data.body).unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_object_miss_handler_discards_oversized_early() {
+        use pingora::cache::key::CacheHashKey;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct RecordingStorage {
+            max_bytes: usize,
+            put_calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl HttpCacheStorage for RecordingStorage {
+            async fn get(
+                &self,
+                _key: &str,
+                _namespace: &[u8],
+            ) -> Result<Option<CacheObject>> {
+                Ok(None)
+            }
+
+            async fn put(
+                &self,
+                _key: &str,
+                _namespace: &[u8],
+                _data: CacheObject,
+            ) -> Result<()> {
+                self.put_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+
+            fn max_cacheable_bytes(&self) -> Option<usize> {
+                Some(self.max_bytes)
+            }
+        }
+
+        let now = SystemTime::now();
+        let storage = Arc::new(RecordingStorage {
+            max_bytes: 1024,
+            put_calls: AtomicUsize::new(0),
+        });
+        let http_cache = HttpCache::new(None, storage.clone(), 1024);
+
+        // 1. Known Content-Length exceeding max_cacheable_bytes discards upfront
+        //    with zero buffer preallocation, ignores chunks, and skips put/index.
+        let key_cl = CacheKey::new("ns", "/oversized-cl");
+        let mut resp_cl =
+            pingora::http::ResponseHeader::build(200, None).unwrap();
+        resp_cl.insert_header("content-length", "2048").unwrap();
+        let meta_cl =
+            CacheMeta::new(now + Duration::from_secs(60), now, 0, 0, resp_cl);
+        let mut miss_cl = http_cache
+            .build_miss_handler(&key_cl, &meta_cl)
+            .await
+            .unwrap();
+        assert_eq!(true, miss_cl.discarded);
+        assert_eq!(0, miss_cl.body.capacity());
+        miss_cl
+            .write_body(Bytes::from(vec![7u8; 512]), false)
+            .await
+            .unwrap();
+        miss_cl
+            .write_body(Bytes::from(vec![7u8; 1536]), true)
+            .await
+            .unwrap();
+        assert_eq!(0, miss_cl.body.capacity());
+        assert_eq!(true, miss_cl.body.is_empty());
+        match Box::new(miss_cl).finish().await.unwrap() {
+            MissFinishType::Created(size) => assert_eq!(0, size),
+            _ => panic!("expected MissFinishType::Created(0)"),
+        }
+        assert_eq!(0, storage.put_calls.load(Ordering::Relaxed));
+        assert_eq!(
+            false,
+            http_cache.meta_index.contains("ns", &key_cl.combined())
+        );
+
+        // 2. Streaming without Content-Length buffers below the limit, then drops
+        //    its BytesMut buffer as soon as incoming chunk pushes total over limit.
+        let key_stream = CacheKey::new("ns", "/oversized-stream");
+        let resp_stream =
+            pingora::http::ResponseHeader::build(200, None).unwrap();
+        let meta_stream = CacheMeta::new(
+            now + Duration::from_secs(60),
+            now,
+            0,
+            0,
+            resp_stream,
+        );
+        let mut miss_stream = http_cache
+            .build_miss_handler(&key_stream, &meta_stream)
+            .await
+            .unwrap();
+        assert_eq!(false, miss_stream.discarded);
+        miss_stream
+            .write_body(Bytes::from(vec![1u8; 500]), false)
+            .await
+            .unwrap();
+        assert_eq!(false, miss_stream.discarded);
+        assert_eq!(500, miss_stream.body.len());
+        assert_eq!(true, miss_stream.body.capacity() >= 500);
+
+        // Next chunk pushes `meta_len + accumulated > 1024`: buffer is dropped.
+        miss_stream
+            .write_body(Bytes::from(vec![2u8; 600]), false)
+            .await
+            .unwrap();
+        assert_eq!(true, miss_stream.discarded);
+        assert_eq!(0, miss_stream.body.capacity());
+        assert_eq!(true, miss_stream.body.is_empty());
+
+        // Subsequent chunks are ignored without buffering or growing `BytesMut`.
+        miss_stream
+            .write_body(Bytes::from(vec![3u8; 4096]), true)
+            .await
+            .unwrap();
+        assert_eq!(0, miss_stream.body.capacity());
+        assert_eq!(true, miss_stream.body.is_empty());
+
+        match Box::new(miss_stream).finish().await.unwrap() {
+            MissFinishType::Created(size) => assert_eq!(0, size),
+            _ => panic!("expected MissFinishType::Created(0)"),
+        }
+        assert_eq!(0, storage.put_calls.load(Ordering::Relaxed));
+        assert_eq!(
+            false,
+            http_cache.meta_index.contains("ns", &key_stream.combined())
+        );
+
+        // 3. Large TinyUfoCache (>256 MiB) discards >256 MiB Content-Length via
+        //    `HttpCache::get_miss_handler` with zero body allocation.
+        let large_mem = Arc::new(TinyUfoCache::new(CacheMode::Normal, 100_000));
+        let large_http: &'static HttpCache = Box::leak(Box::new(
+            HttpCache::new(None, large_mem.clone(), 4096 * 100_000),
+        ));
+        let u16_cap_bytes = usize::from(u16::MAX).saturating_mul(PAGE_SIZE);
+        let key_256 = CacheKey::new("ns", "/over-256m-cl");
+        let mut resp_256 =
+            pingora::http::ResponseHeader::build(200, None).unwrap();
+        resp_256
+            .insert_header(
+                "content-length",
+                (u16_cap_bytes as u64 + 1).to_string(),
+            )
+            .unwrap();
+        let meta_256 =
+            CacheMeta::new(now + Duration::from_secs(60), now, 0, 0, resp_256);
+        let span = pingora::cache::trace::Span::inactive().handle();
+        let mut handle = large_http
+            .get_miss_handler(&key_256, &meta_256, &span)
+            .await
+            .unwrap();
+        handle
+            .write_body(Bytes::from(vec![9u8; 64 * 1024]), true)
+            .await
+            .unwrap();
+        match handle.finish().await.unwrap() {
+            MissFinishType::Created(size) => assert_eq!(0, size),
+            _ => panic!("expected MissFinishType::Created(0)"),
+        }
+        assert_eq!(
+            true,
+            large_mem
+                .get(&key_256.combined(), b"ns")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            false,
+            large_http.meta_index.contains("ns", &key_256.combined())
+        );
     }
 
     #[test]

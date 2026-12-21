@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use super::http_cache::{CacheObject, HttpCacheStorage};
-use super::{LOG_TARGET, Result};
+use super::{LOG_TARGET, PAGE_SIZE, Result};
 use ahash::RandomState;
 use async_trait::async_trait;
 use parking_lot::RwLock;
@@ -92,20 +92,37 @@ impl MemoryCache {
         self.ufo.get(&self.hash(key))
     }
 
-    /// Stores `data`, unless it weighs more than the whole cache holds.
+    /// Stores `data`, unless it exceeds the cache's weight or byte ceiling.
     ///
     /// TinyUFO makes room for what it is given by evicting, and for an
     /// object over the limit that is everything: one large response - 40 MB
     /// and more weigh the maximum, 256 MB - emptied a cache of that size or
     /// less, and was then alone in it over budget. Such an object is not
     /// cached in memory.
+    ///
+    /// Because TinyUFO tracks weight as a `u16` (capped at `u16::MAX` 4 KiB
+    /// pages, ~256 MiB), a cache configured larger than 256 MiB would otherwise
+    /// admit objects >256 MiB while charging only `u16::MAX` pages. Enforce
+    /// the raw byte cap (`limit * PAGE_SIZE` capped at `u16::MAX * PAGE_SIZE`)
+    /// alongside the weight check.
     pub(crate) fn put(&self, key: &str, data: CacheObject, weight: u16) {
-        if weight as usize > self.limit {
+        let payload_len = data
+            .body
+            .len()
+            .saturating_add(data.meta.0.len())
+            .saturating_add(data.meta.1.len());
+        let max_bytes = self
+            .limit
+            .saturating_mul(PAGE_SIZE)
+            .min(usize::from(u16::MAX).saturating_mul(PAGE_SIZE));
+        if weight as usize > self.limit || payload_len > max_bytes {
             debug!(
                 target: LOG_TARGET,
                 key,
                 weight,
+                payload_len,
                 limit = self.limit,
+                max_bytes,
                 "object is larger than the memory cache, not stored"
             );
             return;
@@ -183,6 +200,15 @@ impl HttpCacheStorage for TinyUfoCache {
 
     fn retire(&self) {
         *self.cache.write() = MemoryCache::new(CacheMode::Normal, 1);
+    }
+
+    fn max_cacheable_bytes(&self) -> Option<usize> {
+        let limit = self.cache.read().limit;
+        Some(
+            limit
+                .saturating_mul(PAGE_SIZE)
+                .min(usize::from(u16::MAX).saturating_mul(PAGE_SIZE)),
+        )
     }
 }
 
@@ -310,8 +336,74 @@ mod tests {
             );
         }
         // One that fits is stored.
-        cache.put("fits", large, 100);
+        let fits = CacheObject {
+            body: vec![0; 4096 * 100].into(),
+            ..Default::default()
+        };
+        assert_eq!(100, fits.get_weight());
+        cache.put("fits", fits, 100);
         assert_eq!(true, cache.get("fits").is_some());
+    }
+
+    #[tokio::test]
+    async fn test_tiny_ufo_rejects_oversized_raw_payloads() {
+        let u16_cap_bytes = usize::from(u16::MAX).saturating_mul(PAGE_SIZE);
+
+        // Cache configured smaller than 256 MiB enforces its byte limit even if
+        // `MemoryCache::put` is given a weight <= `limit`, and advertises that
+        // limit via `max_cacheable_bytes()`.
+        let small_cache = TinyUfoCache::new(CacheMode::Normal, 10);
+        assert_eq!(Some(10 * PAGE_SIZE), small_cache.max_cacheable_bytes());
+        let fits = CacheObject {
+            meta: (Bytes::from_static(b"m"), Bytes::new()),
+            body: vec![1u8; 10 * PAGE_SIZE - 1].into(),
+        };
+        small_cache.put("fits", b"", fits).await.unwrap();
+        assert_eq!(true, small_cache.get("fits", b"").await.unwrap().is_some());
+
+        let slightly_over = CacheObject {
+            meta: (Bytes::from_static(b"m"), Bytes::new()),
+            body: vec![2u8; 10 * PAGE_SIZE].into(),
+        };
+        small_cache
+            .cache
+            .read()
+            .put("spoofed-weight", slightly_over, 10);
+        assert_eq!(
+            true,
+            small_cache
+                .get("spoofed-weight", b"")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(true, small_cache.get("fits", b"").await.unwrap().is_some());
+
+        // Cache configured > 256 MiB (e.g. ~400 MiB = 100_000 pages) caps
+        // `max_cacheable_bytes` at `u16::MAX * PAGE_SIZE` and rejects entries
+        // whose raw bytes exceed it instead of admitting an undercounted entry.
+        let large_cache = TinyUfoCache::new(CacheMode::Normal, 100_000);
+        assert_eq!(Some(u16_cap_bytes), large_cache.max_cacheable_bytes());
+        let resident = CacheObject {
+            body: Bytes::from_static(b"keep-me"),
+            ..Default::default()
+        };
+        large_cache.put("resident", b"", resident).await.unwrap();
+
+        let over_256m = CacheObject {
+            meta: (Bytes::from_static(b"m"), Bytes::new()),
+            body: vec![0u8; u16_cap_bytes].into(),
+        };
+        assert_eq!(u16::MAX, over_256m.get_weight());
+        large_cache.put("over-256m", b"", over_256m).await.unwrap();
+        assert_eq!(
+            true,
+            large_cache.get("over-256m", b"").await.unwrap().is_none()
+        );
+        assert_eq!(
+            true,
+            large_cache.get("resident", b"").await.unwrap().is_some()
+        );
     }
 
     /// What TinyUFO takes out to stay within the limit is counted.
