@@ -288,11 +288,12 @@ impl ModifyResponseBody for SubFilterReplacer {
         }
         // The buffer becomes the working copy outright instead of being
         // duplicated, and a rule only allocates when it changes something.
+        // Hold the shared budget until all replacements finish allocating.
         let mut data: Vec<u8> = std::mem::take(&mut self.buffer).into();
-        self.budget.release();
         for item in self.filters.iter() {
             data = item.apply(data);
         }
+        self.budget.release();
         *body = Some(Bytes::from(data));
         Ok(())
     }
@@ -1423,12 +1424,28 @@ mod tests {
             .unwrap();
         assert_eq!(b"old_over".as_ref(), b2.unwrap().as_ref());
 
-        // First response finishes normally and releases its reservation.
+        // First response finishes normally and releases its reservation after applying.
         let mut b1_end = Some(Bytes::new());
         plugin
             .handle_response_body(&mut s1, &mut c1, &mut b1_end, true)
             .unwrap();
         assert_eq!(b"new_12_bytes".as_ref(), b1_end.unwrap().as_ref());
+        assert_eq!(0, plugin.buffered_bytes.load(Ordering::Relaxed));
+
+        // Dropping an active buffered replacer before EOF also releases its budget.
+        let mut s3 = new_session("GET / HTTP/1.1\r\n\r\n").await;
+        let mut c3 = Ctx::default();
+        let mut r3 = ResponseHeader::build(200, None).unwrap();
+        plugin
+            .handle_response(&mut s3, &mut c3, &mut r3)
+            .await
+            .unwrap();
+        let mut b3 = Some(Bytes::from_static(b"old_bytes!"));
+        plugin
+            .handle_response_body(&mut s3, &mut c3, &mut b3, false)
+            .unwrap();
+        assert_eq!(10, plugin.buffered_bytes.load(Ordering::Relaxed));
+        drop(c3);
         assert_eq!(0, plugin.buffered_bytes.load(Ordering::Relaxed));
     }
 

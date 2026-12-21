@@ -31,6 +31,8 @@ use tracing::{debug, error};
 type Result<T, E = Error> = std::result::Result<T, E>;
 
 const CATEGORY: &str = "forward_auth";
+/// Maximum non-2xx auth response body relayed to the client (256 KiB).
+const MAX_AUTH_ERROR_BODY_SIZE: usize = 256 * 1024;
 
 /// Original request headers that must not reach the auth service: they
 /// describe the client connection or a body the bodiless `GET` subrequest
@@ -320,11 +322,22 @@ impl Plugin for ForwardAuth {
                 headers.push((n, v));
             }
         }
-        let body = resp.bytes().await.unwrap_or_default();
+        let mut body = bytes::BytesMut::new();
+        while let Ok(Some(chunk)) = resp.chunk().await {
+            let remaining = MAX_AUTH_ERROR_BODY_SIZE.saturating_sub(body.len());
+            if remaining == 0 {
+                break;
+            }
+            let take = chunk.len().min(remaining);
+            body.extend_from_slice(&chunk[..take]);
+            if body.len() >= MAX_AUTH_ERROR_BODY_SIZE {
+                break;
+            }
+        }
         Ok(RequestPluginResult::Respond(HttpResponse {
             status,
             headers: (!headers.is_empty()).then_some(headers),
-            body,
+            body: body.freeze(),
             ..Default::default()
         }))
     }
@@ -595,6 +608,44 @@ mod tests {
             })
             .collect();
         assert_eq!(vec!["location: /login".to_string()], headers);
+    }
+
+    #[tokio::test]
+    async fn test_forward_auth_caps_non_2xx_error_body_at_256_kib() {
+        let oversized_len = super::MAX_AUTH_ERROR_BODY_SIZE + 1024;
+        let payload = "E".repeat(oversized_len);
+        let response = Box::leak(
+            format!(
+                "HTTP/1.1 403 Forbidden\r\nContent-Length: {oversized_len}\r\n\r\n{payload}"
+            )
+            .into_boxed_str(),
+        );
+        let (addr, _) = spawn_auth_server(response).await;
+        let plugin = ForwardAuth::try_from(
+            &toml::from_str::<PluginConf>(&format!(
+                "category = \"forward_auth\"\nauth_url = \"http://{addr}/verify\"\n"
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let mock_io = Builder::new()
+            .read(b"GET /dashboard HTTP/1.1\r\nHost: example.com\r\n\r\n")
+            .build();
+        let mut session = Session::new_h1(Box::new(mock_io));
+        session.read_request().await.unwrap();
+        let result = plugin
+            .handle_request(
+                PluginStep::Request,
+                &mut session,
+                &mut Ctx::default(),
+            )
+            .await
+            .unwrap();
+        let RequestPluginResult::Respond(resp) = result else {
+            panic!("403 rejection must be relayed");
+        };
+        assert_eq!(403, resp.status.as_u16());
+        assert_eq!(super::MAX_AUTH_ERROR_BODY_SIZE, resp.body.len());
     }
 
     #[test]

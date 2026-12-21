@@ -23,6 +23,7 @@ use pingap_core::{
     resolve_static_header_value,
 };
 use pingora::proxy::Session;
+use smallvec::SmallVec;
 use std::borrow::Cow;
 use std::str::FromStr;
 use tracing::debug;
@@ -198,40 +199,45 @@ impl Plugin for RequestHeaders {
         // The values first, from the request as it came: a `$http_x` in
         // one rule is what the client sent, whatever another rule does to
         // that header. One that does not resolve is sent as it is written.
-        let resolve = |headers: &[HttpHeader]| -> Vec<HeaderValue> {
-            headers
-                .iter()
-                .map(|(_, value)| {
-                    convert_header_value(value, session, ctx)
-                        .unwrap_or_else(|| value.clone())
-                })
-                .collect()
-        };
+        let resolve =
+            |headers: &[HttpHeader]| -> SmallVec<[Option<HeaderValue>; 4]> {
+                headers
+                    .iter()
+                    .map(|(_, value)| convert_header_value(value, session, ctx))
+                    .collect()
+            };
         let add_values = resolve(&self.add_headers);
         let set_values = resolve(&self.set_headers);
         let default_values = resolve(&self.set_headers_not_exists);
 
         let header = session.req_header_mut();
-        for ((name, _), value) in self.add_headers.iter().zip(add_values) {
+        for ((name, fallback), resolved) in
+            self.add_headers.iter().zip(add_values)
+        {
+            let value = resolved.unwrap_or_else(|| fallback.clone());
             let _ = header.append_header(name, value);
         }
         for name in &self.remove_headers {
             header.remove_header(name);
         }
-        for ((name, _), value) in self.set_headers.iter().zip(set_values) {
+        for ((name, fallback), resolved) in
+            self.set_headers.iter().zip(set_values)
+        {
+            let value = resolved.unwrap_or_else(|| fallback.clone());
             let _ = header.insert_header(name, value);
         }
-        for ((name, _), value) in
+        for ((name, fallback), resolved) in
             self.set_headers_not_exists.iter().zip(default_values)
         {
             if !header.headers.contains_key(name) {
+                let value = resolved.unwrap_or_else(|| fallback.clone());
                 let _ = header.insert_header(name, value);
             }
         }
         // Every value moves: `remove_header` hands back the first of a
         // header that is there several times, and the rest would be lost.
         for (from, to) in &self.rename_headers {
-            let values: Vec<HeaderValue> =
+            let values: SmallVec<[HeaderValue; 2]> =
                 header.headers.get_all(from).iter().cloned().collect();
             if values.is_empty() {
                 continue;
@@ -417,5 +423,41 @@ rename_headers = ["X-Api-Key: X-Internal-Key"]
         }
         // Nothing to do is not an error.
         assert_eq!(true, new_plugin("").is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_request_headers_smallvec_spill_beyond_inline_capacity() {
+        let plugin = new_plugin(
+            r#"
+set_headers = [
+    "X-1: $scheme",
+    "X-2: static-two",
+    "X-3: $http_x_in",
+    "X-4: static-four",
+    "X-5: $http_host",
+]
+rename_headers = ["X-Multi: X-Out"]
+"#,
+        )
+        .unwrap();
+        let req = "GET / HTTP/1.1\r\nHost: api.test\r\nX-In: val\r\nX-Multi: a\r\nX-Multi: b\r\nX-Multi: c\r\n\r\n";
+        let (_, headers) =
+            headers_after(&plugin, PluginStep::Request, req).await;
+        for expected in [
+            "x-1: http",
+            "x-2: static-two",
+            "x-3: val",
+            "x-4: static-four",
+            "x-5: api.test",
+            "x-out: a",
+            "x-out: b",
+            "x-out: c",
+        ] {
+            assert_eq!(
+                true,
+                headers.contains(&expected.to_string()),
+                "{expected} in {headers:?}"
+            );
+        }
     }
 }

@@ -1437,6 +1437,9 @@ impl Plugin for JwtAuth {
     }
 }
 
+/// Maximum auth response payload buffered before signing into a JWT (256 KiB).
+const MAX_SIGN_BODY_SIZE: usize = 256 * 1024;
+
 /// Handles JWT token signing for the token generation endpoint
 struct Sign {
     secret: String,
@@ -1460,6 +1463,18 @@ impl ModifyResponseBody for Sign {
         end_of_stream: bool,
     ) -> pingora::Result<()> {
         if let Some(data) = body {
+            if self
+                .buffer
+                .len()
+                .checked_add(data.len())
+                .is_none_or(|total| total > MAX_SIGN_BODY_SIZE)
+            {
+                self.buffer.clear();
+                return Err(pingap_core::new_internal_error(
+                    502,
+                    "jwt: auth response body exceeds 256 KiB limit",
+                ));
+            }
             self.buffer.extend(&data[..]);
             data.clear();
         }
@@ -2810,6 +2825,48 @@ auth_path = "/login"
                 .await
                 .is_ok()
         );
+
+        // Exact 256 KiB succeeds; 256 KiB + 1 fails cleanly with 502.
+        let exact = vec![b'a'; MAX_SIGN_BODY_SIZE];
+        assert_eq!(
+            true,
+            sign_at_auth_path(
+                "require_exp = false",
+                Box::leak(exact.into_boxed_slice())
+            )
+            .await
+            .is_ok()
+        );
+        let auth = JwtAuth::new(
+            &toml::from_str::<PluginConf>(
+                "secret = \"123123\"\nheader = \"Authorization\"\nauth_path = \"/login\"\nrequire_exp = false",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut session = new_auth_path_session().await;
+        let mut ctx = Ctx::default();
+        let mut upstream_response =
+            ResponseHeader::build_no_case(200, None).unwrap();
+        assert_eq!(
+            ResponsePluginResult::Modified,
+            auth.handle_response(
+                &mut session,
+                &mut ctx,
+                &mut upstream_response
+            )
+            .await
+            .unwrap()
+        );
+        let mut first = Some(Bytes::from(vec![b'x'; MAX_SIGN_BODY_SIZE]));
+        auth.handle_response_body(&mut session, &mut ctx, &mut first, false)
+            .unwrap();
+        let mut overflow = Some(Bytes::from_static(b"!"));
+        let err = auth
+            .handle_response_body(&mut session, &mut ctx, &mut overflow, true)
+            .unwrap_err();
+        assert_eq!(pingora::ErrorType::HTTPStatus(502), err.etype().clone());
+        assert_eq!(true, err.to_string().contains("256 KiB"));
     }
 
     /// An upstream error at `auth_path` must not be signed into a token: an

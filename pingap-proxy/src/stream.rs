@@ -83,6 +83,7 @@ const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_SNI_READ_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const MAX_CONNECT_ATTEMPTS: usize = 3;
 const MAX_PEEK_BYTES: usize = MAX_CLIENT_HELLO_SIZE + 2048;
+const INITIAL_RELAY_BUF_SIZE: usize = 2 * 1024;
 const RELAY_BUF_SIZE: usize = 16 * 1024;
 
 type WildcardSniRoutes = Vec<(String, String)>;
@@ -705,7 +706,7 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut buf = vec![0u8; RELAY_BUF_SIZE].into_boxed_slice();
+    let mut buf = vec![0u8; INITIAL_RELAY_BUF_SIZE];
     let mut transferred = ByteCounterGuard {
         counter: byte_counter,
         bytes: 0,
@@ -733,6 +734,9 @@ where
         writer.write_all(&buf[..n]).await?;
         writer.flush().await?;
         transferred.bytes += n as u64;
+        if n == buf.len() && buf.len() < RELAY_BUF_SIZE {
+            buf.resize(RELAY_BUF_SIZE, 0);
+        }
     }
 }
 
@@ -892,6 +896,20 @@ fn record_stream_error_recent_event(entry: &StreamSessionLog<'_>) {
     });
 }
 
+fn format_socket_addr(addr: Option<SocketAddr>, buf: &mut [u8; 64]) -> &str {
+    let Some(addr) = addr else {
+        return "-";
+    };
+    let mut cursor = std::io::Cursor::new(&mut buf[..]);
+    if std::io::Write::write_fmt(&mut cursor, format_args!("{addr}")).is_ok() {
+        let len = cursor.position() as usize;
+        if let Ok(s) = std::str::from_utf8(&buf[..len]) {
+            return s;
+        }
+    }
+    "-"
+}
+
 pub(crate) fn finish_stream_session(
     runtime: Option<&StreamRuntime>,
     logger: &ActiveAccessLogger,
@@ -908,13 +926,13 @@ pub(crate) fn finish_stream_session(
     if let Some(rt) = runtime
         && let Some(stream_logger) = &rt.access_logger
     {
-        let client_addr_str = entry
+        let mut client_addr_buf = [0u8; 64];
+        let client_addr_str =
+            format_socket_addr(entry.client_addr, &mut client_addr_buf);
+        let client_ip = entry
             .client_addr
-            .map_or_else(|| "-".to_string(), |a| a.to_string());
-        let client_ip_str = entry.client_addr.map_or_else(
-            || "-".to_string(),
-            |a| a.ip().to_canonical().to_string(),
-        );
+            .map(|a| AddrStr::from(a.ip().to_canonical()));
+        let client_ip_str = client_ip.as_deref().unwrap_or("-");
         let upstream = if entry.upstream.is_empty() {
             "-"
         } else {
@@ -923,8 +941,8 @@ pub(crate) fn finish_stream_session(
         let backend = (!entry.backend.is_empty()).then_some(entry.backend);
         let log_ctx = StreamLogContext {
             stream: entry.stream,
-            client_addr: &client_addr_str,
-            client_ip: &client_ip_str,
+            client_addr: client_addr_str,
+            client_ip: client_ip_str,
             sni: entry.sni,
             upstream,
             backend,
@@ -943,29 +961,32 @@ pub(crate) fn finish_stream_session(
         }
         return;
     }
-    info!(
-        target: STREAM_ACCESS_TARGET,
-        stream = entry.stream,
-        client_addr = entry
-            .client_addr
-            .map_or_else(|| "-".to_string(), |a| a.to_string()),
-        sni = entry.sni.unwrap_or("-"),
-        upstream = if entry.upstream.is_empty() {
-            "-"
-        } else {
-            entry.upstream
-        },
-        backend = if entry.backend.is_empty() {
-            "-"
-        } else {
-            entry.backend
-        },
-        bytes_tx = entry.tx_bytes,
-        bytes_rx = entry.rx_bytes,
-        duration_ms = entry.started.elapsed().as_millis() as u64,
-        result = entry.result,
-        "stream connection closed"
-    );
+    if tracing::enabled!(target: STREAM_ACCESS_TARGET, tracing::Level::INFO) {
+        let mut client_addr_buf = [0u8; 64];
+        let client_addr_str =
+            format_socket_addr(entry.client_addr, &mut client_addr_buf);
+        info!(
+            target: STREAM_ACCESS_TARGET,
+            stream = entry.stream,
+            client_addr = client_addr_str,
+            sni = entry.sni.unwrap_or("-"),
+            upstream = if entry.upstream.is_empty() {
+                "-"
+            } else {
+                entry.upstream
+            },
+            backend = if entry.backend.is_empty() {
+                "-"
+            } else {
+                entry.backend
+            },
+            bytes_tx = entry.tx_bytes,
+            bytes_rx = entry.rx_bytes,
+            duration_ms = entry.started.elapsed().as_millis() as u64,
+            result = entry.result,
+            "stream connection closed"
+        );
+    }
 }
 
 /// Dependencies needed to construct and run a [`StreamServer`].
@@ -3482,6 +3503,109 @@ mod tests {
         assert_eq!(Some("192.0.2.55"), recorded.client_ip.as_deref());
         assert!(recorded.message.contains("connect_failed"));
         assert!(recorded.message.contains("10.0.0.9:5432"));
+    }
+
+    #[tokio::test]
+    async fn test_copy_one_way_grows_buffer_and_finish_formats_addrs() {
+        let mut buf = [0u8; 64];
+        assert_eq!("-", format_socket_addr(None, &mut buf));
+        assert_eq!(
+            "192.0.2.1:8080",
+            format_socket_addr(
+                Some("192.0.2.1:8080".parse().unwrap()),
+                &mut buf
+            )
+        );
+        assert_eq!(
+            "[2001:db8::1]:443",
+            format_socket_addr(
+                Some("[2001:db8::1]:443".parse().unwrap()),
+                &mut buf
+            )
+        );
+
+        let rt = StreamRuntime::try_from_conf(
+            "stream-log-addr",
+            &StreamConf {
+                addr: "127.0.0.1:0".to_string(),
+                upstream: Some("u1".to_string()),
+                access_log: Some("json".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let logger = ActiveAccessLogger {
+            sender: Some(tx),
+            ..Default::default()
+        };
+        finish_stream_session(
+            Some(&rt),
+            &logger,
+            StreamSessionLog {
+                stream: "stream-log-addr",
+                started: Instant::now(),
+                client_addr: Some(
+                    "[::ffff:203.0.113.7]:54321".parse().unwrap(),
+                ),
+                sni: None,
+                upstream: "u1",
+                backend: "127.0.0.1:9000",
+                connect_time_ms: Some(1),
+                tx_bytes: 12,
+                rx_bytes: 34,
+                result: "ok",
+                tls_version: None,
+                tls_cipher: None,
+                tls_client_cert: None,
+                proxy_protocol_tlvs: None,
+            },
+        );
+        let line = rx.try_recv().unwrap();
+        let text = String::from_utf8_lossy(&line);
+        assert_eq!(
+            true,
+            text.contains("\"client_ip\":\"203.0.113.7\""),
+            "{text}"
+        );
+        assert_eq!(
+            true,
+            text.contains("\"client_addr\":\"[::ffff:203.0.113.7]:54321\""),
+            "{text}"
+        );
+
+        // Payload larger than RELAY_BUF_SIZE triggers lazy resize from 2 KiB -> 16 KiB.
+        let payload_len = 40 * 1024;
+        let payload: Vec<u8> =
+            (0..payload_len).map(|i| (i % 251) as u8).collect();
+        let (mut c_in, mut s_in) = tokio::io::duplex(64 * 1024);
+        let (mut s_out, mut c_out) = tokio::io::duplex(64 * 1024);
+        let last_active = AtomicU64::new(now_ms());
+        let counter = AtomicU64::new(0);
+        let expected = payload.clone();
+        let writer_task = tokio::spawn(async move {
+            c_in.write_all(&expected).await.unwrap();
+            c_in.shutdown().await.unwrap();
+        });
+        let reader_task = tokio::spawn(async move {
+            let mut got = Vec::with_capacity(payload_len);
+            c_out.read_to_end(&mut got).await.unwrap();
+            got
+        });
+        copy_one_way(
+            &mut s_in,
+            &mut s_out,
+            None,
+            &last_active,
+            &counter,
+            false,
+        )
+        .await
+        .unwrap();
+        writer_task.await.unwrap();
+        let got = reader_task.await.unwrap();
+        assert_eq!(payload, got);
+        assert_eq!(payload_len as u64, counter.load(Ordering::Relaxed));
     }
 
     #[test]

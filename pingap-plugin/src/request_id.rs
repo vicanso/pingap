@@ -17,7 +17,7 @@ use super::{
     get_str_conf,
 };
 use async_trait::async_trait;
-use http::HeaderName;
+use http::{HeaderName, HeaderValue};
 use nanoid::nanoid;
 use pingap_config::{PluginCategory, PluginConf};
 use pingap_core::{
@@ -221,21 +221,25 @@ impl Plugin for RequestId {
             return Ok(RequestPluginResult::Continue);
         }
 
-        // Generate new request ID based on configured algorithm
-        let id = match self.algorithm {
-            // nanoid generates shorter, URL-safe unique IDs
-            // Good for scenarios where ID length matters
-            IdAlgorithm::Nanoid => nanoid!(self.size),
-            // UUID v7 is time-based and provides good sequential properties
-            // Better for debugging and log analysis as they're naturally ordered
-            IdAlgorithm::Uuid => Uuid::now_v7().to_string(),
-        };
-
-        // Store the generated ID in both context and request headers
-        // Context storage makes it available to other parts of the application
-        // Header insertion ensures it's forwarded to upstream services
-        ctx.state.request_id = Some(id.clone());
-        let _ = session.req_header_mut().insert_header(key, &id);
+        // Generate new request ID based on configured algorithm, encoding UUIDv7
+        // directly in a 36-byte stack buffer without an extra temporary String.
+        match self.algorithm {
+            IdAlgorithm::Nanoid => {
+                let id = nanoid!(self.size);
+                if let Ok(value) = HeaderValue::from_bytes(id.as_bytes()) {
+                    let _ = session.req_header_mut().insert_header(key, value);
+                }
+                ctx.state.request_id = Some(id);
+            },
+            IdAlgorithm::Uuid => {
+                let mut buf = [0u8; uuid::fmt::Hyphenated::LENGTH];
+                let id_str = Uuid::now_v7().hyphenated().encode_lower(&mut buf);
+                if let Ok(value) = HeaderValue::from_bytes(id_str.as_bytes()) {
+                    let _ = session.req_header_mut().insert_header(key, value);
+                }
+                ctx.state.request_id = Some(id_str.to_owned());
+            },
+        }
         Ok(RequestPluginResult::Continue)
     }
 }
@@ -407,7 +411,18 @@ header_name = "x-trace-id"
                 .unwrap()
         );
         let generated = ctx.state.request_id.unwrap();
-        // UUID v4 canonical string length is 36 characters.
+        // UUID v7 canonical lowercase hyphenated string length is 36 characters.
         assert_eq!(36, generated.len());
+        let parsed = Uuid::parse_str(&generated).unwrap();
+        assert_eq!(Some(uuid::Version::SortRand), parsed.get_version());
+        assert_eq!(
+            generated.as_str(),
+            session
+                .req_header()
+                .headers
+                .get("x-trace-id")
+                .and_then(|v| v.to_str().ok())
+                .unwrap()
+        );
     }
 }

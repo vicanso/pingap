@@ -322,14 +322,24 @@ impl UriBlock {
             }
             // And as the application will read it. A `+` is a space
             // there, which the percent decoding alone leaves as it is.
-            let spaced = query.replace('+', " ");
-            let decoded = urlencoding::decode_binary(spaced.as_bytes());
-            if let Cow::Owned(decoded) = &decoded
-                && queries.is_match(&String::from_utf8_lossy(decoded))
+            let bytes = query.as_bytes();
+            let has_plus = bytes.contains(&b'+');
+            let has_pct = bytes.contains(&b'%');
+            if !has_plus && !has_pct {
+                return None;
+            }
+            let spaced: Cow<'_, str> = if has_plus {
+                Cow::Owned(query.replace('+', " "))
+            } else {
+                Cow::Borrowed(query)
+            };
+            if let Cow::Owned(decoded) =
+                urlencoding::decode_binary(spaced.as_bytes())
+                && queries.is_match(&String::from_utf8_lossy(&decoded))
             {
                 return Some(Blocked::Query);
             }
-            if spaced != query && queries.is_match(&spaced) {
+            if has_plus && queries.is_match(&spaced) {
                 return Some(Blocked::Query);
             }
         }
@@ -783,5 +793,28 @@ dry_run = true
                 "all preset falsely blocked {method} {uri}"
             );
         }
+    }
+
+    #[test]
+    fn test_uri_block_query_fast_path_and_decoding() {
+        let query_space = new_plugin(r#"queries = ['select\s+from']"#).unwrap();
+        // Clean query (no `+` or `%`) fast-paths with zero allocations.
+        assert_eq!(None, blocked(&query_space, "GET", "/search?q=select_from"));
+        assert_eq!(
+            Some(Blocked::Query),
+            blocked(&query_space, "GET", "/search?q=select%20from")
+        );
+        assert_eq!(
+            Some(Blocked::Query),
+            blocked(&query_space, "GET", "/search?q=select+from")
+        );
+        assert_eq!(
+            Some(Blocked::Query),
+            blocked(&query_space, "GET", "/search?q=select+%20from")
+        );
+        assert_eq!(
+            None,
+            blocked(&query_space, "GET", "/search?q=hello%20world+ok")
+        );
     }
 }

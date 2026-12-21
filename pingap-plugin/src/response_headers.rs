@@ -26,6 +26,7 @@ use pingap_core::{
 };
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
+use smallvec::SmallVec;
 use std::borrow::Cow;
 use std::str::FromStr;
 use tracing::debug;
@@ -329,7 +330,7 @@ impl ResponseHeaders {
         // only the first of a multi-valued header, so renaming
         // `Set-Cookie` used to keep one cookie and drop the rest.
         for (original_name, new_name) in &self.rename_headers {
-            let values: Vec<HeaderValue> = upstream_response
+            let values: SmallVec<[HeaderValue; 2]> = upstream_response
                 .headers
                 .get_all(original_name)
                 .iter()
@@ -692,6 +693,9 @@ rename_headers = ["Set-Cookie: X-Set-Cookie", "X-Missing: X-Other"]
         upstream_response
             .append_header("Set-Cookie", "b=2")
             .unwrap();
+        upstream_response
+            .append_header("Set-Cookie", "c=3")
+            .unwrap();
         response_headers
             .handle_response(
                 &mut session,
@@ -706,7 +710,7 @@ rename_headers = ["Set-Cookie: X-Set-Cookie", "X-Missing: X-Other"]
             .iter()
             .filter_map(|value| value.to_str().ok())
             .collect();
-        assert_eq!(vec!["a=1", "b=2"], moved);
+        assert_eq!(vec!["a=1", "b=2", "c=3"], moved);
         assert_eq!(false, upstream_response.headers.contains_key("Set-Cookie"));
         assert_eq!(false, upstream_response.headers.contains_key("X-Other"));
     }
