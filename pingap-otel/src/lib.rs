@@ -18,4 +18,5 @@ mod tracer;
 
 pub use opentelemetry::{Context, KeyValue, global, propagation, trace};
 pub use opentelemetry_http::HeaderExtractor;
+pub use provider::InstanceTracerProvider;
 pub use tracer::*;

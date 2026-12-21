@@ -33,7 +33,7 @@ use opentelemetry_sdk::{
 use pingap_util::parse_duration;
 use pingora::{server::ShutdownWatch, services::background::BackgroundService};
 use std::collections::HashMap;
-use std::sync::{LazyLock, RwLock};
+use std::sync::{Arc, LazyLock, RwLock};
 use std::time::Duration;
 use tracing::{error, info, warn};
 use url::Url;
@@ -87,7 +87,7 @@ fn shutdown_provider_sync(
 
 pub(crate) fn spawn_provider_shutdown(
     name: String,
-    retired: provider::InstanceTracerProvider,
+    retired: Arc<provider::InstanceTracerProvider>,
 ) {
     if let Err(err) = std::thread::Builder::new()
         .name("otel-shutdown".to_string())
@@ -461,23 +461,96 @@ impl TracerServiceBuilder {
     }
 }
 
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+
+#[inline]
+fn write_hex_lower(bytes: &[u8], out: &mut [u8]) {
+    let (pairs, _) = out.as_chunks_mut::<2>();
+    for (byte, pair) in bytes.iter().zip(pairs) {
+        pair[0] = HEX_LOWER[(byte >> 4) as usize];
+        pair[1] = HEX_LOWER[(byte & 0x0f) as usize];
+    }
+}
+
+#[inline]
+fn decode_hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[inline]
+fn decode_hex_16(hex: &str) -> Option<[u8; 16]> {
+    let bytes = hex.as_bytes();
+    if bytes.len() != 32 {
+        return None;
+    }
+    let (pairs, _) = bytes.as_chunks::<2>();
+    let mut out = [0u8; 16];
+    for (dst, pair) in out.iter_mut().zip(pairs) {
+        let hi = decode_hex_nibble(pair[0])?;
+        let lo = decode_hex_nibble(pair[1])?;
+        *dst = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+/// Stack-encodes a 16-byte [`TraceId`](opentelemetry::trace::TraceId) as 32
+/// lowercase ASCII hex bytes without heap allocation.
+#[inline]
+pub fn trace_id_hex(trace_id: opentelemetry::trace::TraceId) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    write_hex_lower(&trace_id.to_bytes(), &mut out);
+    out
+}
+
+/// Stack-encodes an 8-byte [`SpanId`](opentelemetry::trace::SpanId) as 16
+/// lowercase ASCII hex bytes without heap allocation.
+#[inline]
+pub fn span_id_hex(span_id: opentelemetry::trace::SpanId) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    write_hex_lower(&span_id.to_bytes(), &mut out);
+    out
+}
+
+/// Stack-allocated trace identifier and flags extracted from a client's
+/// incoming W3C `traceparent` header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClientTraceparent {
+    /// 16-byte W3C trace identifier.
+    pub trace_id: [u8; 16],
+    /// 8-bit W3C trace flags.
+    pub flags: u8,
+}
+
+impl ClientTraceparent {
+    /// Parses `version-trace_id-span_id-flags` into stack bytes without heap
+    /// allocation, returning `None` if malformed.
+    #[inline]
+    pub fn parse(header: &str) -> Option<Self> {
+        let mut parts = header.trim().split('-');
+        let (_version, trace_id_hex, _span_id, flags_hex) =
+            (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+        let trace_id = decode_hex_16(trace_id_hex)?;
+        let flags = u8::from_str_radix(flags_hex, 16).ok()?;
+        Some(Self { trace_id, flags })
+    }
+}
+
 fn prepare_injection_context(
     span_context: &opentelemetry::trace::SpanContext,
-    client_traceparent: Option<&str>,
+    client_traceparent: Option<ClientTraceparent>,
 ) -> Option<opentelemetry::Context> {
     use opentelemetry::trace::{SpanContext, TraceContextExt, TraceFlags};
     if !span_context.is_valid() {
         return None;
     }
-    let client_flags = client_traceparent.and_then(|traceparent| {
-        let mut parts = traceparent.trim().split('-');
-        let (_version, trace_id, _span_id, flags) =
-            (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
-        if !trace_id.eq_ignore_ascii_case(&span_context.trace_id().to_string())
-        {
-            return None;
-        }
-        u8::from_str_radix(flags, 16).ok()
+    let client_flags = client_traceparent.and_then(|client| {
+        (client.trace_id == span_context.trace_id().to_bytes())
+            .then_some(client.flags)
     });
     // A span that is not sampled is not exported, and no parent to hang
     // anything from. Where the client has a trace of its own, the
@@ -503,7 +576,7 @@ fn prepare_injection_context(
 fn inject_span_context_with(
     name: Option<&str>,
     span_context: &opentelemetry::trace::SpanContext,
-    client_traceparent: Option<&str>,
+    client_traceparent: Option<ClientTraceparent>,
     injector: &mut dyn opentelemetry::propagation::Injector,
 ) {
     let Some(cx) = prepare_injection_context(span_context, client_traceparent)
@@ -521,6 +594,40 @@ fn inject_span_context_with(
     });
 }
 
+/// Injects `span_context` using an already-resolved [`TextMapCompositePropagator`]
+/// and pre-parsed [`ClientTraceparent`], avoiding any `TRACER_PROVIDER_MAP`
+/// lookup or string allocation on the hot path.
+#[inline]
+pub fn inject_span_context_with_propagator(
+    propagator: &TextMapCompositePropagator,
+    span_context: &opentelemetry::trace::SpanContext,
+    client_traceparent: Option<ClientTraceparent>,
+    injector: &mut dyn opentelemetry::propagation::Injector,
+) {
+    let Some(cx) = prepare_injection_context(span_context, client_traceparent)
+    else {
+        return;
+    };
+    propagator.inject_context(&cx, injector);
+}
+
+/// Injects `span_context` using a pre-parsed [`ClientTraceparent`] for the
+/// named provider `name`, falling back to the global propagator when absent.
+#[inline]
+pub fn inject_span_context_with_client_for(
+    name: &str,
+    span_context: &opentelemetry::trace::SpanContext,
+    client_traceparent: Option<ClientTraceparent>,
+    injector: &mut dyn opentelemetry::propagation::Injector,
+) {
+    inject_span_context_with(
+        Some(name),
+        span_context,
+        client_traceparent,
+        injector,
+    );
+}
+
 /// Extracts the OpenTelemetry context from HTTP `headers` using the propagator
 /// registered for the named tracer provider `name`, falling back to the global
 /// propagator if no provider is registered under that name.
@@ -528,10 +635,10 @@ pub fn extract_header_context(
     name: &str,
     headers: &http::HeaderMap,
 ) -> opentelemetry::Context {
-    let extractor = opentelemetry_http::HeaderExtractor(headers);
     if let Some(provider) = provider::get_provider(name) {
-        return provider.propagator().extract(&extractor);
+        return provider.extract_header_context(headers);
     }
+    let extractor = opentelemetry_http::HeaderExtractor(headers);
     global::get_text_map_propagator(|propagator| propagator.extract(&extractor))
 }
 
@@ -547,7 +654,7 @@ pub fn inject_span_context_for(
     inject_span_context_with(
         Some(name),
         span_context,
-        client_traceparent,
+        client_traceparent.and_then(ClientTraceparent::parse),
         injector,
     );
 }
@@ -571,7 +678,12 @@ pub fn inject_span_context(
     client_traceparent: Option<&str>,
     injector: &mut dyn opentelemetry::propagation::Injector,
 ) {
-    inject_span_context_with(None, span_context, client_traceparent, injector);
+    inject_span_context_with(
+        None,
+        span_context,
+        client_traceparent.and_then(ClientTraceparent::parse),
+        injector,
+    );
 }
 
 /// The resource the spans of the service `name` are reported for: its
@@ -600,6 +712,16 @@ fn resource_of(name: &str, attributes: &[(String, String)]) -> Resource {
 #[inline]
 fn get_service_name(name: &str) -> String {
     format!("pingap:{name}")
+}
+
+/// Looks up the active [`InstanceTracerProvider`](provider::InstanceTracerProvider)
+/// for server `name`, carrying both the cached `"http_proxy"` tracer and the
+/// instance's propagator for single-lookup request initialization.
+#[inline]
+pub fn get_tracer_provider(
+    name: &str,
+) -> Option<Arc<provider::InstanceTracerProvider>> {
+    provider::get_provider(name)
 }
 
 /// Creates a new BoxedTracer for the given service name
@@ -743,13 +865,13 @@ impl TracerService {
         propagator: TextMapCompositePropagator,
         reloaded: bool,
     ) -> (
-        provider::InstanceTracerProvider,
-        Option<provider::InstanceTracerProvider>,
+        Arc<provider::InstanceTracerProvider>,
+        Option<Arc<provider::InstanceTracerProvider>>,
     ) {
         global::set_text_map_propagator(self.build_propagator());
         let (entry, prev) = provider::upsert_provider(
             &self.name,
-            Some(self.endpoint.clone()),
+            Some(self.endpoint.as_str()),
             tracer_provider,
             propagator,
         );
@@ -939,8 +1061,8 @@ fn service_activate(
     tracer_provider: opentelemetry_sdk::trace::SdkTracerProvider,
     propagator: TextMapCompositePropagator,
 ) -> (
-    provider::InstanceTracerProvider,
-    Option<provider::InstanceTracerProvider>,
+    Arc<provider::InstanceTracerProvider>,
+    Option<Arc<provider::InstanceTracerProvider>>,
 ) {
     service.activate_provider(tracer_provider, propagator, false)
 }
@@ -1540,7 +1662,7 @@ mod tests {
         // Reload SRV_1 to ep2 (gRPC + W3C + always_off) and add SRV_2.
         let ep2 = "http://127.0.0.1:4317?protocol=grpc&sampler=always_off&timeout=200ms";
         assert_eq!(Ok(true), reload_server_tracer(SRV_1, Some(ep2)));
-        assert_eq!(Some(ep2.to_string()), provider::provider_endpoint(SRV_1));
+        assert_eq!(Some(ep2), provider::provider_endpoint(SRV_1).as_deref());
         let tracer_1_reloaded =
             new_http_proxy_tracer(SRV_1).expect("reloaded SRV_1 tracer");
         assert!(
@@ -1557,7 +1679,7 @@ mod tests {
         let ep3 = "http://127.0.0.1:4318?protocol=http&baggage=1&sampler=always_on&timeout=200ms";
         assert_eq!(Ok(true), reload_server_tracer(SRV_2, Some(ep3)));
         assert!(new_http_proxy_tracer(SRV_2).is_some());
-        assert_eq!(Some(ep3.to_string()), provider::provider_endpoint(SRV_2));
+        assert_eq!(Some(ep3), provider::provider_endpoint(SRV_2).as_deref());
 
         // Signal shutdown: OtelService flushes and removes all active providers.
         shutdown_tx.send(true).unwrap();
@@ -1808,5 +1930,145 @@ mod tests {
             "expected reloaded identity attributes in OTLP payload, got {} requests",
             captured.len()
         );
+    }
+
+    #[test]
+    fn test_stack_hex_encoding_and_client_traceparent_matching() {
+        use opentelemetry::trace::{SpanId, TraceId};
+
+        let trace_id = TraceId::from_bytes([
+            0x0a, 0xf7, 0x65, 0x19, 0x16, 0xcd, 0x43, 0xdd, 0x84, 0x48, 0xeb,
+            0x21, 0x1c, 0x80, 0x31, 0x9c,
+        ]);
+        let span_id = SpanId::from_bytes([
+            0xb7, 0xad, 0x6b, 0x71, 0x69, 0x20, 0x33, 0x31,
+        ]);
+        assert_eq!(trace_id.to_string().as_bytes(), &trace_id_hex(trace_id));
+        assert_eq!(span_id.to_string().as_bytes(), &span_id_hex(span_id));
+
+        let zero_trace = TraceId::from_bytes([0; 16]);
+        let zero_span = SpanId::from_bytes([0; 8]);
+        assert_eq!(
+            zero_trace.to_string().as_bytes(),
+            &trace_id_hex(zero_trace)
+        );
+        assert_eq!(zero_span.to_string().as_bytes(), &span_id_hex(zero_span));
+
+        // Upper/lowercase hex in `traceparent` decodes identically to raw bytes.
+        let upper = format!(
+            "  00-{}-B7AD6B7169203331-0a ",
+            trace_id.to_string().to_ascii_uppercase()
+        );
+        let parsed =
+            ClientTraceparent::parse(&upper).expect("valid traceparent");
+        assert_eq!(trace_id.to_bytes(), parsed.trace_id);
+        assert_eq!(0x0a, parsed.flags);
+
+        assert!(
+            ClientTraceparent::parse("00-short-b7ad6b7169203331-01").is_none()
+        );
+        assert!(
+            ClientTraceparent::parse(
+                "00-zzzz651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+            )
+            .is_none()
+        );
+        assert!(
+            ClientTraceparent::parse(
+                "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-zz"
+            )
+            .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cached_tracer_and_sdk_update_name_sampling() {
+        use opentelemetry::trace::{Span, SpanKind, Tracer};
+        use opentelemetry_sdk::error::OTelSdkResult;
+        use opentelemetry_sdk::trace::{
+            Sampler, SdkTracerProvider, SpanData, SpanExporter,
+        };
+        use std::sync::Mutex;
+
+        #[derive(Debug, Default)]
+        struct MemoryExporter(Arc<Mutex<Vec<SpanData>>>);
+
+        impl SpanExporter for MemoryExporter {
+            async fn export(&self, batch: Vec<SpanData>) -> OTelSdkResult {
+                self.0.lock().unwrap().extend(batch);
+                Ok(())
+            }
+        }
+
+        let _guard = OTEL_TEST_LOCK.lock().await;
+        const SRV: &str = "cached-tracer-update-name";
+        struct Cleanup(&'static str);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = remove_server_tracer(self.0);
+            }
+        }
+        let _cleanup = Cleanup(SRV);
+
+        // Reloading replaces the cached `Arc<BoxedTracer>` cleanly while repeated
+        // lookups within a generation return the exact same `Arc` pointer.
+        assert_eq!(
+            Ok(true),
+            reload_server_tracer(
+                SRV,
+                Some("http://127.0.0.1:4317?sampler=always_on")
+            )
+        );
+        let p1 = get_tracer_provider(SRV).expect("p1");
+        let p1_again = get_tracer_provider(SRV).expect("p1_again");
+        assert!(Arc::ptr_eq(&p1, &p1_again));
+        assert!(Arc::ptr_eq(
+            p1.http_proxy_tracer(),
+            p1_again.http_proxy_tracer()
+        ));
+
+        assert_eq!(
+            Ok(true),
+            reload_server_tracer(
+                SRV,
+                Some("http://127.0.0.1:4317?sampler=parentbased_always_off")
+            )
+        );
+        let p2 = get_tracer_provider(SRV).expect("p2");
+        assert!(!Arc::ptr_eq(p1.http_proxy_tracer(), p2.http_proxy_tracer()));
+
+        // Verify `BoxedSpan::update_name` on a real SDK `SdkTracerProvider`
+        // exports the updated name when sampled and drops cleanly when unsampled.
+        for (sampler, expected_count) in [
+            (Sampler::AlwaysOn, 1usize),
+            (Sampler::AlwaysOff, 0usize),
+            (Sampler::ParentBased(Box::new(Sampler::AlwaysOff)), 0usize),
+        ] {
+            let exported = Arc::new(Mutex::new(Vec::new()));
+            let sdk = SdkTracerProvider::builder()
+                .with_sampler(sampler)
+                .with_simple_exporter(MemoryExporter(exported.clone()))
+                .build();
+            let inst = provider::InstanceTracerProvider::with_sdk_provider(
+                sdk,
+                TextMapCompositePropagator::new(vec![]),
+                None,
+            );
+            let tracer = inst.http_proxy_tracer();
+            let mut span = tracer
+                .span_builder("")
+                .with_kind(SpanKind::Server)
+                .start(tracer.as_ref());
+            if span.is_recording() {
+                span.update_name("/updated/path");
+            }
+            span.end();
+            let _ = inst.shutdown();
+            let spans = exported.lock().unwrap();
+            assert_eq!(expected_count, spans.len());
+            if expected_count == 1 {
+                assert_eq!("/updated/path", spans[0].name.as_ref());
+            }
+        }
     }
 }

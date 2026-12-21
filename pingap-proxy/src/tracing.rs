@@ -21,7 +21,24 @@ use pingap_otel::{
 };
 use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::proxy::Session;
+use std::borrow::Cow;
 use std::time::Duration;
+
+#[inline]
+fn method_str(method: &http::Method) -> Cow<'static, str> {
+    match *method {
+        http::Method::GET => Cow::Borrowed("GET"),
+        http::Method::POST => Cow::Borrowed("POST"),
+        http::Method::PUT => Cow::Borrowed("PUT"),
+        http::Method::DELETE => Cow::Borrowed("DELETE"),
+        http::Method::HEAD => Cow::Borrowed("HEAD"),
+        http::Method::OPTIONS => Cow::Borrowed("OPTIONS"),
+        http::Method::PATCH => Cow::Borrowed("PATCH"),
+        http::Method::CONNECT => Cow::Borrowed("CONNECT"),
+        http::Method::TRACE => Cow::Borrowed("TRACE"),
+        _ => Cow::Owned(method.to_string()),
+    }
+}
 
 #[inline]
 fn start_request_span(
@@ -29,14 +46,17 @@ fn start_request_span(
     cx: &pingap_otel::Context,
     header: &RequestHeader,
 ) -> pingap_otel::global::BoxedSpan {
+    // Pingap's samplers ignore span names; start with a borrowed empty string
+    // and only allocate/populate name and attributes when recording.
     let mut span = tracer
-        .span_builder(header.uri.path().to_string())
+        .span_builder("")
         .with_kind(SpanKind::Server)
         .start_with_context(tracer, cx);
     if span.is_recording() {
+        span.update_name(header.uri.path().to_string());
         let host = pingap_core::get_host(header).unwrap_or_default();
-        span.set_attributes(vec![
-            KeyValue::new("http.method", header.method.to_string()),
+        span.set_attributes([
+            KeyValue::new("http.method", method_str(&header.method)),
             KeyValue::new("http.url", header.uri.to_string()),
             KeyValue::new("http.host", host.to_string()),
         ]);
@@ -50,17 +70,19 @@ pub(crate) fn initialize_telemetry(
     session: &Session,
     ctx: &mut Ctx,
 ) {
-    // enable open telemetry
-    if let Some(tracer) = pingap_otel::new_http_proxy_tracer(name) {
+    // Look up the active provider once per request and reuse its pre-built
+    // `http_proxy` tracer and propagator across the request lifecycle.
+    if let Some(provider) = pingap_otel::get_tracer_provider(name) {
         let header = session.req_header();
-        let cx = pingap_otel::extract_header_context(name, &header.headers);
+        let cx = provider.extract_header_context(&header.headers);
+        let tracer = provider.http_proxy_tracer().clone();
         let span = start_request_span(&tracer, &cx, header);
 
         let features = ctx.features.get_or_insert_default();
-        features.otel_tracer = Some(OtelTracer {
-            tracer,
-            http_request_span: span,
-        });
+        features.otel_tracer = Some(
+            OtelTracer::new(tracer, span)
+                .with_propagator(provider.propagator_arc().clone()),
+        );
     }
 }
 
@@ -105,13 +127,15 @@ pub(crate) fn inject_telemetry_headers(
         let span_context = tracer.http_request_span.span_context();
         if span_context.is_valid() {
             // Add trace ID
-            let _ = upstream_response.insert_header(
-                "X-Trace-Id",
-                span_context.trace_id().to_string(),
-            );
+            let trace_hex = pingap_otel::trace_id_hex(span_context.trace_id());
+            if let Ok(value) = http::HeaderValue::from_bytes(&trace_hex) {
+                let _ = upstream_response.insert_header("X-Trace-Id", value);
+            }
             // Add span ID
-            let _ = upstream_response
-                .insert_header("X-Span-Id", span_context.span_id().to_string());
+            let span_hex = pingap_otel::span_id_hex(span_context.span_id());
+            if let Ok(value) = http::HeaderValue::from_bytes(&span_hex) {
+                let _ = upstream_response.insert_header("X-Span-Id", value);
+            }
         }
     }
 }
@@ -150,11 +174,18 @@ pub(crate) fn inject_trace_context(
     let Some(features) = ctx.features.as_ref() else {
         return;
     };
-    let span_context = match (&features.upstream_span, &features.otel_tracer) {
-        (Some(span), _) => span.span_context(),
-        (None, Some(tracer)) => tracer.http_request_span.span_context(),
-        (None, None) => return,
-    };
+    let (span_context, propagator) =
+        match (&features.upstream_span, &features.otel_tracer) {
+            (Some(span), Some(tracer)) => {
+                (span.span_context(), tracer.propagator.as_deref())
+            },
+            (Some(span), None) => (span.span_context(), None),
+            (None, Some(tracer)) => (
+                tracer.http_request_span.span_context(),
+                tracer.propagator.as_deref(),
+            ),
+            (None, None) => return,
+        };
     // A span the sampler dropped is not exported, and no parent to hang
     // anything from. A client that sent a trace of its own, in whichever
     // of the formats, keeps its headers as they came: what the upstream
@@ -166,18 +197,29 @@ pub(crate) fn inject_trace_context(
     {
         return;
     }
-    // What the client said of its trace, before it is written over.
+    // Extract `(trace_id, flags)` onto the stack before mutating headers so
+    // no `String` is allocated per upstream request.
     let client_traceparent = upstream_request
         .headers
         .get("traceparent")
         .and_then(|value| value.to_str().ok())
-        .map(str::to_string);
-    pingap_otel::inject_span_context_for(
-        name,
-        span_context,
-        client_traceparent.as_deref(),
-        &mut UpstreamRequestInjector(upstream_request),
-    );
+        .and_then(pingap_otel::ClientTraceparent::parse);
+    let mut injector = UpstreamRequestInjector(upstream_request);
+    if let Some(propagator) = propagator {
+        pingap_otel::inject_span_context_with_propagator(
+            propagator,
+            span_context,
+            client_traceparent,
+            &mut injector,
+        );
+    } else {
+        pingap_otel::inject_span_context_with_client_for(
+            name,
+            span_context,
+            client_traceparent,
+            &mut injector,
+        );
+    }
 }
 
 #[inline]
@@ -307,6 +349,7 @@ mod tests {
 
     #[derive(Clone, Default)]
     struct RecordedSpanState {
+        name: String,
         ended: bool,
         attrs: Vec<KeyValue>,
         status: Status,
@@ -347,10 +390,13 @@ mod tests {
 
         fn build_with_context(
             &self,
-            _builder: SpanBuilder,
+            builder: SpanBuilder,
             _parent_cx: &OtelContext,
         ) -> Self::Span {
-            let state = Arc::new(Mutex::new(RecordedSpanState::default()));
+            let state = Arc::new(Mutex::new(RecordedSpanState {
+                name: builder.name.into_owned(),
+                ..RecordedSpanState::default()
+            }));
             self.spans.lock().unwrap().push(state.clone());
             let flags = if self.recording {
                 TraceFlags::SAMPLED
@@ -398,10 +444,13 @@ mod tests {
             self.state.lock().unwrap().status = status;
         }
 
-        fn update_name<T>(&mut self, _new_name: T)
+        fn update_name<T>(&mut self, new_name: T)
         where
             T: Into<Cow<'static, str>>,
         {
+            if self.recording {
+                self.state.lock().unwrap().name = new_name.into().into_owned();
+            }
         }
 
         fn add_link(
@@ -586,10 +635,10 @@ mod tests {
             let upstream_span = tracer.start("upstream");
             let mut ctx = Ctx {
                 features: Some(Box::new(Features {
-                    otel_tracer: Some(OtelTracer {
-                        tracer,
-                        http_request_span: req_span,
-                    }),
+                    otel_tracer: Some(OtelTracer::new(
+                        Arc::new(tracer),
+                        req_span,
+                    )),
                     upstream_span: Some(upstream_span),
                     ..Features::default()
                 })),
@@ -622,10 +671,12 @@ mod tests {
             assert_eq!(true, req_state.ended);
             assert_eq!(true, up_state.ended);
             if recording {
+                assert_eq!("/items", req_state.name);
                 assert_eq!(false, req_state.attrs.is_empty());
                 assert_eq!(false, up_state.attrs.is_empty());
                 assert!(matches!(up_state.status, Status::Error { .. }));
             } else {
+                assert_eq!("", req_state.name);
                 assert_eq!(true, req_state.attrs.is_empty());
                 assert_eq!(true, up_state.attrs.is_empty());
                 assert_eq!(Status::Unset, up_state.status);
@@ -650,10 +701,7 @@ mod tests {
         );
         let mut ctx = Ctx {
             features: Some(Box::new(Features {
-                otel_tracer: Some(OtelTracer {
-                    tracer,
-                    http_request_span: req_span,
-                }),
+                otel_tracer: Some(OtelTracer::new(Arc::new(tracer), req_span)),
                 llm_usage: Some(pingap_core::LlmTokenUsage {
                     prompt_tokens: Some(12),
                     completion_tokens: Some(34),
@@ -706,10 +754,10 @@ mod tests {
             );
             let mut ctx = Ctx {
                 features: Some(Box::new(Features {
-                    otel_tracer: Some(OtelTracer {
-                        tracer,
-                        http_request_span: req_span,
-                    }),
+                    otel_tracer: Some(OtelTracer::new(
+                        Arc::new(tracer),
+                        req_span,
+                    )),
                     llm_usage,
                     ..Features::default()
                 })),
@@ -800,6 +848,138 @@ mod tests {
                 "gen_ai.usage.total_tokens",
                 i64::MAX
             ))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_initialize_telemetry_cached_provider_and_stack_hex_injection()
+    {
+        const SRV: &str = "proxy-tracing-hotpath-test";
+        struct Cleanup(&'static str);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = pingap_otel::remove_server_tracer(self.0);
+            }
+        }
+        let _cleanup = Cleanup(SRV);
+
+        // 1. Sampled provider: single lookup populates cached tracer + propagator
+        //    and injects hex headers and propagated trace context cleanly.
+        assert_eq!(
+            Ok(true),
+            pingap_otel::reload_server_tracer(
+                SRV,
+                Some("http://127.0.0.1:4317?jaeger=1&sampler=always_on")
+            )
+        );
+        let provider =
+            pingap_otel::get_tracer_provider(SRV).expect("active provider");
+
+        let input = "POST /v1/models HTTP/1.1\r\nHost: api.example.com\r\n\r\n";
+        let mock_io = Builder::new().read(input.as_bytes()).build();
+        let mut session = Session::new_h1(Box::new(mock_io));
+        session.read_request().await.unwrap();
+
+        let mut ctx = Ctx::default();
+        initialize_telemetry(SRV, &session, &mut ctx);
+        let otel = ctx
+            .features
+            .as_ref()
+            .and_then(|f| f.otel_tracer.as_ref())
+            .expect("otel_tracer initialized");
+        assert_eq!(
+            true,
+            Arc::ptr_eq(&otel.tracer, provider.http_proxy_tracer())
+        );
+        assert_eq!(
+            true,
+            otel.propagator
+                .as_ref()
+                .is_some_and(|p| Arc::ptr_eq(p, provider.propagator_arc()))
+        );
+        assert_eq!(true, otel.http_request_span.is_recording());
+
+        let expected_trace_id =
+            otel.http_request_span.span_context().trace_id().to_string();
+        let expected_span_id =
+            otel.http_request_span.span_context().span_id().to_string();
+
+        let mut resp = ResponseHeader::build(200, None).unwrap();
+        inject_telemetry_headers(&ctx, &mut resp);
+        assert_eq!(
+            Some(expected_trace_id.as_str()),
+            resp.headers.get("x-trace-id").and_then(|v| v.to_str().ok())
+        );
+        assert_eq!(
+            Some(expected_span_id.as_str()),
+            resp.headers.get("x-span-id").and_then(|v| v.to_str().ok())
+        );
+
+        let mut upstream_req =
+            RequestHeader::build("POST", b"/v1/models", None).unwrap();
+        inject_trace_context("unrelated-name", &ctx, &mut upstream_req);
+        assert_eq!(
+            Some(
+                format!("00-{expected_trace_id}-{expected_span_id}-01")
+                    .as_str()
+            ),
+            traceparent(&upstream_req)
+        );
+        // Cached Jaeger propagator on `OtelTracer` was used without looking up `SRV`.
+        assert_eq!(true, upstream_req.headers.contains_key("uber-trace-id"));
+
+        // 2. Unsampled provider (`always_off`): non-recording request + upstream spans
+        //    still produce valid propagated context (preserving client `traceparent`
+        //    when present, or injecting `-00` when starting a trace).
+        assert_eq!(
+            Ok(true),
+            pingap_otel::reload_server_tracer(
+                SRV,
+                Some("http://127.0.0.1:4317?sampler=always_off")
+            )
+        );
+        let input_unsampled =
+            "GET /health HTTP/1.1\r\nHost: api.example.com\r\n\r\n";
+        let mock_io2 = Builder::new().read(input_unsampled.as_bytes()).build();
+        let mut session2 = Session::new_h1(Box::new(mock_io2));
+        session2.read_request().await.unwrap();
+
+        let mut ctx2 = Ctx::default();
+        initialize_telemetry(SRV, &session2, &mut ctx2);
+        let otel2 = ctx2
+            .features
+            .as_ref()
+            .and_then(|f| f.otel_tracer.as_ref())
+            .expect("unsampled otel_tracer initialized");
+        assert_eq!(false, otel2.http_request_span.is_recording());
+        let up_span = otel2.new_upstream_span("");
+        assert_eq!(false, up_span.is_recording());
+        let up_sc = up_span.span_context().clone();
+        assert_eq!(true, up_sc.is_valid());
+        assert_eq!(false, up_sc.is_sampled());
+        ctx2.features.as_mut().unwrap().upstream_span = Some(up_span);
+
+        let mut upstream_no_client =
+            RequestHeader::build("GET", b"/health", None).unwrap();
+        inject_trace_context(SRV, &ctx2, &mut upstream_no_client);
+        assert_eq!(
+            Some(
+                format!("00-{}-{}-00", up_sc.trace_id(), up_sc.span_id())
+                    .as_str()
+            ),
+            traceparent(&upstream_no_client)
+        );
+
+        let client_tp = format!("00-{}-b7ad6b7169203331-01", up_sc.trace_id());
+        let mut upstream_with_client =
+            RequestHeader::build("GET", b"/health", None).unwrap();
+        upstream_with_client
+            .insert_header("traceparent", client_tp.as_str())
+            .unwrap();
+        inject_trace_context(SRV, &ctx2, &mut upstream_with_client);
+        assert_eq!(
+            Some(client_tp.as_str()),
+            traceparent(&upstream_with_client)
         );
     }
 }

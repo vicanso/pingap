@@ -23,6 +23,7 @@ use http::{HeaderName, HeaderValue};
 use opentelemetry::{
     Context,
     global::{BoxedSpan, BoxedTracer, ObjectSafeSpan},
+    propagation::TextMapCompositePropagator,
     trace::{SpanKind, TraceContextExt, Tracer},
 };
 use pingora::cache::eviction::EvictionManager;
@@ -1469,14 +1470,37 @@ impl CompressionStat {
 /// A wrapper for OpenTelemetry tracing components.
 #[cfg(feature = "tracing")]
 pub struct OtelTracer {
-    /// The tracer instance.
-    pub tracer: BoxedTracer,
+    /// The cached shared tracer instance.
+    pub tracer: Arc<BoxedTracer>,
     /// The main span for the incoming HTTP request.
     pub http_request_span: BoxedSpan,
+    /// Optional composite propagator cached from the tracer provider.
+    pub propagator: Option<Arc<TextMapCompositePropagator>>,
 }
 
 #[cfg(feature = "tracing")]
 impl OtelTracer {
+    /// Creates an [`OtelTracer`] for a request span without a cached propagator.
+    #[inline]
+    pub fn new(tracer: Arc<BoxedTracer>, http_request_span: BoxedSpan) -> Self {
+        Self {
+            tracer,
+            http_request_span,
+            propagator: None,
+        }
+    }
+
+    /// Attaches the cached composite propagator from the active tracer provider.
+    #[inline]
+    #[must_use]
+    pub fn with_propagator(
+        mut self,
+        propagator: Arc<TextMapCompositePropagator>,
+    ) -> Self {
+        self.propagator = Some(propagator);
+        self
+    }
+
     /// Creates a new child span for an upstream request.
     #[inline]
     pub fn new_upstream_span(
@@ -1487,7 +1511,7 @@ impl OtelTracer {
             .span_builder(name)
             .with_kind(SpanKind::Client)
             .start_with_context(
-                &self.tracer,
+                &*self.tracer,
                 // Set the parent span context to link this upstream span with the main request span.
                 &Context::current().with_remote_span_context(
                     self.http_request_span.span_context().clone(),

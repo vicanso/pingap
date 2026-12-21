@@ -2317,9 +2317,9 @@ async fn new_peer(
         if let Some(features) = &ctx.features
             && let Some(tracer) = &features.otel_tracer
         {
-            let mut span =
-                tracer.new_upstream_span(String::from(&*upstream.span_name));
+            let mut span = tracer.new_upstream_span("");
             if span.is_recording() {
+                span.update_name(String::from(&*upstream.span_name));
                 span.set_attribute(KeyValue::new(
                     "upstream.connected",
                     ctx.upstream.connected_count.unwrap_or_default() as i64,
@@ -8306,10 +8306,7 @@ addr = "127.0.0.1:6188"
         let prior_span = tracer.start("upstream-1");
         let mut ctx = Ctx {
             features: Some(Box::new(Features {
-                otel_tracer: Some(OtelTracer {
-                    tracer,
-                    http_request_span: req_span,
-                }),
+                otel_tracer: Some(OtelTracer::new(Arc::new(tracer), req_span)),
                 upstream_span: Some(prior_span),
                 ..Features::default()
             })),

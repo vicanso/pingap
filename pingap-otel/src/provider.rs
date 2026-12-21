@@ -15,7 +15,9 @@
 use ahash::AHashMap;
 use arc_swap::ArcSwap;
 use opentelemetry::global::{BoxedTracer, ObjectSafeTracerProvider};
-use opentelemetry::propagation::TextMapCompositePropagator;
+use opentelemetry::propagation::{
+    TextMapCompositePropagator, TextMapPropagator,
+};
 use opentelemetry::{InstrumentationScope, trace};
 use opentelemetry_sdk::trace::SdkTracerProvider;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -26,8 +28,9 @@ use std::sync::{Arc, LazyLock, Mutex};
 pub struct InstanceTracerProvider {
     provider: Arc<dyn ObjectSafeTracerProvider + Send + Sync>,
     sdk_provider: Option<SdkTracerProvider>,
-    endpoint: Option<String>,
+    endpoint: Option<Arc<str>>,
     propagator: Arc<TextMapCompositePropagator>,
+    http_proxy_tracer: Arc<BoxedTracer>,
 }
 
 impl InstanceTracerProvider {
@@ -46,25 +49,32 @@ impl InstanceTracerProvider {
         provider: P,
         propagator: TextMapCompositePropagator,
         sdk_provider: Option<SdkTracerProvider>,
-        endpoint: Option<String>,
+        endpoint: Option<Arc<str>>,
     ) -> Self
     where
         S: trace::Span + Send + Sync + 'static,
         T: trace::Tracer<Span = S> + Send + Sync + 'static,
         P: trace::TracerProvider<Tracer = T> + Send + Sync + 'static,
     {
+        let provider: Arc<dyn ObjectSafeTracerProvider + Send + Sync> =
+            Arc::new(provider);
+        let http_proxy_tracer =
+            Arc::new(BoxedTracer::new(provider.boxed_tracer(
+                InstrumentationScope::builder("http_proxy").build(),
+            )));
         InstanceTracerProvider {
-            provider: Arc::new(provider),
+            provider,
             sdk_provider,
             endpoint,
             propagator: Arc::new(propagator),
+            http_proxy_tracer,
         }
     }
 
     pub(crate) fn with_sdk_provider(
         provider: SdkTracerProvider,
         propagator: TextMapCompositePropagator,
-        endpoint: Option<String>,
+        endpoint: Option<Arc<str>>,
     ) -> Self {
         Self::new(provider.clone(), propagator, Some(provider), endpoint)
     }
@@ -75,9 +85,38 @@ impl InstanceTracerProvider {
         &self.propagator
     }
 
+    /// Returns a shared handle to the composite propagator configured for this
+    /// tracer provider instance.
+    #[inline]
+    pub fn propagator_arc(&self) -> &Arc<TextMapCompositePropagator> {
+        &self.propagator
+    }
+
+    /// Returns the pre-built `"http_proxy"` tracer cached for this provider.
+    #[inline]
+    pub fn http_proxy_tracer(&self) -> &Arc<BoxedTracer> {
+        &self.http_proxy_tracer
+    }
+
+    /// Extracts the OpenTelemetry context from HTTP `headers` using this
+    /// provider's composite propagator without looking up the global map.
+    #[inline]
+    pub fn extract_header_context(
+        &self,
+        headers: &http::HeaderMap,
+    ) -> opentelemetry::Context {
+        let extractor = opentelemetry_http::HeaderExtractor(headers);
+        self.propagator.extract(&extractor)
+    }
+
     #[inline]
     pub(crate) fn endpoint(&self) -> Option<&str> {
         self.endpoint.as_deref()
+    }
+
+    #[inline]
+    pub(crate) fn endpoint_arc(&self) -> Option<Arc<str>> {
+        self.endpoint.clone()
     }
 
     #[inline]
@@ -103,7 +142,7 @@ impl trace::TracerProvider for InstanceTracerProvider {
 
 /// Global storage for tracer providers, mapping names to provider instances.
 /// Uses ArcSwap for lock-free reads and AHashMap for efficient lookups.
-type TracerProviders = AHashMap<String, InstanceTracerProvider>;
+type TracerProviders = AHashMap<String, Arc<InstanceTracerProvider>>;
 
 static TRACER_PROVIDER_MAP: LazyLock<ArcSwap<TracerProviders>> =
     LazyLock::new(|| ArcSwap::from_pointee(AHashMap::new()));
@@ -111,13 +150,18 @@ static PROVIDER_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 pub(crate) fn upsert_provider(
     name: &str,
-    endpoint: Option<String>,
+    endpoint: Option<&str>,
     provider: SdkTracerProvider,
     propagator: TextMapCompositePropagator,
-) -> (InstanceTracerProvider, Option<InstanceTracerProvider>) {
-    let entry = InstanceTracerProvider::with_sdk_provider(
-        provider, propagator, endpoint,
-    );
+) -> (
+    Arc<InstanceTracerProvider>,
+    Option<Arc<InstanceTracerProvider>>,
+) {
+    let entry = Arc::new(InstanceTracerProvider::with_sdk_provider(
+        provider,
+        propagator,
+        endpoint.map(Arc::from),
+    ));
     let _guard = PROVIDER_WRITE_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -128,26 +172,28 @@ pub(crate) fn upsert_provider(
     (entry, prev)
 }
 
-pub(crate) fn provider_endpoint(name: &str) -> Option<String> {
+pub(crate) fn provider_endpoint(name: &str) -> Option<Arc<str>> {
     TRACER_PROVIDER_MAP
         .load()
         .get(name)
-        .and_then(|provider| provider.endpoint().map(str::to_string))
+        .and_then(|provider| provider.endpoint_arc())
 }
 
-pub(crate) fn active_endpoints() -> Vec<(String, String)> {
+pub(crate) fn active_endpoints() -> Vec<(String, Arc<str>)> {
     TRACER_PROVIDER_MAP
         .load()
         .iter()
         .filter_map(|(name, entry)| {
             entry
                 .endpoint()
-                .map(|endpoint| (name.clone(), endpoint.to_string()))
+                .map(|endpoint| (name.clone(), Arc::from(endpoint)))
         })
         .collect()
 }
 
-pub(crate) fn remove_provider(name: &str) -> Option<InstanceTracerProvider> {
+pub(crate) fn remove_provider(
+    name: &str,
+) -> Option<Arc<InstanceTracerProvider>> {
     let _guard = PROVIDER_WRITE_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -161,7 +207,7 @@ pub(crate) fn remove_provider(name: &str) -> Option<InstanceTracerProvider> {
 pub(crate) fn remove_provider_if_same(
     name: &str,
     expected: &InstanceTracerProvider,
-) -> Option<InstanceTracerProvider> {
+) -> Option<Arc<InstanceTracerProvider>> {
     let _guard = PROVIDER_WRITE_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -178,7 +224,8 @@ pub(crate) fn remove_provider_if_same(
     prev
 }
 
-pub(crate) fn take_all_providers() -> Vec<(String, InstanceTracerProvider)> {
+pub(crate) fn take_all_providers() -> Vec<(String, Arc<InstanceTracerProvider>)>
+{
     let _guard = PROVIDER_WRITE_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -207,9 +254,9 @@ pub(crate) fn add_provider(
 /// * `name` - The identifier of the provider to retrieve
 ///
 /// # Returns
-/// * `Option<InstanceTracerProvider>` - The provider if found, None otherwise
+/// * `Option<Arc<InstanceTracerProvider>>` - The provider if found, None otherwise
 #[inline]
-pub fn get_provider(name: &str) -> Option<InstanceTracerProvider> {
+pub fn get_provider(name: &str) -> Option<Arc<InstanceTracerProvider>> {
     TRACER_PROVIDER_MAP.load().get(name).cloned()
 }
 
@@ -271,30 +318,27 @@ mod tests {
         let prop1 = TextMapCompositePropagator::new(vec![]);
         let prop2 = TextMapCompositePropagator::new(vec![]);
 
-        let (e1, prev1) = upsert_provider(
-            name,
-            Some("http://127.0.0.1:4317".to_string()),
-            p1,
-            prop1,
-        );
+        let (e1, prev1) =
+            upsert_provider(name, Some("http://127.0.0.1:4317"), p1, prop1);
         assert!(prev1.is_none());
         assert_eq!(
-            Some("http://127.0.0.1:4317".to_string()),
-            provider_endpoint(name)
+            Some("http://127.0.0.1:4317"),
+            provider_endpoint(name).as_deref()
         );
 
         // Same-provider check ignores stale handle after upsert replaces it.
-        let (e2, prev2) = upsert_provider(
-            name,
-            Some("http://127.0.0.1:4318".to_string()),
-            p2,
-            prop2,
-        );
+        let (e2, prev2) =
+            upsert_provider(name, Some("http://127.0.0.1:4318"), p2, prop2);
         assert!(prev2.is_some());
         assert!(prev2.unwrap().same_provider(&e1));
         assert!(!e2.same_provider(&e1));
         assert!(remove_provider_if_same(name, &e1).is_none());
-        assert!(get_provider(name).is_some());
+        let fetched = get_provider(name).expect("active provider");
+        assert!(Arc::ptr_eq(
+            e2.http_proxy_tracer(),
+            fetched.http_proxy_tracer()
+        ));
+        assert!(Arc::ptr_eq(e2.propagator_arc(), fetched.propagator_arc()));
 
         let _ = e2.tracer("unit");
         let _ = e2.propagator();
