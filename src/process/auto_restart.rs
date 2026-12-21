@@ -22,7 +22,7 @@ use crate::server_locations::try_init_server_locations;
 use crate::streams::try_init_streams;
 use crate::upstreams::{
     effective_upstreams_for_config, remove_unconfigured_upstreams,
-    try_update_upstreams,
+    try_reload_upstream_tls_files, try_update_upstreams,
 };
 use crate::webhook::{
     get_webhook_sender, reload_webhook_notification_sender, send_notification,
@@ -178,6 +178,44 @@ async fn reload_changed_listener_tls_files(config_manager: &ConfigManager) {
             target: LOG_TARGET,
             error = errors,
             "reload listener TLS client auth fail"
+        );
+        send_notification(NotificationData {
+            category: "reload_config_fail".to_string(),
+            level: NotificationLevel::Error,
+            message: errors,
+            ..Default::default()
+        })
+        .await;
+    }
+}
+
+async fn reload_changed_upstream_tls_files(config_manager: &ConfigManager) {
+    let (updated, errors) = {
+        let _guard = config_manager.lock_current_config().await;
+        let config = config_manager.get_current_config();
+        let effective = effective_upstreams_for_config(&config);
+        try_reload_upstream_tls_files(&effective, get_webhook_sender()).await
+    };
+    if !updated.is_empty() {
+        info!(
+            target: LOG_TARGET,
+            upstreams = updated.join(","),
+            "reload upstream TLS files success"
+        );
+        send_notification(NotificationData {
+            category: "reload_config".to_string(),
+            level: NotificationLevel::Info,
+            message: format_reload_message("Upstream", &updated),
+            ..Default::default()
+        })
+        .await;
+    }
+    if !errors.is_empty() {
+        let errors = errors.join(";");
+        error!(
+            target: LOG_TARGET,
+            error = errors,
+            "reload upstream TLS files fail"
         );
         send_notification(NotificationData {
             category: "reload_config_fail".to_string(),
@@ -2320,6 +2358,7 @@ async fn run_diff_and_update_config(
     // The document may be as it was while the files it points at are not.
     reload_changed_certificate_files(&config_manager).await;
     reload_changed_listener_tls_files(&config_manager).await;
+    reload_changed_upstream_tls_files(&config_manager).await;
     new_config
 }
 
@@ -6326,5 +6365,149 @@ upstream = "tcp_up"
                 )
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_reload_changed_upstream_tls_files() {
+        struct UpstreamCleanup;
+        impl Drop for UpstreamCleanup {
+            fn drop(&mut self) {
+                super::LAST_SEEN.store(None);
+                crate::upstreams::remove_unconfigured_upstreams(&HashMap::new());
+            }
+        }
+
+        let _test_guard = lock_apply_config_test_state().await;
+        let _cleanup = UpstreamCleanup;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+
+        let dir = tempfile::tempdir().unwrap();
+        let ca_path = dir.path().join("upstream-ca.pem");
+        let cert_path = dir.path().join("upstream-client.pem");
+        let key_path = dir.path().join("upstream-client.key");
+
+        let ca1 = build_auto_restart_mtls_ca("Upstream CA 1", 101);
+        let ca2 = build_auto_restart_mtls_ca("Upstream CA 2", 202);
+
+        let gen_client = |cn: &str| {
+            use pingap_certificate::rcgen;
+            let mut params =
+                rcgen::CertificateParams::new(vec![cn.to_string()]).unwrap();
+            params.extended_key_usages =
+                vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+            let key = rcgen::KeyPair::generate().unwrap();
+            let cert = params.self_signed(&key).unwrap();
+            (cert.pem(), key.serialize_pem())
+        };
+        let (cert1_pem, key1_pem) = gen_client("upstream-client-1");
+        let (cert2_pem, key2_pem) = gen_client("upstream-client-2");
+
+        std::fs::write(&ca_path, &ca1.ca_pem).unwrap();
+        std::fs::write(&cert_path, &cert1_pem).unwrap();
+        std::fs::write(&key_path, &key1_pem).unwrap();
+
+        let toml_text = format!(
+            r#"
+[upstreams.mtls_up]
+addrs = ["{addr}"]
+sni = "upstream.example.com"
+verify_cert = true
+ca = "{}"
+client_cert = "{}"
+client_key = "{}"
+enable_backend_stats = true
+health_check = "none"
+
+[upstreams.plain_up]
+addrs = ["{addr}"]
+health_check = "none"
+"#,
+            ca_path.display(),
+            cert_path.display(),
+            key_path.display(),
+        );
+        let cfg = test_pingap_config(&toml_text);
+
+        crate::upstreams::try_init_upstreams(&cfg.upstreams, None).unwrap();
+        let provider = crate::upstreams::new_upstream_provider();
+        let mtls_0 = provider.get("mtls_up").unwrap();
+        let plain_0 = provider.get("plain_up").unwrap();
+
+        // Seed runtime backend stats so rebuild migration is verified.
+        use pingap_core::UpstreamInstance;
+        mtls_0.on_transport_failure(&addr);
+
+        let manager = std::sync::Arc::new(
+            pingap_config::new_memory_config_manager(&toml_text, None),
+        );
+        manager.set_current_config(cfg.clone());
+        // Prime LAST_SEEN with the unchanged document so run_diff_and_update_config
+        // skips config rebuild and relies on reload_changed_upstream_tls_files.
+        let _ = super::run_diff_and_update_config(manager.clone(), true).await;
+        assert_eq!(
+            true,
+            Arc::ptr_eq(&mtls_0, &provider.get("mtls_up").unwrap())
+        );
+        assert_eq!(
+            true,
+            Arc::ptr_eq(&plain_0, &provider.get("plain_up").unwrap())
+        );
+
+        // 1. Rotate CA on disk without touching config document -> polling loop rebuilds only mtls_up.
+        std::fs::write(&ca_path, &ca2.ca_pem).unwrap();
+        let updated_cfg =
+            super::run_diff_and_update_config(manager.clone(), true).await;
+        assert_eq!(true, updated_cfg.is_none());
+        let mtls_1 = provider.get("mtls_up").unwrap();
+        assert_eq!(false, Arc::ptr_eq(&mtls_0, &mtls_1));
+        assert_eq!(
+            true,
+            Arc::ptr_eq(&plain_0, &provider.get("plain_up").unwrap())
+        );
+        assert_eq!(
+            1,
+            mtls_1
+                .stats()
+                .backend_stats
+                .get(&addr)
+                .unwrap()
+                .total_requests
+        );
+
+        // 2. Corrupt CA on disk -> mtls_1 stays active and second pass stays throttled.
+        std::fs::write(&ca_path, "-----BEGIN CERTIFICATE-----\nbad\n").unwrap();
+        super::reload_changed_upstream_tls_files(&manager).await;
+        assert_eq!(
+            true,
+            Arc::ptr_eq(&mtls_1, &provider.get("mtls_up").unwrap())
+        );
+        super::reload_changed_upstream_tls_files(&manager).await;
+        assert_eq!(
+            true,
+            Arc::ptr_eq(&mtls_1, &provider.get("mtls_up").unwrap())
+        );
+
+        // 3. Restore valid CA and rotate client_cert + client_key -> rebuilds mtls_up again.
+        std::fs::write(&ca_path, &ca1.ca_pem).unwrap();
+        std::fs::write(&cert_path, &cert2_pem).unwrap();
+        std::fs::write(&key_path, &key2_pem).unwrap();
+        super::reload_changed_upstream_tls_files(&manager).await;
+        let mtls_2 = provider.get("mtls_up").unwrap();
+        assert_eq!(false, Arc::ptr_eq(&mtls_1, &mtls_2));
+        assert_eq!(
+            true,
+            Arc::ptr_eq(&plain_0, &provider.get("plain_up").unwrap())
+        );
+        assert_eq!(
+            1,
+            mtls_2
+                .stats()
+                .backend_stats
+                .get(&addr)
+                .unwrap()
+                .total_requests
+        );
     }
 }

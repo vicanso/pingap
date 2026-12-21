@@ -1470,6 +1470,9 @@ fn ca_group_key(conf: &UpstreamConf) -> u64 {
     let mut hasher = DefaultHasher::new();
     conf.ca.hash(&mut hasher);
     conf.client_cert.hash(&mut hasher);
+    if let Some(files_hash) = conf.tls_files_hash() {
+        files_hash.hash(&mut hasher);
+    }
     hasher.finish()
 }
 
@@ -4668,6 +4671,31 @@ mod tests {
         assert_eq!(0, key_of(None));
         assert_eq!(false, key_of(Some("a")) == key_of(Some("b")));
         assert_eq!(false, key_of(Some("a")) == 0);
+
+        // On-disk CA or client_cert rotation changes ca_group_key so keepalive
+        // pools do not reuse connections from the prior CA or client cert.
+        struct TempFile(std::path::PathBuf);
+        impl Drop for TempFile {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let ca_file = TempFile(
+            std::env::temp_dir().join(format!("pingap-ca-group-{unique}.pem")),
+        );
+        std::fs::write(&ca_file.0, CLIENT_CERT).unwrap();
+        let ca_conf = UpstreamConf {
+            ca: Some(ca_file.0.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let group_v1 = ca_group_key(&ca_conf);
+        std::fs::write(&ca_file.0, format!("{CLIENT_CERT}\n")).unwrap();
+        let group_v2 = ca_group_key(&ca_conf);
+        assert_ne!(group_v1, group_v2);
         assert_eq!(true, new_client_cert(&conf(None, None)).unwrap().is_none());
         assert_eq!(
             true,

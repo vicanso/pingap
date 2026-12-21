@@ -387,6 +387,37 @@ fn hash_file_contents(path: &std::path::Path, hasher: &mut DefaultHasher) {
     }
 }
 
+fn collect_tls_file_paths(
+    fields: &[(&'static str, Option<&str>)],
+) -> Vec<(&'static str, std::path::PathBuf)> {
+    fields
+        .iter()
+        .filter_map(|(label, value)| {
+            let raw = value.map(str::trim).filter(|v| !v.is_empty())?;
+            if is_pem(raw) {
+                return None;
+            }
+            let path = std::path::PathBuf::from(resolve_path(raw));
+            path.is_file().then_some((*label, path))
+        })
+        .collect()
+}
+
+fn hash_labeled_tls_files(
+    files: &[(&'static str, std::path::PathBuf)],
+) -> Option<u64> {
+    if files.is_empty() {
+        return None;
+    }
+    let mut hasher = DefaultHasher::new();
+    for (label, path) in files {
+        label.hash(&mut hasher);
+        path.hash(&mut hasher);
+        hash_file_contents(path, &mut hasher);
+    }
+    Some(hasher.finish())
+}
+
 pub fn listener_tls_files_hash(
     global_certificates: Option<bool>,
     tls_client_ca: Option<&str>,
@@ -395,29 +426,11 @@ pub fn listener_tls_files_hash(
     if !global_certificates.unwrap_or_default() {
         return None;
     }
-    let mut files = Vec::new();
-    for (label, value) in [("ca", tls_client_ca), ("crl", tls_client_crl)] {
-        let Some(raw) = value.map(str::trim).filter(|v| !v.is_empty()) else {
-            continue;
-        };
-        if is_pem(raw) {
-            continue;
-        }
-        let path = std::path::PathBuf::from(resolve_path(raw));
-        if path.is_file() {
-            files.push((label, path));
-        }
-    }
-    if files.is_empty() {
-        return None;
-    }
-    let mut hasher = DefaultHasher::new();
-    for (label, path) in files {
-        hasher.write(label.as_bytes());
-        hasher.write(path.to_string_lossy().as_bytes());
-        hash_file_contents(&path, &mut hasher);
-    }
-    Some(hasher.finish())
+    let files = collect_tls_file_paths(&[
+        ("ca", tls_client_ca),
+        ("crl", tls_client_crl),
+    ]);
+    hash_labeled_tls_files(&files)
 }
 
 impl Validate for CertificateConf {
@@ -3065,9 +3078,51 @@ pub trait Hashable: Hash {
         format!("{:x}", hasher.finish())
     }
 }
-impl Hashable for UpstreamConf {}
+impl Hashable for UpstreamConf {
+    fn hash_key(&self) -> String {
+        let mut hasher = DefaultHasher::new();
+        self.hash(&mut hasher);
+        for (label, path) in self.tls_files() {
+            label.hash(&mut hasher);
+            path.hash(&mut hasher);
+            hash_file_contents(&path, &mut hasher);
+        }
+        format!("{:x}", hasher.finish())
+    }
+}
 
 impl UpstreamConf {
+    fn tls_files(&self) -> Vec<(&'static str, std::path::PathBuf)> {
+        collect_tls_file_paths(&[
+            ("ca", self.ca.as_deref()),
+            ("client_cert", self.client_cert.as_deref()),
+            ("client_key", self.client_key.as_deref()),
+        ])
+    }
+
+    /// Whether any of `ca`, `client_cert`, or `client_key` names an existing
+    /// file on disk. When true, [`Hashable::hash_key`] changes with the file's
+    /// contents even when the configuration document itself is unchanged.
+    pub fn reads_tls_files(&self) -> bool {
+        !self.tls_files().is_empty()
+    }
+
+    /// Hashes the contents of any on-disk `ca`, `client_cert`, or `client_key`
+    /// files, returning `None` when none of those fields names an existing file.
+    pub fn tls_files_hash(&self) -> Option<u64> {
+        hash_labeled_tls_files(&self.tls_files())
+    }
+
+    /// Hashes the contents of any on-disk `client_cert` or `client_key` files,
+    /// returning `None` when neither names an existing file.
+    pub fn client_tls_files_hash(&self) -> Option<u64> {
+        let files = collect_tls_file_paths(&[
+            ("client_cert", self.client_cert.as_deref()),
+            ("client_key", self.client_key.as_deref()),
+        ]);
+        hash_labeled_tls_files(&files)
+    }
+
     /// Returns the hash key of this upstream's policy (`discovery` normalized
     /// via `guess_discovery`, excluding `addrs` and `remark`).
     pub fn policy_hash_key(&self) -> String {
@@ -6874,6 +6929,96 @@ send_proxy_protocol = "v2"
         std::fs::write(&crl_path, "crl-v2").unwrap();
         assert_ne!(s_hash_1, server.tls_files_hash());
         assert_ne!(st_hash_1, stream.tls_files_hash());
+    }
+
+    #[test]
+    fn test_upstream_tls_files_hash_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca_path = dir.path().join("ca.pem");
+        let cert_path = dir.path().join("client.pem");
+        let key_path = dir.path().join("client.key");
+        std::fs::write(&ca_path, "ca-v1").unwrap();
+        std::fs::write(&cert_path, "cert-v1").unwrap();
+        std::fs::write(&key_path, "key-v1").unwrap();
+
+        let file_conf = UpstreamConf {
+            addrs: vec!["127.0.0.1:8443".to_string()],
+            sni: Some("backend.example.com".to_string()),
+            ca: Some(ca_path.to_string_lossy().into_owned()),
+            client_cert: Some(cert_path.to_string_lossy().into_owned()),
+            client_key: Some(key_path.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        assert_eq!(true, file_conf.reads_tls_files());
+        let h0 = file_conf.hash_key();
+        let p0 = file_conf.policy_hash_key();
+        let f0 = file_conf.tls_files_hash();
+        let c0 = file_conf.client_tls_files_hash();
+        assert_eq!(true, f0.is_some());
+        assert_eq!(true, c0.is_some());
+
+        // Rotating ca updates hash_key, policy_hash_key, and tls_files_hash,
+        // while keeping client_tls_files_hash untouched.
+        std::fs::write(&ca_path, "ca-v2").unwrap();
+        let h1 = file_conf.hash_key();
+        let p1 = file_conf.policy_hash_key();
+        let f1 = file_conf.tls_files_hash();
+        assert_ne!(h0, h1);
+        assert_ne!(p0, p1);
+        assert_ne!(f0, f1);
+        assert_eq!(c0, file_conf.client_tls_files_hash());
+
+        // Rotating client_cert updates all four hashes.
+        std::fs::write(&cert_path, "cert-v2").unwrap();
+        let h2 = file_conf.hash_key();
+        let p2 = file_conf.policy_hash_key();
+        let c2 = file_conf.client_tls_files_hash();
+        assert_ne!(h1, h2);
+        assert_ne!(p1, p2);
+        assert_ne!(f1, file_conf.tls_files_hash());
+        assert_ne!(c0, c2);
+
+        // Rotating client_key updates all four hashes.
+        std::fs::write(&key_path, "key-v2").unwrap();
+        let h3 = file_conf.hash_key();
+        let p3 = file_conf.policy_hash_key();
+        assert_ne!(h2, h3);
+        assert_ne!(p2, p3);
+        assert_ne!(c2, file_conf.client_tls_files_hash());
+
+        // Inline PEM, base64 PEM, whitespace, and non-existent paths do not read files
+        // and hash deterministically without panicking.
+        let inline_pem =
+            "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----";
+        for conf in [
+            UpstreamConf {
+                addrs: vec!["127.0.0.1:8443".to_string()],
+                ca: Some(inline_pem.to_string()),
+                client_cert: Some(base64_encode(inline_pem)),
+                client_key: Some(base64_encode("inline-key")),
+                ..Default::default()
+            },
+            UpstreamConf {
+                addrs: vec!["127.0.0.1:8443".to_string()],
+                ca: Some("   ".to_string()),
+                client_cert: Some(
+                    dir.path()
+                        .join("missing-cert.pem")
+                        .to_string_lossy()
+                        .into(),
+                ),
+                client_key: Some(
+                    dir.path().join("missing-key.pem").to_string_lossy().into(),
+                ),
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(false, conf.reads_tls_files());
+            assert_eq!(None, conf.tls_files_hash());
+            assert_eq!(None, conf.client_tls_files_hash());
+            assert_eq!(conf.hash_key(), conf.hash_key());
+            assert_eq!(conf.policy_hash_key(), conf.policy_hash_key());
+        }
     }
 
     #[test]

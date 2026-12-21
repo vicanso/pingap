@@ -45,6 +45,7 @@ pub(crate) struct HealthProbeSpec {
     send_proxy_protocol: Option<ProxyProtocolVersion>,
     client_cert: String,
     client_key: String,
+    client_tls_files_hash: Option<u64>,
     tls: bool,
 }
 
@@ -62,6 +63,7 @@ impl HealthProbeSpec {
                 .and_then(ProxyProtocolVersion::parse),
             client_cert: trim_opt(&conf.client_cert),
             client_key: trim_opt(&conf.client_key),
+            client_tls_files_hash: conf.client_tls_files_hash(),
             tls,
         }
     }
@@ -1163,6 +1165,41 @@ mod tests {
         assert_eq!("", plain.health_check);
         assert_eq!(None, plain.send_proxy_protocol);
         assert_eq!(false, plain.tls);
+        assert_eq!(None, plain.client_tls_files_hash);
+
+        struct TempFile(std::path::PathBuf);
+        impl Drop for TempFile {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let ca_file = TempFile(
+            std::env::temp_dir().join(format!("pingap-probe-ca-{unique}.pem")),
+        );
+        let cert_file = TempFile(
+            std::env::temp_dir()
+                .join(format!("pingap-probe-cert-{unique}.pem")),
+        );
+        std::fs::write(&ca_file.0, "ca-v1").unwrap();
+        std::fs::write(&cert_file.0, "cert-v1").unwrap();
+        let file_conf = UpstreamConf {
+            health_check: Some("https://example.com/health".to_string()),
+            sni: Some("example.com".to_string()),
+            ca: Some(ca_file.0.to_string_lossy().into_owned()),
+            client_cert: Some(cert_file.0.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let spec_v1 = HealthProbeSpec::from_conf(&file_conf);
+        // CA rotation does not alter active health probe traffic.
+        std::fs::write(&ca_file.0, "ca-v2").unwrap();
+        assert_eq!(spec_v1, HealthProbeSpec::from_conf(&file_conf));
+        // Client cert rotation does alter active mTLS health probe traffic.
+        std::fs::write(&cert_file.0, "cert-v2").unwrap();
+        assert_ne!(spec_v1, HealthProbeSpec::from_conf(&file_conf));
     }
 
     #[test]
