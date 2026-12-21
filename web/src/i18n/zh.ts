@@ -814,6 +814,10 @@ export default {
     upstreamPlaceholder: "选择默认/兜底上游服务（可选）",
     upstreamTips:
       "用于纯 TCP 转发，或在 TLS 握手缺少 SNI / 未命中 SNI 路由时作为回退目标。",
+    fallbackUpstream: "备用上游服务",
+    fallbackUpstreamPlaceholder: "选择建连失败时的备用上游服务（可选）",
+    fallbackUpstreamTips:
+      "当所选主上游没有健康后端、在开始转发前建连失败或不存在时，回退到此处尝试一次。",
     sniRoutes: "TLS SNI 路由",
     sniRoutesPlaceholder: "SNI 域名(如 *.app.example.com) : 目标上游名称",
     sniRoutesTips:

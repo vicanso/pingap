@@ -14,7 +14,7 @@
 
 use super::{Error, LOG_TARGET, Result, get_process_system_info};
 use ahash::AHashMap;
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use pingap_cache::{CACHE_READING_TIME, CACHE_WRITING_TIME};
@@ -27,6 +27,8 @@ use pingap_upstream::UpstreamProvider;
 use pingap_util::{format_duration, parse_duration};
 use pingora::cache::{CachePhase, NoCacheReason};
 use pingora::proxy::Session;
+use pingora::server::ShutdownWatch;
+use pingora::services::background::BackgroundService;
 use prometheus::core::Collector;
 use prometheus::local::LocalHistogram;
 use prometheus::{
@@ -40,6 +42,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
+use tokio::sync::Notify;
 use tracing::{error, warn};
 use url::Url;
 
@@ -1511,21 +1514,227 @@ impl Prometheus {
     }
 }
 
+/// Parsed push-mode Prometheus gateway target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PushMetricsTarget {
+    /// Push gateway URL with credentials stripped and `{{HOSTNAME}}` resolved.
+    pub url: String,
+    /// Optional HTTP Basic auth username.
+    pub username: String,
+    /// Optional HTTP Basic auth password.
+    pub password: Option<String>,
+    /// Push cadence configured by `?interval=...`, defaulting to 60s.
+    pub interval: Duration,
+}
+
+/// Validates and parses a push-mode `prometheus_metrics` URL string.
+pub fn parse_push_metrics_target(raw: &str) -> Result<PushMetricsTarget> {
+    let mut info =
+        Url::parse(raw.trim()).map_err(|e| Error::Url { source: e })?;
+    if !matches!(info.scheme(), "http" | "https") {
+        return Err(Error::Prometheus {
+            message: format!(
+                "unsupported prometheus push scheme: {}",
+                info.scheme()
+            ),
+        });
+    }
+
+    let username = info.username().to_string();
+    let password = info.password().map(|value| value.to_string());
+    let _ = info.set_username("");
+    let _ = info.set_password(None);
+    let mut interval = Duration::from_secs(60);
+    for (key, value) in info.query_pairs() {
+        if key == "interval"
+            && let Ok(v) = parse_duration(&value)
+        {
+            interval = v;
+        }
+    }
+    let mut url = info.to_string();
+    if url.contains(HOST_NAME_TAG) {
+        url = url.replace(HOST_NAME_TAG, get_hostname());
+    }
+
+    Ok(PushMetricsTarget {
+        url,
+        username,
+        password,
+        interval,
+    })
+}
+
+/// Shared handle updating push-mode Prometheus delivery for a server.
+#[derive(Clone, Default)]
+pub struct PrometheusPushHandle {
+    target: Arc<ArcSwapOption<PushMetricsTarget>>,
+    notify: Arc<Notify>,
+    version: Arc<AtomicU64>,
+}
+
+impl PrometheusPushHandle {
+    /// Creates a handle initialized with `initial`.
+    pub fn new(initial: Option<PushMetricsTarget>) -> Self {
+        Self {
+            target: Arc::new(ArcSwapOption::new(initial.map(Arc::new))),
+            notify: Arc::new(Notify::new()),
+            version: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Replaces the active push target and wakes the push background service if changed.
+    pub fn update(&self, next: Option<PushMetricsTarget>) {
+        let prev = self.target.load_full();
+        if prev.as_deref() == next.as_ref() {
+            return;
+        }
+        self.target.store(next.map(Arc::new));
+        self.version.fetch_add(1, Ordering::Release);
+        self.notify.notify_one();
+    }
+}
+
+/// Per-server background service that sleeps dormantly when push metrics are
+/// disabled and pushes on schedule whenever [`PrometheusPushHandle`] holds a
+/// [`PushMetricsTarget`].
+pub struct PrometheusPushService {
+    name: String,
+    prometheus: Arc<OnceLock<Arc<Prometheus>>>,
+    handle: PrometheusPushHandle,
+    client: reqwest::Client,
+}
+
+impl PrometheusPushService {
+    /// Creates a dynamic push service reading targets from `handle`.
+    pub fn new(
+        name: impl Into<String>,
+        prometheus: Arc<OnceLock<Arc<Prometheus>>>,
+        handle: PrometheusPushHandle,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            prometheus,
+            handle,
+            client: reqwest::Client::new(),
+        }
+    }
+
+    async fn wait_for_change(&self, shutdown: &mut ShutdownWatch) -> bool {
+        tokio::select! {
+            _ = shutdown.changed() => false,
+            _ = self.handle.notify.notified() => true,
+        }
+    }
+
+    async fn wait_interval_or_change(
+        &self,
+        shutdown: &mut ShutdownWatch,
+        interval: Duration,
+    ) -> bool {
+        tokio::select! {
+            _ = shutdown.changed() => false,
+            _ = self.handle.notify.notified() => true,
+            _ = tokio::time::sleep(interval) => true,
+        }
+    }
+}
+
+#[async_trait]
+impl BackgroundService for PrometheusPushService {
+    async fn start(&self, mut shutdown: ShutdownWatch) {
+        loop {
+            if *shutdown.borrow() {
+                break;
+            }
+            let version = self.handle.version.load(Ordering::Acquire);
+            let Some(target) = self.handle.target.load_full() else {
+                if self.handle.version.load(Ordering::Acquire) != version {
+                    continue;
+                }
+                if !self.wait_for_change(&mut shutdown).await {
+                    break;
+                }
+                continue;
+            };
+            let Some(p) = self.prometheus.get() else {
+                if !self.wait_for_change(&mut shutdown).await {
+                    break;
+                }
+                continue;
+            };
+            push_metrics_once(&self.name, &target, p, &self.client).await;
+            if self.handle.version.load(Ordering::Acquire) != version {
+                continue;
+            }
+            let interval = target.interval.max(Duration::from_millis(10));
+            if !self.wait_interval_or_change(&mut shutdown, interval).await {
+                break;
+            }
+        }
+    }
+}
+
 /// Configuration for Prometheus push gateway integration
 #[derive(Clone)]
 struct PrometheusPushParams {
     /// Service identifier
     name: String,
-    /// Push gateway URL
-    url: String,
+    /// Parsed push target
+    target: PushMetricsTarget,
     /// Reference to metrics collector
     p: Arc<Prometheus>,
-    /// Basic auth username
-    username: String,
-    /// Optional basic auth password
-    password: Option<String>,
     /// Reused across pushes so the connection to the gateway is kept.
     client: reqwest::Client,
+}
+
+async fn push_metrics_once(
+    name: &str,
+    target: &PushMetricsTarget,
+    p: &Prometheus,
+    client: &reqwest::Client,
+) {
+    let encoder = ProtobufEncoder::new();
+    let mut buf = Vec::new();
+    if let Err(e) = encoder.encode(&p.gather(), &mut buf) {
+        error!(
+            target: LOG_TARGET,
+            name,
+            error = %e,
+            "encode prometheus metrics fail"
+        );
+        return;
+    }
+    let mut builder = client
+        .post(&target.url)
+        .header(http::header::CONTENT_TYPE, encoder.format_type())
+        .body(buf);
+
+    if !target.username.is_empty() {
+        builder = builder.basic_auth(&target.username, target.password.clone());
+    }
+
+    match builder.timeout(Duration::from_secs(60)).send().await {
+        Ok(res) => {
+            if res.status().as_u16() >= 400 {
+                error!(
+                    target: LOG_TARGET,
+                    name,
+                    status = res.status().to_string(),
+                    "push prometheus fail"
+                );
+            }
+        },
+        Err(e) => {
+            // Without the url, which may carry a token in its query.
+            error!(
+                target: LOG_TARGET,
+                name,
+                error = %e.without_url(),
+                "push prometheus fail"
+            );
+        },
+    }
 }
 
 /// Pushes metrics to Prometheus pushgateway
@@ -1547,49 +1756,8 @@ async fn do_push(
     if !count.is_multiple_of(offset) {
         return Ok(false);
     }
-    // http push metrics
-    let encoder = ProtobufEncoder::new();
-    let mut buf = Vec::new();
-    if let Err(e) = encoder.encode(&params.p.gather(), &mut buf) {
-        error!(
-            target: LOG_TARGET,
-            name = params.name,
-            error = %e,
-            "encode prometheus metrics fail"
-        );
-        return Ok(true);
-    }
-    let mut builder = params
-        .client
-        .post(&params.url)
-        .header(http::header::CONTENT_TYPE, encoder.format_type())
-        .body(buf);
-
-    if !params.username.is_empty() {
-        builder = builder.basic_auth(&params.username, params.password.clone());
-    }
-
-    match builder.timeout(Duration::from_secs(60)).send().await {
-        Ok(res) => {
-            if res.status().as_u16() >= 400 {
-                error!(
-                    target: LOG_TARGET,
-                    name = params.name,
-                    status = res.status().to_string(),
-                    "push prometheus fail"
-                );
-            }
-        },
-        Err(e) => {
-            // Without the url, which may carry a token in its query.
-            error!(
-                target: LOG_TARGET,
-                name = params.name,
-                error = %e.without_url(),
-                "push prometheus fail"
-            );
-        },
-    };
+    push_metrics_once(&params.name, &params.target, &params.p, &params.client)
+        .await;
     Ok(true)
 }
 
@@ -1612,31 +1780,11 @@ pub fn new_prometheus_push_service(
     url: &str,
     p: Arc<Prometheus>,
 ) -> Result<Box<dyn BackgroundTask>> {
-    let mut info = Url::parse(url).map_err(|e| Error::Url { source: e })?;
-
-    let username = info.username().to_string();
-    let password = info.password().map(|value| value.to_string());
-    let _ = info.set_username("");
-    let _ = info.set_password(None);
-    let mut interval = Duration::from_secs(60);
-    // push interval
-    for (key, value) in info.query_pairs().into_iter() {
-        if key == "interval"
-            && let Ok(v) = parse_duration(&value)
-        {
-            interval = v;
-        }
-    }
-    let mut url = info.to_string();
-    if url.contains(HOST_NAME_TAG) {
-        url = url.replace(HOST_NAME_TAG, get_hostname());
-    }
-
+    let target = parse_push_metrics_target(url)?;
+    let interval = target.interval;
     let params = PrometheusPushParams {
         name: name.to_string(),
-        url,
-        username,
-        password,
+        target,
         p,
         client: reqwest::Client::new(),
     };
@@ -3738,5 +3886,98 @@ mod tests {
         )
         .unwrap();
         assert_eq!(true, closed_task.execute(0).await.unwrap());
+
+        assert!(parse_push_metrics_target("ftp://prom.test/metrics").is_err());
+
+        // Dynamic PrometheusPushService: dormant -> push A -> retarget push B -> dormant.
+        let spawn_capture_server = || {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let hits_bg = hits.clone();
+            let (stop_flag, stop_rx) = std::sync::mpsc::channel::<()>();
+            let handle = std::thread::spawn(move || {
+                listener.set_nonblocking(true).unwrap();
+                loop {
+                    if stop_rx.try_recv().is_ok() {
+                        break;
+                    }
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let mut buf = [0u8; 4096];
+                            let _ = stream.read(&mut buf);
+                            hits_bg.fetch_add(1, Ordering::Relaxed);
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                            let _ = stream.flush();
+                        },
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::WouldBlock =>
+                        {
+                            std::thread::sleep(Duration::from_millis(5));
+                        },
+                        Err(_) => break,
+                    }
+                }
+            });
+            (addr, hits, stop_flag, handle)
+        };
+
+        let (addr_a, hits_a, stop_a, th_a) = spawn_capture_server();
+        let (addr_b, hits_b, stop_b, th_b) = spawn_capture_server();
+
+        let prom_cell = Arc::new(OnceLock::new());
+        let handle = PrometheusPushHandle::new(None);
+        let svc = PrometheusPushService::new(
+            "dyn",
+            prom_cell.clone(),
+            handle.clone(),
+        );
+        let (sd_tx, sd_rx) = tokio::sync::watch::channel(false);
+        let svc_task = tokio::spawn(async move {
+            svc.start(sd_rx).await;
+        });
+
+        // Dormant: initialize metrics cell but keep target=None -> zero pushes.
+        let _ = prom_cell.set(Arc::new(new_prometheus("dyn").unwrap()));
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(0, hits_a.load(Ordering::Relaxed));
+
+        // Activate push target A with a long interval; Notify wakes and pushes right away.
+        let target_a = parse_push_metrics_target(&format!(
+            "http://{addr_a}/metrics/job/a?interval=30s"
+        ))
+        .unwrap();
+        handle.update(Some(target_a));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while hits_a.load(Ordering::Relaxed) == 0 {
+            assert!(Instant::now() < deadline, "timed out waiting push A");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Retarget to B while A was sleeping its 30s interval.
+        let target_b = parse_push_metrics_target(&format!(
+            "http://{addr_b}/metrics/job/b?interval=30s"
+        ))
+        .unwrap();
+        handle.update(Some(target_b));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while hits_b.load(Ordering::Relaxed) == 0 {
+            assert!(Instant::now() < deadline, "timed out waiting push B");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let a_before_pause = hits_a.load(Ordering::Relaxed);
+
+        // Disable push again and confirm clean shutdown.
+        handle.update(None);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(a_before_pause, hits_a.load(Ordering::Relaxed));
+        let _ = sd_tx.send(true);
+        let _ = svc_task.await;
+        let _ = stop_a.send(());
+        let _ = stop_b.send(());
+        let _ = th_a.join();
+        let _ = th_b.join();
     }
 }

@@ -12,6 +12,10 @@
 # TLS ClientHello SNI is absent or does not match `sni_routes`.
 # upstream = "charts"
 
+# Fallback upstream tried once when the selected primary upstream has no
+# healthy backend, fails every initial dial attempt, or is unavailable.
+# fallback_upstream = "charts_backup"
+
 # Exact domain ("api.example.com") or single-label wildcard ("*.app.example.com")
 # TLS SNI passthrough routing without terminating TLS on Pingap.
 # sni_routes = { "api.example.com" = "charts", "*.app.example.com" = "charts" }

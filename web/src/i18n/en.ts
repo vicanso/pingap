@@ -860,6 +860,11 @@ export default {
     upstreamPlaceholder: "Select default / fallback upstream (optional)",
     upstreamTips:
       "Used for plain TCP passthrough, or as fallback when TLS SNI is absent or does not match SNI routes.",
+    fallbackUpstream: "Fallback Upstream",
+    fallbackUpstreamPlaceholder:
+      "Select fallback upstream on dial failure (optional)",
+    fallbackUpstreamTips:
+      "Upstream tried once when the selected primary upstream has no healthy backend, cannot be dialed before forwarding starts, or is missing.",
     sniRoutes: "TLS SNI Routes",
     sniRoutesPlaceholder:
       "SNI host (e.g. *.app.example.com) : Target upstream name",

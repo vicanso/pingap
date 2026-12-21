@@ -13,10 +13,12 @@
 // limitations under the License.
 
 use super::{Error, get_bool_conf, get_hash_key, get_str_slice_conf};
+use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use bytes::Bytes;
 use http::header::ACCEPT;
 use http::{HeaderValue, StatusCode};
+use parking_lot::Mutex;
 use pingap_config::PluginConf;
 use pingap_core::{
     Ctx, HTTP_HEADER_CONTENT_HTML, HTTP_HEADER_CONTENT_JSON,
@@ -26,11 +28,16 @@ use pingap_core::{
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
 use std::borrow::Cow;
-use tracing::debug;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::SystemTime;
+use tracing::{debug, warn};
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 
 const CATEGORY: &str = "error_page";
+const FILE_REFRESH_INTERVAL_SECS: u64 = 5;
 
 /// What a page is, which is how the message is written into it.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -101,17 +108,116 @@ impl Statuses {
     }
 }
 
+struct FileTemplate {
+    path: PathBuf,
+    template: ArcSwap<String>,
+    last_checked_sec: AtomicU64,
+    last_modified: Mutex<Option<SystemTime>>,
+    missing: AtomicBool,
+}
+
+impl FileTemplate {
+    fn new(
+        path: PathBuf,
+        content: String,
+        modified: Option<SystemTime>,
+    ) -> Self {
+        Self {
+            path,
+            template: ArcSwap::from_pointee(content),
+            last_checked_sec: AtomicU64::new(pingap_core::now_sec()),
+            last_modified: Mutex::new(modified),
+            missing: AtomicBool::new(false),
+        }
+    }
+
+    fn current(&self) -> Arc<String> {
+        let now = pingap_core::now_sec();
+        let prev = self.last_checked_sec.load(Ordering::Relaxed);
+        if now.saturating_sub(prev) >= FILE_REFRESH_INTERVAL_SECS
+            && self
+                .last_checked_sec
+                .compare_exchange(
+                    prev,
+                    now,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+        {
+            self.refresh_from_disk();
+        }
+        self.template.load_full()
+    }
+
+    fn refresh_from_disk(&self) {
+        let meta = match std::fs::metadata(&self.path) {
+            Ok(meta) => meta,
+            Err(err) => {
+                if !self.missing.swap(true, Ordering::AcqRel) {
+                    warn!(
+                        target: CATEGORY,
+                        path = %self.path.display(),
+                        error = %err,
+                        "error_page file unavailable, serving cached template"
+                    );
+                }
+                return;
+            },
+        };
+        let modified = meta.modified().ok();
+        let was_missing = self.missing.load(Ordering::Acquire);
+        let unchanged = !was_missing
+            && modified.is_some()
+            && modified == *self.last_modified.lock();
+        if unchanged {
+            return;
+        }
+        match std::fs::read_to_string(&self.path) {
+            Ok(content) => {
+                self.template.store(Arc::new(content));
+                *self.last_modified.lock() = modified;
+                self.missing.store(false, Ordering::Release);
+            },
+            Err(err) => {
+                if !self.missing.swap(true, Ordering::AcqRel) {
+                    warn!(
+                        target: CATEGORY,
+                        path = %self.path.display(),
+                        error = %err,
+                        "failed to reload error_page file, serving cached template"
+                    );
+                }
+            },
+        }
+    }
+}
+
+enum TemplateSource {
+    Inline(Arc<String>),
+    File(FileTemplate),
+}
+
+impl TemplateSource {
+    fn current(&self) -> Arc<String> {
+        match self {
+            Self::Inline(tpl) => tpl.clone(),
+            Self::File(file) => file.current(),
+        }
+    }
+}
+
 struct Page {
     statuses: Statuses,
     kind: Kind,
-    /// The page as it was given, `{{status}}` and `{{message}}` in it.
-    template: String,
+    /// The page template source, `{{status}}` and `{{message}}` in it.
+    source: TemplateSource,
 }
 
 impl Page {
     fn render(&self, status: StatusCode, message: &str) -> Bytes {
-        let page = self
-            .template
+        let template = self.source.current();
+        let page = template
             .replace("{{status}}", status.as_str())
             .replace("{{message}}", &self.kind.escape(message));
         Bytes::from(page)
@@ -135,13 +241,22 @@ pub struct ErrorPage {
     hash_value: String,
 }
 
+fn extract_page_path(value: &str) -> Option<&str> {
+    if let Some(rest) = value.strip_prefix("file://") {
+        return Some(rest.trim());
+    }
+    ["/", "~/", "./", "../"]
+        .iter()
+        .any(|prefix| value.starts_with(prefix))
+        .then_some(value)
+}
+
 /// `value` as the page it is: the content of a file where it is the path
 /// of one, and itself otherwise.
-fn load_page(value: &str) -> std::result::Result<(Kind, String), String> {
-    let is_path = ["/", "~/", "./", "../"]
-        .iter()
-        .any(|prefix| value.starts_with(prefix));
-    if !is_path {
+fn load_page(
+    value: &str,
+) -> std::result::Result<(Kind, TemplateSource), String> {
+    let Some(raw_path) = extract_page_path(value) else {
         // By what it starts with. Not `{{`: that is `{{status}}` or
         // `{{message}}` at the head of a line of text, and no object.
         let text = value.trim_start();
@@ -151,14 +266,17 @@ fn load_page(value: &str) -> std::result::Result<(Kind, String), String> {
             Some('[') => Kind::Json,
             _ => Kind::Text,
         };
-        return Ok((kind, value.to_string()));
-    }
+        return Ok((kind, TemplateSource::Inline(Arc::new(value.to_string()))));
+    };
     // Written as a path: a file that is not there is an error, and not
     // its name as the page.
-    let path = pingap_util::resolve_path(value);
+    let path = PathBuf::from(pingap_util::resolve_path(raw_path));
+    let modified = std::fs::metadata(&path)
+        .and_then(|meta| meta.modified())
+        .map_err(|e| format!("page {value} can not be read: {e}"))?;
     let content = std::fs::read_to_string(&path)
         .map_err(|e| format!("page {value} can not be read: {e}"))?;
-    let kind = match std::path::Path::new(&path)
+    let kind = match path
         .extension()
         .and_then(|ext| ext.to_str())
         .map(|ext| ext.to_ascii_lowercase())
@@ -168,7 +286,10 @@ fn load_page(value: &str) -> std::result::Result<(Kind, String), String> {
         Some("txt") => Kind::Text,
         _ => Kind::Html,
     };
-    Ok((kind, content))
+    Ok((
+        kind,
+        TemplateSource::File(FileTemplate::new(path, content, Some(modified))),
+    ))
 }
 
 impl TryFrom<&PluginConf> for ErrorPage {
@@ -208,11 +329,11 @@ impl TryFrom<&PluginConf> for ErrorPage {
                     item.split(':').next().unwrap_or_default().trim()
                 )));
             }
-            let (kind, template) = load_page(page).map_err(invalid)?;
+            let (kind, source) = load_page(page).map_err(invalid)?;
             pages.push(Page {
                 statuses,
                 kind,
-                template,
+                source,
             });
         }
         // The page of one status ahead of the page of its hundred.
@@ -585,5 +706,81 @@ mod tests {
         ] {
             assert_eq!(kind, load_page(page).unwrap().0, "{page}");
         }
+    }
+
+    #[tokio::test]
+    async fn test_file_page_lazy_mtime_refresh_and_missing_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("503.html");
+        std::fs::write(&file, "<h1>v1 {{status}}</h1>").unwrap();
+
+        let conf = format!("pages = [\"503:file://{}\"]", file.display());
+        let plugin = new_plugin(&conf).unwrap();
+        let session = new_session("").await;
+        assert_eq!(
+            Some((
+                "text/html; charset=utf-8".to_string(),
+                "<h1>v1 503</h1>".to_string(),
+            )),
+            answer(&plugin, &session, 503, "Service Unavailable")
+        );
+
+        // Update file on disk and advance mtime to avoid same-second granularity collisions.
+        std::fs::write(&file, "<h1>v2 {{status}} {{message}}</h1>").unwrap();
+        let future_mtime =
+            SystemTime::now() + std::time::Duration::from_secs(5);
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(future_mtime)
+            .unwrap();
+
+        // Within the 5s throttle window the cached template stays active.
+        assert_eq!(
+            Some((
+                "text/html; charset=utf-8".to_string(),
+                "<h1>v1 503</h1>".to_string(),
+            )),
+            answer(&plugin, &session, 503, "Service Unavailable")
+        );
+
+        // Once the check interval expires, the next error response picks up v2.
+        if let TemplateSource::File(ref ft) = plugin.pages[0].source {
+            ft.last_checked_sec.store(0, Ordering::Relaxed);
+        }
+        assert_eq!(
+            Some((
+                "text/html; charset=utf-8".to_string(),
+                "<h1>v2 503 Service Unavailable</h1>".to_string(),
+            )),
+            answer(&plugin, &session, 503, "Service Unavailable")
+        );
+
+        // Removing the file must never fail responses: cached v2 continues to serve.
+        std::fs::remove_file(&file).unwrap();
+        if let TemplateSource::File(ref ft) = plugin.pages[0].source {
+            ft.last_checked_sec.store(0, Ordering::Relaxed);
+        }
+        assert_eq!(
+            Some((
+                "text/html; charset=utf-8".to_string(),
+                "<h1>v2 503 Service Unavailable</h1>".to_string(),
+            )),
+            answer(&plugin, &session, 503, "Service Unavailable")
+        );
+
+        // Restoring the file refreshes cleanly again on the next check.
+        std::fs::write(&file, "<h1>v3 {{status}}</h1>").unwrap();
+        if let TemplateSource::File(ref ft) = plugin.pages[0].source {
+            ft.last_checked_sec.store(0, Ordering::Relaxed);
+        }
+        assert_eq!(
+            Some((
+                "text/html; charset=utf-8".to_string(),
+                "<h1>v3 503</h1>".to_string(),
+            )),
+            answer(&plugin, &session, 503, "Service Unavailable")
+        );
     }
 }

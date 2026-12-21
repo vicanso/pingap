@@ -608,12 +608,11 @@ runtime fields of `[basic]` (`name`, `labels`, `log_level`, `trusted_proxies`,
 `error_template`, `shutdown_drain_delay`, `restart_ready_timeout`,
 `auto_restart_check_interval`, `log_compress_*`, `docker_labels_*`, webhook),
 `[servers.*]`, and `[streams.*]` — including `access_log` targets, `modules`,
-pull-mode `prometheus_metrics`, `keepalive_request_limit`, and `ja4` on
-existing TLS listeners — also hot-reload in place. What a reload cannot apply
-— such as the `addr`, threads, listener TLS cipher/version settings or toggling
-`global_certificates`, push-mode `prometheus_metrics`, enabling
-`docker_labels_enabled` when not running at boot, or a server/stream that is
-added or removed — waits for a restart, and a process that never restarts by
+`prometheus_metrics` (both pull paths and push URLs), `keepalive_request_limit`,
+and `ja4` on existing TLS listeners — also hot-reload in place. What a reload
+cannot apply — such as the `addr`, threads, listener TLS cipher/version
+settings or toggling `global_certificates`, enabling `docker_labels_enabled`
+when not running at boot, or a server/stream that is added or removed — waits for a restart, and a process that never restarts by
 itself says so: a warning in the log and a `reload_config_fail` notification
 name what is waiting, once for the same set of changes. Until then the process
 goes on with what it was started with. `--autorestart` performs a zero-downtime

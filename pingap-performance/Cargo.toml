@@ -34,6 +34,7 @@ tracing = [
     "dep:parking_lot",
     "dep:http",
     "dep:snafu",
+    "dep:tokio",
     "dep:pingap-util",
     "dep:pingap-certificate",
     "pingap-cache/tracing",
@@ -62,6 +63,7 @@ reqwest = { workspace = true, optional = true }
 serde = { workspace = true }
 snafu = { workspace = true, optional = true }
 sysinfo = { workspace = true }
+tokio = { workspace = true, features = ["sync", "time"], optional = true }
 tracing = { workspace = true }
 url = { workspace = true, optional = true }
 

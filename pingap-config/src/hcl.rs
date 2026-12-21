@@ -1938,12 +1938,16 @@ addrs = ["127.0.0.1:3000"]
 [upstreams.pg_up]
 addrs = ["127.0.0.1:5432"]
 
+[upstreams.pg_backup]
+addrs = ["127.0.0.1:5433"]
+
 [upstreams.tls_api]
 addrs = ["127.0.0.1:9443"]
 
 [streams.tls_gateway]
 addr = "0.0.0.0:8443"
 upstream = "pg_up"
+fallback_upstream = "pg_backup"
 allow_ips = ["10.0.0.0/8"]
 proxy_protocol = true
 sni_routes = { "api.example.com" = "tls_api", "*.app.example.com" = "tls_api" }
@@ -1956,6 +1960,7 @@ sni_routes = { "api.example.com" = "tls_api", "*.app.example.com" = "tls_api" }
         let stream = config.streams.get("tls_gateway").unwrap();
         assert_eq!("0.0.0.0:8443", stream.addr);
         assert_eq!(Some("pg_up".to_string()), stream.upstream);
+        assert_eq!(Some("pg_backup".to_string()), stream.fallback_upstream);
         assert_eq!(Some(true), stream.proxy_protocol);
         assert_eq!(
             Some("tls_api".to_string()),

@@ -431,15 +431,16 @@ Notes on a few of these:
   [JA4 fingerprint](#ja4-fingerprint). It needs `global_certificates = true`,
   which config validation checks.
 - `prometheus_metrics` exposes the pull endpoint on this server; a URL value
-  instead configures push mode. The pull endpoint is a path of the server like
-  any other: the request plugins of the location that matches it (by host and
-  path) run first, so `/metrics` under a location with `basic_auth` or
-  `ip_restriction` is behind them, and a plugin there that answers requests
-  itself (`directory`, `mock`, `redirect`) answers this path too. It has no
-  authentication of its own: a request that matches no location of the server
-  gets the metrics unguarded. When every location names a `host`, that is any
-  request with another `Host`, so give the path a location without a host if
-  the endpoint is to be guarded for all of them.
+  instead configures push mode. All transitions between disabled, pull paths,
+  and push URLs hot-reload in place on `--autoreload`. The pull endpoint is a
+  path of the server like any other: the request plugins of the location that
+  matches it (by host and path) run first, so `/metrics` under a location with
+  `basic_auth` or `ip_restriction` is behind them, and a plugin there that
+  answers requests itself (`directory`, `mock`, `redirect`) answers this path too.
+  It has no authentication of its own: a request that matches no location of
+  the server gets the metrics unguarded. When every location names a `host`,
+  that is any request with another `Host`, so give the path a location without
+  a host if the endpoint is to be guarded for all of them.
 - `enable_server_timing` adds a `Server-Timing` response header built from the
   request's timing breakdown — useful when diagnosing where latency comes from.
 - `allow_ips` / `deny_ips` enforce connection-level IP/CIDR access control at
@@ -561,6 +562,7 @@ addrs = ["10.1.0.30:53"]
 [streams.pg]
 addr = "0.0.0.0:5432"
 upstream = "db_primary"
+fallback_upstream = "db_backup"  # optional single failover when primary dial/health fails
 proxy_protocol = true
 idle_timeout = "5m"
 max_connections = 2000
@@ -588,7 +590,7 @@ max_connections = 10000
 - **Plain TCP & half-close**: When no `sni_routes` are set (or when peeking non-TLS bytes with a fallback `upstream`), traffic streams directly via `tokio::io::copy`-style bidirectional relay with TCP `FIN` half-close propagation and multi-address connect failover.
 - **Layer 4 UDP forwarding & `UDP Session` lifecycle**: Setting `protocol = "udp"` starts a bounded, ephemeral `UDP Session` datagram relay keyed by client socket address with monotonic idle timing. `udp_responses` controls early session reclamation per forwarded request: `0` forwards and reclaims immediately (fire-and-forget), `N` reclaims once `responses >= N * requests` (e.g. `1` per DNS query while keeping concurrent requests on the same socket alive), and leaving it unset waits for `idle_timeout` (`30s` default); active sessions are bounded by `max_connections` (`65536` default). UDP-only upstreams without an explicit `health_check` default to `"none"` (`UdpHealthCheck` via `udp://` is also supported). On Linux and macOS, wildcard UDP listeners use `IP_PKTINFO` / `IPV6_RECVPKTINFO` so outbound PROXY v2 headers record the real destination IP and replies egress from the matching local address. UDP listeners enable `SO_REUSEPORT` on Unix when `reuse_port` is unset/`true` so replacement processes bind the same port during `--autorestart` / `-u`, while on shutdown the old process drains queued datagrams and closes its listening socket immediately before draining in-flight replies. Port uniqueness normalizes IP addresses/wildcards across UDP streams while partitioning by `(protocol, addr)` so TCP/HTTP listeners and UDP streams can share ports such as `:53`. UDP streams do not support `sni_routes`, TLS options, inbound `proxy_protocol`, `send_proxy_protocol = "v1"` (on stream or referenced upstream), TCP socket options, or `unix:` addresses.
 - **PROXY protocol**: Inbound `proxy_protocol = true` (TCP streams) parses HAProxy v1/v2 only from `basic.trusted_proxies` (including v2 TLVs) before evaluating `allow_ips` / `deny_ips`; outbound `send_proxy_protocol = "v1"` / `"v2"` on TCP streams or `"v2"` on UDP streams (`V2_UDP4 = 0x12` / `V2_UDP6 = 0x22` via `new_udp_proxy_protocol_v2_header`) writes a header carrying the resolved client address ahead of forwarded traffic.
-- **Hot reload boundary**: `upstream`, `sni_routes`, `proxy_protocol`, `send_proxy_protocol`, `connect_timeout`, `idle_timeout`, `sni_read_timeout`, `max_connections`, `udp_responses`, `allow_ips`, `deny_ips`, `remark`, valid `access_log` changes (including switching files, writer options, application log, or disabling/enabling on TCP and UDP), and `tls_client_ca` / `tls_client_auth` / `tls_client_crl` (when `global_certificates = true` remains enabled, including on-disk CA/CRL file changes) update live on `--autoreload` without interrupting established connections; `addr`, `protocol`, `threads`, `reuse_port`, socket tuning, flipping `global_certificates` or changing TLS cipher/version settings (`tls_cipher_list`, `tls_ciphersuites`, `tls_min_version`, `tls_max_version`), and added/removed streams require a restart (`left_for_restart`).
+- **Hot reload boundary**: `upstream`, `fallback_upstream`, `sni_routes`, `proxy_protocol`, `send_proxy_protocol`, `connect_timeout`, `idle_timeout`, `sni_read_timeout`, `max_connections`, `udp_responses`, `allow_ips`, `deny_ips`, `remark`, valid `access_log` changes (including switching files, writer options, application log, or disabling/enabling on TCP and UDP), and `tls_client_ca` / `tls_client_auth` / `tls_client_crl` (when `global_certificates = true` remains enabled, including on-disk CA/CRL file changes) update live on `--autoreload` without interrupting established connections; `addr`, `protocol`, `threads`, `reuse_port`, socket tuning, flipping `global_certificates` or changing TLS cipher/version settings (`tls_cipher_list`, `tls_ciphersuites`, `tls_min_version`, `tls_max_version`), and added/removed streams require a restart (`left_for_restart`).
 - **Observability**: Supports configurable `access_log` (presets `combined` / `common` / `short` / `tiny` / `json` and tags `{stream}`, `{client_ip}`, `{client_addr}`, `{sni}`, `{upstream}`, `{backend}`, `{bytes_rx}`, `{bytes_tx}`, `{duration_ms}`, `{latency}`, `{result}`, `{tls_*}`, `{pp_*}`; see [pingap-logger](../pingap-logger/README.md#layer-4-stream-access-logging)), emits structured `tracing` events on target `pingap::stream_access`, and exports `pingap_stream_active_connections`, `pingap_stream_connections_total`, and `pingap_stream_bytes_total` Prometheus metrics.
 
 ## Per-request context

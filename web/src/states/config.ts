@@ -304,6 +304,7 @@ export interface Stream {
   addr: string;
   protocol?: string;
   upstream?: string;
+  fallback_upstream?: string;
   sni_routes?: Record<string, string>;
   proxy_protocol?: boolean;
   send_proxy_protocol?: string;

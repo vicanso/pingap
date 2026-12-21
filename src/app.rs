@@ -1655,9 +1655,11 @@ fn run_with_parsed_args(args: Args) -> Result<(), Box<dyn Error>> {
         if listen_80_port {
             ps.enable_lets_encrypt();
         }
-        if let Some(service) = ps.get_prometheus_push_service() {
-            simple_background_service.add_task("prometheus_push", service);
-        }
+        #[cfg(feature = "tracing")]
+        my_server.add_service(background_service(
+            &format!("prometheus_push_{}", server_conf.name),
+            ps.prometheus_push_service(),
+        ));
         let services = ps.run(my_server.configuration.clone())?;
         my_server
             .add_boxed_service(services.lb)

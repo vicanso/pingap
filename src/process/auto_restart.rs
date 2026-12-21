@@ -826,6 +826,9 @@ fn merge_stream_runtime_fields(
     let old = target.clone();
     let mut candidate = target.clone();
     candidate.upstream.clone_from(&source.upstream);
+    candidate
+        .fallback_upstream
+        .clone_from(&source.fallback_upstream);
     candidate.sni_routes.clone_from(&source.sni_routes);
     candidate.proxy_protocol = source.proxy_protocol;
     candidate
@@ -4341,6 +4344,22 @@ locations = ["api"]
             super::merge_hot_reload_streams(&mut hot_streams, &new_streams);
         assert_eq!(false, changed);
         assert_eq!(udp_stream, hot_streams["s"]);
+
+        let next_udp = HashMap::from([(
+            "s".to_string(),
+            pingap_config::StreamConf {
+                fallback_upstream: Some("dns_backup".to_string()),
+                ..udp_stream
+            },
+        )]);
+        assert_eq!(
+            true,
+            super::merge_hot_reload_streams(&mut hot_streams, &next_udp)
+        );
+        assert_eq!(
+            Some("dns_backup".to_string()),
+            hot_streams["s"].fallback_upstream
+        );
     }
 
     struct AutoRestartMtlsCa {
@@ -6054,21 +6073,71 @@ locations = ["api"]
             manager.get_current_config().servers["web"].prometheus_metrics
         );
 
-        // Push-mode URL changes must still request a restart.
-        let mut push = base.clone();
-        push.servers.get_mut("web").unwrap().prometheus_metrics =
+        // Push-mode URL transitions (`None -> push_a -> push_b -> pull -> None`)
+        // must also hot-reload without requesting a restart.
+        let mut push_a = base.clone();
+        push_a.servers.get_mut("web").unwrap().prometheus_metrics =
             Some("http://127.0.0.1:9091/metrics/job/pingap".to_string());
-        let left = super::preview_left_for_restart(&base, &push).join("\n");
         assert_eq!(
-            true,
-            left.contains("prometheus_metrics"),
-            "expected prometheus_metrics in left_for_restart: {left}"
+            Vec::<String>::new(),
+            super::preview_left_for_restart(&base, &push_a)
+        );
+        let restart_requested = super::apply_config_without_restart(
+            manager.clone(),
+            &push_a,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(false, restart_requested);
+        assert_eq!(
+            push_a.servers["web"].prometheus_metrics,
+            manager.get_current_config().servers["web"].prometheus_metrics
+        );
+
+        let mut push_b = base.clone();
+        push_b.servers.get_mut("web").unwrap().prometheus_metrics =
+            Some("http://127.0.0.1:9092/metrics/job/pingap".to_string());
+        assert_eq!(
+            Vec::<String>::new(),
+            super::preview_left_for_restart(&push_a, &push_b)
+        );
+        let restart_requested = super::apply_config_without_restart(
+            manager.clone(),
+            &push_b,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(false, restart_requested);
+        assert_eq!(
+            push_b.servers["web"].prometheus_metrics,
+            manager.get_current_config().servers["web"].prometheus_metrics
+        );
+
+        assert_eq!(
+            Vec::<String>::new(),
+            super::preview_left_for_restart(&push_b, &pull)
         );
         let restart_requested =
-            super::apply_config_without_restart(manager.clone(), &push, false)
+            super::apply_config_without_restart(manager.clone(), &pull, false)
                 .await
                 .unwrap();
-        assert_eq!(true, restart_requested);
+        assert_eq!(false, restart_requested);
+        assert_eq!(
+            pull.servers["web"].prometheus_metrics,
+            manager.get_current_config().servers["web"].prometheus_metrics
+        );
+
+        assert_eq!(
+            Vec::<String>::new(),
+            super::preview_left_for_restart(&pull, &base)
+        );
+        let restart_requested =
+            super::apply_config_without_restart(manager.clone(), &base, false)
+                .await
+                .unwrap();
+        assert_eq!(false, restart_requested);
         assert_eq!(
             None,
             manager.get_current_config().servers["web"].prometheus_metrics

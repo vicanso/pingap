@@ -59,24 +59,34 @@ pub fn effective_upstreams_for_config(
 ) -> HashMap<String, UpstreamConf> {
     let mut non_udp_refs = AHashSet::new();
     for loc in config.locations.values() {
-        if let Some(up) = loc.upstream.as_deref() {
+        for up in [loc.upstream.as_deref(), loc.fallback_upstream.as_deref()]
+            .into_iter()
+            .flatten()
+        {
             non_udp_refs.insert(up);
         }
     }
     let mut udp_refs = AHashSet::new();
     for stream in config.streams.values() {
-        if stream.is_udp() {
-            if let Some(up) = stream.upstream.as_deref() {
-                udp_refs.insert(up);
-            }
-            continue;
+        let targets = if stream.is_udp() {
+            &mut udp_refs
+        } else {
+            &mut non_udp_refs
+        };
+        for up in [
+            stream.upstream.as_deref(),
+            stream.fallback_upstream.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            targets.insert(up);
         }
-        if let Some(up) = stream.upstream.as_deref() {
-            non_udp_refs.insert(up);
-        }
-        if let Some(routes) = &stream.sni_routes {
+        if !stream.is_udp()
+            && let Some(routes) = &stream.sni_routes
+        {
             for upstream in routes.values() {
-                non_udp_refs.insert(upstream.as_str());
+                targets.insert(upstream.as_str());
             }
         }
     }
@@ -437,12 +447,20 @@ mod tests {
                 ..Default::default()
             },
         );
+        cfg.upstreams.insert(
+            "udp_fallback".to_string(),
+            UpstreamConf {
+                addrs: vec!["127.0.0.1:5356".to_string()],
+                ..Default::default()
+            },
+        );
         cfg.streams.insert(
             "s_udp_only".to_string(),
             StreamConf {
                 addr: "127.0.0.1:15353".to_string(),
                 protocol: Some("udp".to_string()),
                 upstream: Some("udp_only".to_string()),
+                fallback_upstream: Some("udp_fallback".to_string()),
                 ..Default::default()
             },
         );
@@ -474,6 +492,10 @@ mod tests {
 
         let effective = effective_upstreams_for_config(&cfg);
         assert_eq!(Some("none"), effective["udp_only"].health_check.as_deref());
+        assert_eq!(
+            Some("none"),
+            effective["udp_fallback"].health_check.as_deref()
+        );
         assert_eq!(
             Some("udp://udp_explicit"),
             effective["udp_explicit"].health_check.as_deref()

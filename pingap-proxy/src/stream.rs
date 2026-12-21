@@ -95,6 +95,7 @@ pub struct StreamRuntime {
     pub is_udp: bool,
     pub udp_responses: Option<u32>,
     pub default_upstream: Option<String>,
+    pub fallback_upstream: String,
     sni_exact: AHashMap<String, String>,
     /// `(suffix_without_wildcard_dot, upstream)`, sorted descending by suffix
     /// length so the most specific wildcard (`*.api.example.com`) wins over
@@ -205,6 +206,13 @@ impl StreamRuntime {
                 .map(str::trim)
                 .filter(|v| !v.is_empty())
                 .map(str::to_string),
+            fallback_upstream: conf
+                .fallback_upstream
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string)
+                .unwrap_or_default(),
             sni_exact,
             sni_wildcards,
             proxy_protocol: conf.proxy_protocol.unwrap_or(false),
@@ -1191,6 +1199,55 @@ impl StreamApp {
         Ok(peek)
     }
 
+    async fn dial_with_fallback(
+        &self,
+        runtime: &StreamRuntime,
+        target: &str,
+        params: &RelayParams<'_>,
+        shutdown: &ShutdownWatch,
+        state: &mut StreamRunState,
+    ) -> std::result::Result<DialSuccess, &'static str> {
+        let primary_err = match self.upstream_provider.get(target) {
+            Some(upstream) => {
+                match dial_upstream(
+                    &upstream,
+                    runtime,
+                    params.client_addr,
+                    params.local_addr,
+                    params.peeked_bytes,
+                    shutdown,
+                )
+                .await
+                {
+                    Ok(dial) => return Ok(dial),
+                    Err(reason) => reason,
+                }
+            },
+            None => "upstream_not_found",
+        };
+        if primary_err == "shutdown" {
+            return Err(primary_err);
+        }
+        let fallback = runtime.fallback_upstream.as_str();
+        if fallback.is_empty() || fallback == target {
+            return Err(primary_err);
+        }
+        fallback.clone_into(&mut state.upstream);
+        let Some(fallback_upstream) = self.upstream_provider.get(fallback)
+        else {
+            return Err("upstream_not_found");
+        };
+        dial_upstream(
+            &fallback_upstream,
+            runtime,
+            params.client_addr,
+            params.local_addr,
+            params.peeked_bytes,
+            shutdown,
+        )
+        .await
+    }
+
     async fn connect_and_relay<D: AsyncRead + AsyncWrite + Unpin>(
         &self,
         down: D,
@@ -1205,18 +1262,9 @@ impl StreamApp {
         };
         target.clone_into(&mut state.upstream);
 
-        let Some(upstream) = self.upstream_provider.get(target) else {
-            return "upstream_not_found";
-        };
-        let dial = match dial_upstream(
-            &upstream,
-            runtime,
-            params.client_addr,
-            params.local_addr,
-            params.peeked_bytes,
-            shutdown,
-        )
-        .await
+        let dial = match self
+            .dial_with_fallback(runtime, target, &params, shutdown, state)
+            .await
         {
             Ok(dial) => dial,
             Err(reason) => return reason,
@@ -4494,5 +4542,86 @@ mod tests {
 
         let _ = stop_tx.send(true);
         let _ = timeout(Duration::from_secs(2), srv_task).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_tcp_stream_fallback_upstream_on_primary_dial_failure() {
+        // Bind then immediately drop the primary listener so connecting to it fails.
+        let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+
+        let fb_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fb_addr = fb_listener.local_addr().unwrap();
+        let fb_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = fb_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 256];
+                    if let Ok(n) = s.read(&mut buf).await
+                        && n > 0
+                    {
+                        let _ = s.write_all(b"FB:").await;
+                        let _ = s.write_all(&buf[..n]).await;
+                    }
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+
+        let mut up_map = AHashMap::new();
+        up_map.insert(
+            "primary".to_string(),
+            make_upstream("primary", &[dead_addr.to_string()], None),
+        );
+        up_map.insert(
+            "backup".to_string(),
+            make_upstream("backup", &[fb_addr.to_string()], None),
+        );
+
+        let stream_name = format!("tcp-fb-{}", std::process::id());
+        let conf = StreamConf {
+            addr: "127.0.0.1:0".to_string(),
+            upstream: Some("primary".to_string()),
+            fallback_upstream: Some("backup".to_string()),
+            access_log: Some("{stream} {upstream} {result}".to_string()),
+            ..Default::default()
+        };
+        let (log_tx, mut log_rx) = tokio::sync::mpsc::channel::<BytesMut>(8);
+        let app = Arc::new(
+            StreamApp::new(
+                stream_name.clone(),
+                StaticStreams::new(&stream_name, &conf),
+                Arc::new(StaticUpstreams(up_map)),
+            )
+            .with_access_logger(Some(log_tx)),
+        );
+        let (proxy_addr, stop_tx) = spawn_stream_proxy(app);
+
+        let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+        client.write_all(b"hello-fallback").await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).await.unwrap();
+        assert_eq!(b"FB:hello-fallback", reply.as_slice());
+
+        let log_line = String::from_utf8(
+            timeout(Duration::from_secs(1), log_rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            log_line.contains(&format!("{stream_name} backup ok")),
+            "{log_line}"
+        );
+
+        let _ = stop_tx.send(true);
+        fb_task.abort();
     }
 }

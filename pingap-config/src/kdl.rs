@@ -1228,12 +1228,16 @@ locations = ["api"]
 [upstreams.pg_up]
 addrs = ["127.0.0.1:5432"]
 
+[upstreams.pg_backup]
+addrs = ["127.0.0.1:5433"]
+
 [upstreams.tls_api]
 addrs = ["127.0.0.1:9443"]
 
 [streams.tls_gateway]
 addr = "0.0.0.0:8443"
 upstream = "pg_up"
+fallback_upstream = "pg_backup"
 allow_ips = ["10.0.0.0/8"]
 proxy_protocol = true
 [streams.tls_gateway.sni_routes]

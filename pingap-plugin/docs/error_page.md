@@ -49,13 +49,13 @@ plugins = ["apiErrors"]
 
 ## Pages
 
-- **A file or the text.** A page that starts with `/`, `~/`, `./` or `../` is
-  the path of a file, read when the plugin is built: a file that is not there
-  is a configuration error (`pingap -t`). The file is not watched. An edited
-  page is served once the plugin is built again, which is when its own
-  configuration changes or the process restarts - a reload that leaves the
-  plugin as it was keeps the page it has read. Anything else is the page
-  itself.
+- **A file or the text.** A page that starts with `/`, `~/`, `./`, `../`, or
+  `file://` is the path of a file, read when the plugin is built: a file that
+  is not there is a configuration error (`pingap -t`). When rendered, Pingap
+  lazily checks the file's modification time (at most once every 5 seconds) and
+  reloads it in place if modified on disk. If the file becomes missing or
+  unreadable later, Pingap logs a warning and continues serving the last cached
+  template without failing the request. Anything else is the page itself.
 - **Its type** is that of the file's extension - `.json` is
   `application/json`, `.txt` is `text/plain`, anything else `text/html` - and
   for a text in the configuration what it starts with: `<` is HTML, `{` or `[`

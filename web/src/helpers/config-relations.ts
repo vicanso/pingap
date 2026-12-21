@@ -78,7 +78,11 @@ export function getUpstreamReferencingEntities(
     const sniMatch = Object.values(stream?.sni_routes || {}).includes(
       upstreamName,
     );
-    if (stream?.upstream === upstreamName || sniMatch) {
+    if (
+      stream?.upstream === upstreamName ||
+      stream?.fallback_upstream === upstreamName ||
+      sniMatch
+    ) {
       refs.push({
         category: "stream",
         name,

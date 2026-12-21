@@ -1387,6 +1387,57 @@ impl UdpListenerState {
         true
     }
 
+    async fn dial_udp_with_fallback(
+        &self,
+        runtime: &StreamRuntime,
+        target_name: &mut String,
+        client_addr: SocketAddr,
+        listener_local: Option<SocketAddr>,
+        payload: &[u8],
+    ) -> std::result::Result<SelectedUdpBackend, &'static str> {
+        let primary_err = match self.upstream_provider.get(target_name) {
+            Some(upstream) => {
+                match select_and_send_initial_udp(
+                    &upstream,
+                    runtime,
+                    client_addr,
+                    listener_local,
+                    payload,
+                )
+                .await
+                {
+                    Ok(selected) => return Ok(selected),
+                    Err(reason) => reason,
+                }
+            },
+            None => "upstream_not_found",
+        };
+        if matches!(
+            primary_err,
+            "shutdown" | "datagram_too_large" | "proxy_protocol_unsupported"
+        ) {
+            return Err(primary_err);
+        }
+        if runtime.fallback_upstream.is_empty()
+            || runtime.fallback_upstream == *target_name
+        {
+            return Err(primary_err);
+        }
+        target_name.clear();
+        target_name.push_str(&runtime.fallback_upstream);
+        let Some(fallback) = self.upstream_provider.get(target_name) else {
+            return Err("upstream_not_found");
+        };
+        select_and_send_initial_udp(
+            &fallback,
+            runtime,
+            client_addr,
+            listener_local,
+            payload,
+        )
+        .await
+    }
+
     async fn handle_new_session(
         &self,
         pkt: UdpInboundPacket<'_>,
@@ -1429,28 +1480,16 @@ impl UdpListenerState {
             });
             return;
         };
-        let target_name = target.to_string();
-        let Some(upstream) = self.upstream_provider.get(&target_name) else {
-            self.record_immediate_session(ImmediateSession {
-                runtime: Some(&runtime),
-                started,
+        let mut target_name = target.to_string();
+        let selected = match self
+            .dial_udp_with_fallback(
+                &runtime,
+                &mut target_name,
                 client_addr,
-                upstream: &target_name,
-                backend: "",
-                connect_time_ms: None,
-                tx_bytes: 0,
-                result: "upstream_not_found",
-            });
-            return;
-        };
-        let selected = match select_and_send_initial_udp(
-            &upstream,
-            &runtime,
-            client_addr,
-            local_dst.or(listener_local),
-            payload,
-        )
-        .await
+                local_dst.or(listener_local),
+                payload,
+            )
+            .await
         {
             Ok(selected) => selected,
             Err(reason) => {
@@ -3819,5 +3858,122 @@ mod tests {
         let _ = stop_tx.send(true);
         let _ = proxy_task.await;
         backend_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_udp_stream_fallback_upstream_when_primary_unhealthy() {
+        let primary_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let primary_addr = primary_sock.local_addr().unwrap();
+        let primary_hits = Arc::new(AtomicUsize::new(0));
+        let primary_hits_clone = primary_hits.clone();
+        let primary_task = tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            loop {
+                let Ok((n, peer)) = primary_sock.recv_from(&mut buf).await
+                else {
+                    break;
+                };
+                if &buf[..n] == b"PING" {
+                    // Fail health check silently so primary stays unhealthy.
+                    continue;
+                }
+                primary_hits_clone.fetch_add(1, Ordering::Relaxed);
+                let _ = primary_sock.send_to(b"PRIMARY", peer).await;
+            }
+        });
+
+        let (fb_addr, _fb_rx, fb_task) = spawn_tagged_udp_echo(b"FB:").await;
+
+        let primary_up = Arc::new(
+            Upstream::new(
+                "primary_udp",
+                &UpstreamConf {
+                    addrs: vec![primary_addr.to_string()],
+                    health_check: Some(
+                        "udp://primary_udp?send=PING&expect=PONG&read_timeout=30ms&failure=1"
+                            .to_string(),
+                    ),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap(),
+        );
+        primary_up.run_health_check().await.unwrap();
+
+        let fb_up = make_upstream("backup_udp", &[fb_addr.to_string()], None);
+        let mut up_map = AHashMap::new();
+        up_map.insert("primary_udp".to_string(), primary_up);
+        up_map.insert("backup_udp".to_string(), fb_up);
+
+        let (log_tx, mut log_rx) = tokio::sync::mpsc::channel(16);
+        let conf = StreamConf {
+            addr: "127.0.0.1:0".to_string(),
+            protocol: Some("udp".to_string()),
+            upstream: Some("primary_udp".to_string()),
+            fallback_upstream: Some("backup_udp".to_string()),
+            udp_responses: Some(1),
+            access_log: Some("{stream} {upstream} {result}".to_string()),
+            ..Default::default()
+        };
+        let stream_name = format!("udp-fb-{}", std::process::id());
+        let sock =
+            bind_udp_socket("127.0.0.1:0".parse().unwrap(), true).unwrap();
+        let proxy_addr = sock.local_addr().unwrap();
+        let state = UdpListenerState {
+            name: stream_name.clone(),
+            reuse_port: true,
+            stream_provider: StaticStreams::new(&stream_name, &conf),
+            upstream_provider: Arc::new(StaticUpstreams(up_map)),
+            access_logger: Arc::new(ArcSwap::from_pointee(
+                ActiveAccessLogger {
+                    sink_key: None,
+                    to_application: false,
+                    sender: Some(log_tx),
+                },
+            )),
+            active_sessions: Arc::new(AtomicUsize::new(0)),
+            sessions: Arc::new(UdpSessionMap::new()),
+            next_session_id: Arc::new(AtomicU64::new(1)),
+            in_flight_tasks: Arc::new(AtomicUsize::new(0)),
+            drain_notify: Arc::new(Notify::new()),
+        };
+        let (stop_tx, shutdown) = tokio::sync::watch::channel(false);
+        let proxy_task = tokio::spawn(serve_udp_listener_socket(
+            state,
+            Arc::new(sock),
+            shutdown,
+        ));
+
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client.send_to(b"query", proxy_addr).await.unwrap();
+        let mut reply = [0u8; 64];
+        let (n, _) = tokio::time::timeout(
+            Duration::from_secs(1),
+            client.recv_from(&mut reply),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(b"FB:query", &reply[..n]);
+        assert_eq!(0, primary_hits.load(Ordering::Relaxed));
+
+        let log_line = String::from_utf8(
+            tokio::time::timeout(Duration::from_secs(1), log_rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            log_line.contains(&format!("{stream_name} backup_udp ok")),
+            "{log_line}"
+        );
+
+        let _ = stop_tx.send(true);
+        let _ = proxy_task.await;
+        primary_task.abort();
+        fb_task.abort();
     }
 }

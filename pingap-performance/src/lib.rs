@@ -48,7 +48,8 @@ pub const LOG_TARGET: &str = "pingap::performance";
 mod prom;
 #[cfg(feature = "tracing")]
 pub use prom::{
-    Prometheus, new_prometheus, new_prometheus_push_service,
+    Prometheus, PrometheusPushHandle, PrometheusPushService, PushMetricsTarget,
+    new_prometheus, new_prometheus_push_service, parse_push_metrics_target,
     set_metrics_certificate_provider, set_metrics_location_provider,
     set_metrics_upstream_provider,
 };

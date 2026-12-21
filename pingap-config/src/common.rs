@@ -2308,6 +2308,10 @@ pub struct StreamConf {
     /// not match `sni_routes` (or non-TLS traffic arrives on an SNI listener).
     pub upstream: Option<String>,
 
+    /// Fallback upstream tried once when the selected primary upstream has no
+    /// healthy backend, fails every initial dial attempt, or is unavailable.
+    pub fallback_upstream: Option<String>,
+
     /// Optional TLS SNI passthrough routing table mapping exact domains
     /// (`api.example.com`) or single-level/suffix wildcards (`*.app.example.com`)
     /// to upstream names without terminating TLS.
@@ -2549,7 +2553,9 @@ impl StreamConf {
     }
 
     fn uses_upstream(&self, name: &str) -> bool {
-        if self.upstream.as_deref() == Some(name) {
+        if self.upstream.as_deref() == Some(name)
+            || self.fallback_upstream.as_deref() == Some(name)
+        {
             return true;
         }
         self.sni_routes
@@ -2557,10 +2563,54 @@ impl StreamConf {
             .is_some_and(|routes| routes.values().any(|up| up == name))
     }
 
+    fn validate_fallback_target(
+        &self,
+        upstream_names: Option<&[String]>,
+    ) -> Result<()> {
+        let Some(fallback) = self
+            .fallback_upstream
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        else {
+            return Ok(());
+        };
+        let default_upstream = self
+            .upstream
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+        if default_upstream == Some(fallback) {
+            return Err(Error::Invalid {
+                message: format!(
+                    "fallback_upstream({fallback}) is the upstream itself"
+                ),
+            });
+        }
+        if let Some(known) = upstream_names {
+            if !is_reference(fallback)
+                && !known.iter().any(|item| item == fallback)
+            {
+                return Err(Error::Invalid {
+                    message: format!("upstream({fallback}) is not found"),
+                });
+            }
+            if default_upstream.is_none() {
+                return Err(Error::Invalid {
+                    message: format!(
+                        "fallback_upstream({fallback}) needs an upstream"
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
     fn validate_targets(
         &self,
         upstream_names: Option<&[String]>,
     ) -> Result<()> {
+        self.validate_fallback_target(upstream_names)?;
         let has_default = self
             .upstream
             .as_deref()
@@ -3796,29 +3846,39 @@ impl PingapConfig {
         if !stream.is_udp() {
             return Ok(());
         }
-        let Some(up_name) = stream.upstream.as_deref() else {
-            return Ok(());
-        };
-        let Some(up_conf) = self.upstreams.get(up_name) else {
-            return Ok(());
-        };
-        let upstream_is_v1 =
-            up_conf.send_proxy_protocol.as_deref().is_some_and(|v| {
-                !v.trim().is_empty()
-                    && !is_reference(v)
-                    && pingap_core::ProxyProtocolVersion::parse(v)
-                        == Some(pingap_core::ProxyProtocolVersion::V1)
-            });
         let overridden = stream
             .send_proxy_protocol
             .as_deref()
             .is_some_and(|v| !v.trim().is_empty());
-        if upstream_is_v1 && !overridden {
-            return Err(Error::Invalid {
-                message: format!(
-                    "stream({name}): UDP stream does not support upstream({up_name}) with send_proxy_protocol = \"v1\""
-                ),
-            });
+        if overridden {
+            return Ok(());
+        }
+        for up_name in [
+            stream.upstream.as_deref(),
+            stream.fallback_upstream.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        {
+            let Some(up_conf) = self.upstreams.get(up_name) else {
+                continue;
+            };
+            let upstream_is_v1 =
+                up_conf.send_proxy_protocol.as_deref().is_some_and(|v| {
+                    !v.trim().is_empty()
+                        && !is_reference(v)
+                        && pingap_core::ProxyProtocolVersion::parse(v)
+                            == Some(pingap_core::ProxyProtocolVersion::V1)
+                });
+            if upstream_is_v1 {
+                return Err(Error::Invalid {
+                    message: format!(
+                        "stream({name}): UDP stream does not support upstream({up_name}) with send_proxy_protocol = \"v1\""
+                    ),
+                });
+            }
         }
         Ok(())
     }
@@ -7155,6 +7215,22 @@ upstream = "u"
                 "[upstreams.u]\naddrs = [\"127.0.0.1:1\"]\n[streams.s1]\naddr = \"127.0.0.1:5353\"\nprotocol = \"udp\"\nupstream = \"u\"\n[streams.s2]\naddr = \"127.0.0.1:5353\"\nprotocol = \"udp\"\nupstream = \"u\"",
                 "127.0.0.1:5353 (udp) is inused by other stream",
             ),
+            (
+                "[upstreams.u]\naddrs = [\"127.0.0.1:1\"]\n[streams.s]\naddr = \"127.0.0.1:7000\"\nupstream = \"u\"\nfallback_upstream = \"missing\"",
+                "upstream(missing) is not found",
+            ),
+            (
+                "[upstreams.u]\naddrs = [\"127.0.0.1:1\"]\n[streams.s]\naddr = \"127.0.0.1:7000\"\nupstream = \"u\"\nfallback_upstream = \"u\"",
+                "fallback_upstream(u) is the upstream itself",
+            ),
+            (
+                "[upstreams.u]\naddrs = [\"127.0.0.1:1\"]\n[upstreams.fb]\naddrs = [\"127.0.0.1:2\"]\n[streams.s]\naddr = \"127.0.0.1:7000\"\nfallback_upstream = \"fb\"\n[streams.s.sni_routes]\n\"a.test\" = \"u\"",
+                "fallback_upstream(fb) needs an upstream",
+            ),
+            (
+                "[upstreams.u]\naddrs = [\"127.0.0.1:1\"]\n[upstreams.fb]\naddrs = [\"127.0.0.1:2\"]\nsend_proxy_protocol = \"v1\"\n[streams.s]\naddr = \"127.0.0.1:7000\"\nprotocol = \"udp\"\nupstream = \"u\"\nfallback_upstream = \"fb\"",
+                "UDP stream does not support upstream(fb) with send_proxy_protocol = \"v1\"",
+            ),
         ] {
             let err = convert_pingap_config(toml_str.as_bytes(), false)
                 .unwrap()
@@ -7166,6 +7242,40 @@ upstream = "u"
                 "expected {expected_substr:?} in {err:?}"
             );
         }
+
+        // Valid TCP and UDP streams with fallback_upstream (including overriding
+        // v1 on UDP fallback upstream and guarding upstream removal).
+        let fb_cfg = convert_pingap_config(
+            br#"
+[upstreams.u1]
+addrs = ["127.0.0.1:1"]
+
+[upstreams.fb]
+addrs = ["127.0.0.1:2"]
+send_proxy_protocol = "v1"
+
+[streams.tcp_fb]
+addr = "127.0.0.1:7001"
+upstream = "u1"
+fallback_upstream = "fb"
+
+[streams.udp_fb]
+addr = "127.0.0.1:7002"
+protocol = "udp"
+upstream = "u1"
+fallback_upstream = "fb"
+send_proxy_protocol = "v2"
+"#,
+            false,
+        )
+        .unwrap();
+        fb_cfg.validate().unwrap();
+        let remove_fb_err = fb_cfg
+            .clone()
+            .remove(super::CATEGORY_UPSTREAM, "fb")
+            .unwrap_err()
+            .to_string();
+        assert!(remove_fb_err.contains("is in used by stream("));
     }
 
     #[test]

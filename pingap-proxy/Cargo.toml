@@ -16,7 +16,6 @@ arc-swap = { workspace = true }
 async-trait = { workspace = true }
 bstr = { workspace = true }
 bytes = { workspace = true }
-cfg-if = { workspace = true }
 http = { workspace = true }
 itoa = { workspace = true }
 num_cpus = { workspace = true }

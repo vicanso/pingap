@@ -39,7 +39,6 @@ use pingap_certificate::{
     ListenerClientAuth, TlsSettingParams,
 };
 use pingap_config::ConfigManager;
-use pingap_core::BackgroundTask;
 #[cfg(feature = "tracing")]
 use pingap_core::HttpResponse;
 use pingap_core::LocationInstance;
@@ -62,7 +61,8 @@ use pingap_logger::{
 use pingap_otel::{KeyValue, trace::Span};
 #[cfg(feature = "tracing")]
 use pingap_performance::{
-    Prometheus, new_prometheus, new_prometheus_push_service,
+    Prometheus, PrometheusPushHandle, PrometheusPushService, PushMetricsTarget,
+    new_prometheus, parse_push_metrics_target,
 };
 use pingap_performance::{accept_request, end_request};
 use pingap_upstream::{PeerAttempt, Upstream, UpstreamProvider};
@@ -258,9 +258,30 @@ pub struct ServerRuntime {
     /// Pull-mode Prometheus scrape path when metrics are active without push mode
     #[cfg(feature = "tracing")]
     pub prometheus_pull_path: Option<String>,
+    /// Push-mode Prometheus gateway target when URL metrics delivery is active
+    #[cfg(feature = "tracing")]
+    pub prometheus_push_target: Option<PushMetricsTarget>,
     /// Whether OpenTelemetry request tracing is active on this server
     #[cfg(feature = "tracing")]
     pub enabled_otel: bool,
+}
+
+#[cfg(feature = "tracing")]
+fn parse_server_prometheus_metrics(
+    raw: Option<&str>,
+) -> Result<(Option<String>, Option<PushMetricsTarget>)> {
+    let Some(trimmed) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok((None, None));
+    };
+    if is_prometheus_push_metrics(Some(trimmed)) {
+        let target =
+            parse_push_metrics_target(trimmed).map_err(|e| Error::Common {
+                category: "prometheus".to_string(),
+                message: e.to_string(),
+            })?;
+        return Ok((None, Some(target)));
+    }
+    Ok((Some(trimmed.to_string()), None))
 }
 
 fn parse_server_ip_rules(
@@ -335,12 +356,10 @@ impl ServerRuntime {
             false
         };
         #[cfg(feature = "tracing")]
-        let prometheus_pull_path = conf
-            .prometheus_metrics
-            .as_deref()
-            .map(str::trim)
-            .filter(|v| !v.is_empty() && !v.contains("://"))
-            .map(str::to_string);
+        let (prometheus_pull_path, prometheus_push_target) =
+            parse_server_prometheus_metrics(
+                conf.prometheus_metrics.as_deref(),
+            )?;
         Ok(Self {
             log_parser,
             log_filter,
@@ -373,6 +392,8 @@ impl ServerRuntime {
             #[cfg(feature = "tracing")]
             prometheus_pull_path,
             #[cfg(feature = "tracing")]
+            prometheus_push_target,
+            #[cfg(feature = "tracing")]
             enabled_otel,
         })
     }
@@ -387,15 +408,12 @@ pub fn is_prometheus_push_metrics(metrics: Option<&str>) -> bool {
 /// Returns whether changing `old` to `new` on `server.prometheus_metrics`
 /// can hot-reload in place without restarting the process.
 ///
-/// Pull-mode path changes and enabling/disabling pull mode hot-reload in
-/// place; configuring or changing a push URL requires a restart.
+/// Both pull paths and push URLs hot-reload in place across any transition.
 pub fn can_hot_reload_server_prometheus_metrics(
-    old: Option<&String>,
-    new: Option<&String>,
+    _old: Option<&String>,
+    _new: Option<&String>,
 ) -> bool {
-    old == new
-        || (!is_prometheus_push_metrics(old.map(String::as_str))
-            && !is_prometheus_push_metrics(new.map(String::as_str)))
+    true
 }
 
 struct ServerReloadEntry {
@@ -403,10 +421,10 @@ struct ServerReloadEntry {
     access_logger: Arc<ArcSwap<ActiveAccessLogger>>,
     global_certificates: bool,
     tls: Arc<crate::ListenerTlsEntry>,
-    prometheus_push_mode: bool,
-    startup_prometheus_push_url: Option<String>,
     #[cfg(feature = "tracing")]
     prometheus: Arc<OnceLock<Arc<Prometheus>>>,
+    #[cfg(feature = "tracing")]
+    prometheus_push: PrometheusPushHandle,
 }
 
 static SERVER_REGISTRY: LazyLock<
@@ -442,36 +460,8 @@ fn compile_server_client_auth(
     })
 }
 
-fn check_prometheus_reload_compatible(
-    name: &str,
-    entry: &ServerReloadEntry,
-    conf: &ServerConf,
-) -> Result<()> {
-    let new_push_mode =
-        is_prometheus_push_metrics(conf.prometheus_metrics.as_deref());
-    let new_push_url = new_push_mode.then(|| {
-        conf.prometheus_metrics
-            .as_deref()
-            .map(str::trim)
-            .unwrap_or_default()
-            .to_string()
-    });
-    if new_push_mode != entry.prometheus_push_mode
-        || (entry.prometheus_push_mode
-            && new_push_url != entry.startup_prometheus_push_url)
-    {
-        return Err(Error::Common {
-            category: "prometheus".to_string(),
-            message: format!(
-                "server({name}) prometheus_metrics push mode changed and requires restart"
-            ),
-        });
-    }
-    Ok(())
-}
-
 /// Validates and builds a new [`ServerRuntime`] (plus listener mTLS policy when
-/// `global_certificates` is enabled, pull-mode Prometheus registry, and live
+/// `global_certificates` is enabled, live Prometheus pull/push config, and live
 /// `otlp_exporter` tracer provider on `tracing` builds) from `conf`, swapping
 /// them onto live server `name`.
 ///
@@ -484,16 +474,16 @@ pub fn try_reload_server_runtime(
     let new_runtime = ServerRuntime::try_from_conf(conf)?;
     let new_client_auth = compile_server_client_auth(conf)?;
     #[cfg(feature = "tracing")]
-    let prometheus_handle;
+    let (prometheus_handle, prometheus_push_handle);
     let (runtime_handle, access_logger_handle, global_certificates, tls_handle) = {
         let registry = SERVER_REGISTRY.read();
         let Some(entry) = registry.get(name) else {
             return Ok(false);
         };
-        check_prometheus_reload_compatible(name, entry, conf)?;
         #[cfg(feature = "tracing")]
         {
             prometheus_handle = entry.prometheus.clone();
+            prometheus_push_handle = entry.prometheus_push.clone();
         }
         (
             entry.runtime.clone(),
@@ -511,7 +501,8 @@ pub fn try_reload_server_runtime(
         message,
     })?;
     #[cfg(feature = "tracing")]
-    if new_runtime.prometheus_pull_path.is_some()
+    if (new_runtime.prometheus_pull_path.is_some()
+        || new_runtime.prometheus_push_target.is_some())
         && prometheus_handle.get().is_none()
     {
         let p = new_prometheus(name).map_err(|e| Error::Common {
@@ -527,7 +518,11 @@ pub fn try_reload_server_runtime(
             message,
         })?;
     prepared_logger.apply(&access_logger_handle);
+    #[cfg(feature = "tracing")]
+    let next_push = new_runtime.prometheus_push_target.clone();
     runtime_handle.store(Arc::new(new_runtime));
+    #[cfg(feature = "tracing")]
+    prometheus_push_handle.update(next_push);
     if let Some(policy) = new_client_auth
         && global_certificates
     {
@@ -664,12 +659,9 @@ pub struct Server {
     #[cfg(feature = "tracing")]
     prometheus: Arc<OnceLock<Arc<Prometheus>>>,
 
-    /// Whether to push metrics to remote Prometheus pushgateway
-    prometheus_push_mode: bool,
-
-    /// Prometheus push gateway URL when `prometheus_push_mode` is true
+    /// Shared handle updating push-mode Prometheus targets on hot reload
     #[cfg(feature = "tracing")]
-    prometheus_metrics: String,
+    prometheus_push: PrometheusPushHandle,
 
     // server locations
     server_locations_provider: Arc<dyn ServerLocationsProvider>,
@@ -1273,9 +1265,27 @@ impl Server {
         let access_logger = Arc::new(ArcSwap::from_pointee(
             ActiveAccessLogger::from_conf(conf.access_log.as_ref(), ctx.logger),
         ));
-        let runtime = Arc::new(ArcSwap::from_pointee(
-            ServerRuntime::try_from_conf(conf)?,
-        ));
+        let runtime_snapshot = ServerRuntime::try_from_conf(conf)?;
+        #[cfg(feature = "tracing")]
+        let prometheus = {
+            let cell = Arc::new(OnceLock::new());
+            if runtime_snapshot.prometheus_pull_path.is_some()
+                || runtime_snapshot.prometheus_push_target.is_some()
+            {
+                let p =
+                    new_prometheus(&conf.name).map_err(|e| Error::Common {
+                        category: "prometheus".to_string(),
+                        message: e.to_string(),
+                    })?;
+                let _ = cell.set(Arc::new(p));
+            }
+            cell
+        };
+        #[cfg(feature = "tracing")]
+        let prometheus_push = PrometheusPushHandle::new(
+            runtime_snapshot.prometheus_push_target.clone(),
+        );
+        let runtime = Arc::new(ArcSwap::from_pointee(runtime_snapshot));
         let tcp_socket_options = if conf.tcp_fastopen.is_some()
             || conf.tcp_keepalive.is_some()
             || conf.reuse_port.is_some()
@@ -1287,23 +1297,6 @@ impl Server {
             Some(opts)
         } else {
             None
-        };
-        let prometheus_metrics =
-            conf.prometheus_metrics.clone().unwrap_or_default();
-        let prometheus_push_mode =
-            is_prometheus_push_metrics(Some(&prometheus_metrics));
-        #[cfg(feature = "tracing")]
-        let prometheus = {
-            let cell = Arc::new(OnceLock::new());
-            if !prometheus_metrics.trim().is_empty() {
-                let p =
-                    new_prometheus(&conf.name).map_err(|e| Error::Common {
-                        category: "prometheus".to_string(),
-                        message: e.to_string(),
-                    })?;
-                let _ = cell.set(Arc::new(p));
-            }
-            cell
         };
         let listener_client_auth = match compile_server_client_auth(conf)? {
             Some(policy) => ListenerClientAuth::new(policy),
@@ -1341,11 +1334,10 @@ impl Server {
                 .h2_initial_connection_window_size,
             h2_idle_timeout: conf.h2_idle_timeout,
             tcp_socket_options,
-            prometheus_push_mode,
-            #[cfg(feature = "tracing")]
-            prometheus_metrics,
             #[cfg(feature = "tracing")]
             prometheus,
+            #[cfg(feature = "tracing")]
+            prometheus_push,
             server_locations_provider: ctx.server_locations_provider,
             cached_route: ArcSwap::from_pointee(CachedServerRoute::default()),
             location_provider: ctx.location_provider,
@@ -1407,37 +1399,16 @@ impl Server {
     pub fn enable_lets_encrypt(&mut self) {
         self.lets_encrypt_enabled = true;
     }
-    /// Get the prometheus push service configuration if enabled.
-    /// Returns a tuple of (metrics endpoint, service future) if push mode is configured.
-    pub fn get_prometheus_push_service(
-        &self,
-    ) -> Option<Box<dyn BackgroundTask>> {
-        if !self.prometheus_push_mode {
-            return None;
-        }
-        cfg_if::cfg_if! {
-            if #[cfg(feature = "tracing")] {
-                let prometheus = self.prometheus.get()?;
-                match new_prometheus_push_service(
-                    &self.name,
-                    &self.prometheus_metrics,
-                    prometheus.clone(),
-                ) {
-                    Ok(service) => Some(service),
-                    Err(e) => {
-                        error!(
-                            target: LOG_TARGET,
-                            error = %e,
-                            name = self.name,
-                            "new prometheus push service fail"
-                        );
-                        None
-                    },
-                }
-            } else {
-               None
-            }
-        }
+    /// Builds the dynamic per-server Prometheus push service. Registered for
+    /// every server under `tracing` so push URLs can be activated, retargeted,
+    /// or stopped on hot reload without restarting.
+    #[cfg(feature = "tracing")]
+    pub fn prometheus_push_service(&self) -> PrometheusPushService {
+        PrometheusPushService::new(
+            self.name.clone(),
+            self.prometheus.clone(),
+            self.prometheus_push.clone(),
+        )
     }
 
     /// Starts the server and sets up TCP/TLS listening endpoints.
@@ -1455,17 +1426,6 @@ impl Server {
             self.tls_client_ca.as_deref(),
             self.tls_client_crl.as_deref(),
         );
-        let startup_prometheus_push_url = {
-            #[cfg(feature = "tracing")]
-            {
-                self.prometheus_push_mode
-                    .then(|| self.prometheus_metrics.trim().to_string())
-            }
-            #[cfg(not(feature = "tracing"))]
-            {
-                None
-            }
-        };
         let entry = ServerReloadEntry {
             runtime: self.runtime.clone(),
             access_logger: self.access_logger.clone(),
@@ -1474,10 +1434,10 @@ impl Server {
                 self.listener_client_auth.clone(),
                 initial_files_hash,
             )),
-            prometheus_push_mode: self.prometheus_push_mode,
-            startup_prometheus_push_url,
             #[cfg(feature = "tracing")]
             prometheus: self.prometheus.clone(),
+            #[cfg(feature = "tracing")]
+            prometheus_push: self.prometheus_push.clone(),
         };
         let services = self.build(conf, true)?;
         SERVER_REGISTRY.write().insert(name, entry);
@@ -1590,8 +1550,6 @@ impl Server {
         let pool_observer = self.prometheus.clone();
         #[cfg(feature = "tracing")]
         let pool_runtime = self.runtime.clone();
-        #[cfg(feature = "tracing")]
-        let push_mode = self.prometheus_push_mode;
         let builder = ProxyServiceBuilder::new(&conf, self).name(SERVICE_NAME);
         // With metrics enabled, pingora reports every keep-alive pool
         // eviction together with how long the evicted upstream connection
@@ -1600,8 +1558,9 @@ impl Server {
         let builder = {
             let mut options = ConnectorOptions::from_server_conf(&conf);
             options.keepalive_pool_callback = Some(Arc::new(move |idle| {
-                if (push_mode
-                    || pool_runtime.load().prometheus_pull_path.is_some())
+                let rt = pool_runtime.load();
+                if (rt.prometheus_push_target.is_some()
+                    || rt.prometheus_pull_path.is_some())
                     && let Some(prometheus) = pool_observer.get()
                 {
                     prometheus.observe_upstream_pool_eviction(idle);
@@ -1983,7 +1942,7 @@ impl Server {
     ) -> Option<pingora::Result<bool>> {
         let header = session.req_header();
         let runtime = self.runtime.load();
-        let should_handle = !self.prometheus_push_mode
+        let should_handle = runtime.prometheus_push_target.is_none()
             && runtime.prometheus_pull_path.as_deref()
                 == Some(header.uri.path());
 
@@ -2709,11 +2668,14 @@ impl Server {
         // surface the loss so operators can size the buffer.
         let dropped = ACCESS_LOG_DROPPED.fetch_add(1, Ordering::Relaxed) + 1;
         #[cfg(feature = "tracing")]
-        if (self.prometheus_push_mode
-            || self.runtime.load().prometheus_pull_path.is_some())
-            && let Some(prom) = self.prometheus.get()
         {
-            prom.on_access_log_dropped();
+            let rt = self.runtime.load();
+            if (rt.prometheus_push_target.is_some()
+                || rt.prometheus_pull_path.is_some())
+                && let Some(prom) = self.prometheus.get()
+            {
+                prom.on_access_log_dropped();
+            }
         }
         // Rate-limit the warning: log every power-of-two drop so a saturated
         // channel does not flood the error log.
@@ -2921,7 +2883,8 @@ impl ProxyHttp for Server {
         // been put there took the gauge down by one for good, and any
         // client could send as many of those as it liked.
         #[cfg(feature = "tracing")]
-        if (self.prometheus_push_mode || runtime.prometheus_pull_path.is_some())
+        if (runtime.prometheus_push_target.is_some()
+            || runtime.prometheus_pull_path.is_some())
             && let Some(prom) = self.prometheus.get()
         {
             prom.on_request_start();
@@ -7987,6 +7950,8 @@ addr = "127.0.0.1:6188"
                 #[cfg(feature = "tracing")]
                 prometheus_pull_path: current.prometheus_pull_path.clone(),
                 #[cfg(feature = "tracing")]
+                prometheus_push_target: current.prometheus_push_target.clone(),
+                #[cfg(feature = "tracing")]
                 enabled_otel: current.enabled_otel,
             };
             f(&mut next);
@@ -8242,6 +8207,8 @@ addr = "127.0.0.1:6188"
                 enabled_grpc_web: current.enabled_grpc_web,
                 #[cfg(feature = "tracing")]
                 prometheus_pull_path: current.prometheus_pull_path.clone(),
+                #[cfg(feature = "tracing")]
+                prometheus_push_target: current.prometheus_push_target.clone(),
                 #[cfg(feature = "tracing")]
                 enabled_otel: current.enabled_otel,
             }));
@@ -13467,22 +13434,33 @@ locations = ["lo"]
             can_hot_reload_server_prometheus_metrics(alt.as_ref(), None)
         );
         assert_eq!(
-            false,
+            true,
             can_hot_reload_server_prometheus_metrics(None, push_a.as_ref())
         );
         assert_eq!(
-            false,
+            true,
             can_hot_reload_server_prometheus_metrics(
                 metrics.as_ref(),
                 push_a.as_ref()
             )
         );
         assert_eq!(
-            false,
+            true,
             can_hot_reload_server_prometheus_metrics(
                 push_a.as_ref(),
                 push_b.as_ref()
             )
+        );
+        assert_eq!(
+            true,
+            can_hot_reload_server_prometheus_metrics(
+                push_b.as_ref(),
+                alt.as_ref()
+            )
+        );
+        assert_eq!(
+            true,
+            can_hot_reload_server_prometheus_metrics(push_a.as_ref(), None)
         );
         assert_eq!(
             true,
@@ -13496,6 +13474,7 @@ locations = ["lo"]
     #[cfg(feature = "tracing")]
     #[tokio::test]
     async fn test_live_server_prometheus_pull_hot_reload() {
+        use pingora::services::background::BackgroundService;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         struct Cleanup(String, tokio::sync::watch::Sender<bool>);
@@ -13506,6 +13485,29 @@ locations = ["lo"]
             }
         }
 
+        let spawn_push_capture = || async {
+            let listener =
+                tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let hits_bg = hits.clone();
+            let task = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let _ = read_http_head_and_body(&mut stream).await;
+                    hits_bg.fetch_add(1, Ordering::Relaxed);
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                }
+            });
+            (addr, hits, task)
+        };
+
         let be_addr = spawn_http_test_backend(|mut stream| async move {
             let _ = read_http_head_and_body(&mut stream).await;
             let _ = stream
@@ -13515,6 +13517,10 @@ locations = ["lo"]
                 .await;
         })
         .await;
+        let (push_a_addr, push_a_hits, push_a_task) =
+            spawn_push_capture().await;
+        let (push_b_addr, push_b_hits, push_b_task) =
+            spawn_push_capture().await;
 
         let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let proxy_addr = probe.local_addr().unwrap();
@@ -13538,11 +13544,13 @@ locations = ["lo"]
         let (server, server_name, pingap_conf) =
             build_multi_route_server(&toml_cfg, vec!["lo".to_string()], None);
         let prom_handle = server.prometheus.clone();
+        let push_svc = server.prometheus_push_service();
         let mut live_conf = parse_from_conf(pingap_conf).pop().unwrap();
         let mut services = server
             .run(Arc::new(configuration::ServerConf::default()))
             .unwrap();
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let push_stop_rx = stop_rx.clone();
         let _cleanup = Cleanup(server_name.clone(), stop_tx);
         let srv_task = tokio::spawn(async move {
             let (tx, _rx) = tokio::sync::watch::channel(false);
@@ -13551,6 +13559,9 @@ locations = ["lo"]
             services.lb.start_service(None, stop_rx, 1, notifier).await;
             #[cfg(not(unix))]
             services.lb.start_service(stop_rx, 1, notifier).await;
+        });
+        let push_task = tokio::spawn(async move {
+            push_svc.start(push_stop_rx).await;
         });
 
         let send_get = async |path: &str| -> String {
@@ -13584,6 +13595,7 @@ locations = ["lo"]
         assert_eq!(true, prom_handle.get().is_none());
         let resp = send_get("/metrics").await;
         assert_eq!(true, resp.ends_with("backend"), "{resp}");
+        assert_eq!(0, push_a_hits.load(Ordering::Relaxed));
 
         // Enable pull metrics on `/metrics`.
         live_conf.prometheus_metrics = Some("/metrics".to_string());
@@ -13599,22 +13611,60 @@ locations = ["lo"]
             scrape.contains("pingap_http_requests_total"),
             "{scrape}"
         );
+        assert_eq!(0, push_a_hits.load(Ordering::Relaxed));
 
-        // Retarget pull metrics path to `/_prom`.
-        live_conf.prometheus_metrics = Some("/_prom".to_string());
+        // Transition pull -> push target A (30s interval wakes immediately via Notify).
+        live_conf.prometheus_metrics = Some(format!(
+            "http://{push_a_addr}/metrics/job/pingap?interval=30s"
+        ));
         assert_eq!(
             true,
             try_reload_server_runtime(&server_name, &live_conf).unwrap()
         );
         assert_eq!(true, send_get("/metrics").await.ends_with("backend"));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while push_a_hits.load(Ordering::Relaxed) == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for first push to target A"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Retarget push A -> push B cleanly.
+        live_conf.prometheus_metrics = Some(format!(
+            "http://{push_b_addr}/metrics/job/pingap?interval=30s"
+        ));
+        assert_eq!(
+            true,
+            try_reload_server_runtime(&server_name, &live_conf).unwrap()
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while push_b_hits.load(Ordering::Relaxed) == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for push to retargeted endpoint B"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let b_hits_before_pull = push_b_hits.load(Ordering::Relaxed);
+
+        // Transition push B -> pull `/_prom`.
+        live_conf.prometheus_metrics = Some("/_prom".to_string());
+        assert_eq!(
+            true,
+            try_reload_server_runtime(&server_name, &live_conf).unwrap()
+        );
         let scrape = send_get("/_prom").await;
         assert_eq!(
             true,
             scrape.contains("pingap_http_requests_total"),
             "{scrape}"
         );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(b_hits_before_pull, push_b_hits.load(Ordering::Relaxed));
 
-        // Disable pull metrics again.
+        // Disable metrics `/_prom` -> None.
         live_conf.prometheus_metrics = None;
         assert_eq!(
             true,
@@ -13622,16 +13672,20 @@ locations = ["lo"]
         );
         assert_eq!(true, send_get("/_prom").await.ends_with("backend"));
 
-        // Direct reload into push mode must be rejected.
+        // Invalid push URL must still be rejected cleanly without breaking runtime.
         live_conf.prometheus_metrics =
-            Some("http://127.0.0.1:9091/metrics/job/pingap".to_string());
+            Some("ftp://bad.push/metrics".to_string());
         assert_eq!(
             true,
             try_reload_server_runtime(&server_name, &live_conf).is_err()
         );
+        assert_eq!(true, send_get("/_prom").await.ends_with("backend"));
 
         drop(_cleanup);
         let _ = tokio::time::timeout(Duration::from_secs(2), srv_task).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), push_task).await;
+        push_a_task.abort();
+        push_b_task.abort();
     }
 
     #[cfg(feature = "tracing")]
