@@ -230,6 +230,22 @@ pub fn get_int_conf_or_default(
     }
 }
 
+pub(crate) fn get_float_conf_or_default(
+    value: &PluginConf,
+    key: &str,
+    default_value: f64,
+) -> f64 {
+    match value.get(key) {
+        Some(toml::Value::Float(item)) => *item,
+        Some(toml::Value::Integer(item)) => *item as f64,
+        Some(other) => {
+            note_wrong_type(key, "a number", other);
+            default_value
+        },
+        None => default_value,
+    }
+}
+
 pub fn get_step_conf(
     value: &PluginConf,
     default_value: PluginStep,

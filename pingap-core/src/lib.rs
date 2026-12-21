@@ -103,6 +103,7 @@ pub const ACCESS_LOG_PRESETS: [&str; 5] =
 
 mod cluster_quota;
 mod compression;
+mod credential_pool_metrics;
 mod ctx;
 mod http_header;
 mod http_response;
@@ -122,6 +123,7 @@ pub use compression::{
     BrotliTail, ResponseCompression, ResponseCompressionBuilder,
     brotli_needs_tail,
 };
+pub use credential_pool_metrics::*;
 pub use ctx::*;
 pub use http_header::*;
 pub use http_response::*;

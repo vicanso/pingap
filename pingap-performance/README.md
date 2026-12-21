@@ -83,6 +83,8 @@ interval actually used, so `?interval=15s` does not silently become a minute.
 | `pingap_upstream_discovery_time` | gauge | upstream | Service discovery time of the latest backend refresh (s) |
 | `pingap_upstream_selector_build_time` | gauge | upstream | Selector build time of the latest backend refresh (s) |
 | `pingap_upstream_pool_eviction_idle_time` | histogram | — | Idle time of upstream connections when the keep-alive pool evicted them to make room (s); the count is the eviction count, a sign `upstream_keepalive_pool_size` is too small |
+| `pingap_llm_tokens_total` | counter | location, upstream, kind | Total LLM prompt and completion tokens (`kind` = `prompt` or `completion`) reported in `Ctx` (`token_quota`); pruned when a location or upstream leaves config |
+| `pingap_credential_pool_keys` | gauge | pool, state | Credential pool key counts (`state` = `healthy` or `cooled`); rebuilt on each scrape and pruned when a pool is removed |
 | `pingap_cache_lookup_time` | histogram | — | Cache lookup (s) |
 | `pingap_cache_lock_time` | histogram | — | Time waiting on a cache lock (s) |
 | `pingap_cache_reading` / `pingap_cache_writing` | gauge | — | Concurrent cache reads / writes |
@@ -199,11 +201,13 @@ bucket is started anew when it comes round again. Each holds the requests,
 the class of the status the client was sent (2xx to 5xx), and their latency
 (not of an upgraded connection, a WebSocket, whose time is that of the tunnel):
 the sum, the maximum and a coarse histogram for a p95 that is an upper
-estimate (the bound of the part of the histogram it falls in). For each
+estimate (the bound of the part of the histogram it falls in), plus total
+`llm_prompt_tokens` and `llm_completion_tokens` when reported. For each
 upstream a request was sent on to, the same ring holds the requests, the
 errors (a 5xx answer, or none at all, a request that found no backend there
-included, but not a client that went away first) and the wait for the
-response header, averaged over the requests that got one. A request that its
+included, but not a client that went away first), `llm_prompt_tokens` /
+`llm_completion_tokens`, and the wait for the response header, averaged over the
+requests that got one. A request that its
 upstream could not take and that went to the location's `fallback_upstream`
 is an error of its upstream as well. A request answered by a plugin
 or from the cache is no upstream's. An upstream with no request in the window

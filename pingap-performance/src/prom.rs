@@ -184,6 +184,9 @@ pub struct Prometheus {
     /// from here together with its series.
     upstream_series: ArcSwap<AHashMap<String, Arc<UpstreamSeries>>>,
 
+    /// Per-`(location, upstream)` children for `pingap_llm_tokens_total`.
+    llm_tokens_series: ArcSwap<AHashMap<String, Arc<LlmLocationSeries>>>,
+
     /// Upstream names seen by the previous metrics refresh, so the
     /// per-upstream series of an upstream that has since been removed from
     /// the configuration can be dropped rather than exported forever.
@@ -289,6 +292,8 @@ pub struct Prometheus {
     upstream_backend_circuit_state: IntGaugeVec,
     /// Backend readiness per upstream backend: 1 healthy, 0 unhealthy
     upstream_backend_healthy: IntGaugeVec,
+    /// Healthy vs cooled API key counts per `credential_pool`
+    credential_pool_keys: IntGaugeVec,
     /// Certificate expiration unix timestamp in seconds, per certificate name
     certificate_not_after_seconds: IntGaugeVec,
     /// Remaining lifetime in seconds before certificate expiry, per certificate name
@@ -331,6 +336,8 @@ pub struct Prometheus {
     stream_connections_total: IntCounterVec,
     /// Total Layer 4 bytes transferred per stream and direction (`tx` / `rx`)
     stream_bytes_total: IntCounterVec,
+    /// Total LLM prompt and completion tokens processed by location, upstream, and kind
+    llm_tokens_total: IntCounterVec,
     stream_connections_seen: Mutex<HashMap<(String, String, String), u64>>,
     stream_bytes_seen: Mutex<HashMap<(String, &'static str), u64>>,
     stream_generations_seen: Mutex<HashMap<String, u64>>,
@@ -503,6 +510,19 @@ impl LocationSeries {
         self.response_time.flush();
         self.sent.flush();
     }
+}
+
+/// The children of one `(location, upstream)` pair for `pingap_llm_tokens_total`.
+#[derive(Default)]
+struct LlmTokenCounters {
+    prompt: OnceLock<IntCounter>,
+    completion: OnceLock<IntCounter>,
+}
+
+/// Per-location map of upstream LLM token counters.
+#[derive(Default)]
+struct LlmLocationSeries {
+    by_upstream: ArcSwap<AHashMap<String, Arc<LlmTokenCounters>>>,
 }
 
 /// The series of one upstream, each found when it first has a value.
@@ -817,6 +837,73 @@ impl Prometheus {
         {
             self.compression_ratio.observe(compression_stat.ratio());
         }
+
+        if let Some(usage) = ctx.features.as_ref().and_then(|f| f.llm_usage) {
+            self.record_llm_tokens(location, upstream, usage);
+        }
+    }
+
+    #[inline]
+    fn record_llm_tokens(
+        &self,
+        location: &str,
+        upstream: &str,
+        usage: pingap_core::LlmTokenUsage,
+    ) {
+        let prompt = usage.prompt_tokens.unwrap_or(0);
+        let completion = usage.completion_tokens.unwrap_or(0);
+        if prompt == 0 && completion == 0 {
+            return;
+        }
+        with_series(
+            &self.llm_tokens_series,
+            location,
+            LlmLocationSeries::default,
+            |loc_series| {
+                with_series(
+                    &loc_series.by_upstream,
+                    upstream,
+                    LlmTokenCounters::default,
+                    |counters| {
+                        self.add_llm_token_counters(
+                            counters, location, upstream, prompt, completion,
+                        );
+                    },
+                );
+            },
+        );
+    }
+
+    #[inline]
+    fn add_llm_token_counters(
+        &self,
+        counters: &LlmTokenCounters,
+        location: &str,
+        upstream: &str,
+        prompt: u64,
+        completion: u64,
+    ) {
+        if prompt > 0 {
+            counters
+                .prompt
+                .get_or_init(|| {
+                    self.llm_tokens_total
+                        .with_label_values(&[location, upstream, "prompt"])
+                })
+                .inc_by(prompt);
+        }
+        if completion > 0 {
+            counters
+                .completion
+                .get_or_init(|| {
+                    self.llm_tokens_total.with_label_values(&[
+                        location,
+                        upstream,
+                        "completion",
+                    ])
+                })
+                .inc_by(completion);
+        }
     }
 
     /// Counts a finished request against the series of its upstream.
@@ -989,6 +1076,7 @@ impl Prometheus {
         self.tcp_count.set(info.tcp_count as i64);
         self.tcp6_count.set(info.tcp6_count as i64);
         self.refresh_upstream_backend_metrics();
+        self.refresh_credential_pool_metrics();
         self.refresh_certificate_metrics();
         if let Some(provider) = METRICS_LOCATION_PROVIDER.get() {
             self.forget_removed_locations(
@@ -1288,6 +1376,26 @@ impl Prometheus {
         }
     }
 
+    fn refresh_credential_pool_metrics(&self) {
+        let snapshots = pingap_core::credential_pool_health_snapshots();
+        self.refresh_credential_pool_metrics_from(&snapshots);
+    }
+
+    fn refresh_credential_pool_metrics_from(
+        &self,
+        snapshots: &[(String, pingap_core::CredentialPoolHealthSnapshot)],
+    ) {
+        self.credential_pool_keys.reset();
+        for (pool, counts) in snapshots {
+            self.credential_pool_keys
+                .with_label_values(&[pool.as_str(), "healthy"])
+                .set(i64::try_from(counts.healthy).unwrap_or(i64::MAX));
+            self.credential_pool_keys
+                .with_label_values(&[pool.as_str(), "cooled"])
+                .set(i64::try_from(counts.cooled).unwrap_or(i64::MAX));
+        }
+    }
+
     fn refresh_certificate_metrics(&self) {
         let Some(provider) = METRICS_CERTIFICATE_PROVIDER.get() else {
             return;
@@ -1357,6 +1465,7 @@ impl Prometheus {
             let _ = self.upstream_first_body_time.remove_label_values(&labels);
             let _ = self.upstream_errors.remove_label_values(&labels);
             let _ = self.upstream_retries.remove_label_values(&labels);
+            self.forget_removed_llm_upstream(name);
             // After the series, not before: what is kept here points at
             // them, and an upstream of this name that comes back has to
             // find its series anew.
@@ -1374,6 +1483,43 @@ impl Prometheus {
         if !unchanged {
             self.known_upstreams
                 .store(Arc::new(live.keys().cloned().collect()));
+        }
+    }
+
+    fn forget_removed_llm_upstream(&self, upstream: &str) {
+        for (location, loc_series) in self.llm_tokens_series.load().iter() {
+            if !loc_series.by_upstream.load().contains_key(upstream) {
+                continue;
+            }
+            for kind in ["prompt", "completion"] {
+                let _ = self.llm_tokens_total.remove_label_values(&[
+                    location.as_str(),
+                    upstream,
+                    kind,
+                ]);
+            }
+            loc_series.by_upstream.rcu(|current| {
+                let mut next = current.as_ref().clone();
+                next.remove(upstream);
+                next
+            });
+        }
+    }
+
+    fn forget_removed_llm_location(&self, location: &str) {
+        let Some(loc_series) =
+            self.llm_tokens_series.load().get(location).cloned()
+        else {
+            return;
+        };
+        for upstream in loc_series.by_upstream.load().keys() {
+            for kind in ["prompt", "completion"] {
+                let _ = self.llm_tokens_total.remove_label_values(&[
+                    location,
+                    upstream.as_str(),
+                    kind,
+                ]);
+            }
         }
     }
 
@@ -1450,6 +1596,7 @@ impl Prometheus {
                     .cache_responses
                     .remove_label_values(&[name.as_str(), status]);
             }
+            self.forget_removed_llm_location(name.as_str());
         }
         // After the series, not before: what is kept here points at them,
         // and a location of this name that comes back has to find its
@@ -1461,6 +1608,17 @@ impl Prometheus {
             }
             next
         });
+        if gone.iter().any(|name| {
+            self.llm_tokens_series.load().contains_key(name.as_str())
+        }) {
+            self.llm_tokens_series.rcu(|current| {
+                let mut next = current.as_ref().clone();
+                for name in gone.iter() {
+                    next.remove(*name);
+                }
+                next
+            });
+        }
         for name in gone.iter() {
             since.remove(*name);
         }
@@ -2183,6 +2341,14 @@ pub fn new_prometheus(server: &str) -> Result<Prometheus> {
         "pingap upstream backend health status (1=healthy,0=unhealthy)",
         &["upstream", "backend"]
     )?;
+    let credential_pool_keys = register_metric!(
+        r,
+        new_int_gauge_vec,
+        server,
+        "pingap_credential_pool_keys",
+        "pingap credential pool key count by pool and health state",
+        &["pool", "state"]
+    )?;
     let certificate_not_after_seconds = register_metric!(
         r,
         new_int_gauge_vec,
@@ -2325,6 +2491,14 @@ pub fn new_prometheus(server: &str) -> Result<Prometheus> {
         "pingap layer 4 bytes transferred by stream and direction",
         &["stream", "direction"]
     )?;
+    let llm_tokens_total = register_metric!(
+        r,
+        new_int_counter_vec,
+        server,
+        "pingap_llm_tokens_total",
+        "pingap total llm tokens processed by location, upstream, and kind",
+        &["location", "upstream", "kind"]
+    )?;
     // The configuration this process runs was loaded when it started.
     config_last_reload_successful.set(1);
     config_last_reload_success_time.set(pingap_core::now_sec() as i64);
@@ -2397,6 +2571,7 @@ pub fn new_prometheus(server: &str) -> Result<Prometheus> {
         stream_active_connections,
         stream_connections_total,
         stream_bytes_total,
+        llm_tokens_total,
         stream_connections_seen: Mutex::new(HashMap::new()),
         stream_bytes_seen: Mutex::new(HashMap::new()),
         stream_generations_seen: Mutex::new(HashMap::new()),
@@ -2407,6 +2582,7 @@ pub fn new_prometheus(server: &str) -> Result<Prometheus> {
         access_log_dropped,
         location_series: ArcSwap::from_pointee(AHashMap::new()),
         upstream_series: ArcSwap::from_pointee(AHashMap::new()),
+        llm_tokens_series: ArcSwap::from_pointee(AHashMap::new()),
         known_upstreams: ArcSwap::from_pointee(Vec::new()),
         locations_gone_since: Mutex::new(HashMap::new()),
         http_requests_total,
@@ -2440,6 +2616,7 @@ pub fn new_prometheus(server: &str) -> Result<Prometheus> {
         upstream_backend_requests,
         upstream_backend_circuit_state,
         upstream_backend_healthy,
+        credential_pool_keys,
         certificate_not_after_seconds,
         certificate_remaining_seconds,
         upstream_discovery_time,
@@ -3979,5 +4156,259 @@ mod tests {
         let _ = stop_b.send(());
         let _ = th_a.join();
         let _ = th_b.join();
+    }
+
+    #[tokio::test]
+    async fn test_llm_token_counters_and_cleanup() {
+        let mock_io = Builder::new()
+            .read(b"POST /v1/chat HTTP/1.1\r\nHost: api.example\r\n\r\n")
+            .build();
+        let mut session = Session::new_h1(Box::new(mock_io));
+        session.read_request().await.unwrap();
+
+        let p = new_prometheus("pingap").unwrap();
+        let send_usage = |loc: &str, up: &str, prompt: u64, comp: u64| {
+            p.on_request_start();
+            p.on_location_matched(loc);
+            p.after(
+                &session,
+                &Ctx {
+                    state: RequestState {
+                        status: Some(StatusCode::OK),
+                        ..Default::default()
+                    },
+                    upstream: pingap_core::UpstreamInfo {
+                        name: up.into(),
+                        location: loc.into(),
+                        ..Default::default()
+                    },
+                    features: Some(Box::new(Features {
+                        llm_usage: Some(pingap_core::LlmTokenUsage {
+                            prompt_tokens: Some(prompt),
+                            completion_tokens: Some(comp),
+                            total_tokens: Some(prompt + comp),
+                        }),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+            );
+        };
+
+        send_usage("chat_kept", "openai_kept", 120, 45);
+        send_usage("chat_kept", "openai_kept", 30, 15);
+        send_usage("chat_kept", "openai_gone", 10, 5);
+        send_usage("chat_gone", "openai_kept", 70, 20);
+
+        let buf = String::from_utf8(p.metrics().unwrap()).unwrap();
+        assert_eq!(
+            Some("150".to_string()),
+            metric_value(
+                &buf,
+                "pingap_llm_tokens_total{",
+                &[
+                    "location=\"chat_kept\"",
+                    "upstream=\"openai_kept\"",
+                    "kind=\"prompt\""
+                ]
+            ),
+            "{buf}"
+        );
+        assert_eq!(
+            Some("60".to_string()),
+            metric_value(
+                &buf,
+                "pingap_llm_tokens_total{",
+                &[
+                    "location=\"chat_kept\"",
+                    "upstream=\"openai_kept\"",
+                    "kind=\"completion\""
+                ]
+            ),
+            "{buf}"
+        );
+        assert_eq!(
+            Some("10".to_string()),
+            metric_value(
+                &buf,
+                "pingap_llm_tokens_total{",
+                &[
+                    "location=\"chat_kept\"",
+                    "upstream=\"openai_gone\"",
+                    "kind=\"prompt\""
+                ]
+            ),
+            "{buf}"
+        );
+        assert_eq!(
+            Some("70".to_string()),
+            metric_value(
+                &buf,
+                "pingap_llm_tokens_total{",
+                &[
+                    "location=\"chat_gone\"",
+                    "upstream=\"openai_kept\"",
+                    "kind=\"prompt\""
+                ]
+            ),
+            "{buf}"
+        );
+
+        // Removing a location drops its LLM token series.
+        p.forget_removed_locations(|loc| loc == "chat_kept", Duration::ZERO);
+        let buf = String::from_utf8(p.metrics().unwrap()).unwrap();
+        assert_eq!(
+            None,
+            metric_value(
+                &buf,
+                "pingap_llm_tokens_total{",
+                &["location=\"chat_gone\""]
+            ),
+            "{buf}"
+        );
+        assert_eq!(false, p.llm_tokens_series.load().contains_key("chat_gone"));
+
+        // Removing an upstream drops its LLM token series across kept locations.
+        let both: HashMap<String, pingap_upstream::UpstreamStats> = [
+            ("openai_kept".to_string(), Default::default()),
+            ("openai_gone".to_string(), Default::default()),
+        ]
+        .into_iter()
+        .collect();
+        p.forget_removed_upstreams(&both);
+        let only_kept: HashMap<String, pingap_upstream::UpstreamStats> =
+            [("openai_kept".to_string(), Default::default())]
+                .into_iter()
+                .collect();
+        p.forget_removed_upstreams(&only_kept);
+
+        let buf = String::from_utf8(p.metrics().unwrap()).unwrap();
+        assert_eq!(
+            None,
+            metric_value(
+                &buf,
+                "pingap_llm_tokens_total{",
+                &["upstream=\"openai_gone\""]
+            ),
+            "{buf}"
+        );
+        assert_eq!(
+            Some("150".to_string()),
+            metric_value(
+                &buf,
+                "pingap_llm_tokens_total{",
+                &[
+                    "location=\"chat_kept\"",
+                    "upstream=\"openai_kept\"",
+                    "kind=\"prompt\""
+                ]
+            ),
+            "{buf}"
+        );
+    }
+
+    #[test]
+    fn test_credential_pool_prometheus_keys_and_reset() {
+        struct MockPool {
+            healthy: AtomicU64,
+            cooled: AtomicU64,
+        }
+        impl pingap_core::CredentialPoolMetricsSource for MockPool {
+            fn snapshot(
+                &self,
+                _now_ms: u64,
+            ) -> pingap_core::CredentialPoolHealthSnapshot {
+                pingap_core::CredentialPoolHealthSnapshot {
+                    healthy: self.healthy.load(Ordering::Relaxed),
+                    cooled: self.cooled.load(Ordering::Relaxed),
+                }
+            }
+        }
+
+        let p = new_prometheus("pingap").unwrap();
+        p.refresh_credential_pool_metrics_from(&[(
+            "openai_pool".to_string(),
+            pingap_core::CredentialPoolHealthSnapshot {
+                healthy: 3,
+                cooled: 1,
+            },
+        )]);
+        let buf = gather_text(&p);
+        assert_eq!(
+            Some("3".to_string()),
+            metric_value(
+                &buf,
+                "pingap_credential_pool_keys{",
+                &["pool=\"openai_pool\"", "state=\"healthy\""]
+            ),
+            "{buf}"
+        );
+        assert_eq!(
+            Some("1".to_string()),
+            metric_value(
+                &buf,
+                "pingap_credential_pool_keys{",
+                &["pool=\"openai_pool\"", "state=\"cooled\""]
+            ),
+            "{buf}"
+        );
+
+        // Scrape reset drops pools that disappear.
+        p.refresh_credential_pool_metrics_from(&[]);
+        let buf = gather_text(&p);
+        assert_eq!(
+            None,
+            metric_value(
+                &buf,
+                "pingap_credential_pool_keys{",
+                &["pool=\"openai_pool\""]
+            ),
+            "{buf}"
+        );
+
+        // Live global registry + Weak pruning path via gather() / metrics().
+        let pool_id = format!("prom_live_pool_{}", std::process::id());
+        let live_pool = Arc::new(MockPool {
+            healthy: AtomicU64::new(2),
+            cooled: AtomicU64::new(1),
+        });
+        pingap_core::register_credential_pool_metrics(
+            pool_id.clone(),
+            Arc::downgrade(&live_pool)
+                as std::sync::Weak<
+                    dyn pingap_core::CredentialPoolMetricsSource,
+                >,
+        );
+        let scraped = String::from_utf8(p.metrics().unwrap()).unwrap();
+        assert_eq!(
+            Some("2".to_string()),
+            metric_value(
+                &scraped,
+                "pingap_credential_pool_keys{",
+                &[&format!("pool=\"{pool_id}\""), "state=\"healthy\""]
+            ),
+            "{scraped}"
+        );
+        assert_eq!(
+            Some("1".to_string()),
+            metric_value(
+                &scraped,
+                "pingap_credential_pool_keys{",
+                &[&format!("pool=\"{pool_id}\""), "state=\"cooled\""]
+            ),
+            "{scraped}"
+        );
+
+        drop(live_pool);
+        let scraped_after = String::from_utf8(p.metrics().unwrap()).unwrap();
+        assert_eq!(
+            None,
+            metric_value(
+                &scraped_after,
+                "pingap_credential_pool_keys{",
+                &[&format!("pool=\"{pool_id}\""), "state=\"healthy\""]
+            ),
+            "{scraped_after}"
+        );
     }
 }

@@ -17,7 +17,7 @@ use crate::{
     get_request_host, now_ms,
 };
 use ahash::AHashMap;
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use http::StatusCode;
 use http::{HeaderName, HeaderValue};
 #[cfg(feature = "tracing")]
@@ -1416,6 +1416,9 @@ pub struct Features {
     pub plain_response_body: Option<PlainBody>,
     /// Token consumption extracted from an upstream LLM response or SSE stream.
     pub llm_usage: Option<LlmTokenUsage>,
+    /// Rewritten request body payload replacing the original client body when
+    /// forwarding to upstreams across attempts.
+    pub request_body_override: Option<Bytes>,
     /// Per-attempt hooks invoked before each upstream request is sent and when
     /// the upstream response status arrives.
     pub upstream_attempt_hooks: Option<Vec<Box<dyn UpstreamAttemptHook>>>,
@@ -2026,6 +2029,26 @@ impl Ctx {
             .upstream_attempt_hooks
             .get_or_insert_default()
             .push(hook);
+    }
+
+    /// Stores a replacement request body sent to upstream peers instead of the
+    /// original buffered payload.
+    ///
+    /// Intended for non-empty request bodies whose retry buffer was already
+    /// populated via [`read_buffered_request_body`].
+    #[inline]
+    pub fn set_request_body_override(&mut self, body: Bytes) {
+        self.features.get_or_insert_default().request_body_override =
+            Some(body);
+    }
+
+    /// Returns the replacement request body configured via
+    /// [`Self::set_request_body_override`], if any.
+    #[inline]
+    pub fn request_body_override(&self) -> Option<&Bytes> {
+        self.features
+            .as_ref()
+            .and_then(|f| f.request_body_override.as_ref())
     }
 
     /// Says that a plugin reads the body of the answer to this request on
@@ -2859,11 +2882,46 @@ pub fn get_cache_key(
     CacheKey::new(key_buf, namespace)
 }
 
+/// Maximum request body size Pingora `0.9.1` buffers for retries (`64 KiB`).
+pub const MAX_BUFFERED_REQUEST_BODY: usize = 64 * 1024;
+
+/// Safely reads and buffers a non-chunked HTTP request body up to
+/// `min(max_bytes, 65_536)` bytes without truncating Pingora's retry buffer.
+///
+/// Returns `Ok(None)` immediately when `Transfer-Encoding` is present or when
+/// `Content-Length` is absent, zero, or exceeds the clamped limit so streaming
+/// requests stay unbuffered. When a prior plugin has already completed reading
+/// the body, the existing retry buffer is returned without re-reading.
+pub async fn read_buffered_request_body(
+    session: &mut Session,
+    max_bytes: usize,
+) -> pingora::Result<Option<Bytes>> {
+    let cap = max_bytes.min(MAX_BUFFERED_REQUEST_BODY);
+    let headers = &session.req_header().headers;
+    if headers.contains_key(http::header::TRANSFER_ENCODING) {
+        return Ok(None);
+    }
+    let Some(content_length) = headers
+        .get(http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<usize>().ok())
+    else {
+        return Ok(None);
+    };
+    if content_length == 0 || content_length > cap {
+        return Ok(None);
+    }
+    if session.as_mut().is_body_done() {
+        return Ok(session.as_ref().get_retry_buffer());
+    }
+    session.as_mut().enable_retry_buffering();
+    while session.as_mut().read_request_body().await?.is_some() {}
+    Ok(session.as_ref().get_retry_buffer())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bytes::Bytes;
-    use bytes::BytesMut;
     use http::Uri;
     use pingora::cache::key::CacheHashKey;
     use pingora::protocols::tls::SslDigest;
@@ -4119,5 +4177,85 @@ mod tests {
             print(&ctx, "proxy_protocol_tls_cipher")
         );
         assert_eq!("vpce-1234", print(&ctx, "proxy_protocol_aws_vpce_id"));
+    }
+
+    #[tokio::test]
+    async fn test_read_buffered_request_body_limits_and_reuse() {
+        let make_session = async |raw: Vec<u8>| {
+            let mock_io = tokio_test::io::Builder::new().read(&raw).build();
+            let mut session = Session::new_h1(Box::new(mock_io));
+            session.read_request().await.unwrap();
+            session
+        };
+
+        // 1. Missing Content-Length, zero Content-Length, chunked Transfer-Encoding,
+        //    and > limit (including clamping > 64 KiB) all return Ok(None) untouched.
+        for raw in [
+            b"POST /v1/chat HTTP/1.1\r\nHost: a\r\n\r\n".to_vec(),
+            b"POST /v1/chat HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\n\r\n"
+                .to_vec(),
+            b"POST /v1/chat HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n4\r\ntest\r\n0\r\n\r\n"
+                .to_vec(),
+            format!(
+                "POST /v1/chat HTTP/1.1\r\nHost: a\r\nContent-Length: {}\r\n\r\n{}",
+                1025,
+                "x".repeat(1025)
+            )
+            .into_bytes(),
+            format!(
+                "POST /v1/chat HTTP/1.1\r\nHost: a\r\nContent-Length: {}\r\n\r\n",
+                MAX_BUFFERED_REQUEST_BODY + 1
+            )
+            .into_bytes(),
+        ] {
+            let mut s = make_session(raw).await;
+            let got = read_buffered_request_body(&mut s, 1024).await.unwrap();
+            assert_eq!(None, got);
+        }
+
+        // Clamped above 64 KiB still refuses > 64 KiB without truncating.
+        let over_64k = format!(
+            "POST /v1/chat HTTP/1.1\r\nHost: a\r\nContent-Length: {}\r\n\r\n",
+            MAX_BUFFERED_REQUEST_BODY + 1
+        )
+        .into_bytes();
+        let mut s_over = make_session(over_64k).await;
+        assert_eq!(
+            None,
+            read_buffered_request_body(&mut s_over, 128 * 1024)
+                .await
+                .unwrap()
+        );
+
+        // Exact 64 KiB succeeds and shares the cached retry buffer across calls.
+        let payload_64k = "a".repeat(MAX_BUFFERED_REQUEST_BODY);
+        let mut req_64k = format!(
+            "POST /v1/chat HTTP/1.1\r\nHost: a\r\nContent-Length: {}\r\n\r\n",
+            payload_64k.len()
+        )
+        .into_bytes();
+        req_64k.extend_from_slice(payload_64k.as_bytes());
+        let mut s_exact = make_session(req_64k).await;
+        let first = read_buffered_request_body(&mut s_exact, 128 * 1024)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(MAX_BUFFERED_REQUEST_BODY, first.len());
+        let second =
+            read_buffered_request_body(&mut s_exact, MAX_BUFFERED_REQUEST_BODY)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(first, second);
+        assert_eq!(false, s_exact.as_ref().retry_buffer_truncated());
+
+        // Ctx::set_request_body_override & request_body_override roundtrip.
+        let mut ctx = Ctx::default();
+        assert_eq!(None, ctx.request_body_override());
+        ctx.set_request_body_override(Bytes::from_static(b"{\"stream\":true}"));
+        assert_eq!(
+            Some(&Bytes::from_static(b"{\"stream\":true}")),
+            ctx.request_body_override()
+        );
     }
 }

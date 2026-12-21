@@ -1884,6 +1884,21 @@ export default {
     tokenQuotaSyncIntervalPlaceholder: "集群同步刷盘间隔，默认: 1s",
     tokenQuotaSyncIntervalTips:
       "最小 100ms。开启 cluster_sync 后，每隔该周期批量推送本地 Token 消耗增量。",
+    tokenQuotaEnsureStreamUsage: "自动注入流式 Usage",
+    tokenQuotaEnsureStreamUsageTips:
+      '为 <= 64 KiB 且带 "stream": true 的 POST JSON 请求自动合并注入 stream_options.include_usage = true，让 SSE 流返回用量。',
+    tokenQuotaFallbackCharsPerToken: "回退字符/Token 比率",
+    tokenQuotaFallbackCharsPerTokenPlaceholder: "0 = 关闭（例如 4）",
+    tokenQuotaFallbackCharsPerTokenTips:
+      "大于 0 时，若 SSE 流在结束或 499 中断前未返回 usage 块，按流式 data 字节数除以该值估算补全 Token 扣费。",
+    tokenQuotaPromptWeight: "Prompt 权重",
+    tokenQuotaPromptWeightPlaceholder: "默认: 1.0",
+    tokenQuotaPromptWeightTips:
+      "扣减配额时应用于输入 Token 的非负倍率（访问日志、OTel 与 Prometheus 仍保留原始 Token 计数）。",
+    tokenQuotaCompletionWeight: "Completion 权重",
+    tokenQuotaCompletionWeightPlaceholder: "默认: 1.0",
+    tokenQuotaCompletionWeightTips:
+      "扣减配额时应用于输出 Token 的非负倍率（访问日志、OTel 与 Prometheus 仍保留原始 Token 计数）。",
     credentialPoolMode: "轮换策略",
     credentialPoolModeTips:
       "健康凭据的加权选择方式：round_robin（默认）或 random。",

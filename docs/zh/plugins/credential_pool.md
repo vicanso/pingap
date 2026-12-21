@@ -29,6 +29,7 @@
 - **非幂等 `POST` 请求重试**：`location.retry_status_codes` 仅允许对幂等方法（`GET`、`HEAD` 等）重试；而 `credential_pool` 在未超出 Pingora `64 KiB` 请求体重试缓冲上限时，允许对大模型常见的 `POST` 请求自动换用下一把健康密钥重放请求体，且不会因为密钥 429/401/403 而惩罚健康的后端节点 IP。
 - **重试预算**：复用所在 location 的 `max_retries`（未配置时默认至少允许 1 次重试）与 `max_retry_window` 限制。
 - **全池冷却兜底**：若当前所有未尝试密钥均处于冷却中，优先选择最早结束冷却的密钥，避免无谓的拒绝服务。
+- **健康度指标与全池耗尽告警**：每个活跃凭据池会通过快照注册表暴露 `pingap_credential_pool_keys{pool="<名称>", state="healthy|cooled"}` Prometheus 指标（随配置删除自动清理）；当某次冷却状态变更导致池内健康密钥降至 `0` 时，会输出 `warn!` 日志并按冷却窗口节流记录一条 `5xx` 诊断事件（`RecentEventKind::Status5xx`），防止告警风暴。
 
 ## 示例
 

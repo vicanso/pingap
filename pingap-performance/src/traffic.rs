@@ -70,6 +70,8 @@ struct Bucket {
     latency_sum: AtomicU64,
     latency_max: AtomicU64,
     latency_histogram: [AtomicU64; LATENCY_BOUNDS.len() + 1],
+    llm_prompt_tokens: AtomicU64,
+    llm_completion_tokens: AtomicU64,
 }
 
 impl Bucket {
@@ -79,6 +81,8 @@ impl Bucket {
             &self.latency_count,
             &self.latency_sum,
             &self.latency_max,
+            &self.llm_prompt_tokens,
+            &self.llm_completion_tokens,
         ]
         .into_iter()
         .chain(self.status.iter())
@@ -101,6 +105,8 @@ struct UpstreamBucket {
     latency_count: AtomicU64,
     latency_sum: AtomicU64,
     latency_max: AtomicU64,
+    llm_prompt_tokens: AtomicU64,
+    llm_completion_tokens: AtomicU64,
 }
 
 impl UpstreamBucket {
@@ -111,6 +117,8 @@ impl UpstreamBucket {
             &self.latency_count,
             &self.latency_sum,
             &self.latency_max,
+            &self.llm_prompt_tokens,
+            &self.llm_completion_tokens,
         ] {
             counter.store(0, Ordering::Relaxed);
         }
@@ -215,6 +223,8 @@ struct AggregatedBucket {
     latency_sum: u64,
     latency_max: u64,
     histogram: [u64; LATENCY_BOUNDS.len() + 1],
+    llm_prompt_tokens: u64,
+    llm_completion_tokens: u64,
 }
 
 #[derive(Default)]
@@ -224,10 +234,22 @@ struct AggregatedUpstreamBucket {
     latency_count: u64,
     latency_sum: u64,
     latency_max: u64,
+    llm_prompt_tokens: u64,
+    llm_completion_tokens: u64,
 }
 
 fn record_bucket(bucket: &Bucket, request: &Request) {
     bucket.requests.fetch_add(1, Ordering::Relaxed);
+    if request.llm_prompt_tokens > 0 {
+        bucket
+            .llm_prompt_tokens
+            .fetch_add(request.llm_prompt_tokens, Ordering::Relaxed);
+    }
+    if request.llm_completion_tokens > 0 {
+        bucket
+            .llm_completion_tokens
+            .fetch_add(request.llm_completion_tokens, Ordering::Relaxed);
+    }
     if let Some(class) = request
         .status
         .and_then(|status| (200..600).contains(&status).then_some(status))
@@ -251,6 +273,8 @@ fn record_upstream_bucket(
     bucket: &UpstreamBucket,
     error: bool,
     latency: Option<u64>,
+    prompt_tokens: u64,
+    completion_tokens: u64,
 ) {
     bucket.requests.fetch_add(1, Ordering::Relaxed);
     if error {
@@ -260,6 +284,16 @@ fn record_upstream_bucket(
         bucket.latency_count.fetch_add(1, Ordering::Relaxed);
         bucket.latency_sum.fetch_add(latency, Ordering::Relaxed);
         bucket.latency_max.fetch_max(latency, Ordering::Relaxed);
+    }
+    if prompt_tokens > 0 {
+        bucket
+            .llm_prompt_tokens
+            .fetch_add(prompt_tokens, Ordering::Relaxed);
+    }
+    if completion_tokens > 0 {
+        bucket
+            .llm_completion_tokens
+            .fetch_add(completion_tokens, Ordering::Relaxed);
     }
 }
 
@@ -287,6 +321,8 @@ fn aggregate_epoch(
         {
             *dst += load(src);
         }
+        agg.llm_prompt_tokens += load(&bucket.llm_prompt_tokens);
+        agg.llm_completion_tokens += load(&bucket.llm_completion_tokens);
     }
     seen.then_some(agg)
 }
@@ -306,6 +342,8 @@ fn aggregate_upstream_epoch(
         agg.latency_count += load(&bucket.latency_count);
         agg.latency_sum += load(&bucket.latency_sum);
         agg.latency_max = agg.latency_max.max(load(&bucket.latency_max));
+        agg.llm_prompt_tokens += load(&bucket.llm_prompt_tokens);
+        agg.llm_completion_tokens += load(&bucket.llm_completion_tokens);
     }
     agg
 }
@@ -357,6 +395,8 @@ impl Traffic {
                     ring.shards[shard].current(epoch),
                     true,
                     None,
+                    0,
+                    0,
                 );
             });
         }
@@ -371,6 +411,8 @@ impl Traffic {
                 ring.shards[shard].current(epoch),
                 upstream.error,
                 upstream.latency,
+                request.llm_prompt_tokens,
+                request.llm_completion_tokens,
             );
         });
     }
@@ -420,6 +462,10 @@ impl Traffic {
                 95,
                 agg.latency_max,
             ));
+            snapshot.llm_prompt_tokens.push(agg.llm_prompt_tokens);
+            snapshot
+                .llm_completion_tokens
+                .push(agg.llm_completion_tokens);
         }
 
         // Let go of the upstreams that had no request in the window.
@@ -444,6 +490,10 @@ impl Traffic {
                     .latency_avg
                     .push(average(agg.latency_sum, agg.latency_count));
                 traffic.latency_max.push(agg.latency_max);
+                traffic.llm_prompt_tokens.push(agg.llm_prompt_tokens);
+                traffic
+                    .llm_completion_tokens
+                    .push(agg.llm_completion_tokens);
             }
             snapshot.upstreams.insert(name.to_string(), traffic);
         }
@@ -488,6 +538,8 @@ struct Request {
     /// The upstream that could not take the request and left it to the
     /// fallback: an error of that one as well.
     fallback_from: Option<Arc<str>>,
+    llm_prompt_tokens: u64,
+    llm_completion_tokens: u64,
 }
 
 struct UpstreamRequest {
@@ -524,6 +576,7 @@ impl Request {
                 )
             });
         let status = ctx.state.status.map(|status| status.as_u16());
+        let usage = ctx.features.as_ref().and_then(|f| f.llm_usage);
         Self {
             status,
             latency: (status != Some(101))
@@ -534,6 +587,10 @@ impl Request {
                 .fallback_from
                 .clone()
                 .filter(|_| ctx.state.proxying),
+            llm_prompt_tokens: usage.and_then(|u| u.prompt_tokens).unwrap_or(0),
+            llm_completion_tokens: usage
+                .and_then(|u| u.completion_tokens)
+                .unwrap_or(0),
         }
     }
 }
@@ -596,6 +653,10 @@ pub struct TrafficSnapshot {
     /// part of the histogram it falls in.
     pub latency_p95: Vec<u64>,
     pub latency_max: Vec<u64>,
+    /// Prompt/input LLM tokens recorded in each bucket.
+    pub llm_prompt_tokens: Vec<u64>,
+    /// Completion/output LLM tokens recorded in each bucket.
+    pub llm_completion_tokens: Vec<u64>,
     /// The upstreams that had requests in the window, by name.
     pub upstreams: BTreeMap<String, UpstreamTraffic>,
     /// Aggregated Layer 4 stream metrics, by stream name.
@@ -616,6 +677,8 @@ impl TrafficSnapshot {
             &mut self.latency_avg,
             &mut self.latency_p95,
             &mut self.latency_max,
+            &mut self.llm_prompt_tokens,
+            &mut self.llm_completion_tokens,
         ] {
             values.push(0);
         }
@@ -634,6 +697,10 @@ pub struct UpstreamTraffic {
     /// The wait for the response header, in milliseconds.
     pub latency_avg: Vec<u64>,
     pub latency_max: Vec<u64>,
+    /// Prompt/input LLM tokens routed to this upstream per bucket.
+    pub llm_prompt_tokens: Vec<u64>,
+    /// Completion/output LLM tokens routed to this upstream per bucket.
+    pub llm_completion_tokens: Vec<u64>,
 }
 
 /// What the requests of the last fifteen minutes came to: see
@@ -653,6 +720,8 @@ mod tests {
             latency: Some(latency),
             upstream: None,
             fallback_from: None,
+            llm_prompt_tokens: 0,
+            llm_completion_tokens: 0,
         }
     }
 
@@ -662,6 +731,8 @@ mod tests {
             latency,
             upstream: Some((name.into(), UpstreamRequest { error, latency })),
             fallback_from: None,
+            llm_prompt_tokens: 0,
+            llm_completion_tokens: 0,
         }
     }
 
@@ -682,6 +753,8 @@ mod tests {
                 latency: Some(7),
                 upstream: None,
                 fallback_from: None,
+                llm_prompt_tokens: 0,
+                llm_completion_tokens: 0,
             },
         );
         // a WebSocket of an hour: counted, its time not
@@ -692,6 +765,8 @@ mod tests {
                 latency: None,
                 upstream: None,
                 fallback_from: None,
+                llm_prompt_tokens: 0,
+                llm_completion_tokens: 0,
             },
         );
 
@@ -850,6 +925,8 @@ mod tests {
                                 },
                             )),
                             fallback_from: None,
+                            llm_prompt_tokens: 0,
+                            llm_completion_tokens: 0,
                         },
                     );
                 }
@@ -978,5 +1055,59 @@ mod tests {
         record_traffic(&ctx, None);
         let after = traffic_snapshot().requests.iter().copied().sum::<u64>();
         assert_eq!(true, after > before);
+    }
+
+    #[test]
+    fn test_traffic_records_llm_tokens() {
+        let traffic = Traffic::new();
+        let now = 4_000_000;
+        let mut ctx = Ctx::default();
+        ctx.state.proxying = true;
+        ctx.state.status = Some(pingora::http::StatusCode::OK);
+        ctx.upstream.name = "openai".into();
+        ctx.upstream.status = Some(pingora::http::StatusCode::OK);
+        ctx.features.get_or_insert_default().llm_usage =
+            Some(pingap_core::LlmTokenUsage {
+                prompt_tokens: Some(120),
+                completion_tokens: Some(30),
+                total_tokens: Some(150),
+            });
+
+        let req1 = Request::of(&ctx, None);
+        traffic.record(now, &req1);
+
+        let mut ctx2 = Ctx::default();
+        ctx2.state.proxying = true;
+        ctx2.state.status = Some(pingora::http::StatusCode::OK);
+        ctx2.upstream.name = "openai".into();
+        ctx2.upstream.fallback_from = Some("openai_primary".into());
+        ctx2.upstream.status = Some(pingora::http::StatusCode::OK);
+        ctx2.features.get_or_insert_default().llm_usage =
+            Some(pingap_core::LlmTokenUsage {
+                prompt_tokens: Some(40),
+                completion_tokens: Some(10),
+                total_tokens: Some(50),
+            });
+        traffic.record(now, &Request::of(&ctx2, None));
+
+        let snap = traffic.snapshot(now);
+        assert_eq!(Some(&160), snap.llm_prompt_tokens.last());
+        assert_eq!(Some(&40), snap.llm_completion_tokens.last());
+
+        let openai = &snap.upstreams["openai"];
+        assert_eq!(Some(&160), openai.llm_prompt_tokens.last());
+        assert_eq!(Some(&40), openai.llm_completion_tokens.last());
+
+        // Fallback source upstream records error count, not winning LLM tokens.
+        let primary = &snap.upstreams["openai_primary"];
+        assert_eq!(Some(&0), primary.llm_prompt_tokens.last());
+        assert_eq!(Some(&0), primary.llm_completion_tokens.last());
+
+        // Bucket reset after 15 minutes clears stale token counts.
+        let later = now + 900;
+        traffic.record(later, &request(200, 1));
+        let snap_later = traffic.snapshot(later);
+        assert_eq!(Some(&0), snap_later.llm_prompt_tokens.last());
+        assert_eq!(Some(&0), snap_later.llm_completion_tokens.last());
     }
 }

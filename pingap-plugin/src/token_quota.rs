@@ -13,12 +13,13 @@
 // limitations under the License.
 
 use super::{
-    DryRun, Error, decode_query_value, get_bool_conf, get_hash_key,
-    get_int_conf, get_step_conf_in, get_str_conf, new_body_handler_id,
+    DryRun, Error, decode_query_value, get_bool_conf,
+    get_float_conf_or_default, get_hash_key, get_int_conf, get_step_conf_in,
+    get_str_conf, new_body_handler_id,
 };
 use async_trait::async_trait;
 use bytes::Bytes;
-use http::header::{CONTENT_TYPE, RETRY_AFTER};
+use http::header::{CONTENT_ENCODING, CONTENT_TYPE, RETRY_AFTER};
 use http::{HeaderName, HeaderValue, StatusCode};
 use pingap_config::{PluginCategory, PluginConf};
 use pingap_core::{
@@ -150,6 +151,7 @@ struct ResponseTokenScanner {
     kind: ScannerKind,
     acc: UsageAccumulator,
     buf: Vec<u8>,
+    sse_data_bytes: u64,
     line_overflow: bool,
     body_overflow: bool,
 }
@@ -160,6 +162,7 @@ impl ResponseTokenScanner {
             kind,
             acc: UsageAccumulator::default(),
             buf: Vec::new(),
+            sse_data_bytes: 0,
             line_overflow: false,
             body_overflow: false,
         }
@@ -219,6 +222,8 @@ impl ResponseTokenScanner {
         if payload.is_empty() || payload == b"[DONE]" {
             return false;
         }
+        self.sse_data_bytes =
+            self.sse_data_bytes.saturating_add(payload.len() as u64);
         // Skip serde_json parsing for the 99% of delta chunks that only carry tokens.
         if !contains_bytes(payload, b"usage") {
             return false;
@@ -369,23 +374,80 @@ fn scanner_kind_for(resp: &ResponseHeader) -> Option<ScannerKind> {
     }
 }
 
+fn scale_weighted_tokens(
+    usage: LlmTokenUsage,
+    prompt_weight: f64,
+    completion_weight: f64,
+) -> u64 {
+    let default_weights = (prompt_weight - 1.0).abs() < f64::EPSILON
+        && (completion_weight - 1.0).abs() < f64::EPSILON;
+    if default_weights {
+        return usage.total_tokens.unwrap_or_else(|| {
+            usage
+                .prompt_tokens
+                .unwrap_or(0)
+                .saturating_add(usage.completion_tokens.unwrap_or(0))
+        });
+    }
+    if usage.prompt_tokens.is_none() && usage.completion_tokens.is_none() {
+        return usage.total_tokens.unwrap_or(0);
+    }
+    let prompt = usage.prompt_tokens.unwrap_or(0) as f64;
+    let completion = usage.completion_tokens.unwrap_or(0) as f64;
+    let total = prompt * prompt_weight + completion * completion_weight;
+    if !total.is_finite() || total <= 0.0 {
+        return 0;
+    }
+    total.round().min(u64::MAX as f64) as u64
+}
+
 struct TokenQuotaState {
     rate: Arc<ExactRate>,
     key: String,
     max: u64,
     dry_run: bool,
+    fallback_chars_per_token: u64,
+    prompt_weight: f64,
+    completion_weight: f64,
     scanner: Option<ResponseTokenScanner>,
     usage: LlmTokenUsage,
     debited: bool,
 }
 
 impl TokenQuotaState {
+    fn resolve_debit_tokens(&self) -> u64 {
+        let has_explicit = self.usage.prompt_tokens.is_some()
+            || self.usage.completion_tokens.is_some()
+            || self.usage.total_tokens.is_some();
+        let effective = if has_explicit {
+            self.usage
+        } else {
+            let sse_bytes =
+                self.scanner.as_ref().map_or(0, |s| s.sse_data_bytes);
+            if self.fallback_chars_per_token == 0 || sse_bytes == 0 {
+                return 0;
+            }
+            let estimated = sse_bytes.div_ceil(self.fallback_chars_per_token);
+            LlmTokenUsage {
+                prompt_tokens: None,
+                completion_tokens: Some(estimated),
+                total_tokens: Some(estimated),
+            }
+        };
+        scale_weighted_tokens(
+            effective,
+            self.prompt_weight,
+            self.completion_weight,
+        )
+    }
+
     fn debit_once(&mut self) {
         if self.debited || self.dry_run || self.max == 0 || self.key.is_empty()
         {
             return;
         }
-        if let Some(tokens) = self.usage.total_tokens.filter(|t| *t > 0) {
+        let tokens = self.resolve_debit_tokens();
+        if tokens > 0 {
             self.rate.add_tokens(&self.key, tokens);
             self.debited = true;
         }
@@ -427,6 +489,10 @@ pub struct TokenQuota {
     message: Option<Bytes>,
     reject_missing_key: bool,
     dry_run: DryRun,
+    ensure_stream_usage: bool,
+    fallback_chars_per_token: u64,
+    prompt_weight: f64,
+    completion_weight: f64,
     plain_types: Vec<String>,
 }
 
@@ -471,6 +537,93 @@ fn parse_quota_status(value: &PluginConf) -> Result<StatusCode> {
         .filter(|status| (400..600).contains(status))
         .and_then(|status| StatusCode::from_u16(status).ok())
         .ok_or_else(|| invalid_error("status must be between 400 and 599"))
+}
+
+fn parse_fallback_chars_per_token(value: &PluginConf) -> Result<u64> {
+    if !value.contains_key("fallback_chars_per_token") {
+        return Ok(0);
+    }
+    let configured = get_int_conf(value, "fallback_chars_per_token");
+    if configured < 0 {
+        return Err(invalid_error(
+            "fallback_chars_per_token must not be negative",
+        ));
+    }
+    Ok(configured as u64)
+}
+
+fn parse_weight(value: &PluginConf, key: &str) -> Result<f64> {
+    let weight = get_float_conf_or_default(value, key, 1.0);
+    if !weight.is_finite() || weight < 0.0 {
+        return Err(invalid_error(format!(
+            "{key} must be a non-negative finite number"
+        )));
+    }
+    Ok(weight)
+}
+
+fn is_json_post_request(session: &Session) -> bool {
+    let header = session.req_header();
+    if header.method != http::Method::POST {
+        return false;
+    }
+    if let Some(enc) = header
+        .headers
+        .get(CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        && !enc.eq_ignore_ascii_case("identity")
+    {
+        return false;
+    }
+    let Some(ct) = header
+        .headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    let mime = ct
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    mime == "application/json" || mime.ends_with("+json")
+}
+
+fn inject_stream_usage_json(body: &[u8]) -> Option<Bytes> {
+    let mut value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let obj = value.as_object_mut()?;
+    if obj.get("stream").and_then(serde_json::Value::as_bool) != Some(true) {
+        return None;
+    }
+    let insert_new = match obj.get_mut("stream_options") {
+        Some(serde_json::Value::Object(opts)) => {
+            if opts
+                .get("include_usage")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+            {
+                return None;
+            }
+            opts.insert(
+                "include_usage".to_string(),
+                serde_json::Value::Bool(true),
+            );
+            false
+        },
+        None | Some(serde_json::Value::Null) => true,
+        Some(_) => return None,
+    };
+    if insert_new {
+        obj.insert(
+            "stream_options".to_string(),
+            serde_json::json!({ "include_usage": true }),
+        );
+    }
+    serde_json::to_vec(&value).ok().map(Bytes::from)
 }
 
 impl TryFrom<&PluginConf> for TokenQuota {
@@ -542,6 +695,10 @@ impl TryFrom<&PluginConf> for TokenQuota {
                 },
             };
         let dry_run = DryRun::new(value);
+        let ensure_stream_usage = get_bool_conf(value, "ensure_stream_usage");
+        let fallback_chars_per_token = parse_fallback_chars_per_token(value)?;
+        let prompt_weight = parse_weight(value, "prompt_weight")?;
+        let completion_weight = parse_weight(value, "completion_weight")?;
         let retry_after =
             Some((RETRY_AFTER, HeaderValue::from(interval.as_secs().max(1))));
 
@@ -559,6 +716,10 @@ impl TryFrom<&PluginConf> for TokenQuota {
             message,
             reject_missing_key,
             dry_run,
+            ensure_stream_usage,
+            fallback_chars_per_token,
+            prompt_weight,
+            completion_weight,
             plain_types: vec![
                 "application/json".to_string(),
                 "text/event-stream".to_string(),
@@ -695,6 +856,33 @@ impl TokenQuota {
             ..Default::default()
         }
     }
+
+    async fn maybe_inject_stream_usage(
+        &self,
+        session: &mut Session,
+        ctx: &mut Ctx,
+    ) -> pingora::Result<()> {
+        if !self.ensure_stream_usage || !is_json_post_request(session) {
+            return Ok(());
+        }
+        let source = if let Some(existing) = ctx.request_body_override() {
+            existing.clone()
+        } else {
+            let Some(buffered) = pingap_core::read_buffered_request_body(
+                session,
+                pingap_core::MAX_BUFFERED_REQUEST_BODY,
+            )
+            .await?
+            else {
+                return Ok(());
+            };
+            buffered
+        };
+        if let Some(rewritten) = inject_stream_usage_json(&source) {
+            ctx.set_request_body_override(rewritten);
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -758,6 +946,7 @@ impl Plugin for TokenQuota {
                 }
             }
         }
+        self.maybe_inject_stream_usage(session, ctx).await?;
         ctx.keep_response_body_plain(Some(&self.plain_types));
         ctx.set_plugin_value(
             &self.state_key,
@@ -766,6 +955,9 @@ impl Plugin for TokenQuota {
                 key,
                 max: self.max,
                 dry_run: self.dry_run.is_on(),
+                fallback_chars_per_token: self.fallback_chars_per_token,
+                prompt_weight: self.prompt_weight,
+                completion_weight: self.completion_weight,
                 scanner: None,
                 usage: LlmTokenUsage::default(),
                 debited: false,
@@ -1811,5 +2003,258 @@ interval = "1m""#,
             drop(ctx);
             assert_eq!(expected_total, token_quota.rate.current_rate(tenant).0);
         }
+    }
+
+    #[tokio::test]
+    async fn test_weights_and_fallback_estimation_validation_and_accounting() {
+        for bad in [
+            "category = \"token_quota\"\nmax = 100\nprompt_weight = -0.1",
+            "category = \"token_quota\"\nmax = 100\ncompletion_weight = -1",
+            "category = \"token_quota\"\nmax = 100\nprompt_weight = nan",
+            "category = \"token_quota\"\nmax = 100\ncompletion_weight = inf",
+            "category = \"token_quota\"\nmax = 100\nfallback_chars_per_token = -1",
+        ] {
+            assert_eq!(
+                true,
+                TokenQuota::new(&parse_conf(bad)).is_err(),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            true,
+            crate::get_plugin_factory()
+                .create(&parse_conf(
+                    "category = \"token_quota\"\nmax = 100\nprompt_weight = \"2.0\"",
+                ))
+                .is_err()
+        );
+
+        // 1. Weighted quota scales debit (`10 * 0.5 + 3 * 4 = 17`) while preserving
+        //    raw telemetry counts in `ctx.features.llm_usage`.
+        let weighted = TokenQuota::new(&parse_conf(
+            r#"category = "token_quota"
+tag = "header"
+key = "x-tenant"
+max = 1000
+prompt_weight = 0.5
+completion_weight = 4"#,
+        ))
+        .unwrap();
+        let (_, _, usage) = run_json_exchange(
+            &weighted,
+            "x-tenant: w-tenant",
+            &[br#"{"usage":{"prompt_tokens":10,"completion_tokens":3,"total_tokens":13}}"#],
+        )
+        .await;
+        assert_eq!(
+            Some(LlmTokenUsage {
+                prompt_tokens: Some(10),
+                completion_tokens: Some(3),
+                total_tokens: Some(13),
+            }),
+            usage
+        );
+        assert_eq!(17.0, weighted.rate.current_rate("w-tenant").0);
+
+        // 2. `fallback_chars_per_token > 0`: aborts / ends without `usage` block
+        //    estimate completion tokens as `sse_data_bytes.div_ceil(chars_per_token)`,
+        //    ignoring `[DONE]` and blank/event lines, scaled by `completion_weight`.
+        let fallback_quota = TokenQuota::new(&parse_conf(
+            r#"category = "token_quota"
+tag = "header"
+key = "x-tenant"
+max = 1000
+fallback_chars_per_token = 4
+completion_weight = 2.0"#,
+        ))
+        .unwrap();
+
+        // Stream drops mid-response (`end_of_stream = false`, 499 abort) with 9 bytes of `data:` payload.
+        let mut s_abort = new_session_with_header("x-tenant: fb-abort").await;
+        {
+            let mut ctx = Ctx::default();
+            fallback_quota
+                .handle_request(PluginStep::Request, &mut s_abort, &mut ctx)
+                .await
+                .unwrap();
+            let mut resp = ResponseHeader::build(200, None).unwrap();
+            resp.insert_header("content-type", "text/event-stream")
+                .unwrap();
+            fallback_quota
+                .handle_response(&mut s_abort, &mut ctx, &mut resp)
+                .await
+                .unwrap();
+            let mut chunk = Some(Bytes::from_static(
+                b"event: delta\ndata: 12345\n\ndata:   \n\ndata: abcd\n\ndata: [DONE]\n\n",
+            ));
+            fallback_quota
+                .handle_response_body(&mut s_abort, &mut ctx, &mut chunk, false)
+                .unwrap();
+            // `llm_usage` stays None because no explicit `usage` block arrived.
+            assert_eq!(None, ctx.features.as_ref().and_then(|f| f.llm_usage));
+        }
+        // `12345` (5) + `abcd` (4) = 9 bytes -> 9.div_ceil(4) = 3 tokens * weight 2.0 = 6.
+        assert_eq!(6.0, fallback_quota.rate.current_rate("fb-abort").0);
+
+        // Explicit `usage` takes precedence over fallback estimation even on SSE.
+        let (_, _, explicit_usage) = run_sse_exchange(
+            &fallback_quota,
+            "x-tenant: fb-explicit",
+            &[
+                b"data: {\"delta\":\"abcdef\"}\n\n",
+                b"data: {\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":2,\"total_tokens\":6}}\n\n",
+                b"data: [DONE]\n\n",
+            ],
+        )
+        .await;
+        assert_eq!(Some(4), explicit_usage.unwrap().prompt_tokens);
+        // `4 * 1.0 + 2 * 2.0 = 8`.
+        assert_eq!(8.0, fallback_quota.rate.current_rate("fb-explicit").0);
+    }
+
+    #[tokio::test]
+    async fn test_ensure_stream_usage_injection_and_safety_guards() {
+        let make_post = async |headers: &str, body: &[u8]| {
+            let mut raw = format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: api.example\r\n{headers}\r\n"
+            )
+            .into_bytes();
+            raw.extend_from_slice(body);
+            let mock_io = Builder::new().read(&raw).build();
+            let mut session = Session::new_h1(Box::new(mock_io));
+            session.read_request().await.unwrap();
+            session
+        };
+
+        // 1. Default (`ensure_stream_usage` unset): never buffers or overrides.
+        let default_plugin = TokenQuota::new(&parse_conf(
+            r#"category = "token_quota"
+max = 100"#,
+        ))
+        .unwrap();
+        let body_stream = br#"{"model":"gpt-4o","stream":true}"#;
+        let mut s_def = make_post(
+            &format!(
+                "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                body_stream.len()
+            ),
+            body_stream,
+        )
+        .await;
+        let mut ctx_def = Ctx::default();
+        default_plugin
+            .handle_request(PluginStep::Request, &mut s_def, &mut ctx_def)
+            .await
+            .unwrap();
+        assert_eq!(None, ctx_def.request_body_override());
+        assert_eq!(false, s_def.as_mut().is_body_done());
+
+        // 2. Opt-in `ensure_stream_usage = true`: injects `stream_options.include_usage`
+        //    and merges existing `stream_options` keys cleanly.
+        let plugin = TokenQuota::new(&parse_conf(
+            r#"category = "token_quota"
+max = 100
+ensure_stream_usage = true"#,
+        ))
+        .unwrap();
+
+        let body_merge = br#"{"model":"gpt-4o","stream":true,"stream_options":{"foo":"bar"}}"#;
+        let mut s_merge = make_post(
+            &format!(
+                "Content-Type: application/vnd.api+json; charset=utf-8\r\nContent-Length: {}\r\n",
+                body_merge.len()
+            ),
+            body_merge,
+        )
+        .await;
+        let mut ctx_merge = Ctx::default();
+        plugin
+            .handle_request(PluginStep::Request, &mut s_merge, &mut ctx_merge)
+            .await
+            .unwrap();
+        let overridden = ctx_merge.request_body_override().unwrap();
+        let parsed: serde_json::Value =
+            serde_json::from_slice(overridden).unwrap();
+        assert_eq!(true, parsed["stream"]);
+        assert_eq!("bar", parsed["stream_options"]["foo"]);
+        assert_eq!(true, parsed["stream_options"]["include_usage"]);
+
+        // 3. Already `include_usage: true` or `stream: false` -> no override set,
+        //    while buffered body stays intact in retry buffer.
+        let body_already =
+            br#"{"stream":true,"stream_options":{"include_usage":true}}"#;
+        let mut s_already = make_post(
+            &format!(
+                "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                body_already.len()
+            ),
+            body_already,
+        )
+        .await;
+        let mut ctx_already = Ctx::default();
+        plugin
+            .handle_request(
+                PluginStep::Request,
+                &mut s_already,
+                &mut ctx_already,
+            )
+            .await
+            .unwrap();
+        assert_eq!(None, ctx_already.request_body_override());
+        assert_eq!(
+            Some(Bytes::from_static(body_already)),
+            s_already.as_ref().get_retry_buffer()
+        );
+
+        let body_non_stream = br#"{"model":"gpt-4o","stream":false}"#;
+        let mut s_non_stream = make_post(
+            &format!(
+                "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                body_non_stream.len()
+            ),
+            body_non_stream,
+        )
+        .await;
+        let mut ctx_non_stream = Ctx::default();
+        plugin
+            .handle_request(
+                PluginStep::Request,
+                &mut s_non_stream,
+                &mut ctx_non_stream,
+            )
+            .await
+            .unwrap();
+        assert_eq!(None, ctx_non_stream.request_body_override());
+
+        // 4. Chunked request or > 64 KiB leaves streaming unbuffered.
+        let mut s_chunked = make_post(
+            "Content-Type: application/json\r\nTransfer-Encoding: chunked\r\n",
+            b"1f\r\n{\"model\":\"m\",\"stream\":true}\r\n0\r\n\r\n",
+        )
+        .await;
+        let mut ctx_chunked = Ctx::default();
+        plugin
+            .handle_request(
+                PluginStep::Request,
+                &mut s_chunked,
+                &mut ctx_chunked,
+            )
+            .await
+            .unwrap();
+        assert_eq!(None, ctx_chunked.request_body_override());
+        assert_eq!(false, s_chunked.as_mut().is_body_done());
+
+        let mut s_big = make_post(
+            "Content-Type: application/json\r\nContent-Length: 70000\r\n",
+            b"{}",
+        )
+        .await;
+        let mut ctx_big = Ctx::default();
+        plugin
+            .handle_request(PluginStep::Request, &mut s_big, &mut ctx_big)
+            .await
+            .unwrap();
+        assert_eq!(None, ctx_big.request_body_override());
+        assert_eq!(false, s_big.as_mut().is_body_done());
     }
 }

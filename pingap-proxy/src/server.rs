@@ -3458,6 +3458,13 @@ impl ProxyHttp for Server {
                 )?;
             }
         }
+        if let Some(len) = ctx.request_body_override().map(bytes::Bytes::len) {
+            let _ = upstream_response.insert_header(
+                http::header::CONTENT_LENGTH,
+                itoa::Buffer::new().format(len),
+            );
+            upstream_response.remove_header(&http::header::TRANSFER_ENCODING);
+        }
         ctx.upstream.header_wait_started_at = ctx
             .upstream
             .upstream_instance
@@ -3519,6 +3526,13 @@ impl ProxyHttp for Server {
             let end_of_stream = end_of_stream || body.is_none();
             for handler in handlers.iter_mut() {
                 handler.handle(body.as_ref(), end_of_stream)?;
+            }
+        }
+        if let Some(override_body) = ctx.request_body_override().cloned() {
+            if end_of_stream || body.is_none() {
+                *body = Some(override_body);
+            } else {
+                *body = Some(Bytes::new());
             }
         }
         Ok(())
@@ -14074,7 +14088,10 @@ ja4 = false
         let _ = tokio::time::timeout(Duration::from_secs(2), srv_task).await;
     }
 
-    fn new_multi_server_from(toml_data: &str) -> Server {
+    fn new_multi_server_with_plugin(
+        toml_data: &str,
+        plugin_provider: Option<Arc<dyn PluginProvider>>,
+    ) -> Server {
         let pingap_conf = PingapConfig::new(toml_data.as_ref(), false).unwrap();
         let locations: AHashMap<String, Arc<Location>> = pingap_conf
             .locations
@@ -14159,11 +14176,16 @@ ja4 = false
                 )),
                 location_provider: Arc::new(MapLocationLoader(locations)),
                 upstream_provider: Arc::new(MapUpstreamLoader(upstreams)),
-                plugin_provider: Arc::new(TmpPluginLoader),
+                plugin_provider: plugin_provider
+                    .unwrap_or_else(|| Arc::new(TmpPluginLoader)),
                 certificate_provider: Arc::new(EmptyCertLoader),
             },
         )
         .unwrap()
+    }
+
+    fn new_multi_server_from(toml_data: &str) -> Server {
+        new_multi_server_with_plugin(toml_data, None)
     }
 
     #[tokio::test]
@@ -14684,6 +14706,270 @@ locations = ["lo_opt_in", "lo_default"]
         .await;
         assert!(r6.starts_with("HTTP/1.1 503 Service Unavailable"), "{r6}");
         assert_eq!(b_before_def, backup_reqs.lock().len());
+
+        proxy_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_request_body_override_headers_limit_chunks_and_live_retry() {
+        use pingora::apps::ServerApp;
+        use pingora::protocols::GetSocketDigest;
+        use pingora::protocols::l4::stream::Stream as L4Stream;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. Unit test: `upstream_request_filter` sets Content-Length & strips Transfer-Encoding;
+        //    `request_body_filter` checks client_body_size_limit on original chunk len,
+        //    emits empty intermediate chunks, and emits the override at end_of_stream.
+        let toml = TEST_TOML.replace(
+            "weight = 1024",
+            "weight = 1024\nclient_max_body_size = \"30\"",
+        );
+        let server = new_server_from(&toml, None);
+        let location = server.location_provider.get("lo").unwrap();
+
+        let mock_io = Builder::new()
+            .read(b"POST /v1/chat HTTP/1.1\r\nHost: api.example\r\nContent-Length: 20\r\n\r\n")
+            .build();
+        let mut session = Session::new_h1(Box::new(mock_io));
+        session.read_request().await.unwrap();
+
+        let mut ctx = Ctx::default();
+        ctx.upstream.location_instance = Some(location);
+        let rewritten = Bytes::from_static(
+            br#"{"stream":true,"stream_options":{"include_usage":true}}"#,
+        );
+        ctx.set_request_body_override(rewritten.clone());
+
+        let mut up_req =
+            RequestHeader::build("POST", b"/v1/chat", None).unwrap();
+        up_req.insert_header("content-length", "20").unwrap();
+        up_req
+            .insert_header("transfer-encoding", "chunked")
+            .unwrap();
+        server
+            .upstream_request_filter(&mut session, &mut up_req, &mut ctx)
+            .await
+            .unwrap();
+        assert_eq!(
+            Some(rewritten.len().to_string()),
+            up_req
+                .headers
+                .get(http::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+        );
+        assert_eq!(
+            false,
+            up_req.headers.contains_key(http::header::TRANSFER_ENCODING)
+        );
+
+        let mut chunk1 = Some(Bytes::from_static(b"0123456789"));
+        server
+            .request_body_filter(&mut session, &mut chunk1, false, &mut ctx)
+            .await
+            .unwrap();
+        assert_eq!(Some(Bytes::new()), chunk1);
+        assert_eq!(10, ctx.state.payload_size);
+
+        let mut chunk2 = Some(Bytes::from_static(b"0123456789"));
+        server
+            .request_body_filter(&mut session, &mut chunk2, true, &mut ctx)
+            .await
+            .unwrap();
+        assert_eq!(Some(rewritten.clone()), chunk2);
+        assert_eq!(20, ctx.state.payload_size);
+
+        // Exceeding `client_max_body_size` (30) against original chunk sizes returns 413.
+        let mut chunk_overflow = Some(Bytes::from_static(b"01234567890"));
+        let err = server
+            .request_body_filter(
+                &mut session,
+                &mut chunk_overflow,
+                true,
+                &mut ctx,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            true,
+            matches!(err.etype(), pingora::ErrorType::HTTPStatus(413)),
+            "{err}"
+        );
+
+        // 2. Live HTTP end-to-end with a Request plugin calling `read_buffered_request_body`
+        //    + `set_request_body_override`, retrying across two upstream backends!
+        struct RewriteBodyPlugin;
+        #[async_trait]
+        impl Plugin for RewriteBodyPlugin {
+            fn step(&self) -> PluginStep {
+                PluginStep::Request
+            }
+            async fn handle_request(
+                &self,
+                step: PluginStep,
+                session: &mut Session,
+                ctx: &mut Ctx,
+            ) -> pingora::Result<pingap_core::RequestPluginResult> {
+                if step != PluginStep::Request {
+                    return Ok(pingap_core::RequestPluginResult::Skipped);
+                }
+                if let Some(orig) = pingap_core::read_buffered_request_body(
+                    session,
+                    pingap_core::MAX_BUFFERED_REQUEST_BODY,
+                )
+                .await?
+                {
+                    let mut out = orig.to_vec();
+                    out.extend_from_slice(b"{\"extra\":true}");
+                    ctx.set_request_body_override(Bytes::from(out));
+                }
+                Ok(pingap_core::RequestPluginResult::Continue)
+            }
+        }
+
+        let captured = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let spawn_upstream = |fail: bool| {
+            let cap = captured.clone();
+            async move {
+                let listener =
+                    tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                tokio::spawn(async move {
+                    while let Ok((mut s, _)) = listener.accept().await {
+                        let cap = cap.clone();
+                        tokio::spawn(async move {
+                            let mut buf = Vec::new();
+                            let mut tmp = [0u8; 4096];
+                            let mut end = None;
+                            let mut cl = 0usize;
+                            loop {
+                                let n = s.read(&mut tmp).await.unwrap();
+                                if n == 0 {
+                                    break;
+                                }
+                                buf.extend_from_slice(&tmp[..n]);
+                                if end.is_none()
+                                    && let Some(pos) = buf
+                                        .windows(4)
+                                        .position(|w| w == b"\r\n\r\n")
+                                {
+                                    end = Some(pos + 4);
+                                    cl = String::from_utf8_lossy(&buf[..pos])
+                                        .lines()
+                                        .find_map(|l| {
+                                            let (k, v) = l.split_once(':')?;
+                                            k.eq_ignore_ascii_case(
+                                                "content-length",
+                                            )
+                                            .then(|| v.trim().parse().ok())
+                                            .flatten()
+                                        })
+                                        .unwrap_or(0);
+                                }
+                                if let Some(e) = end
+                                    && buf.len() >= e + cl
+                                {
+                                    break;
+                                }
+                            }
+                            cap.lock().push(
+                                String::from_utf8_lossy(&buf).into_owned(),
+                            );
+                            let resp = if fail {
+                                "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail"
+                            } else {
+                                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                            };
+                            let _ = s.write_all(resp.as_bytes()).await;
+                        });
+                    }
+                });
+                addr.to_string()
+            }
+        };
+
+        let primary_addr = spawn_upstream(true).await;
+        let backup_addr = spawn_upstream(false).await;
+        let toml_live = format!(
+            r#"
+[upstreams.primary]
+addrs = ["{primary_addr}"]
+
+[upstreams.backup]
+addrs = ["{backup_addr}"]
+
+[locations.lo]
+upstream = "primary"
+fallback_upstream = "backup"
+path = "/"
+max_retries = 0
+retry_status_codes = "503"
+retry_non_idempotent = true
+fallback_on_status = true
+plugins = ["rewrite"]
+
+[servers.proxy]
+addr = "127.0.0.1:0"
+locations = ["lo"]
+"#
+        );
+
+        struct SinglePlugin(Arc<dyn Plugin>);
+        impl PluginProvider for SinglePlugin {
+            fn get(&self, name: &str) -> Option<Arc<dyn Plugin>> {
+                (name == "rewrite").then(|| self.0.clone())
+            }
+        }
+        let server_live = new_multi_server_with_plugin(
+            &toml_live,
+            Some(Arc::new(SinglePlugin(Arc::new(RewriteBodyPlugin)))),
+        );
+        let conf = Arc::new(configuration::ServerConf::default());
+        let mut http_logic = http_proxy(&conf, server_live);
+        http_logic.server_options = Some(HttpServerOptions::default());
+        let app = Arc::new(http_logic);
+        let listener =
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let proxy_task = tokio::spawn(async move {
+            while let Ok((accepted, _)) = listener.accept().await {
+                let app = app.clone();
+                let rx = rx.clone();
+                tokio::spawn(async move {
+                    let mut stream = L4Stream::from(accepted);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::io::AsRawFd;
+                        let fd = stream.as_raw_fd();
+                        stream.set_socket_digest(
+                            pingora::protocols::SocketDigest::from_raw_fd(fd),
+                        );
+                    }
+                    let _ = app.process_new(Box::new(stream), &rx).await;
+                });
+            }
+        });
+
+        let mut client =
+            tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+        let raw_req = "POST /v1/chat HTTP/1.1\r\nHost: edge.test\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbody";
+        client.write_all(raw_req.as_bytes()).await.unwrap();
+        let mut out = Vec::new();
+        client.read_to_end(&mut out).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&out);
+        assert!(resp_str.starts_with("HTTP/1.1 200 OK"), "{resp_str}");
+        assert!(resp_str.ends_with("ok"), "{resp_str}");
+
+        let seen = captured.lock();
+        assert_eq!(2, seen.len());
+        for req in seen.iter() {
+            assert!(
+                req.to_ascii_lowercase().contains("content-length: 18"),
+                "{req}"
+            );
+            assert!(req.ends_with("body{\"extra\":true}"), "{req}");
+        }
 
         proxy_task.abort();
     }

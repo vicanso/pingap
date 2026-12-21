@@ -15,6 +15,10 @@ export interface UpstreamTraffic {
   latency_count: number[];
   latency_avg: number[];
   latency_max: number[];
+  /** Prompt/input LLM tokens routed to this upstream per bucket. */
+  llm_prompt_tokens?: number[];
+  /** Completion/output LLM tokens routed to this upstream per bucket. */
+  llm_completion_tokens?: number[];
 }
 
 /** What `/api/traffic` answers: one value per bucket, the oldest first. */
@@ -31,6 +35,10 @@ export interface TrafficSnapshot {
   latency_avg: number[];
   latency_p95: number[];
   latency_max: number[];
+  /** Prompt/input LLM tokens across all upstreams per bucket. */
+  llm_prompt_tokens?: number[];
+  /** Completion/output LLM tokens across all upstreams per bucket. */
+  llm_completion_tokens?: number[];
   upstreams: Record<string, UpstreamTraffic>;
   streams?: Record<string, StreamTrafficSummary>;
   cache_memory_evictions?: number;

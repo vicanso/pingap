@@ -25,6 +25,10 @@ Before forwarding a request, `token_quota` checks the key's accumulated token co
 | `message` | string | — | Custom response body when exceeded, replacing `Plugin token_quota, exceed limit <value>/<max>`. |
 | `missing_key` | string | `pass` | `pass` lets requests without the key through uncounted; `reject` responds with `400 Bad Request`. |
 | `dry_run` | bool | `false` | Allow requests over budget through, log a warning / `dry_run` event, and skip post-debit accounting. |
+| `ensure_stream_usage` | bool | `false` | Opt-in: for non-chunked `POST` JSON requests (`<= 64 KiB`) with `"stream": true`, injects `stream_options.include_usage = true` (merging any existing `stream_options` keys) so streaming SSE responses report token usage. |
+| `fallback_chars_per_token` | int | `0` | When `> 0`, counts streamed SSE `data:` payload bytes (excluding empty lines and `[DONE]`) and estimates completion tokens as `bytes.div_ceil(fallback_chars_per_token)` when an SSE stream completes or aborts (`499`) without an explicit `usage` block. `0` disables fallback estimation. |
+| `prompt_weight` | float | `1.0` | Non-negative finite multiplier applied to prompt tokens during quota debiting (rounded via `round()`). Raw `LlmTokenUsage` telemetry counts stay unscaled in access logs, Prometheus (`pingap_llm_tokens_total`), 15-minute traffic snapshots, and OTel. |
+| `completion_weight` | float | `1.0` | Non-negative finite multiplier applied to completion (or fallback-estimated) tokens during quota debiting (rounded via `round()`), preserving raw telemetry counts. |
 
 ## Cross-dialect usage extraction
 
@@ -36,7 +40,9 @@ Before forwarding a request, `token_quota` checks the key's accumulated token co
   - **Anthropic Messages**: merges `input_tokens` from `message_start` (`message.usage`) with `output_tokens` from `message_delta` (`usage`) across SSE events.
   - **Google Gemini**: `usageMetadata.promptTokenCount`, `candidatesTokenCount`, `totalTokenCount`.
 - **Bounded memory on huge JSON**: Non-streaming JSON responses up to `256 KiB` are parsed directly; larger JSON bodies scan only a rolling `16 KiB` tail window for the trailing `usage` / `usageMetadata` object.
-- **Mid-stream disconnect safety**: If a client closes the stream after receiving usage metadata, the debited count is still committed once when the request context drops.
+- **Mid-stream disconnect safety & fallback estimation**: If a client closes the stream after receiving usage metadata, the debited count is still committed once when the request context drops. When `fallback_chars_per_token > 0` and an SSE stream finishes or aborts (`499`) without an explicit `usage` payload, completion tokens are estimated from accumulated SSE `data:` payload bytes (`bytes.div_ceil(fallback_chars_per_token)`).
+- **Safe `stream_options` injection (`ensure_stream_usage = true`)**: Safely inspects only `POST` `application/json` (or `+json`) requests with `Content-Length <= 64 KiB` and no `Transfer-Encoding` (never breaking streaming for large or chunked uploads), merges `stream_options.include_usage = true` when `"stream": true`, and updates `Content-Length` across retries and failovers.
+- **Weighted token accounting**: Setting `prompt_weight` / `completion_weight` scales quota debits (`round(prompt * prompt_weight + completion * completion_weight)`) to reflect provider pricing tiers while keeping raw prompt/completion token telemetry intact across access logs, Prometheus (`pingap_llm_tokens_total`), 15-minute traffic ring buckets, and OpenTelemetry.
 
 ## Telemetry-only vs cluster quota sync
 

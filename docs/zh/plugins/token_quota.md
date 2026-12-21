@@ -25,6 +25,10 @@
 | `message` | string | — | 自定义超限响应正文，替代 `Plugin token_quota, exceed limit <value>/<max>`。 |
 | `missing_key` | string | `pass` | 缺少键时的行为：`pass` 放行且不计数；`reject` 返回 `400 Bad Request`。 |
 | `dry_run` | bool | `false` | 超限时仅记录警告与 `dry_run` 诊断事件并放行请求，同时不执行配额扣减。 |
+| `ensure_stream_usage` | bool | `false` | 可选开关：对于非 chunked 且 `Content-Length <= 64 KiB`、包含 `"stream": true` 的 `POST` JSON 请求，自动合并注入 `stream_options.include_usage = true`（保留原有 `stream_options` 字段），使流式响应返回用量统计。 |
+| `fallback_chars_per_token` | int | `0` | 大于 `0` 时开启：累计 SSE 流中 `data:` 行载荷字节数（忽略空行与 `[DONE]`），若流结束或客户端中断（`499`）时仍未收到显式 `usage` 块，则按 `bytes.div_ceil(fallback_chars_per_token)` 估算补全 Token 扣费；设为 `0` 关闭。 |
+| `prompt_weight` | float | `1.0` | 扣减配额时应用于输入 Token 的非负有限倍率（四舍五入取整）。访问日志、Prometheus（`pingap_llm_tokens_total`）、15 分钟流量环形统计与 OTel 仍保留未缩放的原始用量计数。 |
+| `completion_weight` | float | `1.0` | 扣减配额时应用于输出 Token（含回退估算 Token）的非负有限倍率（四舍五入取整），同时保留原始遥测计数。 |
 
 ## 多模型协议零缓冲提取
 
@@ -36,7 +40,9 @@
   - **Anthropic Messages**：跨 SSE 事件合并 `message_start`（`message.usage.input_tokens`）与 `message_delta`（`usage.output_tokens`）。
   - **Google Gemini**：`usageMetadata.promptTokenCount`、`candidatesTokenCount`、`totalTokenCount`。
 - **超大 JSON 常数内存**：`<= 256 KiB` 直接反序列化；超过 `256 KiB` 时仅保留末尾 `16 KiB` 滚动尾部扫描 `usage` / `usageMetadata` 对象。
-- **客户端中途断连保底扣费**：即使客户端在收到 `usage` 事件后提前断开、未触发完整 `end_of_stream`，上下文释放时也会兜底扣减一次已观测到的 Token 消耗。
+- **客户端中途断连保底扣费与估算回退**：即使客户端在收到 `usage` 事件后提前断开、未触发完整 `end_of_stream`，上下文释放时也会兜底扣减一次已观测到的 Token 消耗；配置 `fallback_chars_per_token > 0` 后，若 SSE 流结束或以 `499` 中断且未返回 `usage` 块，也会按累计 SSE `data:` 字节数 `bytes.div_ceil(fallback_chars_per_token)` 保底计费。
+- **安全注入 `stream_options`（`ensure_stream_usage = true`）**：仅对带明确 `Content-Length <= 64 KiB` 且非 `Transfer-Encoding` 的 `POST` JSON（`application/json` / `+json`）请求执行预读与重写，不影响大文件或分块流式上传，并在 `"stream": true` 时合并写入 `stream_options.include_usage = true`、在各次上游尝试与重试中自动更新 `Content-Length`。
+- **加权配额计费**：`prompt_weight` 与 `completion_weight` 仅对限额扣减生效（`round(prompt * prompt_weight + completion * completion_weight)`），访问日志、Prometheus `pingap_llm_tokens_total`、15 分钟流量快照与 OTel 属性均保留原始输入/输出 Token 数。
 
 ## 纯观测模式与集群增量同步
 

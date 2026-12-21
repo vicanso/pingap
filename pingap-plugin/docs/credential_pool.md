@@ -29,6 +29,7 @@ Weighted upstream API key pool with automatic cooldown and per-attempt retry.
 - **Non-idempotent `POST` retry**: Standard upstream status retries (`location.retry_status_codes`) only retry idempotent methods (`GET`, `HEAD`, etc.). When `credential_pool` triggers a credential switch and Pingora's `64 KiB` retry body buffer has not overflowed, Pingap replays `POST` LLM requests (such as `/v1/chat/completions`) cleanly with the next healthy credential and skips penalizing the backend IP/host.
 - **Retry budget**: Shares `location.max_retries` (defaults to `1` retry when unset) and `location.max_retry_window`.
 - **Fallback if every key is cooling down**: Picks the candidate whose cooldown expires soonest so traffic keeps flowing instead of failing closed unnecessarily.
+- **Health metrics & exhaustion alerts**: Each active pool registers with the metrics snapshot registry so Prometheus scrapes export `pingap_credential_pool_keys{pool="<name>", state="healthy|cooled"}` (automatically pruning removed pools). Whenever a cooldown transition drops a pool's healthy keys to `0`, Pingap emits a `warn!` log and records a throttled `5xx` recent event (`RecentEventKind::Status5xx`, at most once per cooldown window).
 
 ## Examples
 

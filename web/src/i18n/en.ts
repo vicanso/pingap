@@ -2003,6 +2003,21 @@ export default {
       "Cluster sync flush interval, default: 1s",
     tokenQuotaSyncIntervalTips:
       "Minimum 100ms. Controls how often local token deltas are batched to etcd when cluster_sync is enabled.",
+    tokenQuotaEnsureStreamUsage: "Ensure Stream Usage",
+    tokenQuotaEnsureStreamUsageTips:
+      'Injects stream_options.include_usage = true into buffered <= 64 KiB POST JSON requests with "stream": true so SSE responses report token usage.',
+    tokenQuotaFallbackCharsPerToken: "Fallback Chars/Token",
+    tokenQuotaFallbackCharsPerTokenPlaceholder: "0 = disabled (e.g. 4)",
+    tokenQuotaFallbackCharsPerTokenTips:
+      "When > 0, estimates completion tokens from streamed SSE data bytes if an SSE stream ends or aborts without a usage block.",
+    tokenQuotaPromptWeight: "Prompt Weight",
+    tokenQuotaPromptWeightPlaceholder: "Default: 1.0",
+    tokenQuotaPromptWeightTips:
+      "Non-negative multiplier applied to prompt tokens for quota debiting while preserving raw telemetry counts.",
+    tokenQuotaCompletionWeight: "Completion Weight",
+    tokenQuotaCompletionWeightPlaceholder: "Default: 1.0",
+    tokenQuotaCompletionWeightTips:
+      "Non-negative multiplier applied to completion tokens for quota debiting while preserving raw telemetry counts.",
     credentialPoolMode: "Rotation Mode",
     credentialPoolModeTips:
       "Weighted selection order across healthy credentials (round_robin by default, or random).",

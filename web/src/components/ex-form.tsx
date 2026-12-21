@@ -113,6 +113,7 @@ export interface ExFormItem {
   width?: number;
   options?: ExFormOption[];
   span: number;
+  step?: string | number;
   rows?: number;
   cols?: number[];
   separator?: string;
@@ -891,6 +892,7 @@ export function ExForm({
                         placeholder={item.placeholder}
                         readOnly={item.readOnly}
                         type="number"
+                        step={item.step}
                         value={field.value as string}
                         onChange={(e) => {
                           field.onChange(e);

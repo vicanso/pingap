@@ -20,7 +20,8 @@ use async_trait::async_trait;
 use http::{HeaderName, HeaderValue, StatusCode};
 use pingap_config::{PluginCategory, PluginConf};
 use pingap_core::{
-    Ctx, Plugin, PluginStep, RequestPluginResult, UpstreamAttemptAction,
+    CredentialPoolHealthSnapshot, CredentialPoolMetricsSource, Ctx, Plugin,
+    PluginStep, RequestPluginResult, UpstreamAttemptAction,
     UpstreamAttemptHook, now_ms,
 };
 use pingora::http::RequestHeader;
@@ -28,10 +29,10 @@ use pingora::proxy::Session;
 use rand::{RngExt, rng};
 use smallvec::SmallVec;
 use std::borrow::Cow;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
-use tracing::debug;
+use tracing::{debug, warn};
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 
@@ -59,6 +60,7 @@ struct CredentialEntry {
 }
 
 struct PoolState {
+    id: String,
     entries: Vec<CredentialEntry>,
     mode: RotationMode,
     target: CredentialTarget,
@@ -66,6 +68,13 @@ struct PoolState {
     cooldown_ms: u64,
     cooldown_statuses: Vec<u16>,
     rr_cursor: AtomicUsize,
+    last_exhausted_alert_ms: AtomicU64,
+}
+
+impl CredentialPoolMetricsSource for PoolState {
+    fn snapshot(&self, now: u64) -> CredentialPoolHealthSnapshot {
+        self.health_counts(now)
+    }
 }
 
 /// Weighted upstream API credential rotation plugin with temporary status-driven
@@ -296,19 +305,32 @@ impl TryFrom<&PluginConf> for CredentialPool {
         let cooldown_statuses = parse_cooldown_statuses(value)?;
         let raw_creds = get_str_slice_conf(value, "credentials");
         let entries = build_entries(raw_creds, &target, &prefix)?;
+        let pool_id = crate::plugin::current_plugin_name()
+            .unwrap_or_else(|| format!("{category}:{hash_value}"));
+        let pool = Arc::new(PoolState {
+            id: pool_id,
+            entries,
+            mode,
+            target,
+            upstreams,
+            cooldown_ms,
+            cooldown_statuses,
+            rr_cursor: AtomicUsize::new(0),
+            last_exhausted_alert_ms: AtomicU64::new(0),
+        });
+        if !pingap_cache::is_dry_run()
+            && crate::wrong_types_error(&category).is_none()
+        {
+            pingap_core::register_credential_pool_metrics(
+                pool.id.clone(),
+                Arc::downgrade(&pool) as Weak<dyn CredentialPoolMetricsSource>,
+            );
+        }
 
         Ok(Self {
             plugin_step,
             hash_value,
-            pool: Arc::new(PoolState {
-                entries,
-                mode,
-                target,
-                upstreams,
-                cooldown_ms,
-                cooldown_statuses,
-                rr_cursor: AtomicUsize::new(0),
-            }),
+            pool,
         })
     }
 }
@@ -350,6 +372,69 @@ impl PoolState {
 
     fn is_healthy(&self, idx: usize, now: u64) -> bool {
         self.entries[idx].cooled_until_ms.load(Ordering::Relaxed) <= now
+    }
+
+    fn health_counts(&self, now: u64) -> CredentialPoolHealthSnapshot {
+        let mut healthy = 0u64;
+        let mut cooled = 0u64;
+        for entry in &self.entries {
+            if entry.cooled_until_ms.load(Ordering::Relaxed) <= now {
+                healthy += 1;
+            } else {
+                cooled += 1;
+            }
+        }
+        CredentialPoolHealthSnapshot { healthy, cooled }
+    }
+
+    fn maybe_record_exhaustion_alert(
+        &self,
+        upstream_name: &str,
+        status: StatusCode,
+        now: u64,
+    ) {
+        let counts = self.health_counts(now);
+        if counts.healthy > 0 {
+            return;
+        }
+        let last = self.last_exhausted_alert_ms.load(Ordering::Relaxed);
+        if last != 0 && now.saturating_sub(last) < self.cooldown_ms {
+            return;
+        }
+        if self
+            .last_exhausted_alert_ms
+            .compare_exchange(
+                last,
+                now.max(1),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return;
+        }
+        warn!(
+            pool = %self.id,
+            upstream = upstream_name,
+            status = status.as_u16(),
+            cooled = counts.cooled,
+            cooldown_ms = self.cooldown_ms,
+            "credential pool exhausted: all credentials are in cooldown"
+        );
+        pingap_core::record_recent_event(pingap_core::RecentEvent {
+            kind: pingap_core::RecentEventKind::Status5xx,
+            status: Some(status.as_u16()),
+            category: Some(PluginCategory::CredentialPool.to_string()),
+            message: format!(
+                "credential pool '{}' exhausted for upstream '{}': {} key(s) in cooldown for {}ms (status {})",
+                self.id,
+                upstream_name,
+                counts.cooled,
+                self.cooldown_ms,
+                status.as_u16(),
+            ),
+            ..Default::default()
+        });
     }
 
     fn is_cooldown_status(&self, status: u16) -> bool {
@@ -498,10 +583,17 @@ impl UpstreamAttemptHook for CredentialAttemptHook {
         if let Some(idx) = self.current
             && self.pool.cooldown_ms > 0
         {
-            self.pool.entries[idx].cooled_until_ms.store(
+            let prev = self.pool.entries[idx].cooled_until_ms.swap(
                 now.saturating_add(self.pool.cooldown_ms),
                 Ordering::Relaxed,
             );
+            if prev <= now {
+                self.pool.maybe_record_exhaustion_alert(
+                    upstream_name,
+                    status,
+                    now,
+                );
+            }
         }
         if self.pool.has_healthy_unattempted(&self.attempted, now) {
             UpstreamAttemptAction::RetryWithFreshCredential
@@ -1440,6 +1532,163 @@ credentials = ["key-b"]"#,
         assert_eq!(
             "key-b",
             req_fb.headers.get("x-api-key").unwrap().to_str().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_pool_health_snapshots_and_throttled_exhaustion_event() {
+        let pool_name = format!("exhaustion_pool_test_{}", std::process::id());
+        let conf = parse_conf(
+            r#"category = "credential_pool"
+cooldown = "30s"
+credentials = ["sk-ex-1", "sk-ex-2"]"#,
+        );
+        let plugin = crate::get_plugin_factory()
+            .create_named(&pool_name, &conf)
+            .unwrap();
+
+        let snap_initial = pingap_core::credential_pool_health_snapshots()
+            .into_iter()
+            .find(|(id, _)| id == &pool_name)
+            .map(|(_, s)| s);
+        assert_eq!(
+            Some(CredentialPoolHealthSnapshot {
+                healthy: 2,
+                cooled: 0,
+            }),
+            snap_initial
+        );
+
+        let before_events = pingap_core::recent_events(
+            Some(pingap_core::RecentEventKind::Status5xx),
+            pingap_core::MAX_RECENT_EVENTS,
+        )
+        .into_iter()
+        .filter(|ev| ev.message.contains(&pool_name))
+        .count();
+
+        // Request 1: key 1 hits 429 -> healthy = 1 -> NO exhaustion event;
+        // retry uses key 2 and hits 429 -> healthy drops to 0 -> ONE event.
+        let s1 = Builder::new()
+            .read(b"POST /v1/chat HTTP/1.1\r\nHost: a\r\n\r\n")
+            .build();
+        let mut sess1 = Session::new_h1(Box::new(s1));
+        sess1.read_request().await.unwrap();
+        let mut ctx1 = Ctx::default();
+        plugin
+            .handle_request(PluginStep::Request, &mut sess1, &mut ctx1)
+            .await
+            .unwrap();
+        let hook1 = &mut ctx1
+            .features
+            .as_mut()
+            .unwrap()
+            .upstream_attempt_hooks
+            .as_mut()
+            .unwrap()[0];
+
+        let mut req1 = RequestHeader::build("POST", b"/v1/chat", None).unwrap();
+        hook1.prepare_upstream_request("openai", &mut req1).unwrap();
+        assert_eq!(
+            UpstreamAttemptAction::RetryWithFreshCredential,
+            hook1.on_upstream_status("openai", StatusCode::TOO_MANY_REQUESTS)
+        );
+        let mid_snap = pingap_core::credential_pool_health_snapshots()
+            .into_iter()
+            .find(|(id, _)| id == &pool_name)
+            .map(|(_, s)| s);
+        assert_eq!(
+            Some(CredentialPoolHealthSnapshot {
+                healthy: 1,
+                cooled: 1,
+            }),
+            mid_snap
+        );
+
+        let mut req2 = RequestHeader::build("POST", b"/v1/chat", None).unwrap();
+        hook1.prepare_upstream_request("openai", &mut req2).unwrap();
+        assert_eq!(
+            UpstreamAttemptAction::None,
+            hook1.on_upstream_status("openai", StatusCode::TOO_MANY_REQUESTS)
+        );
+
+        let exhausted_snap = pingap_core::credential_pool_health_snapshots()
+            .into_iter()
+            .find(|(id, _)| id == &pool_name)
+            .map(|(_, s)| s);
+        assert_eq!(
+            Some(CredentialPoolHealthSnapshot {
+                healthy: 0,
+                cooled: 2,
+            }),
+            exhausted_snap
+        );
+
+        let after_first = pingap_core::recent_events(
+            Some(pingap_core::RecentEventKind::Status5xx),
+            pingap_core::MAX_RECENT_EVENTS,
+        )
+        .into_iter()
+        .filter(|ev| {
+            ev.category.as_deref() == Some("credential_pool")
+                && ev.message.contains(&pool_name)
+        })
+        .count();
+        assert_eq!(before_events + 1, after_first);
+
+        // Request 2 hitting 429 inside the same cooldown window is throttled.
+        let s2 = Builder::new()
+            .read(b"POST /v1/chat HTTP/1.1\r\nHost: a\r\n\r\n")
+            .build();
+        let mut sess2 = Session::new_h1(Box::new(s2));
+        sess2.read_request().await.unwrap();
+        let mut ctx2 = Ctx::default();
+        plugin
+            .handle_request(PluginStep::Request, &mut sess2, &mut ctx2)
+            .await
+            .unwrap();
+        let hook2 = &mut ctx2
+            .features
+            .as_mut()
+            .unwrap()
+            .upstream_attempt_hooks
+            .as_mut()
+            .unwrap()[0];
+        let mut req3 = RequestHeader::build("POST", b"/v1/chat", None).unwrap();
+        hook2.prepare_upstream_request("openai", &mut req3).unwrap();
+        assert_eq!(
+            UpstreamAttemptAction::None,
+            hook2.on_upstream_status("openai", StatusCode::UNAUTHORIZED)
+        );
+
+        let after_second = pingap_core::recent_events(
+            Some(pingap_core::RecentEventKind::Status5xx),
+            pingap_core::MAX_RECENT_EVENTS,
+        )
+        .into_iter()
+        .filter(|ev| {
+            ev.category.as_deref() == Some("credential_pool")
+                && ev.message.contains(&pool_name)
+        })
+        .count();
+        assert_eq!(before_events + 1, after_second);
+
+        // Dropping the plugin keeps the pool observable while requests still
+        // hold a hook reference, and prunes once the final Arc drops.
+        drop(plugin);
+        assert_eq!(
+            true,
+            pingap_core::credential_pool_health_snapshots()
+                .iter()
+                .any(|(id, _)| id == &pool_name)
+        );
+        drop(ctx1);
+        drop(ctx2);
+        assert_eq!(
+            None,
+            pingap_core::credential_pool_health_snapshots()
+                .into_iter()
+                .find(|(id, _)| id == &pool_name)
         );
     }
 }

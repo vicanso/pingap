@@ -68,6 +68,8 @@ prometheus_metrics = "http://user:pass@pushgateway:9091/job/pingap?interval=1m"
 | `pingap_upstream_discovery_time` | gauge | upstream | 最近一次后端刷新的服务发现耗时（秒） |
 | `pingap_upstream_selector_build_time` | gauge | upstream | 最近一次后端刷新的选择器构建耗时（秒） |
 | `pingap_upstream_pool_eviction_idle_time` | histogram | — | 上游连接被 keep-alive 连接池腾位淘汰时的空闲时长（秒）；count 即淘汰次数，持续增长说明 `upstream_keepalive_pool_size` 偏小 |
+| `pingap_llm_tokens_total` | counter | location, upstream, kind | 按 location、upstream 与类别（`kind` = `prompt` 或 `completion`）累计的大模型 Token 消耗（来自 `token_quota`）；location 或 upstream 下线后会清理 |
+| `pingap_credential_pool_keys` | gauge | pool, state | `credential_pool` 凭据池密钥数量（`state` = `healthy` 或 `cooled`）；每次抓取重建，凭据池移除后自动停止导出 |
 | `pingap_cache_lookup_time` | histogram | — | 缓存查找（秒） |
 | `pingap_cache_lock_time` | histogram | — | 等待缓存锁的时间（秒） |
 | `pingap_cache_reading` / `pingap_cache_writing` | gauge | — | 并发缓存读 / 写 |
@@ -138,7 +140,7 @@ let snapshot = traffic_snapshot();
 
 最近 15 分钟请求的统计，保存在内存里，任何构建都有，供管理后台首页使用（`/api/traffic`）：没有 Prometheus 的部署也能在那里看到自己的流量。代理在每个请求结束时计数，管理后台自己应答的请求除外，否则空闲进程显示的就全是它自己的轮询；缓存在后台刷新过期内容的请求也不计。
 
-时间按 10 秒切成桶，90 个桶组成一个环；桶转回来时重新开始计数。每个桶记录请求数、客户端收到的状态码类别（2xx 到 5xx）和耗时（升级后的连接如 WebSocket 不计耗时，它的时长是整条隧道的）：总和、最大值，以及一个粗粒度直方图，用来给出偏大的 p95 估计（它所在直方图区间的上界）。对请求被发往的每个上游，同样的环记录请求数、错误数（5xx 响应，或者根本没有响应，包括在那里找不到后端的请求，但不包括客户端先断开的）和到响应头为止的等待时间（按拿到响应头的请求求平均）。原上游接不了、转到 location 的 `fallback_upstream` 的请求，同时也算原上游的一次错误。由插件或缓存直接应答的请求不算任何上游的。窗口内没有请求的上游会被移除。
+时间按 10 秒切成桶，90 个桶组成一个环；桶转回来时重新开始计数。每个桶记录请求数、客户端收到的状态码类别（2xx 到 5xx）、耗时（升级后的连接如 WebSocket 不计耗时，它的时长是整条隧道的）：总和、最大值，以及一个粗粒度直方图，用来给出偏大的 p95 估计（它所在直方图区间的上界），同时在有 LLM 用量时累计 `llm_prompt_tokens` 与 `llm_completion_tokens`。对请求被发往的每个上游，同样的环记录请求数、错误数（5xx 响应，或者根本没有响应，包括在那里找不到后端的请求，但不包括客户端先断开的）、`llm_prompt_tokens` / `llm_completion_tokens` 与到响应头为止的等待时间（按拿到响应头的请求求平均）。原上游接不了、转到 location 的 `fallback_upstream` 的请求，同时也算原上游的一次错误。由插件或缓存直接应答的请求不算任何上游的。窗口内没有请求的上游会被移除。
 
 每个请求的计数只是几次原子加法，不加锁。桶重新开始的瞬间到来的计数可能丢失：这些数字是用来看的，不是用来对账的。进程启动时从零开始。
 
