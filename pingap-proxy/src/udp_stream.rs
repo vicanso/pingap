@@ -45,6 +45,8 @@ use pingora::server::ShutdownWatch;
 use pingora::services::ServiceWithDependents;
 use pingora::services::background::{BackgroundService, background_service};
 use socket2::{Domain, Protocol, Socket, Type};
+use std::cell::RefCell;
+use std::marker::PhantomData;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
@@ -64,6 +66,60 @@ const DEFAULT_UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_UDP_MAX_SESSIONS: usize = 65_536;
 const UDP_SHUTDOWN_DRAIN_CAP: Duration = Duration::from_secs(10);
 const MAX_SHUTDOWN_RECV_DRAIN: usize = 1024;
+const MAX_SYNC_REPLY_BATCH: usize = 64;
+const UDP_SESSION_SHARDS: usize = 16;
+const GATE_CLOSED_BIT: u64 = 1u64 << 63;
+const GATE_COUNT_MASK: u64 = !GATE_CLOSED_BIT;
+
+thread_local! {
+    static UDP_SCRATCH_BUF: RefCell<Option<Box<[u8; MAX_UDP_DATAGRAM_SIZE]>>> =
+        const { RefCell::new(None) };
+}
+
+struct UdpScratchGuard {
+    buf: Option<Box<[u8; MAX_UDP_DATAGRAM_SIZE]>>,
+    // Prevent holding the worker thread-local buffer across an `.await`.
+    _not_send: PhantomData<*const ()>,
+}
+
+impl UdpScratchGuard {
+    fn acquire() -> Self {
+        let buf = UDP_SCRATCH_BUF
+            .with(|slot| slot.borrow_mut().take())
+            .unwrap_or_else(|| {
+                vec![0u8; MAX_UDP_DATAGRAM_SIZE]
+                    .into_boxed_slice()
+                    .try_into()
+                    .expect(
+                        "scratch buffer has exact MAX_UDP_DATAGRAM_SIZE length",
+                    )
+            });
+        Self {
+            buf: Some(buf),
+            _not_send: PhantomData,
+        }
+    }
+
+    fn buf_mut(&mut self) -> &mut [u8] {
+        self.buf
+            .as_mut()
+            .expect("scratch buffer present until drop")
+            .as_mut_slice()
+    }
+}
+
+impl Drop for UdpScratchGuard {
+    fn drop(&mut self) {
+        if let Some(buf) = self.buf.take() {
+            UDP_SCRATCH_BUF.with(|slot| {
+                let mut cell = slot.borrow_mut();
+                if cell.is_none() {
+                    *cell = Some(buf);
+                }
+            });
+        }
+    }
+}
 
 fn monotonic_ms() -> u64 {
     const BASE_MS: u64 = 1_000_000;
@@ -296,6 +352,71 @@ async fn recv_udp_datagram(
         .await
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn pktinfo_source_ip(
+    client_addr: SocketAddr,
+    source_ip: Option<IpAddr>,
+) -> Option<IpAddr> {
+    let ip = source_ip.filter(|ip| !ip.is_unspecified())?;
+    match (ip, client_addr) {
+        (IpAddr::V4(_), SocketAddr::V4(_))
+        | (IpAddr::V6(_), SocketAddr::V6(_)) => Some(ip),
+        _ => None,
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn raw_send_udp_with_pktinfo(
+    socket: &UdpSocket,
+    payload: &[u8],
+    client_addr: SocketAddr,
+    ip: IpAddr,
+) -> std::io::Result<usize> {
+    use nix::sys::socket::{
+        ControlMessage, MsgFlags, SockaddrStorage, sendmsg,
+    };
+    use std::io::IoSlice;
+    use std::os::fd::AsRawFd;
+
+    let dest = SockaddrStorage::from(client_addr);
+    let iov = [IoSlice::new(payload)];
+    match ip {
+        IpAddr::V4(v4) => {
+            let pkt = libc::in_pktinfo {
+                ipi_ifindex: 0,
+                ipi_spec_dst: libc::in_addr {
+                    s_addr: u32::from_ne_bytes(v4.octets()),
+                },
+                ipi_addr: libc::in_addr { s_addr: 0 },
+            };
+            sendmsg(
+                socket.as_raw_fd(),
+                &iov,
+                &[ControlMessage::Ipv4PacketInfo(&pkt)],
+                MsgFlags::empty(),
+                Some(&dest),
+            )
+            .map_err(std::io::Error::from)
+        },
+        IpAddr::V6(v6) => {
+            let pkt = libc::in6_pktinfo {
+                ipi6_addr: libc::in6_addr {
+                    s6_addr: v6.octets(),
+                },
+                ipi6_ifindex: 0,
+            };
+            sendmsg(
+                socket.as_raw_fd(),
+                &iov,
+                &[ControlMessage::Ipv6PacketInfo(&pkt)],
+                MsgFlags::empty(),
+                Some(&dest),
+            )
+            .map_err(std::io::Error::from)
+        },
+    }
+}
+
 fn try_send_udp_with_source(
     socket: &UdpSocket,
     payload: &[u8],
@@ -303,51 +424,10 @@ fn try_send_udp_with_source(
     source_ip: Option<IpAddr>,
 ) -> std::io::Result<usize> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if let Some(ip) = source_ip.filter(|ip| !ip.is_unspecified()) {
-        use nix::sys::socket::{
-            ControlMessage, MsgFlags, SockaddrStorage, sendmsg,
-        };
-        use std::io::IoSlice;
-        use std::os::fd::AsRawFd;
-
-        let dest = SockaddrStorage::from(client_addr);
-        let iov = [IoSlice::new(payload)];
-        match (ip, client_addr) {
-            (IpAddr::V4(v4), SocketAddr::V4(_)) => {
-                let pkt = libc::in_pktinfo {
-                    ipi_ifindex: 0,
-                    ipi_spec_dst: libc::in_addr {
-                        s_addr: u32::from_ne_bytes(v4.octets()),
-                    },
-                    ipi_addr: libc::in_addr { s_addr: 0 },
-                };
-                return sendmsg(
-                    socket.as_raw_fd(),
-                    &iov,
-                    &[ControlMessage::Ipv4PacketInfo(&pkt)],
-                    MsgFlags::empty(),
-                    Some(&dest),
-                )
-                .map_err(std::io::Error::from);
-            },
-            (IpAddr::V6(v6), SocketAddr::V6(_)) => {
-                let pkt = libc::in6_pktinfo {
-                    ipi6_addr: libc::in6_addr {
-                        s6_addr: v6.octets(),
-                    },
-                    ipi6_ifindex: 0,
-                };
-                return sendmsg(
-                    socket.as_raw_fd(),
-                    &iov,
-                    &[ControlMessage::Ipv6PacketInfo(&pkt)],
-                    MsgFlags::empty(),
-                    Some(&dest),
-                )
-                .map_err(std::io::Error::from);
-            },
-            _ => {},
-        }
+    if let Some(ip) = pktinfo_source_ip(client_addr, source_ip) {
+        return socket.try_io(Interest::WRITABLE, || {
+            raw_send_udp_with_pktinfo(socket, payload, client_addr, ip)
+        });
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let _ = source_ip;
@@ -360,11 +440,17 @@ async fn send_udp_reply(
     client_addr: SocketAddr,
     source_ip: Option<IpAddr>,
 ) -> std::io::Result<usize> {
-    socket
-        .async_io(Interest::WRITABLE, || {
-            try_send_udp_with_source(socket, payload, client_addr, source_ip)
-        })
-        .await
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Some(ip) = pktinfo_source_ip(client_addr, source_ip) {
+        return socket
+            .async_io(Interest::WRITABLE, || {
+                raw_send_udp_with_pktinfo(socket, payload, client_addr, ip)
+            })
+            .await;
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = source_ip;
+    socket.send_to(payload, client_addr).await
 }
 
 async fn send_draining_udp_reply(
@@ -407,9 +493,73 @@ async fn bind_ephemeral_udp_socket(
     UdpSocket::bind(bind_addr).await
 }
 
-struct UdpSessionGate {
-    closed: bool,
-    requests_sent: u64,
+struct UdpSessionGate(AtomicU64);
+
+impl UdpSessionGate {
+    fn new(initial_requests: u64) -> Self {
+        Self(AtomicU64::new(initial_requests & GATE_COUNT_MASK))
+    }
+
+    fn try_increment(&self) -> bool {
+        self.0
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                if (cur & GATE_CLOSED_BIT) != 0 {
+                    return None;
+                }
+                let count = cur & GATE_COUNT_MASK;
+                if count == GATE_COUNT_MASK {
+                    return None;
+                }
+                Some(count + 1)
+            })
+            .is_ok()
+    }
+
+    fn decrement(&self) {
+        let _ = self
+            .0
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                let count = cur & GATE_COUNT_MASK;
+                if count == 0 {
+                    return None;
+                }
+                Some((cur & GATE_CLOSED_BIT) | (count - 1))
+            });
+    }
+
+    fn close(&self) {
+        self.0.fetch_or(GATE_CLOSED_BIT, Ordering::AcqRel);
+    }
+
+    fn try_close_on_responses(
+        &self,
+        responses_received: u32,
+        expected_responses: u32,
+    ) -> bool {
+        let expected = u64::from(expected_responses);
+        let received = u64::from(responses_received);
+        self.0
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                let reqs = cur & GATE_COUNT_MASK;
+                let limit = expected.saturating_mul(reqs);
+                if received >= limit {
+                    Some(cur | GATE_CLOSED_BIT)
+                } else {
+                    None
+                }
+            })
+            .is_ok()
+    }
+
+    #[cfg(test)]
+    fn is_closed(&self) -> bool {
+        (self.0.load(Ordering::Acquire) & GATE_CLOSED_BIT) != 0
+    }
+
+    #[cfg(test)]
+    fn requests_sent(&self) -> u64 {
+        self.0.load(Ordering::Acquire) & GATE_COUNT_MASK
+    }
 }
 
 struct UdpSessionHandle {
@@ -419,10 +569,97 @@ struct UdpSessionHandle {
     backend_str: Arc<str>,
     upstream_name: String,
     proxy_header: Option<ProxyProtocolHeader>,
-    tx_bytes: Arc<AtomicU64>,
-    last_activity_ms: Arc<AtomicU64>,
-    activity_notify: Arc<Notify>,
-    gate: Arc<Mutex<UdpSessionGate>>,
+    tx_bytes: AtomicU64,
+    last_activity_ms: AtomicU64,
+    gate: UdpSessionGate,
+}
+
+#[repr(align(128))]
+struct UdpSessionShard(Mutex<AHashMap<SocketAddr, Arc<UdpSessionHandle>>>);
+
+struct UdpSessionMap {
+    shards: [UdpSessionShard; UDP_SESSION_SHARDS],
+    count: AtomicUsize,
+    hash_builder: ahash::RandomState,
+}
+
+impl UdpSessionMap {
+    fn new() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| {
+                UdpSessionShard(Mutex::new(AHashMap::new()))
+            }),
+            count: AtomicUsize::new(0),
+            hash_builder: ahash::RandomState::new(),
+        }
+    }
+
+    fn shard_index(&self, client_addr: SocketAddr) -> usize {
+        (self.hash_builder.hash_one(client_addr) as usize)
+            & (UDP_SESSION_SHARDS - 1)
+    }
+
+    fn get(&self, client_addr: SocketAddr) -> Option<Arc<UdpSessionHandle>> {
+        let idx = self.shard_index(client_addr);
+        self.shards[idx].0.lock().get(&client_addr).cloned()
+    }
+
+    fn try_reserve(&self, max_sessions: Option<usize>) -> bool {
+        match max_sessions {
+            None => {
+                self.count.fetch_add(1, Ordering::AcqRel);
+                true
+            },
+            Some(limit) => self
+                .count
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    (cur < limit).then_some(cur + 1)
+                })
+                .is_ok(),
+        }
+    }
+
+    fn try_insert(
+        &self,
+        client_addr: SocketAddr,
+        handle: Arc<UdpSessionHandle>,
+        max_sessions: Option<usize>,
+    ) -> bool {
+        let idx = self.shard_index(client_addr);
+        let mut shard = self.shards[idx].0.lock();
+        if shard.contains_key(&client_addr) {
+            shard.insert(client_addr, handle);
+            return true;
+        }
+        if !self.try_reserve(max_sessions) {
+            return false;
+        }
+        shard.insert(client_addr, handle);
+        true
+    }
+
+    fn remove(&self, client_addr: SocketAddr, session_id: u64) -> bool {
+        let idx = self.shard_index(client_addr);
+        let mut shard = self.shards[idx].0.lock();
+        if shard.get(&client_addr).is_some_and(|s| s.id == session_id) {
+            shard.remove(&client_addr);
+            self.count.fetch_sub(1, Ordering::AcqRel);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.count.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, client_addr: SocketAddr) -> bool {
+        let idx = self.shard_index(client_addr);
+        self.shards[idx].0.lock().contains_key(&client_addr)
+    }
 }
 
 struct InFlightTaskGuard {
@@ -446,7 +683,7 @@ struct UdpListenerState {
     upstream_provider: Arc<dyn UpstreamProvider>,
     access_logger: Arc<ArcSwap<ActiveAccessLogger>>,
     active_sessions: Arc<AtomicUsize>,
-    sessions: Arc<Mutex<AHashMap<SocketAddr, Arc<UdpSessionHandle>>>>,
+    sessions: Arc<UdpSessionMap>,
     next_session_id: Arc<AtomicU64>,
     in_flight_tasks: Arc<AtomicUsize>,
     drain_notify: Arc<Notify>,
@@ -459,6 +696,27 @@ struct SelectedUdpBackend {
     proxy_header: Option<ProxyProtocolHeader>,
     connect_time_ms: u64,
     _processing: UpstreamProcessingGuard,
+}
+
+#[cfg(unix)]
+fn try_send_udp_vectored(
+    sock: &UdpSocket,
+    header: &[u8],
+    payload: &[u8],
+) -> std::io::Result<usize> {
+    use nix::sys::socket::{MsgFlags, SockaddrStorage, sendmsg};
+    use std::io::IoSlice;
+    use std::os::fd::AsRawFd;
+
+    let iov = [IoSlice::new(header), IoSlice::new(payload)];
+    sendmsg::<SockaddrStorage>(
+        sock.as_raw_fd(),
+        &iov,
+        &[],
+        MsgFlags::empty(),
+        None,
+    )
+    .map_err(std::io::Error::from)
 }
 
 async fn send_udp_payload(
@@ -474,15 +732,35 @@ async fn send_udp_payload(
             "datagram exceeds maximum UDP payload",
         ));
     }
-    if let Some(header) = proxy_header {
+    let Some(header) = proxy_header else {
+        let _ = sock.send(payload).await?;
+        return Ok(());
+    };
+    #[cfg(unix)]
+    {
+        match sock.try_io(Interest::WRITABLE, || {
+            try_send_udp_vectored(sock, header.as_slice(), payload)
+        }) {
+            Ok(_) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                let _ = sock
+                    .async_io(Interest::WRITABLE, || {
+                        try_send_udp_vectored(sock, header.as_slice(), payload)
+                    })
+                    .await?;
+                Ok(())
+            },
+            Err(err) => Err(err),
+        }
+    }
+    #[cfg(not(unix))]
+    {
         let mut packet = Vec::with_capacity(header_len + payload.len());
         packet.extend_from_slice(header.as_slice());
         packet.extend_from_slice(payload);
         let _ = sock.send(&packet).await?;
-    } else {
-        let _ = sock.send(payload).await?;
+        Ok(())
     }
-    Ok(())
 }
 
 fn canonicalize_mapped_addr(addr: SocketAddr) -> SocketAddr {
@@ -611,15 +889,9 @@ struct SessionReplyArgs {
     reply_source_ip: Option<IpAddr>,
     draining_bind_addr: Option<SocketAddr>,
     client_addr: SocketAddr,
-    session_id: u64,
-    upstream_sock: Arc<UdpSocket>,
-    upstream_name: String,
+    session: Arc<UdpSessionHandle>,
     peer: TcpPeer,
     connect_time_ms: u64,
-    tx_bytes: Arc<AtomicU64>,
-    last_activity_ms: Arc<AtomicU64>,
-    activity_notify: Arc<Notify>,
-    gate: Arc<Mutex<UdpSessionGate>>,
     initial_runtime: Arc<StreamRuntime>,
     _active_guard: ActiveConnectionGuard,
     _processing: UpstreamProcessingGuard,
@@ -659,78 +931,162 @@ struct ReplyCounters<'a> {
 fn record_delivered_reply(
     args: &SessionReplyArgs,
     sent: usize,
-    counters: ReplyCounters<'_>,
+    counters: &mut ReplyCounters<'_>,
 ) -> ReplyWaitOutcome {
-    args.last_activity_ms
+    args.session
+        .last_activity_ms
         .store(monotonic_ms(), Ordering::Release);
     *counters.rx_bytes += sent as u64;
     *counters.responses_received =
         counters.responses_received.saturating_add(1);
-    let reached_limit = if let Some(max) = counters.expected_responses {
-        let mut gate = args.gate.lock();
-        let limit = u64::from(max).saturating_mul(gate.requests_sent);
-        if u64::from(*counters.responses_received) >= limit {
-            gate.closed = true;
-            true
-        } else {
-            false
-        }
-    } else {
-        false
-    };
+    let reached_limit = counters.expected_responses.is_some_and(|max| {
+        args.session
+            .gate
+            .try_close_on_responses(*counters.responses_received, max)
+    });
     if reached_limit {
-        args.state.remove_session(args.client_addr, args.session_id);
+        args.state.remove_session(args.client_addr, args.session.id);
         ReplyWaitOutcome::Done("ok")
     } else {
         ReplyWaitOutcome::Continue
     }
 }
 
-async fn handle_upstream_datagram(
+enum SyncRecvAction {
+    WaitMore,
+    YieldMore,
+    Done(&'static str),
+    SendAsync(Vec<u8>),
+}
+
+enum SyncForwardOutcome {
+    Delivered(usize),
+    DroppedOversized,
+    NeedAsync,
+    Error(&'static str),
+}
+
+fn record_upstream_recv_error(
     args: &SessionReplyArgs,
-    recv_res: std::io::Result<usize>,
-    reply_buf: &[u8],
-    counters: ReplyCounters<'_>,
-) -> ReplyWaitOutcome {
-    let n = match recv_res {
-        Ok(n) => n,
+    err: &std::io::Error,
+) -> &'static str {
+    debug!(
+        target: LOG_TARGET,
+        stream = args.state.name,
+        backend = %args.peer.addr_str,
+        error = %err,
+        "udp upstream recv error"
+    );
+    if let Some(up) = args
+        .state
+        .upstream_provider
+        .get(&args.session.upstream_name)
+    {
+        up.record_tcp_connect_result(&args.peer.addr_str, false);
+    }
+    "upstream_error"
+}
+
+fn try_forward_reply_sync(
+    args: &SessionReplyArgs,
+    payload: &[u8],
+) -> SyncForwardOutcome {
+    let Some(sock) = args.listener.upgrade() else {
+        return SyncForwardOutcome::NeedAsync;
+    };
+    match try_send_udp_with_source(
+        &sock,
+        payload,
+        args.client_addr,
+        args.reply_source_ip,
+    ) {
+        Ok(sent) => SyncForwardOutcome::Delivered(sent),
+        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+            SyncForwardOutcome::NeedAsync
+        },
+        Err(err) if is_emsgsize(&err) => {
+            debug!(
+                target: LOG_TARGET,
+                stream = args.state.name,
+                client_addr = %args.client_addr,
+                error = %err,
+                "udp downstream send_to rejected oversized datagram, dropping"
+            );
+            SyncForwardOutcome::DroppedOversized
+        },
         Err(err) => {
             debug!(
                 target: LOG_TARGET,
                 stream = args.state.name,
-                backend = %args.peer.addr_str,
+                client_addr = %args.client_addr,
                 error = %err,
-                "udp upstream recv error"
+                "udp downstream send_to error"
             );
-            if let Some(up) =
-                args.state.upstream_provider.get(&args.upstream_name)
-            {
-                up.record_tcp_connect_result(&args.peer.addr_str, false);
-            }
-            return ReplyWaitOutcome::Done("upstream_error");
+            SyncForwardOutcome::Error("relay_error")
         },
-    };
-    if n > max_udp_payload(args.client_addr) {
-        debug!(
-            target: LOG_TARGET,
-            stream = args.state.name,
-            client_addr = %args.client_addr,
-            len = n,
-            "udp upstream reply exceeds client max payload, dropping datagram"
-        );
-        return ReplyWaitOutcome::Continue;
     }
+}
+
+fn drain_upstream_replies_sync(
+    args: &SessionReplyArgs,
+    counters: &mut ReplyCounters<'_>,
+) -> SyncRecvAction {
+    let mut scratch = UdpScratchGuard::acquire();
+    let max_payload = max_udp_payload(args.client_addr);
+    for _ in 0..MAX_SYNC_REPLY_BATCH {
+        let buf = scratch.buf_mut();
+        let n = match args.session.upstream_sock.try_recv(buf) {
+            Ok(n) => n,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                return SyncRecvAction::WaitMore;
+            },
+            Err(err) => {
+                return SyncRecvAction::Done(record_upstream_recv_error(
+                    args, &err,
+                ));
+            },
+        };
+        if n > max_payload {
+            debug!(
+                target: LOG_TARGET,
+                stream = args.state.name,
+                client_addr = %args.client_addr,
+                len = n,
+                "udp upstream reply exceeds client max payload, dropping datagram"
+            );
+            continue;
+        }
+        match try_forward_reply_sync(args, &buf[..n]) {
+            SyncForwardOutcome::Delivered(sent) => {
+                if let ReplyWaitOutcome::Done(reason) =
+                    record_delivered_reply(args, sent, counters)
+                {
+                    return SyncRecvAction::Done(reason);
+                }
+            },
+            SyncForwardOutcome::DroppedOversized => {},
+            SyncForwardOutcome::NeedAsync => {
+                return SyncRecvAction::SendAsync(buf[..n].to_vec());
+            },
+            SyncForwardOutcome::Error(reason) => {
+                return SyncRecvAction::Done(reason);
+            },
+        }
+    }
+    SyncRecvAction::YieldMore
+}
+
+async fn send_reply_async(
+    args: &SessionReplyArgs,
+    payload: &[u8],
+    counters: &mut ReplyCounters<'_>,
+) -> ReplyWaitOutcome {
     let send_res = if let Some(sock) = args.listener.upgrade() {
-        send_udp_reply(
-            &sock,
-            &reply_buf[..n],
-            args.client_addr,
-            args.reply_source_ip,
-        )
-        .await
+        send_udp_reply(&sock, payload, args.client_addr, args.reply_source_ip)
+            .await
     } else {
         send_draining_udp_reply(
-            &reply_buf[..n],
+            payload,
             args.client_addr,
             args.draining_bind_addr,
             args.state.reuse_port,
@@ -760,6 +1116,48 @@ async fn handle_upstream_datagram(
             ReplyWaitOutcome::Done("relay_error")
         },
     }
+}
+
+async fn handle_readable_replies(
+    args: &SessionReplyArgs,
+    ready_res: std::io::Result<()>,
+    counters: &mut ReplyCounters<'_>,
+) -> ReplyWaitOutcome {
+    if let Err(err) = ready_res {
+        return ReplyWaitOutcome::Done(record_upstream_recv_error(args, &err));
+    }
+    match drain_upstream_replies_sync(args, counters) {
+        SyncRecvAction::WaitMore => ReplyWaitOutcome::Continue,
+        SyncRecvAction::YieldMore => {
+            tokio::task::yield_now().await;
+            ReplyWaitOutcome::Continue
+        },
+        SyncRecvAction::Done(reason) => ReplyWaitOutcome::Done(reason),
+        SyncRecvAction::SendAsync(payload) => {
+            send_reply_async(args, &payload, counters).await
+        },
+    }
+}
+
+#[cfg(test)]
+async fn handle_upstream_datagram(
+    args: &SessionReplyArgs,
+    recv_res: std::io::Result<usize>,
+    reply_buf: &[u8],
+    mut counters: ReplyCounters<'_>,
+) -> ReplyWaitOutcome {
+    let n = match recv_res {
+        Ok(n) => n,
+        Err(err) => {
+            return ReplyWaitOutcome::Done(record_upstream_recv_error(
+                args, &err,
+            ));
+        },
+    };
+    if n > max_udp_payload(args.client_addr) {
+        return ReplyWaitOutcome::Continue;
+    }
+    send_reply_async(args, &reply_buf[..n], &mut counters).await
 }
 
 fn next_sleep_deadline(
@@ -803,27 +1201,19 @@ async fn run_udp_session_replies(mut args: SessionReplyArgs) {
         idle_timeout
     };
     let mut sleep = std::pin::pin!(tokio::time::sleep(initial_sleep));
-    let mut reply_buf = vec![0u8; MAX_UDP_DATAGRAM_SIZE].into_boxed_slice();
     let mut responses_received = 0u32;
     let mut rx_bytes = 0u64;
 
     let result = loop {
         tokio::select! {
             _ = sleep.as_mut() => {
-                let mut gate = args.gate.lock();
-                let last = args.last_activity_ms.load(Ordering::Acquire);
+                let last = args.session.last_activity_ms.load(Ordering::Acquire);
                 if let Some(deadline) = next_sleep_deadline(last, idle_timeout, shutting_down) {
                     sleep.as_mut().reset(deadline);
                     continue;
                 }
-                gate.closed = true;
+                args.session.gate.close();
                 break idle_finish_result(shutting_down, responses_received, expected_responses);
-            },
-            _ = args.activity_notify.notified() => {
-                let last = args.last_activity_ms.load(Ordering::Acquire);
-                let deadline = next_sleep_deadline(last, idle_timeout, shutting_down)
-                    .unwrap_or_else(|| TokioInstant::now() + Duration::from_millis(1));
-                sleep.as_mut().reset(deadline);
             },
             _ = args.shutdown.changed(), if !shutting_down => {
                 shutting_down = true;
@@ -832,21 +1222,15 @@ async fn run_udp_session_replies(mut args: SessionReplyArgs) {
                     sleep.as_mut().reset(drain_deadline);
                 }
             },
-            recv_res = args.upstream_sock.recv(&mut reply_buf) => {
-                let outcome = handle_upstream_datagram(
-                    &args,
-                    recv_res,
-                    &reply_buf,
-                    ReplyCounters {
-                        responses_received: &mut responses_received,
-                        rx_bytes: &mut rx_bytes,
-                        expected_responses,
-                    },
-                )
-                .await;
-                match outcome {
+            ready_res = args.session.upstream_sock.readable() => {
+                let mut counters = ReplyCounters {
+                    responses_received: &mut responses_received,
+                    rx_bytes: &mut rx_bytes,
+                    expected_responses,
+                };
+                match handle_readable_replies(&args, ready_res, &mut counters).await {
                     ReplyWaitOutcome::Continue => {
-                        let last = args.last_activity_ms.load(Ordering::Acquire);
+                        let last = args.session.last_activity_ms.load(Ordering::Acquire);
                         let deadline = next_sleep_deadline(last, idle_timeout, shutting_down)
                             .unwrap_or_else(|| TokioInstant::now() + Duration::from_millis(1));
                         sleep.as_mut().reset(deadline);
@@ -857,8 +1241,8 @@ async fn run_udp_session_replies(mut args: SessionReplyArgs) {
         }
     };
 
-    args.gate.lock().closed = true;
-    args.state.remove_session(args.client_addr, args.session_id);
+    args.session.gate.close();
+    args.state.remove_session(args.client_addr, args.session.id);
     let runtime = args
         .state
         .stream_provider
@@ -873,10 +1257,10 @@ async fn run_udp_session_replies(mut args: SessionReplyArgs) {
             started,
             client_addr: Some(args.client_addr),
             sni: None,
-            upstream: &args.upstream_name,
+            upstream: &args.session.upstream_name,
             backend: &args.peer.addr_str,
             connect_time_ms: Some(args.connect_time_ms),
-            tx_bytes: args.tx_bytes.load(Ordering::Relaxed),
+            tx_bytes: args.session.tx_bytes.load(Ordering::Relaxed),
             rx_bytes,
             result,
             tls_version: None,
@@ -909,10 +1293,7 @@ struct UdpInboundPacket<'a> {
 
 impl UdpListenerState {
     fn remove_session(&self, client_addr: SocketAddr, session_id: u64) {
-        let mut map = self.sessions.lock();
-        if map.get(&client_addr).is_some_and(|s| s.id == session_id) {
-            map.remove(&client_addr);
-        }
+        self.sessions.remove(client_addr, session_id);
     }
 
     fn record_immediate_session(&self, info: ImmediateSession<'_>) {
@@ -957,12 +1338,11 @@ impl UdpListenerState {
             );
             return true;
         }
-        {
-            let mut gate = session.gate.lock();
-            if gate.closed {
-                return false;
-            }
-            gate.requests_sent = gate.requests_sent.saturating_add(1);
+        session
+            .last_activity_ms
+            .store(monotonic_ms(), Ordering::Release);
+        if !session.gate.try_increment() {
+            return false;
         }
         if let Err(err) = send_udp_payload(
             &session.upstream_sock,
@@ -973,8 +1353,7 @@ impl UdpListenerState {
         .await
         {
             if is_emsgsize(&err) {
-                let mut gate = session.gate.lock();
-                gate.requests_sent = gate.requests_sent.saturating_sub(1);
+                session.gate.decrement();
                 debug!(
                     target: LOG_TARGET,
                     stream = self.name,
@@ -995,7 +1374,7 @@ impl UdpListenerState {
             {
                 up.record_tcp_connect_result(&session.backend_str, false);
             }
-            session.gate.lock().closed = true;
+            session.gate.close();
             self.remove_session(client_addr, session.id);
             return true;
         }
@@ -1005,7 +1384,6 @@ impl UdpListenerState {
         session
             .last_activity_ms
             .store(monotonic_ms(), Ordering::Release);
-        session.activity_notify.notify_one();
         true
     }
 
@@ -1105,13 +1483,6 @@ impl UdpListenerState {
         }
         stream_connection_open(&self.name);
         let session_id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
-        let tx_bytes = Arc::new(AtomicU64::new(initial_bytes));
-        let last_activity_ms = Arc::new(AtomicU64::new(monotonic_ms()));
-        let activity_notify = Arc::new(Notify::new());
-        let gate = Arc::new(Mutex::new(UdpSessionGate {
-            closed: false,
-            requests_sent: 1,
-        }));
         let reply_source_ip = listener_local
             .is_some_and(|l| l.ip().is_unspecified())
             .then(|| local_dst.map(|d| d.ip()))
@@ -1122,17 +1493,21 @@ impl UdpListenerState {
             .or(listener_local);
         let handle = Arc::new(UdpSessionHandle {
             id: session_id,
-            upstream_sock: selected.upstream_sock.clone(),
+            upstream_sock: selected.upstream_sock,
             backend_addr: selected.backend_addr,
             backend_str: selected.peer.addr_str.clone(),
-            upstream_name: target_name.clone(),
+            upstream_name: target_name,
             proxy_header: selected.proxy_header,
-            tx_bytes: tx_bytes.clone(),
-            last_activity_ms: last_activity_ms.clone(),
-            activity_notify: activity_notify.clone(),
-            gate: gate.clone(),
+            tx_bytes: AtomicU64::new(initial_bytes),
+            last_activity_ms: AtomicU64::new(monotonic_ms()),
+            gate: UdpSessionGate::new(1),
         });
-        self.sessions.lock().insert(client_addr, handle);
+        if !self
+            .sessions
+            .try_insert(client_addr, handle.clone(), max_sessions)
+        {
+            return;
+        }
         self.in_flight_tasks.fetch_add(1, Ordering::AcqRel);
         tokio::spawn(run_udp_session_replies(SessionReplyArgs {
             state: self.clone(),
@@ -1140,15 +1515,9 @@ impl UdpListenerState {
             reply_source_ip,
             draining_bind_addr,
             client_addr,
-            session_id,
-            upstream_sock: selected.upstream_sock,
-            upstream_name: target_name,
+            session: handle,
             peer: selected.peer,
             connect_time_ms: selected.connect_time_ms,
-            tx_bytes,
-            last_activity_ms,
-            activity_notify,
-            gate,
             initial_runtime: runtime,
             _active_guard: active_guard,
             _processing: selected._processing,
@@ -1186,8 +1555,7 @@ impl UdpListenerState {
             });
             return;
         }
-        let existing = self.sessions.lock().get(&client_addr).cloned();
-        if let Some(session) = existing
+        if let Some(session) = self.sessions.get(client_addr)
             && self
                 .forward_existing_session(session, client_addr, payload)
                 .await
@@ -1372,7 +1740,7 @@ impl BackgroundService for UdpStreamService {
                 upstream_provider: self.upstream_provider.clone(),
                 access_logger: self.access_logger.clone(),
                 active_sessions: self.active_sessions.clone(),
-                sessions: Arc::new(Mutex::new(AHashMap::new())),
+                sessions: Arc::new(UdpSessionMap::new()),
                 next_session_id: Arc::new(AtomicU64::new(1)),
                 in_flight_tasks: Arc::new(AtomicUsize::new(0)),
                 drain_notify: Arc::new(Notify::new()),
@@ -1508,7 +1876,7 @@ mod tests {
                 ActiveAccessLogger::default(),
             )),
             active_sessions: active_sessions.clone(),
-            sessions: Arc::new(Mutex::new(AHashMap::new())),
+            sessions: Arc::new(UdpSessionMap::new()),
             next_session_id: Arc::new(AtomicU64::new(1)),
             in_flight_tasks: Arc::new(AtomicUsize::new(0)),
             drain_notify: Arc::new(Notify::new()),
@@ -2256,7 +2624,7 @@ mod tests {
                 ActiveAccessLogger::default(),
             )),
             active_sessions: active_sessions.clone(),
-            sessions: Arc::new(Mutex::new(AHashMap::new())),
+            sessions: Arc::new(UdpSessionMap::new()),
             next_session_id: Arc::new(AtomicU64::new(1)),
             in_flight_tasks: Arc::new(AtomicUsize::new(0)),
             drain_notify: Arc::new(Notify::new()),
@@ -2363,32 +2731,27 @@ mod tests {
                 ActiveAccessLogger::default(),
             )),
             active_sessions: Arc::new(AtomicUsize::new(1)),
-            sessions: Arc::new(Mutex::new(AHashMap::new())),
+            sessions: Arc::new(UdpSessionMap::new()),
             next_session_id: Arc::new(AtomicU64::new(1)),
             in_flight_tasks: Arc::new(AtomicUsize::new(0)),
             drain_notify: Arc::new(Notify::new()),
         };
         let session_id = 1;
-        let last_activity_ms = Arc::new(AtomicU64::new(monotonic_ms()));
-        let activity_notify = Arc::new(Notify::new());
-        let tx_bytes = Arc::new(AtomicU64::new(4));
-        let gate = Arc::new(Mutex::new(UdpSessionGate {
-            closed: false,
-            requests_sent: 1,
-        }));
         let handle = Arc::new(UdpSessionHandle {
             id: session_id,
-            upstream_sock: upstream_sock.clone(),
+            upstream_sock,
             backend_addr,
             backend_str: Arc::<str>::from(backend_addr.to_string()),
             upstream_name: "up".to_string(),
             proxy_header: None,
-            tx_bytes: tx_bytes.clone(),
-            last_activity_ms: last_activity_ms.clone(),
-            activity_notify: activity_notify.clone(),
-            gate: gate.clone(),
+            tx_bytes: AtomicU64::new(4),
+            last_activity_ms: AtomicU64::new(monotonic_ms()),
+            gate: UdpSessionGate::new(1),
         });
-        state.sessions.lock().insert(client_addr, handle.clone());
+        assert_eq!(
+            true,
+            state.sessions.try_insert(client_addr, handle.clone(), None)
+        );
 
         let (_, shutdown) = tokio::sync::watch::channel(false);
         let args = SessionReplyArgs {
@@ -2397,15 +2760,9 @@ mod tests {
             reply_source_ip: None,
             draining_bind_addr: None,
             client_addr,
-            session_id,
-            upstream_sock,
-            upstream_name: "up".to_string(),
+            session: handle.clone(),
             peer,
             connect_time_ms: 1,
-            tx_bytes,
-            last_activity_ms,
-            activity_notify,
-            gate: gate.clone(),
             initial_runtime: runtime,
             _active_guard: try_acquire_connection(&state.active_sessions, None)
                 .unwrap(),
@@ -2433,8 +2790,8 @@ mod tests {
         assert_eq!(true, matches!(outcome, ReplyWaitOutcome::Continue));
         assert_eq!(0, responses_received);
         assert_eq!(0, rx_bytes);
-        assert_eq!(false, gate.lock().closed);
-        assert_eq!(true, state.sessions.lock().contains_key(&client_addr));
+        assert_eq!(false, handle.gate.is_closed());
+        assert_eq!(true, state.sessions.contains_key(client_addr));
 
         // Oversized client payload to IPv4 backend on existing session must also
         // drop without incrementing requests_sent or closing the session.
@@ -2448,8 +2805,8 @@ mod tests {
                 )
                 .await
         );
-        assert_eq!(false, gate.lock().closed);
-        assert_eq!(1, gate.lock().requests_sent);
+        assert_eq!(false, handle.gate.is_closed());
+        assert_eq!(1, handle.gate.requests_sent());
 
         // Subsequent valid client datagram still forwards on the existing session.
         assert_eq!(
@@ -2462,7 +2819,7 @@ mod tests {
                 )
                 .await
         );
-        assert_eq!(2, gate.lock().requests_sent);
+        assert_eq!(2, handle.gate.requests_sent());
         let mut backend_buf = [0u8; 32];
         let bn = tokio::time::timeout(
             Duration::from_secs(1),
@@ -2474,7 +2831,7 @@ mod tests {
         assert_eq!(b"follow-up", &backend_buf[..bn]);
 
         // Reset requests_sent = 1 for reply limit verification via normal reply.
-        gate.lock().requests_sent = 1;
+        handle.gate.decrement();
         reply_buf[..12].copy_from_slice(b"normal-reply");
         let outcome = handle_upstream_datagram(
             &args,
@@ -2490,7 +2847,7 @@ mod tests {
         assert_eq!(true, matches!(outcome, ReplyWaitOutcome::Done("ok")));
         assert_eq!(1, responses_received);
         assert_eq!(12, rx_bytes);
-        assert_eq!(true, gate.lock().closed);
+        assert_eq!(true, handle.gate.is_closed());
         let mut client_buf = [0u8; 32];
         let (cn, _) = tokio::time::timeout(
             Duration::from_secs(1),
@@ -2610,7 +2967,7 @@ mod tests {
                 },
             )),
             active_sessions: active_sessions.clone(),
-            sessions: Arc::new(Mutex::new(AHashMap::new())),
+            sessions: Arc::new(UdpSessionMap::new()),
             next_session_id: Arc::new(AtomicU64::new(1)),
             in_flight_tasks: Arc::new(AtomicUsize::new(0)),
             drain_notify: Arc::new(Notify::new()),
@@ -2974,7 +3331,7 @@ mod tests {
                 },
             )),
             active_sessions: Arc::new(AtomicUsize::new(0)),
-            sessions: Arc::new(Mutex::new(AHashMap::new())),
+            sessions: Arc::new(UdpSessionMap::new()),
             next_session_id: Arc::new(AtomicU64::new(1)),
             in_flight_tasks: Arc::new(AtomicUsize::new(0)),
             drain_notify: Arc::new(Notify::new()),
@@ -3228,5 +3585,239 @@ mod tests {
         let _ = stop_tx.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(2), svc_task).await;
         be_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_udp_session_map_sharded_bounded_and_concurrent() {
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let backend_addr: SocketAddr = "127.0.0.1:5353".parse().unwrap();
+        let make_handle = |id: u64| {
+            Arc::new(UdpSessionHandle {
+                id,
+                upstream_sock: sock.clone(),
+                backend_addr,
+                backend_str: Arc::<str>::from("127.0.0.1:5353"),
+                upstream_name: "u".to_string(),
+                proxy_header: None,
+                tx_bytes: AtomicU64::new(0),
+                last_activity_ms: AtomicU64::new(monotonic_ms()),
+                gate: UdpSessionGate::new(1),
+            })
+        };
+
+        let map = Arc::new(UdpSessionMap::new());
+        let max_sessions = Some(16);
+        let mut tasks = Vec::new();
+        for task_id in 0..32u16 {
+            let map = map.clone();
+            let handle_base = make_handle(u64::from(task_id) + 1);
+            tasks.push(tokio::spawn(async move {
+                let mut inserted = Vec::new();
+                for offset in 0..4u16 {
+                    let port = 10_000 + task_id * 4 + offset;
+                    let addr =
+                        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+                    if map.try_insert(addr, handle_base.clone(), max_sessions) {
+                        inserted.push((addr, handle_base.id));
+                    }
+                }
+                inserted
+            }));
+        }
+
+        let mut active = Vec::new();
+        for task in tasks {
+            active.extend(task.await.unwrap());
+        }
+        assert_eq!(16, active.len());
+        assert_eq!(16, map.len());
+        let shard_sum: usize =
+            map.shards.iter().map(|s| s.0.lock().len()).sum();
+        assert_eq!(16, shard_sum);
+
+        // Overwriting an existing key succeeds at saturation without inflating count,
+        // and removing with the stale id leaves the newer handle and count intact.
+        let (first_addr, old_id) = active[0];
+        let newer_id = 9_999;
+        assert_eq!(
+            true,
+            map.try_insert(first_addr, make_handle(newer_id), max_sessions)
+        );
+        assert_eq!(16, map.len());
+        assert_eq!(false, map.remove(first_addr, old_id));
+        assert_eq!(true, map.contains_key(first_addr));
+        assert_eq!(16, map.len());
+
+        assert_eq!(true, map.remove(first_addr, newer_id));
+        for &(addr, id) in &active[1..] {
+            assert_eq!(true, map.remove(addr, id));
+        }
+        assert_eq!(0, map.len());
+    }
+
+    #[test]
+    fn test_udp_session_gate_atomic_close_and_increment() {
+        let gate = UdpSessionGate::new(1);
+        assert_eq!(false, gate.is_closed());
+        assert_eq!(1, gate.requests_sent());
+
+        // Not enough responses yet for 1 request when expecting 2.
+        assert_eq!(false, gate.try_close_on_responses(1, 2));
+        assert_eq!(true, gate.try_increment());
+        assert_eq!(2, gate.requests_sent());
+
+        // 3 responses < 2 * 2 = 4 -> stays open; 4 >= 4 -> closes atomically.
+        assert_eq!(false, gate.try_close_on_responses(3, 2));
+        assert_eq!(true, gate.try_close_on_responses(4, 2));
+        assert_eq!(true, gate.is_closed());
+        assert_eq!(false, gate.try_increment());
+
+        // Concurrent increments vs close remain consistent with final requests_sent.
+        let race_gate = Arc::new(UdpSessionGate::new(1));
+        let g_inc = race_gate.clone();
+        let t_inc = std::thread::spawn(move || {
+            let mut extra = 0u64;
+            for _ in 0..10_000 {
+                if g_inc.try_increment() {
+                    extra += 1;
+                }
+            }
+            extra
+        });
+        std::thread::yield_now();
+        race_gate.close();
+        let extra = t_inc.join().unwrap();
+        assert_eq!(true, race_gate.is_closed());
+        assert_eq!(1 + extra, race_gate.requests_sent());
+        assert_eq!(false, race_gate.try_increment());
+    }
+
+    #[tokio::test]
+    async fn test_udp_lazy_idle_deadline_keeps_active_flow_alive_then_expires()
+    {
+        let (backend_addr, mut backend_rx, backend_task) =
+            spawn_tagged_udp_echo(b"LAZY:").await;
+        let mut up_map = AHashMap::new();
+        up_map.insert(
+            "lazy_up".to_string(),
+            make_upstream("lazy_up", &[backend_addr.to_string()], None),
+        );
+        let conf = StreamConf {
+            addr: "127.0.0.1:0".to_string(),
+            protocol: Some("udp".to_string()),
+            upstream: Some("lazy_up".to_string()),
+            idle_timeout: Some(Duration::from_millis(120)),
+            ..Default::default()
+        };
+        let stream_name = format!("udp-lazy-idle-{}", std::process::id());
+        let sock =
+            bind_udp_socket("127.0.0.1:0".parse().unwrap(), true).unwrap();
+        let (proxy_addr, stop_tx, active, proxy_task) = spawn_udp_proxy(
+            &stream_name,
+            StaticStreams::new(&stream_name, &conf),
+            Arc::new(StaticUpstreams(up_map)),
+            sock,
+        );
+
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut buf = [0u8; 64];
+        let mut upstream_ports = Vec::new();
+        for i in 0..6 {
+            let msg = format!("tick-{i}");
+            client.send_to(msg.as_bytes(), proxy_addr).await.unwrap();
+            let (n, _) = tokio::time::timeout(
+                Duration::from_secs(1),
+                client.recv_from(&mut buf),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(format!("LAZY:{msg}").as_bytes(), &buf[..n]);
+            let (_, peer) = backend_rx.recv().await.unwrap();
+            upstream_ports.push(peer.port());
+            tokio::time::sleep(Duration::from_millis(45)).await;
+        }
+        // Active for 270ms (> 2x idle_timeout = 120ms) on the same session socket.
+        assert_eq!(1, active.load(Ordering::Acquire));
+        assert!(upstream_ports.iter().all(|&p| p == upstream_ports[0]));
+
+        // Once idle, the lazy deadline closes the session promptly.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while active.load(Ordering::Acquire) != 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "active UDP session did not expire after idle_timeout"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        let _ = stop_tx.send(true);
+        let _ = proxy_task.await;
+        backend_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_udp_proxy_v2_multi_packet_scatter_gather_and_scratch_reuse() {
+        // Verify worker thread-local scratch buffer is reused across acquire/drop.
+        let ptr1 = {
+            let mut g = UdpScratchGuard::acquire();
+            g.buf_mut().as_mut_ptr()
+        };
+        let ptr2 = {
+            let mut g = UdpScratchGuard::acquire();
+            g.buf_mut().as_mut_ptr()
+        };
+        assert_eq!(ptr1, ptr2);
+
+        let (backend_addr, mut backend_rx, backend_task) =
+            spawn_tagged_udp_echo(b"SG:").await;
+        let mut up_map = AHashMap::new();
+        up_map.insert(
+            "sg_up".to_string(),
+            make_upstream("sg_up", &[backend_addr.to_string()], None),
+        );
+        let conf = StreamConf {
+            addr: "127.0.0.1:0".to_string(),
+            protocol: Some("udp".to_string()),
+            upstream: Some("sg_up".to_string()),
+            send_proxy_protocol: Some("v2".to_string()),
+            idle_timeout: Some(Duration::from_millis(300)),
+            ..Default::default()
+        };
+        let stream_name = format!("udp-pp-sg-{}", std::process::id());
+        let sock =
+            bind_udp_socket("127.0.0.1:0".parse().unwrap(), true).unwrap();
+        let (proxy_addr, stop_tx, _, proxy_task) = spawn_udp_proxy(
+            &stream_name,
+            StaticStreams::new(&stream_name, &conf),
+            Arc::new(StaticUpstreams(up_map)),
+            sock,
+        );
+
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut reply = [0u8; 256];
+        for payload in [&b"first"[..], &b"second"[..], &b""[..]] {
+            client.send_to(payload, proxy_addr).await.unwrap();
+            let (raw_pkt, _) = backend_rx.recv().await.unwrap();
+            assert_eq!(28 + payload.len(), raw_pkt.len());
+            assert_eq!(b"\r\n\r\n\0\r\nQUIT\n", &raw_pkt[..12]);
+            assert_eq!(0x21, raw_pkt[12]);
+            assert_eq!(0x12, raw_pkt[13]);
+            assert_eq!(payload, &raw_pkt[28..]);
+
+            let (n, _) = tokio::time::timeout(
+                Duration::from_secs(1),
+                client.recv_from(&mut reply),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(reply[..n].starts_with(b"SG:"));
+            assert!(reply[..n].ends_with(payload));
+        }
+
+        let _ = stop_tx.send(true);
+        let _ = proxy_task.await;
+        backend_task.abort();
     }
 }
