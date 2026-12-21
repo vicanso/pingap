@@ -22,7 +22,21 @@ use std::sync::{LazyLock, Mutex};
 /// (and the upper bound on `limit` returned by [`recent_events`]).
 pub const MAX_RECENT_EVENTS: usize = 200;
 
+/// Maximum retained UTF-8 byte length for free-form [`RecentEvent`] strings
+/// (`uri` and `message`), including the `"..."` truncation suffix.
+pub const MAX_RECENT_EVENT_TEXT_BYTES: usize = 1024;
+
 const KIND_COUNT: usize = 5;
+
+fn truncate_recent_text(text: &mut String) {
+    if text.len() <= MAX_RECENT_EVENT_TEXT_BYTES {
+        return;
+    }
+    let limit =
+        text.floor_char_boundary(MAX_RECENT_EVENT_TEXT_BYTES.saturating_sub(3));
+    text.truncate(limit);
+    text.push_str("...");
+}
 
 /// Category of an event captured in the in-memory ring buffers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,6 +138,10 @@ pub fn record_recent_event(mut event: RecentEvent) {
     if event.ts == 0 {
         event.ts = now_sec();
     }
+    if let Some(uri) = event.uri.as_mut() {
+        truncate_recent_text(uri);
+    }
+    truncate_recent_text(&mut event.message);
     let bucket = &RECENT_EVENTS[event.kind.bucket_index()];
     let mut ring = bucket.lock().unwrap_or_else(|e| e.into_inner());
     if ring.len() >= MAX_RECENT_EVENTS {
@@ -359,5 +377,43 @@ mod tests {
         for pair in clamped_max.windows(2) {
             assert!(pair[0].id > pair[1].id);
         }
+    }
+
+    #[test]
+    fn test_recent_event_truncates_long_uri_and_message_on_utf8_boundary() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let short_uri = "/ok?a=1".to_string();
+        let short_msg = "ok".to_string();
+        // 1020 ASCII bytes + 4-byte emoji (bytes 1020..1024) + more -> truncates
+        // cleanly back to byte 1020 + "..." (1023 bytes <= 1024).
+        let long_utf8 = format!("{}🦀tail", "a".repeat(1020));
+        let long_ascii = "x".repeat(2048);
+
+        record_recent_event(RecentEvent {
+            kind: RecentEventKind::Status5xx,
+            uri: Some(short_uri.clone()),
+            message: short_msg.clone(),
+            ..Default::default()
+        });
+        record_recent_event(RecentEvent {
+            kind: RecentEventKind::Status5xx,
+            uri: Some(long_utf8.clone()),
+            message: long_ascii,
+            ..Default::default()
+        });
+
+        let events = recent_events(Some(RecentEventKind::Status5xx), 2);
+        let truncated = &events[0];
+        let untouched = &events[1];
+        assert_eq!(Some(short_uri), untouched.uri);
+        assert_eq!(short_msg, untouched.message);
+
+        let truncated_uri = truncated.uri.as_deref().unwrap();
+        assert_eq!(true, truncated_uri.len() <= MAX_RECENT_EVENT_TEXT_BYTES);
+        assert_eq!(1023, truncated_uri.len());
+        assert_eq!(true, truncated_uri.ends_with("..."));
+        assert_eq!(format!("{}...", "a".repeat(1020)), truncated_uri);
+        assert_eq!(MAX_RECENT_EVENT_TEXT_BYTES, truncated.message.len());
+        assert_eq!(true, truncated.message.ends_with("..."));
     }
 }

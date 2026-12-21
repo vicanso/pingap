@@ -374,7 +374,7 @@ pub struct ConnectionInfo {
     /// A unique identifier for the connection.
     pub id: usize,
     /// The IP address of the client.
-    pub client_ip: Option<String>,
+    pub client_ip: Option<AddrStr>,
     /// The remote address of the client connection.
     pub remote_addr: Option<AddrStr>,
     /// The remote port of the client connection.
@@ -476,6 +476,9 @@ pub struct Timing {
     /// The total duration of the client connection in milliseconds.
     /// May be large for reused connections.
     pub connection_duration: u64,
+    /// Downstream TCP connection establishment timestamp in Unix milliseconds,
+    /// captured when `connection_duration` is deferred lazily on HTTP/1.1.
+    pub tcp_established_ms: u64,
     /// The duration of the TLS handshake with the client in milliseconds.
     pub tls_handshake: Option<i32>,
     /// The total duration to connect to the upstream server in milliseconds.
@@ -520,6 +523,17 @@ impl Timing {
         self.completed_elapsed
             .unwrap_or_else(|| self.created_at.elapsed())
     }
+
+    #[inline]
+    pub(crate) fn resolved_connection_duration(&self) -> u64 {
+        if self.connection_duration > 0 {
+            self.connection_duration
+        } else if self.tcp_established_ms > 0 {
+            now_ms().saturating_sub(self.tcp_established_ms)
+        } else {
+            0
+        }
+    }
 }
 
 impl Default for Timing {
@@ -528,6 +542,7 @@ impl Default for Timing {
             created_at: Instant::now(),
             completed_elapsed: None,
             connection_duration: 0,
+            tcp_established_ms: 0,
             tls_handshake: None,
             upstream_connect: None,
             upstream_tcp_connect: None,
@@ -1766,11 +1781,24 @@ pub(crate) fn timing_to_ms(timing: Option<&Option<TimingDigest>>) -> u64 {
 /// Used for metrics and logging connection details.
 #[inline]
 pub fn get_digest_detail(digest: &Digest) -> DigestDetail {
+    get_digest_detail_for(digest, true)
+}
+
+/// Extracts timing and TLS information from a connection digest, optionally
+/// skipping the wall-clock `now_ms()` check when `measure_connection_time` is
+/// `false` (for example on HTTP/1.1 where keepalive reuse is signaled directly).
+#[inline]
+pub fn get_digest_detail_for(
+    digest: &Digest,
+    measure_connection_time: bool,
+) -> DigestDetail {
     let tcp_established = timing_to_ms(digest.timing_digest.first());
     let mut connection_time = 0;
-    let now = now_ms();
-    if tcp_established > 0 && tcp_established < now {
-        connection_time = now - tcp_established;
+    if measure_connection_time && tcp_established > 0 {
+        let now = now_ms();
+        if tcp_established < now {
+            connection_time = now - tcp_established;
+        }
     }
     let connection_reused = connection_time > 100;
     // The first entry is the transport layer, the last one the outermost
@@ -2265,10 +2293,13 @@ impl Ctx {
                 append_time!(self.timing.upstream_connection_duration, human)
             },
             CtxLogField::ConnectionTime => {
-                append_time!(Some(self.timing.connection_duration))
+                append_time!(Some(self.timing.resolved_connection_duration()))
             },
             CtxLogField::ConnectionTimeHuman => {
-                append_time!(Some(self.timing.connection_duration), human)
+                append_time!(
+                    Some(self.timing.resolved_connection_duration()),
+                    human
+                )
             },
 
             // Other fields
@@ -3784,6 +3815,30 @@ mod tests {
         let detail = get_digest_detail(&digest);
         assert_eq!(detail.tcp_connect, Some(12));
         assert_eq!(detail.tls_handshake, None);
+    }
+
+    #[test]
+    fn test_get_digest_detail_without_clock_and_lazy_connection_time() {
+        let digest = Digest {
+            timing_digest: vec![Some(TimingDigest {
+                established_ts: SystemTime::UNIX_EPOCH
+                    .checked_add(Duration::from_secs(5))
+                    .unwrap(),
+                ..Default::default()
+            })],
+            ..Default::default()
+        };
+        let detail = get_digest_detail_for(&digest, false);
+        assert_eq!(5000, detail.tcp_established);
+        assert_eq!(0, detail.connection_time);
+        assert_eq!(false, detail.connection_reused);
+
+        let mut ctx = Ctx::default();
+        ctx.timing.tcp_established_ms = now_ms().saturating_sub(250).max(1);
+        let mut buf = BytesMut::new();
+        ctx.append_log_value(&mut buf, "connection_time");
+        let ms: u64 = std::str::from_utf8(&buf).unwrap().parse().unwrap();
+        assert_eq!(true, (200..=5000).contains(&ms));
     }
 
     #[test]

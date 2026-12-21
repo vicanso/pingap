@@ -323,7 +323,8 @@ fn verified_address(session: &Session, ctx: &Ctx) -> String {
         return ctx
             .conn
             .client_ip
-            .clone()
+            .as_deref()
+            .map(str::to_string)
             .unwrap_or_else(|| pingap_core::get_client_ip(session));
     }
     ctx.conn

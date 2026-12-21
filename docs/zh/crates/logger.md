@@ -206,7 +206,7 @@ json      {"when":{when},"remote":{remote},"client_ip":{client_ip},"host":{host}
 - **`stdout` 或 `stderr`**，适合由容器收集标准输出的场景。`/dev/stdout` 与 `/dev/stderr` 含义相同；若当作文件路径，它们会被加上轮转后缀。
 - **`syslog://` URL**，本机或远程，参数见下文[配置](#配置)。每行是一条消息，因此 JSON 格式会以每条消息一个对象的形式到达。
 
-它们都支持 `channel_buffer`（排队等待写出的行数，满了之后新的行会被丢弃，默认 1000）与 `flush_timeout`（默认 `10s`）：日志由后台任务写出，文件按这个间隔刷盘，标准输出与标准错误则每写完一批就刷新，便于实时查看。
+它们都支持 `channel_buffer`（排队等待写出的行数，满了之后新的行会被丢弃，默认 8192）与 `flush_timeout`（默认 `10s`）：日志由后台任务写出，文件按这个间隔刷盘，标准输出与标准错误则每写完一批就刷新，便于实时查看。
 
 第一个词后面跟着格式时，这个词总会被当作输出目标：`ACCESS {status}` 会写入名为 `ACCESS` 的文件。要写入应用日志，自定义格式请以标签开头。
 
@@ -345,7 +345,7 @@ json      {"when":{when},"stream":{stream},"client_ip":{client_ip},"client_addr"
 
 - **文件日志：** `"/path/to/file.log?rolling=daily"`
   - `rolling`：`daily`（默认）、`hourly`、`minutely`、`never`，其他值会被拒绝。轮转边界与文件名后缀（`file.log.YYYY-MM-DD[-HH[-MM]]`）使用 **UTC**，不是机器所在时区：UTC+8 的机器上 daily 文件在本地 08:00 切换，本地 18:00 写入的日志落在 `-10` 的小时文件里。这是 `tracing-appender` 的行为，它没有时区选项；日志行内的时间戳仍是本地时间。
-  - 访问日志还接受 `channel_buffer`（等待写入的行数上限，默认 1000）和 `flush_timeout`（默认 `10s`）。应用日志不接受这两个，写了会和其他未知参数一样打警告。
+  - 访问日志还接受 `channel_buffer`（等待写入的行数上限，默认 8192）和 `flush_timeout`（默认 `10s`）。应用日志不接受这两个，写了会和其他未知参数一样打警告。
   - `keep`（访问日志）：日志轮转出来的文件保留多久，如 `keep=14d`。更早的文件在服务启动时以及此后每小时清理一次，压缩过的（`.gz`、`.zst`）和没压缩的都算，按最后写入时间判断。和压缩一样只处理这个日志自己轮转出来的文件；正在写的文件不会被删除。不配置时和以前一样永久保留。写到单个文件、`rolling=never` 的日志没有轮转文件，这种情况见[配合 logrotate 轮转](#配合-logrotate-轮转)。`keep`、`rolling`、`flush_timeout`、`channel_buffer` 解析不了或者为 0，在启动和 `pingap -t` 时报错；文件打不开在启动时报错（`-t` 不打开日志文件）。
   - 路径上的参数只有这些。不在其中的参数在打开日志时会打一条警告，并且不起作用；本文档以前把压缩相关的设置列成了路径参数。
 

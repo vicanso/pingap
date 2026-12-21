@@ -785,7 +785,10 @@ impl LineSource<'_> {
             TagCategory::ClientIp => match &ctx.conn.client_ip {
                 Some(client_ip) => put_value(buf, client_ip.as_bytes()),
                 None => {
-                    let client_ip = pingap_core::get_client_ip(session);
+                    let client_ip = pingap_core::resolve_client_ip_str(
+                        session,
+                        ctx.conn.remote_addr.as_deref(),
+                    );
                     put_value(buf, client_ip.as_bytes())
                 },
             },
@@ -1230,7 +1233,7 @@ mod tests {
         let ctx = Ctx {
             conn: ConnectionInfo {
                 remote_addr: Some("10.1.1.1".into()),
-                client_ip: Some("1.1.1.1".to_string()),
+                client_ip: Some("1.1.1.1".into()),
                 tls_version: Some("1.2".into()),
                 ..Default::default()
             },
@@ -1294,7 +1297,7 @@ mod tests {
         let session = json_session(&[]).await;
         let ctx = Ctx {
             conn: ConnectionInfo {
-                client_ip: Some("1.1.1.1".to_string()),
+                client_ip: Some("1.1.1.1".into()),
                 ..Default::default()
             },
             upstream: UpstreamInfo {
@@ -1752,5 +1755,20 @@ mod tests {
         let line =
             String::from_utf8(parser.format(&session, &ctx).to_vec()).unwrap();
         assert_eq!("4242ms 4.2s", line);
+
+        // Uncached `{client_ip}` borrows directly from `remote_addr` or headers.
+        let remote_ctx = Ctx {
+            conn: ConnectionInfo {
+                remote_addr: Some("198.51.100.8".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let ip_parser = Parser::from("{client_ip}");
+        assert_eq!(
+            "198.51.100.8",
+            String::from_utf8(ip_parser.format(&session, &remote_ctx).to_vec())
+                .unwrap()
+        );
     }
 }

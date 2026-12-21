@@ -254,7 +254,7 @@ A destination is one of:
   arrives as one object per message.
 
 All of them also take `channel_buffer` (lines queued before new ones are
-dropped, default 1000) and `flush_timeout` (default `10s`): lines are written
+dropped, default 8192) and `flush_timeout` (default `10s`): lines are written
 by a background task, and a file is flushed on that timer while standard
 output and error are flushed after every batch, so they can be followed live.
 
@@ -433,7 +433,7 @@ The logger is configured via a URI-like string in the `log` field of `LoggerPara
 
 - **File Logging:** `"/path/to/file.log?rolling=daily"`
   - `rolling`: `daily` (default), `hourly`, `minutely`, `never`; any other value is rejected. Rotation boundaries and the file name suffix (`file.log.YYYY-MM-DD[-HH[-MM]]`) use **UTC**, not the machine's local time zone: on a UTC+8 host a daily file switches at 08:00 local time and an entry written at 18:00 local lands in the `-10` hourly file. This comes from `tracing-appender`, which has no time zone option; the timestamps inside the log lines are local time.
-  - An access log also takes `channel_buffer` (lines held for the writer, default 1000) and `flush_timeout` (default `10s`). The application log does not: there they are reported like any other unknown parameter.
+  - An access log also takes `channel_buffer` (lines held for the writer, default 8192) and `flush_timeout` (default `10s`). The application log does not: there they are reported like any other unknown parameter.
   - `keep` (access log): how long the files the log rotated are kept, `keep=14d`. Older ones are removed when the server starts and then every hour, compressed (`.gz`, `.zst`) or not, by when they were last written. Only the files this log rotated itself, as for the compression; the file being written is never removed. Without it they are kept for good, as before. A log written to one file with `rolling=never` has no rotated files, see [Rotating with logrotate](#rotating-with-logrotate) for that. A `keep`, `rolling`, `flush_timeout` or `channel_buffer` that does not parse, or is zero, is an error at startup and for `pingap -t`; a file that can not be opened is an error at startup (`-t` opens no log).
   - These are all the parameters of the path. One that is not among them is reported with a warning when the log is opened and has no effect; this README used to list the settings of the compression here as if they were parameters.
 

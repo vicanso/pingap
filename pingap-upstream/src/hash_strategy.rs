@@ -13,7 +13,8 @@
 // limitations under the License.
 
 use pingap_core::{
-    get_client_ip, get_cookie_value, get_query_value, get_req_header_value,
+    AddrStr, get_cookie_value, get_query_value, get_req_header_value,
+    resolve_client_ip_str,
 };
 use pingora::proxy::Session;
 use std::borrow::Cow;
@@ -38,7 +39,7 @@ impl HashStrategy {
     pub fn get_value<'a>(
         &self,
         session: &'a Session,
-        client_ip: &'a mut Option<String>,
+        client_ip: &'a mut Option<AddrStr>,
     ) -> Cow<'a, str> {
         match self {
             HashStrategy::Url => {
@@ -54,7 +55,8 @@ impl HashStrategy {
             },
             HashStrategy::Ip => {
                 if client_ip.is_none() {
-                    *client_ip = Some(get_client_ip(session));
+                    let resolved = resolve_client_ip_str(session, None);
+                    *client_ip = Some(AddrStr::from(resolved.as_ref()));
                 }
                 Cow::Borrowed(client_ip.as_deref().unwrap_or_default())
             },
@@ -172,7 +174,7 @@ mod tests {
         assert_eq!("1.1.1.1", HashStrategy::Ip.get_value(&session, &mut none));
         // Ip strategy writes the resolved address back for reuse.
         assert_eq!(none.as_deref(), Some("1.1.1.1"));
-        let mut cached = Some("2.2.2.2".to_string());
+        let mut cached = Some("2.2.2.2".into());
         assert_eq!(
             "2.2.2.2",
             HashStrategy::Ip.get_value(&session, &mut cached)

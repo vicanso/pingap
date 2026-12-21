@@ -4152,6 +4152,7 @@ dependencies = [
  "ipnet",
  "itoa",
  "opentelemetry",
+ "parking_lot 0.13.0",
  "pingora",
  "pingora-limits",
  "pretty_assertions",

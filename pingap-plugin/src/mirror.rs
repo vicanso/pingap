@@ -788,7 +788,7 @@ mod tests {
         )
         .await;
         let mut ctx = Ctx::default();
-        ctx.conn.client_ip = Some("10.9.8.7".to_string());
+        ctx.conn.client_ip = Some("10.9.8.7".into());
         let result = plugin
             .handle_request(PluginStep::Request, &mut session, &mut ctx)
             .await

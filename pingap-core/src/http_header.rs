@@ -148,7 +148,7 @@ pub fn merge_cookie_headers(header: &mut RequestHeader) {
     let (Some(first), Some(second)) = (values.next(), values.next()) else {
         return;
     };
-    let mut merged = Vec::with_capacity(
+    let mut merged = BytesMut::with_capacity(
         first.len() + second.len() + 2 + values.size_hint().0 * 16,
     );
     merged.extend_from_slice(first.as_bytes());
@@ -156,7 +156,7 @@ pub fn merge_cookie_headers(header: &mut RequestHeader) {
         merged.extend_from_slice(b"; ");
         merged.extend_from_slice(value.as_bytes());
     }
-    if let Ok(value) = HeaderValue::from_bytes(&merged) {
+    if let Ok(value) = HeaderValue::from_maybe_shared(merged.freeze()) {
         let _ = header.insert_header(http::header::COOKIE, value);
     }
 }
@@ -410,7 +410,13 @@ pub fn convert_header_value(
             if has_trusted_proxies() {
                 match ctx.conn.client_ip.as_deref() {
                     Some(client_ip) => to_header_value(client_ip),
-                    None => to_header_value(&get_client_ip(session)),
+                    None => {
+                        let client_ip = resolve_client_ip_str(
+                            session,
+                            ctx.conn.remote_addr.as_deref(),
+                        );
+                        to_header_value(&client_ip)
+                    },
                 }
             } else {
                 ctx.conn.remote_addr.as_deref().and_then(to_header_value)
@@ -538,7 +544,7 @@ pub fn convert_header_value(
                     value_buf.extend_from_slice(b", ");
                 }
                 value_buf.extend_from_slice(remote_addr.as_bytes());
-                HeaderValue::from_bytes(&value_buf).ok()
+                HeaderValue::from_maybe_shared(value_buf.freeze()).ok()
             })
         },
         // If no predefined tag matches, it might be a different type of variable (e.g., `$http_...`).
@@ -849,7 +855,7 @@ fn parse_forwarded_ip(value: &str) -> Option<IpAddr> {
 fn forwarded_client_ip<'a>(
     values: impl DoubleEndedIterator<Item = &'a HeaderValue>,
     trusted: &TrustedProxies,
-) -> Option<String> {
+) -> Option<Cow<'a, str>> {
     let mut first_proxy = None;
     for value in values.rev() {
         // Entry by entry on the bytes, never the line as text. A line is
@@ -863,16 +869,23 @@ fn forwarded_client_ip<'a>(
             }
             // Not text, so not an address and not a trusted proxy.
             let Ok(item) = std::str::from_utf8(item) else {
-                return Some(String::from_utf8_lossy(item).into_owned());
+                return Some(Cow::Owned(
+                    String::from_utf8_lossy(item).into_owned(),
+                ));
             };
             match parse_forwarded_ip(item) {
                 Some(ip) if trusted.contains(ip) => first_proxy = Some(ip),
-                Some(ip) => return Some(ip.to_string()),
-                None => return Some(item.to_string()),
+                Some(ip) => {
+                    if IpAddr::from_str(item).is_ok_and(|raw| raw == ip) {
+                        return Some(Cow::Borrowed(item));
+                    }
+                    return Some(Cow::Owned(ip.to_string()));
+                },
+                None => return Some(Cow::Borrowed(item)),
             }
         }
     }
-    first_proxy.map(|ip| ip.to_string())
+    first_proxy.map(|ip| Cow::Owned(ip.to_string()))
 }
 
 /// Whether `basic.trusted_proxies` is set.
@@ -915,14 +928,106 @@ pub fn ensure_verified_client_ip<'a>(
 /// Ensures `ctx.conn.client_ip` is populated and returns a borrowed reference.
 ///
 /// Prefer this on the request path over calling [`get_client_ip`] repeatedly —
-/// the first call allocates once and subsequent callers reuse the cached value.
+/// IPv4 and IPv6 addresses are cached inline inside `ConnectionInfo::client_ip`
+/// (`AddrStr`) without heap allocation, and subsequent callers reuse them.
 #[inline]
 pub fn ensure_client_ip<'a>(session: &Session, ctx: &'a mut Ctx) -> &'a str {
     if ctx.conn.client_ip.is_none() {
-        ctx.conn.client_ip = Some(get_client_ip(session));
+        let ip =
+            resolve_client_ip_str(session, ctx.conn.remote_addr.as_deref());
+        ctx.conn.client_ip = Some(AddrStr::from(ip.as_ref()));
     }
     // Just inserted or already present — never None after the block above.
     ctx.conn.client_ip.as_deref().unwrap_or_default()
+}
+
+#[inline]
+fn borrow_or_format_peer<'a>(
+    peer: IpAddr,
+    remote_addr: Option<&'a str>,
+) -> Cow<'a, str> {
+    if let Some(addr) =
+        remote_addr.filter(|addr| *addr == AddrStr::from(peer).as_str())
+    {
+        return Cow::Borrowed(addr);
+    }
+    Cow::Owned(peer.to_string())
+}
+
+fn resolve_trusted_client_ip<'a>(
+    session: &'a Session,
+    remote_addr: Option<&'a str>,
+) -> Cow<'a, str> {
+    // Compare the address itself; formatting it only to parse it back
+    // would cost an allocation per request.
+    let Some(peer) = session
+        .client_addr()
+        .and_then(|addr| addr.as_inet())
+        .map(|addr| addr.ip().to_canonical())
+    else {
+        return Cow::Borrowed("");
+    };
+    let trusted = TRUSTED_PROXIES.load();
+    let Some(trusted) =
+        trusted.as_ref().filter(|trusted| trusted.contains(peer))
+    else {
+        return borrow_or_format_peer(peer, remote_addr);
+    };
+    let headers = &session.req_header().headers;
+    if let Some(ip) = forwarded_client_ip(
+        headers.get_all(HTTP_HEADER_X_FORWARDED_FOR).iter(),
+        trusted,
+    ) {
+        return ip;
+    }
+    if let Some(ip) = headers
+        .get(HTTP_HEADER_X_REAL_IP)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return Cow::Borrowed(ip);
+    }
+    borrow_or_format_peer(peer, remote_addr)
+}
+
+/// Resolves the client's IP address as a [`Cow<'a, str>`], borrowing directly
+/// from `X-Forwarded-For`, `X-Real-IP`, or `remote_addr` whenever possible to
+/// avoid per-request heap allocations.
+///
+/// Honouring of forwarded headers follows the same [`set_trusted_proxies`] rules
+/// as [`get_client_ip`].
+pub fn resolve_client_ip_str<'a>(
+    session: &'a Session,
+    remote_addr: Option<&'a str>,
+) -> Cow<'a, str> {
+    // When trusted proxies are configured, a direct (untrusted) peer's
+    // forwarded headers must be ignored to prevent client-IP spoofing.
+    if TRUSTED_PROXIES_ENABLED.load(Ordering::Relaxed) {
+        return resolve_trusted_client_ip(session, remote_addr);
+    }
+    // 1. Check `X-Forwarded-For`.
+    if let Some(value) = session.get_header(HTTP_HEADER_X_FORWARDED_FOR)
+        // Efficiently take the first IP without creating an intermediate Vec.
+        && let Ok(s) = value.to_str()
+        && let Some(trimmed_ip) =
+            s.split(',').next().map(str::trim).filter(|ip| !ip.is_empty())
+    {
+        return Cow::Borrowed(trimmed_ip);
+    }
+    // 2. Check `X-Real-IP`.
+    if let Some(value) = session.get_header(HTTP_HEADER_X_REAL_IP) {
+        return Cow::Borrowed(value.to_str().unwrap_or_default());
+    }
+    // 3. Fall back to the direct connection's remote address.
+    if let Some(addr) = remote_addr {
+        return Cow::Borrowed(addr);
+    }
+    if let Some((addr, _)) = get_remote_addr(session) {
+        return Cow::Owned(addr);
+    }
+    // If all checks fail, return an empty string.
+    Cow::Borrowed("")
 }
 
 /// Gets the client's IP address.
@@ -938,63 +1043,7 @@ pub fn ensure_client_ip<'a>(session: &Session, ctx: &'a mut Ctx) -> &'a str {
 /// 2. `X-Real-IP`
 /// 3. The remote address of the direct TCP connection
 pub fn get_client_ip(session: &Session) -> String {
-    // When trusted proxies are configured, a direct (untrusted) peer's
-    // forwarded headers must be ignored to prevent client-IP spoofing.
-    if TRUSTED_PROXIES_ENABLED.load(Ordering::Relaxed) {
-        // Compare the address itself; formatting it only to parse it back
-        // would cost an allocation per request.
-        let Some(peer) = session
-            .client_addr()
-            .and_then(|addr| addr.as_inet())
-            .map(|addr| addr.ip().to_canonical())
-        else {
-            return String::new();
-        };
-        let trusted = TRUSTED_PROXIES.load();
-        let Some(trusted) =
-            trusted.as_ref().filter(|trusted| trusted.contains(peer))
-        else {
-            return peer.to_string();
-        };
-        let headers = &session.req_header().headers;
-        if let Some(ip) = forwarded_client_ip(
-            headers.get_all(HTTP_HEADER_X_FORWARDED_FOR).iter(),
-            trusted,
-        ) {
-            return ip;
-        }
-        if let Some(ip) = headers
-            .get(HTTP_HEADER_X_REAL_IP)
-            .and_then(|value| value.to_str().ok())
-            .map(|value| value.trim())
-            .filter(|value| !value.is_empty())
-        {
-            return ip.to_string();
-        }
-        return peer.to_string();
-    }
-    // 1. Check `X-Forwarded-For`.
-    if let Some(value) = session.get_header(HTTP_HEADER_X_FORWARDED_FOR) {
-        // Efficiently take the first IP without creating an intermediate Vec.
-        if let Ok(s) = value.to_str()
-            && let Some(ip) = s.split(',').next()
-        {
-            let trimmed_ip = ip.trim();
-            if !trimmed_ip.is_empty() {
-                return trimmed_ip.to_string();
-            }
-        }
-    }
-    // 2. Check `X-Real-IP`.
-    if let Some(value) = session.get_header(HTTP_HEADER_X_REAL_IP) {
-        return value.to_str().unwrap_or_default().to_string();
-    }
-    // 3. Fall back to the direct connection's remote address.
-    if let Some((addr, _)) = get_remote_addr(session) {
-        return addr;
-    }
-    // If all checks fail, return an empty string.
-    "".to_string()
+    resolve_client_ip_str(session, None).into_owned()
 }
 
 /// A convenient helper to get a header value as a `&str` from a `RequestHeader`.
@@ -1942,7 +1991,7 @@ mod tests {
             resolve("$forwarded_host", &session, &ctx)
         );
         // The client ip that was worked out for the request is the one.
-        ctx.conn.client_ip = Some("203.0.113.9".to_string());
+        ctx.conn.client_ip = Some("203.0.113.9".into());
         assert_eq!(
             Some("203.0.113.9".to_string()),
             resolve("$client_ip", &session, &ctx)
@@ -1976,7 +2025,7 @@ mod tests {
                 .iter()
                 .map(|line| HeaderValue::from_str(line).unwrap())
                 .collect();
-            forwarded_client_ip(values.iter(), &trusted)
+            forwarded_client_ip(values.iter(), &trusted).map(Cow::into_owned)
         };
         let ip = |value: &str| Some(value.to_string());
 
@@ -2034,12 +2083,14 @@ mod tests {
         assert_eq!(
             ip("9.9.9.9"),
             forwarded_client_ip([&line].into_iter(), &trusted)
+                .map(Cow::into_owned)
         );
         let line = HeaderValue::from_bytes(b"6.6.6.6, \xff, 9.9.9.9, 10.0.0.2")
             .unwrap();
         assert_eq!(
             ip("9.9.9.9"),
             forwarded_client_ip([&line].into_iter(), &trusted)
+                .map(Cow::into_owned)
         );
     }
 
@@ -2066,7 +2117,7 @@ mod tests {
         let values = [HeaderValue::from_static("9.9.9.9, ::ffff:192.168.1.7")];
         assert_eq!(
             Some("9.9.9.9".to_string()),
-            forwarded_client_ip(values.iter(), &trusted)
+            forwarded_client_ip(values.iter(), &trusted).map(Cow::into_owned)
         );
 
         // `::/0` is still every IPv6 address and no IPv4 address.
@@ -2734,5 +2785,37 @@ mod tests {
 
         set_trusted_proxies(&None);
         assert_eq!(false, has_trusted_proxies());
+    }
+
+    #[tokio::test]
+    async fn test_resolve_client_ip_str_borrowing_and_addr_str() {
+        let _guard = TRUSTED_PROXIES_TEST_LOCK.lock().await;
+        set_trusted_proxies(&None);
+
+        let xff_session =
+            new_test_session(&["X-Forwarded-For: 198.51.100.7, 10.0.0.1"], "/")
+                .await;
+        let borrowed_xff =
+            resolve_client_ip_str(&xff_session, Some("127.0.0.1"));
+        assert_eq!(true, matches!(borrowed_xff, Cow::Borrowed("198.51.100.7")));
+
+        let xri_session =
+            new_test_session(&["X-Real-IP: 2001:db8::42"], "/").await;
+        let borrowed_xri =
+            resolve_client_ip_str(&xri_session, Some("127.0.0.1"));
+        assert_eq!(true, matches!(borrowed_xri, Cow::Borrowed("2001:db8::42")));
+
+        let plain_session = new_test_session(&[], "/").await;
+        let borrowed_remote =
+            resolve_client_ip_str(&plain_session, Some("192.0.2.99"));
+        assert_eq!(
+            true,
+            matches!(borrowed_remote, Cow::Borrowed("192.0.2.99"))
+        );
+
+        let mut ctx = Ctx::default();
+        ctx.conn.remote_addr = Some("192.0.2.99".into());
+        assert_eq!("198.51.100.7", ensure_client_ip(&xff_session, &mut ctx));
+        assert_eq!(Some("198.51.100.7"), ctx.conn.client_ip.as_deref());
     }
 }

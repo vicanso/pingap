@@ -51,7 +51,7 @@ use pingap_core::{
     ResponseBodyPluginResult, ResponsePluginResult, downstream_will_reuse,
     get_cache_key,
 };
-use pingap_core::{HTTP_HEADER_NAME_X_REQUEST_ID, get_digest_detail};
+use pingap_core::{HTTP_HEADER_NAME_X_REQUEST_ID, get_digest_detail_for};
 use pingap_location::{Location, LocationProvider, ServerLocationRoute};
 use pingap_logger::{
     AccessLogFilter, Parser, check_access_log_target,
@@ -1563,14 +1563,17 @@ impl Server {
         }
         // get digest of timing and tls
         if let Some(digest) = session.digest() {
-            let digest_detail = get_digest_detail(digest);
-            ctx.timing.connection_duration = digest_detail.connection_time;
-            // HTTP/1: pingora already told us about keepalive reuse through
-            // on_connection_reuse(), which runs before this. HTTP/2 streams
-            // share one connection with no such signal, so only there is the
-            // "older than 100 ms" guess still applied.
-            if session.is_http2() {
+            let is_http2 = session.is_http2();
+            let digest_detail = get_digest_detail_for(digest, is_http2);
+            if is_http2 {
+                ctx.timing.connection_duration = digest_detail.connection_time;
+                // HTTP/1: pingora already told us about keepalive reuse through
+                // on_connection_reuse(), which runs before this. HTTP/2 streams
+                // share one connection with no such signal, so only there is the
+                // "older than 100 ms" guess still applied.
                 ctx.conn.reused = digest_detail.connection_reused;
+            } else {
+                ctx.timing.tcp_established_ms = digest_detail.tcp_established;
             }
 
             // The handshake only costs the first request on a connection.
@@ -2618,7 +2621,8 @@ fn build_request_recent_event(
     let client_ip = ctx
         .conn
         .client_ip
-        .clone()
+        .as_deref()
+        .map(str::to_string)
         .or_else(|| ctx.conn.remote_addr.as_deref().map(str::to_string));
     pingap_core::RecentEvent {
         kind,
@@ -2971,8 +2975,8 @@ impl ProxyHttp for Server {
             None
         } else {
             location
-                .as_ref()
-                .map(|location| location.fallback_upstream().to_string())
+                .as_deref()
+                .map(|location| location.fallback_upstream())
                 .filter(|name| !name.is_empty())
         };
         // Told by an upstream being recorded already, not by `retries`:
@@ -3037,7 +3041,7 @@ impl ProxyHttp for Server {
         }
         if let Some(upstream) = fallback.and_then(|name| {
             get_upstream_with_variables(
-                &name,
+                name,
                 ctx,
                 self.upstream_provider.as_ref(),
             )
@@ -4019,7 +4023,7 @@ impl ProxyHttp for Server {
                 target: LOG_TARGET,
                 error = %e,
                 remote_addr = ctx.conn.remote_addr.as_deref(),
-                client_ip = ctx.conn.client_ip,
+                client_ip = ctx.conn.client_ip.as_deref(),
                 user_agent,
                 error_type,
                 method,
@@ -4051,7 +4055,7 @@ impl ProxyHttp for Server {
                 target: LOG_TARGET,
                 error = %e,
                 remote_addr = ctx.conn.remote_addr.as_deref(),
-                client_ip = ctx.conn.client_ip,
+                client_ip = ctx.conn.client_ip.as_deref(),
                 user_agent,
                 error_type,
                 method,
@@ -4066,7 +4070,7 @@ impl ProxyHttp for Server {
                 target: LOG_TARGET,
                 error = %e,
                 remote_addr = ctx.conn.remote_addr.as_deref(),
-                client_ip = ctx.conn.client_ip,
+                client_ip = ctx.conn.client_ip.as_deref(),
                 user_agent,
                 error_type,
                 method,
@@ -4332,6 +4336,7 @@ mod tests {
 
     #[test]
     fn test_get_digest_detail() {
+        use pingap_core::get_digest_detail;
         let digest = Digest {
             timing_digest: vec![Some(TimingDigest {
                 established_ts: SystemTime::UNIX_EPOCH

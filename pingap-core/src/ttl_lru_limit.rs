@@ -198,8 +198,24 @@ pub struct QuotaDelta {
     pub delta: u64,
 }
 
+#[repr(align(128))]
+#[derive(Debug)]
+struct AlignedShard<T>(parking_lot::Mutex<T>);
+
+impl<T> AlignedShard<T> {
+    #[inline]
+    fn new(value: T) -> Self {
+        Self(parking_lot::Mutex::new(value))
+    }
+
+    #[inline]
+    fn lock(&self) -> parking_lot::MutexGuard<'_, T> {
+        self.0.lock()
+    }
+}
+
 struct PendingDeltaTracker {
-    shards: [std::sync::Mutex<AHashMap<(u64, u64), u64>>; PENDING_DELTA_SHARDS],
+    shards: [AlignedShard<AHashMap<(u64, u64), u64>>; PENDING_DELTA_SHARDS],
     has_pending: AtomicBool,
     max_per_shard: usize,
 }
@@ -211,9 +227,7 @@ impl PendingDeltaTracker {
             .div_ceil(PENDING_DELTA_SHARDS)
             .max(MIN_PENDING_PER_SHARD);
         Self {
-            shards: std::array::from_fn(|_| {
-                std::sync::Mutex::new(AHashMap::new())
-            }),
+            shards: std::array::from_fn(|_| AlignedShard::new(AHashMap::new())),
             has_pending: AtomicBool::new(false),
             max_per_shard,
         }
@@ -224,9 +238,7 @@ impl PendingDeltaTracker {
             return;
         }
         let shard_idx = (key_hash as usize) & (PENDING_DELTA_SHARDS - 1);
-        let mut map = self.shards[shard_idx]
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut map = self.shards[shard_idx].lock();
         if let Some(existing) = map.get_mut(&(epoch, key_hash)) {
             *existing = existing.saturating_add(delta);
         } else if map.len() < self.max_per_shard {
@@ -245,7 +257,7 @@ impl PendingDeltaTracker {
         let mut deltas = Vec::new();
         for shard in &self.shards {
             let drained = {
-                let mut map = shard.lock().unwrap_or_else(|e| e.into_inner());
+                let mut map = shard.lock();
                 if map.is_empty() {
                     continue;
                 }
@@ -268,8 +280,9 @@ impl PendingDeltaTracker {
 struct ClusterSyncState {
     bucket: String,
     pending: PendingDeltaTracker,
-    registry:
-        std::sync::Mutex<Option<std::sync::Weak<super::ClusterQuotaRegistry>>>,
+    registry: parking_lot::Mutex<
+        Option<std::sync::Weak<super::ClusterQuotaRegistry>>,
+    >,
 }
 
 fn clustered_key_hash(bucket: &str, key: &str) -> u64 {
@@ -291,8 +304,8 @@ pub struct ExactRate {
     max_keys: usize,
     interval_ms: u64,
     interval: Duration,
-    ufo: TinyUfo<u64, Arc<std::sync::Mutex<ExactRateWindow>>>,
-    init_locks: [std::sync::Mutex<()>; 16],
+    ufo: TinyUfo<u64, Arc<parking_lot::Mutex<ExactRateWindow>>>,
+    init_locks: [AlignedShard<()>; 16],
     hasher: RandomState,
     cluster_sync: Option<ClusterSyncState>,
 }
@@ -346,7 +359,7 @@ impl ExactRate {
             Some(ClusterSyncState {
                 bucket: bucket.into(),
                 pending: PendingDeltaTracker::new(max_keys),
-                registry: std::sync::Mutex::new(None),
+                registry: parking_lot::Mutex::new(None),
             }),
         )
     }
@@ -365,7 +378,7 @@ impl ExactRate {
             interval_ms,
             interval,
             ufo: TinyUfo::new(cap, cap),
-            init_locks: std::array::from_fn(|_| std::sync::Mutex::new(())),
+            init_locks: std::array::from_fn(|_| AlignedShard::new(())),
             hasher: RandomState::new(),
             cluster_sync,
         }
@@ -382,8 +395,7 @@ impl ExactRate {
         registry: &Arc<super::ClusterQuotaRegistry>,
     ) {
         if let Some(sync) = &self.cluster_sync {
-            let mut guard =
-                sync.registry.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = sync.registry.lock();
             *guard = Some(Arc::downgrade(registry));
         }
     }
@@ -413,18 +425,16 @@ impl ExactRate {
         &self,
         key_hash: u64,
         epoch: u64,
-    ) -> Arc<std::sync::Mutex<ExactRateWindow>> {
+    ) -> Arc<parking_lot::Mutex<ExactRateWindow>> {
         if let Some(window) = self.ufo.get(&key_hash) {
             return window;
         }
         let shard = (key_hash as usize) & (self.init_locks.len() - 1);
-        let _guard = self.init_locks[shard]
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _guard = self.init_locks[shard].lock();
         if let Some(window) = self.ufo.get(&key_hash) {
             return window;
         }
-        let entry = Arc::new(std::sync::Mutex::new(ExactRateWindow {
+        let entry = Arc::new(parking_lot::Mutex::new(ExactRateWindow {
             epoch,
             prev: 0,
             curr: 0,
@@ -444,7 +454,7 @@ impl ExactRate {
         let key_hash = self.hash_key(key);
         let window = self.get_or_insert(key_hash, epoch);
 
-        let mut guard = window.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = window.lock();
         guard.roll_to(epoch);
         let candidate = guard.estimate(fraction) + 1.0;
         let accepted = candidate <= max;
@@ -475,7 +485,7 @@ impl ExactRate {
         let Some(window) = self.ufo.get(&key_hash) else {
             return (0.0, 0);
         };
-        let mut guard = window.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = window.lock();
         guard.roll_to(epoch);
         let estimate = guard.estimate(fraction);
         let reset = exact_seconds_to_reset(
@@ -500,7 +510,7 @@ impl ExactRate {
         let key_hash = self.hash_key(key);
         let window = self.get_or_insert(key_hash, epoch);
 
-        let mut guard = window.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = window.lock();
         guard.roll_to(epoch);
         guard.curr = guard.curr.saturating_add(tokens);
         let estimate = guard.estimate(fraction);
@@ -554,7 +564,7 @@ impl ExactRate {
         };
 
         let window = self.get_or_insert(item.key_hash, local_epoch);
-        let mut guard = window.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = window.lock();
         guard.roll_to(local_epoch);
         if add_to_curr {
             guard.curr = guard.curr.saturating_add(item.delta);
@@ -589,7 +599,6 @@ impl Drop for ExactRate {
         let reg = sync
             .registry
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .and_then(std::sync::Weak::upgrade);
         let Some(reg) = reg else {
@@ -607,8 +616,8 @@ const EXACT_INFLIGHT_SHARDS: usize = 16;
 
 #[derive(Debug)]
 struct ExactInflightState {
-    shards: [std::sync::Mutex<AHashMap<u64, Arc<AtomicIsize>>>;
-        EXACT_INFLIGHT_SHARDS],
+    shards:
+        [AlignedShard<AHashMap<u64, Arc<AtomicIsize>>>; EXACT_INFLIGHT_SHARDS],
     max_keys: usize,
     active_keys: AtomicUsize,
 }
@@ -635,7 +644,7 @@ impl ExactInflight {
         Self {
             state: Arc::new(ExactInflightState {
                 shards: std::array::from_fn(|_| {
-                    std::sync::Mutex::new(AHashMap::new())
+                    AlignedShard::new(AHashMap::new())
                 }),
                 max_keys: max_keys.max(1),
                 active_keys: AtomicUsize::new(0),
@@ -652,9 +661,7 @@ impl ExactInflight {
         // Increment inside the shard lock so a concurrent Drop cannot observe
         // a zero count and remove the entry before this thread bumps it.
         let acquired = {
-            let mut map = self.state.shards[shard_idx]
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut map = self.state.shards[shard_idx].lock();
             if let Some(existing) = map.get(&key_hash) {
                 let value = existing.fetch_add(1, Ordering::AcqRel) + 1;
                 Some((Arc::clone(existing), value))
@@ -704,9 +711,7 @@ impl Drop for ExactInflightGuard {
             return;
         }
         let shard_idx = (self.key_hash as usize) & (EXACT_INFLIGHT_SHARDS - 1);
-        let mut map = self.state.shards[shard_idx]
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut map = self.state.shards[shard_idx].lock();
         if let Some(stored) = map.get(&self.key_hash)
             && Arc::ptr_eq(stored, &counter)
             && stored.load(Ordering::Acquire) <= 0
@@ -903,7 +908,7 @@ mod test {
         drop(held);
         assert_eq!(0, inflight.state.active_keys.load(Ordering::Acquire));
         for shard in &inflight.state.shards {
-            assert_eq!(true, shard.lock().unwrap().is_empty());
+            assert_eq!(true, shard.lock().is_empty());
         }
     }
 
@@ -926,7 +931,7 @@ mod test {
                         };
                         let shard_idx = (guard.key_hash as usize)
                             & (super::EXACT_INFLIGHT_SHARDS - 1);
-                        let map = hot.state.shards[shard_idx].lock().unwrap();
+                        let map = hot.state.shards[shard_idx].lock();
                         let stored = map
                             .get(&guard.key_hash)
                             .expect("live guard key missing from shard map");
@@ -943,7 +948,7 @@ mod test {
         }
         assert_eq!(0, hot.state.active_keys.load(Ordering::Acquire));
         for shard in &hot.state.shards {
-            assert_eq!(true, shard.lock().unwrap().is_empty());
+            assert_eq!(true, shard.lock().is_empty());
         }
 
         // 2. Multi-key contention across shards at max_keys saturation:
@@ -972,7 +977,7 @@ mod test {
         }
         assert_eq!(0, capped.state.active_keys.load(Ordering::Acquire));
         for shard in &capped.state.shards {
-            assert_eq!(true, shard.lock().unwrap().is_empty());
+            assert_eq!(true, shard.lock().is_empty());
         }
     }
 
@@ -1137,7 +1142,7 @@ mod test {
         // Seed local traffic in the previous epoch before the window rolls.
         let window = rate.get_or_insert(key_hash, local_epoch - 1);
         {
-            let mut guard = window.lock().unwrap();
+            let mut guard = window.lock();
             guard.prev = 99;
             guard.curr = 7;
         }
@@ -1160,7 +1165,7 @@ mod test {
             ])
         );
         {
-            let guard = window.lock().unwrap();
+            let guard = window.lock();
             assert_eq!(local_epoch - 1, guard.epoch);
             assert_eq!(99, guard.prev);
             assert_eq!(7, guard.curr);
@@ -1176,7 +1181,7 @@ mod test {
             }])
         );
         {
-            let guard = window.lock().unwrap();
+            let guard = window.lock();
             assert_eq!(local_epoch, guard.epoch);
             assert_eq!(18, guard.prev);
             assert_eq!(0, guard.curr);
@@ -1192,7 +1197,7 @@ mod test {
             }])
         );
         {
-            let guard = window.lock().unwrap();
+            let guard = window.lock();
             assert_eq!(local_epoch, guard.epoch);
             assert_eq!(18, guard.prev);
             assert_eq!(3, guard.curr);
@@ -1208,7 +1213,7 @@ mod test {
             }])
         );
         {
-            let guard = window.lock().unwrap();
+            let guard = window.lock();
             assert_eq!(local_epoch, guard.epoch);
             assert_eq!(18, guard.prev);
             assert_eq!(8, guard.curr);
@@ -1291,5 +1296,28 @@ mod test {
             },
         ]);
         assert_eq!(true, rate.drain_local_deltas().is_empty());
+    }
+
+    #[test]
+    fn test_aligned_shards_and_parking_lot_locks() {
+        assert_eq!(128, align_of::<super::AlignedShard<()>>());
+        let tracker = super::PendingDeltaTracker::new(256);
+        let addr0 = std::ptr::from_ref(&tracker.shards[0]) as usize;
+        let addr1 = std::ptr::from_ref(&tracker.shards[1]) as usize;
+        assert_eq!(true, addr1.saturating_sub(addr0) >= 128);
+        assert_eq!(0, addr0 % 128);
+        assert_eq!(0, addr1 % 128);
+
+        let inflight = super::ExactInflight::new(64);
+        let inf0 = std::ptr::from_ref(&inflight.state.shards[0]) as usize;
+        let inf1 = std::ptr::from_ref(&inflight.state.shards[1]) as usize;
+        assert_eq!(true, inf1.saturating_sub(inf0) >= 128);
+        assert_eq!(0, inf0 % 128);
+
+        let rate = super::ExactRate::new(64, Duration::from_secs(60));
+        let init0 = std::ptr::from_ref(&rate.init_locks[0]) as usize;
+        let init1 = std::ptr::from_ref(&rate.init_locks[1]) as usize;
+        assert_eq!(true, init1.saturating_sub(init0) >= 128);
+        assert_eq!(0, init0 % 128);
     }
 }

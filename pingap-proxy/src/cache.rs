@@ -317,13 +317,18 @@ pub(crate) fn process_cache_timing(
     if let Some(d) = duration_opt {
         let ms = d.as_millis() as i32;
 
-        // use itoa to avoid format! heap memory allocation
+        // use itoa + stack buffer to avoid heap allocation before HeaderValue
         let mut buffer = itoa::Buffer::new();
-        let mut value_bytes = Vec::with_capacity(6);
-        value_bytes.extend_from_slice(buffer.format(ms).as_bytes());
-        value_bytes.extend_from_slice(b"ms");
-
-        let _ = resp.insert_header(header_name, value_bytes);
+        let digits = buffer.format(ms).as_bytes();
+        let mut value_buf = [0u8; 24];
+        let total = digits.len() + 2;
+        if let Some(dst) = value_buf.get_mut(..total) {
+            dst[..digits.len()].copy_from_slice(digits);
+            dst[digits.len()..].copy_from_slice(b"ms");
+            if let Ok(value) = http::HeaderValue::from_bytes(dst) {
+                let _ = resp.insert_header(header_name, value);
+            }
+        }
         *ctx_field = Some(ms);
     }
 }
@@ -726,5 +731,34 @@ mod tests {
             Some(&s503),
             false
         ));
+    }
+
+    #[test]
+    fn test_process_cache_timing_stack_format() {
+        let mut resp = ResponseHeader::build_no_case(200, None).unwrap();
+        let mut recorded = None;
+        super::process_cache_timing(
+            Some(Duration::from_millis(42)),
+            "x-cache-lookup",
+            &mut resp,
+            &mut recorded,
+        );
+        assert_eq!(Some(42), recorded);
+        assert_eq!(
+            Some("42ms"),
+            resp.headers
+                .get("x-cache-lookup")
+                .and_then(|v| v.to_str().ok())
+        );
+
+        let mut none_recorded = None;
+        super::process_cache_timing(
+            None,
+            "x-cache-lock",
+            &mut resp,
+            &mut none_recorded,
+        );
+        assert_eq!(None, none_recorded);
+        assert_eq!(true, resp.headers.get("x-cache-lock").is_none());
     }
 }

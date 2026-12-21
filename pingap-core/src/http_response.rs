@@ -67,8 +67,8 @@ fn new_cache_control_header(
     buf.extend_from_slice(b", max-age=");
     buf.extend_from_slice(itoa::Buffer::new().format(max_age).as_bytes());
 
-    // Try to create a `HeaderValue` from the constructed bytes.
-    if let Ok(value) = HeaderValue::from_bytes(&buf) {
+    // Try to create a `HeaderValue` without copying the finalized bytes.
+    if let Ok(value) = HeaderValue::from_maybe_shared(buf.freeze()) {
         return (header::CACHE_CONTROL, value);
     }
     // If creation fails for any reason, fall back to the safe "no-cache" header.

@@ -39,7 +39,7 @@ use pingap_core::InflightGuard;
 use pingap_core::LocationInstance;
 use pingap_core::UpstreamInstance;
 use pingap_core::{
-    BackgroundTask, BackgroundTaskService, Error as ServiceError,
+    AddrStr, BackgroundTask, BackgroundTaskService, Error as ServiceError,
     ProxyProtocolConnectOptions, ProxyProtocolConnector, ProxyProtocolVersion,
     downstream_will_reuse, new_proxy_protocol_header, new_tcp_keepalive,
     now_ms,
@@ -531,7 +531,7 @@ pub struct TcpPeer {
 pub struct PeerAttempt<'a> {
     /// The request's client ip, resolved and written back when the hash
     /// strategy needs it.
-    pub client_ip: &'a mut Option<String>,
+    pub client_ip: &'a mut Option<AddrStr>,
     /// Whether the request is counted as one the upstream is processing:
     /// `true` on its first attempt only, see [`Upstream::new_http_peer`].
     pub count_processing: bool,
@@ -2621,7 +2621,7 @@ impl Upstream {
     pub async fn new_http_peer(
         &self,
         session: &Session,
-        client_ip: &mut Option<String>,
+        client_ip: &mut Option<AddrStr>,
         count_processing: bool,
     ) -> Option<HttpPeer> {
         self.new_http_peer_for(
@@ -2690,7 +2690,7 @@ impl Upstream {
                         false,
                     )?
                 };
-                http_peer_for_backend(&backend, self.tls, sni.clone())?
+                http_peer_for_backend(&backend, self.tls, sni)?
             },
             // For consistent hashing, generate hash value from request details
             SelectionLb::Consistent { lb, hash } => {
@@ -2838,6 +2838,9 @@ impl Upstream {
     /// would take any certificate.
     #[inline]
     fn sni_for(&self, session: &Session) -> Option<String> {
+        if !self.tls {
+            return Some(String::new());
+        }
         if self.sni != "$host" {
             return Some(self.sni.clone());
         }

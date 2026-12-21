@@ -267,6 +267,8 @@ pub fn is_file_log_target(target: &str) -> bool {
     matches!(parse_log_target(target), LogTarget::File(_))
 }
 
+const DEFAULT_CHANNEL_BUFFER: usize = 8192;
+
 /// Synchronously opens and constructs the access log sink and background
 /// [`AsyncLoggerTask`] for `target`: a file path, `stdout`, `stderr`, or a
 /// `syslog://` URL, each with optional `?` writer parameters.
@@ -292,7 +294,8 @@ pub fn open_async_logger(
         _ => target,
     };
     let (sink, files) = new_sink(target)?;
-    let channel_buffer = params.channel_buffer.unwrap_or(1000);
+    let channel_buffer =
+        params.channel_buffer.unwrap_or(DEFAULT_CHANNEL_BUFFER);
     let flush_timeout = params.flush_timeout.unwrap_or(Duration::from_secs(10));
     // Only a file log has files to remove.
     if params.keep.is_some() && files.is_none() {
@@ -842,5 +845,10 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(None, stdout_task.keep);
+
+        let (_s_default, default_task) =
+            new_async_logger("stdout").await.unwrap();
+        assert_eq!(super::DEFAULT_CHANNEL_BUFFER, default_task.channel_buffer);
+        assert_eq!(8192, default_task.channel_buffer);
     }
 }

@@ -350,7 +350,7 @@ type = "deny"
                 &mut session,
                 &mut Ctx {
                     conn: ConnectionInfo {
-                        client_ip: Some("1.1.1.2".to_string()),
+                        client_ip: Some("1.1.1.2".into()),
                         ..Default::default()
                     },
                     ..Default::default()
