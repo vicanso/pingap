@@ -18,9 +18,10 @@
 
 use super::ADMIN_SERVER_PLUGIN;
 use super::admin::{
-    AdminServe, ApplyPluginPresetRequest, Identity, QuickSiteRequest, audit,
-    certificates_json, config_error_response, convert_config_from_bytes,
-    get_request_body, recent_events_from_params,
+    AdminServe, ApplyPluginPresetRequest, CachePurgeRequest, Identity,
+    QuickSiteRequest, audit, certificates_json, config_error_response,
+    convert_config_from_bytes, execute_cache_purge, get_request_body,
+    recent_events_from_params, upstreams_status_json,
 };
 use bytes::Bytes;
 use http::{HeaderValue, Method, StatusCode, header};
@@ -33,7 +34,7 @@ use std::collections::BTreeMap;
 const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 const SCHEMA_URI_PREFIX: &str = "pingap://schema/";
 
-const READ_TOOLS: [&str; 9] = [
+const READ_TOOLS: [&str; 10] = [
     "get_basic",
     "get_config",
     "get_traffic",
@@ -43,15 +44,18 @@ const READ_TOOLS: [&str; 9] = [
     "convert_config",
     "list_snapshots",
     "get_config_history",
+    "get_upstreams_status",
 ];
 
-const WRITE_TOOLS: [&str; 6] = [
+const WRITE_TOOLS: [&str; 8] = [
     "preview_config_diff",
     "upsert_config",
     "delete_config",
     "quick_site",
     "apply_plugin_preset",
+    "create_snapshot",
     "restore_snapshot",
+    "purge_cache",
 ];
 
 const CONFIG_CATEGORIES: [&str; 8] = [
@@ -446,7 +450,13 @@ fn read_only_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "list_snapshots",
-            "List up to 20 recent in-memory full-config snapshots. Secrets in TOML are masked for read-only credentials.",
+            "List up to 20 recent full-config snapshots (persisted on disk/etcd when supported). Secrets in TOML are masked for read-only credentials.",
+            empty_object_schema(),
+            ro_idem.clone(),
+        ),
+        tool_def(
+            "get_upstreams_status",
+            "Read live per-upstream healthy/total backend counts alongside per-backend address health, circuit-breaker state, and sliding-window request/failure stats.",
             empty_object_schema(),
             ro_idem.clone(),
         ),
@@ -577,6 +587,18 @@ fn write_tool_definitions() -> Vec<Value> {
             tool_annotations(false, false, false),
         ),
         tool_def(
+            "create_snapshot",
+            "Capture a manual full-config snapshot (persisted on file/etcd storage when supported) with an optional remark.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "remark": { "type": "string" }
+                },
+                "additionalProperties": false
+            }),
+            tool_annotations(false, false, false),
+        ),
+        tool_def(
             "restore_snapshot",
             "Restore stored configuration to an earlier snapshot ID. Pass dry_run: true to preview diff without saving. Cannot alter admin plugins.",
             json!({
@@ -589,6 +611,22 @@ fn write_tool_definitions() -> Vec<Value> {
                 "additionalProperties": false
             }),
             tool_annotations(false, true, true),
+        ),
+        tool_def(
+            "purge_cache",
+            "Purge cached HTTP responses by url/key, cache-tag, or namespace (on memory:// or file cache directories) and broadcast cluster invalidation.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "directory": { "type": "string" },
+                    "namespace": { "type": "string" },
+                    "key": { "type": "string" },
+                    "url": { "type": "string" },
+                    "tag": { "type": "string" }
+                },
+                "additionalProperties": false
+            }),
+            tool_annotations(false, true, false),
         ),
     ]
 }
@@ -840,9 +878,11 @@ async fn call_read_tool(
         },
         "convert_config" => tool_convert_config(&args, id),
         "list_snapshots" => {
-            let snapshots = plugin.list_config_snapshots(identity.read_only);
+            let snapshots =
+                plugin.list_config_snapshots(identity.read_only).await;
             Ok(tool_ok_json(&json!({ "snapshots": snapshots })))
         },
+        "get_upstreams_status" => Ok(tool_ok_json(&upstreams_status_json())),
         "get_config_history" => {
             tool_get_config_history(plugin, identity.read_only, &args, id).await
         },
@@ -1097,9 +1137,13 @@ async fn call_write_tool(
         "apply_plugin_preset" => {
             tool_apply_plugin_preset(plugin, identity, ip, &args, id).await
         },
+        "create_snapshot" => {
+            tool_create_snapshot(plugin, identity, ip, &args, id).await
+        },
         "restore_snapshot" => {
             tool_restore_snapshot(plugin, identity, ip, &args, id).await
         },
+        "purge_cache" => tool_purge_cache(identity, ip, &args, id).await,
         _ => Err(JsonRpcFailure::ok(
             id.clone(),
             -32602,
@@ -1493,6 +1537,78 @@ fn admin_plugins_map(cfg: &PingapTomlConfig) -> BTreeMap<String, toml::Value> {
         .collect()
 }
 
+async fn tool_create_snapshot(
+    plugin: &AdminServe,
+    identity: &Identity,
+    ip: &str,
+    args: &Map<String, Value>,
+    id: &Value,
+) -> std::result::Result<Value, JsonRpcFailure> {
+    let remark = opt_str(args, "remark", id)?.unwrap_or_default();
+    let Some(item) = plugin
+        .record_config_snapshot("manual", remark.trim(), false)
+        .await
+    else {
+        audit(
+            identity,
+            ip,
+            &Method::POST,
+            "/mcp/create_snapshot",
+            StatusCode::BAD_REQUEST,
+        );
+        return Ok(tool_error_text(
+            "no stored configuration available for snapshot",
+        ));
+    };
+    audit(
+        identity,
+        ip,
+        &Method::POST,
+        "/mcp/create_snapshot",
+        StatusCode::OK,
+    );
+    Ok(tool_ok_json(
+        &serde_json::to_value(&item).unwrap_or_else(|_| json!({})),
+    ))
+}
+
+async fn tool_purge_cache(
+    identity: &Identity,
+    ip: &str,
+    args: &Map<String, Value>,
+    id: &Value,
+) -> std::result::Result<Value, JsonRpcFailure> {
+    let req = CachePurgeRequest {
+        directory: opt_str(args, "directory", id)?,
+        namespace: opt_str(args, "namespace", id)?,
+        key: opt_str(args, "key", id)?,
+        url: opt_str(args, "url", id)?,
+        tag: opt_str(args, "tag", id)?,
+    };
+    match execute_cache_purge(req).await {
+        Ok(val) => {
+            audit(
+                identity,
+                ip,
+                &Method::POST,
+                "/mcp/purge_cache",
+                StatusCode::OK,
+            );
+            Ok(tool_ok_json(&val))
+        },
+        Err(err) => {
+            audit(
+                identity,
+                ip,
+                &Method::POST,
+                "/mcp/purge_cache",
+                StatusCode::BAD_REQUEST,
+            );
+            Ok(tool_error_text(err))
+        },
+    }
+}
+
 async fn tool_restore_snapshot(
     plugin: &AdminServe,
     identity: &Identity,
@@ -1502,7 +1618,7 @@ async fn tool_restore_snapshot(
 ) -> std::result::Result<Value, JsonRpcFailure> {
     let snapshot_id = req_str(args, "snapshot_id", id)?;
     let dry_run = opt_bool(args, "dry_run", id)?;
-    let Some(snapshot) = plugin.get_snapshot_by_id(&snapshot_id) else {
+    let Some(snapshot) = plugin.get_snapshot_by_id(&snapshot_id).await else {
         audit(
             identity,
             ip,
@@ -1952,7 +2068,7 @@ enable_mcp = true
         assert_eq!(200, unk_status);
         assert_eq!(-32601, unk["error"]["code"]);
 
-        // tools/list: RW = 15 (no restart), RO = 9 read-only.
+        // tools/list: RW = 18 (no restart), RO = 10 read-only.
         let (_, rw_tools) = mcp_call(
             &admin,
             Some(rw),
@@ -1965,7 +2081,11 @@ enable_mcp = true
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(15, rw_names.len(), "{rw_names:?}");
+        assert_eq!(
+            READ_TOOLS.len() + WRITE_TOOLS.len(),
+            rw_names.len(),
+            "{rw_names:?}"
+        );
         assert_eq!(
             false,
             rw_names.iter().any(|n| n.contains("restart")),
@@ -1984,7 +2104,7 @@ enable_mcp = true
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(9, ro_names.len(), "{ro_names:?}");
+        assert_eq!(READ_TOOLS.len(), ro_names.len(), "{ro_names:?}");
         for expected in READ_TOOLS {
             assert_eq!(true, ro_names.contains(&expected), "{ro_names:?}");
         }
@@ -2647,6 +2767,7 @@ enable_mcp = true
                 "altered-admin",
                 false,
             )
+            .await
             .unwrap();
         let blocked_restore = tool_call(
             &admin,
@@ -2675,6 +2796,7 @@ enable_mcp = true
                 "missing-admin",
                 false,
             )
+            .await
             .unwrap();
         let blocked_restore2 = tool_call(
             &admin,
@@ -2701,6 +2823,7 @@ enable_mcp = true
                 "added-admin",
                 false,
             )
+            .await
             .unwrap();
         let blocked_restore3 = tool_call(
             &admin,
@@ -3009,5 +3132,98 @@ enable_mcp = true
         )
         .await;
         assert_eq!(-32602, full_upsert["error"]["code"], "{full_upsert}");
+
+        // 8. MCP create_snapshot, get_upstreams_status, and purge_cache tools.
+        let created_snap = parse_tool_json(
+            &tool_call(
+                &admin,
+                rw,
+                "create_snapshot",
+                json!({ "remark": "mcp-snap" }),
+            )
+            .await,
+        );
+        assert_eq!("manual", created_snap["source"]);
+        assert_eq!("mcp-snap", created_snap["remark"]);
+
+        {
+            let _upstream_lock =
+                crate::upstreams::UPSTREAM_PROVIDER_TEST_LOCK.lock().await;
+            crate::upstreams::try_init_upstreams(
+                &std::collections::HashMap::from([(
+                    "mcp_up".to_string(),
+                    pingap_config::UpstreamConf {
+                        addrs: vec!["127.0.0.1:5055".to_string()],
+                        ..Default::default()
+                    },
+                )]),
+                None,
+            )
+            .unwrap();
+            let up_status = parse_tool_json(
+                &tool_call(&admin, rw, "get_upstreams_status", json!({})).await,
+            );
+            let found_up = up_status["upstreams"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|u| u["name"] == "mcp_up")
+                .unwrap();
+            assert_eq!(1, found_up["healthy"]);
+            assert_eq!("closed", found_up["backends"][0]["circuit_state"]);
+        }
+
+        let cache_dir = tempfile::tempdir().unwrap();
+        let dir_str = cache_dir.path().to_string_lossy().to_string();
+        let cache = pingap_cache::new_cache_backend(&dir_str).unwrap();
+        let mut req_hdr =
+            pingora::http::RequestHeader::build("GET", b"/mcp-cached", None)
+                .unwrap();
+        let _ = req_hdr.insert_header(header::HOST, "mcp.example");
+        let ctx = pingap_core::Ctx {
+            cache: Some(Box::new(pingap_core::CacheInfo {
+                namespace: Some("mcpns".to_string()),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        use pingora::cache::key::CacheHashKey;
+        let key = pingap_core::get_cache_key(&ctx, "GET", &req_hdr);
+        let resp = pingora::http::ResponseHeader::build(200, None).unwrap();
+        let meta = pingora::cache::CacheMeta::new(
+            std::time::SystemTime::now() + std::time::Duration::from_secs(60),
+            std::time::SystemTime::now(),
+            0,
+            0,
+            resp,
+        );
+        let internal = meta.serialize().unwrap();
+        cache
+            .cache
+            .put(
+                &key.combined(),
+                b"mcpns",
+                pingap_cache::CacheObject {
+                    meta: (Bytes::from(internal.0), Bytes::from(internal.1)),
+                    body: Bytes::from_static(b"mcp-body"),
+                },
+            )
+            .await
+            .unwrap();
+
+        let purge_res = parse_tool_json(
+            &tool_call(
+                &admin,
+                rw,
+                "purge_cache",
+                json!({
+                    "directory": dir_str,
+                    "namespace": "mcpns",
+                    "url": "https://mcp.example/mcp-cached"
+                }),
+            )
+            .await,
+        );
+        assert!(purge_res["removed"].as_u64().unwrap() >= 1);
     }
 }

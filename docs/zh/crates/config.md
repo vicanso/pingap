@@ -74,7 +74,7 @@ etcd URL 形如 `etcd://host:2379[,host2:2379]/prefix[?params]`；省略 prefix 
 
 - URL 里不写超时也有请求和建连的时限，watch 用的连接每 30 秒发一次 HTTP/2 ping 探活。以前两者都没有，连接被静默丢弃后，等在上面的轮询会一直挂着，排在它后面的保存也跟着挂住。
 - 前缀下的键分页读取（每页 64 个键，值很大时自动减半，减到多少会记住供下次读取使用），各页按同一个 revision 读取，所以配置大小不再受单条 gRPC 消息（4 MiB）的限制。
-- `enable_history=true` 时，每个键在 `<prefix>-history` 下保留最新的 100 个版本，写入新版本时清理更早的。删除键不会留下版本。
+- `enable_history=true` 时，每个键在 `<prefix>-history` 下保留最新的 100 个版本，写入新版本时清理更早的。删除键不会留下版本。管理接口与 MCP 触发的全量配置快照（`/api/configs/snapshots`、`create_snapshot` 及变更前自动快照，最多保留 20 份）保存在兄弟前缀 `<prefix>-snapshots` 下，跨节点共享且不会被热更新当作配置读取（文件存储则保存在 `<history_path>/snapshots/` 或 `.snapshots/` 中）。
 - **TLS**：`tls=true` 用 TLS 连接 etcd，按系统的根证书校验它的证书。`ca=/path/ca.pem` 改用这个 CA 校验；`cert=/path/client.pem&key=/path/client.key` 向要求客户端证书的 etcd（`--client-cert-auth`）出示证书；`server_name=etcd.internal` 是校验证书时用的名字，用于它和 URL 里的 host 不一致的情况（用 IP 连接、域名在负载均衡器后面）。四项中任意一项都会开启 TLS，对 URL 里的所有 host 生效。
 
   ```bash

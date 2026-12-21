@@ -12,7 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::storage::{History, Storage, StorageLock, StoredEntry};
+use crate::storage::{
+    ConfigSnapshot, History, Storage, StorageLock, StoredEntry,
+    sort_snapshots_newest_first,
+};
 use crate::{Error, EventObserver, Observer};
 use async_trait::async_trait;
 use etcd_client::{
@@ -47,6 +50,8 @@ pub struct EtcdStorage {
     lock_path: String,
     // Sibling path for ephemeral cluster pub/sub events (also outside `path`)
     event_path: String,
+    // Sibling path for persisted full-config snapshots (outside `path`)
+    snapshots_path: String,
     // List of etcd server addresses
     addrs: Vec<String>,
     // Connection options (timeout, auth, etc)
@@ -281,6 +286,8 @@ impl EtcdStorage {
         let history_path = format!("{}-history", path.trim_end_matches('/'));
         let lock_path = format!("{}-locks", path.trim_end_matches('/'));
         let event_path = format!("{}-events", path.trim_end_matches('/'));
+        let snapshots_path =
+            format!("{}-snapshots", path.trim_end_matches('/'));
 
         Ok(Self {
             addrs,
@@ -289,6 +296,7 @@ impl EtcdStorage {
             history_path,
             lock_path,
             event_path,
+            snapshots_path,
             enable_history: params.enable_history,
             client: Mutex::new(None),
             page_size: AtomicI64::new(PAGE_SIZE),
@@ -865,6 +873,74 @@ impl Storage for EtcdStorage {
             _etcd_client: client,
         }))
     }
+
+    fn support_snapshots(&self) -> bool {
+        true
+    }
+
+    async fn load_snapshots(&self) -> Result<Vec<ConfigSnapshot>> {
+        let prefix = as_prefix(&self.snapshots_path);
+        let kvs = self.fetch_prefix(&prefix).await?;
+        let mut items: Vec<ConfigSnapshot> = kvs
+            .into_iter()
+            .filter_map(|kv| {
+                let raw = kv.value_str().ok()?;
+                serde_json::from_str::<ConfigSnapshot>(raw).ok()
+            })
+            .collect();
+        sort_snapshots_newest_first(&mut items);
+        Ok(items)
+    }
+
+    async fn save_snapshot(
+        &self,
+        snapshot: &ConfigSnapshot,
+        keep: usize,
+    ) -> Result<()> {
+        let key = path_join(&self.snapshots_path, &snapshot.id);
+        let payload =
+            serde_json::to_vec(snapshot).map_err(|e| Error::Invalid {
+                message: format!("serialize config snapshot failed: {e}"),
+            })?;
+        self.with_kv(|mut kv| {
+            let key = key.clone();
+            let payload = payload.clone();
+            async move { kv.put(key, payload, None).await }
+        })
+        .await?;
+
+        if keep > 0 {
+            let prefix = as_prefix(&self.snapshots_path);
+            let kvs = self.fetch_prefix(&prefix).await?;
+            let mut entries: Vec<(ConfigSnapshot, Vec<u8>)> = kvs
+                .into_iter()
+                .filter_map(|kv| {
+                    let raw = kv.value_str().ok()?;
+                    let item =
+                        serde_json::from_str::<ConfigSnapshot>(raw).ok()?;
+                    Some((item, kv.key().to_vec()))
+                })
+                .collect();
+            let mut sorted: Vec<ConfigSnapshot> =
+                entries.iter().map(|(s, _)| s.clone()).collect();
+            sort_snapshots_newest_first(&mut sorted);
+            let keep_ids: std::collections::HashSet<&str> =
+                sorted.iter().take(keep).map(|s| s.id.as_str()).collect();
+            entries.retain(|(s, _)| !keep_ids.contains(s.id.as_str()));
+            for (_, old_key) in entries {
+                if let Err(e) = self
+                    .with_kv(|mut kv| {
+                        let old_key = old_key.clone();
+                        async move { kv.delete(old_key, None).await }
+                    })
+                    .await
+                {
+                    warn!(error = %e, "trim etcd config snapshot failed");
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -886,6 +962,13 @@ mod tests {
         assert_eq!(
             false,
             storage.event_path.starts_with(&as_prefix(&storage.path))
+        );
+        assert_eq!("/pingap-snapshots", storage.snapshots_path);
+        assert_eq!(
+            false,
+            storage
+                .snapshots_path
+                .starts_with(&as_prefix(&storage.path))
         );
 
         // timeout=10s&connect_timeout=5s&user=abc&password=pwd
@@ -1287,5 +1370,43 @@ mod tests {
         takeover.release().await;
 
         remove_all(&node_a, &node_a.lock_path).await;
+    }
+
+    #[tokio::test]
+    async fn test_etcd_storage_snapshots_persist_and_share() {
+        use crate::storage::{ConfigSnapshot, MAX_CONFIG_SNAPSHOTS};
+
+        let prefix = format!("snaps-{}", nanoid::nanoid!(12));
+        let node_a = local(&prefix, "");
+        let node_b = local(&prefix, "");
+        assert_eq!(true, node_a.support_snapshots());
+        assert_eq!(true, node_a.load_snapshots().await.unwrap().is_empty());
+
+        for idx in 0..23u64 {
+            let snap = ConfigSnapshot {
+                id: format!("1000-{}", idx + 1),
+                created_at: 1000 + (idx / 4),
+                source: "manual".to_string(),
+                remark: format!("etcd-{idx}"),
+                hash: format!("h-{idx:02}"),
+                lines: 1,
+                toml: format!("[basic]\nname = \"n-{idx}\"\n"),
+            };
+            node_a
+                .save_snapshot(&snap, MAX_CONFIG_SNAPSHOTS)
+                .await
+                .unwrap();
+        }
+
+        // Sibling node sees all persisted snapshots trimmed to 20, newest-first.
+        let loaded = node_b.load_snapshots().await.unwrap();
+        assert_eq!(MAX_CONFIG_SNAPSHOTS, loaded.len());
+        assert_eq!("etcd-22", loaded[0].remark);
+        assert_eq!("etcd-3", loaded[19].remark);
+
+        // Live config prefix remains clean (never sees snapshot entries).
+        assert_eq!("", node_b.fetch("basic.toml").await.unwrap());
+
+        remove_all(&node_a, &node_a.snapshots_path).await;
     }
 }

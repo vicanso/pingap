@@ -1889,6 +1889,14 @@ export default {
     uriBlockMethodsPlaceholder: "GET",
     uriBlockMethodsTips:
       "Only these methods are let through. Leave empty for any method.",
+    uriBlockHeaders: "Inspected Headers",
+    uriBlockHeadersPlaceholder: "Header name, e.g. User-Agent, Referer, Cookie",
+    uriBlockHeadersTips:
+      "Request header names (case-insensitive) whose values are matched against presets, paths, and queries.",
+    uriBlockMaxBodyBytes: "Max Body Bytes",
+    uriBlockMaxBodyBytesPlaceholder: "e.g. 64KiB or 1MB (empty = disabled)",
+    uriBlockMaxBodyBytesTips:
+      "Inspect up to this many request body bytes against presets/paths/queries (<= 64KiB inline; streaming/larger bodies checked incrementally).",
     uriBlockStatus: "Status",
     uriBlockStatusPlaceholder: "Status of the refusal, default: 403",
     uriBlockMessage: "Message",

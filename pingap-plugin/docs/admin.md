@@ -138,8 +138,8 @@ readonly_tokens = ["monitor:9c2b...7d"]
 
 - **Read-only** accounts and tokens get every `GET` of the API and none of
   what changes something: `POST` and `DELETE` under `/configs` (an import
-  included) and `POST /restart` are answered `403 Forbidden, this account is
-  read-only`. Secret fields, credentials, private keys/certificates, and
+  included), `POST /restart`, and `POST /cache/purge` are answered
+  `403 Forbidden, this account is read-only`. Secret fields, credentials, private keys/certificates, and
   resolved `$ENV:`/`$FILE:` reference values returned across `/api/configs*`,
   `/api/config-history*`, and `/api/configs/snapshots` are masked as `crc32:`
   checksums for read-only accounts and tokens while writable accounts continue
@@ -357,10 +357,10 @@ Configure a read-only (`readonly_tokens`) or read-write (`tokens`) Bearer API to
 
 ### Tools and resources
 
-- **Read-only tools (9, available to both read-only and read-write credentials):**
-  `get_basic`, `get_config` (accepts optional `name` for single-entry inspection with its `digest` and `include_digests: true` for category digests), `get_traffic`, `list_certificates`, `get_recent_events` (filters `all`, `5xx`, `slow`, `stream_error`, `dry_run`, or `reload_fail` across per-kind isolated 200-entry rings), `simulate_route_match`, `convert_config`, `list_snapshots`, `get_config_history`.
-- **Write-scoped tools (6, read-write credentials only):**
-  `preview_config_diff`, `upsert_config` (accepts optional `expected_digest`: digest hex/`ETag`, `""` create-only, or `"*"` existing-only; returns `{ saved, category, name, digest }` or structured conflict payload on mismatch), `delete_config` (accepts optional `expected_digest`), `quick_site`, `apply_plugin_preset`, `restore_snapshot`.
+- **Read-only tools (10, available to both read-only and read-write credentials):**
+  `get_basic`, `get_config` (accepts optional `name` for single-entry inspection with its `digest` and `include_digests: true` for category digests), `get_traffic`, `list_certificates`, `get_recent_events` (filters `all`, `5xx`, `slow`, `stream_error`, `dry_run`, or `reload_fail` across per-kind isolated 200-entry rings), `simulate_route_match`, `convert_config`, `list_snapshots`, `get_config_history`, `get_upstreams_status` (matches `GET /api/upstreams/status` with per-upstream healthy/total counts, per-backend health, circuit-breaker state, and sliding-window request/failure stats).
+- **Write-scoped tools (8, read-write credentials only):**
+  `preview_config_diff`, `upsert_config` (accepts optional `expected_digest`: digest hex/`ETag`, `""` create-only, or `"*"` existing-only; returns `{ saved, category, name, digest }` or structured conflict payload on mismatch), `delete_config` (accepts optional `expected_digest`), `quick_site`, `apply_plugin_preset`, `create_snapshot` (captures a manual persisted snapshot with optional `remark`), `restore_snapshot`, `purge_cache` (matches `POST /api/cache/purge` to purge by `url`, `key`, `tag`, or `namespace` with cluster broadcast).
 - **Resources & templates:**
   - `pingap://basic` (`application/json`)
   - `pingap://config/full` (`application/toml`, secrets masked as `crc32:` for read-only credentials)
@@ -370,7 +370,7 @@ Configure a read-only (`readonly_tokens`) or read-write (`tokens`) Bearer API to
 
 ### Read-only and safety guarantees
 
-- **Read-only filtering and masking:** When authenticated with `readonly_authorizations` or `readonly_tokens`, `tools/list` returns only the 9 read-only tools, all secret fields and resolved `$ENV:`/`$FILE:` values returned by `get_config`, `get_config_history`, `list_snapshots`, and `pingap://config/full` are masked as `crc32:` checksums, and any call to a write-scoped tool is refused and recorded with status `403` in the admin audit log.
+- **Read-only filtering and masking:** When authenticated with `readonly_authorizations` or `readonly_tokens`, `tools/list` returns only the 10 read-only tools, all secret fields and resolved `$ENV:`/`$FILE:` values returned by `get_config`, `get_config_history`, `list_snapshots`, and `pingap://config/full` are masked as `crc32:` checksums, and any call to a write-scoped tool is refused and recorded with status `403` in the admin audit log.
 - **`admin` plugins are protected:** MCP cannot create, modify, overwrite, target, or delete any plugin with `category = "admin"` across `upsert_config`, `delete_config`, `quick_site`, `apply_plugin_preset`, or `restore_snapshot` (snapshot restores require the set of `admin` plugins in the snapshot to match the stored configuration byte-for-byte). Refused attempts are audited with status `403`.
 - **Server restarts are not exposed:** No restart tool is registered or accepted via MCP (`restart_server` returns a JSON-RPC error). Changes requiring a listener or thread restart (`restart_required = true` from `preview_config_diff` / `dry_run: true`) must still be applied through the Web Admin UI or `POST /api/restart`.
 

@@ -156,17 +156,49 @@ pub(crate) fn get_memory_backend() -> Option<&'static HttpCache> {
 
 pub(crate) fn find_file_backend(directory: &str) -> Option<&'static HttpCache> {
     let dir = directory.split_once('?').map_or(directory, |(d, _)| d);
+    let resolved = pingap_util::resolve_path(dir);
     BACKENDS.lock().ok().and_then(|backends| {
-        backends.get(dir).map(|(_, backend)| *backend).or_else(|| {
-            backends
-                .values()
-                .find(|(_, backend)| {
-                    backend.directory.as_deref() == Some(dir)
-                        || backend.directory.as_deref() == Some(directory)
-                })
-                .map(|(_, backend)| *backend)
-        })
+        backends
+            .get(dir)
+            .or_else(|| backends.get(&resolved))
+            .map(|(_, backend)| *backend)
+            .or_else(|| {
+                backends
+                    .values()
+                    .find(|(_, backend)| {
+                        backend.directory.as_deref() == Some(dir)
+                            || backend.directory.as_deref()
+                                == Some(resolved.as_str())
+                            || backend.directory.as_deref() == Some(directory)
+                    })
+                    .map(|(_, backend)| *backend)
+            })
     })
+}
+
+/// Resolves an initialized cache backend for Admin/MCP cache operations.
+///
+/// Empty or `memory://...` targets look up the process-wide memory cache,
+/// whereas any other path resolves a registered file cache backend.
+pub fn find_cache_backend(
+    directory: Option<&str>,
+) -> Option<&'static HttpCache> {
+    match directory.map(str::trim).filter(|d| !d.is_empty()) {
+        None => get_memory_backend(),
+        Some(dir) if dir.starts_with("memory://") => get_memory_backend(),
+        Some(dir) => find_file_backend(dir),
+    }
+}
+
+/// Returns all initialized HTTP cache backends in this process (memory backend
+/// if configured followed by every registered file backend).
+pub fn active_cache_backends() -> Vec<&'static HttpCache> {
+    let mut out = Vec::new();
+    if let Some(mem) = get_memory_backend() {
+        out.push(mem);
+    }
+    out.extend(get_file_backends());
+    out
 }
 
 static AVAILABLE_MEMORY: AtomicU64 = AtomicU64::new(0);

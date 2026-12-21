@@ -123,7 +123,11 @@ for every request; a request that fails is retried once on a fresh connection.
   into one gRPC message (4 MiB).
 - With `enable_history=true` the hundred newest versions of each key are kept
   under `<prefix>-history`; older ones are removed as new ones are written.
-  A deleted key leaves no version behind.
+  A deleted key leaves no version behind. Full-config snapshots created by
+  Admin/MCP (`/api/configs/snapshots`, `create_snapshot`, `before_*` safety
+  snapshots) are persisted under `<prefix>-snapshots` (capped at 20 newest
+  snapshots, shared across nodes, and outside `<prefix>/` so reloads never read
+  them as live config).
 - **TLS**: `tls=true` speaks TLS to etcd and verifies its certificate with
   the roots of the system. `ca=/path/ca.pem` verifies it with that CA
   instead, `cert=/path/client.pem&key=/path/client.key` show a certificate to

@@ -14,11 +14,41 @@
 
 use crate::{Error, EventObserver, Observer};
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
 type Result<T, E = Error> = std::result::Result<T, E>;
+
+/// Maximum number of full-config snapshots retained per configuration store.
+pub const MAX_CONFIG_SNAPSHOTS: usize = 20;
+
+/// A persisted full-configuration snapshot stored outside live config keys.
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub struct ConfigSnapshot {
+    pub id: String,
+    pub created_at: u64,
+    pub source: String,
+    pub remark: String,
+    pub hash: String,
+    pub lines: usize,
+    pub toml: String,
+}
+
+pub(crate) fn sort_snapshots_newest_first(items: &mut [ConfigSnapshot]) {
+    fn id_seq(id: &str) -> u64 {
+        id.rsplit_once('-')
+            .and_then(|(_, seq)| seq.parse::<u64>().ok())
+            .unwrap_or(0)
+    }
+    items.sort_by(|a, b| {
+        b.created_at
+            .cmp(&a.created_at)
+            .then_with(|| id_seq(&b.id).cmp(&id_seq(&a.id)))
+            .then_with(|| b.id.cmp(&a.id))
+    });
+}
 
 /// Guard returned by [`Storage::try_acquire_lock`].
 ///
@@ -212,6 +242,25 @@ pub trait Storage: Send + Sync {
     ) -> Result<Option<EventObserver>> {
         Ok(None)
     }
+
+    /// Whether this backend persists full-config snapshots across restarts.
+    fn support_snapshots(&self) -> bool {
+        false
+    }
+
+    /// Loads persisted full-config snapshots, ordered newest first.
+    async fn load_snapshots(&self) -> Result<Vec<ConfigSnapshot>> {
+        Ok(vec![])
+    }
+
+    /// Persists `snapshot` and trims older snapshots beyond `keep`.
+    async fn save_snapshot(
+        &self,
+        _snapshot: &ConfigSnapshot,
+        _keep: usize,
+    ) -> Result<()> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -333,6 +382,26 @@ mod tests {
         assert_eq!(
             true,
             storage.subscribe_events("chan").await.unwrap().is_none()
+        );
+        assert_eq!(false, storage.support_snapshots());
+        assert_eq!(true, storage.load_snapshots().await.unwrap().is_empty());
+        assert_eq!(
+            true,
+            storage
+                .save_snapshot(
+                    &ConfigSnapshot {
+                        id: "1-1".to_string(),
+                        created_at: 1,
+                        source: "manual".to_string(),
+                        remark: String::new(),
+                        hash: "abc".to_string(),
+                        lines: 1,
+                        toml: String::new(),
+                    },
+                    MAX_CONFIG_SNAPSHOTS,
+                )
+                .await
+                .is_ok()
         );
     }
 }

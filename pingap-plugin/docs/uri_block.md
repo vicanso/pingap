@@ -20,6 +20,8 @@ would otherwise reach the upstream, or need a location with a
 | `paths` | string[] | — | Regular expressions. A request whose path matches one of them is blocked. |
 | `queries` | string[] | — | Regular expressions. A request whose query matches one of them is blocked. |
 | `methods` | string[] | — | The methods that are let through, in any case (`GET`, `post`). Empty allows every method. |
+| `headers` | string[] | — | Optional request header names (case-insensitive, e.g. `User-Agent`, `Referer`, `Cookie`) whose values are matched against compiled `presets`, `paths`, and `queries` rules. |
+| `max_body_bytes` | size | `0` | Optional byte limit (e.g. `"64KiB"`, `"1MB"`, or integer bytes) enabling bounded request body inspection against compiled `presets`, `paths`, and `queries` rules (`0` disables body inspection). |
 | `status` | int | `403` | Status of the refusal, `400` to `599`. |
 | `message` | string | `Request is blocked` | Body of the refusal. |
 | `dry_run` | bool | `false` | Let a request that would be refused go on, and log the refusal as a warning instead: a new rule can be watched on real traffic before it turns anyone away. See [Dry run](limit.md#dry-run). |
@@ -56,6 +58,7 @@ switching to enforcement:
   `/app/.git/config`.
 - **The query** is matched as it was sent, and again as it reads once decoded
   (`%2e%2e%2f` as `../`, `+` as a space), so one pattern covers both.
+- **Request headers and bounded request bodies**: When `headers` or a positive `max_body_bytes` is configured, all `presets`, `paths`, and `queries` patterns are also matched (raw and percent-decoded; plus form `+`-decoded for `application/x-www-form-urlencoded` bodies) against the configured header values and up to `max_body_bytes` of the request body. Non-chunked bodies up to `64 KiB` are buffered and blocked immediately in the `request` step; chunked or larger streaming bodies are scanned incrementally via `HandleRequestBody` with a `4 KiB` sliding chunk-boundary overlap window up to `max_body_bytes`.
 - A pattern matches anywhere in the text unless it is anchored with `^` and
   `$`, and case matters unless it starts with `(?i)`. The syntax is that of
   the [`regex`](https://docs.rs/regex) crate.
@@ -71,6 +74,8 @@ presets = ["common"]
 paths = ['^/internal/']
 queries = ['\bexec\s*\(']
 methods = ["GET", "HEAD", "POST"]
+headers = ["User-Agent", "Referer"]
+max_body_bytes = "64KiB"
 status = 404
 message = "Not Found"
 dry_run = true
@@ -89,6 +94,7 @@ Single quotes keep TOML from reading the backslashes of a pattern.
 | Method not in `methods` | `status` with `message` |
 | Path matches one of `paths` | `status` with `message` |
 | Query matches one of `queries` | `status` with `message` |
+| Configured header or body (`<= max_body_bytes`) matches rules | `status` with `message` |
 | Otherwise | `Continue` |
 
 The refusal is `text/plain` and marked `no-store`. Which rule a request ran
@@ -101,7 +107,6 @@ into is logged at `debug`.
   subrequest.
 - `404` with a plain `Not Found` gives a scanner less to go on than `403`,
   which says there is something there.
-- It is a filter for the obvious, not a web application firewall: it reads
-  the path, the query and the method, and nothing of the headers or the body.
+- Enable `headers` and a bounded `max_body_bytes` (such as `"64KiB"`) when pairing `sqli_xss` or `path_traversal` presets against JSON/form API payloads; keep `max_body_bytes` unset for pure URI/header filtering without touching request bodies.
 - `methods` is a list of what is allowed. To refuse a single method on some
   paths, use a location for those paths.

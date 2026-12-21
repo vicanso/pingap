@@ -20,6 +20,7 @@ use snafu::Snafu;
 use std::cell::RefCell;
 use std::fmt::Write;
 use std::str::FromStr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -394,10 +395,10 @@ impl LineBudget {
 }
 
 /// The `dry_run` of a plugin that turns requests away.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct DryRun {
     on: bool,
-    lines: LineBudget,
+    lines: Arc<LineBudget>,
 }
 
 impl DryRun {
@@ -410,6 +411,55 @@ impl DryRun {
 
     pub(crate) fn is_on(&self) -> bool {
         self.on
+    }
+
+    /// Logs a throttled dry-run warning and records a `RecentEventKind::DryRun`
+    /// diagnostic entry when `dry_run = true`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_event(
+        &self,
+        category: &str,
+        location: &str,
+        client_ip: &str,
+        method: &str,
+        host: Option<&str>,
+        uri: &str,
+        request_id: &str,
+        status: u16,
+        reason: &str,
+        matched: &str,
+    ) {
+        if !self.on {
+            return;
+        }
+        let Some(skipped) = self.lines.take_line(pingap_core::now_sec()) else {
+            return;
+        };
+        tracing::warn!(
+            category,
+            location,
+            status,
+            reason,
+            matched,
+            client_ip,
+            method,
+            uri,
+            request_id,
+            skipped,
+            "dry run, the request would have been refused"
+        );
+        pingap_core::record_recent_event(pingap_core::RecentEvent {
+            kind: pingap_core::RecentEventKind::DryRun,
+            location: (!location.is_empty()).then(|| location.to_string()),
+            status: Some(status),
+            method: Some(method.to_string()),
+            host: host.map(str::to_string),
+            uri: Some(uri.to_string()),
+            client_ip: Some(client_ip.to_string()),
+            category: Some(category.to_string()),
+            message: format!("{reason} (matched: {matched})"),
+            ..Default::default()
+        });
     }
 
     /// What the plugin does with a request it would turn away: answers it
@@ -429,41 +479,22 @@ impl DryRun {
         if !self.on {
             return RequestPluginResult::Respond(response);
         }
-        let Some(skipped) = self.lines.take_line(pingap_core::now_sec()) else {
-            return RequestPluginResult::Continue;
-        };
         let matched = matched(ctx);
         let client_ip = verified_address(session, ctx);
         let header = session.req_header();
-        tracing::warn!(
+        let reason = String::from_utf8_lossy(&response.body);
+        self.record_event(
             category,
-            location = &*ctx.upstream.location,
-            status = response.status.as_u16(),
-            reason = %String::from_utf8_lossy(&response.body),
-            matched,
-            client_ip = client_ip.as_str(),
-            method = header.method.as_str(),
-            uri = %header.uri,
-            request_id = ctx.state.request_id.as_deref().unwrap_or_default(),
-            skipped,
-            "dry run, the request would have been refused"
+            &ctx.upstream.location,
+            &client_ip,
+            header.method.as_str(),
+            pingap_core::get_host(header),
+            &header.uri.to_string(),
+            ctx.state.request_id.as_deref().unwrap_or_default(),
+            response.status.as_u16(),
+            &reason,
+            &matched,
         );
-        pingap_core::record_recent_event(pingap_core::RecentEvent {
-            kind: pingap_core::RecentEventKind::DryRun,
-            location: (!ctx.upstream.location.is_empty())
-                .then(|| ctx.upstream.location.to_string()),
-            status: Some(response.status.as_u16()),
-            method: Some(header.method.as_str().to_string()),
-            host: pingap_core::get_host(header).map(str::to_string),
-            uri: Some(header.uri.to_string()),
-            client_ip: Some(client_ip),
-            category: Some(category.to_string()),
-            message: format!(
-                "{} (matched: {matched})",
-                String::from_utf8_lossy(&response.body)
-            ),
-            ..Default::default()
-        });
         RequestPluginResult::Continue
     }
 }
@@ -477,6 +508,7 @@ pub fn unread_keys(conf: &PluginConf) -> Vec<String> {
         "limit" => limit::unread_keys(conf),
         "llm_router" => llm_router::unread_keys(conf),
         "token_quota" => token_quota::unread_keys(conf),
+        "uri_block" => uri_block::unread_keys(conf),
         _ => vec![],
     }
 }

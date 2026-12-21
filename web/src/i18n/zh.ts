@@ -1775,6 +1775,14 @@ export default {
     uriBlockMethods: "允许的方法",
     uriBlockMethodsPlaceholder: "GET",
     uriBlockMethodsTips: "只放行这些请求方法。留空表示不限制方法。",
+    uriBlockHeaders: "检查请求头",
+    uriBlockHeadersPlaceholder: "请求头名称，例如 User-Agent、Referer、Cookie",
+    uriBlockHeadersTips:
+      "不区分大小写；对列出的请求头值应用预设及 paths/queries 规则检测。",
+    uriBlockMaxBodyBytes: "请求体检测上限",
+    uriBlockMaxBodyBytesPlaceholder: "例如 64KiB 或 1MB（留空关闭）",
+    uriBlockMaxBodyBytesTips:
+      "最多检测该字节数以内的请求体（<= 64KiB 立即同步检测，分块或更大请求体流式增量检测）。",
     uriBlockStatus: "状态码",
     uriBlockStatusPlaceholder: "拦截时的状态码，默认: 403",
     uriBlockMessage: "提示内容",

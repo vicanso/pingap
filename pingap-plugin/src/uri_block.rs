@@ -18,21 +18,41 @@ use super::{
 };
 use async_trait::async_trait;
 use bytes::Bytes;
+use bytesize::ByteSize;
+use http::header::{CONTENT_TYPE, HeaderName};
 use http::{Method, StatusCode};
 use pingap_config::PluginConf;
 use pingap_core::{
-    Ctx, HTTP_HEADER_CONTENT_TEXT, HttpResponse, Plugin, PluginStep,
-    RequestPluginResult, normalize_path,
+    Ctx, HTTP_HEADER_CONTENT_TEXT, HandleRequestBody, HttpResponse,
+    MAX_BUFFERED_REQUEST_BODY, Plugin, PluginStep, RequestPluginResult,
+    new_internal_error, normalize_path, read_buffered_request_body,
 };
 use pingora::proxy::Session;
 use regex::RegexSet;
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::str::FromStr;
+use std::sync::Arc;
 use tracing::debug;
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 
 const CATEGORY: &str = "uri_block";
+const STREAM_BODY_OVERLAP_BYTES: usize = 4096;
+const KNOWN_KEYS: [&str; 12] = [
+    "category",
+    "step",
+    "remark",
+    "presets",
+    "paths",
+    "queries",
+    "methods",
+    "headers",
+    "max_body_bytes",
+    "status",
+    "message",
+    "dry_run",
+];
 
 const SENSITIVE_FILE_PATHS: &[&str] = &[
     r"(?i)(^|/)\.env(\.[^/]*)?$",
@@ -172,9 +192,103 @@ fn compile_pattern_set(
         })
 }
 
+fn match_payload_bytes(
+    rules: &RegexSet,
+    bytes: &[u8],
+    decode_plus: bool,
+) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    if rules.is_match(&String::from_utf8_lossy(bytes)) {
+        return true;
+    }
+    let has_plus = decode_plus && bytes.contains(&b'+');
+    let has_pct = bytes.contains(&b'%');
+    if !has_plus && !has_pct {
+        return false;
+    }
+    let spaced: Cow<'_, [u8]> = if has_plus {
+        Cow::Owned(
+            bytes
+                .iter()
+                .map(|&b| if b == b'+' { b' ' } else { b })
+                .collect(),
+        )
+    } else {
+        Cow::Borrowed(bytes)
+    };
+    if let Cow::Owned(decoded) = urlencoding::decode_binary(&spaced)
+        && rules.is_match(&String::from_utf8_lossy(&decoded))
+    {
+        return true;
+    }
+    has_plus && rules.is_match(&String::from_utf8_lossy(&spaced))
+}
+
+fn is_form_urlencoded(header: &pingora::http::RequestHeader) -> bool {
+    let Some(ct) = header
+        .headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    let mime = ct.split(';').next().unwrap_or("").trim();
+    mime.eq_ignore_ascii_case("application/x-www-form-urlencoded")
+}
+
+fn parse_max_body_bytes(value: &PluginConf) -> Result<usize> {
+    let invalid = |message: String| Error::Invalid {
+        category: CATEGORY.to_string(),
+        message,
+    };
+    match value.get("max_body_bytes") {
+        None => Ok(0),
+        Some(toml::Value::Integer(n)) => {
+            if *n < 0 {
+                return Err(invalid(
+                    "max_body_bytes must not be negative".to_string(),
+                ));
+            }
+            usize::try_from(*n).map_err(|_| {
+                invalid(
+                    "max_body_bytes exceeds platform size limit".to_string(),
+                )
+            })
+        },
+        Some(_) => {
+            let raw = get_str_conf(value, "max_body_bytes");
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Ok(0);
+            }
+            let parsed = ByteSize::from_str(trimmed).map_err(|e| {
+                invalid(format!("max_body_bytes({trimmed:?}): {e}"))
+            })?;
+            usize::try_from(parsed.as_u64()).map_err(|_| {
+                invalid(
+                    "max_body_bytes exceeds platform size limit".to_string(),
+                )
+            })
+        },
+    }
+}
+
+pub(crate) fn unread_keys(value: &PluginConf) -> Vec<String> {
+    let known: HashSet<&str> = KNOWN_KEYS.into_iter().collect();
+    let mut found: Vec<String> = value
+        .keys()
+        .filter(|k| !known.contains(k.as_str()))
+        .map(|k| format!("unknown key \"{k}\""))
+        .collect();
+    found.sort();
+    found
+}
+
 /// Turns away requests by what they ask for: a path or a query that
 /// matches one of the patterns, or a method that is not one of those
-/// allowed.
+/// allowed, and optionally selected request headers and bounded request bodies.
 ///
 /// It is for the requests no application of the site answers and every
 /// scanner sends - `/.env`, `/.git/config`, `/wp-login.php`, a query with
@@ -186,8 +300,15 @@ pub struct UriBlock {
     paths: Option<RegexSet>,
     /// Patterns for the query, as it was sent and as it reads decoded.
     queries: Option<RegexSet>,
+    /// Combined rules (`paths` + `queries` + `presets`) matched against headers
+    /// and request bodies when enabled.
+    content: Option<Arc<RegexSet>>,
     /// The methods that are let through, any when there are none.
     methods: Vec<Method>,
+    /// Request header names inspected against `content`.
+    headers: Vec<HeaderName>,
+    /// Maximum number of request body bytes inspected (`0` disables body check).
+    max_body_bytes: usize,
     /// What a request that is turned away is answered with.
     status: StatusCode,
     message: Bytes,
@@ -203,6 +324,102 @@ enum Blocked {
     Method,
     Path,
     Query,
+    Header,
+    Body,
+}
+
+struct UriBlockBodyHandler {
+    rules: Arc<RegexSet>,
+    max_body_bytes: usize,
+    inspected: usize,
+    tail: Vec<u8>,
+    is_form: bool,
+    status: StatusCode,
+    message: Bytes,
+    dry_run: DryRun,
+    recorded_dry_run: bool,
+    location: String,
+    client_ip: String,
+    method: String,
+    host: Option<String>,
+    uri: String,
+    request_id: String,
+}
+
+impl UriBlockBodyHandler {
+    fn update_tail(&mut self, slice: &[u8]) {
+        if slice.len() >= STREAM_BODY_OVERLAP_BYTES {
+            self.tail.clear();
+            self.tail.extend_from_slice(
+                &slice[slice.len() - STREAM_BODY_OVERLAP_BYTES..],
+            );
+            return;
+        }
+        self.tail.extend_from_slice(slice);
+        if self.tail.len() > STREAM_BODY_OVERLAP_BYTES {
+            let excess = self.tail.len() - STREAM_BODY_OVERLAP_BYTES;
+            self.tail.drain(..excess);
+        }
+    }
+}
+
+impl HandleRequestBody for UriBlockBodyHandler {
+    fn handle(
+        &mut self,
+        body: Option<&Bytes>,
+        _end_of_stream: bool,
+    ) -> pingora::Result<()> {
+        if self.inspected >= self.max_body_bytes {
+            return Ok(());
+        }
+        let Some(chunk) = body.filter(|b| !b.is_empty()) else {
+            return Ok(());
+        };
+        let remaining = self.max_body_bytes - self.inspected;
+        let slice = &chunk[..chunk.len().min(remaining)];
+        self.inspected += slice.len();
+
+        let matched = if self.tail.is_empty() {
+            match_payload_bytes(&self.rules, slice, self.is_form)
+        } else {
+            let mut window = Vec::with_capacity(self.tail.len() + slice.len());
+            window.extend_from_slice(&self.tail);
+            window.extend_from_slice(slice);
+            match_payload_bytes(&self.rules, &window, self.is_form)
+        };
+        if matched {
+            if !self.dry_run.is_on() {
+                return Err(new_internal_error(
+                    self.status.as_u16(),
+                    String::from_utf8_lossy(&self.message),
+                ));
+            }
+            if !self.recorded_dry_run {
+                self.recorded_dry_run = true;
+                self.dry_run.record_event(
+                    CATEGORY,
+                    &self.location,
+                    &self.client_ip,
+                    &self.method,
+                    self.host.as_deref(),
+                    &self.uri,
+                    &self.request_id,
+                    self.status.as_u16(),
+                    &String::from_utf8_lossy(&self.message),
+                    "body",
+                );
+            }
+            return Ok(());
+        }
+        self.update_tail(slice);
+        Ok(())
+    }
+
+    fn restart(&mut self) {
+        self.inspected = 0;
+        self.tail.clear();
+        self.recorded_dry_run = false;
+    }
 }
 
 impl TryFrom<&PluginConf> for UriBlock {
@@ -230,8 +447,30 @@ impl TryFrom<&PluginConf> for UriBlock {
             &mut query_patterns,
             get_str_slice_conf(value, "queries"),
         );
+        let mut combined_patterns = path_patterns.clone();
+        extend_unique_patterns(&mut combined_patterns, query_patterns.clone());
         let paths = compile_pattern_set("paths", path_patterns)?;
         let queries = compile_pattern_set("queries", query_patterns)?;
+        let headers = get_str_slice_conf(value, "headers")
+            .into_iter()
+            .map(|raw| {
+                let name = raw.trim();
+                if name.is_empty() {
+                    return Err(invalid(
+                        "headers: an entry must not be empty".to_string(),
+                    ));
+                }
+                HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
+                    invalid(format!("headers: {raw:?} is not a header name"))
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let max_body_bytes = parse_max_body_bytes(value)?;
+        let content = if !headers.is_empty() || max_body_bytes > 0 {
+            compile_pattern_set("content", combined_patterns)?.map(Arc::new)
+        } else {
+            None
+        };
         let methods = get_str_slice_conf(value, "methods")
             .iter()
             .map(|method| {
@@ -247,6 +486,12 @@ impl TryFrom<&PluginConf> for UriBlock {
         if paths.is_none() && queries.is_none() && methods.is_empty() {
             return Err(invalid(
                 "one of presets, paths, queries or methods is required"
+                    .to_string(),
+            ));
+        }
+        if (!headers.is_empty() || max_body_bytes > 0) && content.is_none() {
+            return Err(invalid(
+                "headers and max_body_bytes require at least one of presets, paths or queries"
                     .to_string(),
             ));
         }
@@ -274,7 +519,10 @@ impl TryFrom<&PluginConf> for UriBlock {
             hash_value,
             paths,
             queries,
+            content,
             methods,
+            headers,
+            max_body_bytes,
             status,
             message,
             dry_run: DryRun::new(value),
@@ -345,6 +593,79 @@ impl UriBlock {
         }
         None
     }
+
+    fn blocked_header(
+        &self,
+        header: &pingora::http::RequestHeader,
+    ) -> Option<Blocked> {
+        let rules = self.content.as_deref()?;
+        for name in &self.headers {
+            for value in header.headers.get_all(name) {
+                if match_payload_bytes(rules, value.as_bytes(), false) {
+                    return Some(Blocked::Header);
+                }
+            }
+        }
+        None
+    }
+
+    fn refuse_response(&self) -> HttpResponse {
+        HttpResponse::builder(self.status)
+            .header(HTTP_HEADER_CONTENT_TEXT.clone())
+            .body(self.message.clone())
+            .no_store()
+            .finish()
+    }
+
+    fn block_reason_result(
+        &self,
+        reason: Blocked,
+        session: &Session,
+        ctx: &mut Ctx,
+    ) -> RequestPluginResult {
+        if !self.dry_run.is_on() {
+            debug!(
+                category = CATEGORY,
+                reason = ?reason,
+                path = session.req_header().uri.path(),
+                "request is blocked"
+            );
+        }
+        self.dry_run.refuse(
+            CATEGORY,
+            session,
+            ctx,
+            self.refuse_response(),
+            |_| format!("{reason:?}").to_lowercase(),
+        )
+    }
+
+    fn attach_stream_body_handler(
+        &self,
+        session: &Session,
+        ctx: &mut Ctx,
+        rules: Arc<RegexSet>,
+    ) {
+        let header = session.req_header();
+        let client_ip = super::verified_address(session, ctx);
+        ctx.add_request_body_handler(Box::new(UriBlockBodyHandler {
+            rules,
+            max_body_bytes: self.max_body_bytes,
+            inspected: 0,
+            tail: Vec::new(),
+            is_form: is_form_urlencoded(header),
+            status: self.status,
+            message: self.message.clone(),
+            dry_run: self.dry_run.clone(),
+            recorded_dry_run: false,
+            location: ctx.upstream.location.to_string(),
+            client_ip,
+            method: header.method.as_str().to_string(),
+            host: pingap_core::get_host(header).map(str::to_string),
+            uri: header.uri.to_string(),
+            request_id: ctx.state.request_id.clone().unwrap_or_default(),
+        }));
+    }
 }
 
 #[async_trait]
@@ -365,28 +686,69 @@ impl Plugin for UriBlock {
             return Ok(RequestPluginResult::Skipped);
         }
         let header = session.req_header();
-        let Some(reason) = self.blocked(&header.method, &header.uri) else {
+        if let Some(reason) = self
+            .blocked(&header.method, &header.uri)
+            .or_else(|| self.blocked_header(header))
+        {
+            return Ok(self.block_reason_result(reason, session, ctx));
+        }
+
+        if self.max_body_bytes == 0 {
+            return Ok(RequestPluginResult::Continue);
+        }
+        let Some(rules) = self.content.as_ref().map(Arc::clone) else {
             return Ok(RequestPluginResult::Continue);
         };
-        if !self.dry_run.is_on() {
-            debug!(
-                category = CATEGORY,
-                reason = ?reason,
-                path = header.uri.path(),
-                "request is blocked"
-            );
+
+        let is_form = is_form_urlencoded(header);
+        if let Some(existing_body) = ctx.request_body_override() {
+            let cap = existing_body.len().min(self.max_body_bytes);
+            if match_payload_bytes(&rules, &existing_body[..cap], is_form) {
+                return Ok(self.block_reason_result(
+                    Blocked::Body,
+                    session,
+                    ctx,
+                ));
+            }
+            return Ok(RequestPluginResult::Continue);
         }
-        Ok(self.dry_run.refuse(
-            CATEGORY,
-            session,
-            ctx,
-            HttpResponse::builder(self.status)
-                .header(HTTP_HEADER_CONTENT_TEXT.clone())
-                .body(self.message.clone())
-                .no_store()
-                .finish(),
-            |_| format!("{reason:?}").to_lowercase(),
-        ))
+
+        let has_te =
+            header.headers.contains_key(http::header::TRANSFER_ENCODING);
+        let content_length = header
+            .headers
+            .get(http::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<usize>().ok());
+        if !has_te
+            && content_length.is_some_and(|n| {
+                n > 0 && n <= self.max_body_bytes.min(MAX_BUFFERED_REQUEST_BODY)
+            })
+        {
+            if let Some(body) =
+                read_buffered_request_body(session, self.max_body_bytes).await?
+                && match_payload_bytes(&rules, &body, is_form)
+            {
+                return Ok(self.block_reason_result(
+                    Blocked::Body,
+                    session,
+                    ctx,
+                ));
+            }
+            return Ok(RequestPluginResult::Continue);
+        }
+
+        let may_have_body = has_te
+            || content_length.is_some_and(|n| n > 0)
+            || (content_length.is_none()
+                && matches!(
+                    header.method,
+                    Method::POST | Method::PUT | Method::PATCH
+                ));
+        if may_have_body {
+            self.attach_stream_body_handler(session, ctx, rules);
+        }
+        Ok(RequestPluginResult::Continue)
     }
 }
 
@@ -816,5 +1178,219 @@ dry_run = true
             None,
             blocked(&query_space, "GET", "/search?q=hello%20world+ok")
         );
+    }
+
+    #[tokio::test]
+    async fn test_uri_block_headers_and_body_inspection() {
+        // Validation errors for malformed headers / negative or invalid max_body_bytes / missing patterns.
+        for bad in [
+            r#"methods = ["GET"]
+headers = ["User-Agent"]"#,
+            r#"methods = ["GET"]
+max_body_bytes = "16KiB""#,
+            r#"queries = ["foo"]
+headers = ["bad header"]"#,
+            r#"queries = ["foo"]
+headers = ["  "]"#,
+            r#"queries = ["foo"]
+max_body_bytes = "not-a-size""#,
+            r#"queries = ["foo"]
+max_body_bytes = -5"#,
+        ] {
+            assert_eq!(true, new_plugin(bad).is_err(), "{bad}");
+        }
+
+        // Known/unread keys check.
+        assert_eq!(
+            Vec::<String>::new(),
+            unread_keys(
+                &toml::from_str::<PluginConf>(
+                    r#"category = "uri_block"
+presets = ["sqli_xss"]
+headers = ["User-Agent"]
+max_body_bytes = "64KiB""#
+                )
+                .unwrap()
+            )
+        );
+        assert_eq!(
+            vec!["unknown key \"header\"".to_string()],
+            unread_keys(
+                &toml::from_str::<PluginConf>(
+                    r#"category = "uri_block"
+presets = ["sqli_xss"]
+header = ["User-Agent"]"#
+                )
+                .unwrap()
+            )
+        );
+
+        let waf = new_plugin(
+            r#"
+presets = ["sqli_xss", "path_traversal"]
+headers = ["user-agent", "Referer", "X-Forwarded-For"]
+max_body_bytes = "64KiB"
+"#,
+        )
+        .unwrap();
+
+        // 1. Header matching (case-insensitive header lookup + encoded header value).
+        let raw_hdr_hit = b"GET /clean HTTP/1.1\r\nHost: api.example\r\nUser-Agent: curl/8.0\r\nReferer: https://evil.test/?q=%3Cscript%3Ealert(1)\r\n\r\n";
+        let mut s_hdr =
+            Session::new_h1(Box::new(Builder::new().read(raw_hdr_hit).build()));
+        s_hdr.read_request().await.unwrap();
+        let mut ctx_hdr = Ctx::default();
+        let res = waf
+            .handle_request(PluginStep::Request, &mut s_hdr, &mut ctx_hdr)
+            .await
+            .unwrap();
+        assert_eq!(
+            true,
+            matches!(res, RequestPluginResult::Respond(r) if r.status == StatusCode::FORBIDDEN)
+        );
+
+        // 2. Buffered <= 64 KiB body inspection blocks immediately in request_filter.
+        let body = "name=alice&bio=%27%20or%201%3D1";
+        let raw_body_hit = format!(
+            "POST /submit HTTP/1.1\r\nHost: api.example\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let mut s_body = Session::new_h1(Box::new(
+            Builder::new().read(raw_body_hit.as_bytes()).build(),
+        ));
+        s_body.read_request().await.unwrap();
+        let mut ctx_body = Ctx::default();
+        let res_body = waf
+            .handle_request(PluginStep::Request, &mut s_body, &mut ctx_body)
+            .await
+            .unwrap();
+        assert_eq!(
+            true,
+            matches!(res_body, RequestPluginResult::Respond(r) if r.status == StatusCode::FORBIDDEN)
+        );
+
+        // Clean buffered body passes and attaches no redundant body handler.
+        let clean_body = r#"{"msg":"hello world"}"#;
+        let raw_clean = format!(
+            "POST /submit HTTP/1.1\r\nHost: api.example\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{clean_body}",
+            clean_body.len()
+        );
+        let mut s_clean = Session::new_h1(Box::new(
+            Builder::new().read(raw_clean.as_bytes()).build(),
+        ));
+        s_clean.read_request().await.unwrap();
+        let mut ctx_clean = Ctx::default();
+        let res_clean = waf
+            .handle_request(PluginStep::Request, &mut s_clean, &mut ctx_clean)
+            .await
+            .unwrap();
+        assert_eq!(true, matches!(res_clean, RequestPluginResult::Continue));
+        assert_eq!(
+            true,
+            ctx_clean
+                .features
+                .as_ref()
+                .and_then(|f| f.request_body_handlers.as_ref())
+                .is_none()
+        );
+
+        // 3. Streaming / chunked body inspection splits a pattern across chunks and blocks, respecting max_body_bytes cap.
+        let stream_waf = new_plugin(
+            r#"
+presets = ["sqli_xss"]
+max_body_bytes = 32
+"#,
+        )
+        .unwrap();
+        let raw_chunked = b"POST /stream HTTP/1.1\r\nHost: api.example\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let mut s_chunk =
+            Session::new_h1(Box::new(Builder::new().read(raw_chunked).build()));
+        s_chunk.read_request().await.unwrap();
+        let mut ctx_chunk = Ctx::default();
+        let res_chunk = stream_waf
+            .handle_request(PluginStep::Request, &mut s_chunk, &mut ctx_chunk)
+            .await
+            .unwrap();
+        assert_eq!(true, matches!(res_chunk, RequestPluginResult::Continue));
+        let handlers = ctx_chunk
+            .features
+            .as_mut()
+            .and_then(|f| f.request_body_handlers.as_mut())
+            .unwrap();
+        assert_eq!(1, handlers.len());
+        // Split "<script>" across two chunks inside the 32-byte inspection window.
+        let c1 = Bytes::from_static(b"hello <scr");
+        let c2 = Bytes::from_static(b"ipt>alert(1)");
+        assert!(handlers[0].handle(Some(&c1), false).is_ok());
+        let err = handlers[0].handle(Some(&c2), true).unwrap_err();
+        assert_eq!(
+            true,
+            matches!(err.etype(), pingora::ErrorType::HTTPStatus(403)),
+            "{err}"
+        );
+
+        // Payload past max_body_bytes (32) is left untouched.
+        handlers[0].restart();
+        let safe_prefix =
+            Bytes::from_static(b"01234567890123456789012345678901");
+        let past_cap = Bytes::from_static(b"<script>evil()</script>");
+        assert!(handlers[0].handle(Some(&safe_prefix), false).is_ok());
+        assert!(handlers[0].handle(Some(&past_cap), true).is_ok());
+
+        // 4. Dry-run streaming & buffered inspection emits RecentEventKind::DryRun without blocking.
+        let dry_waf = new_plugin(
+            r#"
+presets = ["sqli_xss"]
+headers = ["User-Agent"]
+max_body_bytes = "16KiB"
+dry_run = true
+"#,
+        )
+        .unwrap();
+        let before = pingap_core::recent_events(
+            Some(pingap_core::RecentEventKind::DryRun),
+            100,
+        )
+        .len();
+        let raw_dry_hdr = b"GET /dry HTTP/1.1\r\nHost: dry.example\r\nUser-Agent: union all select 1\r\n\r\n";
+        let mut s_dry =
+            Session::new_h1(Box::new(Builder::new().read(raw_dry_hdr).build()));
+        s_dry.read_request().await.unwrap();
+        let mut ctx_dry = Ctx::default();
+        ctx_dry.upstream.location = "dry_loc".into();
+        let res_dry = dry_waf
+            .handle_request(PluginStep::Request, &mut s_dry, &mut ctx_dry)
+            .await
+            .unwrap();
+        assert_eq!(true, matches!(res_dry, RequestPluginResult::Continue));
+
+        let mut s_dry_stream =
+            Session::new_h1(Box::new(Builder::new().read(raw_chunked).build()));
+        s_dry_stream.read_request().await.unwrap();
+        let mut ctx_dry_stream = Ctx::default();
+        ctx_dry_stream.upstream.location = "dry_loc".into();
+        dry_waf
+            .handle_request(
+                PluginStep::Request,
+                &mut s_dry_stream,
+                &mut ctx_dry_stream,
+            )
+            .await
+            .unwrap();
+        let dry_handlers = ctx_dry_stream
+            .features
+            .as_mut()
+            .and_then(|f| f.request_body_handlers.as_mut())
+            .unwrap();
+        assert!(
+            dry_handlers[0]
+                .handle(Some(&Bytes::from_static(b"<script>")), true)
+                .is_ok()
+        );
+        let events = pingap_core::recent_events(
+            Some(pingap_core::RecentEventKind::DryRun),
+            100,
+        );
+        assert!(events.len() >= before + 2, "events={}", events.len());
     }
 }

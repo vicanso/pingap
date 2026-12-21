@@ -121,6 +121,11 @@ pub fn new_upstream_provider() -> Arc<dyn UpstreamProvider> {
     UPSTREAM_PROVIDER.clone()
 }
 
+/// Returns the process-wide shared [`UpstreamProvider`].
+pub fn get_upstream_provider() -> Arc<dyn UpstreamProvider> {
+    UPSTREAM_PROVIDER.clone()
+}
+
 /// Initialize the upstreams
 ///
 /// # Arguments

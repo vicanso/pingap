@@ -19,7 +19,7 @@ use crate::etcd_storage::EtcdStorage;
 use crate::file_storage::{FileStorage, is_config_dir};
 use crate::memory_storage::MemoryStorage;
 use crate::reference::MissingReference;
-use crate::storage::{History, Storage};
+use crate::storage::{ConfigSnapshot, History, Storage};
 use crate::{
     Category, ConflictDetail, EntryCondition, Error, EventObserver, Observer,
     entry_digest_from_toml, entry_digest_serializable,
@@ -1322,6 +1322,19 @@ impl ConfigManager {
     }
     pub fn support_history(&self) -> bool {
         self.storage.support_history()
+    }
+    pub fn support_snapshots(&self) -> bool {
+        self.storage.support_snapshots()
+    }
+    pub async fn load_snapshots(&self) -> Result<Vec<ConfigSnapshot>> {
+        self.storage.load_snapshots().await
+    }
+    pub async fn save_snapshot(
+        &self,
+        snapshot: &ConfigSnapshot,
+        keep: usize,
+    ) -> Result<()> {
+        self.storage.save_snapshot(snapshot, keep).await
     }
     /// What the storage holds under the key of an entry, as it is: the
     /// entry itself, or the file it is one part of - of its category, or
@@ -3499,5 +3512,34 @@ addrs = ["127.0.0.1:7080"]
                 .await
                 .is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn test_file_config_manager_persists_snapshots_across_restarts() {
+        use crate::storage::MAX_CONFIG_SNAPSHOTS;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pingap.toml");
+        std::fs::write(&file, "[basic]\nname = \"first\"\n").unwrap();
+
+        let mgr1 = new_file_config_manager(&file.to_string_lossy()).unwrap();
+        assert_eq!(true, mgr1.support_snapshots());
+
+        let snap = ConfigSnapshot {
+            id: "5000-1".to_string(),
+            created_at: 5000,
+            source: "manual".to_string(),
+            remark: "persist-check".to_string(),
+            hash: "abcdef123456".to_string(),
+            lines: 2,
+            toml: "[basic]\nname = \"first\"\n".to_string(),
+        };
+        mgr1.save_snapshot(&snap, MAX_CONFIG_SNAPSHOTS)
+            .await
+            .unwrap();
+
+        let mgr2 = new_file_config_manager(&file.to_string_lossy()).unwrap();
+        let loaded = mgr2.load_snapshots().await.unwrap();
+        assert_eq!(vec![snap], loaded);
     }
 }

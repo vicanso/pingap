@@ -98,7 +98,7 @@ tokens = ["deploy:4f0a...e1"]                    # 名称:sha256(token)
 readonly_tokens = ["monitor:9c2b...7d"]
 ```
 
-- **只读**的账号和 token 可以访问接口的全部 `GET`，不能做任何修改：`/configs` 下的 `POST`、`DELETE`（包括导入）和 `POST /restart` 返回 `403 Forbidden, this account is read-only`。通过 `/api/configs*`、`/api/config-history*` 和 `/api/configs/snapshots` 返回的配置密钥字段、凭据、私钥/证书以及解析后的 `$ENV:`/`$FILE:` 引用值，会对只读账号和 token 遮蔽为 `crc32:` 校验和；可写账号仍可查看原始值。界面上不再显示这类账号做不了的操作——保存、删除、新建、导入、恢复历史版本、重启——并提示当前账号是只读的。这只是为了看的人方便：这类账号能做什么由接口决定，和页面显示什么无关。
+- **只读**的账号和 token 可以访问接口的全部 `GET`，不能做任何修改：`/configs` 下的 `POST`、`DELETE`（包括导入）、`POST /restart` 以及 `POST /cache/purge` 返回 `403 Forbidden, this account is read-only`。通过 `/api/configs*`、`/api/config-history*` 和 `/api/configs/snapshots` 返回的配置密钥字段、凭据、私钥/证书以及解析后的 `$ENV:`/`$FILE:` 引用值，会对只读账号和 token 遮蔽为 `crc32:` 校验和；可写账号仍可查看原始值。界面上不再显示这类账号做不了的操作——保存、删除、新建、导入、恢复历史版本、重启——并提示当前账号是只读的。这只是为了看的人方便：这类账号能做什么由接口决定，和页面显示什么无关。
 - 一个用户名只能出现在两个列表之一，token 的名称不能重复。只配了只读的账号或 token、没有任何可写的时，插件会被拒绝：那样谁也改不了任何东西。
 - **API token** 给不经过登录页的调用方用——部署脚本、监控：
 
@@ -217,10 +217,10 @@ curl -H "Authorization: $TOKEN:$TS" http://127.0.0.1:3018/api/basic
 
 ### 工具与资源概览
 
-- **只读工具（9 个，只读和可写凭证均可调用）：**
-  `get_basic`、`get_config`（支持可选 `name` 查询单个条目及其 `digest`，或 `include_digests: true` 返回分类摘要映射）、`get_traffic`、`list_certificates`、`get_recent_events`（支持按 `all`、`5xx`、`slow`、`stream_error`、`dry_run`、`reload_fail` 在按类型隔离的 200 条诊断环中检索）、`simulate_route_match`、`convert_config`、`list_snapshots`、`get_config_history`。
-- **变更工具（6 个，仅限可写凭证）：**
-  `preview_config_diff`、`upsert_config`（支持可选 `expected_digest`：摘要值/`ETag`、`""` 表示仅允许新建、`"*"` 表示仅允许更新；成功返回 `{ saved, category, name, digest }`，冲突返回含 `current_digest` 与 `current_config` 的工具错误）、`delete_config`（支持可选 `expected_digest`）、`quick_site`、`apply_plugin_preset`、`restore_snapshot`。
+- **只读工具（10 个，只读和可写凭证均可调用）：**
+  `get_basic`、`get_config`（支持可选 `name` 查询单个条目及其 `digest`，或 `include_digests: true` 返回分类摘要映射）、`get_traffic`、`list_certificates`、`get_recent_events`（支持按 `all`、`5xx`、`slow`、`stream_error`、`dry_run`、`reload_fail` 在按类型隔离的 200 条诊断环中检索）、`simulate_route_match`、`convert_config`、`list_snapshots`、`get_config_history`、`get_upstreams_status`（对应 `GET /api/upstreams/status`，返回每个 upstream 的健康/总计数以及各后端健康状态、熔断器状态与滑动窗口请求/失败率）。
+- **变更工具（8 个，仅限可写凭证）：**
+  `preview_config_diff`、`upsert_config`（支持可选 `expected_digest`：摘要值/`ETag`、`""` 表示仅允许新建、`"*"` 表示仅允许更新；成功返回 `{ saved, category, name, digest }`，冲突返回含 `current_digest` 与 `current_config` 的工具错误）、`delete_config`（支持可选 `expected_digest`）、`quick_site`、`apply_plugin_preset`、`create_snapshot`（创建并持久化带可选 `remark` 的手动全量配置快照）、`restore_snapshot`、`purge_cache`（对应 `POST /api/cache/purge`，按 `url`/`key`/`tag`/`namespace` 清理缓存并同步集群失效广播）。
 - **资源与模板：**
   - `pingap://basic`（`application/json`）
   - `pingap://config/full`（`application/toml`，只读凭证下密钥遮蔽为 `crc32:`）
@@ -230,7 +230,7 @@ curl -H "Authorization: $TOKEN:$TS" http://127.0.0.1:3018/api/basic
 
 ### 只读限制与安全边界
 
-- **只读工具过滤与密钥遮蔽：** 使用 `readonly_authorizations` 或 `readonly_tokens` 时，`tools/list` 仅返回 9 个只读工具；`get_config`、`get_config_history`、`list_snapshots` 与 `pingap://config/full` 中的密钥字段及解析后的 `$ENV:`/`$FILE:` 引用值都会遮蔽为 `crc32:` 校验和；任何调用变更工具的请求都会被拒绝并以状态 `403` 记入管理审计日志。
+- **只读工具过滤与密钥遮蔽：** 使用 `readonly_authorizations` 或 `readonly_tokens` 时，`tools/list` 仅返回 10 个只读工具；`get_config`、`get_config_history`、`list_snapshots` 与 `pingap://config/full` 中的密钥字段及解析后的 `$ENV:`/`$FILE:` 引用值都会遮蔽为 `crc32:` 校验和；任何调用变更工具的请求都会被拒绝并以状态 `403` 记入管理审计日志。
 - **禁止修改或删除 `admin` 插件：** `upsert_config`、`delete_config`、`quick_site`、`apply_plugin_preset` 与 `restore_snapshot` 均禁止创建、修改、覆盖、挂载或删除 `category = "admin"` 插件（`restore_snapshot` 要求快照中的 `admin` 插件集合与当前已存储配置完全一致），越权尝试会被拒绝并审计为 `403`。
 - **不暴露服务重启：** MCP 不提供也不接受任何服务重启工具（调用 `restart_server` 返回 JSON-RPC 错误）。当 `preview_config_diff` 或 `dry_run: true` 返回 `restart_required = true` 时，请通过 Web 管理界面或 `POST /api/restart` 执行重启。
 

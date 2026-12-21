@@ -15,7 +15,9 @@
 use crate::Error;
 use crate::hcl::{convert_hcl_to_toml, convert_toml_to_hcl};
 use crate::kdl::{convert_kdl_to_toml, convert_toml_to_kdl};
-use crate::storage::{History, Storage};
+use crate::storage::{
+    ConfigSnapshot, History, Storage, sort_snapshots_newest_first,
+};
 use crate::{has_config_file, permission_error_message, read_all_config_files};
 use async_trait::async_trait;
 use glob::glob;
@@ -526,12 +528,107 @@ impl FileStorage {
         }
         Ok(true)
     }
+
+    fn snapshots_dir(&self) -> PathBuf {
+        if let Some(ref history_path) = self.history_path {
+            return history_path.join("snapshots");
+        }
+        if self.is_dir {
+            return self.path.join(".snapshots");
+        }
+        let stem = self
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty())
+            .unwrap_or("pingap");
+        match self.path.parent() {
+            Some(parent) => parent.join(format!(".{stem}.snapshots")),
+            None => PathBuf::from(format!(".{stem}.snapshots")),
+        }
+    }
+
+    fn snapshot_mode_and_owner_source(&self) -> Option<std::fs::Metadata> {
+        if self.is_dir {
+            std::fs::metadata(&self.path).ok()
+        } else {
+            std::fs::metadata(&self.path)
+                .ok()
+                .filter(|meta| meta.is_file())
+                .or_else(|| {
+                    self.path
+                        .parent()
+                        .and_then(|dir| std::fs::metadata(dir).ok())
+                })
+        }
+    }
+
+    async fn read_snapshot_entries(
+        &self,
+        dir_path: &Path,
+    ) -> Result<Vec<(ConfigSnapshot, PathBuf)>> {
+        let io_error = |e: std::io::Error| Error::Io {
+            source: e,
+            file: dir_path.to_string_lossy().to_string(),
+        };
+        let mut dir = match fs::read_dir(dir_path).await {
+            Ok(dir) => dir,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(vec![]),
+            Err(e) => return Err(io_error(e)),
+        };
+        let mut entries = Vec::new();
+        while let Some(entry) = dir.next_entry().await.map_err(io_error)? {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(raw) = fs::read_to_string(&path).await else {
+                continue;
+            };
+            let Ok(snapshot) = serde_json::from_str::<ConfigSnapshot>(&raw)
+            else {
+                continue;
+            };
+            entries.push((snapshot, path));
+        }
+        entries.sort_by(|a, b| {
+            let mut pair = [a.0.clone(), b.0.clone()];
+            sort_snapshots_newest_first(&mut pair);
+            if pair[0] == a.0 {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Greater
+            }
+        });
+        Ok(entries)
+    }
+}
+
+fn sanitize_snapshot_filename(id: &str) -> String {
+    let clean: String = id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if clean.is_empty() {
+        format!("{}.json", now_sec())
+    } else {
+        format!("{clean}.json")
+    }
 }
 
 #[async_trait]
 impl Storage for FileStorage {
     fn support_history(&self) -> bool {
         self.history_path.is_some()
+    }
+    fn support_snapshots(&self) -> bool {
+        true
     }
     fn ensure_writable(&self) -> Result<()> {
         FileStorage::ensure_writable(self)
@@ -707,6 +804,86 @@ impl Storage for FileStorage {
             });
         }
         Ok(Some(history))
+    }
+
+    async fn load_snapshots(&self) -> Result<Vec<ConfigSnapshot>> {
+        let dir = self.snapshots_dir();
+        let entries = self.read_snapshot_entries(&dir).await?;
+        Ok(entries.into_iter().map(|(item, _)| item).collect())
+    }
+
+    async fn save_snapshot(
+        &self,
+        snapshot: &ConfigSnapshot,
+        keep: usize,
+    ) -> Result<()> {
+        let dir = self.snapshots_dir();
+        let io_error = |file: &Path, e: std::io::Error| Error::Io {
+            source: e,
+            file: file.to_string_lossy().to_string(),
+        };
+        if !dir.exists() {
+            let like = self.snapshot_mode_and_owner_source();
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            if let Some(meta) = &like {
+                use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+                let mut mode = meta.permissions().mode() & 0o777;
+                if meta.is_file() {
+                    mode |= (mode & 0o444) >> 2;
+                }
+                builder.mode(mode);
+            }
+            builder.create(&dir).map_err(|e| io_error(&dir, e))?;
+            if let Some(meta) = &like {
+                give_to_owner_of(&dir, Some(meta)).await;
+            }
+        }
+        let target = dir.join(sanitize_snapshot_filename(&snapshot.id));
+        let payload = serde_json::to_string_pretty(snapshot).map_err(|e| {
+            Error::Invalid {
+                message: format!("serialize config snapshot failed: {e}"),
+            }
+        })?;
+        let tmp = dir.join(format!(
+            ".snapshot.{}.{}.tmp",
+            std::process::id(),
+            TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let dir_meta = fs::metadata(&dir).await.ok();
+        let mut mode = mode_of_new_file(dir_meta.as_ref());
+        #[cfg(unix)]
+        if !self.is_dir
+            && let Ok(source) = fs::metadata(&self.path).await
+            && source.is_file()
+        {
+            use std::os::unix::fs::PermissionsExt;
+            mode &= source.permissions().mode();
+        }
+        let write_res = async {
+            write_new(&tmp, &payload, mode).await?;
+            give_to_owner_of(&tmp, dir_meta.as_ref()).await;
+            fs::rename(&tmp, &target).await
+        }
+        .await;
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp).await;
+            return Err(io_error(&target, e));
+        }
+        if keep > 0 {
+            let existing = self.read_snapshot_entries(&dir).await?;
+            for (_, old_path) in existing.into_iter().skip(keep) {
+                if let Err(e) = fs::remove_file(&old_path).await {
+                    tracing::warn!(
+                        error = %e,
+                        file = %old_path.display(),
+                        "remove old config snapshot failed"
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1380,5 +1557,91 @@ addrs = ["127.0.0.1:5000"]
             "[basic]\nname = \"b\"\n",
             std::fs::read_to_string(&target).unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn test_file_storage_snapshots_persist_and_prune() {
+        use crate::storage::{ConfigSnapshot, MAX_CONFIG_SNAPSHOTS};
+
+        let dir = tempdir().unwrap();
+        let single = dir.path().join("pingap.toml");
+        std::fs::write(&single, "[basic]\nname = \"s1\"\n").unwrap();
+
+        let storage = FileStorage::new(&single.to_string_lossy()).unwrap();
+        assert_eq!(true, storage.support_snapshots());
+        assert_eq!(true, storage.load_snapshots().await.unwrap().is_empty());
+
+        for idx in 0..25u64 {
+            let snap = ConfigSnapshot {
+                id: format!("1000-{}", idx + 1),
+                created_at: 1000 + (idx / 5),
+                source: "manual".to_string(),
+                remark: format!("r-{idx}"),
+                hash: format!("hash-{idx:02}"),
+                lines: 2,
+                toml: format!("[basic]\nname = \"s-{idx}\"\n"),
+            };
+            storage
+                .save_snapshot(&snap, MAX_CONFIG_SNAPSHOTS)
+                .await
+                .unwrap();
+        }
+
+        // Reopen with a fresh FileStorage instance to confirm disk persistence and cap=20.
+        let reopened = FileStorage::new(&single.to_string_lossy()).unwrap();
+        let loaded = reopened.load_snapshots().await.unwrap();
+        assert_eq!(MAX_CONFIG_SNAPSHOTS, loaded.len());
+        assert_eq!("r-24", loaded[0].remark);
+        assert_eq!("r-5", loaded[19].remark);
+
+        // With history_path enabled, snapshots live under <history_path>/snapshots.
+        let hist_dir = dir.path().join("hist");
+        let mut with_hist =
+            FileStorage::new(&single.to_string_lossy()).unwrap();
+        with_hist
+            .with_history_path(&hist_dir.to_string_lossy())
+            .unwrap();
+        with_hist
+            .save_snapshot(
+                &ConfigSnapshot {
+                    id: "2000-1".to_string(),
+                    created_at: 2000,
+                    source: "manual".to_string(),
+                    remark: "with-hist".to_string(),
+                    hash: "h".to_string(),
+                    lines: 1,
+                    toml: "[basic]\nname = \"h\"\n".to_string(),
+                },
+                MAX_CONFIG_SNAPSHOTS,
+            )
+            .await
+            .unwrap();
+        assert_eq!(true, hist_dir.join("snapshots/2000-1.json").exists());
+        assert_eq!(1, with_hist.load_snapshots().await.unwrap().len());
+
+        // Directory mode uses <dir>/.snapshots and is invisible to config loading.
+        let conf_dir = dir.path().join("conf");
+        std::fs::create_dir_all(&conf_dir).unwrap();
+        std::fs::write(conf_dir.join("basic.toml"), "[basic]\nname = \"d\"\n")
+            .unwrap();
+        let dir_storage =
+            FileStorage::new(&conf_dir.to_string_lossy()).unwrap();
+        dir_storage
+            .save_snapshot(
+                &ConfigSnapshot {
+                    id: "3000-1".to_string(),
+                    created_at: 3000,
+                    source: "manual".to_string(),
+                    remark: "dir-mode".to_string(),
+                    hash: "d".to_string(),
+                    lines: 1,
+                    toml: "[basic]\nname = \"d\"\n".to_string(),
+                },
+                MAX_CONFIG_SNAPSHOTS,
+            )
+            .await
+            .unwrap();
+        assert_eq!(true, conf_dir.join(".snapshots/3000-1.json").exists());
+        assert_eq!(1, dir_storage.load_snapshots().await.unwrap().len());
     }
 }

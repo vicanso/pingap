@@ -22,7 +22,7 @@ use crate::process::{
     Mark, abnormal_exit, get_start_time, no_restart, restart_now,
 };
 use crate::server_locations::new_server_locations_provider;
-use crate::upstreams::new_upstream_provider;
+use crate::upstreams::{get_upstream_provider, new_upstream_provider};
 use ahash::AHashMap;
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -56,6 +56,7 @@ use pingap_performance::get_processing_accepted;
 use pingap_plugin::{Error, get_plugin_factory};
 use pingap_upstream::UpstreamHealthyStatus;
 use pingap_util::{base64_decode, parse_duration};
+use pingora::cache::key::CacheHashKey;
 use pingora::http::RequestHeader;
 use pingora::proxy::Session;
 use rust_embed::EmbeddedFile;
@@ -718,21 +719,13 @@ fn extract_issuer_cn(info: &pingap_certificate::Certificate) -> String {
 /// How many versions of an entry the history shows.
 const MAX_HISTORY_VERSIONS: usize = 20;
 
-/// How many full-config snapshots are kept in memory per config manager.
-const MAX_CONFIG_SNAPSHOTS: usize = 20;
+/// How many full-config snapshots are kept per config manager (persisted when
+/// backed by file/etcd storage, or kept in-memory for memory storage).
+const MAX_CONFIG_SNAPSHOTS: usize = pingap_config::MAX_CONFIG_SNAPSHOTS;
 const MAX_SNAPSHOT_MANAGERS: usize = 64;
 static SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Clone, Serialize, Deserialize, Debug)]
-pub(super) struct ConfigSnapshotItem {
-    pub(super) id: String,
-    pub(super) created_at: u64,
-    pub(super) source: String,
-    pub(super) remark: String,
-    pub(super) hash: String,
-    pub(super) lines: usize,
-    pub(super) toml: String,
-}
+pub(super) type ConfigSnapshotItem = pingap_config::ConfigSnapshot;
 
 struct SnapshotBucket {
     owner: Weak<ConfigManager>,
@@ -1017,7 +1010,7 @@ impl AdminServe {
         })?;
         Ok(config)
     }
-    pub(super) fn record_snapshot_from_toml(
+    pub(super) async fn record_snapshot_from_toml(
         &self,
         stored: &PingapTomlConfig,
         source: &str,
@@ -1028,9 +1021,53 @@ impl AdminServe {
             return None;
         }
         let canonical_toml = render_pretty_toml(stored)?;
+        let lines = canonical_toml.lines().count();
         let digest =
             Sha256::digest(canonical_toml.as_bytes()).encode_hex::<String>();
         let hash = digest.get(..12).unwrap_or(&digest).to_string();
+
+        if self.manager.support_snapshots() {
+            let existing =
+                self.manager.load_snapshots().await.unwrap_or_else(|e| {
+                    warn!(
+                        target: LOG_TARGET,
+                        error = %e,
+                        "load persisted snapshots fail"
+                    );
+                    Vec::new()
+                });
+            if dedup_auto
+                && let Some(front) = existing.first()
+                && front.source != "manual"
+                && front.hash == hash
+            {
+                return Some(front.clone());
+            }
+            let created_at = pingap_core::now_sec();
+            let seq = SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
+            let item = ConfigSnapshotItem {
+                id: format!("{created_at}-{seq}"),
+                created_at,
+                source: source.to_string(),
+                remark: remark.to_string(),
+                hash: hash.clone(),
+                lines,
+                toml: canonical_toml.clone(),
+            };
+            if let Err(e) = self
+                .manager
+                .save_snapshot(&item, MAX_CONFIG_SNAPSHOTS)
+                .await
+            {
+                warn!(
+                    target: LOG_TARGET,
+                    error = %e,
+                    "save config snapshot fail, falling back to in-memory ring"
+                );
+            } else {
+                return Some(item);
+            }
+        }
 
         let mut guard = CONFIG_SNAPSHOTS.write();
         let bucket = snapshot_bucket_mut(&mut guard, &self.manager);
@@ -1049,7 +1086,7 @@ impl AdminServe {
             source: source.to_string(),
             remark: remark.to_string(),
             hash,
-            lines: canonical_toml.lines().count(),
+            lines,
             toml: canonical_toml,
         };
         bucket.items.push_front(item.clone());
@@ -1057,7 +1094,7 @@ impl AdminServe {
         Some(item)
     }
 
-    async fn record_config_snapshot(
+    pub(super) async fn record_config_snapshot(
         &self,
         source: &str,
         remark: &str,
@@ -1065,40 +1102,60 @@ impl AdminServe {
     ) -> Option<ConfigSnapshotItem> {
         let stored = self.manager.load_all().await.ok()?;
         self.record_snapshot_from_toml(&stored, source, remark, dedup_auto)
+            .await
     }
 
-    pub(super) fn list_config_snapshots(
+    pub(super) async fn list_config_snapshots(
         &self,
         read_only: bool,
     ) -> Vec<ConfigSnapshotItem> {
-        let manager_key = Arc::as_ptr(&self.manager) as usize;
-        let guard = CONFIG_SNAPSHOTS.read();
-        let Some(bucket) = guard.get(&manager_key) else {
-            return Vec::new();
+        let items = if self.manager.support_snapshots() {
+            match self.manager.load_snapshots().await {
+                Ok(list) => list,
+                Err(e) => {
+                    warn!(
+                        target: LOG_TARGET,
+                        error = %e,
+                        "load persisted snapshots fail"
+                    );
+                    Vec::new()
+                },
+            }
+        } else {
+            let manager_key = Arc::as_ptr(&self.manager) as usize;
+            let guard = CONFIG_SNAPSHOTS.read();
+            match guard.get(&manager_key) {
+                Some(bucket) if bucket.owner.strong_count() > 0 => {
+                    bucket.items.iter().cloned().collect()
+                },
+                _ => Vec::new(),
+            }
         };
-        if bucket.owner.strong_count() == 0 {
-            return Vec::new();
-        }
-        bucket
-            .items
-            .iter()
+        items
+            .into_iter()
             .map(|item| {
                 if read_only {
                     ConfigSnapshotItem {
                         toml: mask_snapshot_toml(&item.toml),
-                        ..item.clone()
+                        ..item
                     }
                 } else {
-                    item.clone()
+                    item
                 }
             })
             .collect()
     }
 
-    pub(super) fn get_snapshot_by_id(
+    pub(super) async fn get_snapshot_by_id(
         &self,
         id: &str,
     ) -> Option<ConfigSnapshotItem> {
+        if self.manager.support_snapshots()
+            && let Ok(items) = self.manager.load_snapshots().await
+            && let Some(found) = items.into_iter().find(|item| item.id == id)
+        {
+            return Some(found);
+        }
         let manager_key = Arc::as_ptr(&self.manager) as usize;
         let guard = CONFIG_SNAPSHOTS.read();
         let bucket = guard.get(&manager_key)?;
@@ -1139,7 +1196,7 @@ impl AdminServe {
     ) -> pingora::Result<HttpResponse> {
         if category == "snapshots" {
             return HttpResponse::try_from_json(&SnapshotsResponse {
-                snapshots: self.list_config_snapshots(read_only),
+                snapshots: self.list_config_snapshots(read_only).await,
             });
         }
         let conf = self.load_config(false).await?;
@@ -1331,7 +1388,8 @@ impl AdminServe {
                 "before_delete",
                 &remark,
                 true,
-            );
+            )
+            .await;
         }
         if basic {
             crate::validate::apply_stored_trusted_proxies(&self.manager).await;
@@ -1431,7 +1489,8 @@ impl AdminServe {
                 "before_update",
                 &remark,
                 true,
-            );
+            )
+            .await;
         }
 
         Ok(Some(with_etag(HttpResponse::no_content(), &digest)))
@@ -1719,7 +1778,8 @@ impl AdminServe {
                 "before_import",
                 "import",
                 true,
-            );
+            )
+            .await;
         }
         crate::validate::apply_stored_trusted_proxies(&self.manager).await;
 
@@ -1793,7 +1853,8 @@ impl AdminServe {
             "before_quick_site",
             &remark,
             true,
-        );
+        )
+        .await;
         crate::validate::apply_stored_trusted_proxies(&self.manager).await;
 
         HttpResponse::try_from_json_status(&resp, StatusCode::CREATED)
@@ -1850,7 +1911,8 @@ impl AdminServe {
             "before_preset",
             "plugin-preset",
             true,
-        );
+        )
+        .await;
         crate::validate::apply_stored_trusted_proxies(&self.manager).await;
 
         HttpResponse::try_from_json_status(&resp, StatusCode::OK)
@@ -3116,6 +3178,13 @@ pub(super) async fn handle_request_admin(
     } else if path == "/certificates" {
         HttpResponse::try_from_json(&certificates_json())
             .unwrap_or(HttpResponse::unknown_error("Json serde fail"))
+    } else if path == "/upstreams/status" && method == Method::GET {
+        HttpResponse::try_from_json(&upstreams_status_json())
+            .unwrap_or(HttpResponse::unknown_error("Json serde fail"))
+    } else if path == "/cache/purge" && method == Method::POST {
+        purge_cache_response(session)
+            .await
+            .unwrap_or_else(|err| config_error_response(&err))
     } else if path == "/debug/route-match" && method == Method::POST {
         plugin
             .simulate_route_match(session)
@@ -3135,6 +3204,403 @@ pub(super) async fn handle_request_admin(
         audit(&identity, ip, &method, &path, resp.status);
     }
     Ok(Some(resp))
+}
+
+#[derive(Deserialize, Default)]
+pub(super) struct CachePurgeRequest {
+    #[serde(default)]
+    pub(super) directory: Option<String>,
+    #[serde(default)]
+    pub(super) namespace: Option<String>,
+    #[serde(default)]
+    pub(super) key: Option<String>,
+    #[serde(default)]
+    pub(super) url: Option<String>,
+    #[serde(default)]
+    pub(super) tag: Option<String>,
+}
+
+#[derive(Serialize)]
+struct CachePurgeResponse {
+    removed: usize,
+}
+
+#[derive(Serialize)]
+struct BackendStatusDetail {
+    addr: String,
+    healthy: bool,
+    circuit_state: &'static str,
+    failure_rate_percent: f64,
+    rps: f64,
+    total_requests: u64,
+}
+
+#[derive(Serialize)]
+struct UpstreamStatusEntry {
+    name: String,
+    healthy: u32,
+    total: u32,
+    processing: i32,
+    connected: Option<i32>,
+    backends: Vec<BackendStatusDetail>,
+}
+
+#[derive(Serialize)]
+struct UpstreamsStatusResponse {
+    upstreams: Vec<UpstreamStatusEntry>,
+}
+
+fn circuit_state_name(code: u8) -> &'static str {
+    match code {
+        1 => "open",
+        2 => "half_open",
+        _ => "closed",
+    }
+}
+
+fn build_upstream_status(
+    name: String,
+    upstream: &pingap_upstream::Upstream,
+) -> UpstreamStatusEntry {
+    let stats = upstream.stats();
+    let mut healthy = 0u32;
+    let mut total = 0u32;
+    let mut seen = HashSet::new();
+    let mut backends = Vec::new();
+
+    if let Some(pool) = upstream.get_backends() {
+        for backend in pool.get_backend().iter() {
+            let addr = backend.addr.to_string();
+            seen.insert(addr.clone());
+            let is_healthy = pool.ready(backend);
+            total += 1;
+            if is_healthy {
+                healthy += 1;
+            }
+            let state_code =
+                stats.circuit_states.get(&addr).copied().unwrap_or(0);
+            let window =
+                stats.backend_stats.get(&addr).copied().unwrap_or_default();
+            backends.push(BackendStatusDetail {
+                addr,
+                healthy: is_healthy,
+                circuit_state: circuit_state_name(state_code),
+                failure_rate_percent: window.failure_rate_percent,
+                rps: window.rps,
+                total_requests: window.total_requests,
+            });
+        }
+    }
+
+    let mut extra_addrs: Vec<String> = stats
+        .circuit_states
+        .keys()
+        .chain(stats.backend_stats.keys())
+        .filter(|addr| !seen.contains(addr.as_str()))
+        .cloned()
+        .collect();
+    extra_addrs.sort();
+    extra_addrs.dedup();
+    for addr in extra_addrs {
+        let state_code = stats.circuit_states.get(&addr).copied().unwrap_or(0);
+        let window =
+            stats.backend_stats.get(&addr).copied().unwrap_or_default();
+        backends.push(BackendStatusDetail {
+            addr,
+            healthy: false,
+            circuit_state: circuit_state_name(state_code),
+            failure_rate_percent: window.failure_rate_percent,
+            rps: window.rps,
+            total_requests: window.total_requests,
+        });
+    }
+
+    UpstreamStatusEntry {
+        name,
+        healthy,
+        total,
+        processing: stats.processing,
+        connected: stats.connected,
+        backends,
+    }
+}
+
+pub(super) fn upstreams_status_json() -> serde_json::Value {
+    let mut list = get_upstream_provider().list();
+    list.sort_by(|(a, _), (b, _)| a.cmp(b));
+    let upstreams = list
+        .into_iter()
+        .map(|(name, upstream)| build_upstream_status(name, &upstream))
+        .collect();
+    serde_json::to_value(&UpstreamsStatusResponse { upstreams })
+        .unwrap_or_else(|_| json!({ "upstreams": [] }))
+}
+
+fn trim_non_empty(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+enum CachePurgeSelector {
+    Key(String),
+    Url {
+        host: String,
+        path_and_query: String,
+        is_prefix: bool,
+    },
+    Tags(Vec<String>),
+    NamespaceOnly,
+}
+
+fn parse_purge_url(
+    raw: &str,
+) -> std::result::Result<(String, String, bool), String> {
+    let parsed = url::Url::parse(raw)
+        .map_err(|e| format!("invalid cache purge url '{raw}': {e}"))?;
+    let Some(host_str) = parsed.host_str() else {
+        return Err(format!("cache purge url '{raw}' is missing host"));
+    };
+    let host = match parsed.port() {
+        Some(port) => format!("{host_str}:{port}"),
+        None => host_str.to_string(),
+    };
+    let path = parsed.path();
+    if path.ends_with('*') && parsed.query().is_none() {
+        let prefix = path.trim_end_matches('*').to_string();
+        return Ok((host, prefix, true));
+    }
+    let path_and_query = match parsed.query() {
+        Some(query) => format!("{path}?{query}"),
+        None => path.to_string(),
+    };
+    Ok((host, path_and_query, false))
+}
+
+fn parse_cache_purge_selector(
+    req: &CachePurgeRequest,
+) -> std::result::Result<
+    (CachePurgeSelector, Option<String>, Option<String>),
+    String,
+> {
+    let directory = trim_non_empty(req.directory.as_deref());
+    let namespace = trim_non_empty(req.namespace.as_deref());
+    let key = trim_non_empty(req.key.as_deref());
+    let url = trim_non_empty(req.url.as_deref());
+    let tag = trim_non_empty(req.tag.as_deref());
+
+    let primary_count = usize::from(key.is_some())
+        + usize::from(url.is_some())
+        + usize::from(tag.is_some());
+    if primary_count > 1 {
+        return Err("specify at most one of key, url, or tag".to_string());
+    }
+    let selector = if let Some(key) = key {
+        CachePurgeSelector::Key(key)
+    } else if let Some(raw_url) = url {
+        let (host, path_and_query, is_prefix) = parse_purge_url(&raw_url)?;
+        CachePurgeSelector::Url {
+            host,
+            path_and_query,
+            is_prefix,
+        }
+    } else if let Some(raw_tag) = tag {
+        let mut tags = Vec::new();
+        pingap_cache::push_cache_tag_tokens(&raw_tag, &mut tags);
+        if tags.is_empty() {
+            return Err("tag must not be empty".to_string());
+        }
+        CachePurgeSelector::Tags(tags)
+    } else if namespace.is_some() {
+        CachePurgeSelector::NamespaceOnly
+    } else {
+        return Err(
+            "one of key, url, tag, or namespace is required".to_string()
+        );
+    };
+    Ok((selector, directory, namespace))
+}
+
+async fn purge_backend_with_selector(
+    backend: &'static pingap_cache::HttpCache,
+    selector: &CachePurgeSelector,
+    namespace: Option<&str>,
+) -> std::result::Result<usize, String> {
+    let ns = namespace.unwrap_or("");
+    match selector {
+        CachePurgeSelector::Key(key) => {
+            let event = pingap_cache::CachePurgeEvent::entries(
+                backend.directory.clone(),
+                vec![pingap_cache::CachePurgeEntry {
+                    key: key.clone(),
+                    namespace: ns.to_string(),
+                }],
+            );
+            let removed = pingap_cache::apply_purge_event(&event)
+                .await
+                .map_err(|e| e.to_string())?;
+            if removed > 0 {
+                pingap_cache::broadcast_purge(event);
+            }
+            Ok(removed)
+        },
+        CachePurgeSelector::Url {
+            host,
+            path_and_query,
+            is_prefix,
+        } => {
+            if *is_prefix {
+                let mut host_norm = String::new();
+                pingap_core::push_cache_key_host(&mut host_norm, host);
+                let host_and_prefix = format!("{host_norm}{path_and_query}");
+                let purged = backend
+                    .purge_by_prefix(ns, &host_and_prefix)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let removed = purged.len();
+                if !purged.is_empty() {
+                    pingap_cache::broadcast_purge(
+                        pingap_cache::CachePurgeEvent::entries(
+                            backend.directory.clone(),
+                            purged,
+                        ),
+                    );
+                }
+                return Ok(removed);
+            }
+            let mut req_hdr =
+                RequestHeader::build("GET", path_and_query.as_bytes(), None)
+                    .map_err(|e| e.to_string())?;
+            let _ = req_hdr.insert_header(header::HOST, host);
+            let ctx = Ctx {
+                cache: Some(Box::new(pingap_core::CacheInfo {
+                    namespace: (!ns.is_empty()).then(|| ns.to_string()),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            };
+            let entries: Vec<pingap_cache::CachePurgeEntry> =
+                [Method::GET, Method::HEAD]
+                    .iter()
+                    .map(|method| {
+                        let cache_key = pingap_core::get_cache_key(
+                            &ctx,
+                            method.as_ref(),
+                            &req_hdr,
+                        );
+                        pingap_cache::CachePurgeEntry {
+                            key: cache_key.combined(),
+                            namespace: ns.to_string(),
+                        }
+                    })
+                    .collect();
+            let event = pingap_cache::CachePurgeEvent::entries(
+                backend.directory.clone(),
+                entries,
+            );
+            let removed = pingap_cache::apply_purge_event(&event)
+                .await
+                .map_err(|e| e.to_string())?;
+            if removed > 0 {
+                pingap_cache::broadcast_purge(event);
+            }
+            Ok(removed)
+        },
+        CachePurgeSelector::Tags(tags) => {
+            let purged = backend
+                .purge_by_tags(namespace, tags)
+                .await
+                .map_err(|e| e.to_string())?;
+            let removed = purged.len();
+            if !purged.is_empty() {
+                pingap_cache::broadcast_purge(
+                    pingap_cache::CachePurgeEvent::entries(
+                        backend.directory.clone(),
+                        purged,
+                    ),
+                );
+            }
+            Ok(removed)
+        },
+        CachePurgeSelector::NamespaceOnly => {
+            let event = pingap_cache::CachePurgeEvent::namespace(
+                backend.directory.clone(),
+                ns.to_string(),
+            );
+            let removed = pingap_cache::apply_purge_event(&event)
+                .await
+                .map_err(|e| e.to_string())?;
+            pingap_cache::broadcast_purge(event);
+            Ok(removed)
+        },
+    }
+}
+
+pub(super) async fn execute_cache_purge(
+    req: CachePurgeRequest,
+) -> std::result::Result<serde_json::Value, String> {
+    let (selector, directory, namespace) = parse_cache_purge_selector(&req)?;
+    let backends = if let Some(ref dir) = directory {
+        let Some(backend) = pingap_cache::find_cache_backend(Some(dir)) else {
+            return Err(format!(
+                "cache backend for directory '{dir}' is not initialized"
+            ));
+        };
+        if matches!(selector, CachePurgeSelector::NamespaceOnly)
+            && backend.directory.is_none()
+        {
+            return Err(
+                "namespace purge is not supported by the memory cache backend"
+                    .to_string(),
+            );
+        }
+        vec![backend]
+    } else {
+        let mut all = pingap_cache::active_cache_backends();
+        if all.is_empty() {
+            return Err("no active cache backend is initialized".to_string());
+        }
+        if matches!(selector, CachePurgeSelector::NamespaceOnly) {
+            all.retain(|b| b.directory.is_some());
+            if all.is_empty() {
+                return Err(
+                    "namespace purge is not supported by the memory cache backend"
+                        .to_string(),
+                );
+            }
+        }
+        all
+    };
+
+    let mut total_removed = 0usize;
+    for backend in backends {
+        total_removed += purge_backend_with_selector(
+            backend,
+            &selector,
+            namespace.as_deref(),
+        )
+        .await?;
+    }
+    Ok(serde_json::to_value(&CachePurgeResponse {
+        removed: total_removed,
+    })
+    .unwrap_or_else(|_| json!({ "removed": total_removed })))
+}
+
+async fn purge_cache_response(
+    session: &mut Session,
+) -> pingora::Result<HttpResponse> {
+    let buf = get_request_body(session).await?;
+    let req: CachePurgeRequest = if buf.iter().all(u8::is_ascii_whitespace) {
+        CachePurgeRequest::default()
+    } else {
+        serde_json::from_slice(&buf)
+            .map_err(|e| pingap_core::new_internal_error(400, e))?
+    };
+    let val = execute_cache_purge(req)
+        .await
+        .map_err(|e| pingap_core::new_internal_error(400, e))?;
+    HttpResponse::try_from_json(&val)
 }
 
 #[derive(Deserialize, Default)]
@@ -3575,7 +4041,9 @@ async fn convert_config_response(
 /// `/aes` is a `POST` that only computes.
 fn is_write_request(method: &Method, route: &str) -> bool {
     !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
-        && (route.starts_with("/configs") || route == "/restart")
+        && (route.starts_with("/configs")
+            || route == "/restart"
+            || route == "/cache/purge")
 }
 
 /// One line for one change through the admin: who, from where, what, and
@@ -4594,6 +5062,9 @@ mod tests {
             (Method::POST, "/configs/import", true),
             (Method::POST, "/restart", true),
             (Method::GET, "/restart", false),
+            (Method::POST, "/cache/purge", true),
+            (Method::GET, "/cache/purge", false),
+            (Method::GET, "/upstreams/status", false),
             (Method::POST, "/aes", false),
             (Method::GET, "/basic", false),
         ] {
@@ -6766,7 +7237,7 @@ secret = "jwt-broken-secret"
             answer(&admin, "127.0.0.1:3018", &create_req).await;
         assert_eq!(200, create_code);
 
-        let ro_list = admin.list_config_snapshots(true);
+        let ro_list = admin.list_config_snapshots(true).await;
         assert_eq!(1, ro_list.len());
         assert_eq!(false, ro_list[0].toml.is_empty());
         assert_eq!(false, ro_list[0].toml.contains("wh-include-secret"));
@@ -7119,5 +7590,303 @@ secret = "jwt-broken-secret"
             .await;
             assert_eq!(400, del_resp.status.as_u16(), "DELETE {bad_header}");
         }
+    }
+
+    #[tokio::test]
+    async fn test_persistent_file_snapshots_and_day2_cache_purge_and_upstreams_status()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pingap.toml");
+        std::fs::write(
+            &file,
+            r#"[basic]
+name = "pingap"
+webhook_secret = "wh-persist-secret"
+
+[upstreams.u1]
+addrs = ["127.0.0.1:5000"]
+
+[locations.l1]
+upstream = "u1"
+path = "/api"
+
+[plugins.jwt_auth]
+category = "jwt"
+secret = "jwt-persist-secret"
+header = "Authorization"
+"#,
+        )
+        .unwrap();
+
+        let b64 = pingap_util::base64_encode;
+        let auth_conf = format!(
+            "authorizations = [\"{}\"]\nreadonly_authorizations = [\"{}\"]",
+            b64("alice:pw-a"),
+            b64("bob:pw-b"),
+        );
+        let rw_auth = signed("alice", "pw-a");
+        let ro_auth = signed("bob", "pw-b");
+
+        // 1. Create snapshot on first AdminServe instance and verify it persists on a new AdminServe instance.
+        let (admin1, _mgr1) = new_admin_on(&file, &auth_conf);
+        async fn req_on(
+            admin: &AdminServe,
+            method: &str,
+            path: &str,
+            auth: &str,
+            body: &str,
+        ) -> (u16, String) {
+            let mut raw = format!(
+                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:3018\r\nAuthorization: {auth}\r\n"
+            );
+            if !body.is_empty() {
+                raw.push_str(&format!("Content-Length: {}\r\n", body.len()));
+            }
+            raw.push_str(&format!("\r\n{body}"));
+            let mut session = new_admin_session(&raw).await;
+            let resp =
+                handle_request_admin(admin, &mut session, &mut Ctx::default())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            (
+                resp.status.as_u16(),
+                String::from_utf8_lossy(&resp.body).to_string(),
+            )
+        }
+
+        let (create_code, create_body) = req_on(
+            &admin1,
+            "POST",
+            "/api/configs/snapshots",
+            &rw_auth,
+            r#"{"remark":"before-restart"}"#,
+        )
+        .await;
+        assert_eq!(200, create_code, "{create_body}");
+        drop(admin1);
+
+        // New AdminServe instance picks up persisted snapshots from disk and masks secrets for RO.
+        let (admin2, _mgr2) = new_admin_on(&file, &auth_conf);
+        let (ro_code, ro_body) =
+            req_on(&admin2, "GET", "/api/configs/snapshots", &ro_auth, "")
+                .await;
+        assert_eq!(200, ro_code, "{ro_body}");
+        let ro_json: serde_json::Value =
+            serde_json::from_str(&ro_body).unwrap();
+        let ro_snaps = ro_json["snapshots"].as_array().unwrap();
+        assert_eq!(1, ro_snaps.len());
+        assert_eq!("before-restart", ro_snaps[0]["remark"]);
+        let ro_toml = ro_snaps[0]["toml"].as_str().unwrap();
+        assert_eq!(false, ro_toml.contains("jwt-persist-secret"));
+        assert_eq!(false, ro_toml.contains("wh-persist-secret"));
+        assert_eq!(true, ro_toml.contains("crc32:"));
+
+        // 2. GET /api/upstreams/status returns live upstream & backend stats.
+        {
+            let _upstream_lock =
+                crate::upstreams::UPSTREAM_PROVIDER_TEST_LOCK.lock().await;
+            let up_conf = pingap_config::UpstreamConf {
+                addrs: vec!["127.0.0.1:5000".to_string()],
+                ..Default::default()
+            };
+            crate::upstreams::try_init_upstreams(
+                &std::collections::HashMap::from([(
+                    "status_test_up".to_string(),
+                    up_conf,
+                )]),
+                None,
+            )
+            .unwrap();
+            let (up_code, up_body) =
+                req_on(&admin2, "GET", "/api/upstreams/status", &ro_auth, "")
+                    .await;
+            assert_eq!(200, up_code, "{up_body}");
+            let up_json: serde_json::Value =
+                serde_json::from_str(&up_body).unwrap();
+            let entry = up_json["upstreams"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|u| u["name"] == "status_test_up")
+                .unwrap();
+            assert_eq!(1, entry["total"]);
+            assert_eq!(1, entry["healthy"]);
+            let backend = &entry["backends"][0];
+            assert_eq!("127.0.0.1:5000", backend["addr"]);
+            assert_eq!(true, backend["healthy"]);
+            assert_eq!("closed", backend["circuit_state"]);
+            assert_eq!(0, backend["total_requests"]);
+        }
+
+        // 3. POST /api/cache/purge enforces write auth, purges URL & tag & namespace, and broadcasts cluster purge.
+        let (ro_purge_code, _) = req_on(
+            &admin2,
+            "POST",
+            "/api/cache/purge",
+            &ro_auth,
+            r#"{"url":"https://purge.example/a"}"#,
+        )
+        .await;
+        assert_eq!(403, ro_purge_code);
+
+        let (bad_purge_code, _) =
+            req_on(&admin2, "POST", "/api/cache/purge", &rw_auth, "{}").await;
+        assert_eq!(400, bad_purge_code);
+
+        let cache_dir = tempfile::tempdir().unwrap();
+        let dir_str = cache_dir.path().to_string_lossy().to_string();
+        let cache = pingap_cache::new_cache_backend(&dir_str).unwrap();
+
+        use bytes::Bytes;
+        use http::header;
+        use pingora::cache::CacheMeta;
+        use pingora::cache::key::CacheHashKey;
+        use pingora::http::{RequestHeader, ResponseHeader};
+        let put_tagged = |url_path: &str, ns: &str, tag: &str| {
+            let mut req_hdr =
+                RequestHeader::build("GET", url_path.as_bytes(), None).unwrap();
+            let _ = req_hdr.insert_header(header::HOST, "purge.example");
+            let ctx = Ctx {
+                cache: Some(Box::new(pingap_core::CacheInfo {
+                    namespace: (!ns.is_empty()).then(|| ns.to_string()),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            };
+            let k = pingap_core::get_cache_key(&ctx, "GET", &req_hdr);
+            let mut resp = ResponseHeader::build(200, None).unwrap();
+            let _ = resp.insert_header("cache-tag", tag);
+            let meta = CacheMeta::new(
+                std::time::SystemTime::now() + Duration::from_secs(60),
+                std::time::SystemTime::now(),
+                0,
+                0,
+                resp,
+            );
+            let internal = meta.serialize().unwrap();
+            let obj = pingap_cache::CacheObject {
+                meta: (Bytes::from(internal.0), Bytes::from(internal.1)),
+                body: Bytes::from_static(b"cached-body"),
+            };
+            (k, obj)
+        };
+
+        let (k_url, obj_url) = put_tagged("/item?v=1", "", "t0");
+        cache
+            .cache
+            .put(&k_url.combined(), b"", obj_url)
+            .await
+            .unwrap();
+        let (k_tag, obj_tag) = put_tagged("/tagged", "ns1", "posts");
+        cache
+            .cache
+            .put(&k_tag.combined(), b"ns1", obj_tag)
+            .await
+            .unwrap();
+        let (k_ns, obj_ns) = put_tagged("/in-ns", "ns1", "other");
+        cache
+            .cache
+            .put(&k_ns.combined(), b"ns1", obj_ns)
+            .await
+            .unwrap();
+
+        struct BroadcasterRecorder(
+            parking_lot::Mutex<Vec<pingap_cache::CachePurgeEvent>>,
+        );
+        impl pingap_cache::CachePurgeBroadcaster for BroadcasterRecorder {
+            fn broadcast(&self, event: pingap_cache::CachePurgeEvent) {
+                self.0.lock().push(event);
+            }
+        }
+        struct RestoreBroadcaster;
+        impl Drop for RestoreBroadcaster {
+            fn drop(&mut self) {
+                pingap_cache::set_purge_broadcaster(None);
+            }
+        }
+        let recorder =
+            Arc::new(BroadcasterRecorder(parking_lot::Mutex::new(Vec::new())));
+        pingap_cache::set_purge_broadcaster(Some(recorder.clone()));
+        let _restore = RestoreBroadcaster;
+
+        let (u_code, u_body) = req_on(
+            &admin2,
+            "POST",
+            "/api/cache/purge",
+            &rw_auth,
+            &serde_json::json!({
+                "directory": dir_str,
+                "url": "https://purge.example/item?v=1"
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(200, u_code, "{u_body}");
+        let u_json: serde_json::Value = serde_json::from_str(&u_body).unwrap();
+        assert!(u_json["removed"].as_u64().unwrap() >= 1);
+        assert_eq!(
+            true,
+            cache
+                .cache
+                .get(&k_url.combined(), b"")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let (t_code, t_body) = req_on(
+            &admin2,
+            "POST",
+            "/api/cache/purge",
+            &rw_auth,
+            &serde_json::json!({
+                "directory": dir_str,
+                "namespace": "ns1",
+                "tag": "posts"
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(200, t_code, "{t_body}");
+        let t_json: serde_json::Value = serde_json::from_str(&t_body).unwrap();
+        assert_eq!(1, t_json["removed"]);
+        assert_eq!(
+            true,
+            cache
+                .cache
+                .get(&k_tag.combined(), b"ns1")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let (n_code, n_body) = req_on(
+            &admin2,
+            "POST",
+            "/api/cache/purge",
+            &rw_auth,
+            &serde_json::json!({
+                "directory": dir_str,
+                "namespace": "ns1"
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(200, n_code, "{n_body}");
+        let n_json: serde_json::Value = serde_json::from_str(&n_body).unwrap();
+        assert_eq!(1, n_json["removed"]);
+        assert_eq!(
+            true,
+            cache
+                .cache
+                .get(&k_ns.combined(), b"ns1")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        assert_eq!(3, recorder.0.lock().len());
+        pingap_cache::set_purge_broadcaster(None);
     }
 }
