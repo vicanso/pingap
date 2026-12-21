@@ -9,7 +9,7 @@
 #          "127.0.0.1:5001 10" has weight 10
 addrs = ["127.0.0.1:5000", "127.0.0.1:5001 10"]
 
-# Service discovery, support "dns", "srv", "docker", "static", "transparent".
+# Service discovery, support "static", "dns", "srv", "docker", "http", "consul", "kubernetes", "transparent".
 # With "srv" each of `addrs` is a name whose SRV records give the hosts, their
 # ports and their weights, e.g. "_http._tcp.api.service.consul".
 # Default `none`
@@ -17,7 +17,7 @@ addrs = ["127.0.0.1:5000", "127.0.0.1:5001 10"]
 
 # How often to refresh the list of upstream servers when using service discovery.
 # Format: duration string (e.g. "1m", "30s", "1h").
-# Used when discovery is `dns`, `srv` or `docker`. Default `1m`
+# Used when discovery is `dns`, `srv`, `docker`, `http`, `consul`, or `kubernetes`. Default `1m`
 # update_frequency = "1m"
 
 

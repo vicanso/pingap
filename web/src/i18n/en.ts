@@ -1073,9 +1073,10 @@ export default {
     upstreamPlaceholder: "Select the upstream",
     addrs: "Upstream Address",
     addrsPlaceholder:
-      "Input the address of upstream(e.g. 127.0.0.1:3000 or unix:/var/run/app.sock) : Input the weight of upstream",
+      "host:port, unix:/path, discovery URL (http/consul), or [ns/]service[:port] (kubernetes) : weight",
     discovery: "Service Discovery",
-    discoveryPlaceholder: "Select a discovery for upstream",
+    discoveryPlaceholder:
+      "Select discovery (static, dns, srv, docker, http, consul, kubernetes, transparent)",
     updateFrequency: "Discovery Update Frequency",
     updateFrequencyPlaceholder:
       "Input the update frequency of discovery(e.g. 30s)",

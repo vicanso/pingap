@@ -1009,9 +1009,10 @@ export default {
     upstreamPlaceholder: "选择上游服务",
     addrs: "上游服务地址列表",
     addrsPlaceholder:
-      "输入上游服务地址(如127.0.0.1:3000或unix:/var/run/app.sock) : 输入对应权重",
+      "host:port、unix:/路径、http/consul 发现 URL，或 [ns/]service[:port]（kubernetes） : 权重",
     discovery: "服务发现",
-    discoveryPlaceholder: "选择上游服务发现类型",
+    discoveryPlaceholder:
+      "选择上游服务发现类型（static、dns、srv、docker、http、consul、kubernetes、transparent）",
     updateFrequency: "服务发现更新间隔",
     updateFrequencyPlaceholder: "输入服务发现更新间隔(如30s)",
     dnsServer: "DNS解析服务器",

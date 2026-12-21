@@ -22,8 +22,10 @@ use crate::secrets::{masked_entry, masked_fragment};
 use bytesize::ByteSize;
 use pingap_core::ACCESS_LOG_PRESETS;
 use pingap_discovery::{
-    DNS_DISCOVERY, DOCKER_DISCOVERY, SRV_DISCOVERY, STATIC_DISCOVERY,
-    TRANSPARENT_DISCOVERY, is_static_discovery,
+    CONSUL_DISCOVERY, DNS_DISCOVERY, DOCKER_DISCOVERY, HTTP_DISCOVERY,
+    KUBERNETES_DISCOVERY, SRV_DISCOVERY, STATIC_DISCOVERY,
+    TRANSPARENT_DISCOVERY, is_static_discovery, validate_http_discovery_addr,
+    validate_kubernetes_discovery_addr,
 };
 use pingap_util::{IpRules, is_pem, resolve_path};
 use regex::Regex;
@@ -672,12 +674,15 @@ fn is_mail_address(address: &str) -> bool {
 
 /// Accepted values of `UpstreamConf::discovery`, as `guess_discovery`
 /// gives them: empty for static addresses that name none.
-const KNOWN_DISCOVERIES: [&str; 6] = [
+const KNOWN_DISCOVERIES: [&str; 9] = [
     "",
     STATIC_DISCOVERY,
     DNS_DISCOVERY,
     SRV_DISCOVERY,
     DOCKER_DISCOVERY,
+    HTTP_DISCOVERY,
+    CONSUL_DISCOVERY,
+    KUBERNETES_DISCOVERY,
     TRANSPARENT_DISCOVERY,
 ];
 
@@ -1119,7 +1124,12 @@ impl UpstreamConf {
         if self.update_frequency.is_some_and(|value| value.is_zero())
             && matches!(
                 discovery.as_str(),
-                DNS_DISCOVERY | SRV_DISCOVERY | DOCKER_DISCOVERY
+                DNS_DISCOVERY
+                    | SRV_DISCOVERY
+                    | DOCKER_DISCOVERY
+                    | HTTP_DISCOVERY
+                    | CONSUL_DISCOVERY
+                    | KUBERNETES_DISCOVERY
             )
         {
             return Err(Error::Invalid {
@@ -1127,6 +1137,32 @@ impl UpstreamConf {
                     "upstream update_frequency should be greater than 0 for {discovery} discovery"
                 ),
             });
+        }
+        Ok(())
+    }
+
+    fn validate_remote_discovery_addresses(
+        &self,
+        discovery: &str,
+    ) -> Result<()> {
+        for addr in &self.addrs {
+            if is_reference(addr) {
+                continue;
+            }
+            let res = match discovery {
+                HTTP_DISCOVERY | CONSUL_DISCOVERY => {
+                    validate_http_discovery_addr(addr)
+                },
+                KUBERNETES_DISCOVERY => {
+                    validate_kubernetes_discovery_addr(addr)
+                },
+                _ => Ok(()),
+            };
+            if let Err(err) = res {
+                return Err(Error::Invalid {
+                    message: format!("upstream addr({addr}): {err}"),
+                });
+            }
         }
         Ok(())
     }
@@ -1175,8 +1211,16 @@ impl UpstreamConf {
         }
         self.reject_unix_addresses()?;
 
+        let discovery = self.guess_discovery();
+        if matches!(
+            discovery.as_str(),
+            HTTP_DISCOVERY | CONSUL_DISCOVERY | KUBERNETES_DISCOVERY
+        ) {
+            return self.validate_remote_discovery_addresses(&discovery);
+        }
+
         // Only validate addresses for static discovery
-        if !is_static_discovery(&self.guess_discovery()) {
+        if !is_static_discovery(&discovery) {
             return Ok(());
         }
 
@@ -4827,7 +4871,7 @@ EHjKf0Dweb4ppL4ddgeAKU5V0qn76K2fFaE=
 
         // A discovery nothing knows was built as static addresses.
         assert_eq!(
-            "Invalid error upstream discovery should be one of static, dns, srv, docker, transparent, got \"dsn\"",
+            "Invalid error upstream discovery should be one of static, dns, srv, docker, http, consul, kubernetes, transparent, got \"dsn\"",
             error(&conf(Some("dsn"), &["example.com:80"]))
         );
         // Case is not what tells them apart.
@@ -4841,6 +4885,47 @@ EHjKf0Dweb4ppL4ddgeAKU5V0qn76K2fFaE=
                 "{discovery}"
             );
         }
+        for (discovery, addr) in [
+            ("http", "http://127.0.0.1:8080/endpoints 2"),
+            (
+                "consul",
+                "http://127.0.0.1:8500/v1/health/service/api?passing=true",
+            ),
+            ("kubernetes", "prod/api:8080"),
+            (
+                "kubernetes",
+                "https://k8s.internal:6443/apis/discovery.k8s.io/v1/namespaces/prod/endpointslices?port_name=http",
+            ),
+        ] {
+            assert_eq!(
+                "",
+                error(&conf(Some(discovery), &[addr])),
+                "{discovery}"
+            );
+            let mut zero_freq = conf(Some(discovery), &[addr]);
+            zero_freq.update_frequency = Some(Duration::ZERO);
+            assert_eq!(
+                format!(
+                    "Invalid error upstream update_frequency should be greater than 0 for {discovery} discovery"
+                ),
+                error(&zero_freq)
+            );
+        }
+        assert_eq!(
+            true,
+            error(&conf(Some("http"), &["not-a-url"]))
+                .contains("upstream addr(not-a-url)")
+        );
+        assert_eq!(
+            true,
+            error(&conf(Some("consul"), &["ftp://bad.consul/svc"]))
+                .contains("http or https")
+        );
+        assert_eq!(
+            true,
+            error(&conf(Some("kubernetes"), &["prod/api:0"]))
+                .contains("port is invalid")
+        );
         // By the `SRV` records of a name, which has no port of its own.
         assert_eq!("", error(&conf(Some("srv"), &["_http._tcp.api.internal"])));
         let mut srv = conf(Some("srv"), &["_http._tcp.api.internal"]);

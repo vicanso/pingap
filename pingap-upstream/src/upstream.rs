@@ -46,10 +46,13 @@ use pingap_core::{
 };
 use pingap_core::{NotificationData, NotificationLevel, NotificationSender};
 use pingap_discovery::{
-    Discovery, StaticDiscovery, TRANSPARENT_DISCOVERY, is_dns_discovery,
-    is_docker_discovery, is_srv_discovery, is_static_discovery,
-    new_dns_discover_backends, new_docker_discover_backends,
-    new_srv_discover_backends, resolve_static_backends,
+    Discovery, StaticDiscovery, TRANSPARENT_DISCOVERY, is_consul_discovery,
+    is_dns_discovery, is_docker_discovery, is_http_discovery,
+    is_kubernetes_discovery, is_srv_discovery, is_static_discovery,
+    new_consul_discover_backends, new_dns_discover_backends,
+    new_docker_discover_backends, new_http_discover_backends,
+    new_kubernetes_discover_backends, new_srv_discover_backends,
+    resolve_static_backends,
 };
 use pingap_health::{
     HealthCheckPeer, HealthCheckSchema, new_health_check_with_peer,
@@ -942,7 +945,10 @@ fn new_backends_with_static(
     if discovery_category == "static"
         || (!is_dns_discovery(discovery_category)
             && !is_srv_discovery(discovery_category)
-            && !is_docker_discovery(discovery_category))
+            && !is_docker_discovery(discovery_category)
+            && !is_http_discovery(discovery_category)
+            && !is_consul_discovery(discovery_category)
+            && !is_kubernetes_discovery(discovery_category))
     {
         let (backends, live) =
             new_static_backends(discovery, initial_enablement)?;
@@ -958,6 +964,16 @@ fn new_backends_with_static(
         d if is_docker_discovery(d) => {
             (new_docker_discover_backends(discovery), "docker_discovery")
         },
+        d if is_http_discovery(d) => {
+            (new_http_discover_backends(discovery), "http_discovery")
+        },
+        d if is_consul_discovery(d) => {
+            (new_consul_discover_backends(discovery), "consul_discovery")
+        },
+        d if is_kubernetes_discovery(d) => (
+            new_kubernetes_discover_backends(discovery),
+            "kubernetes_discovery",
+        ),
         _ => unreachable!(),
     };
     let backends = result.map_err(|e| Error::Common {
@@ -8130,5 +8146,30 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn test_upstream_http_consul_k8s_discovery_builders() {
+        for (discovery, addr) in [
+            ("http", "http://127.0.0.1:8080/endpoints"),
+            (
+                "consul",
+                "http://127.0.0.1:8500/v1/health/service/api?passing=true",
+            ),
+            ("kubernetes", "default/api:8080"),
+        ] {
+            let up = Upstream::new(
+                discovery,
+                &UpstreamConf {
+                    addrs: vec![addr.to_string()],
+                    discovery: Some(discovery.to_string()),
+                    update_frequency: Some(Duration::from_secs(15)),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+            assert!(!up.is_static_discovery, "{discovery}");
+        }
     }
 }

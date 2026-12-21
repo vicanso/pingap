@@ -179,6 +179,9 @@ pub const DNS_DISCOVERY: &str = "dns";
 /// it, on which port and with which weight.
 pub const SRV_DISCOVERY: &str = "srv";
 pub const DOCKER_DISCOVERY: &str = "docker";
+pub const HTTP_DISCOVERY: &str = "http";
+pub const CONSUL_DISCOVERY: &str = "consul";
+pub const KUBERNETES_DISCOVERY: &str = "kubernetes";
 pub const STATIC_DISCOVERY: &str = "static";
 pub const TRANSPARENT_DISCOVERY: &str = "transparent";
 
@@ -248,6 +251,8 @@ mod common;
 mod dns;
 mod docker;
 mod docker_labels;
+mod http;
+mod kubernetes;
 mod static_discovery;
 pub use common::{
     is_static_discovery, new_static_discovery, resolve_static_backends,
@@ -260,6 +265,14 @@ pub use docker::{is_docker_discovery, new_docker_discover_backends};
 pub use docker_labels::{
     ContainerEndpoint, ContainerLabelInput, DockerLabelRoute,
     DockerLabelWatcher, extract_routes_from_containers,
+};
+pub use http::{
+    is_consul_discovery, is_http_discovery, new_consul_discover_backends,
+    new_http_discover_backends, validate_http_discovery_addr,
+};
+pub use kubernetes::{
+    is_kubernetes_discovery, new_kubernetes_discover_backends,
+    validate_kubernetes_discovery_addr,
 };
 pub use static_discovery::{StaticDiscovery, backend_hash_key};
 
@@ -391,7 +404,8 @@ mod tests {
     #[test]
     fn test_discovery_kind() {
         use super::{
-            is_dns_discovery, is_docker_discovery, is_srv_discovery,
+            is_consul_discovery, is_dns_discovery, is_docker_discovery,
+            is_http_discovery, is_kubernetes_discovery, is_srv_discovery,
             is_static_discovery,
         };
 
@@ -405,6 +419,12 @@ mod tests {
         assert_eq!(false, is_srv_discovery("dns"));
         assert_eq!(true, is_docker_discovery(super::DOCKER_DISCOVERY));
         assert_eq!(false, is_docker_discovery(""));
+        assert_eq!(true, is_http_discovery(super::HTTP_DISCOVERY));
+        assert_eq!(false, is_http_discovery("consul"));
+        assert_eq!(true, is_consul_discovery(super::CONSUL_DISCOVERY));
+        assert_eq!(false, is_consul_discovery("http"));
+        assert_eq!(true, is_kubernetes_discovery(super::KUBERNETES_DISCOVERY));
+        assert_eq!(false, is_kubernetes_discovery("k8s"));
     }
 
     #[tokio::test]

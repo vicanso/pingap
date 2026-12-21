@@ -24,9 +24,13 @@ http = { workspace = true }
 parking_lot = { workspace = true }
 pingap-core = { workspace = true }
 pingora = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 snafu = { workspace = true }
-tokio = { workspace = true, features = ["rt", "sync", "time"] }
+tokio = { workspace = true, features = ["net", "rt", "sync", "time"] }
 tracing = { workspace = true }
+url = { workspace = true }
 
 [dev-dependencies]
 pretty_assertions = { workspace = true }

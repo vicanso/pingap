@@ -29,6 +29,7 @@
     -   **Static**: A fixed list of backend addresses.
     -   **DNS**: by the address records of a name (`discovery = "dns"`) or by its SRV records, which also give ports and weights (`discovery = "srv"`).
     -   **Docker**: Discover backends from Docker container labels.
+    -   **HTTP / Consul / Kubernetes**: Poll generic HTTP(S) registries (`discovery = "http"`), Consul `/v1/health/service` (`discovery = "consul"`), or Kubernetes `EndpointSlice` APIs (`discovery = "kubernetes"`), with conditional caching and last-known-good retention on transient errors.
 
 -   **Active Health Checking**: Periodically probes backend servers to ensure they are healthy. Unhealthy backends are automatically and temporarily removed from the load balancing pool.
     -   pingora starts every backend healthy and offers no way to change that, so an upstream's **first round of checks is decisive**: one failed check marks a backend unhealthy, whatever `failure` is set to. After a round that checked at least one backend, `failure` applies again. A success is unaffected, since a backend that passes its first check was already healthy.

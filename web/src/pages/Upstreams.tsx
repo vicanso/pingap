@@ -228,7 +228,16 @@ export default function Upstreams() {
       span: 3,
       category: ExFormItemCategory.SELECT,
       options: newStringOptions(
-        ["static", "dns", "srv", "docker", "transparent"],
+        [
+          "static",
+          "dns",
+          "srv",
+          "docker",
+          "http",
+          "consul",
+          "kubernetes",
+          "transparent",
+        ],
         true,
         true,
       ),
@@ -834,9 +843,15 @@ export default function Upstreams() {
   ) as string | undefined;
   const showPort443SniWarning =
     hasPort443(liveAddrs) && !(liveSni || "").trim();
-  const showSchemeInAddrWarning = (liveAddrs || []).some((entry) =>
-    /^https?:\/\//i.test(entry.trim()),
-  );
+  const discoveryNeedsNoScheme =
+    !liveDiscovery ||
+    liveDiscovery === "static" ||
+    liveDiscovery === "dns" ||
+    liveDiscovery === "srv" ||
+    liveDiscovery === "docker";
+  const showSchemeInAddrWarning =
+    discoveryNeedsNoScheme &&
+    (liveAddrs || []).some((entry) => /^https?:\/\//i.test(entry.trim()));
   const showStaticHostnameHint = upstreamHasHostnameWithStaticDiscovery(
     liveAddrs,
     liveDiscovery,

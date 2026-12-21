@@ -4183,11 +4183,15 @@ dependencies = [
  "pingap-core",
  "pingora",
  "pretty_assertions",
+ "reqwest 0.13.5",
+ "serde",
+ "serde_json",
  "snafu",
  "tempfile",
  "tokio",
  "tokio-test",
  "tracing",
+ "url",
 ]
 
 [[package]]

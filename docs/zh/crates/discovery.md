@@ -16,11 +16,14 @@
 | `dns` | 周期性重新解析 `addrs`，DNS 变更生效。地址里有域名时的默认值 |
 | `srv` | 周期性查询 `addrs` 里各个名字的 `SRV` 记录：记录给出主机、端口和权重 |
 | `docker` | 经 Docker API 按标签查找容器 |
+| `http` | 轮询通用 HTTP(S) JSON 或纯文本节点列表（支持 `ETag` / `304` 条件请求） |
+| `consul` | 轮询 Consul `/v1/health/service/<service>`（支持 `X-Consul-Index` 与 `Service.Weights.Passing`） |
+| `kubernetes` | 轮询 Kubernetes `discovery.k8s.io/v1` `EndpointSlice`（支持完整 URL 或 `[ns/]service[:port]` 简写） |
 | `transparent` | 无发现 — 转发到请求自身的地址 |
 
-`update_frequency` 控制 `dns`、`srv` 与 `docker` 的刷新频率（默认 `1m`）。刷新和健康检查共用一个 10s 的定时器，所以这个值向上取整到定时器周期的整数倍，不超过 `10s` 的值都是每 10s 刷新一次。对这几种发现方式它必须大于 0：`0s` 以前的效果是“只解析一次，之后不再更新”，现在是配置错误。
+`update_frequency` 控制 `dns`、`srv`、`docker`、`http`、`consul` 与 `kubernetes` 的刷新频率（默认 `1m`）。刷新和健康检查共用一个 10s 的定时器，所以这个值向上取整到定时器周期的整数倍，不超过 `10s` 的值都是每 10s 刷新一次。对这几种发现方式它必须大于 0：`0s` 以前的效果是“只解析一次，之后不再更新”，现在是配置错误。
 
-`discovery` 只能是上表的五个值之一，大小写不敏感（`DNS` 等同于 `dns`）。其他值是配置错误；以前会被接受并当作 `static`，写错成 `dsn` 时域名只在启动时解析一次。
+`discovery` 只能是上表的八个值之一，大小写不敏感（`DNS` 等同于 `dns`）。其他值是配置错误；以前会被接受并当作 `static`，写错成 `dsn` 时域名只在启动时解析一次。
 
 ### Static
 
@@ -113,6 +116,44 @@ docker_labels_tls_server = "https" # pingap.tls 启用时的默认 HTTPS 服务
 | `pingap.plugins` | `gzip,rate_limit` | 逗号分隔的已有静态插件名 |
 | `pingap.server` | `edge` | 显式指定承载该路由的服务名 |
 | `pingap.weight` | `1024` | Location 匹配权重 |
+
+### HTTP
+
+```toml
+[upstreams.api]
+addrs = ["https://registry.internal/v1/services/api"]
+discovery = "http"
+update_frequency = "10s"
+```
+
+轮询 `http://` 或 `https://` 地址（支持尾部 ` 权重`），自动携带 `If-None-Match`（支持 `304 Not Modified`），并解析：
+- JSON 对象包装：`{"endpoints": [...]}` 或 `{"backends": [...]}`
+- JSON 数组：`["10.0.0.1:8080 2"]` 或对象数组 `[{"addr": "10.0.0.1:8080", "weight": 2, "healthy": true}]`
+- 按行分隔的纯文本 `host[:port] [weight]`（忽略空行与 `#` 注释）
+
+发生瞬时 HTTP、网络或解析错误时，记录告警（及 `service_discover_fail` 通知）并保留最近一次成功获取的后端集合。
+
+### Consul
+
+```toml
+[upstreams.api]
+addrs = ["http://127.0.0.1:8500/v1/health/service/api?passing=true"]
+discovery = "consul"
+update_frequency = "10s"
+```
+
+支持完整 `/v1/health/service/<service>` URL 或 `http://host:8500/<service>` / `?service=<name>` 简写（`?token=` 自动转为 `X-Consul-Token` 请求头，不写入日志）。基于 `X-Consul-Index`（默认附加 `?index=<idx>&wait=50ms` 避免长时间阻塞）与 `ETag` 跳过未变化的快照；仅保留健康检查全为 `"passing"` 的实例，在 `Service.Address` 为空时自动回退至 `Node.Address`，读取 `Service.Weights.Passing`，并在故障时保留最后已知健康集合。
+
+### Kubernetes (`EndpointSlice`)
+
+```toml
+[upstreams.api]
+addrs = ["prod/api:http"]   # 或显式 https://.../endpointslices URL
+discovery = "kubernetes"
+update_frequency = "10s"
+```
+
+支持显式 `http(s)://...` URL 或 `[namespace/]service[:port_or_name]` 简写（集群内自动读取 `KUBERNETES_SERVICE_HOST` / `KUBERNETES_SERVICE_PORT`、ServiceAccount Token 与 `ca.crt`）。从 Kubernetes `discovery.k8s.io/v1` `EndpointSliceList` / `EndpointSlice` 中筛选就绪端点（`conditions.ready != false`），按配置端口或端口名展开 IPv4/IPv6 地址（受 `ipv4_only` 约束），支持 `If-None-Match`（`ETag`），并在瞬时错误时保留最近一次成功快照。
 
 ### Transparent
 

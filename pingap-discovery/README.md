@@ -21,11 +21,14 @@ Selected with `discovery` in `UpstreamConf`:
 | `dns` | Re-resolve `addrs` periodically, so DNS changes take effect. The default when an address is a host name |
 | `srv` | Look up the `SRV` records of the names in `addrs` periodically: they give the hosts, their ports and their weights |
 | `docker` | Look up containers by label through the Docker API |
+| `http` | Poll generic HTTP(S) JSON or plain-text endpoint lists (`ETag` / `304` supported) |
+| `consul` | Poll Consul `/v1/health/service/<service>` JSON with `X-Consul-Index` and `Service.Weights.Passing` |
+| `kubernetes` | Poll Kubernetes `discovery.k8s.io/v1` `EndpointSlice` APIs (explicit URL or `[ns/]service[:port]`) |
 | `transparent` | No discovery — forward to the address from the request itself |
 
-`update_frequency` controls how often `dns`, `srv` and `docker` refresh (default `1m`). The refresh runs on the same 10s timer as the health checks, so the value is rounded up to a whole number of its ticks and anything up to `10s` refreshes every 10s. It has to be greater than zero for these: `0s` used to mean "look up once and never again" and is now a configuration error.
+`update_frequency` controls how often `dns`, `srv`, `docker`, `http`, `consul`, and `kubernetes` refresh (default `1m`). The refresh runs on the same 10s timer as the health checks, so the value is rounded up to a whole number of its ticks and anything up to `10s` refreshes every 10s. It has to be greater than zero for these: `0s` used to mean "look up once and never again" and is now a configuration error.
 
-`discovery` is one of the five values above, in any case (`DNS` is `dns`). Anything else is a configuration error; it used to be accepted and treated as `static`, so a typo such as `dsn` resolved its hosts once at startup.
+`discovery` is one of the eight values above, in any case (`DNS` is `dns`). Anything else is a configuration error; it used to be accepted and treated as `static`, so a typo such as `dsn` resolved its hosts once at startup.
 
 ### Static
 
@@ -192,6 +195,44 @@ Supported container labels:
 | `pingap.plugins` | `gzip,rate_limit` | Comma-separated existing static plugin names |
 | `pingap.server` | `edge` | Target server override |
 | `pingap.weight` | `1024` | Location matching priority weight |
+
+### HTTP
+
+```toml
+[upstreams.api]
+addrs = ["https://registry.internal/v1/services/api"]
+discovery = "http"
+update_frequency = "10s"
+```
+
+Polls each `http://` or `https://` URL (with optional trailing ` <weight>`) using conditional `If-None-Match` (`ETag` -> `304 Not Modified`) and accepts:
+- JSON object `{"endpoints": [...]}` or `{"backends": [...]}`
+- JSON array of strings (`["10.0.0.1:8080 2"]`) or endpoint objects (`[{"addr": "10.0.0.1:8080", "weight": 2, "healthy": true}]`)
+- Newline-separated `host[:port] [weight]` plain text (ignoring blank lines and `#` comments)
+
+Transient HTTP, network, or parse errors log a warning (plus `service_discover_fail`) and keep the last-known-good `BTreeSet<Backend>`.
+
+### Consul
+
+```toml
+[upstreams.api]
+addrs = ["http://127.0.0.1:8500/v1/health/service/api?passing=true"]
+discovery = "consul"
+update_frequency = "10s"
+```
+
+Supports full `/v1/health/service/<service>` URLs as well as shorthand `http://host:8500/<service>` or `?service=<name>` (forwarding `?token=` via `X-Consul-Token` without leaking it in logs). Uses `X-Consul-Index` (`?index=<idx>&wait=50ms` unless `wait` is explicitly set) and `ETag` to avoid unnecessary reparsing when snapshots are unchanged, filters entries to `"passing"` checks, falls back to `Node.Address` when `Service.Address` is empty, honours `Service.Weights.Passing`, and retains last-known-good backends on transient failures.
+
+### Kubernetes (`EndpointSlice`)
+
+```toml
+[upstreams.api]
+addrs = ["prod/api:http"]   # or explicit https://.../endpointslices URL
+discovery = "kubernetes"
+update_frequency = "10s"
+```
+
+Polls Kubernetes `discovery.k8s.io/v1` `EndpointSliceList` / `EndpointSlice` resources from either an explicit `http(s)://...` URL or `[namespace/]service[:port_or_name]` (reading `KUBERNETES_SERVICE_HOST` / `KUBERNETES_SERVICE_PORT`, `/var/run/secrets/kubernetes.io/serviceaccount/token`, and `ca.crt`). Filters ready endpoints (`conditions.ready != false`), matches `ports` by configured port number or name (honouring `ipv4_only` across IPv4/IPv6 addresses), sends `If-None-Match` (`ETag`), and preserves last-known-good backends on transient errors.
 
 ### Transparent
 

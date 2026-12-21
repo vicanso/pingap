@@ -29,6 +29,7 @@
   - **Static**：固定后端地址列表。
   - **DNS**：按名字的地址记录（`discovery = "dns"`），或者按它的 SRV 记录（`discovery = "srv"`，记录同时给出端口和权重）。
   - **Docker**：从 Docker 容器标签发现。
+  - **HTTP / Consul / Kubernetes**：轮询通用 HTTP(S) 注册表（`discovery = "http"`）、Consul `/v1/health/service`（`discovery = "consul"`）或 Kubernetes `EndpointSlice`（`discovery = "kubernetes"`），支持条件请求并在瞬时故障时保留最后已知可用后端集合。
 
 - **主动健康检查**：周期性探测后端；不健康后端会自动、临时地从负载均衡池移除。
   - pingora 让每个后端一开始都是健康的，且无法修改，因此 upstream 的**第一轮检查是决定性的**：无论 `failure` 设为多少，失败一次即标记不健康。某一轮检查过至少一个后端之后，恢复按 `failure` 判定。成功不受影响，因为通过第一次检查的后端本来就是健康的。
