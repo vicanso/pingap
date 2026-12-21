@@ -2917,6 +2917,8 @@ locations = ["api"]
 
     struct ApplyConfigTestGuard {
         _reset: GlobalTestReset,
+        _plugin_lock: tokio::sync::MutexGuard<'static, ()>,
+        _location_lock: tokio::sync::MutexGuard<'static, ()>,
         _upstream_lock: tokio::sync::MutexGuard<'static, ()>,
         _stream_lock: tokio::sync::MutexGuard<'static, ()>,
         _cert_lock: tokio::sync::MutexGuard<'static, ()>,
@@ -2935,8 +2937,14 @@ locations = ["api"]
             crate::streams::STREAM_PROVIDER_TEST_LOCK.lock().await;
         let _upstream_lock =
             crate::upstreams::UPSTREAM_PROVIDER_TEST_LOCK.lock().await;
+        let _location_lock =
+            crate::locations::LOCATION_PROVIDER_TEST_LOCK.lock().await;
+        let _plugin_lock =
+            crate::plugin::PLUGIN_PROVIDER_TEST_LOCK.lock().await;
         ApplyConfigTestGuard {
             _reset: GlobalTestReset,
+            _plugin_lock,
+            _location_lock,
             _upstream_lock,
             _stream_lock,
             _cert_lock,

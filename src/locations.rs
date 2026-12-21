@@ -58,6 +58,18 @@ pub fn new_location_provider() -> Arc<dyn LocationProvider> {
     LOCATION_PROVIDER.clone()
 }
 
+/// Drops cached resolved plugin lists on all loaded locations so idle
+/// locations release references to replaced plugin instances immediately.
+pub(crate) fn clear_location_resolved_plugins() {
+    for location in LOCATION_PROVIDER.locations.load().values() {
+        location.clear_resolved_plugins();
+    }
+}
+
+#[cfg(test)]
+pub(crate) static LOCATION_PROVIDER_TEST_LOCK: tokio::sync::Mutex<()> =
+    tokio::sync::Mutex::const_new(());
+
 /// Initializes or updates the global location configurations
 /// Returns list of location names that were updated
 pub fn try_init_locations(

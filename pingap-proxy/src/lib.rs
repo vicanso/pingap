@@ -51,6 +51,14 @@ pub trait ServerLocationsProvider: Send + Sync {
     /// # Returns
     /// * `Option<Arc<ServerLocationRoute>>` - Route table if the server exists
     fn get(&self, name: &str) -> Option<Arc<ServerLocationRoute>>;
+
+    /// Generation counter bumped whenever stored routes change.
+    ///
+    /// A return value of `0` signals an unversioned provider whose callers
+    /// should bypass per-server route caching.
+    fn version(&self) -> u64 {
+        0
+    }
 }
 pub type ServerLocations = AHashMap<String, Arc<ServerLocationRoute>>;
 

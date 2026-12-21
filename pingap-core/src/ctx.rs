@@ -13,7 +13,8 @@
 // limitations under the License.
 
 use crate::{
-    Ja4Fingerprint, Plugin, ProxyProtocolTlvs, get_request_host, now_ms,
+    Ja4Fingerprint, Plugin, PluginChainFlags, ProxyProtocolTlvs,
+    get_request_host, now_ms,
 };
 use ahash::AHashMap;
 use bytes::BytesMut;
@@ -1698,6 +1699,10 @@ pub struct Ctx {
     /// Plugins for the current location, shared with the location's cache
     /// of resolved plugins so a request only bumps a reference count.
     pub plugins: Option<Arc<[NamedPlugin]>>,
+    /// Precomputed step/capability flags for [`Ctx::plugins`]. Defaults to
+    /// [`PluginChainFlags::ALL`] so tests setting `plugins` directly without
+    /// going through a location still run all hooks.
+    pub plugin_flags: PluginChainFlags,
     /// The same list, left here while the request plugins run when one of
     /// them asks to see the responses of the others
     /// (`handles_plugin_response`), for a plugin that writes its response

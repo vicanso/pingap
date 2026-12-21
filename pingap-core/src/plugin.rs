@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{Ctx, HttpResponse};
+use super::{Ctx, HttpResponse, NamedPlugin};
 use ahash::AHashMap;
 use async_trait::async_trait;
 use pingora::http::ResponseHeader;
@@ -41,6 +41,91 @@ pub enum PluginStep {
     UpstreamResponse,
     /// `response_filter`, on the response that goes to the client.
     Response,
+}
+
+/// Precomputed capability flags of a resolved plugin chain.
+///
+/// Computed once when a location resolves its plugins so request and
+/// response-body hot paths can short-circuit in O(1) without touching
+/// `ctx.plugins` or reading server runtime configuration.
+///
+/// [`Default`] returns [`PluginChainFlags::ALL`] so tests and callers that
+/// populate `ctx.plugins` manually without going through a location continue
+/// executing every hook.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PluginChainFlags {
+    /// Bitmask of [`PluginStep`] values present in the chain.
+    pub request_step_mask: u8,
+    /// True if at least one plugin overrides
+    /// [`Plugin::handles_upstream_response_body`].
+    pub has_upstream_response_body: bool,
+    /// True if at least one plugin overrides
+    /// [`Plugin::handles_response_body`].
+    pub has_response_body: bool,
+    /// True if at least one plugin overrides
+    /// [`Plugin::handles_plugin_response`].
+    pub has_plugin_response: bool,
+}
+
+impl PluginChainFlags {
+    /// Flags for an empty chain that executes no hooks.
+    pub const EMPTY: Self = Self {
+        request_step_mask: 0,
+        has_upstream_response_body: false,
+        has_response_body: false,
+        has_plugin_response: false,
+    };
+
+    /// Flags enabling every step and response hook.
+    pub const ALL: Self = Self {
+        request_step_mask: 0xff,
+        has_upstream_response_body: true,
+        has_response_body: true,
+        has_plugin_response: true,
+    };
+
+    /// Bit assigned to `step` inside `request_step_mask`.
+    #[inline]
+    pub const fn step_bit(step: PluginStep) -> u8 {
+        match step {
+            PluginStep::EarlyRequest => 1 << 0,
+            PluginStep::Request => 1 << 1,
+            PluginStep::ProxyUpstream => 1 << 2,
+            PluginStep::UpstreamResponse => 1 << 3,
+            PluginStep::Response => 1 << 4,
+        }
+    }
+
+    /// Computes summary flags for `plugins`.
+    pub fn from_plugins(plugins: &[NamedPlugin]) -> Self {
+        let mut flags = Self::EMPTY;
+        for (_, plugin) in plugins {
+            flags.request_step_mask |= Self::step_bit(plugin.step());
+            if plugin.handles_upstream_response_body() {
+                flags.has_upstream_response_body = true;
+            }
+            if plugin.handles_response_body() {
+                flags.has_response_body = true;
+            }
+            if plugin.handles_plugin_response() {
+                flags.has_plugin_response = true;
+            }
+        }
+        flags
+    }
+
+    /// Returns whether any plugin in the chain executes at `step`.
+    #[inline]
+    pub const fn supports_step(self, step: PluginStep) -> bool {
+        (self.request_step_mask & Self::step_bit(step)) != 0
+    }
+}
+
+impl Default for PluginChainFlags {
+    #[inline]
+    fn default() -> Self {
+        Self::ALL
+    }
 }
 
 /// A more expressive return type for `handle_request`.
@@ -455,6 +540,65 @@ mod tests {
         assert_eq!(PluginStep::EarlyRequest, plugin.step());
         assert_eq!(false, plugin.handles_response_body());
         assert_eq!(false, plugin.handles_upstream_response_body());
+    }
+
+    #[test]
+    fn test_plugin_chain_flags() {
+        assert_eq!(PluginChainFlags::ALL, PluginChainFlags::default());
+        assert_eq!(
+            PluginChainFlags::EMPTY,
+            PluginChainFlags::from_plugins(&[])
+        );
+
+        struct StepAndBodyPlugin {
+            step: PluginStep,
+            upstream_body: bool,
+            resp_body: bool,
+            plugin_resp: bool,
+        }
+        #[async_trait]
+        impl Plugin for StepAndBodyPlugin {
+            fn step(&self) -> PluginStep {
+                self.step
+            }
+            fn handles_upstream_response_body(&self) -> bool {
+                self.upstream_body
+            }
+            fn handles_response_body(&self) -> bool {
+                self.resp_body
+            }
+            fn handles_plugin_response(&self) -> bool {
+                self.plugin_resp
+            }
+        }
+
+        let plugins: Vec<NamedPlugin> = vec![
+            (
+                Arc::from("req"),
+                Arc::new(StepAndBodyPlugin {
+                    step: PluginStep::Request,
+                    upstream_body: false,
+                    resp_body: true,
+                    plugin_resp: false,
+                }),
+            ),
+            (
+                Arc::from("proxy"),
+                Arc::new(StepAndBodyPlugin {
+                    step: PluginStep::ProxyUpstream,
+                    upstream_body: true,
+                    resp_body: false,
+                    plugin_resp: true,
+                }),
+            ),
+        ];
+        let flags = PluginChainFlags::from_plugins(&plugins);
+        assert_eq!(false, flags.supports_step(PluginStep::EarlyRequest));
+        assert_eq!(true, flags.supports_step(PluginStep::Request));
+        assert_eq!(true, flags.supports_step(PluginStep::ProxyUpstream));
+        assert_eq!(true, flags.has_upstream_response_body);
+        assert_eq!(true, flags.has_response_body);
+        assert_eq!(true, flags.has_plugin_response);
     }
 
     #[test]

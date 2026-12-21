@@ -706,6 +706,7 @@ pub fn try_init_plugins(
         }
     }
     PLUGIN_PROVIDER.store(plugins);
+    crate::locations::clear_location_resolved_plugins();
     let error = if !errors.is_empty() {
         let error = errors
             .iter()
@@ -744,10 +745,12 @@ pub fn remove_unconfigured_plugins(configs: &HashMap<String, PluginConf>) {
         .map(|(name, plugin)| (name.clone(), plugin.clone()))
         .collect();
     PLUGIN_PROVIDER.store(plugins);
+    crate::locations::clear_location_resolved_plugins();
 }
 
 #[test]
 pub fn initialize_test_plugins() {
+    let _plugin_lock = PLUGIN_PROVIDER_TEST_LOCK.blocking_lock();
     let plugins = HashMap::from([
         (
             "test:mock".to_string(),
@@ -837,9 +840,80 @@ step = "response"
 }
 
 #[cfg(test)]
+pub(crate) static PLUGIN_PROVIDER_TEST_LOCK: tokio::sync::Mutex<()> =
+    tokio::sync::Mutex::const_new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use pingap_config::LocationConf;
     use pretty_assertions::assert_eq;
+
+    #[tokio::test]
+    async fn test_try_init_plugins_clears_idle_location_resolved_plugins() {
+        let _loc_lock =
+            crate::locations::LOCATION_PROVIDER_TEST_LOCK.lock().await;
+        let _plugin_lock = PLUGIN_PROVIDER_TEST_LOCK.lock().await;
+
+        let make_mock = |body: &str| {
+            toml::from_str::<PluginConf>(&format!(
+                "category = \"mock\"\npath = \"/idle\"\nstatus = 200\ndata = \"{body}\"\n"
+            ))
+            .unwrap()
+        };
+
+        let (_, err) = try_init_plugins(&HashMap::from([(
+            "idle_clear:mock".to_string(),
+            make_mock("v1"),
+        )]));
+        assert_eq!("", err);
+
+        crate::locations::try_init_locations(&HashMap::from([(
+            "idle_clear:loc".to_string(),
+            LocationConf {
+                upstream: Some("up".to_string()),
+                plugins: Some(vec!["idle_clear:mock".to_string()]),
+                ..Default::default()
+            },
+        )]))
+        .unwrap();
+
+        let loc = crate::locations::new_location_provider()
+            .get("idle_clear:loc")
+            .unwrap();
+        let chain_v1 = loc
+            .plugin_chain_for(new_plugin_provider().as_ref())
+            .expect("v1 plugin chain");
+        let weak_v1 = Arc::downgrade(&chain_v1.plugins[0].1);
+        drop(chain_v1);
+        assert_eq!(2, weak_v1.strong_count());
+
+        // Reload the plugin while the location stays idle: both provider and
+        // idle location cache must release the old instance immediately.
+        let (updated, err) = try_init_plugins(&HashMap::from([(
+            "idle_clear:mock".to_string(),
+            make_mock("v2"),
+        )]));
+        assert_eq!(vec!["idle_clear:mock".to_string()], updated);
+        assert_eq!("", err);
+        assert_eq!(0, weak_v1.strong_count());
+
+        // Resolve v2, then remove it and confirm remove_unconfigured_plugins
+        // clears the idle location's reference as well.
+        let chain_v2 = loc
+            .plugin_chain_for(new_plugin_provider().as_ref())
+            .expect("v2 plugin chain");
+        let weak_v2 = Arc::downgrade(&chain_v2.plugins[0].1);
+        drop(chain_v2);
+        let empty = HashMap::new();
+        let (_, err) = try_init_plugins(&empty);
+        assert_eq!("", err);
+        assert_eq!(true, weak_v2.strong_count() >= 1);
+        remove_unconfigured_plugins(&empty);
+        assert_eq!(0, weak_v2.strong_count());
+
+        let _ = crate::locations::try_init_locations(&HashMap::new());
+    }
 
     /// The plugins of the binary, and `image_optim` in a build that has it,
     /// are in the factory for whoever uses it first: there is no call that

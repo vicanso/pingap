@@ -109,6 +109,15 @@ pub fn get_identity() -> Arc<Identity> {
     IDENTITY.load_full()
 }
 
+/// Borrows the current process identity without cloning its [`Arc`].
+///
+/// The returned [`arc_swap::Guard`] dereferences to `&Arc<Identity>` (and
+/// therefore `&Identity`), avoiding atomic refcount increments on hot paths
+/// such as access-log formatting.
+pub fn load_identity() -> arc_swap::Guard<Arc<Identity>> {
+    IDENTITY.load()
+}
+
 /// The labels of a deployment, as the configuration has them
 /// (`basic.labels`): each `key:value`. The key is made of letters, digits,
 /// `_` and `-`, which is what every place that names one can write: a

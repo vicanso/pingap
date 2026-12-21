@@ -18,9 +18,10 @@ use super::{AccessLogFilter, Error, check_access_log_target};
 use bytes::{BufMut, BytesMut};
 use pingap_core::{
     HOST_NAME_TAG, Identity, ProxyProtocolTlvs, TlsClientCert, format_duration,
-    get_hostname, get_identity,
+    get_hostname, load_identity,
 };
 use std::cell::Cell;
+use std::sync::LazyLock;
 use std::time::Duration;
 use time::{OffsetDateTime, UtcOffset};
 
@@ -132,11 +133,14 @@ enum JsonKind {
     Bool,
 }
 
+static DEFAULT_IDENTITY: LazyLock<Identity> = LazyLock::new(Identity::default);
+
 /// Formatter for Layer 4 stream access logs supporting presets (`combined`,
 /// `common`, `short`, `tiny`, `json`), custom `{...}` templates, and JSON.
 #[derive(Debug, Default, Clone)]
 pub struct StreamLogParser {
     needs_timestamp: bool,
+    needs_identity: bool,
     capacity: usize,
     tags: Vec<StreamTag>,
     json: bool,
@@ -865,6 +869,7 @@ impl From<&str> for StreamLogParser {
         if value == "json" {
             return Self {
                 needs_timestamp: true,
+                needs_identity: true,
                 capacity: 384,
                 tags: Vec::new(),
                 json: true,
@@ -899,6 +904,13 @@ impl From<&str> for StreamLogParser {
                     | StreamTagCategory::WhenUnix
             )
         });
+        let needs_identity = tags.iter().any(|t| {
+            matches!(
+                t.category,
+                StreamTagCategory::IdentityName
+                    | StreamTagCategory::IdentityLabel
+            )
+        });
         let capacity = 128
             + tags
                 .iter()
@@ -911,6 +923,7 @@ impl From<&str> for StreamLogParser {
                 .sum::<usize>();
         Self {
             needs_timestamp,
+            needs_identity,
             capacity,
             tags,
             json,
@@ -925,10 +938,18 @@ impl StreamLogParser {
         Self::from(format)
     }
 
+    /// Returns whether this parser reads process identity tags or the JSON preset.
+    pub fn needs_identity(&self) -> bool {
+        self.needs_identity
+    }
+
     /// Formats a stream connection log line without a trailing newline.
     pub fn format(&self, ctx: &StreamLogContext<'_>) -> BytesMut {
-        let identity = get_identity();
-        self.format_with_identity(ctx, &identity)
+        if self.needs_identity {
+            let identity = load_identity();
+            return self.format_with_identity(ctx, &identity);
+        }
+        self.format_with_identity(ctx, &DEFAULT_IDENTITY)
     }
 
     pub(crate) fn format_with_identity(
@@ -1041,6 +1062,7 @@ impl StreamLogger {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pingap_core::get_identity;
     use pretty_assertions::assert_eq;
 
     fn sample_cert() -> TlsClientCert {
@@ -1530,5 +1552,20 @@ mod tests {
         .unwrap();
         assert_eq!("edge-b", preset_b["name"]);
         assert_eq!("bj", preset_b["labels"]["region"]);
+    }
+
+    #[test]
+    fn test_stream_log_parser_needs_identity() {
+        assert_eq!(false, StreamLogParser::from("tiny").needs_identity());
+        assert_eq!(false, StreamLogParser::from("combined").needs_identity());
+        assert_eq!(true, StreamLogParser::from("json").needs_identity());
+        assert_eq!(
+            true,
+            StreamLogParser::from("{$name} {stream}").needs_identity()
+        );
+        assert_eq!(
+            true,
+            StreamLogParser::from("{$label:env} {stream}").needs_identity()
+        );
     }
 }

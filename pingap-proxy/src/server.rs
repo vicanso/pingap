@@ -47,12 +47,12 @@ use pingap_core::PluginProvider;
 use pingap_core::ProxyProtocolTlvs;
 use pingap_core::new_internal_error;
 use pingap_core::{
-    CompressionStat, Ctx, PluginStep, RequestPluginResult,
+    CompressionStat, Ctx, PluginChainFlags, PluginStep, RequestPluginResult,
     ResponseBodyPluginResult, ResponsePluginResult, downstream_will_reuse,
     get_cache_key,
 };
 use pingap_core::{HTTP_HEADER_NAME_X_REQUEST_ID, get_digest_detail};
-use pingap_location::LocationProvider;
+use pingap_location::{Location, LocationProvider, ServerLocationRoute};
 use pingap_logger::{
     AccessLogFilter, Parser, check_access_log_target,
     parse_access_log_directive,
@@ -154,8 +154,46 @@ fn is_interim_response(status: StatusCode) -> bool {
 /// Core HTTP proxy server implementation that handles request processing, caching, and monitoring.
 /// Manages server configuration, connection lifecycle, and integration with various modules.
 /// Carried from one HTTP/1 request to the next on the same downstream
-/// connection, preserving the 1-based request count across keep-alive reuses.
+/// connection when `requests_on_connection` exceeds the ZST range.
 struct KeepaliveReuse(u32);
+
+/// Zero-sized marker carried across HTTP/1 keep-alive reuses for request
+/// counts `1..=32` when no per-connection metadata needs restoring. `Box::new`
+/// on a ZST never allocates or frees heap memory.
+struct KeepaliveReuseZst<const N: u32>;
+
+macro_rules! keepalive_zst_table {
+    ($($n:literal),+ $(,)?) => {
+        const KEEPALIVE_ZST_TYPE_IDS: &[std::any::TypeId] = &[
+            $(std::any::TypeId::of::<KeepaliveReuseZst<$n>>()),+
+        ];
+
+        #[inline]
+        fn box_keepalive_reuse(
+            requests_on_connection: u32,
+        ) -> Box<dyn std::any::Any + Send + Sync> {
+            match requests_on_connection {
+                $($n => Box::new(KeepaliveReuseZst::<$n>),)+
+                n => Box::new(KeepaliveReuse(n)),
+            }
+        }
+    };
+}
+
+keepalive_zst_table!(
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
+    22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32
+);
+
+/// Per-server cached route table paired with the provider generation it came
+/// from.
+#[derive(Default)]
+struct CachedServerRoute {
+    version: u64,
+    route: Option<Arc<ServerLocationRoute>>,
+}
+
+type MatchedLocation = (Arc<Location>, Option<AHashMap<String, String>>);
 
 /// Carried across reused HTTP/1 connections so the next request restores
 /// pre-TLS fingerprints / PROXY v2 TLVs without locking the stores.
@@ -634,6 +672,7 @@ pub struct Server {
 
     // server locations
     server_locations_provider: Arc<dyn ServerLocationsProvider>,
+    cached_route: ArcSwap<CachedServerRoute>,
     // plugin loader
     plugin_provider: Arc<dyn PluginProvider>,
 
@@ -1189,6 +1228,7 @@ impl Server {
             #[cfg(feature = "tracing")]
             prometheus,
             server_locations_provider: ctx.server_locations_provider,
+            cached_route: ArcSwap::from_pointee(CachedServerRoute::default()),
             location_provider: ctx.location_provider,
             upstream_provider: ctx.upstream_provider,
             plugin_provider: ctx.plugin_provider,
@@ -1599,27 +1639,16 @@ impl Server {
         }
     }
 
-    #[inline]
-    async fn find_and_apply_location(
+    fn match_route_location(
         &self,
-        session: &mut Session,
-        ctx: &mut Ctx,
-    ) -> pingora::Result<()> {
-        let header = session.req_header();
-        let host = pingap_core::get_host(header).unwrap_or_default();
-        // Matched in normalized form, so an encoded or roundabout spelling
-        // of a path lands in the location of the path it stands for. The
-        // request itself is not changed.
-        let path = &pingap_core::normalize_path(header.uri.path());
-
-        // locations not found
-        let Some(route) = self.server_locations_provider.get(&self.name) else {
-            return Ok(());
-        };
-
+        route: &ServerLocationRoute,
+        host: &str,
+        path: &str,
+        header: &pingora::http::RequestHeader,
+    ) -> Option<MatchedLocation> {
         // Host-bucket index shrinks candidates; weight order is preserved so
         // the first full match equals a linear scan of `route.ordered`.
-        let matched_info = route
+        route
             .host_index
             .candidate_indices(host)
             .into_iter()
@@ -1643,9 +1672,66 @@ impl Server {
                 } else {
                     None
                 }
-            });
+            })
+    }
+
+    fn refresh_cached_route(
+        &self,
+        version: u64,
+    ) -> Option<Arc<ServerLocationRoute>> {
+        let route = self.server_locations_provider.get(&self.name);
+        if self.server_locations_provider.version() == version {
+            self.cached_route.store(Arc::new(CachedServerRoute {
+                version,
+                route: route.clone(),
+            }));
+        }
+        route
+    }
+
+    #[inline]
+    async fn find_and_apply_location(
+        &self,
+        session: &mut Session,
+        ctx: &mut Ctx,
+    ) -> pingora::Result<()> {
+        let header = session.req_header();
+        let host = pingap_core::get_host(header).unwrap_or_default();
+        // Matched in normalized form, so an encoded or roundabout spelling
+        // of a path lands in the location of the path it stands for. The
+        // request itself is not changed.
+        let path = &pingap_core::normalize_path(header.uri.path());
+
+        let matched_info = {
+            let provider_version = self.server_locations_provider.version();
+            if provider_version == 0 {
+                // Unversioned provider (e.g., custom test mocks): bypass cache.
+                self.server_locations_provider
+                    .get(&self.name)
+                    .as_deref()
+                    .and_then(|route| {
+                        self.match_route_location(route, host, path, header)
+                    })
+            } else {
+                let cached = self.cached_route.load();
+                if cached.version == provider_version {
+                    cached.route.as_deref().and_then(|route| {
+                        self.match_route_location(route, host, path, header)
+                    })
+                } else {
+                    self.refresh_cached_route(provider_version)
+                        .as_deref()
+                        .and_then(|route| {
+                            self.match_route_location(route, host, path, header)
+                        })
+                }
+            }
+        };
 
         let Some((location, captures)) = matched_info else {
+            if ctx.plugins.is_none() {
+                ctx.plugin_flags = PluginChainFlags::EMPTY;
+            }
             return Ok(());
         };
 
@@ -1676,11 +1762,18 @@ impl Server {
         // every response. Set where they are first run, the `413` and the
         // `429` below went out with the page of the server and without
         // the CORS headers of the location.
-        let plugins = location.plugins_for(self.plugin_provider.as_ref());
-        if let Some(plugins) = &plugins {
-            keep_response_plugins(ctx, plugins);
+        if let Some(chain) =
+            location.plugin_chain_for(self.plugin_provider.as_ref())
+        {
+            ctx.plugin_flags = chain.flags;
+            if chain.flags.has_plugin_response && ctx.response_plugins.is_none()
+            {
+                ctx.response_plugins = Some(chain.plugins.clone());
+            }
+            ctx.plugins = Some(chain.plugins);
+        } else {
+            ctx.plugin_flags = PluginChainFlags::EMPTY;
         }
-        ctx.plugins = plugins;
 
         // Rejected before the location counts the request. `logging` calls
         // `on_response` for whatever `location_instance` holds, so the
@@ -1947,7 +2040,8 @@ fn keep_response_plugins(
     ctx: &mut Ctx,
     plugins: &Arc<[pingap_core::NamedPlugin]>,
 ) {
-    if ctx.response_plugins.is_none()
+    if ctx.plugin_flags.has_plugin_response
+        && ctx.response_plugins.is_none()
         && plugins
             .iter()
             .any(|(_, plugin)| plugin.handles_plugin_response())
@@ -1966,6 +2060,9 @@ impl Server {
         session: &mut Session,
         ctx: &mut Ctx,
     ) -> pingora::Result<bool> {
+        if !ctx.plugin_flags.supports_step(step) {
+            return Ok(false);
+        }
         let plugins = match ctx.plugins.take() {
             Some(p) => p,
             None => return Ok(false), // No plugins, exit early.
@@ -2040,6 +2137,9 @@ impl Server {
         ctx: &mut Ctx,
         upstream_response: &mut ResponseHeader,
     ) -> pingora::Result<()> {
+        if ctx.plugin_flags == PluginChainFlags::EMPTY {
+            return Ok(());
+        }
         let plugins = match ctx.plugins.take() {
             Some(p) => p,
             None => return Ok(()), // No plugins, exit early.
@@ -2080,6 +2180,9 @@ impl Server {
         ctx: &mut Ctx,
         upstream_response: &mut ResponseHeader,
     ) -> pingora::Result<()> {
+        if ctx.plugin_flags == PluginChainFlags::EMPTY {
+            return Ok(());
+        }
         let plugins = match ctx.plugins.take() {
             Some(p) => p,
             None => return Ok(()), // No plugins, exit early.
@@ -2132,6 +2235,9 @@ impl Server {
         body: &mut Option<bytes::Bytes>,
         end_of_stream: bool,
     ) -> pingora::Result<()> {
+        if !ctx.plugin_flags.has_upstream_response_body {
+            return Ok(());
+        }
         // Same reasoning as handle_response_body_plugin: after the 101 these
         // bytes are the upgraded protocol, not a body to rewrite.
         if session.was_upgraded() {
@@ -2193,6 +2299,9 @@ impl Server {
         body: &mut Option<bytes::Bytes>,
         end_of_stream: bool,
     ) -> pingora::Result<()> {
+        if !ctx.plugin_flags.has_response_body {
+            return Ok(());
+        }
         // Once the upstream answered 101 the connection carries the upgraded
         // protocol, not an HTTP body, so a body-rewriting plugin would corrupt
         // it (#114, sub_filter breaking websockets).
@@ -2994,7 +3103,7 @@ impl ProxyHttp for Server {
                 requests_on_connection,
             }));
         }
-        Some(Box::new(KeepaliveReuse(requests_on_connection)))
+        Some(box_keepalive_reuse(requests_on_connection))
     }
 
     /// The exact HTTP/1 keepalive signal. It replaces the "connection older
@@ -3008,6 +3117,13 @@ impl ProxyHttp for Server {
         prev_ctx: Box<dyn Any + Send + Sync>,
     ) {
         ctx.conn.reused = true;
+        let type_id = (*prev_ctx).type_id();
+        if let Some(pos) =
+            KEEPALIVE_ZST_TYPE_IDS.iter().position(|&id| id == type_id)
+        {
+            ctx.conn.requests_on_connection = (pos as u32) + 2;
+            return;
+        }
         match prev_ctx.downcast::<KeepaliveReuseState>() {
             Ok(state) => {
                 ctx.conn.ja4 = state.ja4;
@@ -8459,6 +8575,301 @@ addr = "127.0.0.1:6188"
             true,
             Arc::ptr_eq(reused_ctx.conn.ja4.as_ref().unwrap(), &another_fp)
         );
+    }
+
+    #[tokio::test]
+    async fn test_keepalive_zst_markers_and_overflow_fallback() {
+        assert_eq!(0, std::mem::size_of::<KeepaliveReuseZst<1>>());
+        assert_eq!(0, std::mem::size_of::<KeepaliveReuseZst<32>>());
+
+        let server = new_server();
+        let input_header = "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        let mock_io = Builder::new().read(input_header.as_bytes()).build();
+        let mut session = Session::new_h1(Box::new(mock_io));
+        session.read_request().await.unwrap();
+
+        for n in 1..=32u32 {
+            let mut ctx = Ctx::new();
+            ctx.conn.requests_on_connection = n;
+            let carried = server
+                .persist_connection_context(&session, &ctx)
+                .expect("zst marker");
+            assert_eq!(
+                KEEPALIVE_ZST_TYPE_IDS[(n - 1) as usize],
+                (*carried).type_id()
+            );
+
+            let mut reused_ctx = Ctx::new();
+            server.on_connection_reuse(&mut session, &mut reused_ctx, carried);
+            assert_eq!(true, reused_ctx.conn.reused);
+            assert_eq!(n + 1, reused_ctx.conn.requests_on_connection);
+        }
+
+        // n > 32 falls back to KeepaliveReuse(u32).
+        let mut ctx_33 = Ctx::new();
+        ctx_33.conn.requests_on_connection = 33;
+        let carried_33 = server
+            .persist_connection_context(&session, &ctx_33)
+            .expect("heap fallback");
+        assert_eq!(
+            std::any::TypeId::of::<KeepaliveReuse>(),
+            (*carried_33).type_id()
+        );
+        let mut reused_33 = Ctx::new();
+        server.on_connection_reuse(&mut session, &mut reused_33, carried_33);
+        assert_eq!(34, reused_33.conn.requests_on_connection);
+    }
+
+    #[tokio::test]
+    async fn test_server_route_cache_versioned_and_unversioned() {
+        use pingap_config::LocationConf;
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+        struct CountingRouteProvider {
+            version: AtomicU64,
+            get_calls: AtomicUsize,
+            route: ArcSwap<Option<Arc<ServerLocationRoute>>>,
+        }
+        impl ServerLocationsProvider for CountingRouteProvider {
+            fn get(&self, _name: &str) -> Option<Arc<ServerLocationRoute>> {
+                self.get_calls.fetch_add(1, Ordering::Relaxed);
+                self.route.load().as_ref().clone()
+            }
+            fn version(&self) -> u64 {
+                self.version.load(Ordering::Acquire)
+            }
+        }
+
+        let loc_v1 = Arc::new(
+            Location::new(
+                "loc_v1",
+                &LocationConf {
+                    path: Some("/v1".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        let route_v1 = Arc::new(ServerLocationRoute::build(
+            vec!["loc_v1".to_string()],
+            |_| Some(loc_v1.clone()),
+        ));
+        let versioned = Arc::new(CountingRouteProvider {
+            version: AtomicU64::new(1),
+            get_calls: AtomicUsize::new(0),
+            route: ArcSwap::from_pointee(Some(route_v1)),
+        });
+
+        let mut server = new_server();
+        server.server_locations_provider = versioned.clone();
+
+        for _ in 0..3 {
+            let mock_io = Builder::new()
+                .read(b"GET /v1 HTTP/1.1\r\nHost: a\r\n\r\n")
+                .build();
+            let mut session = Session::new_h1(Box::new(mock_io));
+            session.read_request().await.unwrap();
+            let mut ctx = Ctx::new();
+            server
+                .find_and_apply_location(&mut session, &mut ctx)
+                .await
+                .unwrap();
+            assert_eq!("loc_v1", ctx.upstream.location.as_ref());
+        }
+        assert_eq!(1, versioned.get_calls.load(Ordering::Relaxed));
+
+        // Bumping version refreshes the per-server cache once.
+        let loc_v2 = Arc::new(
+            Location::new(
+                "loc_v2",
+                &LocationConf {
+                    path: Some("/v2".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        let route_v2 = Arc::new(ServerLocationRoute::build(
+            vec!["loc_v2".to_string()],
+            |_| Some(loc_v2.clone()),
+        ));
+        versioned.route.store(Arc::new(Some(route_v2)));
+        versioned.version.store(2, Ordering::Release);
+
+        let mock_io = Builder::new()
+            .read(b"GET /v2 HTTP/1.1\r\nHost: a\r\n\r\n")
+            .build();
+        let mut session = Session::new_h1(Box::new(mock_io));
+        session.read_request().await.unwrap();
+        let mut ctx = Ctx::new();
+        server
+            .find_and_apply_location(&mut session, &mut ctx)
+            .await
+            .unwrap();
+        assert_eq!("loc_v2", ctx.upstream.location.as_ref());
+        assert_eq!(2, versioned.get_calls.load(Ordering::Relaxed));
+
+        // Unversioned provider (version == 0) bypasses the cache.
+        let loc_u = Arc::new(
+            Location::new(
+                "loc_u",
+                &LocationConf {
+                    path: Some("/u".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        struct UnversionedProvider {
+            calls: AtomicUsize,
+            route: Arc<ServerLocationRoute>,
+        }
+        impl ServerLocationsProvider for UnversionedProvider {
+            fn get(&self, _name: &str) -> Option<Arc<ServerLocationRoute>> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                Some(self.route.clone())
+            }
+        }
+        let unversioned = Arc::new(UnversionedProvider {
+            calls: AtomicUsize::new(0),
+            route: Arc::new(ServerLocationRoute::build(
+                vec!["loc_u".to_string()],
+                |_| Some(loc_u.clone()),
+            )),
+        });
+        let mut unv_server = new_server();
+        unv_server.server_locations_provider = unversioned.clone();
+        for _ in 0..2 {
+            let mock_io = Builder::new()
+                .read(b"GET /u HTTP/1.1\r\nHost: a\r\n\r\n")
+                .build();
+            let mut session = Session::new_h1(Box::new(mock_io));
+            session.read_request().await.unwrap();
+            let mut ctx = Ctx::new();
+            unv_server
+                .find_and_apply_location(&mut session, &mut ctx)
+                .await
+                .unwrap();
+            assert_eq!("loc_u", ctx.upstream.location.as_ref());
+        }
+        assert_eq!(2, unversioned.calls.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn test_plugin_chain_flags_short_circuit_unused_hooks() {
+        struct ForbiddenCallPlugin;
+        #[async_trait::async_trait]
+        impl Plugin for ForbiddenCallPlugin {
+            fn step(&self) -> PluginStep {
+                panic!("step() must not be inspected when skipped by flags");
+            }
+            fn handles_upstream_response_body(&self) -> bool {
+                panic!("handles_upstream_response_body() must not run");
+            }
+            fn handles_response_body(&self) -> bool {
+                panic!("handles_response_body() must not run");
+            }
+            fn handles_plugin_response(&self) -> bool {
+                panic!("handles_plugin_response() must not run");
+            }
+            fn handle_upstream_response(
+                &self,
+                _session: &mut Session,
+                _ctx: &mut Ctx,
+                _upstream_response: &mut pingora::http::ResponseHeader,
+            ) -> pingora::Result<ResponsePluginResult> {
+                panic!("handle_upstream_response() must not run when EMPTY");
+            }
+            async fn handle_response(
+                &self,
+                _session: &mut Session,
+                _ctx: &mut Ctx,
+                _upstream_response: &mut pingora::http::ResponseHeader,
+            ) -> pingora::Result<ResponsePluginResult> {
+                panic!("handle_response() must not run when EMPTY");
+            }
+        }
+
+        let server = new_server();
+        let mock_io = Builder::new()
+            .read(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+            .build();
+        let mut session = Session::new_h1(Box::new(mock_io));
+        session.read_request().await.unwrap();
+
+        let forbidden: Arc<[pingap_core::NamedPlugin]> = Arc::from([(
+            Arc::from("forbidden"),
+            Arc::new(ForbiddenCallPlugin) as Arc<dyn Plugin>,
+        )]);
+
+        let mut ctx = Ctx::new();
+        ctx.plugins = Some(forbidden.clone());
+        ctx.plugin_flags = PluginChainFlags {
+            request_step_mask: PluginChainFlags::step_bit(PluginStep::Request),
+            has_upstream_response_body: false,
+            has_response_body: false,
+            has_plugin_response: false,
+        };
+
+        assert_eq!(
+            false,
+            server
+                .handle_request_plugin(
+                    PluginStep::EarlyRequest,
+                    &mut session,
+                    &mut ctx,
+                )
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            false,
+            server
+                .handle_request_plugin(
+                    PluginStep::ProxyUpstream,
+                    &mut session,
+                    &mut ctx,
+                )
+                .await
+                .unwrap()
+        );
+        let mut body = Some(Bytes::from_static(b"hello"));
+        server
+            .handle_upstream_response_body_plugin(
+                &mut session,
+                &mut ctx,
+                &mut body,
+                true,
+            )
+            .unwrap();
+        server
+            .handle_response_body_plugin(
+                &mut session,
+                &mut ctx,
+                &mut body,
+                true,
+            )
+            .unwrap();
+        assert_eq!(true, ctx.plugins.is_some());
+        assert_eq!(true, ctx.response_plugins.is_none());
+
+        // EMPTY skips response and upstream_response header hooks too.
+        let mut empty_ctx = Ctx::new();
+        empty_ctx.plugins = Some(forbidden);
+        empty_ctx.plugin_flags = PluginChainFlags::EMPTY;
+        let mut header =
+            pingora::http::ResponseHeader::build(200, None).unwrap();
+        server
+            .handle_upstream_response_plugin(
+                &mut session,
+                &mut empty_ctx,
+                &mut header,
+            )
+            .unwrap();
+        server
+            .handle_response_plugin(&mut session, &mut empty_ctx, &mut header)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

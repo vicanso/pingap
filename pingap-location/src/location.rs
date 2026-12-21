@@ -26,7 +26,8 @@ use pingap_core::{
     strip_root_label,
 };
 use pingap_core::{
-    LocationInstance, MissingPlugin, NamedPlugin, PluginProvider,
+    LocationInstance, MissingPlugin, NamedPlugin, PluginChainFlags,
+    PluginProvider,
 };
 use pingora::http::RequestHeader;
 use pingora::upstreams::peer::PeerOptions;
@@ -476,6 +477,27 @@ fn query_condition_met(actual: Option<&str>, expected: Option<&str>) -> bool {
 struct ResolvedPlugins {
     version: u64,
     plugins: Arc<[NamedPlugin]>,
+    flags: PluginChainFlags,
+}
+
+/// Resolved plugins paired with their precomputed capability flags.
+#[derive(Clone)]
+pub struct ResolvedPluginChain {
+    /// Ordered plugin instances resolved for the location.
+    pub plugins: Arc<[NamedPlugin]>,
+    /// Precomputed step and response-hook capability flags.
+    pub flags: PluginChainFlags,
+}
+
+impl std::fmt::Debug for ResolvedPluginChain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let names: Vec<&str> =
+            self.plugins.iter().map(|(name, _)| name.as_ref()).collect();
+        f.debug_struct("ResolvedPluginChain")
+            .field("plugins", &names)
+            .field("flags", &self.flags)
+            .finish()
+    }
 }
 
 impl std::fmt::Debug for ResolvedPlugins {
@@ -485,6 +507,7 @@ impl std::fmt::Debug for ResolvedPlugins {
         f.debug_struct("ResolvedPlugins")
             .field("version", &self.version)
             .field("plugins", &names)
+            .field("flags", &self.flags)
             .finish()
     }
 }
@@ -799,26 +822,22 @@ impl Location {
     }
 
     /// Returns whether gRPC-Web protocol support is enabled for this location
-    /// The location's plugins, resolved through `provider`. The list is
-    /// built on the first request after the location or the plugins were
-    /// loaded and shared by every request after that, so the per-request
-    /// cost is one atomic load and one reference count. `None` when the
-    /// location names no plugins.
-    ///
-    /// A name the provider does not have resolves to [`MissingPlugin`], so
-    /// the location answers 500 instead of serving without that plugin.
-    #[inline]
-    pub fn plugins_for(
+    fn resolve_plugins(
         &self,
         provider: &dyn PluginProvider,
-    ) -> Option<Arc<[NamedPlugin]>> {
+    ) -> Option<ResolvedPluginChain> {
         let names = self.plugins.as_ref()?;
         let version = provider.version();
         if let Some(resolved) = self.resolved_plugins.load().as_ref()
             && resolved.version == version
         {
-            return (!resolved.plugins.is_empty())
-                .then(|| resolved.plugins.clone());
+            if resolved.plugins.is_empty() {
+                return None;
+            }
+            return Some(ResolvedPluginChain {
+                plugins: resolved.plugins.clone(),
+                flags: resolved.flags,
+            });
         }
         let plugins: Arc<[NamedPlugin]> = names
             .iter()
@@ -836,11 +855,45 @@ impl Location {
                 (name.clone(), plugin)
             })
             .collect();
+        let flags = PluginChainFlags::from_plugins(&plugins);
         self.resolved_plugins.store(Some(Arc::new(ResolvedPlugins {
             version,
             plugins: plugins.clone(),
+            flags,
         })));
-        (!plugins.is_empty()).then_some(plugins)
+        (!plugins.is_empty()).then_some(ResolvedPluginChain { plugins, flags })
+    }
+
+    /// Clears the cached resolved plugin list so idle locations release strong
+    /// references to replaced plugin instances immediately on reload.
+    #[inline]
+    pub fn clear_resolved_plugins(&self) {
+        self.resolved_plugins.store(None);
+    }
+
+    /// The location's plugins paired with their precomputed capability flags.
+    #[inline]
+    pub fn plugin_chain_for(
+        &self,
+        provider: &dyn PluginProvider,
+    ) -> Option<ResolvedPluginChain> {
+        self.resolve_plugins(provider)
+    }
+
+    /// The location's plugins, resolved through `provider`. The list is
+    /// built on the first request after the location or the plugins were
+    /// loaded and shared by every request after that, so the per-request
+    /// cost is one atomic load and one reference count. `None` when the
+    /// location names no plugins.
+    ///
+    /// A name the provider does not have resolves to [`MissingPlugin`], so
+    /// the location answers 500 instead of serving without that plugin.
+    #[inline]
+    pub fn plugins_for(
+        &self,
+        provider: &dyn PluginProvider,
+    ) -> Option<Arc<[NamedPlugin]>> {
+        self.resolve_plugins(provider).map(|chain| chain.plugins)
     }
 
     /// When enabled, the proxy will handle gRPC-Web requests and convert them to regular gRPC
@@ -1808,6 +1861,87 @@ mod tests {
         )
         .unwrap();
         assert_eq!(true, bare.plugins_for(&provider).is_none());
+    }
+
+    #[test]
+    fn test_plugin_chain_for_flags_and_clear_resolved_plugins() {
+        use pingap_core::{Plugin, PluginStep};
+
+        struct CustomPlugin {
+            step: PluginStep,
+            upstream_body: bool,
+            resp_body: bool,
+            plugin_resp: bool,
+        }
+        impl Plugin for CustomPlugin {
+            fn step(&self) -> PluginStep {
+                self.step
+            }
+            fn handles_upstream_response_body(&self) -> bool {
+                self.upstream_body
+            }
+            fn handles_response_body(&self) -> bool {
+                self.resp_body
+            }
+            fn handles_plugin_response(&self) -> bool {
+                self.plugin_resp
+            }
+        }
+
+        struct MapProvider {
+            version: AtomicU64,
+            plugins: AHashMap<String, Arc<dyn Plugin>>,
+        }
+        impl PluginProvider for MapProvider {
+            fn get(&self, name: &str) -> Option<Arc<dyn Plugin>> {
+                self.plugins.get(name).cloned()
+            }
+            fn version(&self) -> u64 {
+                self.version.load(Ordering::Relaxed)
+            }
+        }
+
+        let plugin_arc: Arc<dyn Plugin> = Arc::new(CustomPlugin {
+            step: PluginStep::ProxyUpstream,
+            upstream_body: true,
+            resp_body: false,
+            plugin_resp: true,
+        });
+        let weak = Arc::downgrade(&plugin_arc);
+
+        let mut map = AHashMap::new();
+        map.insert("custom".to_string(), plugin_arc);
+        let mut provider = MapProvider {
+            version: AtomicU64::new(1),
+            plugins: map,
+        };
+
+        let lo = Location::new(
+            "lo-chain",
+            &LocationConf {
+                upstream: Some("up".to_string()),
+                plugins: Some(vec!["custom".to_string()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let chain = lo.plugin_chain_for(&provider).expect("chain");
+        assert_eq!(1, chain.plugins.len());
+        assert_eq!(false, chain.flags.supports_step(PluginStep::EarlyRequest));
+        assert_eq!(false, chain.flags.supports_step(PluginStep::Request));
+        assert_eq!(true, chain.flags.supports_step(PluginStep::ProxyUpstream));
+        assert_eq!(true, chain.flags.has_upstream_response_body);
+        assert_eq!(false, chain.flags.has_response_body);
+        assert_eq!(true, chain.flags.has_plugin_response);
+
+        // Even while the location itself stays idle, clearing its resolved
+        // cache releases its reference once the provider replaces the plugin.
+        drop(chain);
+        provider.plugins.clear();
+        assert_eq!(1, weak.strong_count());
+        lo.clear_resolved_plugins();
+        assert_eq!(0, weak.strong_count());
     }
 
     /// `$name` in the replacement takes the request variable of that name

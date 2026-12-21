@@ -19,18 +19,20 @@ use pingap_core::Error;
 use pingap_location::ServerLocationRoute;
 use pingap_proxy::{ServerLocations, ServerLocationsProvider};
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
 
 type Result<T> = std::result::Result<T, Error>;
 
 struct Provider {
     server_locations: ArcSwap<ServerLocations>,
+    version: AtomicU64,
 }
 
 impl Provider {
     fn store(&self, data: ServerLocations) {
         self.server_locations.store(Arc::new(data));
+        self.version.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -38,12 +40,17 @@ impl ServerLocationsProvider for Provider {
     fn get(&self, name: &str) -> Option<Arc<ServerLocationRoute>> {
         self.server_locations.load().get(name).cloned()
     }
+
+    fn version(&self) -> u64 {
+        self.version.load(Ordering::Acquire)
+    }
 }
 
 static SERVER_LOCATIONS_PROVIDER: LazyLock<Arc<Provider>> =
     LazyLock::new(|| {
         Arc::new(Provider {
             server_locations: ArcSwap::from_pointee(AHashMap::new()),
+            version: AtomicU64::new(1),
         })
     });
 
@@ -361,5 +368,20 @@ mod tests {
             vec!["anyhost_2", "anyhost_0_third"],
             index.candidate_names("unrelated.test")
         );
+    }
+
+    #[test]
+    fn test_server_locations_provider_version_increments_on_store() {
+        let provider = super::Provider {
+            server_locations: super::ArcSwap::from_pointee(
+                super::AHashMap::new(),
+            ),
+            version: super::AtomicU64::new(1),
+        };
+        assert_eq!(1, super::ServerLocationsProvider::version(&provider));
+        provider.store(super::AHashMap::new());
+        assert_eq!(2, super::ServerLocationsProvider::version(&provider));
+        provider.store(super::AHashMap::new());
+        assert_eq!(3, super::ServerLocationsProvider::version(&provider));
     }
 }

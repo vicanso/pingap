@@ -15,7 +15,7 @@
 use bytes::{BufMut, BytesMut};
 use pingap_core::{
     Ctx, CtxLogField, HOST_NAME_TAG, Identity, format_duration, get_hostname,
-    get_identity,
+    load_identity,
 };
 use pingap_util::format_byte_size;
 use pingora::http::{RequestHeader, ResponseHeader};
@@ -97,10 +97,13 @@ impl Tag {
     }
 }
 
+static DEFAULT_IDENTITY: LazyLock<Identity> = LazyLock::new(Identity::default);
+
 #[derive(Debug, Default, Clone)]
 pub struct Parser {
     pub needs_timestamp: bool,
     pub needs_latency: bool,
+    pub needs_identity: bool,
     pub capacity: usize,
     pub tags: Vec<Tag>,
     /// The format is a JSON object: values are escaped, and a missing one
@@ -321,6 +324,12 @@ impl From<&str> for Parser {
                 TagCategory::Latency | TagCategory::LatencyHuman
             )
         });
+        let needs_identity = tags.iter().any(|t| {
+            matches!(
+                t.category,
+                TagCategory::IdentityName | TagCategory::IdentityLabel
+            )
+        });
         let capacity = if *LOG_CAPACITY > 0 {
             *LOG_CAPACITY
         } else {
@@ -331,6 +340,7 @@ impl From<&str> for Parser {
             tags,
             needs_timestamp,
             needs_latency,
+            needs_identity,
             json,
         }
     }
@@ -948,8 +958,11 @@ impl Parser {
     /// control character in a value from the request is escaped; in a JSON
     /// format values are escaped and a missing one is empty or `null`.
     pub fn format(&self, session: &Session, ctx: &Ctx) -> BytesMut {
-        let identity = get_identity();
-        self.format_with_identity(session, ctx, &identity)
+        if self.needs_identity {
+            let identity = load_identity();
+            return self.format_with_identity(session, ctx, &identity);
+        }
+        self.format_with_identity(session, ctx, &DEFAULT_IDENTITY)
     }
 
     pub(crate) fn format_with_identity(
@@ -965,7 +978,9 @@ impl Parser {
                 as i64
         });
         let latency = self.needs_latency.then(|| {
-            Instant::now().saturating_duration_since(ctx.timing.created_at)
+            ctx.timing.completed_elapsed.unwrap_or_else(|| {
+                Instant::now().saturating_duration_since(ctx.timing.created_at)
+            })
         });
         let source = LineSource {
             session,
@@ -1716,5 +1731,26 @@ mod tests {
         assert_eq!("edge-\"b", val_b["name"]);
         assert_eq!("", val_b["cluster"]);
         assert_eq!("bj", val_b["region"]);
+    }
+
+    #[tokio::test]
+    async fn test_parser_needs_identity_and_completed_elapsed_reuse() {
+        let input = b"GET /ping HTTP/1.1\r\nHost: api.example.com\r\n\r\n";
+        let mock_io = Builder::new().read(input).build();
+        let mut session = Session::new_h1(Box::new(mock_io));
+        session.read_request().await.unwrap();
+
+        assert_eq!(false, Parser::from("combined").needs_identity);
+        assert_eq!(false, Parser::from("tiny").needs_identity);
+        assert_eq!(true, Parser::from("{$name} {method}").needs_identity);
+        assert_eq!(true, Parser::from("{$label:env} {method}").needs_identity);
+
+        let mut ctx = Ctx::default();
+        ctx.timing.completed_elapsed =
+            Some(std::time::Duration::from_millis(4242));
+        let parser = Parser::from("{latency}ms {latency_human}");
+        let line =
+            String::from_utf8(parser.format(&session, &ctx).to_vec()).unwrap();
+        assert_eq!("4242ms 4.2s", line);
     }
 }
