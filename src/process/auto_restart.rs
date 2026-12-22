@@ -6597,6 +6597,7 @@ health_check = "none"
         );
     }
 
+    #[cfg(feature = "tracing")]
     #[tokio::test]
     async fn test_apply_config_rejects_invalid_prometheus_push_atomically() {
         let _test_guard = lock_apply_config_test_state().await;
