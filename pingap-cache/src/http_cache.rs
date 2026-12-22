@@ -95,7 +95,7 @@ pub struct CacheObject {
 // threshold saturate `payload_weight` to `u16::MAX` (~256 MiB) so memory caches
 // sized up to 256 MiB reject them without evicting existing hot entries; larger
 // memory caches enforce the `u16::MAX * PAGE_SIZE` byte ceiling separately.
-static MAX_OBJECT_CACHE_SIZE: usize = 10 * 1024 * PAGE_SIZE;
+pub(crate) const MAX_OBJECT_CACHE_SIZE: usize = 10 * 1024 * PAGE_SIZE;
 
 /// Computes the TinyUFO page weight for a serialized cache payload
 /// (`meta0.len() + meta1.len() + body.len()`).
@@ -2277,6 +2277,72 @@ mod tests {
             false,
             large_http.meta_index.contains("ns", &key_256.combined())
         );
+
+        // 4. Mid-sized TinyUFO (~80 MiB = 20_000 pages) discards a 45 MiB miss
+        //    early (never storing a phantom meta_index entry or returning Created(>0)).
+        let mid_mem = Arc::new(TinyUfoCache::new(CacheMode::Normal, 20_000));
+        let mid_http: &'static HttpCache = Box::leak(Box::new(HttpCache::new(
+            None,
+            mid_mem.clone(),
+            4096 * 20_000,
+        )));
+        let key_45m = CacheKey::new("ns", "/over-40m-mid");
+        let mut resp_45m =
+            pingora::http::ResponseHeader::build(200, None).unwrap();
+        resp_45m
+            .insert_header("content-length", (45 * 1024 * 1024).to_string())
+            .unwrap();
+        let meta_45m =
+            CacheMeta::new(now + Duration::from_secs(60), now, 0, 0, resp_45m);
+        let mut h_45m = mid_http
+            .get_miss_handler(&key_45m, &meta_45m, &span)
+            .await
+            .unwrap();
+        h_45m
+            .write_body(Bytes::from(vec![3u8; 64 * 1024]), true)
+            .await
+            .unwrap();
+        match h_45m.finish().await.unwrap() {
+            MissFinishType::Created(size) => assert_eq!(0, size),
+            _ => panic!("expected MissFinishType::Created(0)"),
+        }
+        assert_eq!(
+            false,
+            mid_http.meta_index.contains("ns", &key_45m.combined())
+        );
+
+        // 5. Oversized meta_len (> max_bytes) discards upfront even without Content-Length.
+        let tiny_storage = Arc::new(RecordingStorage {
+            max_bytes: 16,
+            put_calls: AtomicUsize::new(0),
+        });
+        let tiny_http = HttpCache::new(None, tiny_storage.clone(), 16);
+        let key_big_meta = CacheKey::new("ns", "/oversized-meta");
+        let mut resp_big_meta =
+            pingora::http::ResponseHeader::build(200, None).unwrap();
+        resp_big_meta
+            .insert_header("x-big", "a".repeat(128))
+            .unwrap();
+        let meta_big = CacheMeta::new(
+            now + Duration::from_secs(60),
+            now,
+            0,
+            0,
+            resp_big_meta,
+        );
+        let (m0, m1) = meta_big.serialize().unwrap();
+        assert_eq!(true, m0.len().saturating_add(m1.len()) > 16);
+        let miss_big_meta = tiny_http
+            .build_miss_handler(&key_big_meta, &meta_big)
+            .await
+            .unwrap();
+        assert_eq!(true, miss_big_meta.discarded);
+        assert_eq!(0, miss_big_meta.body.capacity());
+        match Box::new(miss_big_meta).finish().await.unwrap() {
+            MissFinishType::Created(size) => assert_eq!(0, size),
+            _ => panic!("expected MissFinishType::Created(0)"),
+        }
+        assert_eq!(0, tiny_storage.put_calls.load(Ordering::Relaxed));
     }
 
     #[test]

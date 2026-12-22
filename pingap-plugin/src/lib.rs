@@ -413,11 +413,10 @@ impl DryRun {
         self.on
     }
 
-    /// Logs a throttled dry-run warning and records a `RecentEventKind::DryRun`
-    /// diagnostic entry when `dry_run = true`.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn record_event(
+    fn emit_event(
         &self,
+        skipped: u64,
         category: &str,
         location: &str,
         client_ip: &str,
@@ -429,12 +428,6 @@ impl DryRun {
         reason: &str,
         matched: &str,
     ) {
-        if !self.on {
-            return;
-        }
-        let Some(skipped) = self.lines.take_line(pingap_core::now_sec()) else {
-            return;
-        };
         tracing::warn!(
             category,
             location,
@@ -462,6 +455,34 @@ impl DryRun {
         });
     }
 
+    /// Logs a throttled dry-run warning and records a `RecentEventKind::DryRun`
+    /// diagnostic entry when `dry_run = true`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_event(
+        &self,
+        category: &str,
+        location: &str,
+        client_ip: &str,
+        method: &str,
+        host: Option<&str>,
+        uri: &str,
+        request_id: &str,
+        status: u16,
+        reason: &str,
+        matched: &str,
+    ) {
+        if !self.on {
+            return;
+        }
+        let Some(skipped) = self.lines.take_line(pingap_core::now_sec()) else {
+            return;
+        };
+        self.emit_event(
+            skipped, category, location, client_ip, method, host, uri,
+            request_id, status, reason, matched,
+        );
+    }
+
     /// What the plugin does with a request it would turn away: answers it
     /// with `response`, or - in a dry run - lets it through and logs what
     /// it would have answered, with `matched`, what of the request it went
@@ -479,11 +500,15 @@ impl DryRun {
         if !self.on {
             return RequestPluginResult::Respond(response);
         }
+        let Some(skipped) = self.lines.take_line(pingap_core::now_sec()) else {
+            return RequestPluginResult::Continue;
+        };
         let matched = matched(ctx);
         let client_ip = verified_address(session, ctx);
         let header = session.req_header();
         let reason = String::from_utf8_lossy(&response.body);
-        self.record_event(
+        self.emit_event(
+            skipped,
             category,
             &ctx.upstream.location,
             &client_ip,
@@ -1156,5 +1181,55 @@ number = 1
         assert_eq!(false, accepts_encoding("gzipx", "gzip"));
         // Explicit q=0 means "not acceptable".
         assert_eq!(false, accepts_encoding("br;q=0", "br"));
+    }
+
+    #[tokio::test]
+    async fn test_dry_run_refuse_skips_matched_when_throttled() {
+        use pingap_core::HttpResponse;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dry_run = super::DryRun::new(
+            &toml::from_str::<PluginConf>("dry_run = true").unwrap(),
+        );
+        let input = b"GET /admin HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        let mock_io = tokio_test::io::Builder::new().read(input).build();
+        let mut session = Session::new_h1(Box::new(mock_io));
+        session.read_request().await.unwrap();
+        let mut ctx = Ctx::default();
+        ctx.conn.remote_addr = Some("1.1.1.1".into());
+
+        // Align at the start of a second so all 15 calls fall in one window.
+        let mut calls = AtomicUsize::new(0);
+        for attempt in 0..2 {
+            let start_sec = pingap_core::now_sec();
+            let budget = super::DryRun::new(
+                &toml::from_str::<PluginConf>("dry_run = true").unwrap(),
+            );
+            calls = AtomicUsize::new(0);
+            for _ in 0..15 {
+                let res = budget.refuse(
+                    "uri_block",
+                    &session,
+                    &mut ctx,
+                    HttpResponse::builder(http::StatusCode::FORBIDDEN)
+                        .body("denied")
+                        .finish(),
+                    |_| {
+                        calls.fetch_add(1, Ordering::Relaxed);
+                        "rule".to_string()
+                    },
+                );
+                assert_eq!(RequestPluginResult::Continue, res);
+            }
+            if pingap_core::now_sec() == start_sec || attempt == 1 {
+                break;
+            }
+        }
+        let seen = calls.load(Ordering::Relaxed);
+        assert!(
+            (10..=11).contains(&seen),
+            "expected matched closure skipped when throttled, called {seen} times"
+        );
+        drop(dry_run);
     }
 }

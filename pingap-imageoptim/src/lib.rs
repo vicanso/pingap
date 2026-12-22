@@ -187,6 +187,9 @@ struct ImageOptimizer {
     /// The original turned out too large to convert: what was held back
     /// has been released, and the rest goes through as it comes.
     passthrough: bool,
+    /// Processing failed open (size/pixel budget/codec error), so any active
+    /// HTTP cache write under the rewritten MIME should be aborted.
+    failed_open: bool,
     /// Released once optimization completes, falls back to passthrough, or
     /// the request is dropped.
     in_flight: Option<InFlightGuard>,
@@ -264,6 +267,7 @@ impl ModifyResponseBody for ImageOptimizer {
             // its size.
             if self.buffer.len() + data.len() > MAX_IMAGE_SIZE {
                 self.passthrough = true;
+                self.failed_open = true;
                 self.in_flight = None;
                 self.buffer.extend_from_slice(data);
                 *data = self.buffer.split().freeze();
@@ -295,10 +299,14 @@ impl ModifyResponseBody for ImageOptimizer {
                     format_type = self.format_type,
                     "optimize image fail, the original is sent"
                 );
+                self.failed_open = true;
                 original
             },
         });
         Ok(())
+    }
+    fn should_disable_cache(&self) -> bool {
+        self.failed_open
     }
     fn name(&self) -> &str {
         "image_optimization"
@@ -608,6 +616,7 @@ impl Plugin for ImageOptim {
                 format_type,
                 buffer: buffer_for_content_length(content_length),
                 passthrough: false,
+                failed_open: false,
                 in_flight: Some(guard),
                 global_pixels: self.global_pixels,
                 max_global_pixels: self.max_global_pixels,
@@ -654,6 +663,9 @@ impl Plugin for ImageOptim {
     ) -> pingora::Result<ResponseBodyPluginResult> {
         if let Some(modifier) = ctx.get_modify_body_handler(&self.handler_id) {
             modifier.handle(session, body, end_of_stream)?;
+            if modifier.should_disable_cache() && session.cache.enabled() {
+                session.cache.disable(NoCacheReason::Deferred);
+            }
             let result = if end_of_stream {
                 ResponseBodyPluginResult::FullyReplaced
             } else {
@@ -1166,6 +1178,7 @@ png_quality = 90
             format_type: format_type.to_string(),
             buffer: BytesMut::new(),
             passthrough: false,
+            failed_open: false,
             in_flight: None,
             global_pixels: Box::leak(Box::new(AtomicUsize::new(0))),
             max_global_pixels: MAX_GLOBAL_INFLIGHT_PIXELS,
@@ -1281,6 +1294,7 @@ png_quality = 90
                 format_type: "webp".to_string(),
                 buffer: BytesMut::new(),
                 passthrough: false,
+                failed_open: false,
                 in_flight: None,
                 global_pixels: Box::leak(Box::new(AtomicUsize::new(0))),
                 max_global_pixels: MAX_GLOBAL_INFLIGHT_PIXELS,
@@ -1757,6 +1771,7 @@ max_concurrent = 2
         let held_partial =
             PixelBudgetGuard::try_acquire(plugin_pixels, 40, 64).unwrap();
         let mut s_mid = new_session("image/webp").await;
+        s_mid.cache.enable(&*MEM_CACHE, None, None, None, None);
         let mut ctx_mid = Ctx::default();
         let mut resp_mid = ResponseHeader::build(200, None).unwrap();
         resp_mid.insert_header("content-type", "image/png").unwrap();
@@ -1785,6 +1800,33 @@ max_concurrent = 2
         );
         assert_eq!(Some(png.clone()), body_mid);
         assert_eq!(40, plugin_pixels.load(Ordering::Acquire));
+        assert_eq!(
+            CachePhase::Disabled(NoCacheReason::Deferred),
+            s_mid.cache.phase()
+        );
+
+        // Passthrough on > MAX_IMAGE_SIZE also disables active cache write.
+        let mut s_big = new_session("image/webp").await;
+        s_big.cache.enable(&*MEM_CACHE, None, None, None, None);
+        let mut ctx_big = Ctx::default();
+        let mut resp_big = ResponseHeader::build(200, None).unwrap();
+        resp_big.insert_header("content-type", "image/png").unwrap();
+        optim
+            .handle_upstream_response(&mut s_big, &mut ctx_big, &mut resp_big)
+            .unwrap();
+        let mut chunk_big = Some(Bytes::from(vec![0u8; MAX_IMAGE_SIZE + 1]));
+        optim
+            .handle_upstream_response_body(
+                &mut s_big,
+                &mut ctx_big,
+                &mut chunk_big,
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            CachePhase::Disabled(NoCacheReason::Deferred),
+            s_big.cache.phase()
+        );
 
         // 4. Releasing the global guard lets the next request encode lossy WebP (`webp_quality = 70`).
         drop(held_partial);

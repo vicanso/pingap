@@ -769,4 +769,54 @@ mod tests {
                 .unwrap();
         assert_eq!(false, std::ptr::eq(resized, compact));
     }
+
+    #[tokio::test]
+    async fn test_find_and_active_cache_backends() {
+        let _guard = MEMORY_BACKEND_TEST_LOCK.lock().await;
+        let mem = new_cache_backend("memory://?max_size=64kib").unwrap();
+
+        for target in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("memory://"),
+            Some("memory://?max_size=64kib"),
+        ] {
+            let found = find_cache_backend(target).unwrap();
+            assert_eq!(true, std::ptr::eq(mem, found), "{target:?}");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let file_dir = dir.path().join("cache-store");
+        std::fs::create_dir_all(&file_dir).unwrap();
+        let file_cfg = format!("{}?inactive=1h", file_dir.to_string_lossy());
+        let file_backend = new_cache_backend(&file_cfg).unwrap();
+
+        let dotdot = format!("{}/../cache-store", file_dir.to_string_lossy());
+        for q in [
+            file_dir.to_string_lossy().as_ref(),
+            dotdot.as_str(),
+            file_cfg.as_str(),
+        ] {
+            let found = find_cache_backend(Some(q)).unwrap();
+            assert_eq!(true, std::ptr::eq(file_backend, found), "{q}");
+        }
+        assert_eq!(
+            true,
+            find_cache_backend(Some(
+                dir.path().join("does-not-exist").to_string_lossy().as_ref()
+            ))
+            .is_none()
+        );
+
+        let dry_dir = dir.path().join("dry-cache");
+        std::fs::create_dir_all(&dry_dir).unwrap();
+        let dry_backend =
+            dry_run(|| new_cache_backend(&dry_dir.to_string_lossy())).unwrap();
+
+        let active = active_cache_backends();
+        assert_eq!(true, active.iter().any(|b| std::ptr::eq(*b, mem)));
+        assert_eq!(true, active.iter().any(|b| std::ptr::eq(*b, file_backend)));
+        assert_eq!(false, active.iter().any(|b| std::ptr::eq(*b, dry_backend)));
+    }
 }

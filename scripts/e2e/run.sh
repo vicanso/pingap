@@ -25,7 +25,7 @@
 # logs of the processes it ran.
 set -u
 
-CASES="samples proxy mcp compression retry_cache reload webhook abnormal_exit foreground proxy_protocol stream direction_d v017 daemon restart restart_guard upgrade systemd"
+CASES="samples proxy mcp compression retry_cache reload webhook abnormal_exit foreground proxy_protocol stream direction_d v017 v019 daemon restart restart_guard upgrade systemd"
 
 BIN_ARG=${1:-target/release/pingap}
 if [ ! -x "$BIN_ARG" ]; then
@@ -781,16 +781,22 @@ assert st == 200 and init["result"]["protocolVersion"] == "2025-03-26", init
 st, notif = post_mcp(ro_tok, {"jsonrpc": "2.0", "method": "notifications/initialized"})
 assert st == 202 and notif is None, (st, notif)
 
-# 2. tools/list RO=9, RW=15 (no restart)
+# 2. tools/list RO=10, RW=18 (no restart)
 _, ro_tools = post_mcp(ro_tok, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
 ro_names = [t["name"] for t in ro_tools["result"]["tools"]]
-assert len(ro_names) == 9, ro_names
+assert len(ro_names) == 10, ro_names
 assert "upsert_config" not in ro_names, ro_names
+assert "get_upstreams_status" in ro_names, ro_names
 
 _, rw_tools = post_mcp(rw_tok, {"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
 rw_names = [t["name"] for t in rw_tools["result"]["tools"]]
-assert len(rw_names) == 15, rw_names
+assert len(rw_names) == 18, rw_names
+assert "create_snapshot" in rw_names and "purge_cache" in rw_names, rw_names
 assert not any("restart" in n for n in rw_names), rw_names
+
+up_status_res = call_tool(ro_tok, "get_upstreams_status", {})
+up_status_data = json.loads(up_status_res["result"]["content"][0]["text"])
+assert isinstance(up_status_data.get("upstreams"), list), up_status_data
 
 # 3. RO get_config masks secrets; RW sees raw; schema template works
 ro_cfg = call_tool(ro_tok, "get_config", {"category": "plugin"})
@@ -809,14 +815,19 @@ _, schema = post_mcp(ro_tok, {
 assert "addrs" in schema["result"]["contents"][0]["text"], schema
 
 # 4. RO write rejected
-ro_write = call_tool(ro_tok, "upsert_config", {
-    "category": "upstream",
-    "name": "u_mcp",
-    "config": {"addrs": [f"127.0.0.1:{up_port}"]},
-})
-assert ro_write["error"]["code"] == -32003, ro_write
+for ro_tool, ro_args in [
+    ("upsert_config", {"category": "upstream", "name": "u_mcp", "config": {"addrs": [f"127.0.0.1:{up_port}"]}}),
+    ("create_snapshot", {"remark": "ro-blocked"}),
+    ("purge_cache", {"url": "https://mcp.example/a"}),
+]:
+    ro_write = call_tool(ro_tok, ro_tool, ro_args)
+    assert ro_write["error"]["code"] == -32003, (ro_tool, ro_write)
 
-# 5. RW dry_run + live upsert_config
+# 5. RW create_snapshot + dry_run + live upsert_config
+manual_snap = call_tool(rw_tok, "create_snapshot", {"remark": "mcp-e2e-snap"})
+manual_snap_data = json.loads(manual_snap["result"]["content"][0]["text"])
+assert manual_snap_data["source"] == "manual" and manual_snap_data["remark"] == "mcp-e2e-snap", manual_snap_data
+
 dry = call_tool(rw_tok, "upsert_config", {
     "category": "upstream",
     "name": "u_mcp",
@@ -3854,6 +3865,1204 @@ PY
   )"
   expect "v17 pingap process stayed alive across hot reloads" yes "$(alive "$v17_pid" && echo yes || echo no)"
   unset E2E_LLM_BAD E2E_LLM_GOOD
+}
+
+# ---------------------------------------------------------------------------
+# v019: post-0.18.0 feature coverage across file+etcd snapshot persistence,
+# /api/cache/purge (exact/slice/prefix/tag/ns & memory:// 400), /api/upstreams/status,
+# uri_block headers+form+chunked+max_body_bytes+dry_run, http/consul/k8s discovery,
+# upstream mTLS CA+client_cert disk hot-reload, upstream host + retry_non_idempotent
+# + fallback_on_status, AI Gateway (llm_router + scoped pools + weighted quota +
+# ensure_stream_usage + fallback_chars_per_token + Gemini + $llm_model + /api/traffic),
+# L4 TCP+UDP fallback_upstream, error_page file:// mtime reload, push metrics, and webp_quality.
+case_v019() {
+  if ! command -v python3 >/dev/null || ! command -v openssl >/dev/null; then
+    skip "python3 and openssl are required for case_v019"
+    return
+  fi
+
+  local http_proxy=$((PORT_BASE + 400)) admin=$((PORT_BASE + 401))
+  local up_a=$((PORT_BASE + 402)) up_b=$((PORT_BASE + 403)) tls_be=$((PORT_BASE + 404))
+  local tcp_dead=$((PORT_BASE + 405)) tcp_fb=$((PORT_BASE + 406)) tcp_proxy=$((PORT_BASE + 407))
+  local udp_dead=$((PORT_BASE + 408)) udp_fb=$((PORT_BASE + 409)) udp_proxy=$((PORT_BASE + 410))
+  local dead_up=$((PORT_BASE + 411))
+  local etcd_proxy=$((PORT_BASE + 412)) etcd_admin=$((PORT_BASE + 413))
+  local mem_proxy=$((PORT_BASE + 414)) mem_admin=$((PORT_BASE + 415))
+  local rw_tok="v19-rw-tok" ro_tok="v19-ro-tok" rw_sha ro_sha
+  local v19_pid mock_pid features etcd_pid mem_pid etcd_prefix
+
+  rw_sha=$(printf '%s' "$rw_tok" | python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')
+  ro_sha=$(printf '%s' "$ro_tok" | python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')
+
+  v19_url_status_eq() {
+    local want=$1
+    shift
+    [ "$(status "$@")" = "$want" ]
+  }
+  v19_url_body_eq() {
+    local want=$1
+    shift
+    [ "$(body "$@")" = "$want" ]
+  }
+  v19_url_body_match() {
+    local pat=$1
+    shift
+    body "$@" | grep -Eq "$pat"
+  }
+
+  mkdir -p "$DIR/ca1" "$DIR/ca2" "$DIR/tls" "$DIR/tls_server" "$DIR/fcache" "$DIR/state"
+
+  v19_gen_mtls_bundle() {
+    local ca_dir=$1 tag=$2
+    cat >"$ca_dir/ca.cnf" <<EOT
+[ca]
+default_ca = CA_default
+[CA_default]
+dir = $ca_dir
+database = $ca_dir/index.txt
+new_certs_dir = $ca_dir
+certificate = $ca_dir/ca.crt
+serial = $ca_dir/serial
+private_key = $ca_dir/ca.key
+default_days = 2
+default_md = sha256
+policy = policy_any
+x509_extensions = v3_usr
+copy_extensions = copy
+[policy_any]
+commonName = supplied
+[req]
+distinguished_name = dn
+[dn]
+[v3_ca]
+basicConstraints = critical, CA:TRUE
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid:always
+keyUsage = critical, keyCertSign, cRLSign
+[v3_usr]
+basicConstraints = CA:FALSE
+keyUsage = digitalSignature, keyEncipherment
+extendedKeyUsage = clientAuth
+[srv_cert]
+basicConstraints = CA:FALSE
+keyUsage = digitalSignature, keyEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = DNS:mtls-be.v19.test
+EOT
+    : >"$ca_dir/index.txt"
+    echo "1000" >"$ca_dir/serial"
+    openssl req -x509 -newkey rsa:2048 -nodes -days 2 \
+      -keyout "$ca_dir/ca.key" -out "$ca_dir/ca.crt" \
+      -subj "/CN=Pingap-V19-CA-$tag" -config "$ca_dir/ca.cnf" -extensions v3_ca 2>/dev/null
+    openssl req -newkey rsa:2048 -nodes -keyout "$ca_dir/server.key" \
+      -out "$ca_dir/server.csr" -subj "/CN=mtls-be.v19.test" 2>/dev/null
+    openssl ca -batch -config "$ca_dir/ca.cnf" -extensions srv_cert \
+      -in "$ca_dir/server.csr" -out "$ca_dir/server.crt" 2>/dev/null
+    openssl req -newkey rsa:2048 -nodes -keyout "$ca_dir/client.key" \
+      -out "$ca_dir/client.csr" -subj "/CN=client-$tag" 2>/dev/null
+    openssl ca -batch -config "$ca_dir/ca.cnf" \
+      -in "$ca_dir/client.csr" -out "$ca_dir/client.crt" 2>/dev/null
+  }
+
+  v19_gen_mtls_bundle "$DIR/ca1" "v1"
+  v19_gen_mtls_bundle "$DIR/ca2" "v2"
+  cp "$DIR/ca1/ca.crt" "$DIR/tls_server/ca.pem"
+  cp "$DIR/ca1/server.crt" "$DIR/tls_server/server.crt"
+  cp "$DIR/ca1/server.key" "$DIR/tls_server/server.key"
+  cp "$DIR/ca1/ca.crt" "$DIR/tls/ca.pem"
+  cp "$DIR/ca1/client.crt" "$DIR/tls/client.crt"
+  cp "$DIR/ca1/client.key" "$DIR/tls/client.key"
+
+  cat >"$DIR/v19_servers.py" <<'PY'
+import json, os, socket, ssl, struct, sys, threading, zlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+DIR = sys.argv[1]
+UP_A = int(sys.argv[2])
+UP_B = int(sys.argv[3])
+TLS_BE = int(sys.argv[4])
+TCP_FB = int(sys.argv[5])
+UDP_DEAD = int(sys.argv[6])
+UDP_FB = int(sys.argv[7])
+
+LOCK = threading.Lock()
+COUNTERS = {}
+
+def inc_counter(name):
+    with LOCK:
+        COUNTERS[name] = COUNTERS.get(name, 0) + 1
+        with open(os.path.join(DIR, "state", "counters.json"), "w") as f:
+            json.dump(COUNTERS, f)
+
+def append_line(name, line):
+    with LOCK:
+        with open(os.path.join(DIR, "state", name), "a") as f:
+            f.write(line + "\n")
+
+def make_gradient_png(w=160, h=120):
+    raw = bytearray()
+    for y in range(h):
+        raw.append(0)
+        for x in range(w):
+            r = (x * 255) // w
+            g = (y * 255) // h
+            b = ((x + y) * 255) // (w + h)
+            raw.extend((r & 0xFF, g & 0xFF, b & 0xFF))
+    def chunk(ctype, data):
+        c = ctype + data
+        return struct.pack(">I", len(data)) + c + struct.pack(">I", zlib.crc32(c) & 0xFFFFFFFF)
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(raw), 6)) + chunk(b"IEND", b"")
+
+PNG_BYTES = make_gradient_png()
+SLICE_DATA = (b"ABCDEFGHIJ" * 150)[:1500]
+
+class HandlerA(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *args):
+        pass
+    def _read_body(self):
+        if self.headers.get("Transfer-Encoding", "").lower() == "chunked":
+            out = bytearray()
+            while True:
+                line = self.rfile.readline()
+                if not line:
+                    break
+                size = int(line.strip().split(b";", 1)[0], 16)
+                if size == 0:
+                    while True:
+                        tail = self.rfile.readline()
+                        if not tail or tail in (b"\r\n", b"\n"):
+                            break
+                    break
+                out.extend(self.rfile.read(size))
+                self.rfile.read(2)
+            return bytes(out)
+        n = int(self.headers.get("Content-Length", "0") or "0")
+        return self.rfile.read(n) if n > 0 else b""
+    def _send(self, code, data, ctype="application/json", extra=None):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        if extra:
+            for k, v in extra:
+                self.send_header(k, v)
+        self.end_headers()
+        if data:
+            self.wfile.write(data)
+    def do_GET(self):
+        self._handle()
+    def do_POST(self):
+        self._handle()
+    def _handle(self):
+        body = self._read_body()
+        path_only = self.path.split("?", 1)[0]
+        if path_only == "/discovery/http":
+            self._send(200, json.dumps({"backends": [{"addr": f"127.0.0.1:{UP_B}", "weight": 1}]}).encode())
+            return
+        if path_only == "/v1/health/service/svc-v19":
+            self._send(200, json.dumps([{"Service": {"Address": "127.0.0.1", "Port": UP_B}, "Checks": [{"Status": "passing"}]}]).encode())
+            return
+        if path_only == "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices":
+            self._send(200, json.dumps({
+                "apiVersion": "discovery.k8s.io/v1",
+                "kind": "EndpointSliceList",
+                "items": [{
+                    "endpoints": [{"addresses": ["127.0.0.1"], "conditions": {"ready": True}}],
+                    "ports": [{"name": "http", "port": UP_B}],
+                }],
+            }).encode())
+            return
+        if path_only.startswith("/cache-item/a"):
+            inc_counter("cache_a")
+            self._send(200, f"a-{COUNTERS.get('cache_a', 0)}".encode(), "text/plain",
+                       [("Cache-Control", "public, max-age=60"), ("Cache-Tag", "t-alpha, shared")])
+            return
+        if path_only.startswith("/cache-item/b"):
+            inc_counter("cache_b")
+            self._send(200, f"b-{COUNTERS.get('cache_b', 0)}".encode(), "text/plain",
+                       [("Cache-Control", "public, max-age=60"), ("Cache-Tag", "t-beta, shared")])
+            return
+        if path_only.startswith("/cache-ns/"):
+            inc_counter("cache_ns")
+            self._send(200, f"ns-{COUNTERS.get('cache_ns', 0)}".encode(), "text/plain",
+                       [("Cache-Control", "public, max-age=60")])
+            return
+        if path_only.startswith("/mem/"):
+            inc_counter("cache_mem")
+            self._send(200, f"mem-{COUNTERS.get('cache_mem', 0)}".encode(), "text/plain",
+                       [("Cache-Control", "public, max-age=60")])
+            return
+        if path_only == "/slice-item/bin":
+            inc_counter("slice")
+            rng = self.headers.get("Range", "")
+            extra = [("ETag", '"v19-slice"'), ("Cache-Control", "public, max-age=60"), ("Accept-Ranges", "bytes")]
+            if rng.startswith("bytes="):
+                s_s, e_s = rng[6:].split("-", 1)
+                start = int(s_s) if s_s else 0
+                end = min(int(e_s) if e_s else len(SLICE_DATA) - 1, len(SLICE_DATA) - 1)
+                chunk = SLICE_DATA[start:end + 1]
+                extra.append(("Content-Range", f"bytes {start}-{end}/{len(SLICE_DATA)}"))
+                self._send(206, chunk, "application/octet-stream", extra)
+            else:
+                self._send(200, SLICE_DATA, "application/octet-stream", extra)
+            return
+        if path_only.endswith("/img.png"):
+            self._send(200, PNG_BYTES, "image/png", [("Cache-Control", "no-store")])
+            return
+        if path_only == "/err503":
+            self._send(503, b"upstream-503", "text/plain")
+            return
+        if path_only.startswith("/metrics/job/"):
+            append_line("push_paths.log", path_only)
+            self._send(200, b"", "text/plain")
+            return
+        if path_only.startswith("/v1/chat"):
+            key = self.headers.get("X-Up-Key", "")
+            ae = self.headers.get("Accept-Encoding")
+            doc = json.loads(body.decode()) if body else {}
+            append_line("ai_up_a.log", json.dumps({
+                "key": key,
+                "ae": ae,
+                "body": doc,
+            }))
+            if self.headers.get("X-Force-Status") == "503":
+                self._send(503, b'{"err":"force-503"}')
+                return
+            if key == "sk-pri-bad":
+                self._send(429, b'{"err":"rate-limit-key"}')
+                return
+            if self.headers.get("X-No-Usage") == "1":
+                sse = b"data: 12345678\n\ndata: [DONE]\n\n"
+            else:
+                sse = b'data: {"usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}}\n\ndata: [DONE]\n\n'
+            self._send(200, sse, "text/event-stream", [("Cache-Control", "no-cache")])
+            return
+        if path_only.startswith("/v1beta/models/"):
+            self._send(200, json.dumps({
+                "server": "up_a",
+                "path": self.path,
+                "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1, "totalTokenCount": 2},
+            }).encode())
+            return
+        if "fail503" in self.path:
+            self._send(503, b"primary-503", "text/plain")
+            return
+        self._send(200, json.dumps({
+            "server": "up_a",
+            "host": self.headers.get("Host", ""),
+            "method": self.command,
+            "path": self.path,
+            "body": body.decode("utf-8", "replace"),
+        }).encode())
+
+class HandlerB(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *args):
+        pass
+    def do_GET(self):
+        self._handle()
+    def do_POST(self):
+        self._handle()
+    def _handle(self):
+        n = int(self.headers.get("Content-Length", "0") or "0")
+        body = self.rfile.read(n) if n > 0 else b""
+        payload = json.dumps({
+            "server": "up_b",
+            "host": self.headers.get("Host", ""),
+            "auth": self.headers.get("Authorization", ""),
+            "path": self.path,
+            "method": self.command,
+            "body": body.decode("utf-8", "replace"),
+        }).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+def serve_tls():
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", TLS_BE))
+    srv.listen(32)
+    def handle_conn(raw_conn):
+        try:
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(
+                os.path.join(DIR, "tls_server", "server.crt"),
+                os.path.join(DIR, "tls_server", "server.key"),
+            )
+            ctx.load_verify_locations(os.path.join(DIR, "tls_server", "ca.pem"))
+            ctx.verify_mode = ssl.CERT_REQUIRED
+            with ctx.wrap_socket(raw_conn, server_side=True) as tls:
+                peer = tls.getpeercert() or {}
+                cn = ""
+                for rdn in peer.get("subject", ()):
+                    for k, v in rdn:
+                        if k == "commonName":
+                            cn = v
+                buf = b""
+                while b"\r\n\r\n" not in buf:
+                    ch = tls.recv(1024)
+                    if not ch:
+                        break
+                    buf += ch
+                resp_body = cn.encode()
+                tls.sendall(
+                    f"HTTP/1.1 200 OK\r\nContent-Length: {len(resp_body)}\r\nConnection: close\r\n\r\n".encode()
+                    + resp_body
+                )
+        except Exception:
+            try:
+                raw_conn.close()
+            except Exception:
+                pass
+    while True:
+        conn, _ = srv.accept()
+        threading.Thread(target=handle_conn, args=(conn,), daemon=True).start()
+
+def serve_tcp_fb():
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", TCP_FB))
+    srv.listen(32)
+    while True:
+        conn, _ = srv.accept()
+        def handle(c):
+            with c:
+                data = c.recv(4096)
+                if data:
+                    c.sendall(b"FB-TCP:" + data)
+        threading.Thread(target=handle, args=(conn,), daemon=True).start()
+
+def serve_udp():
+    dead = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    dead.bind(("127.0.0.1", UDP_DEAD))
+    fb = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    fb.bind(("127.0.0.1", UDP_FB))
+    def drain_dead():
+        while True:
+            dead.recvfrom(4096)
+    def echo_fb():
+        while True:
+            data, peer = fb.recvfrom(4096)
+            fb.sendto(b"FB-UDP:" + data, peer)
+    threading.Thread(target=drain_dead, daemon=True).start()
+    threading.Thread(target=echo_fb, daemon=True).start()
+
+for target in (
+    lambda: ThreadingHTTPServer(("127.0.0.1", UP_A), HandlerA).serve_forever(),
+    lambda: ThreadingHTTPServer(("127.0.0.1", UP_B), HandlerB).serve_forever(),
+    serve_tls,
+    serve_tcp_fb,
+    serve_udp,
+):
+    threading.Thread(target=target, daemon=True).start()
+
+import time
+while True:
+    time.sleep(3600)
+PY
+
+  run_bg "$DIR/mock.out" python3 "$DIR/v19_servers.py" "$DIR" "$up_a" "$up_b" "$tls_be" "$tcp_fb" "$udp_dead" "$udp_fb"
+  mock_pid=${PIDS[${#PIDS[@]} - 1]}
+  wait_port "$up_a" || fail "v19 mock up_a listens on $up_a"
+  wait_port "$up_b" || fail "v19 mock up_b listens on $up_b"
+  wait_port "$tls_be" || fail "v19 mock tls_be listens on $tls_be"
+  wait_port "$tcp_fb" || fail "v19 mock tcp_fb listens on $tcp_fb"
+
+  printf '<h1>V1-ERR-{{status}}</h1>' >"$DIR/err503.html"
+
+  basic_conf "$DIR/c"
+  cat >>"$DIR/c/basic.toml" <<'CONF'
+webhook_secret = "v19-webhook-secret"
+CONF
+
+  cat >"$DIR/c/upstreams.toml" <<EOT
+[upstreams.up_a]
+addrs = ["127.0.0.1:$up_a"]
+host = "override-primary.v19.internal"
+
+[upstreams.up_b]
+addrs = ["127.0.0.1:$up_b"]
+host = "override-backup.v19.internal"
+
+[upstreams.dead_up]
+addrs = ["127.0.0.1:$dead_up"]
+
+[upstreams.disc_http]
+discovery = "http"
+addrs = ["http://127.0.0.1:$up_a/discovery/http"]
+update_frequency = "1s"
+
+[upstreams.disc_consul]
+discovery = "consul"
+addrs = ["http://127.0.0.1:$up_a/v1/health/service/svc-v19?passing=true"]
+update_frequency = "1s"
+
+[upstreams.disc_k8s]
+discovery = "kubernetes"
+addrs = ["http://127.0.0.1:$up_a/apis/discovery.k8s.io/v1/namespaces/default/endpointslices?labelSelector=kubernetes.io%2Fservice-name%3Dsvc-v19"]
+update_frequency = "1s"
+
+[upstreams.mtls_up]
+addrs = ["127.0.0.1:$tls_be"]
+sni = "mtls-be.v19.test"
+ca = "$DIR/tls/ca.pem"
+client_cert = "$DIR/tls/client.crt"
+client_key = "$DIR/tls/client.key"
+
+[upstreams.tcp_dead_up]
+addrs = ["127.0.0.1:$tcp_dead"]
+
+[upstreams.tcp_fb_up]
+addrs = ["127.0.0.1:$tcp_fb"]
+
+[upstreams.udp_dead_up]
+addrs = ["127.0.0.1:$udp_dead"]
+health_check = "udp://udp_dead_up?send=PING&expect=PONG&read_timeout=40ms&check_frequency=100ms&failure=1"
+
+[upstreams.udp_fb_up]
+addrs = ["127.0.0.1:$udp_fb"]
+EOT
+
+  cat >"$DIR/c/plugins.toml" <<EOT
+[plugins.cache_plain]
+category = "cache"
+directory = "$DIR/fcache"
+max_age = "60s"
+
+[plugins.cache_ns]
+category = "cache"
+directory = "$DIR/fcache"
+namespace = "ns1"
+max_age = "60s"
+
+[plugins.cache_slice]
+category = "cache"
+directory = "$DIR/fcache"
+namespace = "nss"
+slice_size = "512B"
+max_age = "60s"
+
+[plugins.v19_block]
+category = "uri_block"
+presets = ["sqli_xss"]
+headers = ["x-user-note"]
+max_body_bytes = 256
+
+[plugins.v19_block_dry]
+category = "uri_block"
+presets = ["sqli_xss"]
+dry_run = true
+
+[plugins.ai_router]
+category = "llm_router"
+rules = ["smart-alias -> up_a = real-a-model"]
+fallback_models = ["up_b = real-b-model"]
+
+[plugins.pool_pri]
+category = "credential_pool"
+upstreams = ["up_a"]
+header = "X-Up-Key"
+prefix = ""
+credentials = ["sk-pri-bad", "sk-pri-good"]
+
+[plugins.pool_fb]
+category = "credential_pool"
+upstreams = ["up_b"]
+header = "Authorization"
+prefix = "Bearer "
+credentials = ["sk-fb-1"]
+
+[plugins.ai_quota]
+category = "token_quota"
+tag = "header"
+key = "x-tenant"
+max = 10
+headers = true
+prompt_weight = 1.0
+completion_weight = 2.0
+ensure_stream_usage = true
+fallback_chars_per_token = 4
+
+[plugins.gem_router]
+category = "llm_router"
+rules = ["gem-alias -> up_a = gemini-real"]
+
+[plugins.gem_pool]
+category = "credential_pool"
+upstreams = ["up_a"]
+target = "query"
+query_param = "key"
+credentials = ["gem-k1"]
+
+[plugins.llm_hdr]
+category = "response_headers"
+step = "response"
+set_headers = ["X-LLM-Model:\$llm_model"]
+
+[plugins.v19_err]
+category = "error_page"
+pages = ["503:file://$DIR/err503.html"]
+intercept = true
+EOT
+
+  cat >"$DIR/c/locations.toml" <<'EOT'
+[locations.cache_item]
+upstream = "up_a"
+path = "/cache-item/"
+plugins = ["cache_plain"]
+priority = 10
+
+[locations.cache_ns]
+upstream = "up_a"
+path = "/cache-ns/"
+plugins = ["cache_ns"]
+priority = 10
+
+[locations.cache_slice]
+upstream = "up_a"
+path = "/slice-item/"
+plugins = ["cache_slice"]
+priority = 10
+
+[locations.block]
+upstream = "up_a"
+path = "/block/"
+plugins = ["v19_block"]
+priority = 10
+
+[locations.block_dry]
+upstream = "up_a"
+path = "/block-dry/"
+plugins = ["v19_block_dry"]
+priority = 10
+
+[locations.disc_http]
+upstream = "disc_http"
+path = "/disc-http/"
+priority = 10
+
+[locations.disc_consul]
+upstream = "disc_consul"
+path = "/disc-consul/"
+priority = 10
+
+[locations.disc_k8s]
+upstream = "disc_k8s"
+path = "/disc-k8s/"
+priority = 10
+
+[locations.mtls_check]
+upstream = "mtls_up"
+path = "/mtls-check"
+priority = 10
+
+[locations.host_retry]
+upstream = "up_a"
+fallback_upstream = "up_b"
+path = "/host-retry/"
+max_retries = 0
+retry_status_codes = "503"
+retry_non_idempotent = true
+fallback_on_status = true
+priority = 10
+
+[locations.host_default]
+upstream = "up_a"
+fallback_upstream = "up_b"
+path = "/host-default/"
+retry_status_codes = "503"
+priority = 10
+
+[locations.dead_connect]
+upstream = "dead_up"
+fallback_upstream = "up_b"
+path = "/dead-connect/"
+priority = 10
+
+[locations.ai_chat]
+upstream = "up_a"
+fallback_upstream = "up_b"
+path = "/v1/chat"
+retry_status_codes = "503"
+retry_non_idempotent = true
+fallback_on_status = true
+plugins = ["ai_router", "pool_pri", "pool_fb", "ai_quota", "llm_hdr"]
+priority = 10
+
+[locations.gem_chat]
+upstream = "up_a"
+path = "/v1beta/models/"
+plugins = ["gem_router", "gem_pool", "llm_hdr"]
+priority = 10
+
+[locations.err_page]
+upstream = "up_a"
+path = "/err503"
+plugins = ["v19_err"]
+priority = 10
+
+[locations.fallback]
+upstream = "up_a"
+path = "/"
+priority = 1
+EOT
+
+  cat >"$DIR/c/streams.toml" <<EOT
+[streams.tcp_fb]
+addr = "127.0.0.1:$tcp_proxy"
+upstream = "tcp_dead_up"
+fallback_upstream = "tcp_fb_up"
+
+[streams.udp_fb]
+addr = "127.0.0.1:$udp_proxy"
+protocol = "udp"
+upstream = "udp_dead_up"
+fallback_upstream = "udp_fb_up"
+udp_responses = 1
+EOT
+
+  cat >"$DIR/c/servers.toml" <<EOT
+[servers.main]
+addr = "127.0.0.1:$http_proxy"
+access_log = "$DIR/access.log?rolling=never&flush_timeout=100ms {method} model={:llm_model} status={status}"
+locations = [
+  "cache_item", "cache_ns", "cache_slice",
+  "block", "block_dry",
+  "disc_http", "disc_consul", "disc_k8s",
+  "mtls_check",
+  "host_retry", "host_default", "dead_connect",
+  "ai_chat", "gem_chat", "err_page",
+  "fallback",
+]
+EOT
+
+  pingap "$DIR/pingap.log" -c "$DIR/c" --autoreload \
+    --admin "admin:adminpass@127.0.0.1:$admin/?token=rw:$rw_sha&readonly_token=ro:$ro_sha&enable_mcp=true"
+  wait_port "$http_proxy" || fail "v19 proxy listens on $http_proxy"
+  wait_port "$admin" || fail "v19 admin listens on $admin"
+  wait_port "$tcp_proxy" || fail "v19 tcp stream listens on $tcp_proxy"
+  v19_pid=${PIDS[${#PIDS[@]} - 1]}
+
+  features=$(body -H "Authorization: Bearer $rw_tok" "http://127.0.0.1:$admin/api/basic" |
+    python3 -c 'import json,sys; print(" ".join(json.load(sys.stdin).get("features", [])))')
+
+  # Optional tracing / imageoptim setup without triggering restart keys later:
+  # Check /api/basic features; if tracing enabled, turn on pull /metrics first.
+  if printf ' %s ' "$features" | grep -q ' tracing '; then
+    printf 'prometheus_metrics = "/metrics"\n' >>"$DIR/c/servers.toml"
+    wait_for 10 v19_url_status_eq 200 "http://127.0.0.1:$http_proxy/metrics"
+  fi
+
+  # 1. File config snapshot persists across restart + RO masks secret
+  expect "file snapshot created via POST /api/configs/snapshots" 200 \
+    "$(status -X POST -H "Authorization: Bearer $rw_tok" -H 'Content-Type: application/json' \
+      -d '{"remark":"file-persist-v19"}' "http://127.0.0.1:$admin/api/configs/snapshots")"
+  stop "$v19_pid"
+  pingap "$DIR/pingap_r2.log" -c "$DIR/c" --autoreload \
+    --admin "admin:adminpass@127.0.0.1:$admin/?token=rw:$rw_sha&readonly_token=ro:$ro_sha&enable_mcp=true"
+  wait_port "$http_proxy" || fail "v19 proxy restarts cleanly"
+  wait_port "$admin" || fail "v19 admin restarts cleanly"
+  wait_port "$tcp_proxy" || fail "v19 tcp stream restarts cleanly"
+  v19_pid=${PIDS[${#PIDS[@]} - 1]}
+  expect "file snapshot survives restart and RO masks webhook_secret" ok "$(
+    body -H "Authorization: Bearer $ro_tok" "http://127.0.0.1:$admin/api/configs/snapshots" |
+      python3 -c '
+import json, sys
+snaps = json.load(sys.stdin)["snapshots"]
+assert any(s.get("remark") == "file-persist-v19" for s in snaps), snaps
+raw = snaps[0]["toml"]
+assert "v19-webhook-secret" not in raw and "crc32:" in raw, raw
+print("ok")
+'
+  )"
+
+  # 1b. Etcd snapshot persistence across restart (with prefix cleanup)
+  etcd_prefix="/pingap-e2e-v19-$$-cfg"
+  v19_etcd_cleanup() {
+    python3 - "$etcd_prefix" <<'PY' >/dev/null 2>&1 || true
+import base64, json, sys, urllib.request
+p = sys.argv[1]
+base = p.rsplit("-cfg", 1)[0]
+payload = json.dumps({
+    "key": base64.b64encode(base.encode()).decode(),
+    "range_end": base64.b64encode((base + "~").encode()).decode(),
+}).encode()
+req = urllib.request.Request("http://127.0.0.1:2379/v3/kv/deleterange", data=payload, method="POST")
+urllib.request.urlopen(req, timeout=3).read()
+PY
+  }
+  if curl -sf http://127.0.0.1:2379/version >/dev/null 2>&1; then
+    v19_etcd_cleanup
+    basic_conf "$DIR/etcd_seed"
+    printf '[upstreams.eu]\naddrs = ["127.0.0.1:%s"]\n' "$up_a" >"$DIR/etcd_seed/upstreams.toml"
+    printf '[locations.el]\nupstream = "eu"\npath = "/"\n' >"$DIR/etcd_seed/locations.toml"
+    printf '[servers.es]\naddr = "127.0.0.1:%s"\nlocations = ["el"]\n' "$etcd_proxy" >"$DIR/etcd_seed/servers.toml"
+    if "$BIN" -c "$DIR/etcd_seed" --sync "etcd://127.0.0.1:2379${etcd_prefix}?timeout=5s" >/dev/null 2>&1; then
+      pingap "$DIR/etcd_1.log" -c "etcd://127.0.0.1:2379${etcd_prefix}?timeout=5s" \
+        --admin "admin:adminpass@127.0.0.1:$etcd_admin/?token=rw:$rw_sha&readonly_token=ro:$ro_sha"
+      wait_port "$etcd_admin" || fail "v19 etcd admin listens on $etcd_admin"
+      etcd_pid=${PIDS[${#PIDS[@]} - 1]}
+      expect "etcd snapshot created" 200 \
+        "$(status -X POST -H "Authorization: Bearer $rw_tok" -H 'Content-Type: application/json' \
+          -d '{"remark":"etcd-persist-v19"}' "http://127.0.0.1:$etcd_admin/api/configs/snapshots")"
+      stop "$etcd_pid"
+      pingap "$DIR/etcd_2.log" -c "etcd://127.0.0.1:2379${etcd_prefix}?timeout=5s" \
+        --admin "admin:adminpass@127.0.0.1:$etcd_admin/?token=rw:$rw_sha&readonly_token=ro:$ro_sha"
+      wait_port "$etcd_admin" || fail "v19 etcd admin restarts on $etcd_admin"
+      etcd_pid=${PIDS[${#PIDS[@]} - 1]}
+      expect "etcd snapshot survives restart" ok "$(
+        body -H "Authorization: Bearer $ro_tok" "http://127.0.0.1:$etcd_admin/api/configs/snapshots" |
+          python3 -c 'import json,sys; s=json.load(sys.stdin)["snapshots"]; assert any(x.get("remark")=="etcd-persist-v19" for x in s), s; print("ok")'
+      )"
+      stop "$etcd_pid"
+      v19_etcd_cleanup
+    else
+      v19_etcd_cleanup
+      fail "sync config to etcd failed"
+    fi
+  else
+    skip "etcd not running on 127.0.0.1:2379"
+  fi
+
+  # 2. /api/upstreams/status + MCP/REST /api/cache/purge (exact/slice/prefix/tag/ns & memory:// 400)
+  expect "REST and MCP get_upstreams_status list configured upstreams" ok "$(
+    python3 - "$admin" "$ro_tok" <<'PY'
+import json, sys, urllib.request
+port, ro_tok = sys.argv[1], sys.argv[2]
+req = urllib.request.Request(f"http://127.0.0.1:{port}/api/upstreams/status", headers={"Authorization": f"Bearer {ro_tok}"})
+data = json.loads(urllib.request.urlopen(req, timeout=5).read().decode())
+names = {u["name"]: u for u in data["upstreams"]}
+assert "up_a" in names and names["up_a"]["total"] >= 1, names
+assert "udp_dead_up" in names, names
+mcp_req = urllib.request.Request(
+    f"http://127.0.0.1:{port}/api/mcp",
+    data=json.dumps({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_upstreams_status","arguments":{}}}).encode(),
+    method="POST",
+    headers={"Content-Type":"application/json","Authorization":f"Bearer {ro_tok}"},
+)
+mcp_doc = json.loads(urllib.request.urlopen(mcp_req, timeout=5).read().decode())
+mcp_up = json.loads(mcp_doc["result"]["content"][0]["text"])
+assert any(u["name"] == "up_a" for u in mcp_up["upstreams"]), mcp_up
+print("ok")
+PY
+  )"
+
+  expect "file cache purge exact slice, tag, prefix /*, and namespace" ok "$(
+    python3 - "$http_proxy" "$admin" "$rw_tok" "$DIR/fcache" "$DIR/state/counters.json" <<'PY'
+import json, sys, urllib.request
+proxy, admin, rw_tok, fdir, cnt_path = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
+def hit(path, rng=None):
+    hdrs = {"Host": "v19.cache.test"}
+    if rng:
+        hdrs["Range"] = rng
+    r = urllib.request.Request(f"http://127.0.0.1:{proxy}{path}", headers=hdrs)
+    with urllib.request.urlopen(r, timeout=5) as resp:
+        return resp.status, resp.read()
+def counters():
+    with open(cnt_path) as f:
+        return json.load(f)
+def mcp_purge(args):
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{admin}/api/mcp",
+        data=json.dumps({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"purge_cache","arguments":args}}).encode(),
+        method="POST",
+        headers={"Content-Type":"application/json","Authorization":f"Bearer {rw_tok}"},
+    )
+    doc = json.loads(urllib.request.urlopen(req, timeout=5).read().decode())
+    return json.loads(doc["result"]["content"][0]["text"])
+def rest_purge(payload):
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{admin}/api/cache/purge",
+        data=json.dumps(payload).encode(),
+        method="POST",
+        headers={"Content-Type":"application/json","Authorization":f"Bearer {rw_tok}"},
+    )
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        return resp.status, json.loads(resp.read().decode())
+
+# Warm & verify hit on sliced item
+st1, b1 = hit("/slice-item/bin", "bytes=0-511")
+st2, b2 = hit("/slice-item/bin", "bytes=512-1023")
+assert st1 == 206 and len(b1) == 512 and st2 == 206 and len(b2) == 512
+before_slice = counters().get("slice", 0)
+hit("/slice-item/bin", "bytes=0-511")
+assert counters()["slice"] == before_slice, "expected slice cache hit"
+sp_st, sp_res = rest_purge({"directory": fdir, "namespace": "nss", "url": "http://v19.cache.test/slice-item/bin"})
+assert sp_st == 200 and sp_res["removed"] >= 1, sp_res
+hit("/slice-item/bin", "bytes=0-511")
+assert counters()["slice"] > before_slice, "expected origin refetch after exact slice purge"
+
+# Warm /cache-item/a, /cache-item/b, /cache-ns/i
+hit("/cache-item/a?v=1")
+hit("/cache-item/b")
+hit("/cache-ns/i")
+c0 = counters()
+hit("/cache-item/a?v=1"); hit("/cache-item/b"); hit("/cache-ns/i")
+assert counters() == c0, (c0, counters())
+
+# Tag purge via MCP removes a only
+tag_res = mcp_purge({"directory": fdir, "tag": "t-alpha"})
+assert tag_res["removed"] >= 1, tag_res
+hit("/cache-item/a?v=1")
+c1 = counters()
+assert c1["cache_a"] == c0["cache_a"] + 1 and c1["cache_b"] == c0["cache_b"], (c0, c1)
+
+# Prefix /* purge via REST removes b (while sparing cache-ns under ns1)
+pref_st, pref_res = rest_purge({"directory": fdir, "url": "http://v19.cache.test/cache-item/*"})
+assert pref_st == 200 and pref_res["removed"] >= 1, pref_res
+hit("/cache-item/b")
+c2 = counters()
+assert c2["cache_b"] == c1["cache_b"] + 1 and c2["cache_ns"] == c1["cache_ns"], (c1, c2)
+
+# Namespace purge via MCP removes cache-ns
+ns_res = mcp_purge({"directory": fdir, "namespace": "ns1"})
+assert ns_res["removed"] >= 1, ns_res
+hit("/cache-ns/i")
+c3 = counters()
+assert c3["cache_ns"] == c2["cache_ns"] + 1, (c2, c3)
+print("ok")
+PY
+  )"
+
+  # Memory cache exact purge 200 vs namespace 400 in isolated pingap instance
+  basic_conf "$DIR/mem_c"
+  printf '[upstreams.mu]\naddrs = ["127.0.0.1:%s"]\n' "$up_a" >"$DIR/mem_c/upstreams.toml"
+  cat >"$DIR/mem_c/plugins.toml" <<'CONF'
+[plugins.mcache]
+category = "cache"
+directory = "memory://8m"
+max_age = "60s"
+CONF
+  printf '[locations.ml]\nupstream = "mu"\npath = "/mem/"\nplugins = ["mcache"]\n' >"$DIR/mem_c/locations.toml"
+  printf '[servers.ms]\naddr = "127.0.0.1:%s"\nlocations = ["ml"]\n' "$mem_proxy" >"$DIR/mem_c/servers.toml"
+  pingap "$DIR/mem.log" -c "$DIR/mem_c" --admin "admin:adminpass@127.0.0.1:$mem_admin/?token=rw:$rw_sha"
+  wait_port "$mem_proxy" || fail "v19 memory cache proxy listens on $mem_proxy"
+  wait_port "$mem_admin" || fail "v19 memory cache admin listens on $mem_admin"
+  mem_pid=${PIDS[${#PIDS[@]} - 1]}
+  expect "memory:// exact URL purge returns 200 and namespace purge returns 400" ok "$(
+    python3 - "$mem_proxy" "$mem_admin" "$rw_tok" "$DIR/state/counters.json" <<'PY'
+import json, sys, urllib.error, urllib.request
+proxy, admin, rw_tok, cnt_path = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+def hit():
+    req = urllib.request.Request(f"http://127.0.0.1:{proxy}/mem/p1", headers={"Host": "v19.mem.test"})
+    with urllib.request.urlopen(req, timeout=5) as r:
+        return r.read()
+def cnt():
+    with open(cnt_path) as f:
+        return json.load(f).get("cache_mem", 0)
+hit()
+c0 = cnt()
+hit()
+assert cnt() == c0, "expected memory cache hit"
+p_ok = urllib.request.Request(
+    f"http://127.0.0.1:{admin}/api/cache/purge",
+    data=json.dumps({"directory": "memory://8m", "url": "http://v19.mem.test/mem/p1"}).encode(),
+    method="POST",
+    headers={"Content-Type":"application/json","Authorization":f"Bearer {rw_tok}"},
+)
+with urllib.request.urlopen(p_ok, timeout=5) as r:
+    assert r.status == 200 and json.loads(r.read())["removed"] >= 1
+hit()
+assert cnt() == c0 + 1, "expected refetch after memory:// purge"
+p_bad = urllib.request.Request(
+    f"http://127.0.0.1:{admin}/api/cache/purge",
+    data=json.dumps({"directory": "memory://8m", "namespace": "ns1"}).encode(),
+    method="POST",
+    headers={"Content-Type":"application/json","Authorization":f"Bearer {rw_tok}"},
+)
+try:
+    urllib.request.urlopen(p_bad, timeout=5)
+    raise AssertionError("expected 400")
+except urllib.error.HTTPError as e:
+    assert e.code == 400, e.code
+print("ok")
+PY
+  )"
+  stop "$mem_pid"
+
+  # 3. uri_block: clean JSON + form +, header block, chunked body block, max_body_bytes, dry_run
+  expect "uri_block clean, header, form +, chunked XSS, max_body_bytes cap, and dry_run" ok "$(
+    python3 - "$http_proxy" <<'PY'
+import http.client, json, sys
+port = int(sys.argv[1])
+def req(method, path, body=None, headers=None, chunked=False):
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    hdrs = dict(headers or {})
+    if not chunked:
+        c.request(method, path, body=body, headers=hdrs)
+    else:
+        hdrs["Transfer-Encoding"] = "chunked"
+        c.putrequest(method, path)
+        for k, v in hdrs.items():
+            c.putheader(k, v)
+        c.endheaders()
+        for part in body:
+            c.send(f"{len(part):x}\r\n".encode() + part + b"\r\n")
+        c.send(b"0\r\n\r\n")
+    resp = c.getresponse()
+    data = resp.read()
+    c.close()
+    return resp.status, data
+
+assert req("POST", "/block/items", body=json.dumps({"q": "1\x27+or+\x271\x27=\x271"}).encode(), headers={"Content-Type": "application/json"})[0] == 200
+assert req("POST", "/block/form", body=b"q=hello+world", headers={"Content-Type": "application/x-www-form-urlencoded"})[0] == 200
+assert req("POST", "/block/form-sqli", body=b"q=1\x27+or+\x271\x27=\x271", headers={"Content-Type": "application/x-www-form-urlencoded"})[0] == 403
+assert req("GET", "/block/ok", headers={"X-User-Note": "<script>alert(1)</script>"})[0] == 403
+assert req("POST", "/block/chunk", body=[b"msg=", b"<script>alert(", b"1)</script>"], headers={"Content-Type": "text/plain"}, chunked=True)[0] == 403
+# Exceeds max_body_bytes=256 cleanly (XSS payload past 256B cutoff)
+assert req("POST", "/block/big", body=[b"a" * 270, b"<script>alert(1)</script>"], headers={"Content-Type": "text/plain"}, chunked=True)[0] == 200
+# dry_run allows through without blocking
+assert req("GET", "/block-dry/?q=%3Cscript%3Ealert(1)%3C%2Fscript%3E")[0] == 200
+print("ok")
+PY
+  )"
+
+  # 4. Native HTTP, Consul, and Kubernetes EndpointSlice discovery
+  expect "http, consul, and kubernetes discovery route requests to up_b" ok "$(
+    python3 - "$http_proxy" <<'PY'
+import json, sys, urllib.request
+proxy = sys.argv[1]
+for path in ("/disc-http/x", "/disc-consul/x", "/disc-k8s/x"):
+    doc = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{proxy}{path}", timeout=5).read().decode())
+    assert doc["server"] == "up_b", (path, doc)
+print("ok")
+PY
+  )"
+
+  # 5. On-disk upstream mTLS hot-reload (ca + client_cert + client_key v1 -> v2)
+  expect "initial upstream mTLS handshake presents client-v1" "client-v1" \
+    "$(body "http://127.0.0.1:$http_proxy/mtls-check")"
+  cp "$DIR/ca2/ca.crt" "$DIR/tls_server/ca.pem.tmp" && mv -f "$DIR/tls_server/ca.pem.tmp" "$DIR/tls_server/ca.pem"
+  cp "$DIR/ca2/server.crt" "$DIR/tls_server/server.crt.tmp" && mv -f "$DIR/tls_server/server.crt.tmp" "$DIR/tls_server/server.crt"
+  cp "$DIR/ca2/server.key" "$DIR/tls_server/server.key.tmp" && mv -f "$DIR/tls_server/server.key.tmp" "$DIR/tls_server/server.key"
+  cp "$DIR/ca2/ca.crt" "$DIR/tls/ca.pem.tmp" && cp "$DIR/ca2/client.crt" "$DIR/tls/client.crt.tmp" && cp "$DIR/ca2/client.key" "$DIR/tls/client.key.tmp"
+  mv -f "$DIR/tls/ca.pem.tmp" "$DIR/tls/ca.pem"
+  mv -f "$DIR/tls/client.crt.tmp" "$DIR/tls/client.crt"
+  mv -f "$DIR/tls/client.key.tmp" "$DIR/tls/client.key"
+  wait_for 15 v19_url_body_eq "client-v2" "http://127.0.0.1:$http_proxy/mtls-check"
+  expect "on-disk upstream mTLS hot-reloads CA and client_cert to client-v2" "client-v2" \
+    "$(body "http://127.0.0.1:$http_proxy/mtls-check")"
+
+  # 6. Per-upstream host override, opt-in retry_non_idempotent, and fallback_on_status
+  expect "upstream host override, opt-in POST retry/fallback, and pre-connect fallback" ok "$(
+    python3 - "$http_proxy" <<'PY'
+import json, sys, urllib.error, urllib.request
+proxy = sys.argv[1]
+r_get = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{proxy}/host-default/ok", timeout=5).read().decode())
+assert r_get["host"] == "override-primary.v19.internal", r_get
+
+req_post = urllib.request.Request(f"http://127.0.0.1:{proxy}/host-retry/fail503", data=b"post-body", method="POST")
+r_fb = json.loads(urllib.request.urlopen(req_post, timeout=5).read().decode())
+assert r_fb["server"] == "up_b" and r_fb["host"] == "override-backup.v19.internal" and r_fb["body"] == "post-body", r_fb
+
+try:
+    urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{proxy}/host-default/fail503", data=b"x", method="POST"), timeout=5)
+    raise AssertionError("expected 503 when retry_non_idempotent is unset")
+except urllib.error.HTTPError as e:
+    assert e.code == 503, e.code
+
+r_dead = json.loads(urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{proxy}/dead-connect/x", data=b"d", method="POST"), timeout=5).read().decode())
+assert r_dead["server"] == "up_b", r_dead
+print("ok")
+PY
+  )"
+
+  # 7. AI Gateway end-to-end (llm_router + scoped pools + weighted token_quota + llm_model + Gemini + traffic)
+  expect 'AI Gateway routes, retries keys, fails over models, enforces weights/fallback estimation, and exposes $llm_model' ok "$(
+    python3 - "$http_proxy" "$admin" "$rw_tok" "$DIR/state/ai_up_a.log" <<'PY'
+import json, sys, urllib.error, urllib.request
+proxy, admin, rw_tok, ai_log = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+def post(path, payload, extra_hdrs=None):
+    hdrs = {"Content-Type": "application/json"}
+    if extra_hdrs:
+        hdrs.update(extra_hdrs)
+    req = urllib.request.Request(f"http://127.0.0.1:{proxy}{path}", data=json.dumps(payload).encode(), method="POST", headers=hdrs)
+    with urllib.request.urlopen(req, timeout=8) as r:
+        return r.status, {k.lower(): v for k, v in r.headers.items()}, r.read().decode()
+
+# 7a. sk-pri-bad -> 429 cooldown -> retries sk-pri-good -> 200 (2*1 + 3*2 = 8 weighted, rem=2)
+st, hdrs, body_txt = post("/v1/chat", {"model": "smart-alias", "stream": True, "messages": []},
+                          {"X-Tenant": "t-ai", "Accept-Encoding": "gzip"})
+assert st == 200 and '"prompt_tokens":2' in body_txt, (st, body_txt)
+assert hdrs.get("x-llm-model") == "smart-alias", hdrs
+assert hdrs.get("x-ratelimit-remaining") == "10", hdrs
+with open(ai_log) as f:
+    entries = [json.loads(line) for line in f if line.strip()]
+assert len(entries) >= 2 and entries[-1]["key"] == "sk-pri-good", entries
+assert entries[-1]["ae"] is None and entries[-1]["body"]["stream_options"]["include_usage"] is True, entries[-1]
+assert entries[-1]["body"]["model"] == "real-a-model", entries[-1]
+
+# 7b. Primary 503 fails over to up_b with pool_fb (Bearer sk-fb-1) and fallback_models (real-b-model)
+st_fb, hdrs_fb, body_fb = post("/v1/chat", {"model": "smart-alias", "stream": False, "messages": []},
+                               {"X-Tenant": "t-fb", "X-Force-Status": "503"})
+doc_fb = json.loads(body_fb)
+assert st_fb == 200 and doc_fb["server"] == "up_b" and doc_fb["auth"] == "Bearer sk-fb-1", doc_fb
+assert json.loads(doc_fb["body"])["model"] == "real-b-model", doc_fb
+assert hdrs_fb.get("x-llm-model") == "smart-alias", hdrs_fb
+
+# 7c. Stream without usage estimates 8 chars / 4 = 2 * completion_weight(2.0) = 4 -> trips 429 on next req
+st_no, hdrs_no, _ = post("/v1/chat", {"model": "smart-alias", "stream": True, "messages": []},
+                   {"X-Tenant": "t-ai", "X-No-Usage": "1"})
+assert st_no == 200 and hdrs_no.get("x-ratelimit-remaining") == "2", hdrs_no
+try:
+    post("/v1/chat", {"model": "smart-alias", "stream": True, "messages": []}, {"X-Tenant": "t-ai"})
+    raise AssertionError("expected 429 over weighted token_quota")
+except urllib.error.HTTPError as e:
+    assert e.code == 429, e.code
+
+# 7d. Gemini target=query rewrites model path segment while keeping ?alt=sse and appending &key=gem-k1
+st_g, hdrs_g, body_g = post("/v1beta/models/gem-alias:streamGenerateContent?alt=sse", {"contents": []}, {})
+doc_g = json.loads(body_g)
+assert st_g == 200 and doc_g["path"] == "/v1beta/models/gemini-real:streamGenerateContent?alt=sse&key=gem-k1", doc_g
+assert hdrs_g.get("x-llm-model") == "gem-alias", hdrs_g
+
+# 7e. /api/traffic exposes non-zero LLM token totals
+traf = json.loads(urllib.request.urlopen(
+    urllib.request.Request(f"http://127.0.0.1:{admin}/api/traffic", headers={"Authorization": f"Bearer {rw_tok}"}),
+    timeout=5,
+).read().decode())
+assert sum(traf["llm_prompt_tokens"]) >= 2 and sum(traf["llm_completion_tokens"]) >= 3, traf
+print("ok")
+PY
+  )"
+  wait_for 5 grep -q 'model=gem-alias' "$DIR/access.log"
+  expect_match "access log formats {:llm_model}" 'model=smart-alias' "$(cat "$DIR/access.log")"
+  expect_match "access log records Gemini {:llm_model}" 'model=gem-alias' "$(cat "$DIR/access.log")"
+
+  # 8. L4 TCP & UDP fallback_upstream
+  expect "TCP stream fails over to fallback_upstream" "FB-TCP:HELLO-L4-TCP" "$(
+    python3 - "$tcp_proxy" <<'PY'
+import socket, sys
+with socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=5) as s:
+    s.sendall(b"HELLO-L4-TCP")
+    s.shutdown(socket.SHUT_WR)
+    print(s.recv(1024).decode(), end="")
+PY
+  )"
+  expect "UDP stream fails over to fallback_upstream" "FB-UDP:HELLO-L4-UDP" "$(
+    python3 - "$udp_proxy" <<'PY'
+import socket, sys
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+    s.settimeout(5)
+    s.sendto(b"HELLO-L4-UDP", ("127.0.0.1", int(sys.argv[1])))
+    data, _ = s.recvfrom(1024)
+    print(data.decode(), end="")
+PY
+  )"
+
+  # 9. error_page lazy file:// mtime reload
+  expect_match "error_page file:// serves v1 template" 'V1-ERR-503' \
+    "$(body "http://127.0.0.1:$http_proxy/err503")"
+  printf '<h1>V2-ERR-{{status}}</h1>' >"$DIR/err503.html"
+  python3 - "$DIR/err503.html" <<'PY'
+import os, sys, time
+p = sys.argv[1]
+t = time.time() + 5
+os.utime(p, (t, t))
+PY
+  wait_for 8 v19_url_body_match 'V2-ERR-503' "http://127.0.0.1:$http_proxy/err503"
+  expect_match "error_page lazy mtime reload serves v2 template without config reload" 'V2-ERR-503' \
+    "$(body "http://127.0.0.1:$http_proxy/err503")"
+
+  # 9b. Prometheus scrape + push metrics hot-reload (when built with tracing)
+  if printf ' %s ' "$features" | grep -q ' tracing '; then
+    local prom_text
+    prom_text=$(body "http://127.0.0.1:$http_proxy/metrics")
+    expect_match "prometheus exports pingap_llm_tokens_total" 'pingap_llm_tokens_total\{' "$prom_text"
+    expect_match "prometheus exports pingap_credential_pool_keys" 'pingap_credential_pool_keys\{' "$prom_text"
+
+    v19_set_prom() {
+      python3 - "$DIR/c/servers.toml" "$1" <<'PY'
+import sys
+path, val = sys.argv[1], sys.argv[2]
+lines = [l for l in open(path) if not l.strip().startswith("prometheus_metrics")]
+out = []
+for l in lines:
+    out.append(l)
+    if l.strip() == "[servers.main]" and val:
+        out.append(f'prometheus_metrics = "{val}"\n')
+with open(path, "w") as f:
+    f.writelines(out)
+PY
+    }
+    v19_set_prom "http://127.0.0.1:$up_a/metrics/job/v19_a?interval=1s"
+    wait_for 12 grep -q '/metrics/job/v19_a' "$DIR/state/push_paths.log"
+    expect_match "push prometheus_metrics pushes to v19_a" '/metrics/job/v19_a' "$(cat "$DIR/state/push_paths.log")"
+    v19_set_prom "http://127.0.0.1:$up_a/metrics/job/v19_b?interval=1s"
+    wait_for 12 grep -q '/metrics/job/v19_b' "$DIR/state/push_paths.log"
+    expect_match "hot-reloaded push prometheus_metrics retargets to v19_b" '/metrics/job/v19_b' "$(cat "$DIR/state/push_paths.log")"
+    v19_set_prom ""
+  else
+    skip "prometheus metrics checks need tracing feature"
+  fi
+
+  # 9c. image_optim webp_quality 75 vs 100 (when built with imageoptim)
+  if printf ' %s ' "$features" | grep -Eq ' (full|imageoptim) '; then
+    cat >>"$DIR/c/plugins.toml" <<'CONF'
+
+[plugins.img_q75]
+category = "image_optim"
+output_types = "webp"
+webp_quality = 75
+
+[plugins.img_q100]
+category = "image_optim"
+output_types = "webp"
+webp_quality = 100
+CONF
+    cat >"$DIR/c/locations_next.toml" <<'CONF'
+[locations.img_75]
+upstream = "up_a"
+path = "/img-q75/"
+plugins = ["img_q75"]
+priority = 10
+
+[locations.img_100]
+upstream = "up_a"
+path = "/img-q100/"
+plugins = ["img_q100"]
+priority = 10
+CONF
+    cat "$DIR/c/locations_next.toml" >>"$DIR/c/locations.toml"
+    rm -f "$DIR/c/locations_next.toml"
+    python3 - "$DIR/c/servers.toml" <<'PY'
+import sys
+p = sys.argv[1]
+txt = open(p).read().replace('"fallback",', '"img_75", "img_100", "fallback",')
+with open(p, "w") as f:
+    f.write(txt)
+PY
+    v19_is_webp() {
+      curl -sS -o /dev/null -D - -H 'Accept: image/webp' "$1" 2>/dev/null | grep -qi 'content-type: image/webp'
+    }
+    wait_for 12 v19_is_webp "http://127.0.0.1:$http_proxy/img-q75/img.png"
+    wait_for 12 v19_is_webp "http://127.0.0.1:$http_proxy/img-q100/img.png"
+    expect "image_optim webp_quality=75 compresses smaller than 100" ok "$(
+      python3 - "$http_proxy" <<'PY'
+import sys, urllib.request
+proxy = sys.argv[1]
+def fetch(path):
+    req = urllib.request.Request(f"http://127.0.0.1:{proxy}{path}", headers={"Accept": "image/webp"})
+    with urllib.request.urlopen(req, timeout=8) as r:
+        return r.headers.get("Content-Type", ""), r.read()
+ct75, b75 = fetch("/img-q75/img.png")
+ct100, b100 = fetch("/img-q100/img.png")
+assert "image/webp" in ct75 and b75[:4] == b"RIFF" and b75[8:12] == b"WEBP", (ct75, b75[:16])
+assert "image/webp" in ct100 and b100[:4] == b"RIFF" and b100[8:12] == b"WEBP", (ct100, b100[:16])
+assert len(b75) < len(b100), (len(b75), len(b100))
+print("ok")
+PY
+    )"
+  else
+    skip "image_optim webp_quality check needs imageoptim feature"
+  fi
+
+  expect "v19 pingap process stayed alive across hot reloads" yes "$(alive "$v19_pid" && echo yes || echo no)"
+  stop "$mock_pid"
 }
 
 # ---------------------------------------------------------------------------

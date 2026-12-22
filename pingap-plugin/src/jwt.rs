@@ -2867,6 +2867,23 @@ auth_path = "/login"
             .unwrap_err();
         assert_eq!(pingora::ErrorType::HTTPStatus(502), err.etype().clone());
         assert_eq!(true, err.to_string().contains("256 KiB"));
+
+        // Sign buffer is cleared on overflow so dropped buffered bytes do not linger.
+        let mut direct_sign = Sign {
+            secret: "123123".to_string(),
+            algorithm: "HS256".to_string(),
+            require_exp: false,
+            buffer: BytesMut::new(),
+        };
+        let mut chunk = Some(Bytes::from(vec![b'x'; MAX_SIGN_BODY_SIZE]));
+        direct_sign.handle(&session, &mut chunk, false).unwrap();
+        assert_eq!(MAX_SIGN_BODY_SIZE, direct_sign.buffer.len());
+        let mut extra = Some(Bytes::from_static(b"!"));
+        assert_eq!(
+            true,
+            direct_sign.handle(&session, &mut extra, true).is_err()
+        );
+        assert_eq!(0, direct_sign.buffer.len());
     }
 
     /// An upstream error at `auth_path` must not be signed into a token: an

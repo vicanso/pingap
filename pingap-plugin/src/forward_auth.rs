@@ -646,6 +646,45 @@ mod tests {
         };
         assert_eq!(403, resp.status.as_u16());
         assert_eq!(super::MAX_AUTH_ERROR_BODY_SIZE, resp.body.len());
+
+        // Multi-chunk chunked 403 crossing 256 KiB mid-chunk caps cleanly at exact limit.
+        let chunk_half = super::MAX_AUTH_ERROR_BODY_SIZE / 2 + 512;
+        let c_hex = format!("{chunk_half:x}");
+        let c_body_a = "A".repeat(chunk_half);
+        let c_body_b = "B".repeat(chunk_half);
+        let chunked_resp = Box::leak(
+            format!(
+                "HTTP/1.1 403 Forbidden\r\nTransfer-Encoding: chunked\r\n\r\n{c_hex}\r\n{c_body_a}\r\n{c_hex}\r\n{c_body_b}\r\n0\r\n\r\n"
+            )
+            .into_boxed_str(),
+        );
+        let (addr_c, _) = spawn_auth_server(chunked_resp).await;
+        let plugin_c = ForwardAuth::try_from(
+            &toml::from_str::<PluginConf>(&format!(
+                "category = \"forward_auth\"\nauth_url = \"http://{addr_c}/verify\"\n"
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let mock_c = Builder::new()
+            .read(b"GET /dashboard HTTP/1.1\r\nHost: example.com\r\n\r\n")
+            .build();
+        let mut sess_c = Session::new_h1(Box::new(mock_c));
+        sess_c.read_request().await.unwrap();
+        let RequestPluginResult::Respond(resp_c) = plugin_c
+            .handle_request(
+                PluginStep::Request,
+                &mut sess_c,
+                &mut Ctx::default(),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("chunked 403 rejection must be relayed");
+        };
+        assert_eq!(403, resp_c.status.as_u16());
+        assert_eq!(super::MAX_AUTH_ERROR_BODY_SIZE, resp_c.body.len());
+        assert_eq!(true, resp_c.body.starts_with(c_body_a.as_bytes()));
     }
 
     #[test]

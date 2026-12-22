@@ -1368,4 +1368,39 @@ mod tests {
         assert_eq!(0, plugin.buffered_bytes.load(Ordering::Relaxed));
         assert_eq!(4, plugin.inflight.available_permits());
     }
+
+    #[tokio::test]
+    async fn test_mirror_compare_abandoned_body_records_zero_diff() {
+        let (addr, _received) = target().await;
+        let plugin = new_plugin(&format!(
+            "target = \"http://{addr}\"\ncompare = true\nmethods = [\"POST\"]\nmax_body_size = \"8b\""
+        ))
+        .unwrap();
+        let mut session = new_session(
+            "POST /cmp HTTP/1.1\r\nHost: app.test\r\nTransfer-Encoding: chunked\r\n\r\n",
+        )
+        .await;
+        let mut ctx = Ctx::default();
+        plugin
+            .handle_request(PluginStep::Request, &mut session, &mut ctx)
+            .await
+            .unwrap();
+        let h = &mut ctx
+            .features
+            .as_mut()
+            .unwrap()
+            .request_body_handlers
+            .as_mut()
+            .unwrap()[0];
+        h.handle(Some(&Bytes::from_static(b"0123456789")), false)
+            .unwrap();
+        h.handle(None, true).unwrap();
+
+        let mut resp = ResponseHeader::build(200, None).unwrap();
+        plugin
+            .handle_upstream_response(&mut session, &mut ctx, &mut resp)
+            .unwrap();
+        drop(ctx);
+        assert_eq!(0, plugin.differed.load(Ordering::Relaxed));
+    }
 }

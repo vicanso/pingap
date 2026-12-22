@@ -1,0 +1,12 @@
+export const HOME = "/";
+export const BASIC = "/basic";
+export const SERVERS = "/servers";
+export const STREAMS = "/streams";
+export const LOCATIONS = "/locations";
+export const UPSTREAMS = "/upstreams";
+export const PLUGINS = "/plugins";
+export const CERTIFICATES = "/certificates";
+export const STORAGES = "/storages";
+export const CONFIG = "/config";
+export const DIAGNOSTICS = "/diagnostics";
+export const LOGIN = "/login";

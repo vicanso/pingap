@@ -480,5 +480,21 @@ mod tests {
             lossy_30.len(),
             lossy_80.len()
         );
+
+        // WEBP_MAX_DIMENSION (16383): 16384x1 succeeds lossless (VP8L) and fails lossy with TooLarge.
+        let edge_rgba =
+            RgbaImage::from_raw(16_384, 1, vec![0u8; 16_384 * 4]).unwrap();
+        let edge_info: ImageInfo = edge_rgba.into();
+        assert_eq!(true, optimize_webp(&edge_info, 100).is_ok());
+        assert_eq!(
+            true,
+            matches!(
+                optimize_webp(&edge_info, 80),
+                Err(ImageError::TooLarge {
+                    width: 16_384,
+                    height: 1
+                })
+            )
+        );
     }
 }

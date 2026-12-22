@@ -29,6 +29,7 @@ use pingora::proxy::Session;
 use rand::{RngExt, rng};
 use smallvec::SmallVec;
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -38,6 +39,20 @@ type Result<T, E = Error> = std::result::Result<T, E>;
 
 const DEFAULT_COOLDOWN: Duration = Duration::from_secs(30);
 const DEFAULT_COOLDOWN_STATUSES: [u16; 3] = [429, 401, 403];
+const KNOWN_KEYS: [&str; 12] = [
+    "category",
+    "step",
+    "remark",
+    "credentials",
+    "upstreams",
+    "mode",
+    "target",
+    "header",
+    "prefix",
+    "query_param",
+    "cooldown",
+    "cooldown_status_codes",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RotationMode {
@@ -358,6 +373,14 @@ pub(crate) fn unread_keys(value: &PluginConf) -> Vec<String> {
         },
         _ => {},
     }
+    let known: HashSet<&str> = KNOWN_KEYS.into_iter().collect();
+    let mut unknown: Vec<String> = value
+        .keys()
+        .filter(|k| !known.contains(k.as_str()))
+        .map(|k| format!("unknown key \"{k}\""))
+        .collect();
+    unknown.sort();
+    found.extend(unknown);
     found
 }
 
@@ -1690,5 +1713,125 @@ credentials = ["sk-ex-1", "sk-ex-2"]"#,
                 .into_iter()
                 .find(|(id, _)| id == &pool_name)
         );
+    }
+
+    #[tokio::test]
+    async fn test_cooldown_re_alert_dry_run_and_validation_edges() {
+        // 1. Validation edge cases & trailing-space secret parsing.
+        for bad in [
+            "category = \"credential_pool\"\nmode = \"least\"\ncredentials = [\"sk-1\"]",
+            "category = \"credential_pool\"\ntarget = \"body\"\ncredentials = [\"sk-1\"]",
+            "category = \"credential_pool\"\nheader = \"bad header\"\ncredentials = [\"sk-1\"]",
+            "category = \"credential_pool\"\ntarget = \"query\"\nquery_param = \"a&b\"\ncredentials = [\"sk-1\"]",
+            "category = \"credential_pool\"\ntarget = \"query\"\nquery_param = \"k=1\"\ncredentials = [\"sk-1\"]",
+            "category = \"credential_pool\"\ncooldown = \"not-dur\"\ncredentials = [\"sk-1\"]",
+        ] {
+            assert_eq!(
+                true,
+                CredentialPool::new(&parse_conf(bad)).is_err(),
+                "{bad}"
+            );
+        }
+
+        let spaced_pool = CredentialPool::new(&parse_conf(
+            r#"category = "credential_pool"
+credentials = ["Bearer my secret 5"]
+cooldown = ""
+cooldown_status_codes = ["429, 401 503"]"#,
+        ))
+        .unwrap();
+        assert_eq!(5, spaced_pool.pool.entries[0].weight);
+        assert_eq!(
+            Some(HeaderValue::from_static("Bearer Bearer my secret")),
+            spaced_pool.pool.entries[0].header_value
+        );
+        assert_eq!(vec![429, 401, 503], spaced_pool.pool.cooldown_statuses);
+
+        // unread_keys flags singular `upstream` typo via KNOWN_KEYS.
+        assert_eq!(
+            vec!["unknown key \"upstream\"".to_string()],
+            unread_keys(&parse_conf(
+                r#"category = "credential_pool"
+upstream = "openai_primary"
+credentials = ["sk-1"]"#
+            ))
+        );
+
+        // 2. dry_run suppresses global metric registration.
+        let dry_pool_name =
+            format!("dry_pool_no_metric_{}", std::process::id());
+        let dry_plugin = pingap_cache::dry_run(|| {
+            crate::get_plugin_factory().create_named(
+                &dry_pool_name,
+                &parse_conf(
+                    r#"category = "credential_pool"
+credentials = ["sk-dry"]"#,
+                ),
+            )
+        })
+        .unwrap();
+        assert_eq!(
+            None,
+            pingap_core::credential_pool_health_snapshots()
+                .into_iter()
+                .find(|(id, _)| id == &dry_pool_name)
+        );
+        drop(dry_plugin);
+
+        // 3. Exhaustion alert fires again once `cooldown_ms` elapses.
+        let re_alert_name = format!("re_alert_pool_{}", std::process::id());
+        let plugin = crate::get_plugin_factory()
+            .create_named(
+                &re_alert_name,
+                &parse_conf(
+                    r#"category = "credential_pool"
+cooldown = "40ms"
+credentials = ["sk-ra-1"]"#,
+                ),
+            )
+            .unwrap();
+        let count_alerts = || {
+            pingap_core::recent_events(
+                Some(pingap_core::RecentEventKind::Status5xx),
+                pingap_core::MAX_RECENT_EVENTS,
+            )
+            .into_iter()
+            .filter(|ev| {
+                ev.category.as_deref() == Some("credential_pool")
+                    && ev.message.contains(&re_alert_name)
+            })
+            .count()
+        };
+        let base_alerts = count_alerts();
+
+        let fire_once = |sess_bytes: &'static [u8]| async {
+            let mut s = Session::new_h1(Box::new(
+                Builder::new().read(sess_bytes).build(),
+            ));
+            s.read_request().await.unwrap();
+            let mut c = Ctx::default();
+            plugin
+                .handle_request(PluginStep::Request, &mut s, &mut c)
+                .await
+                .unwrap();
+            let hook = &mut c
+                .features
+                .as_mut()
+                .unwrap()
+                .upstream_attempt_hooks
+                .as_mut()
+                .unwrap()[0];
+            let mut r =
+                RequestHeader::build("POST", b"/v1/chat", None).unwrap();
+            hook.prepare_upstream_request("openai", &mut r).unwrap();
+            hook.on_upstream_status("openai", StatusCode::TOO_MANY_REQUESTS);
+        };
+
+        fire_once(b"POST /v1/chat HTTP/1.1\r\nHost: a\r\n\r\n").await;
+        assert_eq!(base_alerts + 1, count_alerts());
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        fire_once(b"POST /v1/chat HTTP/1.1\r\nHost: a\r\n\r\n").await;
+        assert_eq!(base_alerts + 2, count_alerts());
     }
 }

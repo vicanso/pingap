@@ -25,5 +25,5 @@
     }
   },
   "include": ["src"],
-  "exclude": ["src/components/ui"]
+  "exclude": ["src/components/ui", "src/**/*.test.ts"]
 }

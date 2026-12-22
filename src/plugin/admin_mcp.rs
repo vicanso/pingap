@@ -2480,6 +2480,8 @@ enable_mcp = true
                 }),
             ),
             ("restore_snapshot", json!({ "snapshot_id": "missing" })),
+            ("create_snapshot", json!({ "remark": "ro-blocked" })),
+            ("purge_cache", json!({ "url": "https://mcp.example/a" })),
         ] {
             let resp = tool_call(&admin, ro, tool, args).await;
             assert_eq!(
@@ -3225,5 +3227,55 @@ enable_mcp = true
             .await,
         );
         assert!(purge_res["removed"].as_u64().unwrap() >= 1);
+    }
+
+    #[tokio::test]
+    async fn test_mcp_ro_upstreams_status_and_snapshot_purge_invalid_args() {
+        let rw = "Bearer mcp-rw-err-tok";
+        let ro = "Bearer mcp-ro-err-tok";
+        let extra = format!(
+            "enable_mcp = true\ntokens = [\"{}\"]\nreadonly_tokens = [\"{}\"]",
+            token_entry("rw", "mcp-rw-err-tok"),
+            token_entry("ro", "mcp-ro-err-tok"),
+        );
+        let (_dir, _file, admin, _mgr) = setup_admin("", &extra);
+
+        // RO token can inspect upstreams status via MCP.
+        let status_res = parse_tool_json(
+            &tool_call(&admin, ro, "get_upstreams_status", json!({})).await,
+        );
+        assert_eq!(true, status_res["upstreams"].is_array());
+
+        // `create_snapshot` on an empty stored config returns an error payload.
+        let empty_snap = tool_call(
+            &admin,
+            rw,
+            "create_snapshot",
+            json!({ "remark": "empty" }),
+        )
+        .await;
+        assert_eq!(
+            true,
+            empty_snap["result"]["isError"].as_bool() == Some(true)
+                || empty_snap["error"].is_object(),
+            "{empty_snap}"
+        );
+
+        // `purge_cache` rejects empty selectors, mutually exclusive fields,
+        // malformed URLs, and namespace-only purge on memory:// backends.
+        for bad_args in [
+            json!({}),
+            json!({ "key": "abc", "url": "https://mcp.example/x" }),
+            json!({ "url": "not-a-valid-url" }),
+            json!({ "directory": "memory://8m", "namespace": "ns_bad" }),
+        ] {
+            let res = tool_call(&admin, rw, "purge_cache", bad_args).await;
+            assert_eq!(
+                true,
+                res["result"]["isError"].as_bool() == Some(true)
+                    || res["error"].is_object(),
+                "expected error for purge_cache args: {res}"
+            );
+        }
     }
 }

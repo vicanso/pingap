@@ -20,18 +20,35 @@ const Storages = lazy(() => import("@/pages/Storages"));
 const Login = lazy(() => import("@/pages/Login"));
 const NotFound = lazy(() => import("@/pages/NotFound"));
 
-export const HOME = "/";
-export const BASIC = "/basic";
-export const SERVERS = "/servers";
-export const STREAMS = "/streams";
-export const LOCATIONS = "/locations";
-export const UPSTREAMS = "/upstreams";
-export const PLUGINS = "/plugins";
-export const CERTIFICATES = "/certificates";
-export const STORAGES = "/storages";
-export const CONFIG = "/config";
-export const DIAGNOSTICS = "/diagnostics";
-export const LOGIN = "/login";
+import {
+  BASIC,
+  CERTIFICATES,
+  CONFIG,
+  DIAGNOSTICS,
+  HOME,
+  LOCATIONS,
+  LOGIN,
+  PLUGINS,
+  SERVERS,
+  STORAGES,
+  STREAMS,
+  UPSTREAMS,
+} from "./route-paths.ts";
+
+export {
+  BASIC,
+  CERTIFICATES,
+  CONFIG,
+  DIAGNOSTICS,
+  HOME,
+  LOCATIONS,
+  LOGIN,
+  PLUGINS,
+  SERVERS,
+  STORAGES,
+  STREAMS,
+  UPSTREAMS,
+};
 
 function suspense(element: ReactNode) {
   return <Suspense fallback={<LoadingPage />}>{element}</Suspense>;

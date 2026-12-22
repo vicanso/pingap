@@ -2599,14 +2599,14 @@ impl StreamConf {
     }
 
     fn uses_upstream(&self, name: &str) -> bool {
-        if self.upstream.as_deref() == Some(name)
-            || self.fallback_upstream.as_deref() == Some(name)
+        if self.upstream.as_deref().map(str::trim) == Some(name)
+            || self.fallback_upstream.as_deref().map(str::trim) == Some(name)
         {
             return true;
         }
         self.sni_routes
             .as_ref()
-            .is_some_and(|routes| routes.values().any(|up| up == name))
+            .is_some_and(|routes| routes.values().any(|up| up.trim() == name))
     }
 
     fn validate_fallback_target(
@@ -2633,21 +2633,20 @@ impl StreamConf {
                 ),
             });
         }
-        if let Some(known) = upstream_names {
-            if !is_reference(fallback)
-                && !known.iter().any(|item| item == fallback)
-            {
-                return Err(Error::Invalid {
-                    message: format!("upstream({fallback}) is not found"),
-                });
-            }
-            if default_upstream.is_none() {
-                return Err(Error::Invalid {
-                    message: format!(
-                        "fallback_upstream({fallback}) needs an upstream"
-                    ),
-                });
-            }
+        if default_upstream.is_none() {
+            return Err(Error::Invalid {
+                message: format!(
+                    "fallback_upstream({fallback}) needs an upstream"
+                ),
+            });
+        }
+        if let Some(known) = upstream_names
+            && !is_reference(fallback)
+            && !known.iter().any(|item| item == fallback)
+        {
+            return Err(Error::Invalid {
+                message: format!("upstream({fallback}) is not found"),
+            });
         }
         Ok(())
     }
@@ -3930,9 +3929,10 @@ impl PingapConfig {
     }
 
     /// The upstreams that plugins send requests to, with the name of the
-    /// plugin: the `upstream` of each `traffic_splitting` plugin, plus the
+    /// plugin: the `upstream` of each `traffic_splitting` plugin, the
     /// `default_upstream`, `rules`, and `fallback_models` targets of each
-    /// `llm_router` plugin.
+    /// `llm_router` plugin, and the `upstreams` scope of each
+    /// `credential_pool` plugin.
     fn plugin_upstreams(&self) -> impl Iterator<Item = (&str, &str)> {
         fn parse_rule_upstream(rule: &str) -> Option<&str> {
             let (_, rhs) = rule.split_once("->")?;
@@ -3946,6 +3946,16 @@ impl PingapConfig {
             let upstream = upstream.trim();
             (!upstream.is_empty() && !is_reference(upstream))
                 .then_some(upstream)
+        }
+
+        fn str_or_array(value: Option<&toml::Value>) -> Vec<&str> {
+            match value {
+                Some(toml::Value::String(s)) => vec![s.as_str()],
+                Some(toml::Value::Array(items)) => {
+                    items.iter().filter_map(|v| v.as_str()).collect()
+                },
+                _ => Vec::new(),
+            }
         }
 
         fn extract(plugin: &PluginConf) -> Vec<&str> {
@@ -3964,27 +3974,24 @@ impl PingapConfig {
                     {
                         refs.push(upstream);
                     }
-                    if let Some(rules) =
-                        plugin.get("rules").and_then(|v| v.as_array())
-                    {
-                        refs.extend(
-                            rules
-                                .iter()
-                                .filter_map(|v| v.as_str())
-                                .filter_map(parse_rule_upstream),
-                        );
-                    }
-                    if let Some(fallbacks) =
-                        plugin.get("fallback_models").and_then(|v| v.as_array())
-                    {
-                        refs.extend(
-                            fallbacks
-                                .iter()
-                                .filter_map(|v| v.as_str())
-                                .filter_map(parse_fallback_upstream),
-                        );
-                    }
+                    refs.extend(
+                        str_or_array(plugin.get("rules"))
+                            .into_iter()
+                            .filter_map(parse_rule_upstream),
+                    );
+                    refs.extend(
+                        str_or_array(plugin.get("fallback_models"))
+                            .into_iter()
+                            .filter_map(parse_fallback_upstream),
+                    );
                     refs
+                },
+                Some("credential_pool") => {
+                    str_or_array(plugin.get("upstreams"))
+                        .into_iter()
+                        .map(str::trim)
+                        .filter(|item| !item.is_empty() && !is_reference(item))
+                        .collect()
                 },
                 _ => Vec::new(),
             }
@@ -6082,6 +6089,72 @@ fallback_models = ["fallback = gpt-4o-mini"]
                     .to_string()
             );
         }
+
+        // Single-string rules / fallback_models and $ENV: references.
+        assert_eq!(
+            "Invalid error plugin(router): upstream(missing_str) is not found",
+            build("rules = \"gpt-* -> missing_str\"")
+                .validate()
+                .unwrap_err()
+                .to_string()
+        );
+        assert_eq!(
+            "Invalid error plugin(router): upstream(missing_fb_str) is not found",
+            build("fallback_models = \"missing_fb_str = gpt-4o\"")
+                .validate()
+                .unwrap_err()
+                .to_string()
+        );
+        build(
+            r#"
+rules = "gpt-* -> $ENV:LLM_UP"
+default_upstream = "$ENV:DEF_UP"
+fallback_models = "$ENV:FB_UP = gpt-4o"
+"#,
+        )
+        .validate()
+        .unwrap();
+
+        // credential_pool.upstreams validation and delete-blocking.
+        let bad_pool = PingapConfig::new(
+            br#"
+[upstreams.openai]
+addrs = ["127.0.0.1:5000"]
+
+[plugins.pool]
+category = "credential_pool"
+credentials = ["sk-1"]
+upstreams = ["missing_pool_up"]
+"#,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            "Invalid error plugin(pool): upstream(missing_pool_up) is not found",
+            bad_pool.validate().unwrap_err().to_string()
+        );
+
+        let good_pool = PingapConfig::new(
+            br#"
+[upstreams.openai]
+addrs = ["127.0.0.1:5000"]
+
+[plugins.pool]
+category = "credential_pool"
+credentials = ["sk-1"]
+upstreams = ["openai", "$ENV:OPTIONAL_POOL_UP"]
+"#,
+            false,
+        )
+        .unwrap();
+        good_pool.validate().unwrap();
+        assert_eq!(
+            "Invalid error upstream(openai) is in used by plugin(pool)",
+            good_pool
+                .check_removable(CATEGORY_UPSTREAM, "openai")
+                .unwrap_err()
+                .to_string()
+        );
     }
 
     /// Regression: an `access_log` without a placeholder was taken for a
@@ -7635,5 +7708,64 @@ fallback_on_status = true
         );
         assert_eq!(Some(true), loc_cfg.locations["api"].retry_non_idempotent);
         assert_eq!(Some(true), loc_cfg.locations["api"].fallback_on_status);
+
+        // Standalone StreamConf::validate() rejects fallback_upstream without upstream,
+        // and uses_upstream() trims whitespace.
+        let orphan_fb = StreamConf {
+            addr: "127.0.0.1:9000".to_string(),
+            fallback_upstream: Some("backup".to_string()),
+            sni_routes: Some(std::collections::BTreeMap::from([(
+                "a.example.com".to_string(),
+                "primary".to_string(),
+            )])),
+            ..Default::default()
+        };
+        assert_eq!(
+            true,
+            orphan_fb
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("needs an upstream")
+        );
+
+        let padded_stream = StreamConf {
+            addr: "127.0.0.1:9001".to_string(),
+            upstream: Some(" primary ".to_string()),
+            fallback_upstream: Some(" backup ".to_string()),
+            sni_routes: Some(std::collections::BTreeMap::from([(
+                "b.example.com".to_string(),
+                " sni_up ".to_string(),
+            )])),
+            ..Default::default()
+        };
+        assert_eq!(true, padded_stream.uses_upstream("primary"));
+        assert_eq!(true, padded_stream.uses_upstream("backup"));
+        assert_eq!(true, padded_stream.uses_upstream("sni_up"));
+
+        // $FILE: host reference passes raw validation, resolves in to_running_config,
+        // and rejects invalid authority after resolution.
+        let dir = tempfile::tempdir().unwrap();
+        let host_file = dir.path().join("up-host.txt");
+        std::fs::write(&host_file, "resolved.internal:8443\n").unwrap();
+        let toml_host = format!(
+            "[upstreams.u]\naddrs = [\"127.0.0.1:8080\"]\nhost = \"$FILE:{}\"\n",
+            host_file.display()
+        );
+        let raw_host = crate::PingapTomlConfig::from_toml(&toml_host).unwrap();
+        let resolved = raw_host
+            .to_running_config(crate::MissingReference::Refuse)
+            .unwrap();
+        assert_eq!(
+            Some("resolved.internal:8443".to_string()),
+            resolved.upstreams["u"].host
+        );
+        resolved.validate().unwrap();
+
+        std::fs::write(&host_file, "bad host\n").unwrap();
+        let bad_resolved = raw_host
+            .to_running_config(crate::MissingReference::Refuse)
+            .unwrap();
+        assert_eq!(true, bad_resolved.validate().is_err());
     }
 }

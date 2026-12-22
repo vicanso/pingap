@@ -46,6 +46,18 @@ pub fn set_append_proxy_headers(
             if *append {
                 let _ = header.append_header(k, value);
             } else {
+                if *k == http::header::HOST
+                    && header.uri.authority().is_some()
+                    && header.raw_path_is_utf8()
+                    && let Ok(authority) =
+                        http::uri::Authority::try_from(value.as_bytes())
+                {
+                    let mut parts = header.uri.clone().into_parts();
+                    parts.authority = Some(authority);
+                    if let Ok(uri) = http::Uri::from_parts(parts) {
+                        header.set_uri(uri);
+                    }
+                }
                 let _ = header.insert_header(k, value);
             }
         }

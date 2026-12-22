@@ -1393,4 +1393,269 @@ dry_run = true
         );
         assert!(events.len() >= before + 2, "events={}", events.len());
     }
+
+    #[tokio::test]
+    async fn test_uri_block_override_form_sliding_window_and_edge_cases() {
+        // 1. parse_max_body_bytes accepts 0, "", and "0B" as disabled (0),
+        //    and factory rejects wrong types.
+        for conf in [
+            "paths = ['^/x']\nmax_body_bytes = 0",
+            "paths = ['^/x']\nmax_body_bytes = \"\"",
+            "paths = ['^/x']\nmax_body_bytes = \"0B\"",
+        ] {
+            assert_eq!(0, new_plugin(conf).unwrap().max_body_bytes, "{conf}");
+        }
+        for bad in [
+            "category = \"uri_block\"\npresets = [\"common\"]\nheaders = 123",
+            "category = \"uri_block\"\npresets = true",
+            "category = \"uri_block\"\npresets = [\"common\"]\nmax_body_bytes = true",
+        ] {
+            assert_eq!(
+                true,
+                crate::get_plugin_factory()
+                    .create(&toml::from_str::<PluginConf>(bad).unwrap())
+                    .is_err(),
+                "{bad}"
+            );
+        }
+
+        // 2. ctx.request_body_override() inspection (malicious blocked, clean passed,
+        //    payload past max_body_bytes ignored).
+        let override_waf = new_plugin(
+            r#"
+queries = ['union\s+select']
+max_body_bytes = 16
+status = 422
+message = "waf-blocked"
+"#,
+        )
+        .unwrap();
+        let make_override_session = async |ct: &str| {
+            let raw = format!(
+                "POST /override HTTP/1.1\r\nHost: api.example\r\nContent-Type: {ct}\r\nContent-Length: 4\r\n\r\ntest"
+            );
+            let mut s = Session::new_h1(Box::new(
+                Builder::new().read(raw.as_bytes()).build(),
+            ));
+            s.read_request().await.unwrap();
+            s
+        };
+
+        let mut s_hit = make_override_session(
+            "application/x-www-form-urlencoded; charset=UTF-8",
+        )
+        .await;
+        let mut ctx_hit = Ctx::default();
+        ctx_hit
+            .set_request_body_override(Bytes::from_static(b"q=1+union+select"));
+        let res_hit = override_waf
+            .handle_request(PluginStep::Request, &mut s_hit, &mut ctx_hit)
+            .await
+            .unwrap();
+        assert_eq!(
+            true,
+            matches!(res_hit, RequestPluginResult::Respond(r) if r.status == StatusCode::UNPROCESSABLE_ENTITY && r.body == "waf-blocked")
+        );
+
+        // JSON must NOT decode `+` as space (`decode_plus = false`).
+        let mut s_json = make_override_session("application/json").await;
+        let mut ctx_json = Ctx::default();
+        ctx_json
+            .set_request_body_override(Bytes::from_static(b"q=1+union+select"));
+        let res_json = override_waf
+            .handle_request(PluginStep::Request, &mut s_json, &mut ctx_json)
+            .await
+            .unwrap();
+        assert_eq!(true, matches!(res_json, RequestPluginResult::Continue));
+
+        // Payload placed past `max_body_bytes` (16) inside override is ignored.
+        let mut s_cap = make_override_session("application/json").await;
+        let mut ctx_cap = Ctx::default();
+        ctx_cap.set_request_body_override(Bytes::from_static(
+            b"0123456789abcdef union select 1",
+        ));
+        let res_cap = override_waf
+            .handle_request(PluginStep::Request, &mut s_cap, &mut ctx_cap)
+            .await
+            .unwrap();
+        assert_eq!(true, matches!(res_cap, RequestPluginResult::Continue));
+
+        // 3. Multi-value headers (`get_all`): first header clean, second header malicious.
+        let hdr_waf = new_plugin(
+            r#"
+presets = ["sqli_xss"]
+headers = ["X-Custom"]
+"#,
+        )
+        .unwrap();
+        let raw_multi = b"GET /ok HTTP/1.1\r\nHost: api.example\r\nX-Custom: safe\r\nX-Custom: <script>alert(1)</script>\r\n\r\n";
+        let mut s_multi =
+            Session::new_h1(Box::new(Builder::new().read(raw_multi).build()));
+        s_multi.read_request().await.unwrap();
+        let mut ctx_multi = Ctx::default();
+        let res_multi = hdr_waf
+            .handle_request(PluginStep::Request, &mut s_multi, &mut ctx_multi)
+            .await
+            .unwrap();
+        assert_eq!(
+            true,
+            matches!(res_multi, RequestPluginResult::Respond(r) if r.status == StatusCode::FORBIDDEN)
+        );
+
+        // 4. Streaming handler attachment rules:
+        //    - Content-Length > 64 KiB (with max_body_bytes = 128KiB) attaches stream handler;
+        //    - POST without CL/TE (HTTP/2 style) attaches stream handler;
+        //    - GET without CL and POST Content-Length: 0 do NOT attach handler.
+        let large_waf = new_plugin(
+            r#"
+queries = ["evil_payload"]
+max_body_bytes = "128KiB"
+status = 422
+message = "stream-422"
+"#,
+        )
+        .unwrap();
+        let run_attach = async |raw: &[u8]| {
+            let mut s =
+                Session::new_h1(Box::new(Builder::new().read(raw).build()));
+            s.read_request().await.unwrap();
+            let mut c = Ctx::default();
+            large_waf
+                .handle_request(PluginStep::Request, &mut s, &mut c)
+                .await
+                .unwrap();
+            c.features
+                .and_then(|f| f.request_body_handlers)
+                .map_or(0, |h| h.len())
+        };
+        assert_eq!(
+            1,
+            run_attach(
+                b"POST /up HTTP/1.1\r\nHost: a\r\nContent-Length: 70000\r\n\r\n"
+            )
+            .await
+        );
+        assert_eq!(
+            1,
+            run_attach(b"POST /h2 HTTP/1.1\r\nHost: a\r\n\r\n").await
+        );
+        assert_eq!(0, run_attach(b"GET /g HTTP/1.1\r\nHost: a\r\n\r\n").await);
+        assert_eq!(
+            0,
+            run_attach(
+                b"POST /zero HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\n\r\n"
+            )
+            .await
+        );
+
+        // 5. UriBlockBodyHandler 4096-byte sliding window branches:
+        //    chunk >= 4096 ending with "evil_", next chunk starting with "payload".
+        let mut s_win = Session::new_h1(Box::new(
+            Builder::new()
+                .read(b"POST /w HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n")
+                .build(),
+        ));
+        s_win.read_request().await.unwrap();
+        let mut ctx_win = Ctx::default();
+        large_waf
+            .handle_request(PluginStep::Request, &mut s_win, &mut ctx_win)
+            .await
+            .unwrap();
+        let h_win = &mut ctx_win
+            .features
+            .as_mut()
+            .unwrap()
+            .request_body_handlers
+            .as_mut()
+            .unwrap()[0];
+        // Empty chunk & None are no-ops.
+        h_win.handle(Some(&Bytes::new()), false).unwrap();
+        h_win.handle(None, false).unwrap();
+
+        let mut c1 = vec![b'a'; 5000];
+        c1.extend_from_slice(b"evil_");
+        h_win.handle(Some(&Bytes::from(c1)), false).unwrap();
+        let err = h_win
+            .handle(Some(&Bytes::from_static(b"payload")), true)
+            .unwrap_err();
+        assert_eq!(
+            true,
+            matches!(err.etype(), pingora::ErrorType::HTTPStatus(422)),
+            "{err}"
+        );
+
+        // Multi-chunk drain branch (< 4096 chunks accumulating > 4096).
+        h_win.restart();
+        for _ in 0..3 {
+            h_win
+                .handle(Some(&Bytes::from(vec![b'b'; 2000])), false)
+                .unwrap();
+        }
+        h_win
+            .handle(Some(&Bytes::from_static(b"evil_")), false)
+            .unwrap();
+        let err2 = h_win
+            .handle(Some(&Bytes::from_static(b"payload")), true)
+            .unwrap_err();
+        assert_eq!(
+            true,
+            matches!(err2.etype(), pingora::ErrorType::HTTPStatus(422))
+        );
+
+        // dry_run streaming emits 1 event across multiple matching chunks, then emits again after restart().
+        let dry_stream = new_plugin(
+            r#"
+queries = ["bad_word"]
+max_body_bytes = "16KiB"
+dry_run = true
+"#,
+        )
+        .unwrap();
+        let before = pingap_core::recent_events(
+            Some(pingap_core::RecentEventKind::DryRun),
+            100,
+        )
+        .len();
+        let mut s_dry = Session::new_h1(Box::new(
+            Builder::new()
+                .read(b"POST /d HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n")
+                .build(),
+        ));
+        s_dry.read_request().await.unwrap();
+        let mut ctx_dry = Ctx::default();
+        dry_stream
+            .handle_request(PluginStep::Request, &mut s_dry, &mut ctx_dry)
+            .await
+            .unwrap();
+        let h_dry = &mut ctx_dry
+            .features
+            .as_mut()
+            .unwrap()
+            .request_body_handlers
+            .as_mut()
+            .unwrap()[0];
+        h_dry
+            .handle(Some(&Bytes::from_static(b"bad_word")), false)
+            .unwrap();
+        h_dry
+            .handle(Some(&Bytes::from_static(b"bad_word")), true)
+            .unwrap();
+        let mid_count = pingap_core::recent_events(
+            Some(pingap_core::RecentEventKind::DryRun),
+            100,
+        )
+        .len();
+        assert_eq!(before + 1, mid_count);
+
+        h_dry.restart();
+        h_dry
+            .handle(Some(&Bytes::from_static(b"bad_word")), true)
+            .unwrap();
+        let after_restart = pingap_core::recent_events(
+            Some(pingap_core::RecentEventKind::DryRun),
+            100,
+        )
+        .len();
+        assert_eq!(mid_count + 1, after_restart);
+    }
 }

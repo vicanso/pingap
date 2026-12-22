@@ -782,5 +782,65 @@ mod tests {
             )),
             answer(&plugin, &session, 503, "Service Unavailable")
         );
+
+        // Invalid UTF-8 after mtime bump keeps cached v3 without failing,
+        // then recovers when valid UTF-8 returns.
+        std::fs::write(&file, [0xff, 0xfe, 0xfd]).unwrap();
+        let future2 = SystemTime::now() + std::time::Duration::from_secs(10);
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(future2)
+            .unwrap();
+        if let TemplateSource::File(ref ft) = plugin.pages[0].source {
+            ft.last_checked_sec.store(0, Ordering::Relaxed);
+        }
+        assert_eq!(
+            Some((
+                "text/html; charset=utf-8".to_string(),
+                "<h1>v3 503</h1>".to_string(),
+            )),
+            answer(&plugin, &session, 503, "Service Unavailable")
+        );
+
+        std::fs::write(&file, "<h1>v4 {{status}}</h1>").unwrap();
+        if let TemplateSource::File(ref ft) = plugin.pages[0].source {
+            ft.last_checked_sec.store(0, Ordering::Relaxed);
+        }
+        assert_eq!(
+            Some((
+                "text/html; charset=utf-8".to_string(),
+                "<h1>v4 503</h1>".to_string(),
+            )),
+            answer(&plugin, &session, 503, "Service Unavailable")
+        );
+
+        // Extension detection (.json / .txt) via file:// and malformed empty file:// error.
+        let json_file = dir.path().join("err.json");
+        let txt_file = dir.path().join("err.txt");
+        std::fs::write(&json_file, r#"{"err":{{status}}}"#).unwrap();
+        std::fs::write(&txt_file, "text {{status}}").unwrap();
+        let typed_plugin = new_plugin(&format!(
+            "pages = [\"502:file://{}\", \"504:file://{}\"]",
+            json_file.display(),
+            txt_file.display()
+        ))
+        .unwrap();
+        assert_eq!(
+            Some((
+                "application/json; charset=utf-8".to_string(),
+                r#"{"err":502}"#.to_string(),
+            )),
+            answer(&typed_plugin, &session, 502, "Bad Gateway")
+        );
+        assert_eq!(
+            Some((
+                "text/plain; charset=utf-8".to_string(),
+                "text 504".to_string(),
+            )),
+            answer(&typed_plugin, &session, 504, "Gateway Timeout")
+        );
+        assert_eq!(true, new_plugin("pages = [\"503:file://\"]").is_err());
     }
 }

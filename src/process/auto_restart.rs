@@ -1236,6 +1236,15 @@ async fn apply_config_without_restart(
                     format!("server \"{name}\" is invalid: {e}")
                 })?;
             }
+            if let Some(prom) =
+                server.prometheus_metrics.as_deref().map(str::trim).filter(
+                    |v| pingap_proxy::is_prometheus_push_metrics(Some(v)),
+                )
+            {
+                pingap_performance::parse_push_metrics_target(prom).map_err(
+                    |e| format!("server \"{name}\" is invalid: {e}"),
+                )?;
+            }
         }
         plugin::validate_plugin_references(&checked).map_err(|e| e.to_string())
     })
@@ -6586,5 +6595,60 @@ health_check = "none"
                 .unwrap()
                 .total_requests
         );
+    }
+
+    #[tokio::test]
+    async fn test_apply_config_rejects_invalid_prometheus_push_atomically() {
+        let _test_guard = lock_apply_config_test_state().await;
+
+        let parse = |toml_str: &str| {
+            pingap_config::PingapTomlConfig::from_toml(toml_str)
+                .unwrap()
+                .to_running_config(pingap_config::MissingReference::Refuse)
+                .unwrap()
+        };
+
+        let base = parse(
+            r#"
+[upstreams.api]
+addrs = ["127.0.0.1:9000"]
+
+[locations.api]
+upstream = "api"
+path = "/"
+
+[servers.web]
+addr = "127.0.0.1:18390"
+locations = ["api"]
+"#,
+        );
+        let manager = std::sync::Arc::new(
+            pingap_config::new_memory_config_manager("", None),
+        );
+        manager.set_current_config(base.clone());
+        super::LAST_SEEN.store(None);
+
+        let applied =
+            super::apply_config_without_restart(manager.clone(), &base, false)
+                .await
+                .unwrap();
+        assert_eq!(false, applied);
+
+        let mut bad = base.clone();
+        bad.upstreams.get_mut("api").unwrap().remark =
+            Some("should-not-commit".to_string());
+        bad.servers.get_mut("web").unwrap().prometheus_metrics =
+            Some("ftp://127.0.0.1:9091/metrics/job/p".to_string());
+
+        let res =
+            super::apply_config_without_restart(manager.clone(), &bad, false)
+                .await;
+        assert_eq!(true, res.is_err());
+        assert_eq!(None, manager.get_current_config().upstreams["api"].remark);
+        assert_eq!(
+            None,
+            manager.get_current_config().servers["web"].prometheus_metrics
+        );
+        assert_eq!(true, super::LAST_SEEN.load().is_none());
     }
 }

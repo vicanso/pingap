@@ -972,10 +972,10 @@ fn should_fallback_in_error_while_proxy(
     e: &pingora::Error,
     session: &Session,
     ctx: &Ctx,
-    connection_only: bool,
+    stale_connection: bool,
     retrying_status: bool,
 ) -> bool {
-    if connection_only || ctx.upstream.fallback || !within_retry_window(ctx) {
+    if stale_connection || ctx.upstream.fallback || !within_retry_window(ctx) {
         return false;
     }
     let Some(location) = ctx.upstream.location_instance.as_deref() else {
@@ -1001,7 +1001,9 @@ fn apply_upstream_host_override(
     upstream_request
         .insert_header(http::header::HOST, host_header.clone())
         .map_err(|e| new_internal_error(500, e))?;
-    if upstream_request.uri.authority().is_some() {
+    if upstream_request.uri.authority().is_some()
+        && upstream_request.raw_path_is_utf8()
+    {
         let authority =
             match upstream.and_then(UpstreamInstance::host_authority) {
                 Some(authority) => authority.clone(),
@@ -3336,7 +3338,7 @@ impl ProxyHttp for Server {
                 &e,
                 session,
                 ctx,
-                connection_only,
+                stale_connection,
                 retrying_status,
             )
         {
@@ -15093,5 +15095,654 @@ locations = ["lo"]
             .await
             .unwrap();
         assert_eq!(Some(base_override), body3);
+    }
+
+    #[tokio::test]
+    async fn test_fallback_retries_window_non_matching_drop_and_h2_host_sync() {
+        use pingora::apps::ServerApp;
+        use pingora::protocols::GetSocketDigest;
+        use pingora::protocols::l4::stream::Stream as L4Stream;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn read_req(stream: &mut tokio::net::TcpStream) -> String {
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut header_end = None;
+            let mut cl = 0usize;
+            loop {
+                let n = stream.read(&mut tmp).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if header_end.is_none()
+                    && let Some(pos) =
+                        buf.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    header_end = Some(pos + 4);
+                    cl = String::from_utf8_lossy(&buf[..pos])
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                }
+                if let Some(end) = header_end
+                    && buf.len() >= end + cl
+                {
+                    break;
+                }
+            }
+            String::from_utf8_lossy(&buf).into_owned()
+        }
+
+        async fn send_raw(addr: std::net::SocketAddr, raw: &str) -> String {
+            let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+            c.write_all(raw.as_bytes()).await.unwrap();
+            let mut out = Vec::new();
+            let _ = c.read_to_end(&mut out).await;
+            String::from_utf8_lossy(&out).into_owned()
+        }
+
+        let primary_reqs =
+            Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let backup_reqs =
+            Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let p_seen = primary_reqs.clone();
+        let b_seen = backup_reqs.clone();
+
+        let p_listener =
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let p_addr = p_listener.local_addr().unwrap();
+        let p_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = p_listener.accept().await {
+                let seen = p_seen.clone();
+                tokio::spawn(async move {
+                    let req = read_req(&mut s).await;
+                    let line1 = req.lines().next().unwrap_or("").to_string();
+                    seen.lock().push(req);
+                    if line1.contains("/mid-drop") {
+                        let _ = s
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\npartial",
+                            )
+                            .await;
+                        let _ = s.flush().await;
+                        drop(s);
+                        return;
+                    }
+                    let resp = if line1.contains("/bad400") {
+                        "HTTP/1.1 400 Bad Request\r\nContent-Length: 3\r\nConnection: close\r\n\r\n400"
+                    } else if line1.contains("/err500") {
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 3\r\nConnection: close\r\n\r\n500"
+                    } else {
+                        "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 3\r\nConnection: close\r\n\r\n503"
+                    };
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let spawn_503 = |seen: Arc<parking_lot::Mutex<Vec<String>>>| async move {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = l.local_addr().unwrap();
+            let h = tokio::spawn(async move {
+                while let Ok((mut s, _)) = l.accept().await {
+                    let seen = seen.clone();
+                    tokio::spawn(async move {
+                        let req = read_req(&mut s).await;
+                        seen.lock().push(req);
+                        let _ = s
+                            .write_all(
+                                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 3\r\nConnection: close\r\n\r\n503",
+                            )
+                            .await;
+                    });
+                }
+            });
+            (addr, h)
+        };
+        let (p2_addr, p2_task) = spawn_503(primary_reqs.clone()).await;
+        let (p3_addr, p3_task) = spawn_503(primary_reqs.clone()).await;
+
+        let b_listener =
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let b_addr = b_listener.local_addr().unwrap();
+        let b_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = b_listener.accept().await {
+                let seen = b_seen.clone();
+                tokio::spawn(async move {
+                    let req = read_req(&mut s).await;
+                    seen.lock().push(req);
+                    let _ = s
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nbackup",
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let dead_l =
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_l.local_addr().unwrap();
+        drop(dead_l);
+
+        let toml = format!(
+            r#"
+[upstreams.primary]
+addrs = ["{p_addr}"]
+
+[upstreams.primary_multi]
+addrs = ["{p_addr}", "{p2_addr}", "{p3_addr}"]
+
+[upstreams.dead_primary]
+addrs = ["{dead_addr}"]
+
+[upstreams.backup]
+addrs = ["{b_addr}"]
+
+[locations.lo_retry]
+upstream = "primary_multi"
+fallback_upstream = "backup"
+path = "/retry/"
+max_retries = 2
+retry_status_codes = "502,503"
+retry_non_idempotent = true
+fallback_on_status = true
+
+[locations.lo_dead_post]
+upstream = "dead_primary"
+fallback_upstream = "backup"
+path = "/dead-post/"
+retry_status_codes = "503"
+fallback_on_status = true
+
+[locations.lo_live_post_no_retry]
+upstream = "primary"
+fallback_upstream = "backup"
+path = "/live-post/"
+retry_status_codes = "503"
+fallback_on_status = true
+
+[servers.proxy]
+addr = "127.0.0.1:0"
+locations = ["lo_retry", "lo_dead_post", "lo_live_post_no_retry"]
+"#,
+        );
+        let server = new_multi_server_from(&toml);
+        let conf = Arc::new(configuration::ServerConf::default());
+        let mut http_logic = http_proxy(&conf, server);
+        http_logic.server_options = Some(HttpServerOptions::default());
+        let app = Arc::new(http_logic);
+        let p_listen =
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = p_listen.local_addr().unwrap();
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let proxy_task = tokio::spawn(async move {
+            while let Ok((accepted, _)) = p_listen.accept().await {
+                let app = app.clone();
+                let rx = rx.clone();
+                tokio::spawn(async move {
+                    let mut stream = L4Stream::from(accepted);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::io::AsRawFd;
+                        let fd = stream.as_raw_fd();
+                        stream.set_socket_digest(
+                            pingora::protocols::SocketDigest::from_raw_fd(fd),
+                        );
+                    }
+                    let _ = app.process_new(Box::new(stream), &rx).await;
+                });
+            }
+        });
+
+        // 1. max_retries=2 exhausts all 3 primary attempts before failing over once to backup.
+        let r_retry = send_raw(
+            proxy_addr,
+            "POST /retry/go HTTP/1.1\r\nHost: edge.test\r\nContent-Length: 11\r\nConnection: close\r\n\r\npayload-123",
+        )
+        .await;
+        assert!(r_retry.starts_with("HTTP/1.1 200 OK"), "{r_retry}");
+        assert!(r_retry.ends_with("backup"), "{r_retry}");
+        assert_eq!(3, primary_reqs.lock().len());
+        assert_eq!(1, backup_reqs.lock().len());
+        assert!(backup_reqs.lock()[0].ends_with("payload-123"));
+
+        // 2. Non-matching 400/500 and mid-body drop after response headers never fall back.
+        let b_before = backup_reqs.lock().len();
+        let r400 = send_raw(
+            proxy_addr,
+            "GET /retry/bad400 HTTP/1.1\r\nHost: edge.test\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(r400.starts_with("HTTP/1.1 400"), "{r400}");
+        let r500 = send_raw(
+            proxy_addr,
+            "GET /retry/err500 HTTP/1.1\r\nHost: edge.test\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(r500.starts_with("HTTP/1.1 500"), "{r500}");
+        let rdrop = send_raw(
+            proxy_addr,
+            "GET /retry/mid-drop HTTP/1.1\r\nHost: edge.test\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(rdrop.contains("partial"), "{rdrop}");
+        assert_eq!(b_before, backup_reqs.lock().len());
+
+        // 3. POST with retry_non_idempotent=false: pre-connect fail_to_connect falls back,
+        //    whereas post-send 503 does NOT replay POST to fallback.
+        let r_dead_post = send_raw(
+            proxy_addr,
+            "POST /dead-post/ok HTTP/1.1\r\nHost: edge.test\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndead",
+        )
+        .await;
+        assert!(r_dead_post.starts_with("HTTP/1.1 200 OK"), "{r_dead_post}");
+        assert_eq!(b_before + 1, backup_reqs.lock().len());
+
+        let r_live_post = send_raw(
+            proxy_addr,
+            "POST /live-post/no HTTP/1.1\r\nHost: edge.test\r\nContent-Length: 4\r\nConnection: close\r\n\r\nlive",
+        )
+        .await;
+        assert!(
+            r_live_post.starts_with("HTTP/1.1 503 Service Unavailable"),
+            "{r_live_post}"
+        );
+        assert_eq!(b_before + 1, backup_reqs.lock().len());
+
+        proxy_task.abort();
+        p_task.abort();
+        p2_task.abort();
+        p3_task.abort();
+        b_task.abort();
+
+        // 4. max_retry_window expiry & pre-header InvalidH2 / H2Error fallback unit checks.
+        let unit_toml = r#"
+[upstreams.primary]
+addrs = ["127.0.0.1:5000"]
+host = "up.internal"
+
+[upstreams.backup]
+addrs = ["127.0.0.1:5001"]
+
+[locations.lo]
+upstream = "primary"
+fallback_upstream = "backup"
+path = "/"
+max_retries = 1
+max_retry_window = "10ms"
+retry_status_codes = "503"
+fallback_on_status = true
+proxy_set_headers = ["Host: forced.internal"]
+
+[servers.test]
+addr = "127.0.0.1:0"
+locations = ["lo"]
+"#;
+        let srv = new_server_from(unit_toml, None);
+        let mock_io = Builder::new()
+            .read(b"GET /v1 HTTP/1.1\r\nHost: edge.test\r\n\r\n")
+            .build();
+        let mut session = Session::new_h1(Box::new(mock_io));
+        session.read_request().await.unwrap();
+        let mut ctx = Ctx::default();
+        srv.early_request_filter(&mut session, &mut ctx)
+            .await
+            .unwrap();
+        let _ = srv.upstream_peer(&mut session, &mut ctx).await.unwrap();
+
+        // Expired retry window blocks retry, status fallback, and error fallback.
+        ctx.timing.created_at =
+            std::time::Instant::now() - Duration::from_secs(2);
+        assert_eq!(
+            false,
+            should_retry_upstream_status(
+                &session,
+                &ctx,
+                http::StatusCode::SERVICE_UNAVAILABLE
+            )
+        );
+        assert_eq!(
+            false,
+            should_fallback_on_status(
+                &session,
+                &ctx,
+                http::StatusCode::SERVICE_UNAVAILABLE
+            )
+        );
+        let read_err = pingora::Error::new_up(pingora::ErrorType::ReadError);
+        assert_eq!(
+            false,
+            should_fallback_in_error_while_proxy(
+                &read_err, &session, &ctx, false, false
+            )
+        );
+
+        let no_fb_toml = unit_toml
+            .replace("fallback_on_status = true", "fallback_on_status = false");
+        let srv_no_fb = new_server_from(&no_fb_toml, None);
+        let mut ctx_no_fb = Ctx::default();
+        let mock_no_fb = Builder::new()
+            .read(b"GET /v1 HTTP/1.1\r\nHost: edge.test\r\n\r\n")
+            .build();
+        let mut s_no_fb = Session::new_h1(Box::new(mock_no_fb));
+        s_no_fb.read_request().await.unwrap();
+        srv_no_fb
+            .early_request_filter(&mut s_no_fb, &mut ctx_no_fb)
+            .await
+            .unwrap();
+        let _ = srv_no_fb
+            .upstream_peer(&mut s_no_fb, &mut ctx_no_fb)
+            .await
+            .unwrap();
+
+        // Within retry window: non-retryable pre-header InvalidH2 / H2Error trigger fallback.
+        ctx.timing.created_at = std::time::Instant::now();
+        for err_type in
+            [pingora::ErrorType::InvalidH2, pingora::ErrorType::H2Error]
+        {
+            let h2_err = pingora::Error::new_up(err_type);
+            assert_eq!(false, h2_err.retry());
+            assert_eq!(
+                true,
+                should_fallback_in_error_while_proxy(
+                    &h2_err, &session, &ctx, false, false
+                )
+            );
+            assert_eq!(
+                false,
+                should_fallback_in_error_while_proxy(
+                    &h2_err, &session, &ctx, true, false
+                )
+            );
+            // With `retrying_status = true`: allowed only when location sets `fallback_on_status = true`.
+            assert_eq!(
+                true,
+                should_fallback_in_error_while_proxy(
+                    &h2_err, &session, &ctx, false, true
+                )
+            );
+            assert_eq!(
+                false,
+                should_fallback_in_error_while_proxy(
+                    &h2_err, &s_no_fb, &ctx_no_fb, false, true
+                )
+            );
+        }
+
+        // 5. H2 upstream.host + location proxy_set_headers Host keeps URI authority in sync.
+        let mut h2_req = RequestHeader::build("GET", b"/v1", None).unwrap();
+        h2_req.set_version(http::Version::HTTP_2);
+        h2_req.set_uri(http::Uri::from_static("https://edge.test/v1"));
+        srv.upstream_request_filter(&mut session, &mut h2_req, &mut ctx)
+            .await
+            .unwrap();
+        assert_eq!(
+            Some("forced.internal"),
+            h2_req.uri.authority().map(|a| a.as_str())
+        );
+        assert_eq!(
+            Some("forced.internal"),
+            h2_req
+                .headers
+                .get(http::header::HOST)
+                .and_then(|v| v.to_str().ok())
+        );
+    }
+
+    #[tokio::test]
+    async fn test_proxy_multi_plugin_ai_pipeline_accept_encoding_strip_and_failover()
+     {
+        use async_trait::async_trait;
+        use bytes::Bytes;
+        use pingora::apps::ServerApp;
+        use pingora::protocols::GetSocketDigest;
+        use pingora::protocols::l4::stream::Stream as L4Stream;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct AcceptEncodingStripHook;
+        impl pingap_core::UpstreamAttemptHook for AcceptEncodingStripHook {
+            fn prepare_upstream_request(
+                &mut self,
+                _upstream_name: &str,
+                upstream_request: &mut RequestHeader,
+            ) -> pingora::Result<()> {
+                upstream_request.remove_header(&http::header::ACCEPT_ENCODING);
+                Ok(())
+            }
+        }
+        struct ScopedCredHook;
+        impl pingap_core::UpstreamAttemptHook for ScopedCredHook {
+            fn prepare_upstream_request(
+                &mut self,
+                upstream_name: &str,
+                upstream_request: &mut RequestHeader,
+            ) -> pingora::Result<()> {
+                let key = if upstream_name == "primary" {
+                    "Bearer k-primary"
+                } else {
+                    "Bearer k-backup"
+                };
+                upstream_request.insert_header(http::header::AUTHORIZATION, key)
+            }
+        }
+        struct RouterAttemptHook;
+        impl pingap_core::UpstreamAttemptHook for RouterAttemptHook {
+            fn prepare_upstream_request(
+                &mut self,
+                _upstream_name: &str,
+                _upstream_request: &mut RequestHeader,
+            ) -> pingora::Result<()> {
+                Ok(())
+            }
+            fn prepare_upstream_body(
+                &mut self,
+                upstream_name: &str,
+                current_body: Option<&[u8]>,
+            ) -> Option<Bytes> {
+                (upstream_name == "backup" && current_body.is_some())
+                    .then(|| Bytes::from_static(br#"{"model":"backup-m"}"#))
+            }
+        }
+
+        struct GatewayMockPlugin {
+            down_ae_seen: Arc<parking_lot::Mutex<Option<String>>>,
+        }
+        #[async_trait]
+        impl Plugin for GatewayMockPlugin {
+            fn config_key(&self) -> std::borrow::Cow<'_, str> {
+                std::borrow::Cow::Borrowed("gateway_mock")
+            }
+            async fn handle_request(
+                &self,
+                _step: PluginStep,
+                session: &mut Session,
+                ctx: &mut Ctx,
+            ) -> pingora::Result<RequestPluginResult> {
+                *self.down_ae_seen.lock() = session
+                    .req_header()
+                    .headers
+                    .get(http::header::ACCEPT_ENCODING)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                ctx.set_request_body_override(Bytes::from_static(
+                    br#"{"model":"primary-m"}"#,
+                ));
+                let feats = ctx.features.get_or_insert_default();
+                let hooks =
+                    feats.upstream_attempt_hooks.get_or_insert_with(Vec::new);
+                hooks.push(Box::new(RouterAttemptHook));
+                hooks.push(Box::new(AcceptEncodingStripHook));
+                hooks.push(Box::new(ScopedCredHook));
+                Ok(RequestPluginResult::Continue)
+            }
+        }
+        struct OnePlugin(Arc<dyn Plugin>);
+        impl PluginProvider for OnePlugin {
+            fn get(&self, name: &str) -> Option<Arc<dyn Plugin>> {
+                (name == "gw").then(|| self.0.clone())
+            }
+        }
+
+        let spawn_cap = |fail_429: bool| {
+            let cap = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+            let cap_c = cap.clone();
+            async move {
+                let l =
+                    tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = l.local_addr().unwrap();
+                let h = tokio::spawn(async move {
+                    while let Ok((mut s, _)) = l.accept().await {
+                        let cap_c = cap_c.clone();
+                        tokio::spawn(async move {
+                            let mut buf = Vec::new();
+                            let mut tmp = [0u8; 4096];
+                            let mut end = None;
+                            let mut cl = 0usize;
+                            loop {
+                                let n = s.read(&mut tmp).await.unwrap_or(0);
+                                if n == 0 {
+                                    break;
+                                }
+                                buf.extend_from_slice(&tmp[..n]);
+                                if end.is_none()
+                                    && let Some(pos) = buf
+                                        .windows(4)
+                                        .position(|w| w == b"\r\n\r\n")
+                                {
+                                    end = Some(pos + 4);
+                                    cl = String::from_utf8_lossy(&buf[..pos])
+                                        .lines()
+                                        .find_map(|l| {
+                                            let (k, v) = l.split_once(':')?;
+                                            k.eq_ignore_ascii_case(
+                                                "content-length",
+                                            )
+                                            .then(|| v.trim().parse().ok())
+                                            .flatten()
+                                        })
+                                        .unwrap_or(0);
+                                }
+                                if let Some(e) = end
+                                    && buf.len() >= e + cl
+                                {
+                                    break;
+                                }
+                            }
+                            cap_c.lock().push(
+                                String::from_utf8_lossy(&buf).into_owned(),
+                            );
+                            let resp = if fail_429 {
+                                "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 4\r\nConnection: close\r\n\r\nslow"
+                            } else {
+                                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                            };
+                            let _ = s.write_all(resp.as_bytes()).await;
+                        });
+                    }
+                });
+                (addr.to_string(), cap, h)
+            }
+        };
+
+        let (p_addr, p_cap, p_h) = spawn_cap(true).await;
+        let (b_addr, b_cap, b_h) = spawn_cap(false).await;
+        let toml = format!(
+            r#"
+[upstreams.primary]
+addrs = ["{p_addr}"]
+
+[upstreams.backup]
+addrs = ["{b_addr}"]
+
+[locations.lo]
+upstream = "primary"
+fallback_upstream = "backup"
+path = "/"
+max_retries = 0
+retry_status_codes = "429"
+retry_non_idempotent = true
+fallback_on_status = true
+plugins = ["gw"]
+
+[servers.proxy]
+addr = "127.0.0.1:0"
+locations = ["lo"]
+"#,
+        );
+        let down_ae = Arc::new(parking_lot::Mutex::new(None));
+        let server = new_multi_server_with_plugin(
+            &toml,
+            Some(Arc::new(OnePlugin(Arc::new(GatewayMockPlugin {
+                down_ae_seen: down_ae.clone(),
+            })))),
+        );
+        let conf = Arc::new(configuration::ServerConf::default());
+        let mut http_logic = http_proxy(&conf, server);
+        http_logic.server_options = Some(HttpServerOptions::default());
+        let app = Arc::new(http_logic);
+        let listener =
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let proxy_task = tokio::spawn(async move {
+            while let Ok((accepted, _)) = listener.accept().await {
+                let app = app.clone();
+                let rx = rx.clone();
+                tokio::spawn(async move {
+                    let mut stream = L4Stream::from(accepted);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::io::AsRawFd;
+                        let fd = stream.as_raw_fd();
+                        stream.set_socket_digest(
+                            pingora::protocols::SocketDigest::from_raw_fd(fd),
+                        );
+                    }
+                    let _ = app.process_new(Box::new(stream), &rx).await;
+                });
+            }
+        });
+
+        let mut client =
+            tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+        client
+            .write_all(
+                b"POST /v1/chat HTTP/1.1\r\nHost: edge.test\r\nAccept-Encoding: gzip\r\nContent-Length: 4\r\nConnection: close\r\n\r\norig",
+            )
+            .await
+            .unwrap();
+        let mut out = Vec::new();
+        let _ = client.read_to_end(&mut out).await;
+        let out_str = String::from_utf8_lossy(&out);
+        assert!(out_str.starts_with("HTTP/1.1 200 OK"), "{out_str}");
+        assert!(out_str.ends_with("ok"), "{out_str}");
+        assert_eq!(Some("gzip".to_string()), *down_ae.lock());
+
+        let p_req = &p_cap.lock()[0];
+        assert_eq!(
+            false,
+            p_req.to_ascii_lowercase().contains("accept-encoding:")
+        );
+        assert!(p_req.contains("Bearer k-primary"), "{p_req}");
+        assert!(p_req.ends_with(r#"{"model":"primary-m"}"#), "{p_req}");
+
+        let b_req = &b_cap.lock()[0];
+        assert_eq!(
+            false,
+            b_req.to_ascii_lowercase().contains("accept-encoding:")
+        );
+        assert!(b_req.contains("Bearer k-backup"), "{b_req}");
+        assert!(b_req.ends_with(r#"{"model":"backup-m"}"#), "{b_req}");
+
+        proxy_task.abort();
+        p_h.abort();
+        b_h.abort();
     }
 }

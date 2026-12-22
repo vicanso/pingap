@@ -204,11 +204,14 @@ impl HttpCacheStorage for TinyUfoCache {
 
     fn max_cacheable_bytes(&self) -> Option<usize> {
         let limit = self.cache.read().limit;
-        Some(
+        let byte_cap = if limit < usize::from(u16::MAX) {
             limit
                 .saturating_mul(PAGE_SIZE)
-                .min(usize::from(u16::MAX).saturating_mul(PAGE_SIZE)),
-        )
+                .min(crate::http_cache::MAX_OBJECT_CACHE_SIZE - 1)
+        } else {
+            usize::from(u16::MAX).saturating_mul(PAGE_SIZE)
+        };
+        Some(byte_cap)
     }
 }
 
@@ -403,6 +406,15 @@ mod tests {
         assert_eq!(
             true,
             large_cache.get("resident", b"").await.unwrap().is_some()
+        );
+
+        // Cache sized between 40 MiB and 256 MiB (e.g. 20_000 pages ≈ 80 MiB)
+        // advertises `MAX_OBJECT_CACHE_SIZE - 1` via `max_cacheable_bytes()`,
+        // matching the saturation ceiling in `payload_weight`.
+        let mid_cache = TinyUfoCache::new(CacheMode::Normal, 20_000);
+        assert_eq!(
+            Some(crate::http_cache::MAX_OBJECT_CACHE_SIZE - 1),
+            mid_cache.max_cacheable_bytes()
         );
     }
 

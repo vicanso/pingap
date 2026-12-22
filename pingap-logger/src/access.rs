@@ -655,6 +655,7 @@ const fn is_outside_text(category: &TagCategory) -> bool {
             | TagCategory::ResponseHeader
             | TagCategory::RequestId
             | TagCategory::Context(CtxLogField::TlsServerName)
+            | TagCategory::Context(CtxLogField::LlmModel)
     )
 }
 
@@ -1698,6 +1699,25 @@ mod tests {
             std::str::from_utf8(&json_string_parser.format(&session, &ctx))
                 .unwrap()
         );
+
+        // Text format escapes quotes, backslashes, and control bytes in {:llm_model}
+        // while JSON format also escapes them cleanly.
+        let mut dirty_ctx = Ctx::default();
+        dirty_ctx.features.get_or_insert_default().llm_model =
+            Some(std::sync::Arc::from("alias\"a\\b\nc\rd\te"));
+        let quoted_text_parser = Parser::from(r#"model="{:llm_model}""#);
+        assert_eq!(
+            r#"model="alias\"a\\b\x0ac\x0dd\x09e""#,
+            std::str::from_utf8(
+                &quoted_text_parser.format(&session, &dirty_ctx)
+            )
+            .unwrap()
+        );
+        let parsed_json: serde_json::Value = serde_json::from_slice(
+            &json_value_parser.format(&session, &dirty_ctx),
+        )
+        .unwrap();
+        assert_eq!("alias\"a\\b\nc\rd\te", parsed_json["model"]);
     }
 
     #[tokio::test]

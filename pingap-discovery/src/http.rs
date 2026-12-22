@@ -406,10 +406,15 @@ async fn parse_generic_value(
             if item.healthy == Some(false) {
                 return Ok(());
             }
+            let host = item.addr.trim();
             let raw = if let Some(port) = item.port {
-                format!("{}:{port}", item.addr.trim())
+                if host.parse::<IpAddr>().is_ok() && host.contains(':') {
+                    format!("[{host}]:{port}")
+                } else {
+                    format!("{host}:{port}")
+                }
             } else {
-                item.addr.trim().to_string()
+                host.to_string()
             };
             let weight = item
                 .weight
@@ -1019,6 +1024,191 @@ mod tests {
         assert_eq!(false, seen[0].contains("token=secret"));
         assert_eq!(true, seen[1].contains("index=10"));
         assert_eq!(true, seen[1].contains("wait=50ms"));
+
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_http_discovery_ipv6_aliases_weights_and_partial_failure() {
+        use pingap_core::{Notification, NotificationData};
+
+        struct RecordingNotifier(Arc<Mutex<Vec<NotificationData>>>);
+        #[async_trait]
+        impl Notification for RecordingNotifier {
+            async fn notify(&self, data: NotificationData) {
+                self.0.lock().await.push(data);
+            }
+        }
+
+        // 1. Generic JSON formats: {"backends":[...]}, top-level array, "address"/"host"
+        //    aliases, bare IPv6 + port, source weight * item weight, ?port= override.
+        let (base_ok, task_ok) = spawn_sequence_http_server(|idx, _| match idx {
+            0 => (
+                200,
+                vec![],
+                r#"{"backends":[{"address":"::1","port":9003,"weight":2},{"host":"2001:db8::1","port":8080}]}"#
+                    .to_string(),
+            ),
+            _ => (
+                200,
+                vec![],
+                r#"["127.0.0.1 2",{"host":"127.0.0.2","port":9002,"weight":3}]"#
+                    .to_string(),
+            ),
+        })
+        .await;
+
+        let backends =
+            new_http_discover_backends(&Discovery::new(vec![format!(
+                "{base_ok}/list?port=9090 3"
+            )]))
+            .unwrap();
+        backends.update(|_| {}).await.unwrap();
+        let set1: Vec<(String, usize)> = backends
+            .get_backend()
+            .iter()
+            .map(|b| (b.addr.to_string(), b.weight))
+            .collect();
+        assert_eq!(
+            vec![
+                ("[::1]:9003".to_string(), 6),
+                ("[2001:db8::1]:8080".to_string(), 3),
+            ],
+            set1
+        );
+
+        backends.update(|_| {}).await.unwrap();
+        let set2: Vec<(String, usize)> = backends
+            .get_backend()
+            .iter()
+            .map(|b| (b.addr.to_string(), b.weight))
+            .collect();
+        assert_eq!(
+            vec![
+                ("127.0.0.1:9090".to_string(), 6),
+                ("127.0.0.2:9002".to_string(), 9),
+            ],
+            set2
+        );
+        task_ok.abort();
+
+        // 2. with_tls(true) defaults port to 443; initial-poll failure returns Err.
+        let (base_err, task_err) = spawn_sequence_http_server(|idx, _| {
+            if idx == 0 {
+                (500, vec![], "unavailable".to_string())
+            } else {
+                (200, vec![], "127.0.0.1\n".to_string())
+            }
+        })
+        .await;
+
+        let tls_backends = new_http_discover_backends(
+            &Discovery::new(vec![format!("{base_err}/err-first")])
+                .with_tls(true),
+        )
+        .unwrap();
+        assert_eq!(true, tls_backends.update(|_| {}).await.is_err());
+        tls_backends.update(|_| {}).await.unwrap();
+        let tls_set: Vec<String> = tls_backends
+            .get_backend()
+            .iter()
+            .map(|b| b.addr.to_string())
+            .collect();
+        assert_eq!(vec!["127.0.0.1:443".to_string()], tls_set);
+        task_err.abort();
+
+        // 3. Multi-source partial failure merges healthy source, notifies once,
+        //    and resets notification gate after recovery.
+        let (base_a, task_a) = spawn_sequence_http_server(|_, _| {
+            (200, vec![], "127.0.0.1:7001".to_string())
+        })
+        .await;
+        let (base_b, task_b) = spawn_sequence_http_server(|idx, _| match idx {
+            0 | 1 => (500, vec![], "fail".to_string()),
+            2 => (200, vec![], "127.0.0.1:7002".to_string()),
+            _ => (500, vec![], "fail again".to_string()),
+        })
+        .await;
+        let notes = Arc::new(Mutex::new(Vec::<NotificationData>::new()));
+        let sender: NotificationSender =
+            Box::new(RecordingNotifier(notes.clone()));
+        let multi = new_http_discover_backends(
+            &Discovery::new(vec![base_a, base_b])
+                .with_sender(Some(Arc::new(sender))),
+        )
+        .unwrap();
+
+        multi.update(|_| {}).await.unwrap();
+        assert_eq!(1, multi.get_backend().len());
+        assert_eq!(1, notes.lock().await.len());
+        // Second consecutive failure is throttled (still 1 notification).
+        multi.update(|_| {}).await.unwrap();
+        assert_eq!(1, notes.lock().await.len());
+        // Recovery clears failure_notified; a later failure notifies again.
+        multi.update(|_| {}).await.unwrap();
+        assert_eq!(2, multi.get_backend().len());
+        multi.update(|_| {}).await.unwrap();
+        assert_eq!(2, notes.lock().await.len());
+
+        task_a.abort();
+        task_b.abort();
+    }
+
+    #[tokio::test]
+    async fn test_consul_discovery_shorthand_headers_ipv6_and_checks() {
+        let seen_reqs = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_bg = seen_reqs.clone();
+        let (base, task) = spawn_sequence_http_server(move |idx, req| {
+            if let Ok(mut g) = seen_bg.try_lock() {
+                g.push(req);
+            }
+            match idx {
+                0 => (
+                    200,
+                    vec![],
+                    r#"[
+                        {"Node":{"Address":"::1"},"Service":{"Address":"","Port":0},"Checks":[]},
+                        {"Node":{"Address":"127.0.0.2"},"Service":{"Address":"127.0.0.2","Port":8082},"Checks":[{"Status":"passing"},{"Status":"warning"}]},
+                        {"Node":{"Address":""},"Service":{"Address":"","Port":8083},"Checks":[{"Status":"passing"}]}
+                    ]"#
+                    .to_string(),
+                ),
+                _ => (200, vec![], "[]".to_string()),
+            }
+        })
+        .await;
+
+        let backends = new_consul_discover_backends(&Discovery::new(vec![
+            format!("{base}/my-svc?token=consul-tok-123&wait=5s"),
+            format!("{base}?service=other-svc"),
+        ]))
+        .unwrap();
+
+        backends.update(|_| {}).await.unwrap();
+        let addrs: Vec<String> = backends
+            .get_backend()
+            .iter()
+            .map(|b| b.addr.to_string())
+            .collect();
+        // Only the bare IPv6 Node fallback with empty Checks and Service.Port=0 -> [::1]:80 survives.
+        assert_eq!(vec!["[::1]:80".to_string()], addrs);
+
+        // Next poll uses preserved custom wait=5s alongside index if present, and wire X-Consul-Token header.
+        let reqs = seen_reqs.lock().await;
+        assert_eq!(
+            true,
+            reqs.iter()
+                .any(|r| r.contains("GET /v1/health/service/my-svc?wait=5s")
+                    && r.to_ascii_lowercase()
+                        .contains("x-consul-token: consul-tok-123")),
+            "{reqs:?}"
+        );
+        assert_eq!(
+            true,
+            reqs.iter()
+                .any(|r| r.contains("GET /v1/health/service/other-svc")),
+            "{reqs:?}"
+        );
 
         task.abort();
     }

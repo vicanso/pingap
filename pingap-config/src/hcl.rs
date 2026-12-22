@@ -2324,4 +2324,52 @@ server "web" {
             flat_cfg.servers["web"].locations
         );
     }
+
+    #[test]
+    fn test_uri_block_and_discovery_urls_hcl_roundtrip() {
+        let toml_input = r#"
+[upstreams.http_sd]
+discovery = "http"
+addrs = ["http://127.0.0.1:8080/endpoints?port=9001 2"]
+
+[upstreams.consul_sd]
+discovery = "consul"
+addrs = ["http://127.0.0.1:8500/v1/health/service/api?passing=true&dc=us1 3"]
+
+[upstreams.k8s_sd]
+discovery = "kubernetes"
+addrs = ["https://k8s.internal:6443/apis/discovery.k8s.io/v1/namespaces/prod/endpointslices?port_name=http&labelSelector=app%3Dweb 4"]
+
+[plugins.waf]
+category = "uri_block"
+presets = ["sqli_xss"]
+headers = ["User-Agent", "Referer"]
+max_body_bytes = "64KiB"
+"#;
+        let hcl = convert_toml_to_hcl(toml_input).unwrap();
+        let toml_back = convert_hcl_to_toml(&hcl).unwrap();
+        let cfg = convert_pingap_config(toml_back.as_bytes(), false).unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(
+            vec!["http://127.0.0.1:8080/endpoints?port=9001 2".to_string()],
+            cfg.upstreams["http_sd"].addrs
+        );
+        assert_eq!(
+            vec![
+                "http://127.0.0.1:8500/v1/health/service/api?passing=true&dc=us1 3"
+                    .to_string()
+            ],
+            cfg.upstreams["consul_sd"].addrs
+        );
+        assert_eq!(
+            vec![
+                "https://k8s.internal:6443/apis/discovery.k8s.io/v1/namespaces/prod/endpointslices?port_name=http&labelSelector=app%3Dweb 4"
+                    .to_string()
+            ],
+            cfg.upstreams["k8s_sd"].addrs
+        );
+        let waf = &cfg.plugins["waf"];
+        assert_eq!(Some("64KiB"), waf["max_body_bytes"].as_str());
+        assert_eq!(Some(2), waf["headers"].as_array().map(Vec::len));
+    }
 }

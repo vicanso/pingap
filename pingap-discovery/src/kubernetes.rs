@@ -95,16 +95,6 @@ struct KubernetesDiscoveryService {
 }
 
 #[derive(Deserialize)]
-#[serde(untagged)]
-enum K8sEndpointSlicePayload {
-    List {
-        #[serde(default)]
-        items: Vec<K8sEndpointSlice>,
-    },
-    Single(K8sEndpointSlice),
-}
-
-#[derive(Deserialize)]
 struct K8sEndpointSlice {
     #[serde(default)]
     endpoints: Vec<K8sEndpoint>,
@@ -279,36 +269,48 @@ fn parse_k8s_source(raw: &str, tls: bool, ns_path: &str) -> Result<K8sSource> {
     })
 }
 
+fn format_in_cluster_service_url(
+    namespace: &str,
+    service: &str,
+    host: Option<&str>,
+    port: Option<&str>,
+) -> std::result::Result<Url, String> {
+    let host = host
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| "KUBERNETES_SERVICE_HOST is not set".to_string())?;
+    let port = port
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or("443");
+    let host_fmt = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    let mut url = Url::parse(&format!(
+        "https://{host_fmt}:{port}/apis/discovery.k8s.io/v1/namespaces/{namespace}/endpointslices"
+    ))
+    .map_err(|e| format!("build kubernetes url failed: {e}"))?;
+    url.query_pairs_mut().append_pair(
+        "labelSelector",
+        &format!("kubernetes.io/service-name={service}"),
+    );
+    Ok(url)
+}
+
 fn resolve_target_url(target: &K8sTarget) -> std::result::Result<Url, String> {
     match target {
         K8sTarget::ExplicitUrl(url) => Ok(url.clone()),
         K8sTarget::Service { namespace, service } => {
-            let host = std::env::var("KUBERNETES_SERVICE_HOST")
-                .ok()
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty())
-                .ok_or_else(|| {
-                    "KUBERNETES_SERVICE_HOST is not set".to_string()
-                })?;
-            let port = std::env::var("KUBERNETES_SERVICE_PORT")
-                .ok()
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty())
-                .unwrap_or_else(|| "443".to_string());
-            let host_fmt = if host.contains(':') && !host.starts_with('[') {
-                format!("[{host}]")
-            } else {
-                host
-            };
-            let mut url = Url::parse(&format!(
-                "https://{host_fmt}:{port}/apis/discovery.k8s.io/v1/namespaces/{namespace}/endpointslices"
-            ))
-            .map_err(|e| format!("build kubernetes url failed: {e}"))?;
-            url.query_pairs_mut().append_pair(
-                "labelSelector",
-                &format!("kubernetes.io/service-name={service}"),
-            );
-            Ok(url)
+            let host = std::env::var("KUBERNETES_SERVICE_HOST").ok();
+            let port = std::env::var("KUBERNETES_SERVICE_PORT").ok();
+            format_in_cluster_service_url(
+                namespace,
+                service,
+                host.as_deref(),
+                port.as_deref(),
+            )
         },
     }
 }
@@ -364,11 +366,35 @@ async fn parse_endpointslices_body(
     source: &K8sSource,
     ipv4_only: bool,
 ) -> std::result::Result<BTreeSet<Backend>, String> {
-    let payload: K8sEndpointSlicePayload = serde_json::from_str(body.trim())
+    let raw: serde_json::Value = serde_json::from_str(body.trim())
         .map_err(|e| format!("invalid kubernetes EndpointSlice json: {e}"))?;
-    let slices = match payload {
-        K8sEndpointSlicePayload::List { items } => items,
-        K8sEndpointSlicePayload::Single(item) => vec![item],
+    let serde_json::Value::Object(mut obj) = raw else {
+        return Err(
+            "invalid kubernetes EndpointSlice json: expected JSON object"
+                .to_string(),
+        );
+    };
+    let slices: Vec<K8sEndpointSlice> = if let Some(items_val) =
+        obj.remove("items")
+    {
+        serde_json::from_value(items_val).map_err(|e| {
+            format!("invalid kubernetes EndpointSliceList items: {e}")
+        })?
+    } else if obj.get("kind").and_then(serde_json::Value::as_str)
+        == Some("EndpointSlice")
+        || obj.contains_key("endpoints")
+        || obj.contains_key("ports")
+    {
+        let slice: K8sEndpointSlice = serde_json::from_value(
+            serde_json::Value::Object(obj),
+        )
+        .map_err(|e| format!("invalid kubernetes EndpointSlice: {e}"))?;
+        vec![slice]
+    } else {
+        return Err(
+                "unexpected kubernetes discovery json: missing EndpointSliceList items or EndpointSlice fields"
+                    .to_string(),
+            );
     };
 
     let mut out = BTreeSet::new();
@@ -578,9 +604,22 @@ fn build_k8s_client(ca_path: &Path) -> Result<Client> {
         Client::builder().timeout(DEFAULT_POLL_TIMEOUT).no_proxy();
     if let Ok(ca_pem) = std::fs::read(ca_path)
         && !ca_pem.is_empty()
-        && let Ok(cert) = Certificate::from_pem(&ca_pem)
     {
-        builder = builder.add_root_certificate(cert);
+        match Certificate::from_pem_bundle(&ca_pem) {
+            Ok(certs) => {
+                for cert in certs {
+                    builder = builder.add_root_certificate(cert);
+                }
+            },
+            Err(err) => {
+                warn!(
+                    target: LOG_TARGET,
+                    path = %ca_path.display(),
+                    error = %err,
+                    "parse kubernetes ca bundle failed"
+                );
+            },
+        }
     }
     builder.build().map_err(|e| Error::Invalid {
         message: format!("build kubernetes discovery client failed: {e}"),
@@ -798,6 +837,217 @@ mod tests {
             true,
             hdrs.contains("authorization: bearer k8s-sa-token-xyz")
         );
+
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_k8s_single_slice_unexpected_json_ports_ca_bundle_and_token_rotation()
+     {
+        // 1. Pure helpers: in-cluster service URL formatting (missing/IPv4/IPv6),
+        //    readiness conditions, namespace file reading, and multi-cert PEM bundle.
+        assert_eq!(
+            true,
+            format_in_cluster_service_url("prod", "api", None, None).is_err()
+        );
+        let url_v4 = format_in_cluster_service_url(
+            "prod",
+            "api",
+            Some("10.96.0.1"),
+            Some("6443"),
+        )
+        .unwrap();
+        assert_eq!(
+            "https://10.96.0.1:6443/apis/discovery.k8s.io/v1/namespaces/prod/endpointslices?labelSelector=kubernetes.io%2Fservice-name%3Dapi",
+            url_v4.as_str()
+        );
+        let url_v6 = format_in_cluster_service_url(
+            "default",
+            "svc",
+            Some("fd00::1"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            "https://[fd00::1]/apis/discovery.k8s.io/v1/namespaces/default/endpointslices?labelSelector=kubernetes.io%2Fservice-name%3Dsvc",
+            url_v6.as_str()
+        );
+        assert_eq!(Some(443), url_v6.port_or_known_default());
+
+        assert_eq!(
+            false,
+            is_endpoint_ready(Some(&K8sEndpointConditions {
+                ready: None,
+                terminating: Some(true),
+            }))
+        );
+        assert_eq!(
+            true,
+            is_endpoint_ready(Some(&K8sEndpointConditions {
+                ready: Some(true),
+                terminating: Some(true),
+            }))
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let ns_file = dir.path().join("namespace");
+        std::fs::write(&ns_file, "  team-ai \n").unwrap();
+        let svc_source =
+            parse_k8s_source("chat:8000", false, ns_file.to_str().unwrap())
+                .unwrap();
+        assert!(matches!(
+            svc_source.target,
+            K8sTarget::Service { ref namespace, ref service }
+                if namespace == "team-ai" && service == "chat"
+        ));
+
+        // Multi-cert PEM bundle & malformed PEM both build cleanly.
+        // spellchecker:off
+        let cert_pem = "-----BEGIN CERTIFICATE-----\nMIIEljCCAv6gAwIBAgIQeYUdeFj3gpzhQes3aGaMZTANBgkqhkiG9w0BAQsFADCB\npTEeMBwGA1UEChMVbWtjZXJ0IGRldmVsb3BtZW50IENBMT0wOwYDVQQLDDR4aWVz\naHV6aG91QHhpZXNodXpob3VzLU1hY0Jvb2stQWlyLmxvY2FsICjosKLmoJHmtLIp\nMUQwQgYDVQQDDDtta2NlcnQgeGllc2h1emhvdUB4aWVzaHV6aG91cy1NYWNCb29r\nLUFpci5sb2NhbCAo6LCi5qCR5rSyKTAeFw0yMzA5MjQxMzA1MjdaFw0yNTEyMjQx\nMzA1MjdaMGgxJzAlBgNVBAoTHm1rY2VydCBkZXZlbG9wbWVudCBjZXJ0aWZpY2F0\nZTE9MDsGA1UECww0eGllc2h1emhvdUB4aWVzaHV6aG91cy1NYWNCb29rLUFpci5s\nb2NhbCAo6LCi5qCR5rSyKTCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEB\nALuJ8lYEj9uf4iE9hguASq7re87Np+zJc2x/eqr1cR/SgXRStBsjxqI7i3xwMRqX\nAuhAnM6ktlGuqidl7D9y6AN/UchqgX8AetslRJTpCcEDfL/q24zy0MqOS0FlYEgh\ns4PIjWsSNoglBDeaIdUpN9cM/64IkAAtHndNt2p2vPfjrPeixLjese096SKEnZM/\nxBdWF491hx06IyzjtWKqLm9OUmYZB9d/gDGnDsKpqClw8m95opKD4TBHAoE//WvI\nm1mZnjNTNR27vVbmnc57d2Lx2Ib2eqJG5zMsP2hPBoqS8CKEwMRFLHAcclNkI67U\nkcSEGaWgr15QGHJPN/FtjDsCAwEAAaN+MHwwDgYDVR0PAQH/BAQDAgWgMBMGA1Ud\nJQQMMAoGCCsGAQUFBwMBMB8GA1UdIwQYMBaAFJo0y9bYUM/OuenDjsJ1RyHJfL3n\nMDQGA1UdEQQtMCuCBm1lLmRldoIJbG9jYWxob3N0hwR/AAABhxAAAAAAAAAAAAAA\nAAAAAAABMA0GCSqGSIb3DQEBCwUAA4IBgQAlQbow3+4UyQx+E+J0RwmHBltU6i+K\nsoFfza6FWRfAbTyv+4KEWl2mx51IfHhJHYZvsZqPqGWxm5UvBecskegDExFMNFVm\nO5QixydQzHHY2krmBwmDZ6Ao88oW/qw4xmMUhzKAZbsqeQyE/uiUdyI4pfDcduLB\nrol31g9OFsgwZrZr0d1ZiezeYEhemnSlh9xRZW3veKx9axgFttzCMmWdpGTCvnav\nZVc3rB+KBMjdCwsS37zmrNm9syCjW1O5a1qphwuMpqSnDHBgKWNpbsgqyZM0oyOc\n9Bkja+BV5wFO+4zH5WtestcrNMeoQ83a5lI0m42u/bUEJ/T/5BQBSFidNuvS7Ylw\nIZpXa00xvlnm1BOHOfRI4Ehlfa5jmfcdnrGkQLGjiyygQtKcc7rOXGK+mSeyxwhs\nsIARwslSQd4q0dbYTPKvvUHxTYiCv78vQBAsE15T2GGS80pAFDBW9vOf3upANvOf\nEHjKf0Dweb4ppL4ddgeAKU5V0qn76K2fFaE=\n-----END CERTIFICATE-----\n";
+        // spellchecker:on
+        let ca_bundle = dir.path().join("ca-bundle.crt");
+        std::fs::write(&ca_bundle, format!("{cert_pem}\n{cert_pem}")).unwrap();
+        assert_eq!(true, build_k8s_client(&ca_bundle).is_ok());
+
+        let bad_ca = dir.path().join("bad-ca.crt");
+        std::fs::write(&bad_ca, "not-a-pem").unwrap();
+        assert_eq!(true, build_k8s_client(&bad_ca).is_ok());
+
+        // 2. PortFilter::{Any, Number} and single EndpointSlice + unexpected JSON rejection
+        //    + attach_bearer_over_http=false + on-disk token rotation.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seq = Arc::new(AtomicUsize::new(0));
+        let seen_reqs = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_bg = seen_reqs.clone();
+
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let idx = seq.fetch_add(1, Ordering::Relaxed);
+                let seen_bg = seen_bg.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::with_capacity(1024);
+                    let mut tmp = [0u8; 1024];
+                    loop {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    if let Ok(mut g) = seen_bg.try_lock() {
+                        g.push(String::from_utf8_lossy(&buf).into_owned());
+                    }
+                    let body = match idx {
+                        // Single EndpointSlice with two ports (PortFilter::Any collects both).
+                        0 => {
+                            r#"{"kind":"EndpointSlice","ports":[{"port":8081},{"port":8082}],"endpoints":[{"addresses":["127.0.0.1","::1"],"conditions":{"ready":true}}]}"#
+                        },
+                        // Unexpected HTTP 200 JSON (Status Failure): must NOT wipe last_backends!
+                        1 => {
+                            r#"{"kind":"Status","status":"Failure","message":"forbidden"}"#
+                        },
+                        // Single EndpointSlice with empty ports -> falls back to default_port (80) or filter port.
+                        _ => {
+                            r#"{"kind":"EndpointSlice","ports":[],"endpoints":[{"addresses":["127.0.0.2"],"conditions":{"ready":true}}]}"#
+                        },
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let tok_file = dir.path().join("sa.token");
+        std::fs::write(&tok_file, "tok-v1").unwrap();
+
+        // attach_bearer_over_http = false omits Bearer header over cleartext HTTP.
+        let backends_no_http_tok = new_k8s_backends_with_paths(
+            &Discovery::new(vec![format!(
+                "http://{addr}/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/es1"
+            )])
+            .with_ipv4_only(true),
+            tok_file.clone(),
+            Path::new("/nonexistent"),
+            DEFAULT_SA_NAMESPACE_PATH,
+            false,
+        )
+        .unwrap();
+
+        // Poll 1: Single EndpointSlice (Any ports, ipv4_only filters out ::1).
+        backends_no_http_tok.update(|_| {}).await.unwrap();
+        let set1: Vec<String> = backends_no_http_tok
+            .get_backend()
+            .iter()
+            .map(|b| b.addr.to_string())
+            .collect();
+        assert_eq!(
+            vec!["127.0.0.1:8081".to_string(), "127.0.0.1:8082".to_string()],
+            set1
+        );
+
+        // Poll 2: Unexpected HTTP 200 Status JSON retains previous backends via fallback.
+        backends_no_http_tok.update(|_| {}).await.unwrap();
+        let retained: Vec<String> = backends_no_http_tok
+            .get_backend()
+            .iter()
+            .map(|b| b.addr.to_string())
+            .collect();
+        assert_eq!(set1, retained);
+
+        // Poll 3: Empty ports in slice falls back to default_port (80).
+        backends_no_http_tok.update(|_| {}).await.unwrap();
+        let set3: Vec<String> = backends_no_http_tok
+            .get_backend()
+            .iter()
+            .map(|b| b.addr.to_string())
+            .collect();
+        assert_eq!(vec!["127.0.0.2:80".to_string()], set3);
+
+        // Verify no Bearer token leaked over cleartext HTTP when attach_bearer_over_http=false.
+        {
+            let reqs = seen_reqs.lock().await;
+            assert_eq!(
+                false,
+                reqs.iter()
+                    .any(|r| r.to_ascii_lowercase().contains("authorization:")),
+                "{reqs:?}"
+            );
+        }
+
+        // Token rotation on disk sends updated Bearer token on subsequent poll.
+        let tok_backends = new_k8s_backends_with_paths(
+            &Discovery::new(vec![format!(
+                "http://{addr}/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/es1?port=9443"
+            )]),
+            tok_file.clone(),
+            Path::new("/nonexistent"),
+            DEFAULT_SA_NAMESPACE_PATH,
+            true,
+        )
+        .unwrap();
+        tok_backends.update(|_| {}).await.unwrap();
+        let numbered: Vec<String> = tok_backends
+            .get_backend()
+            .iter()
+            .map(|b| b.addr.to_string())
+            .collect();
+        assert_eq!(vec!["127.0.0.2:9443".to_string()], numbered);
+
+        std::fs::write(&tok_file, "tok-v2").unwrap();
+        tok_backends.update(|_| {}).await.unwrap();
+        let reqs = seen_reqs.lock().await;
+        assert_eq!(true, reqs.iter().any(|r| r.contains("Bearer tok-v1")));
+        assert_eq!(true, reqs.iter().any(|r| r.contains("Bearer tok-v2")));
 
         task.abort();
     }

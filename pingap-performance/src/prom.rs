@@ -3589,6 +3589,125 @@ mod tests {
     }
 
     #[test]
+    fn test_stream_prometheus_recreated_open_conn_and_stale_generation() {
+        let p = new_prometheus("pingap").unwrap();
+
+        // First connection is open before any closed-connection or byte counters arrive.
+        p.refresh_stream_metrics_from(&crate::StreamMetricsSnapshot {
+            active: vec![("edge".to_string(), 1)],
+            connections: vec![],
+            bytes: vec![],
+            generations: vec![("edge".to_string(), 2)],
+        });
+        let buf = gather_text(&p);
+        assert_eq!(
+            Some("1".to_string()),
+            metric_value(
+                &buf,
+                "pingap_stream_active_connections{",
+                &["stream=\"edge\""]
+            ),
+            "{buf}"
+        );
+        assert_eq!(
+            None,
+            metric_value(
+                &buf,
+                "pingap_stream_connections_total{",
+                &["stream=\"edge\""]
+            ),
+            "{buf}"
+        );
+        assert_eq!(
+            None,
+            metric_value(
+                &buf,
+                "pingap_stream_bytes_total{",
+                &["stream=\"edge\""]
+            ),
+            "{buf}"
+        );
+
+        // Current generation 2 records traffic.
+        p.refresh_stream_metrics_from(&crate::StreamMetricsSnapshot {
+            active: vec![("edge".to_string(), 2)],
+            connections: vec![(
+                ("edge".to_string(), "up1".to_string(), "ok".to_string()),
+                3,
+            )],
+            bytes: vec![(("edge".to_string(), "tx"), 42)],
+            generations: vec![("edge".to_string(), 2)],
+        });
+        let buf = gather_text(&p);
+        assert_eq!(
+            Some("2".to_string()),
+            metric_value(
+                &buf,
+                "pingap_stream_active_connections{",
+                &["stream=\"edge\""]
+            ),
+            "{buf}"
+        );
+        assert_eq!(
+            Some("3".to_string()),
+            metric_value(
+                &buf,
+                "pingap_stream_connections_total{",
+                &["stream=\"edge\"", "upstream=\"up1\"", "result=\"ok\""]
+            ),
+            "{buf}"
+        );
+        assert_eq!(
+            Some("42".to_string()),
+            metric_value(
+                &buf,
+                "pingap_stream_bytes_total{",
+                &["stream=\"edge\"", "direction=\"tx\""]
+            ),
+            "{buf}"
+        );
+
+        // Stale snapshot (generation 1 < seen 2) is ignored for active, connections, and bytes.
+        p.refresh_stream_metrics_from(&crate::StreamMetricsSnapshot {
+            active: vec![("edge".to_string(), 99)],
+            connections: vec![(
+                ("edge".to_string(), "up1".to_string(), "ok".to_string()),
+                500,
+            )],
+            bytes: vec![(("edge".to_string(), "tx"), 999)],
+            generations: vec![("edge".to_string(), 1)],
+        });
+        let buf = gather_text(&p);
+        assert_eq!(
+            None,
+            metric_value(
+                &buf,
+                "pingap_stream_active_connections{",
+                &["stream=\"edge\""]
+            ),
+            "{buf}"
+        );
+        assert_eq!(
+            Some("3".to_string()),
+            metric_value(
+                &buf,
+                "pingap_stream_connections_total{",
+                &["stream=\"edge\"", "upstream=\"up1\"", "result=\"ok\""]
+            ),
+            "{buf}"
+        );
+        assert_eq!(
+            Some("42".to_string()),
+            metric_value(
+                &buf,
+                "pingap_stream_bytes_total{",
+                &["stream=\"edge\"", "direction=\"tx\""]
+            ),
+            "{buf}"
+        );
+    }
+
+    #[test]
     fn test_upstream_backend_healthy_metrics() {
         type UpstreamEntryList = Vec<(String, Arc<pingap_upstream::Upstream>)>;
         struct TestUpstreams(Arc<Mutex<UpstreamEntryList>>);
@@ -4158,6 +4277,45 @@ mod tests {
         let _ = th_b.join();
     }
 
+    #[test]
+    fn test_parse_push_metrics_target_auth_hostname_and_handle_noop() {
+        let target = parse_push_metrics_target(
+            " https://prom_u:s3cr3t@127.0.0.1:9443/metrics/job/$HOSTNAME?interval=15s ",
+        )
+        .unwrap();
+        assert_eq!("prom_u", target.username);
+        assert_eq!(Some("s3cr3t".to_string()), target.password);
+        assert_eq!(Duration::from_secs(15), target.interval);
+        assert_eq!(
+            true,
+            target
+                .url
+                .starts_with("https://127.0.0.1:9443/metrics/job/")
+        );
+        assert_eq!(false, target.url.contains("prom_u"));
+        assert_eq!(false, target.url.contains("s3cr3t"));
+        assert_eq!(false, target.url.contains("$HOSTNAME"));
+        assert_eq!(true, target.url.contains(pingap_core::get_hostname()));
+
+        let handle = PrometheusPushHandle::new(None);
+        handle.update(None);
+        assert_eq!(0, handle.version.load(Ordering::Acquire));
+
+        handle.update(Some(target.clone()));
+        assert_eq!(1, handle.version.load(Ordering::Acquire));
+
+        // Re-applying an equal PushMetricsTarget must be a no-op.
+        handle.update(Some(target));
+        assert_eq!(1, handle.version.load(Ordering::Acquire));
+
+        let other = parse_push_metrics_target(
+            "https://127.0.0.1:9444/metrics/job/other?interval=30s",
+        )
+        .unwrap();
+        handle.update(Some(other));
+        assert_eq!(2, handle.version.load(Ordering::Acquire));
+    }
+
     #[tokio::test]
     async fn test_llm_token_counters_and_cleanup() {
         let mock_io = Builder::new()
@@ -4304,6 +4462,106 @@ mod tests {
                 ]
             ),
             "{buf}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_record_llm_tokens_partial_and_zero_counts() {
+        let input = b"GET / HTTP/1.1\r\nHost: ai.test\r\n\r\n";
+        let mock_io = Builder::new().read(input).build();
+        let mut session = Session::new_h1(Box::new(mock_io));
+        session.read_request().await.unwrap();
+
+        let p = new_prometheus("pingap").unwrap();
+        let send = |usage: pingap_core::LlmTokenUsage| {
+            p.on_request_start();
+            p.on_location_matched("loc");
+            p.after(
+                &session,
+                &Ctx {
+                    state: RequestState {
+                        status: Some(StatusCode::OK),
+                        ..Default::default()
+                    },
+                    upstream: pingap_core::UpstreamInfo {
+                        name: "up".into(),
+                        location: "loc".into(),
+                        ..Default::default()
+                    },
+                    features: Some(Box::new(Features {
+                        llm_usage: Some(usage),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+            );
+        };
+
+        send(pingap_core::LlmTokenUsage {
+            prompt_tokens: None,
+            completion_tokens: None,
+            total_tokens: None,
+        });
+        send(pingap_core::LlmTokenUsage {
+            prompt_tokens: Some(0),
+            completion_tokens: Some(0),
+            total_tokens: Some(0),
+        });
+        let empty = gather_text(&p);
+        assert_eq!(
+            None,
+            metric_value(&empty, "pingap_llm_tokens_total{", &[]),
+            "{empty}"
+        );
+
+        send(pingap_core::LlmTokenUsage {
+            prompt_tokens: Some(40),
+            completion_tokens: None,
+            total_tokens: Some(40),
+        });
+        let prompt_only = gather_text(&p);
+        assert_eq!(
+            Some("40".to_string()),
+            metric_value(
+                &prompt_only,
+                "pingap_llm_tokens_total{",
+                &["location=\"loc\"", "upstream=\"up\"", "kind=\"prompt\""]
+            ),
+            "{prompt_only}"
+        );
+        assert_eq!(
+            None,
+            metric_value(
+                &prompt_only,
+                "pingap_llm_tokens_total{",
+                &["location=\"loc\"", "upstream=\"up\"", "kind=\"completion\""]
+            ),
+            "{prompt_only}"
+        );
+
+        send(pingap_core::LlmTokenUsage {
+            prompt_tokens: None,
+            completion_tokens: Some(12),
+            total_tokens: Some(12),
+        });
+        let both = gather_text(&p);
+        assert_eq!(
+            Some("40".to_string()),
+            metric_value(
+                &both,
+                "pingap_llm_tokens_total{",
+                &["location=\"loc\"", "upstream=\"up\"", "kind=\"prompt\""]
+            ),
+            "{both}"
+        );
+        assert_eq!(
+            Some("12".to_string()),
+            metric_value(
+                &both,
+                "pingap_llm_tokens_total{",
+                &["location=\"loc\"", "upstream=\"up\"", "kind=\"completion\""]
+            ),
+            "{both}"
         );
     }
 

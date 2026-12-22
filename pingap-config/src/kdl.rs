@@ -1590,4 +1590,35 @@ cooldown_status_codes = ["429"]
         let single_orig: TomlValue = toml::from_str(single_toml).unwrap();
         assert_eq!(single_orig, single_rt);
     }
+
+    #[test]
+    fn test_uri_block_and_discovery_urls_kdl_roundtrip() {
+        let toml_input = r#"
+[upstreams.http_sd]
+discovery = "http"
+addrs = ["http://127.0.0.1:8080/endpoints?port=9001 2"]
+
+[upstreams.consul_sd]
+discovery = "consul"
+addrs = ["http://127.0.0.1:8500/v1/health/service/api?passing=true&dc=us1 3"]
+
+[upstreams.k8s_sd]
+discovery = "kubernetes"
+addrs = ["https://k8s.internal:6443/apis/discovery.k8s.io/v1/namespaces/prod/endpointslices?port_name=http&labelSelector=app%3Dweb 4"]
+
+[plugins.waf]
+category = "uri_block"
+presets = ["sqli_xss"]
+headers = ["User-Agent"]
+max_body_bytes = "64KiB"
+"#;
+        let kdl_str = convert_toml_to_kdl(toml_input).unwrap();
+        let toml_back = convert_kdl_to_toml(&kdl_str).unwrap();
+        let orig: TomlValue = toml::from_str(toml_input).unwrap();
+        let rt: TomlValue = toml::from_str(&toml_back).unwrap();
+        assert_eq!(orig, rt);
+        let cfg =
+            crate::convert_pingap_config(toml_back.as_bytes(), false).unwrap();
+        cfg.validate().unwrap();
+    }
 }

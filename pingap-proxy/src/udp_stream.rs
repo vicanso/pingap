@@ -1520,7 +1520,6 @@ impl UdpListenerState {
             });
             return;
         }
-        stream_connection_open(&self.name);
         let session_id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
         let reply_source_ip = listener_local
             .is_some_and(|l| l.ip().is_unspecified())
@@ -1547,6 +1546,7 @@ impl UdpListenerState {
         {
             return;
         }
+        stream_connection_open(&self.name);
         self.in_flight_tasks.fetch_add(1, Ordering::AcqRel);
         tokio::spawn(run_udp_session_replies(SessionReplyArgs {
             state: self.clone(),
@@ -3974,6 +3974,233 @@ mod tests {
         let _ = stop_tx.send(true);
         let _ = proxy_task.await;
         primary_task.abort();
+        fb_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_udp_stream_non_failover_errors_zero_responses_and_session_limit_leak_guard()
+     {
+        // 1. `"proxy_protocol_unsupported"` and `"datagram_too_large"` must NOT
+        //    fail over to `fallback_upstream`.
+        let (fb_addr, mut fb_rx, fb_task) = spawn_tagged_udp_echo(b"FB:").await;
+        let (p_addr, _p_rx, p_task) = spawn_tagged_udp_echo(b"PRI:").await;
+
+        let p_v1 = make_upstream("p_v1", &[p_addr.to_string()], Some("v1"));
+        let p_v2 = make_upstream("p_v2", &[p_addr.to_string()], Some("v2"));
+        let fb_up = make_upstream("fb", &[fb_addr.to_string()], None);
+        let mut up_map = AHashMap::new();
+        up_map.insert("p_v1".to_string(), p_v1);
+        up_map.insert("p_v2".to_string(), p_v2);
+        up_map.insert("fb".to_string(), fb_up);
+
+        let client_addr: SocketAddr = "127.0.0.1:41111".parse().unwrap();
+        let listener_local: SocketAddr = "127.0.0.1:51111".parse().unwrap();
+
+        let conf_v1 = StreamConf {
+            addr: "127.0.0.1:0".to_string(),
+            protocol: Some("udp".to_string()),
+            upstream: Some("p_v1".to_string()),
+            fallback_upstream: Some("fb".to_string()),
+            ..Default::default()
+        };
+        let rt_v1 = StreamRuntime::try_from_conf("udp-v1", &conf_v1).unwrap();
+        let state = UdpListenerState {
+            name: "udp-v1".to_string(),
+            reuse_port: true,
+            stream_provider: StaticStreams::new("udp-v1", &conf_v1),
+            upstream_provider: Arc::new(StaticUpstreams(up_map)),
+            access_logger: Arc::new(ArcSwap::from_pointee(
+                ActiveAccessLogger::default(),
+            )),
+            active_sessions: Arc::new(AtomicUsize::new(0)),
+            sessions: Arc::new(UdpSessionMap::new()),
+            next_session_id: Arc::new(AtomicU64::new(1)),
+            in_flight_tasks: Arc::new(AtomicUsize::new(0)),
+            drain_notify: Arc::new(Notify::new()),
+        };
+
+        let mut target = "p_v1".to_string();
+        assert_eq!(
+            Err("proxy_protocol_unsupported"),
+            state
+                .dial_udp_with_fallback(
+                    &rt_v1,
+                    &mut target,
+                    client_addr,
+                    Some(listener_local),
+                    b"hello",
+                )
+                .await
+                .map(|_| ())
+        );
+
+        let conf_v2 = StreamConf {
+            addr: "127.0.0.1:0".to_string(),
+            protocol: Some("udp".to_string()),
+            upstream: Some("p_v2".to_string()),
+            fallback_upstream: Some("fb".to_string()),
+            ..Default::default()
+        };
+        let rt_v2 = StreamRuntime::try_from_conf("udp-v2", &conf_v2).unwrap();
+        let mut target2 = "p_v2".to_string();
+        let huge = vec![b'x'; 65_500];
+        assert_eq!(
+            Err("datagram_too_large"),
+            state
+                .dial_udp_with_fallback(
+                    &rt_v2,
+                    &mut target2,
+                    client_addr,
+                    Some(listener_local),
+                    &huge,
+                )
+                .await
+                .map(|_| ())
+        );
+        assert_eq!(true, fb_rx.try_recv().is_err());
+
+        // 2. `udp_responses = Some(0)` fails over from dead primary to backup and
+        //    logs immediate session without retaining a session in `sessions`.
+        let dead_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_sock.local_addr().unwrap();
+        drop(dead_sock);
+
+        let primary_unhealthy = Arc::new(
+            Upstream::new(
+                "zero_pri",
+                &UpstreamConf {
+                    addrs: vec![dead_addr.to_string()],
+                    health_check: Some(
+                        "udp://zero_pri?send=PING&expect=PONG&read_timeout=20ms&failure=1"
+                            .to_string(),
+                    ),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap(),
+        );
+        primary_unhealthy.run_health_check().await.unwrap();
+
+        let (log_tx, mut log_rx) = tokio::sync::mpsc::channel(16);
+        let conf_zero = StreamConf {
+            addr: "127.0.0.1:0".to_string(),
+            protocol: Some("udp".to_string()),
+            upstream: Some("zero_pri".to_string()),
+            fallback_upstream: Some("fb".to_string()),
+            udp_responses: Some(0),
+            max_connections: Some(1),
+            access_log: Some("{stream} {upstream} {result}".to_string()),
+            ..Default::default()
+        };
+        let mut up_zero = AHashMap::new();
+        up_zero.insert("zero_pri".to_string(), primary_unhealthy);
+        up_zero.insert(
+            "fb".to_string(),
+            make_upstream("fb", &[fb_addr.to_string()], None),
+        );
+
+        let state_zero = UdpListenerState {
+            name: "udp-zero".to_string(),
+            reuse_port: true,
+            stream_provider: StaticStreams::new("udp-zero", &conf_zero),
+            upstream_provider: Arc::new(StaticUpstreams(up_zero)),
+            access_logger: Arc::new(ArcSwap::from_pointee(
+                ActiveAccessLogger {
+                    sink_key: None,
+                    to_application: false,
+                    sender: Some(log_tx),
+                },
+            )),
+            active_sessions: Arc::new(AtomicUsize::new(0)),
+            sessions: Arc::new(UdpSessionMap::new()),
+            next_session_id: Arc::new(AtomicU64::new(1)),
+            in_flight_tasks: Arc::new(AtomicUsize::new(0)),
+            drain_notify: Arc::new(Notify::new()),
+        };
+
+        let sock =
+            bind_udp_socket("127.0.0.1:0".parse().unwrap(), true).unwrap();
+        let proxy_addr = sock.local_addr().unwrap();
+        let state_ref = state_zero.clone();
+        let (stop_tx, shutdown) = tokio::sync::watch::channel(false);
+        let proxy_task = tokio::spawn(serve_udp_listener_socket(
+            state_zero,
+            Arc::new(sock),
+            shutdown,
+        ));
+
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client.send_to(b"one-way", proxy_addr).await.unwrap();
+        let received =
+            tokio::time::timeout(Duration::from_secs(1), fb_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(b"one-way", received.0.as_slice());
+
+        let log_line = String::from_utf8(
+            tokio::time::timeout(Duration::from_secs(1), log_rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(log_line.contains("udp-zero fb ok"), "{log_line}");
+        assert_eq!(0, state_ref.active_sessions.load(Ordering::Relaxed));
+        assert_eq!(0, state_ref.sessions.len());
+
+        // 3. `max_sessions` limit rejection inside `UdpSessionMap::try_insert` does
+        //    not leak `active_sessions` when paired with `try_acquire_connection`.
+        let sock_existing =
+            Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let handle1 = Arc::new(UdpSessionHandle {
+            id: 1,
+            upstream_name: "fb".into(),
+            backend_str: fb_addr.to_string().into(),
+            backend_addr: fb_addr,
+            upstream_sock: sock_existing.clone(),
+            proxy_header: None,
+            tx_bytes: AtomicU64::new(0),
+            last_activity_ms: AtomicU64::new(0),
+            gate: UdpSessionGate::new(1),
+        });
+        let handle2 = Arc::new(UdpSessionHandle {
+            id: 2,
+            upstream_name: "fb".into(),
+            backend_str: fb_addr.to_string().into(),
+            backend_addr: fb_addr,
+            upstream_sock: sock_existing,
+            proxy_header: None,
+            tx_bytes: AtomicU64::new(0),
+            last_activity_ms: AtomicU64::new(0),
+            gate: UdpSessionGate::new(1),
+        });
+        let c1: SocketAddr = "127.0.0.1:42001".parse().unwrap();
+        let c2: SocketAddr = "127.0.0.1:42002".parse().unwrap();
+        let g1 = try_acquire_connection(&state_ref.active_sessions, Some(2))
+            .unwrap();
+        assert_eq!(true, state_ref.sessions.try_insert(c1, handle1, Some(1)));
+        assert_eq!(1, state_ref.active_sessions.load(Ordering::Relaxed));
+        {
+            let _g2 =
+                try_acquire_connection(&state_ref.active_sessions, Some(2))
+                    .unwrap();
+            assert_eq!(
+                false,
+                state_ref.sessions.try_insert(c2, handle2, Some(1))
+            );
+        }
+        // `_g2` dropped on insertion rejection -> `active_sessions` remains 1, no leak.
+        assert_eq!(1, state_ref.active_sessions.load(Ordering::Relaxed));
+        state_ref.sessions.remove(c1, 1);
+        drop(g1);
+        assert_eq!(0, state_ref.active_sessions.load(Ordering::Relaxed));
+
+        let _ = stop_tx.send(true);
+        let _ = proxy_task.await;
+        p_task.abort();
         fb_task.abort();
     }
 }

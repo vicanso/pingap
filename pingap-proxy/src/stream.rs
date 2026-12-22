@@ -4624,4 +4624,178 @@ mod tests {
         let _ = stop_tx.send(true);
         fb_task.abort();
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_tcp_stream_sni_fallback_replays_client_hello_and_failure_edges()
+     {
+        let dead_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_l.local_addr().unwrap();
+        drop(dead_l);
+
+        let (fb_addr, fb_task) = spawn_tagged_tcp_echo(b"SNIFB:").await;
+
+        let mut up_map = AHashMap::new();
+        up_map.insert(
+            "sni_primary".to_string(),
+            make_upstream("sni_primary", &[dead_addr.to_string()], None),
+        );
+        up_map.insert(
+            "sni_backup".to_string(),
+            make_upstream("sni_backup", &[fb_addr.to_string()], None),
+        );
+
+        let (log_tx, mut log_rx) = tokio::sync::mpsc::channel(16);
+        let conf = StreamConf {
+            addr: "127.0.0.1:0".to_string(),
+            upstream: Some("sni_default".to_string()),
+            sni_routes: Some(std::collections::BTreeMap::from([(
+                "api.example.com".to_string(),
+                "sni_primary".to_string(),
+            )])),
+            fallback_upstream: Some("sni_backup".to_string()),
+            access_log: Some("{stream} {sni} {upstream} {result}".to_string()),
+            ..Default::default()
+        };
+        let stream_name = format!("tcp-sni-fb-{}", std::process::id());
+        let app = Arc::new(
+            StreamApp::new(
+                stream_name.clone(),
+                StaticStreams::new(&stream_name, &conf),
+                Arc::new(StaticUpstreams(up_map)),
+            )
+            .with_access_logger_handle(Arc::new(
+                ArcSwap::from_pointee(ActiveAccessLogger {
+                    sink_key: None,
+                    to_application: false,
+                    sender: Some(log_tx),
+                }),
+            )),
+        );
+        let (proxy_addr, stop_tx) = spawn_stream_proxy(app.clone());
+
+        let hello = client_hello_records(
+            &client_hello_body(
+                0x0303,
+                &[0x1301],
+                Some(&[(0x0000, sni_ext("api.example.com"))]),
+            ),
+            24,
+        );
+        let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+        for piece in hello.chunks(19) {
+            client.write_all(piece).await.unwrap();
+            tokio::task::yield_now().await;
+        }
+        client.write_all(b"TAIL").await.unwrap();
+        client.shutdown().await.unwrap();
+
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).await.unwrap();
+        assert_eq!(true, reply.starts_with(b"SNIFB:"));
+        assert_eq!(&hello[..], &reply[6..6 + hello.len()]);
+        assert_eq!(&b"TAIL"[..], &reply[6 + hello.len()..]);
+
+        let log1 = String::from_utf8(
+            timeout(Duration::from_secs(1), log_rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            log1.contains(&format!(
+                "{stream_name} api.example.com sni_backup ok"
+            )),
+            "{log1}"
+        );
+
+        let _ = stop_tx.send(true);
+        fb_task.abort();
+
+        // Both primary and fallback failing returns connect_failed without panic.
+        let dead_fb_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_fb_addr = dead_fb_l.local_addr().unwrap();
+        drop(dead_fb_l);
+        let mut up_both_dead = AHashMap::new();
+        up_both_dead.insert(
+            "sni_primary".to_string(),
+            make_upstream("sni_primary", &[dead_addr.to_string()], None),
+        );
+        up_both_dead.insert(
+            "sni_backup".to_string(),
+            make_upstream("sni_backup", &[dead_fb_addr.to_string()], None),
+        );
+        let app_dead = StreamApp::new(
+            "dead-both".to_string(),
+            StaticStreams::new("dead-both", &conf),
+            Arc::new(StaticUpstreams(up_both_dead)),
+        );
+        let runtime =
+            StreamRuntime::try_from_conf(&stream_name, &conf).unwrap();
+        let params = RelayParams {
+            client_addr: None,
+            local_addr: None,
+            peeked_bytes: b"abc",
+            client_eof: false,
+            terminated_tls: false,
+        };
+        let (_, shutdown_live) = tokio::sync::watch::channel(false);
+        let mut state_both_fail = StreamRunState {
+            upstream: "sni_primary".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            Err("connect_failed"),
+            app_dead
+                .dial_with_fallback(
+                    &runtime,
+                    "sni_primary",
+                    &params,
+                    &shutdown_live,
+                    &mut state_both_fail,
+                )
+                .await
+                .map(|_| ())
+        );
+        assert_eq!("sni_backup", state_both_fail.upstream);
+
+        // Shutdown abort must NOT fail over to `sni_backup`.
+        let (fb2_addr, fb2_task) = spawn_tagged_tcp_echo(b"FB2:").await;
+        let mut up_map2 = AHashMap::new();
+        up_map2.insert(
+            "sni_primary".to_string(),
+            make_upstream("sni_primary", &[dead_addr.to_string()], None),
+        );
+        up_map2.insert(
+            "sni_backup".to_string(),
+            make_upstream("sni_backup", &[fb2_addr.to_string()], None),
+        );
+        let app2 = StreamApp::new(
+            "sd-test".to_string(),
+            StaticStreams::new("sd-test", &conf),
+            Arc::new(StaticUpstreams(up_map2)),
+        );
+        let (sd_tx, sd_rx) = tokio::sync::watch::channel(true);
+        let mut state_sd = StreamRunState {
+            upstream: "sni_primary".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            Err("shutdown"),
+            app2.dial_with_fallback(
+                &runtime,
+                "sni_primary",
+                &params,
+                &sd_rx,
+                &mut state_sd,
+            )
+            .await
+            .map(|_| ())
+        );
+        assert_eq!("sni_primary", state_sd.upstream);
+        drop(sd_tx);
+        fb2_task.abort();
+    }
 }

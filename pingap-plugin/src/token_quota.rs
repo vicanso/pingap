@@ -25,16 +25,52 @@ use pingap_config::{PluginCategory, PluginConf};
 use pingap_core::{
     Ctx, ExactRate, HttpHeader, HttpResponse, LlmTokenUsage, Plugin,
     PluginStep, RateLimitQuota, RequestPluginResult, ResponseBodyPluginResult,
-    ResponsePluginResult, ensure_verified_client_ip, get_cookie_value,
-    get_query_value, get_req_header_value,
+    ResponsePluginResult, UpstreamAttemptHook, ensure_verified_client_ip,
+    get_cookie_value, get_query_value, get_req_header_value,
 };
 use pingap_util::parse_duration;
-use pingora::http::ResponseHeader;
+use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::proxy::Session;
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::debug;
+
+const KNOWN_KEYS: [&str; 19] = [
+    "category",
+    "step",
+    "remark",
+    "tag",
+    "key",
+    "max",
+    "interval",
+    "max_keys",
+    "cluster_sync",
+    "sync_interval",
+    "headers",
+    "status",
+    "message",
+    "missing_key",
+    "dry_run",
+    "ensure_stream_usage",
+    "fallback_chars_per_token",
+    "prompt_weight",
+    "completion_weight",
+];
+
+struct StripUpstreamAcceptEncodingHook;
+
+impl UpstreamAttemptHook for StripUpstreamAcceptEncodingHook {
+    fn prepare_upstream_request(
+        &mut self,
+        _upstream_name: &str,
+        upstream_request: &mut RequestHeader,
+    ) -> pingora::Result<()> {
+        upstream_request.remove_header(&http::header::ACCEPT_ENCODING);
+        Ok(())
+    }
+}
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 
@@ -727,6 +763,14 @@ pub(crate) fn unread_keys(value: &PluginConf) -> Vec<String> {
             );
         }
     }
+    let known: HashSet<&str> = KNOWN_KEYS.into_iter().collect();
+    let mut unknown: Vec<String> = value
+        .keys()
+        .filter(|k| !known.contains(k.as_str()))
+        .map(|k| format!("unknown key \"{k}\""))
+        .collect();
+    unknown.sort();
+    found.extend(unknown);
     found
 }
 
@@ -917,6 +961,9 @@ impl Plugin for TokenQuota {
         }
         self.maybe_inject_stream_usage(session, ctx).await?;
         ctx.keep_response_body_plain(Some(&self.plain_types));
+        ctx.push_upstream_attempt_hook(Box::new(
+            StripUpstreamAcceptEncodingHook,
+        ));
         ctx.set_plugin_value(
             &self.state_key,
             TokenQuotaState {
@@ -2225,5 +2272,216 @@ ensure_stream_usage = true"#,
             .unwrap();
         assert_eq!(None, ctx_big.request_body_override());
         assert_eq!(false, s_big.as_mut().is_body_done());
+    }
+
+    #[tokio::test]
+    async fn test_accept_encoding_strip_stream_options_weights_tags_and_unread()
+    {
+        // 1. TokenQuota registers UpstreamAttemptHook stripping Accept-Encoding from outbound
+        //    upstream requests while keeping the client's Accept-Encoding intact on `session`.
+        let plugin = TokenQuota::new(&parse_conf(
+            r#"category = "token_quota"
+tag = "header"
+key = "x-tenant"
+max = 100
+interval = "1m""#,
+        ))
+        .unwrap();
+        let raw_ae = b"POST /v1/chat/completions HTTP/1.1\r\nHost: ai.example\r\nAccept-Encoding: gzip, br\r\nx-tenant: t-ae\r\n\r\n";
+        let mut s_ae =
+            Session::new_h1(Box::new(Builder::new().read(raw_ae).build()));
+        s_ae.read_request().await.unwrap();
+        let mut ctx_ae = Ctx::default();
+        plugin
+            .handle_request(PluginStep::Request, &mut s_ae, &mut ctx_ae)
+            .await
+            .unwrap();
+        assert_eq!(
+            Some("gzip, br"),
+            s_ae.req_header()
+                .headers
+                .get(http::header::ACCEPT_ENCODING)
+                .and_then(|v| v.to_str().ok())
+        );
+        let mut up_req = pingora::http::RequestHeader::build(
+            "POST",
+            b"/v1/chat/completions",
+            None,
+        )
+        .unwrap();
+        up_req
+            .insert_header(http::header::ACCEPT_ENCODING, "gzip, br")
+            .unwrap();
+        for hook in ctx_ae
+            .features
+            .as_mut()
+            .unwrap()
+            .upstream_attempt_hooks
+            .as_mut()
+            .unwrap()
+        {
+            hook.prepare_upstream_request("openai", &mut up_req)
+                .unwrap();
+        }
+        assert_eq!(None, up_req.headers.get(http::header::ACCEPT_ENCODING));
+
+        // 2. inject_stream_usage_json edge cases.
+        let injected_null: serde_json::Value = serde_json::from_slice(
+            &inject_stream_usage_json(
+                br#"{"stream":true,"stream_options":null}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(true, injected_null["stream_options"]["include_usage"]);
+
+        let injected_false: serde_json::Value = serde_json::from_slice(
+            &inject_stream_usage_json(
+                br#"{"stream":true,"stream_options":{"include_usage":false,"other":1}}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(true, injected_false["stream_options"]["include_usage"]);
+        assert_eq!(1, injected_false["stream_options"]["other"]);
+
+        assert_eq!(
+            None,
+            inject_stream_usage_json(
+                br#"{"stream":true,"stream_options":"invalid"}"#
+            )
+        );
+        assert_eq!(None, inject_stream_usage_json(br#"{"stream":"true"}"#));
+
+        // 3. total_tokens-only response under non-default weights & zero weights.
+        let weighted = TokenQuota::new(&parse_conf(
+            r#"category = "token_quota"
+tag = "header"
+key = "x-tenant"
+max = 1000
+prompt_weight = 2.0
+completion_weight = 4.0
+fallback_chars_per_token = 4"#,
+        ))
+        .unwrap();
+        let (_, _, total_only_usage) = run_json_exchange(
+            &weighted,
+            "x-tenant: total-only",
+            &[br#"{"usage":{"total_tokens":100}}"#],
+        )
+        .await;
+        assert_eq!(Some(100), total_only_usage.unwrap().total_tokens);
+        assert_eq!(100.0, weighted.rate.current_rate("total-only").0);
+
+        // Non-SSE JSON without usage never applies SSE fallback_chars_per_token (0 debit).
+        let (_, _, no_usage_json) = run_json_exchange(
+            &weighted,
+            "x-tenant: json-no-usage",
+            &[br#"{"choices":[]}"#],
+        )
+        .await;
+        assert_eq!(None, no_usage_json);
+        assert_eq!(0.0, weighted.rate.current_rate("json-no-usage").0);
+
+        // Completed SSE without usage estimates from data bytes.
+        let (_, _, no_usage_sse) = run_sse_exchange(
+            &weighted,
+            "x-tenant: sse-eof-fb",
+            &[b"data: 12345678\n\n", b"data: [DONE]\n\n"],
+        )
+        .await;
+        assert_eq!(None, no_usage_sse);
+        // 8 bytes / 4 = 2 * completion_weight(4.0) = 8.
+        assert_eq!(8.0, weighted.rate.current_rate("sse-eof-fb").0);
+
+        // Zero weights produce 0 debit while recording raw telemetry.
+        let zero_w = TokenQuota::new(&parse_conf(
+            r#"category = "token_quota"
+tag = "header"
+key = "x-tenant"
+max = 100
+prompt_weight = 0.0
+completion_weight = 0.0"#,
+        ))
+        .unwrap();
+        let (_, _, z_usage) = run_json_exchange(
+            &zero_w,
+            "x-tenant: z",
+            &[br#"{"usage":{"prompt_tokens":10,"completion_tokens":20,"total_tokens":30}}"#],
+        )
+        .await;
+        assert_eq!(Some(30), z_usage.unwrap().total_tokens);
+        assert_eq!(0.0, zero_w.rate.current_rate("z").0);
+
+        // 4. tag = "cookie" & tag = "query" (URL-encoded), custom status=402 & message.
+        for bad_status in [200, 600] {
+            assert_eq!(
+                true,
+                TokenQuota::new(&parse_conf(&format!(
+                    "category = \"token_quota\"\nmax = 10\nstatus = {bad_status}"
+                )))
+                .is_err()
+            );
+        }
+        let query_quota = TokenQuota::new(&parse_conf(
+            r#"category = "token_quota"
+tag = "query"
+key = "tenant"
+max = 5
+status = 402
+message = '{"error":"payment_required"}'
+headers = false"#,
+        ))
+        .unwrap();
+        query_quota.rate.add_tokens("team a", 5);
+        let raw_q =
+            b"POST /chat?tenant=team%20a HTTP/1.1\r\nHost: ai.example\r\n\r\n";
+        let mut s_q =
+            Session::new_h1(Box::new(Builder::new().read(raw_q).build()));
+        s_q.read_request().await.unwrap();
+        let mut ctx_q = Ctx::default();
+        let res_q = query_quota
+            .handle_request(PluginStep::Request, &mut s_q, &mut ctx_q)
+            .await
+            .unwrap();
+        assert_eq!(
+            true,
+            matches!(res_q, RequestPluginResult::Respond(r) if r.status == StatusCode::PAYMENT_REQUIRED && r.body == r#"{"error":"payment_required"}"#)
+        );
+        assert_eq!(None, ctx_q.state.rate_limit);
+
+        let cookie_quota = TokenQuota::new(&parse_conf(
+            r#"category = "token_quota"
+tag = "cookie"
+key = "session_tenant"
+max = 10"#,
+        ))
+        .unwrap();
+        let raw_c = b"POST /chat HTTP/1.1\r\nHost: ai.example\r\nCookie: session_tenant=ck1\r\n\r\n";
+        let mut s_c =
+            Session::new_h1(Box::new(Builder::new().read(raw_c).build()));
+        s_c.read_request().await.unwrap();
+        let mut ctx_c = Ctx::default();
+        cookie_quota
+            .handle_request(PluginStep::Request, &mut s_c, &mut ctx_c)
+            .await
+            .unwrap();
+        assert_eq!(
+            "ck1",
+            ctx_c
+                .get_plugin_value::<TokenQuotaState>(&cookie_quota.state_key)
+                .unwrap()
+                .key
+        );
+
+        // 5. KNOWN_KEYS unread_keys flags unknown keys like input_weight.
+        assert_eq!(
+            vec!["unknown key \"input_weight\"".to_string()],
+            unread_keys(&parse_conf(
+                r#"category = "token_quota"
+max = 100
+input_weight = 2.0"#
+            ))
+        );
     }
 }

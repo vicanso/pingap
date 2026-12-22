@@ -3542,4 +3542,79 @@ addrs = ["127.0.0.1:7080"]
         let loaded = mgr2.load_snapshots().await.unwrap();
         assert_eq!(vec![snap], loaded);
     }
+
+    #[tokio::test]
+    async fn test_memory_dir_and_etcd_config_manager_snapshots() {
+        use crate::storage::MAX_CONFIG_SNAPSHOTS;
+
+        // 1. Memory ConfigManager (with and without persistence path) has snapshots off.
+        let mem_plain =
+            new_memory_config_manager("[basic]\nname = \"m\"\n", None);
+        assert_eq!(false, mem_plain.support_snapshots());
+        assert_eq!(true, mem_plain.load_snapshots().await.unwrap().is_empty());
+
+        let path_dir = tempfile::tempdir().unwrap();
+        let persist_file = path_dir.path().join("mem.toml");
+        let mem_path = new_memory_config_manager(
+            "[basic]\nname = \"m\"\n",
+            Some(persist_file),
+        );
+        assert_eq!(false, mem_path.support_snapshots());
+        assert_eq!(true, mem_path.load_snapshots().await.unwrap().is_empty());
+
+        // 2. Directory modes (MultiByType and MultiByItem) persist snapshots cleanly
+        //    without triggering stale_layout_keys or layout migration errors.
+        for suffix in ["", "?separation"] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(
+                dir.path().join("basic.toml"),
+                "[basic]\nname = \"dir\"\n",
+            )
+            .unwrap();
+            let url = format!("{}{suffix}", dir.path().to_string_lossy());
+            let mgr = new_file_config_manager(&url).unwrap();
+            assert_eq!(true, mgr.support_snapshots());
+            let snap = ConfigSnapshot {
+                id: "5100-1".to_string(),
+                created_at: 5100,
+                source: "manual".to_string(),
+                remark: format!("dir{suffix}"),
+                hash: "abc".to_string(),
+                lines: 2,
+                toml: "[basic]\nname = \"dir\"\n".to_string(),
+            };
+            mgr.save_snapshot(&snap, MAX_CONFIG_SNAPSHOTS)
+                .await
+                .unwrap();
+            assert_eq!(true, mgr.stale_layout_keys().await.unwrap().is_empty());
+            assert_eq!(true, mgr.migrate_layout().await.is_ok());
+
+            let reopened = new_file_config_manager(&url).unwrap();
+            assert_eq!(vec![snap], reopened.load_snapshots().await.unwrap());
+        }
+
+        // 3. Etcd ConfigManager persists snapshots across instances.
+        let etcd_url = format!(
+            "etcd://127.0.0.1:2379/mgr-snap-{}?timeout=5s",
+            nanoid!(12)
+        );
+        let etcd_a = new_etcd_config_manager(&etcd_url).unwrap();
+        let etcd_b = new_etcd_config_manager(&etcd_url).unwrap();
+        assert_eq!(true, etcd_a.support_snapshots());
+        let snap_e = ConfigSnapshot {
+            id: "6000-1".to_string(),
+            created_at: 6000,
+            source: "manual".to_string(),
+            remark: "etcd-mgr".to_string(),
+            hash: "e123".to_string(),
+            lines: 1,
+            toml: "[basic]\nname = \"e\"\n".to_string(),
+        };
+        etcd_a
+            .save_snapshot(&snap_e, MAX_CONFIG_SNAPSHOTS)
+            .await
+            .unwrap();
+        assert_eq!(vec![snap_e], etcd_b.load_snapshots().await.unwrap());
+        crate::etcd_storage::test_cleanup_etcd_prefix(&etcd_url).await;
+    }
 }

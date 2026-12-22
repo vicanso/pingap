@@ -62,6 +62,8 @@ pub fn effective_upstreams_for_config(
         for up in [loc.upstream.as_deref(), loc.fallback_upstream.as_deref()]
             .into_iter()
             .flatten()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
         {
             non_udp_refs.insert(up);
         }
@@ -79,6 +81,8 @@ pub fn effective_upstreams_for_config(
         ]
         .into_iter()
         .flatten()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
         {
             targets.insert(up);
         }
@@ -86,7 +90,10 @@ pub fn effective_upstreams_for_config(
             && let Some(routes) = &stream.sni_routes
         {
             for upstream in routes.values() {
-                targets.insert(upstream.as_str());
+                let trimmed = upstream.trim();
+                if !trimmed.is_empty() {
+                    targets.insert(trimmed);
+                }
             }
         }
     }
@@ -494,6 +501,30 @@ mod tests {
                 ..Default::default()
             },
         );
+        cfg.upstreams.insert(
+            "shared_fallback".to_string(),
+            UpstreamConf {
+                addrs: vec!["127.0.0.1:5357".to_string()],
+                ..Default::default()
+            },
+        );
+        cfg.streams.insert(
+            "s_udp_with_shared_fb".to_string(),
+            StreamConf {
+                addr: "127.0.0.1:15356".to_string(),
+                protocol: Some("udp".to_string()),
+                upstream: Some("udp_only".to_string()),
+                fallback_upstream: Some(" shared_fallback ".to_string()),
+                ..Default::default()
+            },
+        );
+        cfg.locations.insert(
+            "http_shared_fb".to_string(),
+            LocationConf {
+                upstream: Some("shared_fallback".to_string()),
+                ..Default::default()
+            },
+        );
 
         let effective = effective_upstreams_for_config(&cfg);
         assert_eq!(Some("none"), effective["udp_only"].health_check.as_deref());
@@ -506,6 +537,7 @@ mod tests {
             effective["udp_explicit"].health_check.as_deref()
         );
         assert_eq!(None, effective["shared"].health_check.as_deref());
+        assert_eq!(None, effective["shared_fallback"].health_check.as_deref());
     }
 
     fn generate_ca_and_client(cn: &str) -> (String, String, String) {
@@ -728,6 +760,47 @@ mod tests {
             try_reload_upstream_tls_files(&with_missing, None).await;
         assert_eq!(Vec::<String>::new(), updated);
         assert_eq!(Vec::<String>::new(), errors);
+
+        // 8. Non-atomic two-file mTLS rotation (cert updated first -> key mismatch preserved,
+        //    then key updated -> recovers cleanly) + temporarily unlinked ca.pem resilience.
+        std::fs::write(&cert_path, &cert_v1).unwrap();
+        let _ = try_reload_upstream_tls_files(&configs, None).await;
+        let pre_split = provider.get("up_mtls").unwrap();
+        std::fs::write(&cert_path, &cert_v2).unwrap();
+        let (updated_split, errors_split) =
+            try_reload_upstream_tls_files(&configs, None).await;
+        assert_eq!(Vec::<String>::new(), updated_split);
+        assert_eq!(1, errors_split.len());
+        assert_eq!(
+            true,
+            Arc::ptr_eq(&pre_split, &provider.get("up_mtls").unwrap())
+        );
+
+        std::fs::write(&key_path, &key_v2).unwrap();
+        let (updated_sync, errors_sync) =
+            try_reload_upstream_tls_files(&configs, None).await;
+        assert_eq!(vec!["up_mtls".to_string()], updated_sync);
+        assert_eq!(Vec::<String>::new(), errors_sync);
+        assert_eq!(
+            false,
+            Arc::ptr_eq(&pre_split, &provider.get("up_mtls").unwrap())
+        );
+
+        let ca_before_unlink = provider.get("up_ca").unwrap();
+        std::fs::remove_file(&ca_path).unwrap();
+        let (updated_unlinked, errors_unlinked) =
+            try_reload_upstream_tls_files(&configs, None).await;
+        assert_eq!(Vec::<String>::new(), updated_unlinked);
+        assert_eq!(Vec::<String>::new(), errors_unlinked);
+        assert_eq!(
+            true,
+            Arc::ptr_eq(&ca_before_unlink, &provider.get("up_ca").unwrap())
+        );
+        std::fs::write(&ca_path, &ca_v2).unwrap();
+        let (updated_recreated, errors_recreated) =
+            try_reload_upstream_tls_files(&configs, None).await;
+        assert_eq!(vec!["up_ca".to_string()], updated_recreated);
+        assert_eq!(Vec::<String>::new(), errors_recreated);
 
         remove_unconfigured_upstreams(&HashMap::new());
     }

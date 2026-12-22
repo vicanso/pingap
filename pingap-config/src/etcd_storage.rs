@@ -944,6 +944,26 @@ impl Storage for EtcdStorage {
 }
 
 #[cfg(test)]
+pub(crate) async fn test_cleanup_etcd_prefix(url: &str) {
+    if let Ok(storage) = EtcdStorage::new(url) {
+        for path in [storage.path.as_str(), storage.snapshots_path.as_str()] {
+            let prefix = as_prefix(path);
+            if let Ok(items) = storage.fetch_prefix(&prefix).await {
+                for item in items {
+                    let key = item.key().to_vec();
+                    let _ = storage
+                        .with_kv(|mut kv| {
+                            let key = key.clone();
+                            async move { kv.delete(key, None).await }
+                        })
+                        .await;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
@@ -1408,5 +1428,65 @@ mod tests {
         assert_eq!("", node_b.fetch("basic.toml").await.unwrap());
 
         remove_all(&node_a, &node_a.snapshots_path).await;
+    }
+
+    #[tokio::test]
+    async fn test_etcd_storage_snapshots_isolation_and_edge_cases() {
+        use crate::storage::{ConfigSnapshot, MAX_CONFIG_SNAPSHOTS};
+
+        let prefix = format!("snaps-iso-{}", nanoid::nanoid!(12));
+        let node = local(&prefix, "timeout=5s");
+        let watcher = local(&prefix, "timeout=5s");
+
+        let mut observer = watcher.observe().await.unwrap();
+        let _ =
+            tokio::time::timeout(Duration::from_millis(200), observer.watch())
+                .await;
+
+        let snap_1 = ConfigSnapshot {
+            id: "1000-1".to_string(),
+            created_at: 1000,
+            source: "manual".to_string(),
+            remark: "first".to_string(),
+            hash: "h1".to_string(),
+            lines: 1,
+            toml: "[basic]\nname = \"v1\"\n".to_string(),
+        };
+        node.save_snapshot(&snap_1, MAX_CONFIG_SNAPSHOTS)
+            .await
+            .unwrap();
+
+        // Saving snapshots must neither appear in full `fetch("")` nor wake `observe()`.
+        assert_eq!("", watcher.fetch("").await.unwrap());
+        let watch_res =
+            tokio::time::timeout(Duration::from_millis(250), observer.watch())
+                .await;
+        assert_eq!(true, watch_res.is_err());
+
+        // Overwrite existing ID in place and keep=0 does not prune.
+        let snap_1_updated = ConfigSnapshot {
+            remark: "updated".to_string(),
+            ..snap_1
+        };
+        node.save_snapshot(&snap_1_updated, 0).await.unwrap();
+
+        // Corrupt JSON entry under `-snapshots` is skipped cleanly.
+        let corrupt_key =
+            format!("{}/corrupt.json", as_prefix(&node.snapshots_path));
+        node.with_kv(|mut kv| {
+            let corrupt_key = corrupt_key.clone();
+            async move { kv.put(corrupt_key, "{bad json", None).await }
+        })
+        .await
+        .unwrap();
+
+        let loaded = node.load_snapshots().await.unwrap();
+        assert_eq!(vec![snap_1_updated], loaded);
+
+        // Root prefix URL (`etcd://127.0.0.1:2379`) creates isolated `-snapshots` path.
+        let root_storage = EtcdStorage::new("etcd://127.0.0.1:2379").unwrap();
+        assert_eq!("-snapshots", root_storage.snapshots_path);
+
+        remove_all(&node, &node.snapshots_path).await;
     }
 }

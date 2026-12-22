@@ -36,18 +36,23 @@ pub struct ConfigSnapshot {
     pub toml: String,
 }
 
-pub(crate) fn sort_snapshots_newest_first(items: &mut [ConfigSnapshot]) {
+pub(crate) fn cmp_snapshots_newest_first(
+    a: &ConfigSnapshot,
+    b: &ConfigSnapshot,
+) -> std::cmp::Ordering {
     fn id_seq(id: &str) -> u64 {
         id.rsplit_once('-')
             .and_then(|(_, seq)| seq.parse::<u64>().ok())
             .unwrap_or(0)
     }
-    items.sort_by(|a, b| {
-        b.created_at
-            .cmp(&a.created_at)
-            .then_with(|| id_seq(&b.id).cmp(&id_seq(&a.id)))
-            .then_with(|| b.id.cmp(&a.id))
-    });
+    b.created_at
+        .cmp(&a.created_at)
+        .then_with(|| id_seq(&b.id).cmp(&id_seq(&a.id)))
+        .then_with(|| b.id.cmp(&a.id))
+}
+
+pub(crate) fn sort_snapshots_newest_first(items: &mut [ConfigSnapshot]) {
+    items.sort_by(cmp_snapshots_newest_first);
 }
 
 /// Guard returned by [`Storage::try_acquire_lock`].
@@ -402,6 +407,47 @@ mod tests {
                 )
                 .await
                 .is_ok()
+        );
+    }
+
+    #[test]
+    fn test_cmp_and_sort_snapshots_newest_first() {
+        let make = |id: &str, created_at: u64, toml: &str| ConfigSnapshot {
+            id: id.to_string(),
+            created_at,
+            source: "manual".to_string(),
+            remark: String::new(),
+            hash: "h".to_string(),
+            lines: 1,
+            toml: toml.to_string(),
+        };
+
+        // Identical snapshots return Ordering::Equal without violating strict weak ordering.
+        let same_a = make("1000-2", 1000, "[basic]");
+        let same_b = make("1000-2", 1000, "[basic]");
+        assert_eq!(
+            std::cmp::Ordering::Equal,
+            cmp_snapshots_newest_first(&same_a, &same_b)
+        );
+
+        let mut list = vec![
+            make("1000-2", 1000, "a"),
+            make("1000-10", 1000, "b"),
+            make("900-99", 900, "c"),
+            make("snap_a", 1000, "d"),
+            make("snap_b", 1000, "e"),
+            same_a,
+            same_b,
+            make("1001-1", 1001, "f"),
+        ];
+        sort_snapshots_newest_first(&mut list);
+        let ids: Vec<&str> = list.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(
+            vec![
+                "1001-1", "1000-10", "1000-2", "1000-2", "1000-2", "snap_b",
+                "snap_a", "900-99",
+            ],
+            ids
         );
     }
 }

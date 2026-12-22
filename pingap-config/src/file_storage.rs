@@ -15,9 +15,7 @@
 use crate::Error;
 use crate::hcl::{convert_hcl_to_toml, convert_toml_to_hcl};
 use crate::kdl::{convert_kdl_to_toml, convert_toml_to_kdl};
-use crate::storage::{
-    ConfigSnapshot, History, Storage, sort_snapshots_newest_first,
-};
+use crate::storage::{ConfigSnapshot, History, Storage};
 use crate::{has_config_file, permission_error_message, read_all_config_files};
 use async_trait::async_trait;
 use glob::glob;
@@ -592,13 +590,8 @@ impl FileStorage {
             entries.push((snapshot, path));
         }
         entries.sort_by(|a, b| {
-            let mut pair = [a.0.clone(), b.0.clone()];
-            sort_snapshots_newest_first(&mut pair);
-            if pair[0] == a.0 {
-                std::cmp::Ordering::Less
-            } else {
-                std::cmp::Ordering::Greater
-            }
+            crate::storage::cmp_snapshots_newest_first(&a.0, &b.0)
+                .then_with(|| a.1.cmp(&b.1))
         });
         Ok(entries)
     }
@@ -1643,5 +1636,125 @@ addrs = ["127.0.0.1:5000"]
             .unwrap();
         assert_eq!(true, conf_dir.join(".snapshots/3000-1.json").exists());
         assert_eq!(1, dir_storage.load_snapshots().await.unwrap().len());
+    }
+
+    #[tokio::test]
+    async fn test_file_storage_snapshots_edge_cases_and_permissions() {
+        use crate::storage::{ConfigSnapshot, MAX_CONFIG_SNAPSHOTS};
+
+        let dir = tempfile::tempdir().unwrap();
+        let single = dir.path().join("restricted.toml");
+        std::fs::write(&single, "[basic]\nname = \"sec\"\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                &single,
+                std::fs::Permissions::from_mode(0o600),
+            )
+            .unwrap();
+        }
+
+        let storage = FileStorage::new(&single.to_string_lossy()).unwrap();
+        let snap1 = ConfigSnapshot {
+            id: "../a/b:1".to_string(),
+            created_at: 1000,
+            source: "manual".to_string(),
+            remark: "sanitized".to_string(),
+            hash: "h1".to_string(),
+            lines: 1,
+            toml: "[basic]\nname = \"sec\"\n".to_string(),
+        };
+        storage
+            .save_snapshot(&snap1, MAX_CONFIG_SNAPSHOTS)
+            .await
+            .unwrap();
+        let snaps_dir = dir.path().join(".restricted.toml.snapshots");
+        let sanitized_file = snaps_dir.join("___a_b_1.json");
+        assert_eq!(true, sanitized_file.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode =
+                std::fs::metadata(&snaps_dir).unwrap().permissions().mode()
+                    & 0o777;
+            let file_mode = std::fs::metadata(&sanitized_file)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(0o700, dir_mode);
+            assert_eq!(0o600, file_mode);
+        }
+
+        // Duplicate equal snapshot across two files does not violate sort ordering.
+        std::fs::write(
+            snaps_dir.join("dup.json"),
+            serde_json::to_string(&snap1).unwrap(),
+        )
+        .unwrap();
+        // Empty id falls back to `<now_sec>.json`.
+        let empty_id_snap = ConfigSnapshot {
+            id: String::new(),
+            created_at: 999,
+            source: "manual".to_string(),
+            remark: "empty-id".to_string(),
+            hash: "h2".to_string(),
+            lines: 1,
+            toml: "[basic]".to_string(),
+        };
+        storage.save_snapshot(&empty_id_snap, 0).await.unwrap();
+
+        // Corrupt .json, non-.json, and leftover .tmp files are ignored without failing.
+        std::fs::write(snaps_dir.join("corrupt.json"), "{not valid").unwrap();
+        std::fs::write(snaps_dir.join("notes.txt"), "ignore").unwrap();
+        std::fs::write(snaps_dir.join("leftover.json.tmp"), "{}").unwrap();
+
+        // keep = 0 leaves existing snapshots intact.
+        let loaded = storage.load_snapshots().await.unwrap();
+        assert_eq!(3, loaded.len());
+        assert_eq!(true, sanitized_file.exists());
+
+        // Directory mode ignores `.snapshots/` during fetch("") and list_keys("").
+        let conf_dir = dir.path().join("conf");
+        std::fs::create_dir_all(&conf_dir).unwrap();
+        std::fs::write(conf_dir.join("basic.toml"), "[basic]\nname = \"d\"\n")
+            .unwrap();
+        let dir_storage =
+            FileStorage::new(&conf_dir.to_string_lossy()).unwrap();
+        dir_storage
+            .save_snapshot(&snap1, MAX_CONFIG_SNAPSHOTS)
+            .await
+            .unwrap();
+        std::fs::write(conf_dir.join(".snapshots/leftover.json.tmp"), "{}")
+            .unwrap();
+        let keys = dir_storage.list_keys("").await.unwrap();
+        assert_eq!(vec!["basic.toml".to_string()], keys);
+        let fetched = dir_storage.fetch("").await.unwrap();
+        assert_eq!(false, fetched.contains("snaps"));
+        assert_eq!(true, fetched.contains("name = \"d\""));
+
+        // Occupied snapshots path returns Error::Io without leaving a `.tmp` file.
+        let blocked = dir.path().join("blocked.toml");
+        std::fs::write(&blocked, "[basic]").unwrap();
+        let occupied = dir.path().join(".blocked.toml.snapshots");
+        std::fs::write(&occupied, "not a directory").unwrap();
+        let err_storage = FileStorage::new(&blocked.to_string_lossy()).unwrap();
+        assert_eq!(
+            true,
+            matches!(
+                err_storage
+                    .save_snapshot(&snap1, MAX_CONFIG_SNAPSHOTS)
+                    .await,
+                Err(crate::Error::Io { .. })
+            )
+        );
+        assert_eq!(
+            true,
+            matches!(
+                err_storage.load_snapshots().await,
+                Err(crate::Error::Io { .. })
+            )
+        );
     }
 }

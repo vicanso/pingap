@@ -1730,7 +1730,8 @@ export const PLUGIN_FIELDS: Partial<
       label: t("uriBlockMaxBodyBytes"),
       placeholder: t("uriBlockMaxBodyBytesPlaceholder"),
       tips: t("uriBlockMaxBodyBytesTips"),
-      defaultValue: conf.max_body_bytes as string,
+      defaultValue:
+        conf.max_body_bytes != null ? String(conf.max_body_bytes) : undefined,
       span: 3,
       category: ExFormItemCategory.TEXT,
     },

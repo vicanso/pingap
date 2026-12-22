@@ -123,6 +123,11 @@ pub trait ModifyResponseBody: Sync + Send {
         body: &mut Option<bytes::Bytes>,
         end_of_stream: bool,
     ) -> pingora::Result<()>;
+    /// Returns `true` when body processing failed open and any active HTTP
+    /// cache write for this response should be aborted.
+    fn should_disable_cache(&self) -> bool {
+        false
+    }
     /// Returns the name of the modifier.
     fn name(&self) -> &str {
         "unknown"

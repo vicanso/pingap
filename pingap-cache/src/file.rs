@@ -4432,6 +4432,71 @@ mod tests {
         assert_eq!(hot_obj.meta, meta);
         assert_eq!(HitBody::Memory(hot_obj.body), body);
         assert_eq!(1, hot_reader.cold_disk_reads.load(Ordering::Relaxed));
+
+        // 3. Large disk-streamed object (> HIT_CHUNK_SIZE and !fits_hot) coalesces
+        //    8 concurrent `lookup_hit` callers into one metadata disk read and shares
+        //    the opened `Arc<File>` across `HitBody::Disk` followers.
+        let cfg_disk = format!(
+            "{}?cache_max=100&cache_file_max_weight=4",
+            dir.path().to_str().unwrap()
+        );
+        let disk_writer = FileCache::new(&cfg_disk).unwrap();
+        let disk_key = key("single-pass-disk");
+        let disk_body: Vec<u8> =
+            (0..150_000u32).map(|i| (i % 241) as u8).collect();
+        let disk_obj = CacheObject {
+            meta: (Bytes::from_static(b"d0"), Bytes::from_static(b"d1")),
+            body: Bytes::from(disk_body.clone()),
+        };
+        disk_writer
+            .put(&disk_key, b"ns", disk_obj.clone())
+            .await
+            .unwrap();
+        let disk_path = disk_writer.get_file_path(&disk_key, "ns");
+
+        let disk_reader = Arc::new(FileCache::new(&cfg_disk).unwrap());
+        let (entered_rx, release_tx) = disk_reader.install_cold_read_gate();
+        let barrier = Arc::new(tokio::sync::Barrier::new(8));
+        let mut disk_handles = Vec::with_capacity(8);
+        for _ in 0..8 {
+            let r = disk_reader.clone();
+            let b = barrier.clone();
+            let k = disk_key.clone();
+            disk_handles.push(tokio::spawn(async move {
+                b.wait().await;
+                r.lookup_hit(&k, b"ns").await
+            }));
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut rx = entered_rx;
+            while !*rx.borrow_and_update() {
+                rx.changed().await.unwrap();
+            }
+            while disk_reader.cold_read_receiver_count(&disk_path) < 7 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("disk followers subscribed");
+        let _ = release_tx.send(true);
+        for handle in disk_handles {
+            let (meta, body) = handle.await.unwrap().unwrap().unwrap();
+            assert_eq!(disk_obj.meta, meta);
+            let HitBody::Disk {
+                body_offset,
+                body_len,
+                file,
+                ..
+            } = body
+            else {
+                panic!("expected HitBody::Disk");
+            };
+            assert_eq!(12, body_offset);
+            assert_eq!(disk_body.len(), body_len);
+            assert_eq!(cfg!(unix), file.is_some());
+        }
+        assert_eq!(1, disk_reader.cold_disk_reads.load(Ordering::Relaxed));
+        assert_eq!(true, disk_reader.get_hot(&disk_key).is_none());
     }
 
     #[test]

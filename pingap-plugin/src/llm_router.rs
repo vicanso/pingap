@@ -95,7 +95,7 @@ struct LlmRouterAttemptHook {
     fallback_models: Arc<AHashMap<Arc<str>, String>>,
     primary_model: Option<String>,
     model_header: Option<(HeaderName, String)>,
-    original_uri: Option<http::Uri>,
+    rewrite_path_model: Option<String>,
     original_body: Option<Bytes>,
 }
 
@@ -402,11 +402,13 @@ impl UpstreamAttemptHook for LlmRouterAttemptHook {
             .get(upstream_name)
             .map(String::as_str)
             .or(self.primary_model.as_deref());
-        if let Some(ref orig_uri) = self.original_uri {
-            let next_uri = target
-                .and_then(|m| rewrite_gemini_path_uri(orig_uri, m))
-                .unwrap_or_else(|| orig_uri.clone());
-            upstream_request.set_uri(next_uri);
+        if let Some(ref orig_model) = self.rewrite_path_model {
+            let desired = target.unwrap_or(orig_model.as_str());
+            if let Some(next_uri) =
+                rewrite_gemini_path_uri(&upstream_request.uri, desired)
+            {
+                upstream_request.set_uri(next_uri);
+            }
         }
         if let Some((ref hdr, ref orig_val)) = self.model_header {
             let value = target.unwrap_or(orig_val.as_str());
@@ -465,6 +467,7 @@ impl Plugin for LlmRouter {
         let mut rewrite_model: Option<String> = None;
         let mut source_kind = None;
         let mut header_orig: Option<(HeaderName, String)> = None;
+        let mut path_orig_model: Option<String> = None;
         if let Some((model, source)) = extracted {
             ctx.features.get_or_insert_default().llm_model =
                 Some(Arc::from(model.as_str()));
@@ -473,6 +476,8 @@ impl Plugin for LlmRouter {
                 && let Some(ref hdr) = self.model_header
             {
                 header_orig = Some((hdr.clone(), model.clone()));
+            } else if source == ModelSource::Path {
+                path_orig_model = Some(model.clone());
             }
             if let Some(rule) = self.match_rule(&model) {
                 ctx.upstream.name = Arc::clone(&rule.upstream);
@@ -504,15 +509,15 @@ impl Plugin for LlmRouter {
                 Some(ModelSource::Header | ModelSource::Path)
             );
         if needs_header_or_path_hook || !self.fallback_models.is_empty() {
-            let original_uri = (source_kind == Some(ModelSource::Path))
-                .then(|| session.req_header().uri.clone());
+            let rewrite_path_model = path_orig_model
+                .filter(|_| source_kind == Some(ModelSource::Path));
             let original_body =
                 body_bytes.filter(|_| ctx.request_body_override().is_none());
             ctx.push_upstream_attempt_hook(Box::new(LlmRouterAttemptHook {
                 fallback_models: Arc::clone(&self.fallback_models),
                 primary_model: rewrite_model,
                 model_header: header_orig,
-                original_uri,
+                rewrite_path_model,
                 original_body,
             }));
         }
@@ -943,17 +948,26 @@ ensure_stream_usage = true
         assert_eq!("gpt-4o", primary_b["model"]);
         assert_eq!(true, primary_b["stream_options"]["include_usage"]);
 
-        let base_b = ctx_b.request_body_override().cloned();
-        let hook_b = &mut ctx_b
-            .features
-            .as_mut()
-            .unwrap()
-            .upstream_attempt_hooks
-            .as_mut()
-            .unwrap()[0];
-        let backup_bytes_b = hook_b
-            .prepare_upstream_body("backup", base_b.as_deref())
-            .unwrap();
+        let run_body_hooks = |ctx: &mut Ctx, upstream: &str| {
+            let mut cur = ctx.request_body_override().cloned();
+            for hook in ctx
+                .features
+                .as_mut()
+                .unwrap()
+                .upstream_attempt_hooks
+                .as_mut()
+                .unwrap()
+                .iter_mut()
+            {
+                if let Some(next) =
+                    hook.prepare_upstream_body(upstream, cur.as_deref())
+                {
+                    cur = Some(next);
+                }
+            }
+            cur.unwrap()
+        };
+        let backup_bytes_b = run_body_hooks(&mut ctx_b, "backup");
         let backup_b: serde_json::Value =
             serde_json::from_slice(&backup_bytes_b).unwrap();
         assert_eq!("qwen-plus", backup_b["model"]);
@@ -961,5 +975,251 @@ ensure_stream_usage = true
 
         assert_eq!(PluginStep::Request, router.step());
         assert_eq!(false, router.config_key().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_gemini_path_credential_query_h2_authority_and_edge_cases() {
+        use crate::credential_pool::CredentialPool;
+
+        // 1. Pure path helper edge cases.
+        assert_eq!(
+            None,
+            extract_gemini_path_model(
+                "/v1beta/models/tunedModels/foo:generateContent"
+            )
+        );
+        assert_eq!(
+            None,
+            extract_gemini_path_model("/v1beta/models/gemini-pro")
+        );
+        assert_eq!(
+            None,
+            extract_gemini_path_model("/v1beta/models/:generateContent")
+        );
+        assert_eq!(
+            None,
+            extract_gemini_path_model("/v1beta/models/gemini-pro:")
+        );
+        let unchanged = http::Uri::from_static(
+            "/v1beta/models/gemini-2.5-flash:generateContent?alt=sse",
+        );
+        assert_eq!(
+            None,
+            rewrite_gemini_path_uri(&unchanged, "gemini-2.5-flash")
+        );
+
+        // 2. Gemini path rewrite composed with credential_pool(target="query") in BOTH plugin orders
+        //    + HTTP/2 URI authority preservation + failover to fallback_models & non-listed backup.
+        let router = LlmRouter::new(&parse_conf(
+            r#"
+category = "llm_router"
+rules = ["gemini-alias -> gemini = gemini-2.5-flash"]
+fallback_models = ["gem_fb = gemini-2.5-pro"]
+"#,
+        ))
+        .unwrap();
+        let pool = CredentialPool::new(&parse_conf(
+            r#"
+category = "credential_pool"
+target = "query"
+query_param = "key"
+credentials = ["gem-key-1", "gem-key-2"]
+"#,
+        ))
+        .unwrap();
+
+        for router_first in [true, false] {
+            let mut s = json_post_session(
+                "/v1beta/models/gemini-alias:streamGenerateContent?alt=sse",
+                &[],
+                r#"{"contents":[]}"#,
+            )
+            .await;
+            let mut ctx = Ctx::default();
+            if router_first {
+                router
+                    .handle_request(PluginStep::Request, &mut s, &mut ctx)
+                    .await
+                    .unwrap();
+                pool.handle_request(PluginStep::Request, &mut s, &mut ctx)
+                    .await
+                    .unwrap();
+            } else {
+                pool.handle_request(PluginStep::Request, &mut s, &mut ctx)
+                    .await
+                    .unwrap();
+                router
+                    .handle_request(PluginStep::Request, &mut s, &mut ctx)
+                    .await
+                    .unwrap();
+            }
+
+            let mut up_req = RequestHeader::build(
+                "POST",
+                b"/v1beta/models/gemini-alias:streamGenerateContent?alt=sse",
+                None,
+            )
+            .unwrap();
+            up_req.set_version(http::Version::HTTP_2);
+            up_req.set_uri(http::Uri::from_static(
+                "https://gemini.override.internal/v1beta/models/gemini-alias:streamGenerateContent?alt=sse",
+            ));
+
+            let hooks = ctx
+                .features
+                .as_mut()
+                .unwrap()
+                .upstream_attempt_hooks
+                .as_mut()
+                .unwrap();
+            for hook in hooks.iter_mut() {
+                hook.prepare_upstream_request("gemini", &mut up_req)
+                    .unwrap();
+            }
+            assert_eq!(
+                "https://gemini.override.internal/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse&key=gem-key-1",
+                up_req.uri.to_string(),
+                "router_first={router_first}"
+            );
+
+            // Failover to `gem_fb` rewrites model to `gemini-2.5-pro` while keeping authority & query key.
+            let mut fb_req = RequestHeader::build(
+                "POST",
+                b"/v1beta/models/gemini-alias:streamGenerateContent?alt=sse",
+                None,
+            )
+            .unwrap();
+            fb_req.set_version(http::Version::HTTP_2);
+            fb_req.set_uri(http::Uri::from_static(
+                "https://fb.internal/v1beta/models/gemini-alias:streamGenerateContent?alt=sse",
+            ));
+            for hook in hooks.iter_mut() {
+                hook.prepare_upstream_request("gem_fb", &mut fb_req)
+                    .unwrap();
+            }
+            assert_eq!(
+                "https://fb.internal/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse&key=gem-key-2",
+                fb_req.uri.to_string(),
+                "router_first={router_first}"
+            );
+        }
+
+        // 3. model_header with primary unchanged + bodyless JSON, then fallback rewrite,
+        //    max_body_bytes = 0, step = "proxy_upstream", and unmatched without default_upstream.
+        let hdr_router = LlmRouter::new(&parse_conf(
+            r#"
+category = "llm_router"
+step = "proxy_upstream"
+model_header = "X-LLM-Model"
+rules = ["custom-a -> primary"]
+fallback_models = ["backup = qwen-max"]
+max_body_bytes = 0
+"#,
+        ))
+        .unwrap();
+        assert_eq!(PluginStep::ProxyUpstream, hdr_router.step());
+
+        let mut s_hdr = json_post_session(
+            "/v1/chat/completions",
+            &["X-LLM-Model: custom-a"],
+            r#"{"model":"ignored"}"#,
+        )
+        .await;
+        let mut ctx_hdr = Ctx::default();
+        assert_eq!(
+            RequestPluginResult::Skipped,
+            hdr_router
+                .handle_request(PluginStep::Request, &mut s_hdr, &mut ctx_hdr)
+                .await
+                .unwrap()
+        );
+        hdr_router
+            .handle_request(PluginStep::ProxyUpstream, &mut s_hdr, &mut ctx_hdr)
+            .await
+            .unwrap();
+        assert_eq!("primary", ctx_hdr.upstream.name.as_ref());
+        assert_eq!(false, s_hdr.as_mut().is_body_done());
+
+        let hook = &mut ctx_hdr
+            .features
+            .as_mut()
+            .unwrap()
+            .upstream_attempt_hooks
+            .as_mut()
+            .unwrap()[0];
+        let mut req_pri =
+            RequestHeader::build("POST", b"/v1/chat/completions", None)
+                .unwrap();
+        hook.prepare_upstream_request("primary", &mut req_pri)
+            .unwrap();
+        assert_eq!(
+            Some("custom-a"),
+            req_pri
+                .headers
+                .get("X-LLM-Model")
+                .and_then(|v| v.to_str().ok())
+        );
+        let mut req_fb =
+            RequestHeader::build("POST", b"/v1/chat/completions", None)
+                .unwrap();
+        hook.prepare_upstream_request("backup", &mut req_fb)
+            .unwrap();
+        assert_eq!(
+            Some("qwen-max"),
+            req_fb
+                .headers
+                .get("X-LLM-Model")
+                .and_then(|v| v.to_str().ok())
+        );
+
+        let mut s_unmatched = json_post_session(
+            "/v1/chat/completions",
+            &["X-LLM-Model: unknown-model"],
+            "{}",
+        )
+        .await;
+        let mut ctx_unmatched = Ctx::default();
+        ctx_unmatched.upstream.name = "original_up".into();
+        hdr_router
+            .handle_request(
+                PluginStep::ProxyUpstream,
+                &mut s_unmatched,
+                &mut ctx_unmatched,
+            )
+            .await
+            .unwrap();
+        assert_eq!("original_up", ctx_unmatched.upstream.name.as_ref());
+        assert_eq!(
+            Some("unknown-model"),
+            ctx_unmatched
+                .features
+                .as_ref()
+                .and_then(|f| f.llm_model.as_deref())
+        );
+
+        let bodyless_router = LlmRouter::new(&parse_conf(
+            r#"
+category = "llm_router"
+model_header = "X-LLM-Model"
+rules = ["alias -> openai = gpt-4o"]
+"#,
+        ))
+        .unwrap();
+        let mut s_no_model = json_post_session(
+            "/v1/chat/completions",
+            &["X-LLM-Model: alias"],
+            r#"{"messages":[]}"#,
+        )
+        .await;
+        let mut ctx_no_model = Ctx::default();
+        bodyless_router
+            .handle_request(
+                PluginStep::Request,
+                &mut s_no_model,
+                &mut ctx_no_model,
+            )
+            .await
+            .unwrap();
+        assert_eq!(None, ctx_no_model.request_body_override());
     }
 }

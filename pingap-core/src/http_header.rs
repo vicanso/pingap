@@ -2824,6 +2824,80 @@ mod tests {
         ctx.conn.remote_addr = Some("192.0.2.99".into());
         assert_eq!("198.51.100.7", ensure_client_ip(&xff_session, &mut ctx));
         assert_eq!(Some("198.51.100.7"), ctx.conn.client_ip.as_deref());
+
+        // With trusted_proxies enabled:
+        // - `client_addr() == None` fails closed to "";
+        // - untrusted peer (127.0.0.1 vs 10.0.0.0/8) ignores XFF/XRI and borrows remote_addr;
+        // - trusted peer (127.0.0.1 in trusted_proxies) resolves XFF / X-Real-IP.
+        struct RestoreTrusted;
+        impl Drop for RestoreTrusted {
+            fn drop(&mut self) {
+                set_trusted_proxies(&None);
+            }
+        }
+        let _restore = RestoreTrusted;
+        set_trusted_proxies(&Some(vec!["10.0.0.0/8".to_string()]));
+
+        let synthetic_untrusted =
+            resolve_client_ip_str(&xff_session, Some("192.0.2.50"));
+        assert_eq!(true, matches!(synthetic_untrusted, Cow::Borrowed("")));
+
+        async fn new_tcp_test_session(req_raw: &[u8]) -> Session {
+            use pingora::protocols::GetSocketDigest;
+            use pingora::protocols::SocketDigest;
+            use pingora::protocols::l4::stream::Stream as L4Stream;
+            use tokio::io::AsyncWriteExt;
+
+            let listener =
+                tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut client =
+                tokio::net::TcpStream::connect(addr).await.unwrap();
+            let (server, _) = listener.accept().await.unwrap();
+            client.write_all(req_raw).await.unwrap();
+            client.shutdown().await.unwrap();
+            let mut l4 = L4Stream::from(server);
+            #[cfg(unix)]
+            {
+                use std::os::unix::io::AsRawFd;
+                l4.set_socket_digest(SocketDigest::from_raw_fd(l4.as_raw_fd()));
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::io::AsRawSocket;
+                l4.set_socket_digest(SocketDigest::from_raw_socket(
+                    l4.as_raw_socket(),
+                ));
+            }
+            let mut s = Session::new_h1(Box::new(l4));
+            s.read_request().await.unwrap();
+            s
+        }
+
+        let tcp_xff = new_tcp_test_session(
+            b"GET / HTTP/1.1\r\nX-Forwarded-For: 198.51.100.7, 127.0.0.1\r\n\r\n",
+        )
+        .await;
+        let tcp_xri = new_tcp_test_session(
+            b"GET / HTTP/1.1\r\nX-Real-IP: 2001:db8::42\r\n\r\n",
+        )
+        .await;
+
+        let untrusted_borrowed =
+            resolve_client_ip_str(&tcp_xff, Some("127.0.0.1"));
+        assert_eq!(
+            true,
+            matches!(untrusted_borrowed, Cow::Borrowed("127.0.0.1"))
+        );
+        let untrusted_owned = resolve_client_ip_str(&tcp_xff, None);
+        assert_eq!("127.0.0.1", untrusted_owned.as_ref());
+
+        set_trusted_proxies(&Some(vec!["127.0.0.1".to_string()]));
+        let trusted_xff = resolve_client_ip_str(&tcp_xff, Some("127.0.0.1"));
+        assert_eq!("198.51.100.7", trusted_xff.as_ref());
+
+        let trusted_xri = resolve_client_ip_str(&tcp_xri, Some("127.0.0.1"));
+        assert_eq!(true, matches!(trusted_xri, Cow::Borrowed("2001:db8::42")));
     }
 
     #[tokio::test]

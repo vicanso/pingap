@@ -5,7 +5,7 @@ import {
   STORAGES,
   STREAMS,
   UPSTREAMS,
-} from "@/routers";
+} from "../route-paths.ts";
 import type useConfigState from "@/states/config";
 
 type ConfigData = ReturnType<typeof useConfigState.getState>["data"];
@@ -101,27 +101,40 @@ export function getUpstreamReferencingEntities(
       cat === "health" &&
       Array.isArray(plugin?.upstreams) &&
       plugin.upstreams.includes(upstreamName);
+    const asStringList = (val: unknown): string[] =>
+      typeof val === "string"
+        ? [val]
+        : Array.isArray(val)
+          ? val.filter((v): v is string => typeof v === "string")
+          : [];
     const matchLlmRouter =
       cat === "llm_router" &&
       (plugin?.default_upstream === upstreamName ||
-        (Array.isArray(plugin?.rules) &&
-          plugin.rules.some((rule) => {
-            if (typeof rule !== "string") return false;
-            const arrow = rule.indexOf("->");
-            if (arrow === -1) return false;
-            const rhs = rule.slice(arrow + 2);
-            const eq = rhs.indexOf("=");
-            const target = (eq === -1 ? rhs : rhs.slice(0, eq)).trim();
-            return target === upstreamName;
-          })) ||
-        (Array.isArray(plugin?.fallback_models) &&
-          plugin.fallback_models.some((entry) => {
-            if (typeof entry !== "string") return false;
-            const eq = entry.indexOf("=");
-            if (eq === -1) return false;
-            return entry.slice(0, eq).trim() === upstreamName;
-          })));
-    if (matchTrafficSplit || matchMirror || matchHealth || matchLlmRouter) {
+        asStringList(plugin?.rules).some((rule) => {
+          const arrow = rule.indexOf("->");
+          if (arrow === -1) return false;
+          const rhs = rule.slice(arrow + 2);
+          const eq = rhs.indexOf("=");
+          const target = (eq === -1 ? rhs : rhs.slice(0, eq)).trim();
+          return target === upstreamName;
+        }) ||
+        asStringList(plugin?.fallback_models).some((entry) => {
+          const eq = entry.indexOf("=");
+          if (eq === -1) return false;
+          return entry.slice(0, eq).trim() === upstreamName;
+        }));
+    const matchCredentialPool =
+      cat === "credential_pool" &&
+      asStringList(plugin?.upstreams).some(
+        (up) => up.trim() === upstreamName,
+      );
+    if (
+      matchTrafficSplit ||
+      matchMirror ||
+      matchHealth ||
+      matchLlmRouter ||
+      matchCredentialPool
+    ) {
       refs.push({
         category: "plugin",
         name,
@@ -246,6 +259,12 @@ export function upstreamHasHostnameWithStaticDiscovery(
       const lastColon = token.lastIndexOf(":");
       if (firstColon !== -1 && firstColon === lastColon) {
         host = token.slice(0, lastColon);
+      } else if (
+        firstColon !== -1 &&
+        firstColon !== lastColon &&
+        /^[0-9a-fA-F:]+$/.test(token)
+      ) {
+        return false;
       }
     }
     if (!host || host === "localhost") {
@@ -276,8 +295,8 @@ export function normalizeUpstreamAddressInput(raw: string): {
   const parts = rest.split(/\s+/);
   const urlPart = parts[0] || "";
   const weightSuffix = parts.slice(1).join(" ");
-  const slashIdx = urlPart.indexOf("/");
-  let hostPort = slashIdx >= 0 ? urlPart.slice(0, slashIdx) : urlPart;
+  const cutIdx = urlPart.search(/[/?#]/);
+  let hostPort = cutIdx >= 0 ? urlPart.slice(0, cutIdx) : urlPart;
   if (hostPort) {
     const hasPort = hostPort.startsWith("[")
       ? /\]:\d+$/.test(hostPort)

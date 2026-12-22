@@ -1109,8 +1109,18 @@ impl AdminServe {
         &self,
         read_only: bool,
     ) -> Vec<ConfigSnapshotItem> {
+        let fallback_items: Vec<ConfigSnapshotItem> = {
+            let manager_key = Arc::as_ptr(&self.manager) as usize;
+            let guard = CONFIG_SNAPSHOTS.read();
+            match guard.get(&manager_key) {
+                Some(bucket) if bucket.owner.strong_count() > 0 => {
+                    bucket.items.iter().cloned().collect()
+                },
+                _ => Vec::new(),
+            }
+        };
         let items = if self.manager.support_snapshots() {
-            match self.manager.load_snapshots().await {
+            let mut persisted = match self.manager.load_snapshots().await {
                 Ok(list) => list,
                 Err(e) => {
                     warn!(
@@ -1120,16 +1130,31 @@ impl AdminServe {
                     );
                     Vec::new()
                 },
+            };
+            if !fallback_items.is_empty() {
+                fn id_seq(id: &str) -> u64 {
+                    id.rsplit_once('-')
+                        .and_then(|(_, seq)| seq.parse::<u64>().ok())
+                        .unwrap_or(0)
+                }
+                let mut seen: HashSet<String> =
+                    persisted.iter().map(|item| item.id.clone()).collect();
+                for item in fallback_items {
+                    if seen.insert(item.id.clone()) {
+                        persisted.push(item);
+                    }
+                }
+                persisted.sort_by(|a, b| {
+                    b.created_at
+                        .cmp(&a.created_at)
+                        .then_with(|| id_seq(&b.id).cmp(&id_seq(&a.id)))
+                        .then_with(|| b.id.cmp(&a.id))
+                });
+                persisted.truncate(MAX_CONFIG_SNAPSHOTS);
             }
+            persisted
         } else {
-            let manager_key = Arc::as_ptr(&self.manager) as usize;
-            let guard = CONFIG_SNAPSHOTS.read();
-            match guard.get(&manager_key) {
-                Some(bucket) if bucket.owner.strong_count() > 0 => {
-                    bucket.items.iter().cloned().collect()
-                },
-                _ => Vec::new(),
-            }
+            fallback_items
         };
         items
             .into_iter()
@@ -3479,7 +3504,7 @@ async fn purge_backend_with_selector(
                 })),
                 ..Default::default()
             };
-            let entries: Vec<pingap_cache::CachePurgeEntry> =
+            let mut entries: Vec<pingap_cache::CachePurgeEntry> =
                 [Method::GET, Method::HEAD]
                     .iter()
                     .map(|method| {
@@ -3494,15 +3519,47 @@ async fn purge_backend_with_selector(
                         }
                     })
                     .collect();
-            let event = pingap_cache::CachePurgeEvent::entries(
+            let base_event = pingap_cache::CachePurgeEvent::entries(
                 backend.directory.clone(),
-                entries,
+                entries.clone(),
             );
-            let removed = pingap_cache::apply_purge_event(&event)
+            let mut removed = pingap_cache::apply_purge_event(&base_event)
                 .await
                 .map_err(|e| e.to_string())?;
+            let base_get_key = pingap_core::get_cache_key(
+                &ctx,
+                Method::GET.as_ref(),
+                &req_hdr,
+            );
+            let base_primary =
+                base_get_key.primary_key_str().unwrap_or_default();
+            let base_rest =
+                base_primary.strip_prefix(ns).unwrap_or(base_primary);
+            let slice_purged = backend
+                .purge_slices_for_base(ns, base_primary, |slot| {
+                    pingora::cache::CacheKey::new(
+                        format!("{ns}{slot}:{base_rest}"),
+                        ns,
+                    )
+                    .combined()
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+            if !slice_purged.is_empty() {
+                removed += slice_purged.len();
+                for entry in slice_purged {
+                    if !entries.contains(&entry) {
+                        entries.push(entry);
+                    }
+                }
+            }
             if removed > 0 {
-                pingap_cache::broadcast_purge(event);
+                pingap_cache::broadcast_purge(
+                    pingap_cache::CachePurgeEvent::entries(
+                        backend.directory.clone(),
+                        entries,
+                    ),
+                );
             }
             Ok(removed)
         },
@@ -7592,9 +7649,13 @@ secret = "jwt-broken-secret"
         }
     }
 
+    static CACHE_PURGE_TEST_LOCK: tokio::sync::Mutex<()> =
+        tokio::sync::Mutex::const_new(());
+
     #[tokio::test]
     async fn test_persistent_file_snapshots_and_day2_cache_purge_and_upstreams_status()
      {
+        let _cache_lock = CACHE_PURGE_TEST_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("pingap.toml");
         std::fs::write(
@@ -7888,5 +7949,671 @@ header = "Authorization"
 
         assert_eq!(3, recorder.0.lock().len());
         pingap_cache::set_purge_broadcaster(None);
+    }
+
+    #[tokio::test]
+    async fn test_memory_config_manager_snapshots_fallback_and_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("init.toml");
+        std::fs::write(&file, "").unwrap();
+        try_init_config_manager(&file.to_string_lossy()).unwrap();
+
+        let b64 = pingap_util::base64_encode;
+        let auth_body = format!(
+            "authorizations = [\"{}\"]\nreadonly_authorizations = [\"{}\"]",
+            b64("alice:pw-a"),
+            b64("bob:pw-b"),
+        );
+        let auth_conf = format!("category = \"admin\"\n{auth_body}");
+        let rw_auth = signed("alice", "pw-a");
+        let ro_auth = signed("bob", "pw-b");
+
+        async fn req_on(
+            admin: &AdminServe,
+            method: &str,
+            path: &str,
+            auth: &str,
+            body: &str,
+        ) -> (u16, String) {
+            let mut raw = format!(
+                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:3018\r\nAuthorization: {auth}\r\n"
+            );
+            if !body.is_empty() {
+                raw.push_str(&format!("Content-Length: {}\r\n", body.len()));
+            }
+            raw.push_str(&format!("\r\n{body}"));
+            let mut session = new_admin_session(&raw).await;
+            let resp =
+                handle_request_admin(admin, &mut session, &mut Ctx::default())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            (
+                resp.status.as_u16(),
+                String::from_utf8_lossy(&resp.body).to_string(),
+            )
+        }
+
+        // 1. Empty memory config manager refuses snapshot creation with 400.
+        let mut empty_admin = AdminServe::try_from(
+            &toml::from_str::<PluginConf>(&auth_conf).unwrap(),
+        )
+        .unwrap();
+        empty_admin.manager =
+            Arc::new(pingap_config::new_memory_config_manager("", None));
+        let (empty_code, _) = req_on(
+            &empty_admin,
+            "POST",
+            "/api/configs/snapshots",
+            &rw_auth,
+            r#"{"remark":"empty"}"#,
+        )
+        .await;
+        assert_eq!(400, empty_code);
+
+        // 2. Populated memory config manager supports manual snapshot, dedup_auto,
+        //    20-entry cap, RO masking, and restore.
+        let initial = r#"[basic]
+name = "mem-pingap"
+webhook_secret = "wh-mem-secret"
+
+[upstreams.u1]
+addrs = ["127.0.0.1:5000"]
+
+[locations.l1]
+upstream = "u1"
+path = "/api"
+
+[plugins.jwt_auth]
+category = "jwt"
+secret = "jwt-mem-secret"
+header = "Authorization"
+"#;
+        let mut mem_admin = AdminServe::try_from(
+            &toml::from_str::<PluginConf>(&auth_conf).unwrap(),
+        )
+        .unwrap();
+        let mem_mgr =
+            Arc::new(pingap_config::new_memory_config_manager(initial, None));
+        mem_admin.manager = mem_mgr.clone();
+
+        let (c_code, c_body) = req_on(
+            &mem_admin,
+            "POST",
+            "/api/configs/snapshots",
+            &rw_auth,
+            r#"{"remark":"baseline"}"#,
+        )
+        .await;
+        assert_eq!(200, c_code, "{c_body}");
+        let base_snap: serde_json::Value =
+            serde_json::from_str(&c_body).unwrap();
+        let base_toml = base_snap["toml"].as_str().unwrap().to_string();
+
+        // Auto-snapshot deduplication coalesces identical stored hashes, while
+        // creating `l2` followed by two identical updates records `before_update`
+        // for baseline (H0) and `before_update` for `l2` (H1) once each.
+        let (l2_a, l2_a_body) = req_on(
+            &mem_admin,
+            "POST",
+            "/api/configs/location/l2",
+            &rw_auth,
+            r#"{"upstream":"u1","path":"/v2a"}"#,
+        )
+        .await;
+        assert_eq!(204, l2_a, "{l2_a_body}");
+        let (l2_b, l2_b_body) = req_on(
+            &mem_admin,
+            "POST",
+            "/api/configs/location/l2",
+            &rw_auth,
+            r#"{"upstream":"u1","path":"/v2b"}"#,
+        )
+        .await;
+        assert_eq!(204, l2_b, "{l2_b_body}");
+        let (l2_c, l2_c_body) = req_on(
+            &mem_admin,
+            "POST",
+            "/api/configs/location/l2",
+            &rw_auth,
+            r#"{"upstream":"u1","path":"/v2b"}"#,
+        )
+        .await;
+        assert_eq!(204, l2_c, "{l2_c_body}");
+        // Repeating the identical save sees `front.source != "manual"` with the
+        // same pre-mutation hash (`l2` `/v2b`), so `dedup_auto` skips a 4th auto entry.
+        let (l2_d, l2_d_body) = req_on(
+            &mem_admin,
+            "POST",
+            "/api/configs/location/l2",
+            &rw_auth,
+            r#"{"upstream":"u1","path":"/v2b"}"#,
+        )
+        .await;
+        assert_eq!(204, l2_d, "{l2_d_body}");
+        assert_eq!(
+            true,
+            mem_mgr
+                .load_all()
+                .await
+                .unwrap()
+                .locations
+                .as_ref()
+                .is_some_and(|m| m.contains_key("l2"))
+        );
+
+        let (_, list_body) =
+            req_on(&mem_admin, "GET", "/api/configs/snapshots", &ro_auth, "")
+                .await;
+        let list_json: serde_json::Value =
+            serde_json::from_str(&list_body).unwrap();
+        let snaps = list_json["snapshots"].as_array().unwrap();
+        assert_eq!(4, snaps.len(), "{list_body}");
+        assert_eq!("before_update", snaps[0]["source"]);
+        assert_eq!("before_update", snaps[1]["source"]);
+        assert_eq!("before_update", snaps[2]["source"]);
+        assert_eq!("manual", snaps[3]["source"]);
+        let ro_toml = snaps[3]["toml"].as_str().unwrap();
+        assert_eq!(false, ro_toml.contains("jwt-mem-secret"));
+        assert_eq!(false, ro_toml.contains("wh-mem-secret"));
+        assert_eq!(true, ro_toml.contains("crc32:"));
+
+        // Restore via POST /api/configs/import removes `l2` and brings back baseline config.
+        let (rest_code, rest_body) = req_on(
+            &mem_admin,
+            "POST",
+            "/api/configs/import",
+            &rw_auth,
+            &base_toml,
+        )
+        .await;
+        assert_eq!(204, rest_code, "{rest_body}");
+        assert_eq!(
+            false,
+            mem_mgr
+                .load_all()
+                .await
+                .unwrap()
+                .locations
+                .as_ref()
+                .is_some_and(|m| m.contains_key("l2"))
+        );
+
+        // Ring buffer caps memory snapshots at MAX_CONFIG_SNAPSHOTS (20).
+        for idx in 0..25 {
+            let (code, _) = req_on(
+                &mem_admin,
+                "POST",
+                "/api/configs/snapshots",
+                &rw_auth,
+                &format!(r#"{{"remark":"mem-{idx}"}}"#),
+            )
+            .await;
+            assert_eq!(200, code);
+        }
+        let (_, cap_body) =
+            req_on(&mem_admin, "GET", "/api/configs/snapshots", &rw_auth, "")
+                .await;
+        let cap_json: serde_json::Value =
+            serde_json::from_str(&cap_body).unwrap();
+        let cap_arr = cap_json["snapshots"].as_array().unwrap();
+        assert_eq!(super::MAX_CONFIG_SNAPSHOTS, cap_arr.len());
+        assert_eq!("mem-24", cap_arr[0]["remark"]);
+        assert_eq!("mem-5", cap_arr[19]["remark"]);
+
+        // 3. When persistent `save_snapshot` fails, snapshot falls back to in-memory
+        //    CONFIG_SNAPSHOTS and merges into `GET /api/configs/snapshots`.
+        let fb_dir = tempfile::tempdir().unwrap();
+        let fb_file = fb_dir.path().join("fb.toml");
+        std::fs::write(&fb_file, initial).unwrap();
+        std::fs::write(fb_dir.path().join(".snapshots"), b"not-a-dir").unwrap();
+        let (fb_admin, _fb_mgr) = new_admin_on(&fb_file, &auth_body);
+        let (fb_post, fb_post_body) = req_on(
+            &fb_admin,
+            "POST",
+            "/api/configs/snapshots",
+            &rw_auth,
+            r#"{"remark":"fallback-mem"}"#,
+        )
+        .await;
+        assert_eq!(200, fb_post, "{fb_post_body}");
+        let (_, fb_list) =
+            req_on(&fb_admin, "GET", "/api/configs/snapshots", &rw_auth, "")
+                .await;
+        let fb_json: serde_json::Value =
+            serde_json::from_str(&fb_list).unwrap();
+        assert_eq!("fallback-mem", fb_json["snapshots"][0]["remark"]);
+    }
+
+    #[tokio::test]
+    async fn test_cache_purge_all_selectors_slices_and_memory_errors() {
+        let _cache_lock = CACHE_PURGE_TEST_LOCK.lock().await;
+        use bytes::Bytes;
+        use http::header;
+        use pingora::cache::key::CacheHashKey;
+        use pingora::cache::{CacheMeta, Storage};
+        use pingora::http::{RequestHeader, ResponseHeader};
+        use serde_json::json;
+
+        let file = tempfile::NamedTempFile::with_suffix(".toml").unwrap();
+        let b64 = pingap_util::base64_encode;
+        let auth_conf =
+            format!("authorizations = [\"{}\"]", b64("alice:pw-a"),);
+        let rw_auth = signed("alice", "pw-a");
+        let (admin, _mgr) = new_admin_on(file.path(), &auth_conf);
+
+        let cache_dir = tempfile::tempdir().unwrap();
+        let dir_str = cache_dir.path().to_string_lossy().to_string();
+        let file_cache = pingap_cache::new_cache_backend(&dir_str).unwrap();
+        let mem_cache = pingap_cache::new_cache_backend("memory://8m").unwrap();
+
+        async fn put_item(
+            backend: &'static pingap_cache::HttpCache,
+            url_path: &str,
+            ns: &str,
+            tag: Option<&str>,
+        ) -> pingora::cache::CacheKey {
+            let mut req_hdr =
+                RequestHeader::build("GET", url_path.as_bytes(), None).unwrap();
+            let _ = req_hdr.insert_header(header::HOST, "slice.example");
+            let ctx = Ctx {
+                cache: Some(Box::new(pingap_core::CacheInfo {
+                    namespace: (!ns.is_empty()).then(|| ns.to_string()),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            };
+            let k = pingap_core::get_cache_key(&ctx, "GET", &req_hdr);
+            let mut resp = ResponseHeader::build(200, None).unwrap();
+            if let Some(t) = tag {
+                let _ = resp.insert_header("cache-tag", t);
+            }
+            let meta = CacheMeta::new(
+                std::time::SystemTime::now() + Duration::from_secs(60),
+                std::time::SystemTime::now(),
+                0,
+                0,
+                resp,
+            );
+            let span = pingora::cache::trace::Span::inactive().handle();
+            let mut miss = Storage::get_miss_handler(backend, &k, &meta, &span)
+                .await
+                .unwrap();
+            miss.write_body(Bytes::from_static(b"cached"), true)
+                .await
+                .unwrap();
+            miss.finish().await.unwrap();
+            k
+        }
+
+        async fn send_purge(
+            admin: &AdminServe,
+            method: &str,
+            auth: &str,
+            body: &str,
+        ) -> (u16, String) {
+            let mut raw = format!(
+                "{method} /api/cache/purge HTTP/1.1\r\nHost: 127.0.0.1:3018\r\nAuthorization: {auth}\r\n"
+            );
+            if !body.is_empty() {
+                raw.push_str(&format!("Content-Length: {}\r\n", body.len()));
+            }
+            raw.push_str(&format!("\r\n{body}"));
+            let mut session = new_admin_session(&raw).await;
+            let resp =
+                handle_request_admin(admin, &mut session, &mut Ctx::default())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            (
+                resp.status.as_u16(),
+                String::from_utf8_lossy(&resp.body).to_string(),
+            )
+        }
+
+        // Method & validation errors.
+        let (get_code, _) = send_purge(&admin, "GET", &rw_auth, "").await;
+        assert_eq!(404, get_code);
+        for bad in [
+            "{}",
+            r#"{"key":"k","url":"https://slice.example/a"}"#,
+            r#"{"url":"not-a-valid-url"}"#,
+        ] {
+            let (code, _) = send_purge(&admin, "POST", &rw_auth, bad).await;
+            assert_eq!(400, code, "bad body {bad}");
+        }
+
+        // 1. Exact `key` selector.
+        let k_raw = put_item(file_cache, "/by-key", "ns_a", None).await;
+        let (c_key, b_key) = send_purge(
+            &admin,
+            "POST",
+            &rw_auth,
+            &json!({ "directory": &dir_str, "namespace": "ns_a", "key": k_raw.combined() })
+                .to_string(),
+        )
+        .await;
+        assert_eq!(200, c_key, "{b_key}");
+        assert_eq!(
+            1,
+            serde_json::from_str::<serde_json::Value>(&b_key).unwrap()["removed"]
+        );
+
+        // 2. Exact `url` purges both whole entry and slice entries via `purge_slices_for_base`.
+        let k_slice_base =
+            put_item(file_cache, "/video.mp4?part=a", "ns_s", None).await;
+        let base_primary = k_slice_base.primary_key_str().unwrap_or_default();
+        let base_rest =
+            base_primary.strip_prefix("ns_s").unwrap_or(base_primary);
+        let manifest_primary =
+            format!("ns_s{}:{base_rest}", pingap_cache::SLICE_META_SLOT);
+        let manifest_key =
+            pingora::cache::CacheKey::new(manifest_primary.as_str(), "ns_s")
+                .combined();
+        file_cache
+            .record_slice_cached(
+                &manifest_key,
+                "ns_s",
+                &manifest_primary,
+                100,
+                0,
+            )
+            .await
+            .unwrap();
+        let slot0 = pingap_cache::format_slice_slot(0, 99);
+        let slice0_key = pingora::cache::CacheKey::new(
+            format!("ns_s{slot0}:{base_rest}"),
+            "ns_s",
+        )
+        .combined();
+        let slice0_obj = pingap_cache::CacheObject {
+            meta: (Bytes::new(), Bytes::new()),
+            body: Bytes::from(vec![b's'; 100]),
+        };
+        file_cache
+            .cache
+            .put(&slice0_key, b"ns_s", slice0_obj)
+            .await
+            .unwrap();
+
+        let (c_slice, b_slice) = send_purge(
+            &admin,
+            "POST",
+            &rw_auth,
+            &json!({ "directory": &dir_str, "namespace": "ns_s", "url": "https://slice.example/video.mp4?part=a" })
+                .to_string(),
+        )
+        .await;
+        assert_eq!(200, c_slice, "{b_slice}");
+        let removed_slice = serde_json::from_str::<serde_json::Value>(&b_slice)
+            .unwrap()["removed"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(true, removed_slice >= 2, "{b_slice}");
+        assert_eq!(
+            true,
+            file_cache
+                .cache
+                .get(&slice0_key, b"ns_s")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // 3. Prefix `/*` vs query `*`.
+        let k_a1 = put_item(file_cache, "/assets/a.js", "", None).await;
+        let _ = put_item(file_cache, "/assets/b.css", "", None).await;
+        let k_other = put_item(file_cache, "/other.js", "", None).await;
+        let (c_pref, b_pref) = send_purge(
+            &admin,
+            "POST",
+            &rw_auth,
+            &json!({ "directory": &dir_str, "url": "https://slice.example/assets/*" })
+                .to_string(),
+        )
+        .await;
+        assert_eq!(200, c_pref, "{b_pref}");
+        assert_eq!(
+            2,
+            serde_json::from_str::<serde_json::Value>(&b_pref).unwrap()["removed"]
+        );
+        assert_eq!(
+            true,
+            file_cache
+                .cache
+                .get(&k_a1.combined(), b"")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            true,
+            file_cache
+                .cache
+                .get(&k_other.combined(), b"")
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        let k_q_star = put_item(file_cache, "/search?q=*", "", None).await;
+        let k_q_other = put_item(file_cache, "/search?q=other", "", None).await;
+        let (c_q, b_q) = send_purge(
+            &admin,
+            "POST",
+            &rw_auth,
+            &json!({ "directory": &dir_str, "url": "https://slice.example/search?q=*" })
+                .to_string(),
+        )
+        .await;
+        assert_eq!(200, c_q, "{b_q}");
+        // FileCache exact URL purge unlinks GET + HEAD candidates (`removed == 2`)
+        // without treating `*` inside `?q=*` as a wildcard prefix.
+        assert_eq!(
+            2,
+            serde_json::from_str::<serde_json::Value>(&b_q).unwrap()["removed"]
+        );
+        assert_eq!(
+            true,
+            file_cache
+                .cache
+                .get(&k_q_star.combined(), b"")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            true,
+            file_cache
+                .cache
+                .get(&k_q_other.combined(), b"")
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        // 4. Multi-tag `"t1, t2"`.
+        let k_t1 = put_item(file_cache, "/tag1", "ns_t", Some("t1")).await;
+        let k_t2 = put_item(file_cache, "/tag2", "ns_t", Some("t2")).await;
+        let (c_tags, b_tags) = send_purge(
+            &admin,
+            "POST",
+            &rw_auth,
+            &json!({ "directory": &dir_str, "namespace": "ns_t", "tag": "t1, t2" })
+                .to_string(),
+        )
+        .await;
+        assert_eq!(200, c_tags, "{b_tags}");
+        assert_eq!(
+            2,
+            serde_json::from_str::<serde_json::Value>(&b_tags).unwrap()["removed"]
+        );
+        assert_eq!(
+            true,
+            file_cache
+                .cache
+                .get(&k_t1.combined(), b"ns_t")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            true,
+            file_cache
+                .cache
+                .get(&k_t2.combined(), b"ns_t")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // 5. Memory backend supports exact purge, rejects namespace-only purge with 400.
+        let k_mem = put_item(mem_cache, "/mem-only", "ns_mem", None).await;
+        let (c_mem_ok, b_mem_ok) = send_purge(
+            &admin,
+            "POST",
+            &rw_auth,
+            &json!({ "directory": "memory://8m", "namespace": "ns_mem", "url": "https://slice.example/mem-only" })
+                .to_string(),
+        )
+        .await;
+        assert_eq!(200, c_mem_ok, "{b_mem_ok}");
+        assert_eq!(
+            true,
+            mem_cache
+                .cache
+                .get(&k_mem.combined(), b"ns_mem")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let (c_mem_ns, b_mem_ns) = send_purge(
+            &admin,
+            "POST",
+            &rw_auth,
+            r#"{"directory":"memory://8m","namespace":"ns_mem"}"#,
+        )
+        .await;
+        assert_eq!(400, c_mem_ns, "{b_mem_ns}");
+    }
+
+    #[tokio::test]
+    async fn test_upstreams_status_circuit_states_stats_extra_addrs_and_method()
+    {
+        let _upstream_lock =
+            crate::upstreams::UPSTREAM_PROVIDER_TEST_LOCK.lock().await;
+
+        assert_eq!("closed", super::circuit_state_name(0));
+        assert_eq!("open", super::circuit_state_name(1));
+        assert_eq!("half_open", super::circuit_state_name(2));
+        assert_eq!("closed", super::circuit_state_name(99));
+
+        let file = tempfile::NamedTempFile::with_suffix(".toml").unwrap();
+        let b64 = pingap_util::base64_encode;
+        let auth_conf = format!(
+            "authorizations = [\"{}\"]\nreadonly_authorizations = [\"{}\"]",
+            b64("alice:pw-a"),
+            b64("bob:pw-b"),
+        );
+        let ro_auth = signed("bob", "pw-b");
+        let (admin, _mgr) = new_admin_on(file.path(), &auth_conf);
+
+        let up_conf = pingap_config::UpstreamConf {
+            addrs: vec!["127.0.0.1:5100".to_string()],
+            enable_backend_stats: Some(true),
+            circuit_break_max_consecutive_failures: Some(1),
+            circuit_break_open_duration: Some(Duration::from_millis(60)),
+            ..Default::default()
+        };
+        crate::upstreams::try_init_upstreams(
+            &std::collections::HashMap::from([("cb_up".to_string(), up_conf)]),
+            None,
+        )
+        .unwrap();
+
+        let up = crate::upstreams::get_upstream_provider()
+            .get("cb_up")
+            .unwrap();
+        // Record failure for primary backend (trips circuit -> open) AND for an
+        // extra address not present in the static backend pool (tests `extra_addrs`).
+        up.record_tcp_connect_result("127.0.0.1:5100", false);
+        up.record_tcp_connect_result("127.0.0.2:5199", false);
+
+        async fn call_status(
+            admin: &AdminServe,
+            method: &str,
+            auth: &str,
+        ) -> (u16, String) {
+            let mut session = new_admin_session(&format!(
+                "{method} /api/upstreams/status HTTP/1.1\r\nHost: 127.0.0.1:3018\r\nAuthorization: {auth}\r\n\r\n"
+            ))
+            .await;
+            let resp =
+                handle_request_admin(admin, &mut session, &mut Ctx::default())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            (
+                resp.status.as_u16(),
+                String::from_utf8_lossy(&resp.body).to_string(),
+            )
+        }
+
+        let (post_code, _) = call_status(&admin, "POST", &ro_auth).await;
+        assert_eq!(404, post_code);
+
+        let (open_code, open_body) = call_status(&admin, "GET", &ro_auth).await;
+        assert_eq!(200, open_code, "{open_body}");
+        let open_json: serde_json::Value =
+            serde_json::from_str(&open_body).unwrap();
+        let entry = open_json["upstreams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|u| u["name"] == "cb_up")
+            .unwrap();
+        assert_eq!(1, entry["total"]);
+        let b_main = entry["backends"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["addr"] == "127.0.0.1:5100")
+            .unwrap();
+        assert_eq!("open", b_main["circuit_state"]);
+        assert_eq!(1, b_main["total_requests"]);
+        assert_eq!(
+            true,
+            b_main["failure_rate_percent"].as_f64().unwrap() > 0.0
+        );
+
+        let b_extra = entry["backends"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["addr"] == "127.0.0.2:5199")
+            .unwrap();
+        assert_eq!(false, b_extra["healthy"]);
+        assert_eq!("open", b_extra["circuit_state"]);
+
+        // Wait past circuit_break_open_duration (60ms) -> `half_open` on next check.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let _ = up.select_tcp_peer(None, &[], false);
+        let (_, half_body) = call_status(&admin, "GET", &ro_auth).await;
+        let half_json: serde_json::Value =
+            serde_json::from_str(&half_body).unwrap();
+        let half_entry = half_json["upstreams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|u| u["name"] == "cb_up")
+            .unwrap();
+        let b_half = half_entry["backends"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["addr"] == "127.0.0.1:5100")
+            .unwrap();
+        assert_eq!("half_open", b_half["circuit_state"]);
     }
 }

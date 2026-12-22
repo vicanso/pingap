@@ -84,10 +84,57 @@ fn url_secret(key: &str) -> UrlSecret {
     }
 }
 
+fn split_url_and_weight(value: &str) -> (&str, Option<&str>) {
+    let Some(idx) = value.rfind(|c: char| c.is_ascii_whitespace()) else {
+        return (value, None);
+    };
+    let tail = value[idx + 1..].trim();
+    if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) {
+        let url_len = value[..idx].trim_end().len();
+        if url_len > 0 {
+            return (&value[..url_len], Some(&value[url_len..]));
+        }
+    }
+    (value, None)
+}
+
+fn mask_secret_query_params(query: &str) -> (String, bool) {
+    let mut changed = false;
+    let mut out = String::with_capacity(query.len());
+    for (idx, part) in query.split('&').enumerate() {
+        if idx > 0 {
+            out.push('&');
+        }
+        if let Some((k, v)) = part.split_once('=') {
+            let lower = k.trim().to_ascii_lowercase();
+            let is_secret = matches!(
+                lower.as_str(),
+                "token"
+                    | "access_token"
+                    | "api_key"
+                    | "apikey"
+                    | "secret"
+                    | "password"
+                    | "key"
+            );
+            if is_secret && !v.is_empty() {
+                out.push_str(k);
+                out.push('=');
+                out.push_str(&masked(v));
+                changed = true;
+                continue;
+            }
+        }
+        out.push_str(part);
+    }
+    (out, changed)
+}
+
 /// `value` with the credentials of a url taken out, or `None` when it is
 /// not a url or has none.
 fn mask_url(value: &str, secret: UrlSecret) -> Option<String> {
-    let (scheme, rest) = value.split_once("://")?;
+    let (url_str, weight_suffix) = split_url_and_weight(value);
+    let (scheme, rest) = url_str.split_once("://")?;
     let is_scheme = !scheme.is_empty()
         && scheme
             .chars()
@@ -101,14 +148,30 @@ fn mask_url(value: &str, secret: UrlSecret) -> Option<String> {
         Some((user_info, host)) => (Some(user_info), host),
         None => (None, authority),
     };
-    let (path, query) = match tail.split_once('?') {
-        Some((path, query)) => (path, Some(query)),
+    let (tail_no_frag, frag) = match tail.split_once('#') {
+        Some((head, f)) => (head, Some(f)),
         None => (tail, None),
+    };
+    let (path, query) = match tail_no_frag.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (tail_no_frag, None),
     };
     let hide_path =
         secret == UrlSecret::Path && (path.len() > 1 || query.is_some());
     let hide_query = secret == UrlSecret::Query && query.is_some();
-    if user_info.is_none() && !hide_path && !hide_query {
+    let masked_query = if secret == UrlSecret::UserInfo {
+        query.and_then(|q| {
+            let (masked_q, changed) = mask_secret_query_params(q);
+            changed.then_some(masked_q)
+        })
+    } else {
+        None
+    };
+    if user_info.is_none()
+        && !hide_path
+        && !hide_query
+        && masked_query.is_none()
+    {
         return None;
     }
     let mut url = format!("{scheme}://");
@@ -127,12 +190,23 @@ fn mask_url(value: &str, secret: UrlSecret) -> Option<String> {
                 url.push('?');
                 url.push_str(&masked(query));
             },
+            Some(_) if masked_query.is_some() => {
+                url.push('?');
+                url.push_str(masked_query.as_deref().unwrap_or_default());
+            },
             Some(query) => {
                 url.push('?');
                 url.push_str(query);
             },
             None => {},
         }
+        if let Some(frag) = frag {
+            url.push('#');
+            url.push_str(frag);
+        }
+    }
+    if let Some(suffix) = weight_suffix {
+        url.push_str(suffix);
     }
     Some(url)
 }
@@ -937,5 +1011,70 @@ cooldown_status_codes = ["429", "503"]
             );
         }
         assert_ne!(before.hash().unwrap(), after.hash().unwrap());
+    }
+
+    #[test]
+    fn test_mask_consul_discovery_token_query_and_weight() {
+        let cfg = crate::PingapTomlConfig::from_toml(
+            r#"
+[upstreams.consul_up]
+discovery = "consul"
+addrs = [
+    "http://127.0.0.1:8500/v1/health/service/api?passing=true&token=consul-secret-a",
+    "https://127.0.0.1:8500/my-svc?token=consul-secret-b&dc=dc1 3",
+]
+"#,
+        )
+        .unwrap()
+        .to_running_config(crate::MissingReference::Refuse)
+        .unwrap();
+
+        let masked_cfg = mask_pingap_config(&cfg);
+        let addrs = &masked_cfg.upstreams["consul_up"].addrs;
+        assert_eq!(2, addrs.len());
+        assert_eq!(
+            false,
+            addrs[0].contains("consul-secret-a"),
+            "{:?}",
+            addrs[0]
+        );
+        assert_eq!(
+            true,
+            addrs[0].contains("passing=true&token=crc32:"),
+            "{:?}",
+            addrs[0]
+        );
+        assert_eq!(
+            false,
+            addrs[1].contains("consul-secret-b"),
+            "{:?}",
+            addrs[1]
+        );
+        assert_eq!(
+            true,
+            addrs[1].contains("token=crc32:")
+                && addrs[1].ends_with("&dc=dc1 3"),
+            "{:?}",
+            addrs[1]
+        );
+
+        let cfg2 = crate::PingapTomlConfig::from_toml(
+            r#"
+[upstreams.consul_up]
+discovery = "consul"
+addrs = [
+    "http://127.0.0.1:8500/v1/health/service/api?passing=true&token=consul-secret-c",
+    "https://127.0.0.1:8500/my-svc?token=consul-secret-b&dc=dc1 3",
+]
+"#,
+        )
+        .unwrap()
+        .to_running_config(crate::MissingReference::Refuse)
+        .unwrap();
+        let (_, diff_lines) = cfg.diff(&cfg2);
+        let diff_text = diff_lines.join("\n");
+        assert_eq!(false, diff_text.contains("consul-secret-a"), "{diff_text}");
+        assert_eq!(false, diff_text.contains("consul-secret-c"), "{diff_text}");
+        assert_eq!(true, diff_text.contains("crc32:"), "{diff_text}");
     }
 }

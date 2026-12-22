@@ -1388,4 +1388,156 @@ mod tests {
             .is_err()
         );
     }
+
+    #[tokio::test]
+    async fn test_ca_vs_client_cert_rotation_probe_continuity() {
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = TempDirGuard(
+            std::env::temp_dir()
+                .join(format!("pingap-upstream-reload-{unique}")),
+        );
+        std::fs::create_dir_all(&dir.0).unwrap();
+
+        let mk_pem = || {
+            let ck = rcgen::generate_simple_self_signed(vec![
+                "localhost".to_string(),
+            ])
+            .unwrap();
+            (ck.cert.pem(), ck.signing_key.serialize_pem())
+        };
+        let (ca1_pem, _) = mk_pem();
+        let (ca2_pem, _) = mk_pem();
+        let (c1_cert, c1_key) = mk_pem();
+        let (c2_cert, c2_key) = mk_pem();
+
+        let ca_path = dir.0.join("ca.pem");
+        let cert_path = dir.0.join("client.crt");
+        let key_path = dir.0.join("client.key");
+        std::fs::write(&ca_path, &ca1_pem).unwrap();
+        std::fs::write(&cert_path, &c1_cert).unwrap();
+        std::fs::write(&key_path, &c1_key).unwrap();
+
+        let listener =
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let probe_hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = probe_hits.clone();
+        let srv_task = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let hits = hits_bg.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf).await;
+                    hits.fetch_add(1, Ordering::Relaxed);
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let conf = UpstreamConf {
+            addrs: vec![addr.to_string()],
+            sni: Some("localhost".to_string()),
+            ca: Some(ca_path.to_string_lossy().into_owned()),
+            client_cert: Some(cert_path.to_string_lossy().into_owned()),
+            client_key: Some(key_path.to_string_lossy().into_owned()),
+            health_check: Some(
+                "http://localhost/?connection_timeout=200ms&read_timeout=200ms"
+                    .to_string(),
+            ),
+            ..Default::default()
+        };
+
+        let initial = Arc::new(Upstream::new("svc", &conf, None).unwrap());
+        initial.run_health_check().await.unwrap();
+        assert_eq!(1, probe_hits.load(Ordering::Relaxed));
+
+        // Rotating only `ca.pem` changes `ca_tls_files_hash` while keeping
+        // `HealthProbeSpec` identical: fast path sets `skip_full_check == true`
+        // so surviving healthy backends remain ready without re-probing.
+        std::fs::write(&ca_path, &ca2_pem).unwrap();
+        let (_, ca_plan) =
+            prepare_upstream_rebuild("svc", &conf, &initial, None).unwrap();
+        assert_eq!(true, ca_plan.skip_full_check);
+
+        let provider1: Arc<dyn UpstreamProvider> = Arc::new(StubProvider(
+            HashMap::from([("svc".to_string(), initial.clone())]),
+        ));
+        let prepared_ca = prepare_upstreams(
+            &HashMap::from([("svc".to_string(), conf.clone())]),
+            provider1,
+            None,
+        )
+        .unwrap();
+        assert_eq!(vec!["svc".to_string()], prepared_ca.updated_upstreams());
+        let (map_ca, _) = prepared_ca.activate().await;
+        let after_ca = map_ca.get("svc").unwrap().clone();
+        assert_eq!(false, Arc::ptr_eq(&initial, &after_ca));
+        assert_eq!(1, probe_hits.load(Ordering::Relaxed));
+        let be = after_ca
+            .get_backends()
+            .unwrap()
+            .get_backend()
+            .iter()
+            .next()
+            .unwrap()
+            .clone();
+        assert_eq!(true, after_ca.get_backends().unwrap().ready(&be));
+
+        // Rotating `client_cert` / `client_key` changes `HealthProbeSpec`:
+        // rebuild takes the full check path (`skip_full_check == false`) and
+        // actively probes again.
+        std::fs::write(&cert_path, &c2_cert).unwrap();
+        std::fs::write(&key_path, &c2_key).unwrap();
+        let (_, cert_plan) =
+            prepare_upstream_rebuild("svc", &conf, &after_ca, None).unwrap();
+        assert_eq!(false, cert_plan.skip_full_check);
+
+        let provider2: Arc<dyn UpstreamProvider> = Arc::new(StubProvider(
+            HashMap::from([("svc".to_string(), after_ca)]),
+        ));
+        let prepared_cert = prepare_upstreams(
+            &HashMap::from([("svc".to_string(), conf)]),
+            provider2,
+            None,
+        )
+        .unwrap();
+        let (map_cert, _) = prepared_cert.activate().await;
+        assert_eq!(2, probe_hits.load(Ordering::Relaxed));
+        let be2 = map_cert
+            .get("svc")
+            .unwrap()
+            .get_backends()
+            .unwrap()
+            .get_backend()
+            .iter()
+            .next()
+            .unwrap()
+            .clone();
+        assert_eq!(
+            true,
+            map_cert
+                .get("svc")
+                .unwrap()
+                .get_backends()
+                .unwrap()
+                .ready(&be2)
+        );
+
+        srv_task.abort();
+    }
 }
