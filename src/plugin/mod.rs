@@ -37,6 +37,7 @@ use std::sync::{LazyLock, Once};
 use tracing::{error, info, warn};
 
 mod admin;
+mod admin_cache;
 mod admin_mcp;
 mod health;
 mod stats;

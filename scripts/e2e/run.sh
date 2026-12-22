@@ -781,22 +781,27 @@ assert st == 200 and init["result"]["protocolVersion"] == "2025-03-26", init
 st, notif = post_mcp(ro_tok, {"jsonrpc": "2.0", "method": "notifications/initialized"})
 assert st == 202 and notif is None, (st, notif)
 
-# 2. tools/list RO=10, RW=18 (no restart)
+# 2. tools/list RO=12, RW=20 (no restart)
 _, ro_tools = post_mcp(ro_tok, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
 ro_names = [t["name"] for t in ro_tools["result"]["tools"]]
-assert len(ro_names) == 10, ro_names
+assert len(ro_names) == 12, ro_names
 assert "upsert_config" not in ro_names, ro_names
 assert "get_upstreams_status" in ro_names, ro_names
+assert "get_cache_status" in ro_names and "lookup_cache" in ro_names, ro_names
 
 _, rw_tools = post_mcp(rw_tok, {"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
 rw_names = [t["name"] for t in rw_tools["result"]["tools"]]
-assert len(rw_names) == 18, rw_names
+assert len(rw_names) == 20, rw_names
 assert "create_snapshot" in rw_names and "purge_cache" in rw_names, rw_names
 assert not any("restart" in n for n in rw_names), rw_names
 
 up_status_res = call_tool(ro_tok, "get_upstreams_status", {})
 up_status_data = json.loads(up_status_res["result"]["content"][0]["text"])
 assert isinstance(up_status_data.get("upstreams"), list), up_status_data
+
+cache_status_res = call_tool(ro_tok, "get_cache_status", {})
+cache_status_data = json.loads(cache_status_res["result"]["content"][0]["text"])
+assert isinstance(cache_status_data.get("backends"), list), cache_status_data
 
 # 3. RO get_config masks secrets; RW sees raw; schema template works
 ro_cfg = call_tool(ro_tok, "get_config", {"category": "plugin"})

@@ -58,6 +58,11 @@ pub fn set_control_panel() {
     CONTROL_PANEL.store(true, Ordering::Relaxed);
 }
 
+/// Returns whether this process runs in control-panel (`--cp`) mode.
+pub fn is_control_panel() -> bool {
+    CONTROL_PANEL.load(Ordering::Relaxed)
+}
+
 /// The `basic.trusted_proxies` a stored document has, as they are to be
 /// used on this machine: a reference to its environment or to a file is
 /// replaced when it names something here, and stays as it is written

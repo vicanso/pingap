@@ -6,6 +6,7 @@ import {
   Activity,
   AppWindow,
   Container,
+  Database,
   FileCode2,
   FileUp,
   FolderOpen,
@@ -34,6 +35,7 @@ import useBasicState from "@/states/basic";
 import { useI18n } from "@/i18n";
 import {
   BASIC,
+  CACHE,
   CERTIFICATES,
   CONFIG,
   DIAGNOSTICS,
@@ -143,6 +145,12 @@ export function CommandPalette({
       to: STORAGES,
       icon: Container,
       keywords: ["storages", "secrets"],
+    },
+    {
+      label: navI18n("cache"),
+      to: CACHE,
+      icon: Database,
+      keywords: ["cache", "purge", "lookup", "tinyufo", "ttl", "hit"],
     },
     {
       label: t("tomlTitle"),

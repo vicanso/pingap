@@ -154,6 +154,9 @@ readonly_tokens = ["monitor:9c2b...7d"]
 | `DELETE` | `/configs/{category}/{name}` | 删除一条（支持可选 `If-Match` / `If-None-Match: *`，不匹配返回 `409 Conflict`） |
 | `GET` | `/config-history/{category}/{name}` | 历史版本（存储后端支持时） |
 | `GET` | `/basic` | 进程信息、启用特性（含 TLS 后端名 `openssl` / `rustls`）、支持的插件、上游健康、`mcp_enabled`，以及 `restart_unsupported`：这个进程为什么不能从这里重启（`container`、`foreground`、`platform`），能重启时为空 |
+| `GET` | `/cache/status` | 查看活跃内存与磁盘缓存后端的实时状态（容量、磁盘占用、Hit/Miss/Stale/Revalidate/Expired/Bypass 原子计数、命中率、元索引条目数以及关联的 `cache` 插件与路由） |
+| `POST` | `/cache/lookup` | 按 URL 或原始 Key 无副作用探测缓存条目元数据（状态码、响应头、新鲜度与剩余 TTL、`Cache-Tag`、响应体字节大小、存储层级及分片清单，支持传入 `plugin`/`location` 上下文；只读账号下自动遮蔽敏感头） |
+| `POST` | `/cache/purge` | 按 `url`（精确含编码/Vary 变体与分片或 `/*` 前缀）、`key`、`tag`、`namespace` 或 `clear_all: true` 清理缓存（支持传入 `plugin`/`location` 上下文），并同步广播集群失效事件 |
 | `GET` | `/traffic` | 读取最近 15 分钟按 10 秒分桶的内存流量统计（`interval`、`time`、`requests`、`status_2xx`–`status_5xx`、延迟统计、按上游分桶、四层 `streams` 汇总及 `cache_memory_evictions`） |
 | `GET` | `/certificates` | 已加载证书的 `domains`、`acme`、`not_after`、`not_before`、`issuer`、`issuer_cn`、`is_ca`、`ocsp_stapling`、`ocsp_stapled`、`chain_count` 与 `renewal_days`。不包含证书本身和私钥：以前这两项都在响应里，配置里只写了文件路径的私钥也会从文件里读出来返回。 |
 | `POST` | `/aes` | UI 用于密钥的 AES 加解密辅助 |
@@ -217,10 +220,10 @@ curl -H "Authorization: $TOKEN:$TS" http://127.0.0.1:3018/api/basic
 
 ### 工具与资源概览
 
-- **只读工具（10 个，只读和可写凭证均可调用）：**
-  `get_basic`、`get_config`（支持可选 `name` 查询单个条目及其 `digest`，或 `include_digests: true` 返回分类摘要映射）、`get_traffic`、`list_certificates`、`get_recent_events`（支持按 `all`、`5xx`、`slow`、`stream_error`、`dry_run`、`reload_fail` 在按类型隔离的 200 条诊断环中检索）、`simulate_route_match`、`convert_config`、`list_snapshots`、`get_config_history`、`get_upstreams_status`（对应 `GET /api/upstreams/status`，返回每个 upstream 的健康/总计数以及各后端健康状态、熔断器状态与滑动窗口请求/失败率）。
+- **只读工具（12 个，只读和可写凭证均可调用）：**
+  `get_basic`、`get_config`（支持可选 `name` 查询单个条目及其 `digest`，或 `include_digests: true` 返回分类摘要映射）、`get_traffic`、`list_certificates`、`get_recent_events`（支持按 `all`、`5xx`、`slow`、`stream_error`、`dry_run`、`reload_fail` 在按类型隔离的 200 条诊断环中检索）、`simulate_route_match`、`convert_config`、`list_snapshots`、`get_config_history`、`get_upstreams_status`（对应 `GET /api/upstreams/status`，返回每个 upstream 的健康/总计数以及各后端健康状态、熔断器状态与滑动窗口请求/失败率）、`get_cache_status`（对应 `GET /api/cache/status`）、`lookup_cache`（对应 `POST /api/cache/lookup`，无副作用探测缓存元数据）。
 - **变更工具（8 个，仅限可写凭证）：**
-  `preview_config_diff`、`upsert_config`（支持可选 `expected_digest`：摘要值/`ETag`、`""` 表示仅允许新建、`"*"` 表示仅允许更新；成功返回 `{ saved, category, name, digest }`，冲突返回含 `current_digest` 与 `current_config` 的工具错误）、`delete_config`（支持可选 `expected_digest`）、`quick_site`、`apply_plugin_preset`、`create_snapshot`（创建并持久化带可选 `remark` 的手动全量配置快照）、`restore_snapshot`、`purge_cache`（对应 `POST /api/cache/purge`，按 `url`/`key`/`tag`/`namespace` 清理缓存并同步集群失效广播）。
+  `preview_config_diff`、`upsert_config`（支持可选 `expected_digest`：摘要值/`ETag`、`""` 表示仅允许新建、`"*"` 表示仅允许更新；成功返回 `{ saved, category, name, digest }`，冲突返回含 `current_digest` 与 `current_config` 的工具错误）、`delete_config`（支持可选 `expected_digest`）、`quick_site`、`apply_plugin_preset`、`create_snapshot`（创建并持久化带可选 `remark` 的手动全量配置快照）、`restore_snapshot`、`purge_cache`（对应 `POST /api/cache/purge`，按 `url`/`key`/`tag`/`namespace` 或 `clear_all` 清理缓存并同步集群失效广播，支持可选 `plugin`/`location` 上下文）。
 - **资源与模板：**
   - `pingap://basic`（`application/json`）
   - `pingap://config/full`（`application/toml`，只读凭证下密钥遮蔽为 `crc32:`）
@@ -230,7 +233,7 @@ curl -H "Authorization: $TOKEN:$TS" http://127.0.0.1:3018/api/basic
 
 ### 只读限制与安全边界
 
-- **只读工具过滤与密钥遮蔽：** 使用 `readonly_authorizations` 或 `readonly_tokens` 时，`tools/list` 仅返回 10 个只读工具；`get_config`、`get_config_history`、`list_snapshots` 与 `pingap://config/full` 中的密钥字段及解析后的 `$ENV:`/`$FILE:` 引用值都会遮蔽为 `crc32:` 校验和；任何调用变更工具的请求都会被拒绝并以状态 `403` 记入管理审计日志。
+- **只读工具过滤与密钥遮蔽：** 使用 `readonly_authorizations` 或 `readonly_tokens` 时，`tools/list` 仅返回 12 个只读工具；`get_config`、`get_config_history`、`list_snapshots` 与 `pingap://config/full` 中的密钥字段及解析后的 `$ENV:`/`$FILE:` 引用值都会遮蔽为 `crc32:` 校验和；任何调用变更工具的请求都会被拒绝并以状态 `403` 记入管理审计日志。
 - **禁止修改或删除 `admin` 插件：** `upsert_config`、`delete_config`、`quick_site`、`apply_plugin_preset` 与 `restore_snapshot` 均禁止创建、修改、覆盖、挂载或删除 `category = "admin"` 插件（`restore_snapshot` 要求快照中的 `admin` 插件集合与当前已存储配置完全一致），越权尝试会被拒绝并审计为 `403`。
 - **不暴露服务重启：** MCP 不提供也不接受任何服务重启工具（调用 `restart_server` 返回 JSON-RPC 错误）。当 `preview_config_diff` 或 `dry_run: true` 返回 `restart_required = true` 时，请通过 Web 管理界面或 `POST /api/restart` 执行重启。
 

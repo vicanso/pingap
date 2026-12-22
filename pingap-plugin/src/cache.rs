@@ -1146,6 +1146,10 @@ impl Plugin for Cache {
         if let Some(skip) = &self.skip
             && is_skipped(skip, &req_header.uri)
         {
+            if !is_purge {
+                self.http_cache
+                    .record_phase(pingora::cache::CachePhase::Bypass);
+            }
             return Ok(RequestPluginResult::Skipped);
         }
 
@@ -1157,6 +1161,8 @@ impl Plugin for Cache {
         // answered with it for as long as it stayed, and whoever could
         // send the plain request could keep it there.
         if !is_purge && req_header.headers.contains_key(http::header::UPGRADE) {
+            self.http_cache
+                .record_phase(pingora::cache::CachePhase::Bypass);
             return Ok(RequestPluginResult::Skipped);
         }
 
@@ -1171,6 +1177,8 @@ impl Plugin for Cache {
                 .any(|name| req_header.headers.contains_key(name))
                 || has_cookie(req_header, &self.bypass_cookies))
         {
+            self.http_cache
+                .record_phase(pingora::cache::CachePhase::Bypass);
             return Ok(RequestPluginResult::Skipped);
         }
 
@@ -1183,6 +1191,8 @@ impl Plugin for Cache {
                 || (self.slice_size.is_some()
                     && is_multipart_byte_range(req_header)))
         {
+            self.http_cache
+                .record_phase(pingora::cache::CachePhase::Bypass);
             return Ok(RequestPluginResult::Skipped);
         }
 
@@ -1205,6 +1215,9 @@ impl Plugin for Cache {
             // query: a plugin after this one has set its header by then,
             // see `CacheInfo::header_key_components`.
             cache_info.key_headers.clone_from(&self.headers);
+            if !is_purge {
+                cache_info.observer = Some(self.http_cache);
+            }
         }
 
         // Handle PURGE requests with IP-based access control

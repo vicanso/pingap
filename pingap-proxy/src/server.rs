@@ -4414,6 +4414,12 @@ impl ProxyHttp for Server {
         // the background to refresh what it serves stale: no client sent
         // that one.
         if !ctx.state.admin && session.subrequest_ctx.is_none() {
+            if let Some(cache_info) = ctx.cache.as_mut()
+                && cache_info.slice.is_none()
+                && let Some(observer) = cache_info.observer.take()
+            {
+                observer.on_cache_phase(session.cache.phase());
+            }
             pingap_performance::record_traffic(ctx, e);
             record_5xx_recent_event(&self.name, session, e, ctx);
         }

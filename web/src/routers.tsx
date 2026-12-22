@@ -16,12 +16,14 @@ const Plugins = lazy(() => import("@/pages/Plugins"));
 const Certificates = lazy(() => import("@/pages/Certificates"));
 const Config = lazy(() => import("@/pages/Config"));
 const Diagnostics = lazy(() => import("@/pages/Diagnostics"));
+const Cache = lazy(() => import("@/pages/Cache"));
 const Storages = lazy(() => import("@/pages/Storages"));
 const Login = lazy(() => import("@/pages/Login"));
 const NotFound = lazy(() => import("@/pages/NotFound"));
 
 import {
   BASIC,
+  CACHE,
   CERTIFICATES,
   CONFIG,
   DIAGNOSTICS,
@@ -37,6 +39,7 @@ import {
 
 export {
   BASIC,
+  CACHE,
   CERTIFICATES,
   CONFIG,
   DIAGNOSTICS,
@@ -85,6 +88,7 @@ const pages = [
   { path: PLUGINS, element: suspense(<Plugins />) },
   { path: CERTIFICATES, element: suspense(<Certificates />) },
   { path: CONFIG, element: suspense(<Config />) },
+  { path: CACHE, element: suspense(<Cache />) },
   { path: DIAGNOSTICS, element: suspense(<Diagnostics />) },
   { path: STORAGES, element: suspense(<Storages />) },
   // Path-style aliases so pasted `/locations/foo` links still open the form.

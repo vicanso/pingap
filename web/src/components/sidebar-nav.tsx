@@ -11,6 +11,7 @@ import {
   PlugZap,
   ShieldCheck,
   Container,
+  Database,
   Search,
   LayoutDashboard,
   X,
@@ -18,6 +19,7 @@ import {
 import {
   HOME,
   BASIC,
+  CACHE,
   SERVERS,
   STREAMS,
   LOCATIONS,
@@ -410,6 +412,17 @@ export function MainSidebar({
   const plugins = Object.keys(config.plugins || {}).sort();
   const certificates = Object.keys(config.certificates || {}).sort();
   const storages = Object.keys(config.storages || {}).sort();
+  const cacheBackendsCount = new Set(
+    Object.values(config.plugins || {})
+      .filter((p) => p?.category === "cache")
+      .map((p) => {
+        const dir = typeof p.directory === "string" ? p.directory.trim() : "";
+        if (!dir || dir.startsWith("memory://")) {
+          return "memory://";
+        }
+        return dir.split("?")[0];
+      }),
+  ).size;
 
   const unhealthyStatuses = Object.values(
     basicInfo.upstream_healthy_status || {},
@@ -443,7 +456,8 @@ export function MainSidebar({
       | "upstream"
       | "plugin"
       | "certificate"
-      | "storage",
+      | "storage"
+      | "cache",
     count: number,
   ): { label: string; badgeTone?: BadgeTone; badgeTitle?: string } => {
     if (!initialized || count === 0) {
@@ -476,6 +490,7 @@ export function MainSidebar({
   const pluginBadge = badgeMeta("plugin", plugins.length);
   const certBadge = badgeMeta("certificate", certificates.length);
   const storageBadge = badgeMeta("storage", storages.length);
+  const cacheBadge = badgeMeta("cache", cacheBackendsCount);
 
   // Expanded: only expand children for the active route (or when searching).
   // Collapsed: always build full lists so hover flyouts have content.
@@ -596,6 +611,14 @@ export function MainSidebar({
       path: STORAGES,
       group: "system",
       children: generateChildren(STORAGES, storages),
+    },
+    {
+      title: navI18n("cache"),
+      icon: Database,
+      variant: getVariant(CACHE),
+      ...cacheBadge,
+      path: CACHE,
+      group: "system",
     },
     {
       title: navI18n("diagnostics"),

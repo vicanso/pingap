@@ -13,8 +13,9 @@
 // limitations under the License.
 
 use super::http_cache::{
-    BinaryMeta, CacheObject, HitBody, HttpCacheClearStats, HttpCacheStats,
-    HttpCacheStorage, META_SIZE_LENGTH, StreamingMissWriter,
+    BinaryMeta, CacheObject, CacheStorageRuntimeInfo, HitBody,
+    HttpCacheClearStats, HttpCacheStats, HttpCacheStorage, META_SIZE_LENGTH,
+    StreamingMissWriter,
 };
 use super::tiny::{CacheMode, MemoryCache};
 #[cfg(feature = "tracing")]
@@ -417,8 +418,8 @@ fn create_temp_file(tmp: &Path) -> std::io::Result<std::fs::File> {
 /// Accounts `len` bytes leaving the disk. Saturating: the counter is an
 /// estimate (files can be removed behind our back) and must never wrap
 /// into a number that makes every write look over budget.
-fn track_removed_atomic(has_budget: bool, current_size: &AtomicU64, len: u64) {
-    if !has_budget || len == 0 {
+fn track_removed_atomic(current_size: &AtomicU64, len: u64) {
+    if len == 0 {
         return;
     }
     current_size.update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
@@ -428,12 +429,11 @@ fn track_removed_atomic(has_budget: bool, current_size: &AtomicU64, len: u64) {
 
 /// Adjusts `current_size` by the exact signed size delta `new_len - old_len`.
 fn track_written_delta_atomic(
-    has_budget: bool,
     current_size: &AtomicU64,
     old_len: u64,
     new_len: u64,
 ) {
-    if !has_budget || old_len == new_len {
+    if old_len == new_len {
         return;
     }
     if new_len >= old_len {
@@ -569,13 +569,13 @@ fn evict_disk_space_sync(
         }
         match std::fs::remove_file(&file.path) {
             Ok(()) => {
-                track_removed_atomic(true, current_size, file.len);
+                track_removed_atomic(current_size, file.len);
                 evicted += file.len;
                 count += 1;
                 evicted_any = true;
             },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                track_removed_atomic(true, current_size, file.len);
+                track_removed_atomic(current_size, file.len);
                 evicted_any = true;
             },
             Err(e) => {
@@ -601,17 +601,12 @@ fn evict_disk_space_sync(
 
 fn remove_tracked_sync(
     path: &Path,
-    has_budget: bool,
     current_size: &AtomicU64,
 ) -> std::io::Result<bool> {
-    let len = if has_budget {
-        std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
-    } else {
-        0
-    };
+    let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     match std::fs::remove_file(path) {
         Ok(()) => {
-            track_removed_atomic(has_budget, current_size, len);
+            track_removed_atomic(current_size, len);
             Ok(true)
         },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -669,11 +664,7 @@ fn put_file_sync(
 ) -> Result<bool> {
     use std::io::{BufWriter, Write};
     let has_budget = max_size > 0;
-    let mut old_len = if has_budget {
-        std::fs::metadata(file).map(|m| m.len()).unwrap_or(0)
-    } else {
-        0
-    };
+    let mut old_len = std::fs::metadata(file).map(|m| m.len()).unwrap_or(0);
     if has_budget {
         let need = new_len.saturating_sub(old_len);
         let (allowed, evicted_any) = evict_disk_space_sync(
@@ -722,7 +713,7 @@ fn put_file_sync(
         let _ = std::fs::remove_file(&tmp);
         return Err(Error::Io { source: e });
     }
-    track_written_delta_atomic(has_budget, current_size, old_len, new_len);
+    track_written_delta_atomic(current_size, old_len, new_len);
     Ok(true)
 }
 
@@ -737,7 +728,6 @@ fn update_meta_file_sync(
     meta: &BinaryMeta,
     new_meta0_len: u32,
     new_meta1_len: u32,
-    has_budget: bool,
     current_size: &AtomicU64,
 ) -> Result<DiskUpdateMetaOutcome> {
     use std::io::{BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
@@ -755,7 +745,7 @@ fn update_meta_file_sync(
         Err(e) if e.kind() == ErrorKind::UnexpectedEof => {
             drop(src);
             if std::fs::remove_file(file).is_ok() {
-                track_removed_atomic(has_budget, current_size, old_len);
+                track_removed_atomic(current_size, old_len);
             }
             return Ok(DiskUpdateMetaOutcome::Corrupt);
         },
@@ -772,7 +762,7 @@ fn update_meta_file_sync(
     if old_len < body_offset {
         drop(src);
         if std::fs::remove_file(file).is_ok() {
-            track_removed_atomic(has_budget, current_size, old_len);
+            track_removed_atomic(current_size, old_len);
         }
         return Ok(DiskUpdateMetaOutcome::Corrupt);
     }
@@ -808,14 +798,13 @@ fn update_meta_file_sync(
         .saturating_add(new_meta0_len as u64)
         .saturating_add(new_meta1_len as u64)
         .saturating_add(copied);
-    track_written_delta_atomic(has_budget, current_size, old_len, new_len);
+    track_written_delta_atomic(current_size, old_len, new_len);
     Ok(DiskUpdateMetaOutcome::Updated)
 }
 
 fn remove_corrupt_cache_file(
     file: &Path,
     key: &str,
-    has_budget: bool,
     current_size: &AtomicU64,
     len: u64,
     reason: &str,
@@ -827,7 +816,7 @@ fn remove_corrupt_cache_file(
         "remove corrupt cache file"
     );
     if std::fs::remove_file(file).is_ok() {
-        track_removed_atomic(has_budget, current_size, len);
+        track_removed_atomic(current_size, len);
     }
 }
 
@@ -933,7 +922,6 @@ fn read_cache_header_sync(
 fn inspect_cache_file_sync(
     file: &Path,
     key: &str,
-    has_budget: bool,
     current_size: &AtomicU64,
     has_hot: bool,
     hot_max_weight: u16,
@@ -956,7 +944,6 @@ fn inspect_cache_file_sync(
                 remove_corrupt_cache_file(
                     file,
                     key,
-                    has_budget,
                     current_size,
                     file_len,
                     reason,
@@ -991,7 +978,6 @@ fn inspect_cache_file_sync(
             remove_corrupt_cache_file(
                 file,
                 key,
-                has_budget,
                 current_size,
                 file_len,
                 reason,
@@ -1016,10 +1002,32 @@ fn inspect_cache_file_sync(
     }
 }
 
+fn inspect_meta_only_sync(
+    file: &Path,
+) -> std::io::Result<Option<(BinaryMeta, usize)>> {
+    use std::io::ErrorKind;
+    let mut src = match std::fs::File::open(file) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let file_len = src.metadata()?.len();
+    let Ok((meta0_len, meta1_len, body_offset)) =
+        read_cache_header_sync(&mut src, file_len)?
+    else {
+        return Ok(None);
+    };
+    let body_len = usize::try_from(file_len.saturating_sub(body_offset))
+        .unwrap_or(usize::MAX);
+    match read_inspect_payload_sync(&mut src, meta0_len, meta1_len, None)? {
+        Ok((meta, _)) => Ok(Some((meta, body_len))),
+        Err(_) => Ok(None),
+    }
+}
+
 fn read_cache_file_sync(
     file: &Path,
     key: &str,
-    has_budget: bool,
     current_size: &AtomicU64,
 ) -> std::io::Result<Option<CacheObject>> {
     match std::fs::read(file) {
@@ -1039,7 +1047,7 @@ fn read_cache_file_sync(
                         "remove corrupt cache file"
                     );
                     if std::fs::remove_file(file).is_ok() {
-                        track_removed_atomic(has_budget, current_size, len);
+                        track_removed_atomic(current_size, len);
                     }
                     Ok(None)
                 },
@@ -1269,13 +1277,9 @@ impl FileCache {
         let max_size = params.max_size.map(|s| s.as_u64()).unwrap_or(0);
         // Bounded startup walk keeps daemon boot fast on large cache dirs;
         // if truncated, the full resync runs post-fork in the background.
-        let (current_size, scan_complete) = if max_size > 0 {
-            measure_dir_size_bounded(&params.directory, scan_limit)
-        } else {
-            (0, true)
-        };
-        let size_scan_pending =
-            Arc::new(AtomicBool::new(max_size > 0 && !scan_complete));
+        let (current_size, scan_complete) =
+            measure_dir_size_bounded(&params.directory, scan_limit);
+        let size_scan_pending = Arc::new(AtomicBool::new(!scan_complete));
         info!(
             target: LOG_TARGET,
             dir = params.directory,
@@ -1390,15 +1394,9 @@ impl FileCache {
         });
     }
 
-    /// Whether the on-disk budget is tracked at all.
-    #[inline]
-    fn has_budget(&self) -> bool {
-        self.max_size > 0
-    }
-
     /// Accounts `len` bytes leaving the disk.
     fn track_removed(&self, len: u64) {
-        track_removed_atomic(self.has_budget(), &self.current_size, len);
+        track_removed_atomic(&self.current_size, len);
     }
 
     /// Drops any in-flight cold-read slot for `file` so subsequent cold reads
@@ -1492,16 +1490,10 @@ impl FileCache {
         }
 
         let file_path = file.to_path_buf();
-        let has_budget = self.has_budget();
         let current_size = self.current_size.clone();
         let key_owned = key.to_string();
         let read_outcome = tokio::task::spawn_blocking(move || {
-            read_cache_file_sync(
-                &file_path,
-                &key_owned,
-                has_budget,
-                &current_size,
-            )
+            read_cache_file_sync(&file_path, &key_owned, &current_size)
         })
         .await
         .map_err(|e| Error::Invalid {
@@ -1582,7 +1574,6 @@ impl FileCache {
         }
 
         let file_path = file.to_path_buf();
-        let has_budget = self.has_budget();
         let current_size = self.current_size.clone();
         let key_owned = key.to_string();
         let has_hot = self.cache.is_some();
@@ -1592,7 +1583,6 @@ impl FileCache {
             inspect_cache_file_sync(
                 &file_path,
                 &key_owned,
-                has_budget,
                 &current_size,
                 has_hot,
                 hot_max_weight,
@@ -1971,11 +1961,8 @@ fn finish_streaming_file_sync(params: StreamingFinishParams) -> Result<bool> {
             let _ = std::fs::remove_file(&tmp_path);
             return Ok(false);
         }
-        let mut old_len = if has_budget {
-            std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0)
-        } else {
-            0
-        };
+        let mut old_len =
+            std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
         if has_budget {
             let need = new_len.saturating_sub(old_len);
             let (allowed, evicted_any) = evict_disk_space_sync(
@@ -1996,7 +1983,7 @@ fn finish_streaming_file_sync(params: StreamingFinishParams) -> Result<bool> {
             }
         }
         std::fs::rename(&tmp_path, &file)?;
-        track_written_delta_atomic(has_budget, &current_size, old_len, new_len);
+        track_written_delta_atomic(&current_size, old_len, new_len);
         Ok(true)
     })();
     match finish_result {
@@ -2644,7 +2631,6 @@ impl HttpCacheStorage for FileCache {
         #[cfg(feature = "tracing")]
         let start = SystemTime::now();
         let file = self.get_file_path(key, namespace_str(namespace));
-        let has_budget = self.has_budget();
         let current_size = self.current_size.clone();
         let file_for_update = file.clone();
         let _writing = self.writing.fetch_add(1, Ordering::Relaxed);
@@ -2656,7 +2642,6 @@ impl HttpCacheStorage for FileCache {
                 &meta,
                 new_meta0_len,
                 new_meta1_len,
-                has_budget,
                 &current_size,
             )
         })
@@ -2715,13 +2700,12 @@ impl HttpCacheStorage for FileCache {
         }
         let file = self.get_file_path(key, namespace_str(namespace));
         self.invalidate_cold_read(&file);
-        let has_budget = self.has_budget();
         let current_size = self.current_size.clone();
         let file_for_rm = file.clone();
         // Already gone (e.g. external cleanup) is the same as a cache miss
         // on get, not an operational error.
         let removed = tokio::task::spawn_blocking(move || {
-            remove_tracked_sync(&file_for_rm, has_budget, &current_size)
+            remove_tracked_sync(&file_for_rm, &current_size)
         })
         .await
         .map_err(|e| Error::Invalid {
@@ -2919,6 +2903,139 @@ impl HttpCacheStorage for FileCache {
         .await
         .map_err(|e| Error::Invalid {
             message: format!("file cache tag scan task failed: {e}"),
+        })
+    }
+
+    fn runtime_info(&self) -> CacheStorageRuntimeInfo {
+        self.maybe_schedule_full_size_scan();
+        CacheStorageRuntimeInfo {
+            kind: "file",
+            mode: None,
+            current_size_bytes: Some(self.current_size.load(Ordering::Relaxed)),
+            max_size_bytes: self.max_size,
+            max_object_bytes: self.max_cacheable_bytes(),
+            hot_cache_max_bytes: (self.cache_max > 0)
+                .then(|| (self.cache_max.saturating_mul(PAGE_SIZE)) as u64),
+            inactive_secs: Some(self.cache_inactive.as_secs()),
+            reading: Some(self.reading.load(Ordering::Relaxed)),
+            reading_max: Some(self.reading_max),
+            writing: Some(self.writing.load(Ordering::Relaxed)),
+            writing_max: Some(self.writing_max),
+            evictions: None,
+            size_scan_pending: self.size_scan_pending.load(Ordering::Relaxed),
+            evicting: self.evicting.load(Ordering::Relaxed),
+        }
+    }
+
+    async fn inspect_entry(
+        &self,
+        key: &str,
+        namespace: &[u8],
+    ) -> Result<Option<(BinaryMeta, usize, &'static str)>> {
+        if let Some(obj) = self.get_hot(key) {
+            return Ok(Some((obj.meta, obj.body.len(), "memory")));
+        }
+        let file = self.get_file_path(key, namespace_str(namespace));
+        tokio::task::spawn_blocking(move || inspect_meta_only_sync(&file))
+            .await
+            .map_err(|e| Error::Invalid {
+                message: format!("file cache inspect task failed: {e}"),
+            })?
+            .map(|opt| opt.map(|(meta, body_len)| (meta, body_len, "disk")))
+            .map_err(|e| Error::Io { source: e })
+    }
+
+    async fn remove_existing(
+        &self,
+        key: &str,
+        namespace: &[u8],
+    ) -> Result<bool> {
+        let had_hot = self
+            .with_hot(|cache| cache.remove(key).is_some())
+            .unwrap_or(false);
+        let file = self.get_file_path(key, namespace_str(namespace));
+        self.invalidate_cold_read(&file);
+        let current_size = self.current_size.clone();
+        let removed_disk = tokio::task::spawn_blocking(move || {
+            remove_tracked_sync(&file, &current_size)
+        })
+        .await
+        .map_err(|e| Error::Invalid {
+            message: format!("file cache remove task failed: {e}"),
+        })?
+        .map_err(|e| Error::Io { source: e })?;
+        Ok(had_hot || removed_disk)
+    }
+
+    async fn clear_all(&self) -> Result<HttpCacheClearStats> {
+        self.pending_touches.lock().clear();
+        let root = PathBuf::from(&self.directory);
+        let description =
+            format!("clear all cache files, directory: {}", self.directory);
+        let (success, fail, removed_bytes) =
+            tokio::task::spawn_blocking(move || {
+                let mut success = 0;
+                let mut fail = 0;
+                let mut removed_bytes = 0u64;
+                for file in walk_cache_files(&root, true) {
+                    match std::fs::remove_file(&file.path) {
+                        Ok(()) => {
+                            removed_bytes =
+                                removed_bytes.saturating_add(file.len);
+                            success += 1;
+                        },
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        },
+                        Err(e) => {
+                            fail += 1;
+                            error!(
+                                target: LOG_TARGET,
+                                error = %e,
+                                file = %file.path.display(),
+                                "clear all cache file fail"
+                            );
+                        },
+                    }
+                }
+                let mut dirs: Vec<PathBuf> = WalkDir::new(&root)
+                    .into_iter()
+                    .filter_map(|item| item.ok())
+                    .filter(|item| {
+                        item.file_type().is_dir() && item.path() != root
+                    })
+                    .map(|item| item.into_path())
+                    .collect();
+                dirs.sort_by_key(|path| {
+                    std::cmp::Reverse(path.components().count())
+                });
+                for sub in dirs {
+                    let _ = std::fs::remove_dir(&sub);
+                }
+                (success, fail, removed_bytes)
+            })
+            .await
+            .map_err(|e| Error::Invalid {
+                message: format!("file cache clear all task failed: {e}"),
+            })?;
+        if fail == 0 {
+            self.current_size.store(0, Ordering::Relaxed);
+        } else {
+            self.track_removed(removed_bytes);
+        }
+        self.size_scan_pending.store(false, Ordering::Relaxed);
+        self.cold_reads.lock().clear();
+        self.reset_hot();
+        info!(
+            target: LOG_TARGET,
+            directory = self.directory,
+            success,
+            fail,
+            "clear all cache entries"
+        );
+        Ok(HttpCacheClearStats {
+            success,
+            fail,
+            description,
         })
     }
 }
@@ -5351,5 +5468,83 @@ mod tests {
             remaining_old < 6,
             "expected oldest entries to be evicted"
         );
+    }
+
+    #[tokio::test]
+    async fn test_file_cache_tracks_size_without_max_size_inspect_cold_and_clear_all()
+     {
+        let dir = tempdir().unwrap();
+        let dir_str = dir.path().to_str().unwrap();
+        let cfg = format!("{dir_str}?cache_max=100&max_size=0");
+        let writer = FileCache::new(&cfg).unwrap();
+
+        // Non-cache file should survive `clear_all`.
+        let marker_file = dir.path().join("notes.txt");
+        std::fs::write(&marker_file, b"keep-me").unwrap();
+
+        let obj_cold = CacheObject {
+            meta: (Bytes::from_static(b"c0"), Bytes::from_static(b"c1")),
+            body: Bytes::from_static(b"cold-disk-payload"),
+        };
+        let k_cold = key("cold-only");
+        writer.put(&k_cold, b"", obj_cold.clone()).await.unwrap();
+        let expected_cold_disk_bytes =
+            (8 + obj_cold.meta.0.len()
+                + obj_cold.meta.1.len()
+                + obj_cold.body.len()) as u64;
+        assert_eq!(
+            expected_cold_disk_bytes,
+            writer.current_size.load(Ordering::Relaxed)
+        );
+
+        // Fresh instance starts with empty hot memory so `k_cold` is disk-only,
+        // yet `current_size` is still populated from disk even when `max_size == 0`.
+        let reader = FileCache::new(&cfg).unwrap();
+        let info = reader.runtime_info();
+        assert_eq!("file", info.kind);
+        assert_eq!(0, info.max_size_bytes);
+        assert_eq!(Some(expected_cold_disk_bytes), info.current_size_bytes);
+        assert_eq!(true, reader.get_hot(&k_cold).is_none());
+
+        // Inspecting a cold disk entry must read metadata + body_len without
+        // promoting the object into hot memory.
+        let (meta, body_len, tier) =
+            reader.inspect_entry(&k_cold, b"").await.unwrap().unwrap();
+        assert_eq!(obj_cold.meta, meta);
+        assert_eq!(obj_cold.body.len(), body_len);
+        assert_eq!("disk", tier);
+        assert_eq!(true, reader.get_hot(&k_cold).is_none());
+
+        // Putting a hot entry reports `"memory"` tier and updates `current_size`.
+        let obj_hot = CacheObject {
+            meta: (Bytes::from_static(b"h0"), Bytes::from_static(b"h1")),
+            body: Bytes::from_static(b"hot-memory-payload"),
+        };
+        let k_hot = key("hot-entry");
+        reader.put(&k_hot, b"", obj_hot.clone()).await.unwrap();
+        let (hot_meta, hot_len, hot_tier) =
+            reader.inspect_entry(&k_hot, b"").await.unwrap().unwrap();
+        assert_eq!(obj_hot.meta, hot_meta);
+        assert_eq!(obj_hot.body.len(), hot_len);
+        assert_eq!("memory", hot_tier);
+
+        // `remove_existing` returns true only for entries that actually existed.
+        assert_eq!(
+            false,
+            reader.remove_existing(&key("absent"), b"").await.unwrap()
+        );
+        assert_eq!(true, reader.remove_existing(&k_cold, b"").await.unwrap());
+        assert_eq!(false, reader.remove_existing(&k_cold, b"").await.unwrap());
+
+        // `clear_all` deletes all cache objects and resets `current_size` to 0
+        // while keeping the root directory and non-cache files intact.
+        let stats = reader.clear_all().await.unwrap();
+        assert_eq!(1, stats.success);
+        assert_eq!(0, stats.fail);
+        assert_eq!(0, reader.current_size.load(Ordering::Relaxed));
+        assert_eq!(true, reader.get_hot(&k_hot).is_none());
+        assert_eq!(true, reader.get(&k_hot, b"").await.unwrap().is_none());
+        assert_eq!(true, dir.path().exists());
+        assert_eq!(true, marker_file.exists());
     }
 }

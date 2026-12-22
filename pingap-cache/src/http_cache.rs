@@ -20,19 +20,21 @@ use ahash::{AHashMap, AHashSet, RandomState};
 use async_trait::async_trait;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use parking_lot::RwLock;
-use pingap_core::BackgroundTask;
 use pingap_core::Error as ServiceError;
+use pingap_core::{BackgroundTask, CachePhaseObserver};
 use pingora::cache::key::CacheHashKey;
 use pingora::cache::storage::MissFinishType;
 use pingora::cache::storage::{HandleHit, HandleMiss};
 use pingora::cache::trace::SpanHandle;
 use pingora::cache::{
-    CacheKey, CacheMeta, HitHandler, MissHandler, PurgeOutcome, PurgeTarget,
-    PurgeType, Storage,
+    CacheKey, CacheMeta, CachePhase, HitHandler, MissHandler, NoCacheReason,
+    PurgeOutcome, PurgeTarget, PurgeType, Storage,
 };
+use serde::Serialize;
 use std::any::Any;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use std::time::SystemTime;
 use tracing::{debug, error, info};
@@ -206,6 +208,70 @@ pub struct HttpCacheClearStats {
     pub description: String,
 }
 
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+pub struct CacheStorageRuntimeInfo {
+    pub kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_size_bytes: Option<u64>,
+    pub max_size_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_object_bytes: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hot_cache_max_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inactive_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reading: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reading_max: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub writing: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub writing_max: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evictions: Option<u64>,
+    pub size_scan_pending: bool,
+    pub evicting: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+pub struct CachePhaseCounts {
+    pub hits: u64,
+    pub misses: u64,
+    pub stales: u64,
+    pub revalidated: u64,
+    pub expired: u64,
+    pub bypasses: u64,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct InspectedCacheEntry {
+    pub key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub primary: Option<String>,
+    pub namespace: String,
+    pub storage_tier: &'static str,
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub tags: Vec<String>,
+    pub body_size: usize,
+    pub created_at: u64,
+    pub updated_at: u64,
+    pub fresh_until: u64,
+    pub stale_while_revalidate_secs: u32,
+    pub stale_if_error_secs: u32,
+    pub freshness: &'static str,
+    pub has_variance: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct InspectedSliceGroup {
+    pub slice_size: u64,
+    pub cached_indices: Vec<u32>,
+}
+
 /// Receives streamed cache miss body chunks directly into storage without
 /// buffering the entire payload in memory.
 #[async_trait]
@@ -368,6 +434,42 @@ pub trait HttpCacheStorage: Sync + Send {
         _tags: &[String],
     ) -> Result<Vec<(String, String)>> {
         Ok(Vec::new())
+    }
+
+    /// Returns runtime metadata and capacity usage for this storage backend.
+    fn runtime_info(&self) -> CacheStorageRuntimeInfo {
+        CacheStorageRuntimeInfo::default()
+    }
+
+    /// Inspects metadata and body byte length for `key` without modifying
+    /// access timestamps, promotion layers, or cache statistics.
+    async fn inspect_entry(
+        &self,
+        key: &str,
+        namespace: &[u8],
+    ) -> Result<Option<(BinaryMeta, usize, &'static str)>> {
+        Ok(self
+            .get(key, namespace)
+            .await?
+            .map(|obj| (obj.meta, obj.body.len(), "memory")))
+    }
+
+    /// Removes `key` and reports whether an entry actually existed.
+    async fn remove_existing(
+        &self,
+        key: &str,
+        namespace: &[u8],
+    ) -> Result<bool> {
+        Ok(self.remove(key, namespace).await?.is_some())
+    }
+
+    /// Clears every entry stored in this backend.
+    async fn clear_all(&self) -> Result<HttpCacheClearStats> {
+        Ok(HttpCacheClearStats {
+            success: 0,
+            fail: 0,
+            description: String::new(),
+        })
     }
 }
 
@@ -673,6 +775,35 @@ fn matches_prefix(
     false
 }
 
+fn matches_exact_target(
+    entry_namespace: &str,
+    entry_primary: &str,
+    target_namespace: &str,
+    method_filter: Option<&str>,
+    host_and_path_query: &str,
+) -> bool {
+    if entry_namespace != target_namespace || host_and_path_query.is_empty() {
+        return false;
+    }
+    let rest = entry_primary
+        .strip_prefix(target_namespace)
+        .unwrap_or(entry_primary);
+    let mut cursor = rest;
+    while let Some((seg, tail)) = cursor.split_once(':') {
+        if let Some(token) = seg.strip_prefix(SLICE_SLOT_PREFIX)
+            && is_slice_token(token)
+        {
+            return false;
+        }
+        if is_method_token(seg) && is_host_prefix_without_nested_method(tail) {
+            return method_filter.is_none_or(|m| seg == m)
+                && tail == host_and_path_query;
+        }
+        cursor = tail;
+    }
+    false
+}
+
 #[derive(Clone, Debug)]
 struct MetaIndexEntry {
     namespace: String,
@@ -903,6 +1034,65 @@ impl CacheMetaIndex {
         matches
     }
 
+    pub(crate) fn len(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|shard| shard.inner.read().total)
+            .sum()
+    }
+
+    pub(crate) fn clear_all(&self) {
+        for shard in &self.shards {
+            let mut guard = shard.inner.write();
+            guard.entries.clear();
+            guard.total = 0;
+        }
+    }
+
+    pub(crate) fn get_primary(
+        &self,
+        namespace: &str,
+        combined_key: &str,
+    ) -> Option<String> {
+        let guard = self.shard(combined_key).inner.read();
+        guard
+            .entries
+            .get(combined_key)?
+            .iter()
+            .find(|entry| entry.namespace == namespace)
+            .filter(|entry| !entry.primary.is_empty())
+            .map(|entry| entry.primary.clone())
+    }
+
+    pub(crate) fn find_by_exact_target(
+        &self,
+        namespace: &str,
+        method_filter: Option<&str>,
+        host_and_path_query: &str,
+    ) -> Vec<(String, String)> {
+        let mut matches = Vec::new();
+        for shard in &self.shards {
+            let guard = shard.inner.read();
+            for list in guard.entries.values() {
+                for entry in list {
+                    if matches_exact_target(
+                        &entry.namespace,
+                        &entry.primary,
+                        namespace,
+                        method_filter,
+                        host_and_path_query,
+                    ) {
+                        matches.push((
+                            entry.combined_key.clone(),
+                            entry.primary.clone(),
+                        ));
+                    }
+                }
+            }
+        }
+        matches
+    }
+
     pub(crate) fn find_slices_by_base(
         &self,
         namespace: &str,
@@ -937,6 +1127,12 @@ pub struct HttpCache {
     pub max_size: u64,
     pub(crate) meta_index: Arc<CacheMetaIndex>,
     manifest_locks: [tokio::sync::Mutex<()>; MANIFEST_LOCK_SHARDS],
+    hits: AtomicU64,
+    misses: AtomicU64,
+    stales: AtomicU64,
+    revalidated: AtomicU64,
+    expired: AtomicU64,
+    bypasses: AtomicU64,
 }
 
 impl HttpCache {
@@ -953,7 +1149,175 @@ impl HttpCache {
             manifest_locks: std::array::from_fn(
                 |_| tokio::sync::Mutex::new(()),
             ),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            stales: AtomicU64::new(0),
+            revalidated: AtomicU64::new(0),
+            expired: AtomicU64::new(0),
+            bypasses: AtomicU64::new(0),
         }
+    }
+
+    #[inline]
+    pub fn record_phase(&self, phase: CachePhase) {
+        let counter = match phase {
+            CachePhase::Hit => &self.hits,
+            CachePhase::Miss => &self.misses,
+            CachePhase::Stale | CachePhase::StaleUpdating => &self.stales,
+            CachePhase::Revalidated | CachePhase::RevalidatedNoCache(_) => {
+                &self.revalidated
+            },
+            CachePhase::Expired => &self.expired,
+            CachePhase::Bypass => &self.bypasses,
+            CachePhase::Disabled(NoCacheReason::NeverEnabled)
+            | CachePhase::Uninit
+            | CachePhase::CacheKey => return,
+            CachePhase::Disabled(_) => &self.bypasses,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn phase_counts(&self) -> CachePhaseCounts {
+        CachePhaseCounts {
+            hits: self.hits.load(Ordering::Relaxed),
+            misses: self.misses.load(Ordering::Relaxed),
+            stales: self.stales.load(Ordering::Relaxed),
+            revalidated: self.revalidated.load(Ordering::Relaxed),
+            expired: self.expired.load(Ordering::Relaxed),
+            bypasses: self.bypasses.load(Ordering::Relaxed),
+        }
+    }
+
+    #[inline]
+    pub fn runtime_info(&self) -> CacheStorageRuntimeInfo {
+        self.cache.runtime_info()
+    }
+
+    #[inline]
+    pub fn meta_index_len(&self) -> usize {
+        self.meta_index.len()
+    }
+
+    pub fn find_exact_variants(
+        &self,
+        namespace: &str,
+        method_filter: Option<&str>,
+        host_and_path_query: &str,
+    ) -> Vec<(String, String)> {
+        self.meta_index.find_by_exact_target(
+            namespace,
+            method_filter,
+            host_and_path_query,
+        )
+    }
+
+    pub async fn remove_existing(
+        &self,
+        key: &str,
+        namespace: &str,
+    ) -> Result<bool> {
+        let removed = self
+            .cache
+            .remove_existing(key, namespace.as_bytes())
+            .await?;
+        self.meta_index.remove(namespace, key);
+        Ok(removed)
+    }
+
+    pub async fn inspect_entry(
+        &self,
+        key: &str,
+        namespace: &str,
+        primary_hint: Option<&str>,
+    ) -> Result<Option<InspectedCacheEntry>> {
+        let Some((binary_meta, body_size, storage_tier)) =
+            self.cache.inspect_entry(key, namespace.as_bytes()).await?
+        else {
+            return Ok(None);
+        };
+        if binary_meta.0.is_empty() && binary_meta.1.is_empty() {
+            return Ok(None);
+        }
+        let Ok(meta) = CacheMeta::deserialize(&binary_meta.0, &binary_meta.1)
+        else {
+            return Ok(None);
+        };
+        let now = SystemTime::now();
+        let to_secs = |t: SystemTime| {
+            t.duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs()
+        };
+        let freshness = if meta.is_fresh(now) {
+            "fresh"
+        } else if meta.serve_stale_while_revalidate(now)
+            || meta.serve_stale_if_error(now)
+        {
+            "stale"
+        } else {
+            "expired"
+        };
+        let headers = meta
+            .headers()
+            .iter()
+            .map(|(name, value)| {
+                (
+                    name.as_str().to_string(),
+                    String::from_utf8_lossy(value.as_bytes()).into_owned(),
+                )
+            })
+            .collect();
+        let primary = primary_hint
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| self.meta_index.get_primary(namespace, key));
+        Ok(Some(InspectedCacheEntry {
+            key: key.to_string(),
+            primary,
+            namespace: namespace.to_string(),
+            storage_tier,
+            status: meta.response_header().status.as_u16(),
+            headers,
+            tags: parse_cache_tags(&meta),
+            body_size,
+            created_at: to_secs(meta.created()),
+            updated_at: to_secs(meta.updated()),
+            fresh_until: to_secs(meta.fresh_until()),
+            stale_while_revalidate_secs: meta.stale_while_revalidate_sec(),
+            stale_if_error_secs: meta.stale_if_error_sec(),
+            freshness,
+            has_variance: meta.variance().is_some(),
+        }))
+    }
+
+    pub async fn inspect_slice_manifest(
+        &self,
+        manifest_key: &str,
+        namespace: &str,
+    ) -> Result<Vec<InspectedSliceGroup>> {
+        let Some(obj) =
+            self.cache.get(manifest_key, namespace.as_bytes()).await?
+        else {
+            return Ok(Vec::new());
+        };
+        let Some(manifest) = SliceManifest::decode(obj.body) else {
+            return Ok(Vec::new());
+        };
+        Ok(manifest
+            .groups
+            .into_iter()
+            .map(|group| InspectedSliceGroup {
+                slice_size: group.slice_size,
+                cached_indices: group.indices,
+            })
+            .collect())
+    }
+
+    pub async fn clear_all(&self) -> Result<usize> {
+        let stats = self.cache.clear_all().await?;
+        self.meta_index.clear_all();
+        Ok(stats.success.max(0) as usize)
     }
 
     #[inline]
@@ -1126,6 +1490,13 @@ impl HttpCache {
         let purged = self.purge_candidates(candidates).await?;
         drop(manifest_guard);
         Ok(purged)
+    }
+}
+
+impl CachePhaseObserver for HttpCache {
+    #[inline]
+    fn on_cache_phase(&self, phase: CachePhase) {
+        self.record_phase(phase);
     }
 }
 
@@ -3016,5 +3387,137 @@ mod tests {
         assert_eq!(true, HandleHit::can_seek(&missing_disk));
         assert_eq!(true, HandleHit::seek(&mut missing_disk, 16, None).is_err());
         assert_eq!(true, missing_disk.read_body().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_http_cache_phase_counts_inspect_variants_slice_and_clear_all()
+    {
+        use pingora::cache::{CacheKey, CacheMeta, Storage};
+        use pingora::http::ResponseHeader;
+        use std::time::{Duration, SystemTime};
+
+        let storage = Arc::new(TinyUfoCache::new(CacheMode::Normal, 64));
+        let http_cache: &'static HttpCache =
+            Box::leak(Box::new(HttpCache::new(None, storage, 4096 * 64)));
+
+        // Phase counter tracking & ignored internal phases.
+        http_cache.record_phase(CachePhase::Hit);
+        http_cache.record_phase(CachePhase::Hit);
+        http_cache.record_phase(CachePhase::Miss);
+        http_cache.record_phase(CachePhase::Stale);
+        http_cache.record_phase(CachePhase::StaleUpdating);
+        http_cache.record_phase(CachePhase::Revalidated);
+        http_cache.record_phase(CachePhase::RevalidatedNoCache(
+            NoCacheReason::NeverEnabled,
+        ));
+        http_cache.record_phase(CachePhase::Expired);
+        http_cache.record_phase(CachePhase::Bypass);
+        http_cache.record_phase(CachePhase::Disabled(
+            NoCacheReason::CacheLockTimeout,
+        ));
+        http_cache
+            .record_phase(CachePhase::Disabled(NoCacheReason::NeverEnabled));
+        http_cache.record_phase(CachePhase::Uninit);
+        http_cache.record_phase(CachePhase::CacheKey);
+
+        assert_eq!(
+            CachePhaseCounts {
+                hits: 2,
+                misses: 1,
+                stales: 2,
+                revalidated: 2,
+                expired: 1,
+                bypasses: 2,
+            },
+            http_cache.phase_counts()
+        );
+
+        let span = pingora::cache::trace::Span::inactive().handle();
+        let now = SystemTime::now();
+        let primary = "nsGET:a.com/asset.json";
+        let key = CacheKey::new(primary, "ns");
+        let mut resp = ResponseHeader::build(200, None).unwrap();
+        resp.insert_header("cache-tag", "tag-a, tag-b").unwrap();
+        resp.insert_header("x-custom", "yes").unwrap();
+        let meta =
+            CacheMeta::new(now + Duration::from_secs(60), now, 0, 0, resp);
+        let mut miss =
+            Storage::get_miss_handler(http_cache, &key, &meta, &span)
+                .await
+                .unwrap();
+        miss.write_body(Bytes::from_static(b"json-payload"), true)
+            .await
+            .unwrap();
+        miss.finish().await.unwrap();
+
+        assert_eq!(true, http_cache.meta_index_len() >= 1);
+        let manifest_primary = "nsslice=meta:GET:a.com/asset.json";
+        let manifest_key = CacheKey::new(manifest_primary, "ns").combined();
+        http_cache
+            .record_slice_cached(&manifest_key, "ns", manifest_primary, 1024, 0)
+            .await
+            .unwrap();
+        http_cache
+            .record_slice_cached(&manifest_key, "ns", manifest_primary, 1024, 2)
+            .await
+            .unwrap();
+
+        // `find_exact_variants` includes the asset entry and excludes `slice=`.
+        let variants = http_cache.find_exact_variants(
+            "ns",
+            Some("GET"),
+            "a.com/asset.json",
+        );
+        assert_eq!(1, variants.len());
+        assert_eq!(key.combined(), variants[0].0);
+
+        let inspected = http_cache
+            .inspect_entry(&key.combined(), "ns", Some(primary))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!("memory", inspected.storage_tier);
+        assert_eq!(200, inspected.status);
+        assert_eq!(
+            vec!["tag-a".to_string(), "tag-b".to_string()],
+            inspected.tags
+        );
+        assert_eq!(12, inspected.body_size);
+        assert_eq!("fresh", inspected.freshness);
+        assert_eq!(Some(primary.to_string()), inspected.primary);
+
+        let slices = http_cache
+            .inspect_slice_manifest(&manifest_key, "ns")
+            .await
+            .unwrap();
+        assert_eq!(1, slices.len());
+        assert_eq!(1024, slices[0].slice_size);
+        assert_eq!(vec![0, 2], slices[0].cached_indices);
+
+        assert_eq!(
+            true,
+            http_cache
+                .remove_existing(&key.combined(), "ns")
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            false,
+            http_cache
+                .remove_existing(&key.combined(), "ns")
+                .await
+                .unwrap()
+        );
+
+        let _ = http_cache.clear_all().await.unwrap();
+        assert_eq!(0, http_cache.meta_index_len());
+        assert_eq!(
+            true,
+            http_cache
+                .inspect_slice_manifest(&manifest_key, "ns")
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }

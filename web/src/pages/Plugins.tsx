@@ -1,4 +1,4 @@
-import { Check, LoaderCircle, PlugZap } from "lucide-react";
+import { Check, Database, LoaderCircle, PlugZap } from "lucide-react";
 import { toast } from "sonner";
 import { LoadingPage } from "@/components/loading";
 import useConfigState from "@/states/config";
@@ -42,7 +42,7 @@ import {
   PopoverContent,
   PopoverTrigger,
 } from "@/components/ui/popover";
-import { LOCATIONS, PLUGINS } from "@/routers";
+import { CACHE, LOCATIONS, PLUGINS } from "@/routers";
 
 function getPluginConfig(
   name: string,
@@ -324,6 +324,14 @@ export default function Plugins() {
       actions={
         currentPlugin !== newPlugin ? (
           <div className="flex flex-wrap items-center gap-2">
+            {category === "cache" && (
+              <Button type="button" variant="outline" size="sm" asChild>
+                <Link to={`${CACHE}?plugin=${encodeURIComponent(currentPlugin)}`}>
+                  <Database className="size-3.5" />
+                  {pluginI18n("manageCache")}
+                </Link>
+              </Button>
+            )}
             {!basicInfo.read_only && locationNames.length > 0 && (
               <Popover open={mountOpen} onOpenChange={setMountOpen}>
                 <PopoverTrigger asChild>

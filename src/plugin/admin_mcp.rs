@@ -18,10 +18,13 @@
 
 use super::ADMIN_SERVER_PLUGIN;
 use super::admin::{
-    AdminServe, ApplyPluginPresetRequest, CachePurgeRequest, Identity,
-    QuickSiteRequest, audit, certificates_json, config_error_response,
-    convert_config_from_bytes, execute_cache_purge, get_request_body,
-    recent_events_from_params, upstreams_status_json,
+    AdminServe, ApplyPluginPresetRequest, Identity, QuickSiteRequest, audit,
+    certificates_json, config_error_response, convert_config_from_bytes,
+    get_request_body, recent_events_from_params, upstreams_status_json,
+};
+use super::admin_cache::{
+    CacheLookupRequest, CachePurgeRequest, cache_status_json,
+    execute_cache_lookup, execute_cache_purge,
 };
 use bytes::Bytes;
 use http::{HeaderValue, Method, StatusCode, header};
@@ -34,7 +37,7 @@ use std::collections::BTreeMap;
 const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 const SCHEMA_URI_PREFIX: &str = "pingap://schema/";
 
-const READ_TOOLS: [&str; 10] = [
+const READ_TOOLS: [&str; 12] = [
     "get_basic",
     "get_config",
     "get_traffic",
@@ -45,6 +48,8 @@ const READ_TOOLS: [&str; 10] = [
     "list_snapshots",
     "get_config_history",
     "get_upstreams_status",
+    "get_cache_status",
+    "lookup_cache",
 ];
 
 const WRITE_TOOLS: [&str; 8] = [
@@ -461,6 +466,34 @@ fn read_only_tool_definitions() -> Vec<Value> {
             ro_idem.clone(),
         ),
         tool_def(
+            "get_cache_status",
+            "Read live HTTP cache backend status (capacity, disk usage, phase hit/miss/stale/revalidate/bypass counters, hit rate, meta-index size, and mounted cache plugins/locations).",
+            empty_object_schema(),
+            ro_idem.clone(),
+        ),
+        tool_def(
+            "lookup_cache",
+            "Inspect cached HTTP response metadata (headers, status, TTL/freshness, tags, body byte size, storage tier, and slice manifest) by URL or raw key without side effects.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "plugin": { "type": "string" },
+                    "location": { "type": "string" },
+                    "directory": { "type": "string" },
+                    "namespace": { "type": "string" },
+                    "method": { "type": "string", "enum": ["GET", "HEAD"] },
+                    "url": { "type": "string" },
+                    "key": { "type": "string" },
+                    "headers": {
+                        "type": "object",
+                        "additionalProperties": { "type": "string" }
+                    }
+                },
+                "additionalProperties": false
+            }),
+            ro_idem.clone(),
+        ),
+        tool_def(
             "get_config_history",
             "Read previous saved versions of a configuration entry when the storage backend supports history.",
             json!({
@@ -614,15 +647,18 @@ fn write_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "purge_cache",
-            "Purge cached HTTP responses by url/key, cache-tag, or namespace (on memory:// or file cache directories) and broadcast cluster invalidation.",
+            "Purge cached HTTP responses by url/key, cache-tag, namespace, or clear_all (with optional plugin/location context) and broadcast cluster invalidation.",
             json!({
                 "type": "object",
                 "properties": {
+                    "plugin": { "type": "string" },
+                    "location": { "type": "string" },
                     "directory": { "type": "string" },
                     "namespace": { "type": "string" },
                     "key": { "type": "string" },
                     "url": { "type": "string" },
-                    "tag": { "type": "string" }
+                    "tag": { "type": "string" },
+                    "clear_all": { "type": "boolean" }
                 },
                 "additionalProperties": false
             }),
@@ -883,6 +919,12 @@ async fn call_read_tool(
             Ok(tool_ok_json(&json!({ "snapshots": snapshots })))
         },
         "get_upstreams_status" => Ok(tool_ok_json(&upstreams_status_json())),
+        "get_cache_status" => {
+            Ok(tool_ok_json(&cache_status_json(&plugin.manager)))
+        },
+        "lookup_cache" => {
+            tool_lookup_cache(plugin, identity.read_only, &args, id).await
+        },
         "get_config_history" => {
             tool_get_config_history(plugin, identity.read_only, &args, id).await
         },
@@ -1143,7 +1185,9 @@ async fn call_write_tool(
         "restore_snapshot" => {
             tool_restore_snapshot(plugin, identity, ip, &args, id).await
         },
-        "purge_cache" => tool_purge_cache(identity, ip, &args, id).await,
+        "purge_cache" => {
+            tool_purge_cache(plugin, identity, ip, &args, id).await
+        },
         _ => Err(JsonRpcFailure::ok(
             id.clone(),
             -32602,
@@ -1572,20 +1616,83 @@ async fn tool_create_snapshot(
     ))
 }
 
+async fn tool_lookup_cache(
+    plugin: &AdminServe,
+    read_only: bool,
+    args: &Map<String, Value>,
+    id: &Value,
+) -> std::result::Result<Value, JsonRpcFailure> {
+    let headers = match args.get("headers") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(map)) => {
+            let mut parsed = BTreeMap::new();
+            for (k, v) in map {
+                let Some(val) = v.as_str() else {
+                    return Err(JsonRpcFailure::ok(
+                        id.clone(),
+                        -32602,
+                        format!(
+                            "Invalid params: headers['{k}'] must be a string"
+                        ),
+                    ));
+                };
+                parsed.insert(k.clone(), val.to_string());
+            }
+            Some(parsed)
+        },
+        Some(_) => {
+            return Err(JsonRpcFailure::ok(
+                id.clone(),
+                -32602,
+                "Invalid params: 'headers' must be an object",
+            ));
+        },
+    };
+    let req = CacheLookupRequest {
+        plugin: opt_str(args, "plugin", id)?,
+        location: opt_str(args, "location", id)?,
+        directory: opt_str(args, "directory", id)?,
+        namespace: opt_str(args, "namespace", id)?,
+        method: opt_str(args, "method", id)?,
+        url: opt_str(args, "url", id)?,
+        key: opt_str(args, "key", id)?,
+        headers,
+    };
+    match execute_cache_lookup(&plugin.manager, req, read_only).await {
+        Ok(val) => Ok(tool_ok_json(&val)),
+        Err(err) => Ok(tool_error_text(err)),
+    }
+}
+
 async fn tool_purge_cache(
+    plugin: &AdminServe,
     identity: &Identity,
     ip: &str,
     args: &Map<String, Value>,
     id: &Value,
 ) -> std::result::Result<Value, JsonRpcFailure> {
+    let clear_all = match args.get("clear_all") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(val)) => Some(*val),
+        Some(_) => {
+            return Err(JsonRpcFailure::ok(
+                id.clone(),
+                -32602,
+                "Invalid params: 'clear_all' must be a boolean",
+            ));
+        },
+    };
     let req = CachePurgeRequest {
+        plugin: opt_str(args, "plugin", id)?,
+        location: opt_str(args, "location", id)?,
         directory: opt_str(args, "directory", id)?,
         namespace: opt_str(args, "namespace", id)?,
         key: opt_str(args, "key", id)?,
         url: opt_str(args, "url", id)?,
         tag: opt_str(args, "tag", id)?,
+        clear_all,
     };
-    match execute_cache_purge(req).await {
+    match execute_cache_purge(&plugin.manager, req).await {
         Ok(val) => {
             audit(
                 identity,
@@ -3277,5 +3384,203 @@ enable_mcp = true
                 "expected error for purge_cache args: {res}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_mcp_cache_tools_status_lookup_masking_and_clear_all() {
+        use bytes::Bytes;
+        use http::header;
+        use pingap_core::{CacheInfo, CacheQueryRule, get_cache_key};
+        use pingora::cache::{CacheMeta, Storage};
+        use pingora::http::{RequestHeader, ResponseHeader};
+
+        let rw = "Bearer mcp-cache-rw-tok";
+        let ro = "Bearer mcp-cache-ro-tok";
+        let cache_dir = tempfile::tempdir().unwrap();
+        let dir_str = cache_dir.path().to_string_lossy().to_string();
+        let backend_url = format!("{dir_str}?cache_max=0");
+
+        let cache_toml = format!(
+            r#"{SAMPLE_TOML}
+
+[locations.mcp_loc]
+upstream = "u1"
+path = "/mcp"
+plugins = ["mcp_cache"]
+
+[plugins.mcp_cache]
+category = "cache"
+directory = "{backend_url}"
+namespace = "mcpns_ui"
+ignore_query = ["fbclid"]
+"#
+        );
+        let extra = format!(
+            "enable_mcp = true\ntokens = [\"{}\"]\nreadonly_tokens = [\"{}\"]",
+            token_entry("rw", "mcp-cache-rw-tok"),
+            token_entry("ro", "mcp-cache-ro-tok"),
+        );
+        let (_dir, _file, admin, mgr) = setup_admin(&cache_toml, &extra);
+        let cfg = mgr
+            .load_all()
+            .await
+            .unwrap()
+            .to_pingap_config(true)
+            .unwrap();
+        mgr.set_current_config(cfg);
+
+        // Verify exact RO=12 and RW=20 tool counts and cache tool visibility.
+        let (ro_list_code, ro_list) = mcp_call(
+            &admin,
+            Some(ro),
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+        )
+        .await;
+        assert_eq!(200, ro_list_code);
+        let ro_names: Vec<&str> = ro_list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(12, ro_names.len(), "{ro_names:?}");
+        assert_eq!(true, ro_names.contains(&"get_cache_status"));
+        assert_eq!(true, ro_names.contains(&"lookup_cache"));
+        assert_eq!(false, ro_names.contains(&"purge_cache"));
+
+        let (rw_list_code, rw_list) = mcp_call(
+            &admin,
+            Some(rw),
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+        )
+        .await;
+        assert_eq!(200, rw_list_code);
+        let rw_names: Vec<&str> = rw_list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(20, rw_names.len(), "{rw_names:?}");
+
+        // Seed entry directly on isolated FileCache backend.
+        let file_cache = pingap_cache::new_cache_backend(&backend_url).unwrap();
+        let query_rule =
+            Some(Arc::new(CacheQueryRule::Ignore(vec!["fbclid".to_string()])));
+        let ctx = Ctx {
+            cache: Some(Box::new(CacheInfo {
+                namespace: Some("mcpns_ui".to_string()),
+                query_rule,
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let mut req = RequestHeader::build("GET", b"/page?a=1", None).unwrap();
+        let _ = req.insert_header(header::HOST, "mcp.example");
+        let cache_key = get_cache_key(&ctx, "GET", &req);
+        let mut resp = ResponseHeader::build(200, None).unwrap();
+        let _ = resp.insert_header(header::SET_COOKIE, "tok=secret99");
+        let meta = CacheMeta::new(
+            std::time::SystemTime::now() + std::time::Duration::from_secs(60),
+            std::time::SystemTime::now(),
+            0,
+            0,
+            resp,
+        );
+        let span = pingora::cache::trace::Span::inactive().handle();
+        let mut miss =
+            Storage::get_miss_handler(file_cache, &cache_key, &meta, &span)
+                .await
+                .unwrap();
+        miss.write_body(Bytes::from_static(b"MCP_SECRET_BODY"), true)
+            .await
+            .unwrap();
+        miss.finish().await.unwrap();
+
+        // RO `get_cache_status` exposes configured `mcp_cache` plugin and backend.
+        let status_json = parse_tool_json(
+            &tool_call(&admin, ro, "get_cache_status", json!({})).await,
+        );
+        assert_eq!(
+            true,
+            status_json["plugins"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["name"] == "mcp_cache")
+        );
+
+        // RO `lookup_cache` masks `set-cookie` and omits payload bytes.
+        let ro_lookup_raw = tool_call(
+            &admin,
+            ro,
+            "lookup_cache",
+            json!({
+                "plugin": "mcp_cache",
+                "url": "https://mcp.example/page?a=1&fbclid=xyz"
+            }),
+        )
+        .await;
+        let ro_lookup = parse_tool_json(&ro_lookup_raw);
+        let ro_entry = &ro_lookup["entries"][0];
+        assert_eq!("disk", ro_entry["storage_tier"]);
+        assert_eq!(
+            "******",
+            ro_entry["headers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|h| h[0]
+                    .as_str()
+                    .unwrap()
+                    .eq_ignore_ascii_case("set-cookie"))
+                .unwrap()[1]
+        );
+        assert_eq!(false, ro_lookup.to_string().contains("MCP_SECRET_BODY"));
+
+        // RW `lookup_cache` returns unmasked header value.
+        let rw_lookup = parse_tool_json(
+            &tool_call(
+                &admin,
+                rw,
+                "lookup_cache",
+                json!({
+                    "plugin": "mcp_cache",
+                    "url": "https://mcp.example/page?a=1&fbclid=xyz"
+                }),
+            )
+            .await,
+        );
+        assert_eq!(true, rw_lookup.to_string().contains("tok=secret99"));
+        assert_eq!(false, rw_lookup.to_string().contains("MCP_SECRET_BODY"));
+
+        // RW `purge_cache` with `clear_all: true` empties the backend.
+        let clear_res = parse_tool_json(
+            &tool_call(
+                &admin,
+                rw,
+                "purge_cache",
+                json!({ "plugin": "mcp_cache", "clear_all": true }),
+            )
+            .await,
+        );
+        assert_eq!(true, clear_res["removed"].as_u64().unwrap() >= 1);
+
+        let after_lookup = parse_tool_json(
+            &tool_call(
+                &admin,
+                rw,
+                "lookup_cache",
+                json!({
+                    "plugin": "mcp_cache",
+                    "url": "https://mcp.example/page?a=1"
+                }),
+            )
+            .await,
+        );
+        assert_eq!(
+            true,
+            after_lookup["entries"].as_array().unwrap().is_empty()
+        );
     }
 }

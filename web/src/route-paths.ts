@@ -7,6 +7,7 @@ export const UPSTREAMS = "/upstreams";
 export const PLUGINS = "/plugins";
 export const CERTIFICATES = "/certificates";
 export const STORAGES = "/storages";
+export const CACHE = "/cache";
 export const CONFIG = "/config";
 export const DIAGNOSTICS = "/diagnostics";
 export const LOGIN = "/login";

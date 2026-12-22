@@ -1087,6 +1087,13 @@ impl std::fmt::Debug for CacheSliceConfig {
     }
 }
 
+/// Observer notified of the terminal [`pingora::cache::CachePhase`] for an
+/// HTTP request routed through a cache backend.
+pub trait CachePhaseObserver: Send + Sync {
+    /// Records the terminal cache phase observed for one request.
+    fn on_cache_phase(&self, phase: pingora::cache::CachePhase);
+}
+
 /// All cache-related configuration and statistics for a request.
 #[derive(Default)]
 pub struct CacheInfo {
@@ -1145,6 +1152,8 @@ pub struct CacheInfo {
     pub reading_count: Option<u32>,
     /// The number of cache write operations performed.
     pub writing_count: Option<u32>,
+    /// Optional observer notified of the request's terminal cache phase.
+    pub observer: Option<&'static dyn CachePhaseObserver>,
 }
 
 /// The value of a header as one component of the cache key. The

@@ -401,6 +401,7 @@ impl SliceCacheTemplate {
             slice: None,
             reading_count: None,
             writing_count: None,
+            observer: None,
         }
     }
 }
@@ -1068,6 +1069,11 @@ fn apply_slice_cache_headers(
         )
     };
     if let Some(phase) = phase {
+        if let Some(observer) =
+            ctx.cache.as_mut().and_then(|c| c.observer.take())
+        {
+            observer.on_cache_phase(phase);
+        }
         crate::cache::apply_cache_headers_from_values(
             phase.as_str(),
             lookup_dur,

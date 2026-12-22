@@ -66,6 +66,25 @@ pub fn new_cache_purge_service(
     CachePurgeService { config_manager }
 }
 
+/// Publishes a cache purge event directly over the cluster event bus for
+/// control-panel (`--cp`) nodes that do not run a local `CachePurgeService`.
+pub async fn publish_control_panel_purge_event(
+    config_manager: &ConfigManager,
+    mut event: CachePurgeEvent,
+) -> Result<(), String> {
+    if !config_manager.support_events() {
+        return Err("cluster event bus is not configured".to_string());
+    }
+    if event.origin.is_empty() {
+        event.origin = format!("cp-{}", std::process::id());
+    }
+    let payload = serde_json::to_string(&event).map_err(|e| e.to_string())?;
+    config_manager
+        .publish_event(CACHE_PURGE_CHANNEL, &payload, EVENT_TTL)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 async fn publish_outbound_event(
     config_manager: &ConfigManager,
     mut event: CachePurgeEvent,

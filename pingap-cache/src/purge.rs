@@ -31,8 +31,23 @@ pub struct CachePurgeEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CachePurgeAction {
-    Entries { entries: Vec<CachePurgeEntry> },
-    Namespace { namespace: String },
+    Entries {
+        entries: Vec<CachePurgeEntry>,
+    },
+    Namespace {
+        namespace: String,
+    },
+    Prefix {
+        #[serde(default)]
+        namespace: String,
+        host_and_prefix: String,
+    },
+    Tags {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        namespace: Option<String>,
+        tags: Vec<String>,
+    },
+    ClearAll,
 }
 
 /// Wire payload broadcast between instances running against a shared event bus
@@ -68,6 +83,44 @@ impl CachePurgeEvent {
             origin: String::new(),
             directory,
             action: CachePurgeAction::Namespace { namespace },
+        }
+    }
+
+    /// Builds a purge event targeting entries matching a host + path prefix.
+    pub fn prefix(
+        directory: Option<String>,
+        namespace: String,
+        host_and_prefix: String,
+    ) -> Self {
+        Self {
+            origin: String::new(),
+            directory,
+            action: CachePurgeAction::Prefix {
+                namespace,
+                host_and_prefix,
+            },
+        }
+    }
+
+    /// Builds a purge event targeting entries matching any tag in `tags`.
+    pub fn tags(
+        directory: Option<String>,
+        namespace: Option<String>,
+        tags: Vec<String>,
+    ) -> Self {
+        Self {
+            origin: String::new(),
+            directory,
+            action: CachePurgeAction::Tags { namespace, tags },
+        }
+    }
+
+    /// Builds a purge event clearing every entry in the target backend.
+    pub fn clear_all(directory: Option<String>) -> Self {
+        Self {
+            origin: String::new(),
+            directory,
+            action: CachePurgeAction::ClearAll,
         }
     }
 }
@@ -132,6 +185,18 @@ pub async fn apply_purge_event(event: &CachePurgeEvent) -> Result<usize> {
             let stats = backend.purge_namespace(namespace).await?;
             Ok(stats.map_or(0, |s| s.success.max(0) as usize))
         },
+        CachePurgeAction::Prefix {
+            namespace,
+            host_and_prefix,
+        } => Ok(backend
+            .purge_by_prefix(namespace, host_and_prefix)
+            .await?
+            .len()),
+        CachePurgeAction::Tags { namespace, tags } => Ok(backend
+            .purge_by_tags(namespace.as_deref(), tags)
+            .await?
+            .len()),
+        CachePurgeAction::ClearAll => backend.clear_all().await,
     }
 }
 
@@ -319,5 +384,112 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(2, file_removed);
+    }
+
+    #[tokio::test]
+    async fn test_apply_purge_event_prefix_tags_and_clear_all() {
+        use pingora::cache::key::CacheHashKey;
+        use pingora::cache::{CacheKey, CacheMeta, Storage};
+        use pingora::http::ResponseHeader;
+        use std::time::{Duration, SystemTime};
+
+        let dir = TempDir::new().unwrap();
+        let dir_str = dir.path().to_string_lossy().to_string();
+        let backend = new_cache_backend(&dir_str).unwrap();
+        let span = pingora::cache::trace::Span::inactive().handle();
+        let now = SystemTime::now();
+
+        let seed = async |primary: &str, ns: &str, tag: &str| {
+            let key = CacheKey::new(primary, ns);
+            let mut resp = ResponseHeader::build(200, None).unwrap();
+            resp.insert_header("cache-tag", tag).unwrap();
+            let meta =
+                CacheMeta::new(now + Duration::from_secs(60), now, 0, 0, resp);
+            let mut miss =
+                Storage::get_miss_handler(backend, &key, &meta, &span)
+                    .await
+                    .unwrap();
+            miss.write_body(Bytes::from_static(b"body"), true)
+                .await
+                .unwrap();
+            miss.finish().await.unwrap();
+            key
+        };
+
+        let k1 = seed("pnsGET:p.example/blog/1", "pns", "t_a").await;
+        let k2 = seed("pnsGET:p.example/blog/2", "pns", "t_b").await;
+        let k3 = seed("pnsGET:p.example/other/3", "pns", "t_c").await;
+
+        let prefix_removed = apply_purge_event(&CachePurgeEvent::prefix(
+            backend.directory.clone(),
+            "pns".to_string(),
+            "p.example/blog/".to_string(),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(2, prefix_removed);
+        assert_eq!(
+            true,
+            backend
+                .cache
+                .get(&k1.combined(), b"pns")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            true,
+            backend
+                .cache
+                .get(&k2.combined(), b"pns")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            true,
+            backend
+                .cache
+                .get(&k3.combined(), b"pns")
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        let tags_removed = apply_purge_event(&CachePurgeEvent::tags(
+            backend.directory.clone(),
+            Some("pns".to_string()),
+            vec!["t_c".to_string()],
+        ))
+        .await
+        .unwrap();
+        assert_eq!(1, tags_removed);
+        assert_eq!(
+            true,
+            backend
+                .cache
+                .get(&k3.combined(), b"pns")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let k4 = seed("pnsGET:p.example/all/4", "pns", "t_d").await;
+        let cleared = apply_purge_event(&CachePurgeEvent::clear_all(
+            backend.directory.clone(),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(1, cleared);
+        assert_eq!(0, backend.meta_index_len());
+        assert_eq!(
+            true,
+            backend
+                .cache
+                .get(&k4.combined(), b"pns")
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 }

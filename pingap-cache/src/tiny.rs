@@ -12,7 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::http_cache::{CacheObject, HttpCacheStorage};
+use super::http_cache::{
+    BinaryMeta, CacheObject, CacheStorageRuntimeInfo, HttpCacheClearStats,
+    HttpCacheStorage,
+};
 use super::{LOG_TARGET, PAGE_SIZE, Result};
 use ahash::RandomState;
 use async_trait::async_trait;
@@ -140,6 +143,7 @@ impl MemoryCache {
 
 /// The in-memory backend: a `MemoryCache` behind `HttpCacheStorage`.
 pub struct TinyUfoCache {
+    mode: CacheMode,
     cache: RwLock<MemoryCache>,
 }
 
@@ -147,6 +151,7 @@ impl TinyUfoCache {
     /// `total_weight_limit` is in 4 KB pages.
     pub fn new(mode: CacheMode, total_weight_limit: usize) -> Self {
         Self {
+            mode,
             cache: RwLock::new(MemoryCache::new(mode, total_weight_limit)),
         }
     }
@@ -200,6 +205,50 @@ impl HttpCacheStorage for TinyUfoCache {
 
     fn retire(&self) {
         *self.cache.write() = MemoryCache::new(CacheMode::Normal, 1);
+    }
+
+    fn runtime_info(&self) -> CacheStorageRuntimeInfo {
+        let max_size_bytes =
+            (self.cache.read().limit.saturating_mul(PAGE_SIZE)) as u64;
+        CacheStorageRuntimeInfo {
+            kind: "memory",
+            mode: Some(match self.mode {
+                CacheMode::Normal => "normal",
+                CacheMode::Compact => "compact",
+            }),
+            max_size_bytes,
+            max_object_bytes: self.max_cacheable_bytes(),
+            evictions: Some(memory_cache_evictions()),
+            ..Default::default()
+        }
+    }
+
+    async fn inspect_entry(
+        &self,
+        key: &str,
+        _namespace: &[u8],
+    ) -> Result<Option<(BinaryMeta, usize, &'static str)>> {
+        let obj = self.cache.read().get(key);
+        Ok(obj.map(|o| (o.meta, o.body.len(), "memory")))
+    }
+
+    async fn remove_existing(
+        &self,
+        key: &str,
+        _namespace: &[u8],
+    ) -> Result<bool> {
+        Ok(self.cache.read().remove(key).is_some())
+    }
+
+    async fn clear_all(&self) -> Result<HttpCacheClearStats> {
+        let mut guard = self.cache.write();
+        let limit = guard.limit;
+        *guard = MemoryCache::new(self.mode, limit);
+        Ok(HttpCacheClearStats {
+            success: 1,
+            fail: 0,
+            description: "reset memory cache backend".to_string(),
+        })
     }
 
     fn max_cacheable_bytes(&self) -> Option<usize> {
@@ -473,5 +522,47 @@ mod tests {
         assert_eq!(true, cache.get("k-keep", b"ns").await.unwrap().is_some());
         cache.retire();
         assert_eq!(true, cache.get("k-keep", b"ns").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn test_tiny_ufo_runtime_inspect_remove_existing_and_clear_all() {
+        let cache = TinyUfoCache::new(CacheMode::Compact, 8);
+        let info = cache.runtime_info();
+        assert_eq!("memory", info.kind);
+        assert_eq!(Some("compact"), info.mode);
+        assert_eq!((8 * PAGE_SIZE) as u64, info.max_size_bytes);
+        assert_eq!(true, info.evictions.is_some());
+
+        let obj = CacheObject {
+            meta: (Bytes::from_static(b"h0"), Bytes::from_static(b"h1")),
+            body: Bytes::from_static(b"hello-world"),
+        };
+        cache.put("k-1", b"ns", obj.clone()).await.unwrap();
+        cache.put("k-2", b"ns", obj.clone()).await.unwrap();
+
+        let (meta, body_len, tier) =
+            cache.inspect_entry("k-1", b"ns").await.unwrap().unwrap();
+        assert_eq!(obj.meta, meta);
+        assert_eq!(obj.body.len(), body_len);
+        assert_eq!("memory", tier);
+        assert_eq!(
+            true,
+            cache
+                .inspect_entry("missing", b"ns")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        assert_eq!(
+            false,
+            cache.remove_existing("missing", b"ns").await.unwrap()
+        );
+        assert_eq!(true, cache.remove_existing("k-1", b"ns").await.unwrap());
+        assert_eq!(false, cache.remove_existing("k-1", b"ns").await.unwrap());
+
+        let stats = cache.clear_all().await.unwrap();
+        assert_eq!(0, stats.fail);
+        assert_eq!(true, cache.get("k-2", b"ns").await.unwrap().is_none());
     }
 }
