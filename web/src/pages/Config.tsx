@@ -96,7 +96,7 @@ function CodePanel({
 
   return (
     <Card className="relative flex min-h-0 flex-1 flex-col gap-0 overflow-hidden border-border py-0">
-      <div className="flex shrink-0 items-center justify-between border-b border-border bg-muted/30 px-4 py-1.5 text-xs text-muted-foreground">
+      <div className="flex shrink-0 items-center justify-between border-b border-border bg-surface-subtle px-4 py-1.5 text-xs text-muted-foreground">
         <span className="figure">
           {t("configPage.linesCount", { count: linesCount })}
         </span>
@@ -138,7 +138,7 @@ function CodePanel({
               }}
             >
               {copied ? (
-                <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                <Check className="h-3.5 w-3.5 text-ok" />
               ) : (
                 <ClipboardCopy className="h-3.5 w-3.5" />
               )}
@@ -577,14 +577,6 @@ export default function Config() {
   };
 
   const different = fullToml !== originalToml;
-  // Original, HCL, KDL, Snapshots + optional Full (when it differs) + optional Import (when writable).
-  const tabCount = 4 + (different ? 1 : 0) + (readOnly ? 0 : 1);
-  const tabClass =
-    tabCount === 6
-      ? "sm:grid-cols-6"
-      : tabCount === 5
-        ? "sm:grid-cols-5"
-        : "sm:grid-cols-4";
 
   const nativeFormatPlaceholder =
     importFormat === "hcl"
@@ -628,32 +620,30 @@ export default function Config() {
         }}
         className="flex min-h-0 flex-1 flex-col overflow-hidden"
       >
-        <TabsList
-          className={cn(
-            "mb-3 grid h-auto w-full max-w-3xl shrink-0 grid-cols-2 gap-1 group-data-[orientation=horizontal]/tabs:h-auto sm:group-data-[orientation=horizontal]/tabs:h-10",
-            tabClass,
-          )}
-        >
-          <TabsTrigger value="original" className="cursor-pointer">
+        <TabsList className="mb-3 grid h-auto w-full shrink-0 grid-cols-2 gap-1 sm:inline-flex sm:h-9 sm:w-fit">
+          <TabsTrigger value="original" className="cursor-pointer px-3.5">
             {t("original")}
           </TabsTrigger>
           {different && (
-            <TabsTrigger value="full" className="cursor-pointer gap-1.5">
+            <TabsTrigger value="full" className="cursor-pointer gap-1.5 px-3.5">
               {t("full")}
               <span
-                className="size-1.5 shrink-0 rounded-full bg-amber-500"
+                className="size-1.5 shrink-0 rounded-full bg-warn"
                 title={t("configDiffHint")}
                 aria-label={t("configDiffHint")}
               />
             </TabsTrigger>
           )}
-          <TabsTrigger value="hcl" className="cursor-pointer">
+          <TabsTrigger value="hcl" className="cursor-pointer px-3.5">
             HCL
           </TabsTrigger>
-          <TabsTrigger value="kdl" className="cursor-pointer">
+          <TabsTrigger value="kdl" className="cursor-pointer px-3.5">
             {t("configPage.kdl")}
           </TabsTrigger>
-          <TabsTrigger value="snapshots" className="cursor-pointer gap-1.5">
+          <TabsTrigger
+            value="snapshots"
+            className="cursor-pointer gap-1.5 px-3.5"
+          >
             {t("configPage.snapshots")}
             {snapshots.length > 0 && (
               <span className="figure rounded bg-muted px-1.5 text-[11px] text-muted-foreground">
@@ -662,7 +652,7 @@ export default function Config() {
             )}
           </TabsTrigger>
           {!readOnly && (
-            <TabsTrigger value="import" className="cursor-pointer">
+            <TabsTrigger value="import" className="cursor-pointer px-3.5">
               {t("import")}
             </TabsTrigger>
           )}
@@ -700,7 +690,7 @@ export default function Config() {
           </TabsContent>
           <TabsContent value="snapshots" className={panelClass}>
             <Card className="flex h-full min-h-0 flex-col gap-0 overflow-hidden border-border py-0">
-              <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border bg-muted/30 px-4 py-3">
+              <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border bg-surface-subtle px-4 py-3">
                 {!readOnly && (
                   <>
                     <Input
@@ -849,7 +839,7 @@ export default function Config() {
                                 }}
                               >
                                 {isCopied ? (
-                                  <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                                  <Check className="h-3.5 w-3.5 text-ok" />
                                 ) : (
                                   <ClipboardCopy className="h-3.5 w-3.5" />
                                 )}
@@ -908,8 +898,8 @@ export default function Config() {
           </TabsContent>
           <TabsContent value="import" className={panelClass}>
             <Card className="flex h-full min-h-0 flex-col overflow-hidden border-border">
-              <CardHeader className="flex shrink-0 flex-row flex-wrap items-center justify-between gap-3 px-5 pt-5 pb-3">
-                <CardTitle className="text-base">{t("import")}</CardTitle>
+              <CardHeader className="flex shrink-0 flex-row flex-wrap items-center justify-between gap-3 border-b px-4 py-2.5 sm:px-5">
+                <CardTitle className="region-label">{t("import")}</CardTitle>
                 <div className="flex flex-wrap items-center gap-2">
                   <input
                     ref={fileInputRef}
@@ -954,7 +944,7 @@ export default function Config() {
                   </Select>
                 </div>
               </CardHeader>
-              <CardContent className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto overscroll-contain px-5 pb-5 lg:overflow-hidden">
+              <CardContent className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto overscroll-contain p-4 sm:p-5 lg:overflow-hidden">
                 {importFormat === "toml" ||
                 importFormat === "hcl" ||
                 importFormat === "kdl" ? (
@@ -1031,9 +1021,9 @@ export default function Config() {
                   </div>
                 )}
                 {convertWarnings.length > 0 && (
-                  <div className="max-h-28 shrink-0 overflow-y-auto overscroll-contain rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
-                    <div className="mb-1 flex items-center gap-1.5 font-medium">
-                      <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                  <div className="max-h-28 shrink-0 overflow-y-auto overscroll-contain rounded-md border border-warn/35 bg-warn/[0.08] px-3 py-2 text-xs text-foreground">
+                    <div className="mb-1 flex items-center gap-1.5 font-medium text-warn">
+                      <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-warn" />
                       {t("configPage.convertWarnings", {
                         count: convertWarnings.length,
                       })}

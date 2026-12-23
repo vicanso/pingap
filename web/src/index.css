@@ -321,8 +321,11 @@
 [data-slot="dropdown-menu-sub-content"],
 [data-slot="select-content"],
 [data-slot="tooltip-content"],
+[data-slot="dialog-overlay"],
 [data-slot="dialog-content"],
-[data-slot="alert-dialog-content"] {
+[data-slot="alert-dialog-overlay"],
+[data-slot="alert-dialog-content"],
+[data-slot="sheet-overlay"] {
   animation-timing-function: var(--ease-out);
 }
 
@@ -353,6 +356,8 @@
 
   button:active,
   [role="button"]:active,
+  [role="tab"]:active,
+  [data-slot="tabs-trigger"]:active,
   label:active,
   [data-slot="button"]:active {
     transform: none !important;

@@ -167,7 +167,7 @@ export function MainHeader({
   // Compact padding on small screens so the bar stays one row.
   const languageSwitch = (
     <div
-      className="flex gap-0.5 rounded-lg bg-accent p-[3px]"
+      className="flex gap-0.5 rounded-lg border border-border/80 bg-muted/75 p-[3px] dark:bg-canvas"
       role="group"
       aria-label="Language"
     >
@@ -176,7 +176,7 @@ export function MainHeader({
         className={cn(
           "cursor-pointer rounded-md px-2 py-1 text-[12.5px] font-medium transition-[color,background-color,transform] duration-150 ease-out active:scale-[0.98] sm:px-3",
           isZh
-            ? "bg-card text-foreground"
+            ? "bg-card text-foreground shadow-2xs dark:bg-surface-subtle"
             : "text-muted-foreground hover:text-foreground",
         )}
         aria-pressed={isZh}
@@ -191,7 +191,7 @@ export function MainHeader({
         className={cn(
           "cursor-pointer rounded-md px-2 py-1 text-[12.5px] font-medium transition-[color,background-color,transform] duration-150 ease-out active:scale-[0.98] sm:px-3",
           !isZh
-            ? "bg-card text-foreground"
+            ? "bg-card text-foreground shadow-2xs dark:bg-surface-subtle"
             : "text-muted-foreground hover:text-foreground",
         )}
         aria-pressed={!isZh}
@@ -381,7 +381,7 @@ export function MainHeader({
           <p className="mt-1 text-xs text-muted-foreground">{t("aesTips")}</p>
         </div>
         <div
-          className="inline-flex rounded-lg bg-accent p-[3px]"
+          className="inline-flex gap-0.5 rounded-lg border border-border bg-muted/75 p-[3px] dark:bg-input-surface"
           role="group"
           aria-label={t("aesGcm")}
         >
@@ -392,7 +392,7 @@ export function MainHeader({
               className={cn(
                 "cursor-pointer rounded-md px-3 py-1 text-xs font-medium transition-[color,background-color,transform] duration-150 ease-out active:scale-[0.98]",
                 aesType === mode
-                  ? "bg-card text-foreground"
+                  ? "bg-card text-foreground shadow-2xs dark:bg-surface-subtle"
                   : "text-muted-foreground hover:text-foreground",
               )}
               aria-pressed={aesType === mode}
@@ -503,7 +503,7 @@ export function MainHeader({
           </p>
         </div>
         <div
-          className="inline-flex rounded-lg bg-accent p-[3px]"
+          className="inline-flex gap-0.5 rounded-lg border border-border bg-muted/75 p-[3px] dark:bg-input-surface"
           role="group"
           aria-label={t("base64")}
         >
@@ -514,7 +514,7 @@ export function MainHeader({
               className={cn(
                 "cursor-pointer rounded-md px-3 py-1 text-xs font-medium transition-[color,background-color,transform] duration-150 ease-out active:scale-[0.98]",
                 base64Type === mode
-                  ? "bg-card text-foreground"
+                  ? "bg-card text-foreground shadow-2xs dark:bg-surface-subtle"
                   : "text-muted-foreground hover:text-foreground",
               )}
               aria-pressed={base64Type === mode}

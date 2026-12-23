@@ -192,7 +192,7 @@ export default function HistoryPage(props: {
             onClick={() => handleCopyJson(item.created_at, jsonText)}
           >
             {isCopied ? (
-              <Check className="size-3.5 text-emerald-600 dark:text-emerald-400" />
+              <Check className="size-3.5 text-ok" />
             ) : (
               <ClipboardCopy className="size-3.5" />
             )}
@@ -246,13 +246,13 @@ export default function HistoryPage(props: {
           <TooltipContent side="bottom">{historyI18n("title")}</TooltipContent>
         </Tooltip>
         <SheetContent className="flex flex-col !p-0">
-          <div className="shrink-0 border-b border-border px-6 py-5">
-            <SheetHeader>
+          <div className="shrink-0 border-b border-border bg-surface-subtle px-5 py-4 pr-12">
+            <SheetHeader className="p-0">
               <SheetTitle>{historyI18n("title")}</SheetTitle>
               <SheetDescription>{historyI18n("description")}</SheetDescription>
             </SheetHeader>
           </div>
-          <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-6 py-4">
+          <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-5 py-4">
             <div className="grid auto-rows-min gap-4 pb-4">
               {fetching && <Loading className="mt-2" />}
               {!fetching && items.length === 0 && (

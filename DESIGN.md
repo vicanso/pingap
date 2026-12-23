@@ -28,6 +28,14 @@ This document captures the visual language, layout resilience rules, mobile-nati
   `SheetContent` and `DialogContent`/`AlertDialogContent` share `z-50`; closing the drawer (`setOpen(false)`) before opening `ConfigDiffDialog` or confirmation `AlertDialog` prevents the sheet from sitting undimmed above the backdrop (`web/src/pages/History.tsx`).
   <!-- 2026-11-28: overlay stacking fix in History.tsx -->
 
+- **Console plates (`Card`) guarantee non-zero vertical padding and full-bleed table headers.**
+  `CardHeader` carries default `px-5 pt-4 pb-3` (and `[.border-b]:bg-surface-subtle [.border-b]:py-3`), `CardContent` carries `px-5 pb-5`, and tables inside cards use `CardContent className="p-0"` so `TableHeader` spans edge-to-edge without floating side margins. Enforced by `test_web_admin_design_guardrails`.
+  <!-- 2026-12-23: card plate padding and full-bleed table fix across card.tsx, Cache.tsx, Diagnostics.tsx -->
+
+- **Floating modals/sheets sit on `bg-card`, and segmented tracks sit recessed below active pills.**
+  `DialogContent`, `AlertDialogContent`, and `SheetContent` use `bg-card` (never the darker outer frame `bg-background`), while `TabsList` and segmented switches use recessed `bg-muted/75 dark:bg-input-surface` (or `dark:bg-canvas` on `MainHeader`) with active pills on `bg-card dark:bg-surface-subtle`. Enforced by `test_web_admin_design_guardrails`.
+  <!-- 2026-12-23: surface hierarchy fix across dialog.tsx, alert-dialog.tsx, sheet.tsx, tabs.tsx, header.tsx, Login.tsx -->
+
 ---
 
 ## Color

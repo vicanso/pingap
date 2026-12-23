@@ -396,8 +396,10 @@ else = 1
 
     /// Guardrails for `web/` codified in `DESIGN.md`: pinch-zoom stays open,
     /// no `transition-all`, no unencoded `?name=${...}` interpolations, no
-    /// `<AlertDialog` nested inside `<DropdownMenu`, and dev stress fixtures
-    /// never leak outside `import.meta.env.DEV` in `Root.tsx`.
+    /// `<AlertDialog` nested inside `<DropdownMenu`, non-zero vertical padding
+    /// on `CardHeader`/`CardContent`, floating overlays use `bg-card` rather
+    /// than `bg-background`, and dev stress fixtures never leak outside
+    /// `import.meta.env.DEV` in `Root.tsx`.
     #[test]
     fn test_web_admin_design_guardrails() {
         /// Flags `<AlertDialog` rendered while inside an open `<DropdownMenu`
@@ -519,6 +521,47 @@ else = 1
                     violations.push(format!(
                         "web/src/{rel}:{line_no}: dev fixture import outside Root.tsx"
                     ));
+                }
+            }
+
+            if rel == "components/ui/card.tsx" {
+                let header_block = content
+                    .split("function CardHeader")
+                    .nth(1)
+                    .and_then(|s| s.split("function CardTitle").next())
+                    .unwrap_or_default();
+                if !header_block.contains("pt-") {
+                    violations.push(
+                        "web/src/components/ui/card.tsx: `CardHeader` must define vertical top padding (`pt-`)"
+                            .to_string(),
+                    );
+                }
+                let content_block = content
+                    .split("function CardContent")
+                    .nth(1)
+                    .and_then(|s| s.split("function CardFooter").next())
+                    .unwrap_or_default();
+                if !content_block.contains("pb-") {
+                    violations.push(
+                        "web/src/components/ui/card.tsx: `CardContent` must define vertical bottom padding (`pb-`)"
+                            .to_string(),
+                    );
+                }
+            }
+
+            if matches!(
+                rel.as_str(),
+                "components/ui/dialog.tsx"
+                    | "components/ui/alert-dialog.tsx"
+                    | "components/ui/sheet.tsx"
+            ) {
+                for (idx, line) in content.lines().enumerate() {
+                    if line.contains("bg-background") {
+                        violations.push(format!(
+                            "web/src/{rel}:{}: floating overlay must use `bg-card`, not `bg-background`",
+                            idx + 1
+                        ));
+                    }
                 }
             }
 

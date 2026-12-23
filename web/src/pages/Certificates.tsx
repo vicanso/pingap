@@ -90,9 +90,8 @@ function renderExpiryStatus(
       className={cn(
         "figure inline-flex shrink-0 items-center rounded-full px-2 py-0.5 text-[11px] font-medium",
         tone === "destructive" && "bg-destructive/10 text-destructive",
-        tone === "warn" && "bg-amber-500/10 text-amber-600 dark:text-amber-400",
-        tone === "ok" &&
-          "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400",
+        tone === "warn" && "bg-warn/12 text-warn",
+        tone === "ok" && "bg-ok/12 text-ok",
       )}
     >
       {text}
@@ -194,7 +193,7 @@ export default function Certificates() {
               {info?.ocsp_stapled ? (
                 <span
                   title={certificateI18n("ocspStapled")}
-                  className="inline-flex shrink-0 items-center rounded-full bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300"
+                  className="inline-flex shrink-0 items-center rounded-full bg-ok/12 px-2 py-0.5 text-[11px] font-medium text-ok"
                 >
                   OCSP
                 </span>
@@ -671,9 +670,9 @@ export default function Certificates() {
       {showNoGlobalCertWarning && (
         <div
           role="status"
-          className="mb-4 flex items-start gap-2.5 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-700 dark:text-amber-300"
+          className="mb-4 flex items-start gap-2.5 rounded-lg border border-warn/35 bg-warn/[0.08] px-3.5 py-2.5 text-xs text-foreground"
         >
-          <AlertTriangle className="mt-0.5 size-4 shrink-0" />
+          <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warn" />
           <span>{certificateI18n("noGlobalCertificatesWarning")}</span>
         </div>
       )}

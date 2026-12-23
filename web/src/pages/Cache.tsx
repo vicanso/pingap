@@ -3,7 +3,6 @@ import { Link, useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
 import { useShallow } from "zustand/react/shallow";
 import {
-  ChevronDown,
   ChevronRight,
   Database,
   Eraser,
@@ -55,6 +54,7 @@ import { Textarea } from "@/components/ui/textarea";
 import request from "@/helpers/request";
 import { formatError } from "@/helpers/util";
 import { useI18n } from "@/i18n";
+import { cn } from "@/lib/utils";
 import useBasicState from "@/states/basic";
 import { formatBytes } from "@/states/traffic";
 
@@ -595,34 +595,34 @@ export default function Cache() {
       title={cacheI18n("title")}
       description={cacheI18n("description")}
       actions={
-        <div className="flex flex-wrap items-center gap-3">
+        <div className="flex flex-wrap items-center gap-2">
           {status && (
-            <Badge
-              variant={status.cluster_purge_enabled ? "default" : "secondary"}
-              className="gap-1.5"
-            >
+            <div className="inline-flex h-8 items-center gap-2 rounded-md border border-border bg-card px-2.5 text-xs text-secondary-foreground">
               <span
                 className={
                   status.cluster_purge_enabled
-                    ? "size-1.5 rounded-full bg-ok"
-                    : "size-1.5 rounded-full bg-muted-foreground"
+                    ? "size-1.5 shrink-0 rounded-full bg-ok"
+                    : "size-1.5 shrink-0 rounded-full bg-muted-foreground"
                 }
               />
-              {status.cluster_purge_enabled
-                ? cacheI18n("clusterSyncActive")
-                : cacheI18n("clusterSyncStandalone")}
-            </Badge>
+              <span>
+                {status.cluster_purge_enabled
+                  ? cacheI18n("clusterSyncActive")
+                  : cacheI18n("clusterSyncStandalone")}
+              </span>
+            </div>
           )}
-          <div className="flex items-center gap-2">
+          <div className="inline-flex h-8 items-center gap-2 rounded-md border border-border bg-card px-2.5">
             <Switch
               id="cache-auto-refresh"
+              size="sm"
               checked={autoRefresh}
               onCheckedChange={setAutoRefresh}
               className="cursor-pointer"
             />
             <Label
               htmlFor="cache-auto-refresh"
-              className="cursor-pointer text-xs font-normal"
+              className="cursor-pointer text-xs font-normal text-secondary-foreground"
             >
               {cacheI18n("autoRefresh")}
             </Label>
@@ -689,15 +689,20 @@ export default function Cache() {
           </Card>
         ) : (
           <Card className="border-border">
-            <CardHeader className="pb-3">
-              <CardTitle className="flex items-center gap-2 text-base">
-                <Database className="size-4 text-primary" />
+            <CardHeader className="flex flex-row items-center justify-between gap-2 border-b px-4 py-2.5 sm:px-5">
+              <CardTitle className="region-label flex items-center gap-2">
+                <Database className="size-3.5 text-primary" />
                 <span>{cacheI18n("backendsTitle")}</span>
               </CardTitle>
+              {status && status.backends.length > 0 && (
+                <span className="figure text-xs text-muted-foreground">
+                  {status.backends.length}
+                </span>
+              )}
             </CardHeader>
-            <CardContent>
+            <CardContent className="p-0">
               {!status || status.backends.length === 0 ? (
-                <p className="py-4 text-sm text-muted-foreground">
+                <p className="px-5 py-8 text-center text-sm text-muted-foreground">
                   {cacheI18n("noActiveBackends")}
                 </p>
               ) : (
@@ -705,23 +710,23 @@ export default function Cache() {
                   <div className="hidden md:block">
                     <Table className="table-fixed">
                       <colgroup>
+                        <col className="w-[23%]" />
+                        <col className="w-[16%]" />
                         <col className="w-[24%]" />
-                        <col className="w-[17%]" />
-                        <col className="w-[21%]" />
                         <col className="w-[14%]" />
-                        <col className="w-[14%]" />
+                        <col className="w-[13%]" />
                         <col className="w-[10%]" />
                       </colgroup>
                       <TableHeader>
                         <TableRow>
-                          <TableHead>{cacheI18n("colBackend")}</TableHead>
+                          <TableHead className="pl-5">
+                            {cacheI18n("colBackend")}
+                          </TableHead>
                           <TableHead>{cacheI18n("colUsage")}</TableHead>
                           <TableHead>{cacheI18n("colHitRate")}</TableHead>
-                          <TableHead className="text-right">
-                            {cacheI18n("colIoIndex")}
-                          </TableHead>
+                          <TableHead>{cacheI18n("colIoIndex")}</TableHead>
                           <TableHead>{cacheI18n("colBindings")}</TableHead>
-                          <TableHead className="text-right">
+                          <TableHead className="pr-5 text-right">
                             {cacheI18n("colActions")}
                           </TableHead>
                         </TableRow>
@@ -738,7 +743,7 @@ export default function Cache() {
                               }`;
                           return (
                             <TableRow key={backend.id}>
-                              <TableCell className="min-w-0">
+                              <TableCell className="min-w-0 pl-5">
                                 <div className="flex min-w-0 items-center gap-2">
                                   {isMem ? (
                                     <Zap className="size-3.5 shrink-0 text-primary" />
@@ -832,7 +837,7 @@ export default function Cache() {
                                   })}
                                 </div>
                               </TableCell>
-                              <TableCell className="text-right">
+                              <TableCell>
                                 <div className="figure text-xs">
                                   {cacheI18n("metaIndex", {
                                     total:
@@ -875,7 +880,7 @@ export default function Cache() {
                                   ))}
                                 </div>
                               </TableCell>
-                              <TableCell className="text-right">
+                              <TableCell className="pr-5 text-right">
                                 <div className="flex justify-end gap-1">
                                   <Button
                                     type="button"
@@ -914,13 +919,13 @@ export default function Cache() {
                     </Table>
                   </div>
 
-                  <div className="space-y-3 md:hidden">
+                  <div className="divide-y divide-border md:hidden">
                     {status.backends.map((backend) => {
                       const isMem = backend.runtime.kind === "memory";
                       return (
                         <div
                           key={`m:${backend.id}`}
-                          className="space-y-2 rounded-lg border border-border p-3"
+                          className="space-y-2 px-4 py-3.5"
                         >
                           <div className="flex items-start justify-between gap-2">
                             <div className="min-w-0">
@@ -1006,28 +1011,30 @@ export default function Cache() {
           onValueChange={(val) => setActiveTab(val as "probe" | "purge")}
           className="space-y-4"
         >
-          <TabsList className="grid h-auto w-full max-w-md grid-cols-1 gap-1 group-data-[orientation=horizontal]/tabs:h-auto sm:grid-cols-2 sm:group-data-[orientation=horizontal]/tabs:h-9">
-            <TabsTrigger value="probe" className="cursor-pointer">
+          <TabsList className="grid w-full grid-cols-2 sm:inline-flex sm:w-fit">
+            <TabsTrigger value="probe" className="cursor-pointer px-4">
               {cacheI18n("tabProbe")}
             </TabsTrigger>
-            <TabsTrigger value="purge" className="cursor-pointer">
+            <TabsTrigger value="purge" className="cursor-pointer px-4">
               {cacheI18n("tabPurge")}
             </TabsTrigger>
           </TabsList>
 
           <TabsContent value="probe" className="space-y-4">
             <Card className="border-border">
-              <CardHeader className="pb-3">
-                <CardTitle className="flex items-center gap-2 text-base">
-                  <Search className="size-4 text-primary" />
+              <CardHeader className="border-b px-4 py-2.5 sm:px-5">
+                <CardTitle className="region-label flex items-center gap-2">
+                  <Search className="size-3.5 text-primary" />
                   <span>{cacheI18n("probeTitle")}</span>
                 </CardTitle>
               </CardHeader>
-              <CardContent>
+              <CardContent className="p-4 sm:p-5">
                 <form onSubmit={runProbe} className="space-y-4">
                   <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-                    <div className="space-y-1.5">
-                      <Label>{cacheI18n("pluginContext")}</Label>
+                    <div className="space-y-2">
+                      <Label className="text-[13px] font-medium text-muted-foreground">
+                        {cacheI18n("pluginContext")}
+                      </Label>
                       <Select
                         value={probePlugin}
                         onValueChange={handleSelectProbePlugin}
@@ -1048,8 +1055,10 @@ export default function Cache() {
                       </Select>
                     </div>
 
-                    <div className="space-y-1.5">
-                      <Label>{cacheI18n("targetBackend")}</Label>
+                    <div className="space-y-2">
+                      <Label className="text-[13px] font-medium text-muted-foreground">
+                        {cacheI18n("targetBackend")}
+                      </Label>
                       <Select
                         value={probeBackend}
                         onValueChange={setProbeBackend}
@@ -1070,8 +1079,10 @@ export default function Cache() {
                       </Select>
                     </div>
 
-                    <div className="space-y-1.5">
-                      <Label>{cacheI18n("lookupMode")}</Label>
+                    <div className="space-y-2">
+                      <Label className="text-[13px] font-medium text-muted-foreground">
+                        {cacheI18n("lookupMode")}
+                      </Label>
                       <Select
                         value={lookupMode}
                         onValueChange={(val) =>
@@ -1092,8 +1103,11 @@ export default function Cache() {
                       </Select>
                     </div>
 
-                    <div className="space-y-1.5">
-                      <Label htmlFor="probe-namespace">
+                    <div className="space-y-2">
+                      <Label
+                        htmlFor="probe-namespace"
+                        className="text-[13px] font-medium text-muted-foreground"
+                      >
                         {cacheI18n("namespaceLabel")}
                       </Label>
                       <Input
@@ -1110,8 +1124,10 @@ export default function Cache() {
 
                   {lookupMode === "url" ? (
                     <div className="grid grid-cols-1 gap-4 sm:grid-cols-4">
-                      <div className="space-y-1.5">
-                        <Label>{cacheI18n("methodLabel")}</Label>
+                      <div className="space-y-2">
+                        <Label className="text-[13px] font-medium text-muted-foreground">
+                          {cacheI18n("methodLabel")}
+                        </Label>
                         <Select
                           value={probeMethod}
                           onValueChange={(val) =>
@@ -1127,8 +1143,11 @@ export default function Cache() {
                           </SelectContent>
                         </Select>
                       </div>
-                      <div className="space-y-1.5 sm:col-span-3">
-                        <Label htmlFor="probe-url">
+                      <div className="space-y-2 sm:col-span-3">
+                        <Label
+                          htmlFor="probe-url"
+                          className="text-[13px] font-medium text-muted-foreground"
+                        >
                           {cacheI18n("urlLabel")}
                         </Label>
                         <Input
@@ -1145,8 +1164,13 @@ export default function Cache() {
                       </div>
                     </div>
                   ) : (
-                    <div className="space-y-1.5">
-                      <Label htmlFor="probe-key">{cacheI18n("keyLabel")}</Label>
+                    <div className="space-y-2">
+                      <Label
+                        htmlFor="probe-key"
+                        className="text-[13px] font-medium text-muted-foreground"
+                      >
+                        {cacheI18n("keyLabel")}
+                      </Label>
                       <Input
                         id="probe-key"
                         value={probeKey}
@@ -1166,18 +1190,22 @@ export default function Cache() {
                       <button
                         type="button"
                         onClick={() => setProbeHeadersOpen((v) => !v)}
-                        className="inline-flex cursor-pointer items-center gap-1.5 text-xs font-medium text-muted-foreground hover:text-foreground"
+                        className="inline-flex cursor-pointer items-center gap-1.5 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
                       >
-                        {probeHeadersOpen ? (
-                          <ChevronDown className="size-3.5" />
-                        ) : (
-                          <ChevronRight className="size-3.5" />
-                        )}
+                        <ChevronRight
+                          className={cn(
+                            "size-3.5 transition-transform duration-150 ease-out",
+                            probeHeadersOpen && "rotate-90",
+                          )}
+                        />
                         {cacheI18n("headersToggle")}
                       </button>
                       {probeHeadersOpen && (
-                        <div className="space-y-1.5">
-                          <Label htmlFor="probe-headers">
+                        <div className="space-y-2">
+                          <Label
+                            htmlFor="probe-headers"
+                            className="text-[13px] font-medium text-muted-foreground"
+                          >
                             {cacheI18n("headersLabel")}
                           </Label>
                           <Textarea
@@ -1198,7 +1226,7 @@ export default function Cache() {
                     </div>
                   )}
 
-                  <div className="flex items-center justify-end">
+                  <div className="flex items-center justify-end border-t border-border-subtle pt-4">
                     <Button
                       type="submit"
                       disabled={
@@ -1225,7 +1253,7 @@ export default function Cache() {
             {probeResult && (
               <div className="space-y-4">
                 <Card className="border-border">
-                  <CardContent className="space-y-3 p-4 text-xs">
+                  <CardContent className="space-y-2.5 p-4 text-xs sm:px-5">
                     {probeResult.computed_primary && (
                       <div className="flex min-w-0 flex-col gap-1 sm:flex-row sm:items-center sm:justify-between">
                         <span className="shrink-0 text-muted-foreground">
@@ -1277,12 +1305,12 @@ export default function Cache() {
                     key={`${sliceInfo.backend_id}:${sliceInfo.manifest_key}`}
                     className="border-border"
                   >
-                    <CardHeader className="pb-2">
-                      <CardTitle className="text-sm font-medium">
+                    <CardHeader className="border-b px-4 py-2.5 sm:px-5">
+                      <CardTitle className="region-label">
                         {cacheI18n("sliceManifestTitle")}
                       </CardTitle>
                     </CardHeader>
-                    <CardContent className="space-y-1.5 text-xs">
+                    <CardContent className="space-y-1.5 p-4 text-xs sm:px-5">
                       <p
                         className="machine truncate text-muted-foreground"
                         title={sliceInfo.backend_id}
@@ -1308,7 +1336,7 @@ export default function Cache() {
                   const headersExpanded = Boolean(openHeadersKeys[entryId]);
                   return (
                     <Card key={entryId} className="border-border">
-                      <CardHeader className="pb-3">
+                      <CardHeader className="border-b px-4 py-3 sm:px-5">
                         <div className="flex flex-wrap items-start justify-between gap-2">
                           <div className="min-w-0 space-y-1">
                             <div className="flex flex-wrap items-center gap-1.5">
@@ -1372,7 +1400,7 @@ export default function Cache() {
                           )}
                         </div>
                       </CardHeader>
-                      <CardContent className="space-y-3 text-xs">
+                      <CardContent className="space-y-3 p-4 text-xs sm:p-5">
                         <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
                           <div className="min-w-0">
                             <span className="text-muted-foreground">
@@ -1442,13 +1470,14 @@ export default function Cache() {
                                 [entryId]: !prev[entryId],
                               }))
                             }
-                            className="inline-flex cursor-pointer items-center gap-1.5 font-medium text-muted-foreground hover:text-foreground"
+                            className="inline-flex cursor-pointer items-center gap-1.5 font-medium text-muted-foreground transition-colors hover:text-foreground"
                           >
-                            {headersExpanded ? (
-                              <ChevronDown className="size-3.5" />
-                            ) : (
-                              <ChevronRight className="size-3.5" />
-                            )}
+                            <ChevronRight
+                              className={cn(
+                                "size-3.5 transition-transform duration-150 ease-out",
+                                headersExpanded && "rotate-90",
+                              )}
+                            />
                             {cacheI18n("responseHeaders", {
                               total: entry.headers.length.toLocaleString(),
                             })}
@@ -1492,13 +1521,13 @@ export default function Cache() {
 
           <TabsContent value="purge" className="space-y-4">
             <Card className="border-border">
-              <CardHeader className="pb-3">
-                <CardTitle className="flex items-center gap-2 text-base">
-                  <Eraser className="size-4 text-primary" />
+              <CardHeader className="border-b px-4 py-2.5 sm:px-5">
+                <CardTitle className="region-label flex items-center gap-2">
+                  <Eraser className="size-3.5 text-primary" />
                   <span>{cacheI18n("purgeTitle")}</span>
                 </CardTitle>
               </CardHeader>
-              <CardContent>
+              <CardContent className="p-4 sm:p-5">
                 {basicInfo.read_only ? (
                   <div className="flex items-center gap-2 rounded-md border border-border bg-muted/40 p-4 text-sm text-muted-foreground">
                     <ShieldAlert className="size-4 shrink-0" />
@@ -1507,8 +1536,10 @@ export default function Cache() {
                 ) : (
                   <form onSubmit={handleSubmitPurge} className="space-y-4">
                     <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-                      <div className="space-y-1.5">
-                        <Label>{cacheI18n("purgeMode")}</Label>
+                      <div className="space-y-2">
+                        <Label className="text-[13px] font-medium text-muted-foreground">
+                          {cacheI18n("purgeMode")}
+                        </Label>
                         <Select
                           value={purgeMode}
                           onValueChange={(val) =>
@@ -1541,8 +1572,10 @@ export default function Cache() {
                         </Select>
                       </div>
 
-                      <div className="space-y-1.5">
-                        <Label>{cacheI18n("pluginContext")}</Label>
+                      <div className="space-y-2">
+                        <Label className="text-[13px] font-medium text-muted-foreground">
+                          {cacheI18n("pluginContext")}
+                        </Label>
                         <Select
                           value={purgePlugin}
                           onValueChange={handleSelectPurgePlugin}
@@ -1564,8 +1597,10 @@ export default function Cache() {
                         </Select>
                       </div>
 
-                      <div className="space-y-1.5">
-                        <Label>{cacheI18n("targetBackend")}</Label>
+                      <div className="space-y-2">
+                        <Label className="text-[13px] font-medium text-muted-foreground">
+                          {cacheI18n("targetBackend")}
+                        </Label>
                         <Select
                           value={purgeBackend}
                           onValueChange={setPurgeBackend}
@@ -1589,8 +1624,11 @@ export default function Cache() {
 
                     {(purgeMode === "url" || purgeMode === "prefix") && (
                       <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-                        <div className="space-y-1.5 sm:col-span-2">
-                          <Label htmlFor="purge-url">
+                        <div className="space-y-2 sm:col-span-2">
+                          <Label
+                            htmlFor="purge-url"
+                            className="text-[13px] font-medium text-muted-foreground"
+                          >
                             {cacheI18n("urlLabel")}
                           </Label>
                           <Input
@@ -1608,8 +1646,11 @@ export default function Cache() {
                             className="machine"
                           />
                         </div>
-                        <div className="space-y-1.5">
-                          <Label htmlFor="purge-ns-url">
+                        <div className="space-y-2">
+                          <Label
+                            htmlFor="purge-ns-url"
+                            className="text-[13px] font-medium text-muted-foreground"
+                          >
                             {cacheI18n("namespaceLabel")}
                           </Label>
                           <Input
@@ -1627,8 +1668,11 @@ export default function Cache() {
 
                     {purgeMode === "tag" && (
                       <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-                        <div className="space-y-1.5 sm:col-span-2">
-                          <Label htmlFor="purge-tag">
+                        <div className="space-y-2 sm:col-span-2">
+                          <Label
+                            htmlFor="purge-tag"
+                            className="text-[13px] font-medium text-muted-foreground"
+                          >
                             {cacheI18n("tagLabel")}
                           </Label>
                           <Input
@@ -1642,8 +1686,11 @@ export default function Cache() {
                             className="machine"
                           />
                         </div>
-                        <div className="space-y-1.5">
-                          <Label htmlFor="purge-ns-tag">
+                        <div className="space-y-2">
+                          <Label
+                            htmlFor="purge-ns-tag"
+                            className="text-[13px] font-medium text-muted-foreground"
+                          >
                             {cacheI18n("namespaceLabel")}
                           </Label>
                           <Input
@@ -1661,8 +1708,11 @@ export default function Cache() {
 
                     {purgeMode === "namespace" && (
                       <div className="space-y-2">
-                        <div className="space-y-1.5">
-                          <Label htmlFor="purge-ns-only">
+                        <div className="space-y-2">
+                          <Label
+                            htmlFor="purge-ns-only"
+                            className="text-[13px] font-medium text-muted-foreground"
+                          >
                             {cacheI18n("namespaceLabel")}
                           </Label>
                           <Input
@@ -1686,8 +1736,11 @@ export default function Cache() {
 
                     {purgeMode === "key" && (
                       <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-                        <div className="space-y-1.5 sm:col-span-2">
-                          <Label htmlFor="purge-key">
+                        <div className="space-y-2 sm:col-span-2">
+                          <Label
+                            htmlFor="purge-key"
+                            className="text-[13px] font-medium text-muted-foreground"
+                          >
                             {cacheI18n("keyLabel")}
                           </Label>
                           <Input
@@ -1701,8 +1754,11 @@ export default function Cache() {
                             className="machine"
                           />
                         </div>
-                        <div className="space-y-1.5">
-                          <Label htmlFor="purge-ns-key">
+                        <div className="space-y-2">
+                          <Label
+                            htmlFor="purge-ns-key"
+                            className="text-[13px] font-medium text-muted-foreground"
+                          >
                             {cacheI18n("namespaceLabel")}
                           </Label>
                           <Input
@@ -1724,7 +1780,7 @@ export default function Cache() {
                       </div>
                     )}
 
-                    <div className="flex justify-end">
+                    <div className="flex justify-end border-t border-border-subtle pt-4">
                       <Button
                         type="submit"
                         variant={

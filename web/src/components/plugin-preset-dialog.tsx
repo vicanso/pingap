@@ -549,7 +549,7 @@ export function PluginPresetDialog({
         </Button>
       </DialogTrigger>
       <DialogContent className="flex max-h-[90dvh] flex-col gap-0 overflow-hidden p-0 sm:max-w-2xl">
-        <DialogHeader className="shrink-0 px-5 pt-5 pb-3 pr-10 text-left sm:px-6">
+        <DialogHeader className="shrink-0 border-b border-border bg-surface-subtle px-5 py-4 pr-12 text-left sm:px-6">
           <DialogTitle className="flex items-center gap-2">
             <Layers className="size-4 shrink-0 text-primary" />
             <span className="min-w-0 break-words">{presetI18n("title")}</span>
@@ -557,7 +557,7 @@ export function PluginPresetDialog({
           <DialogDescription>{presetI18n("description")}</DialogDescription>
         </DialogHeader>
 
-        <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-5 pb-5 sm:px-6">
+        <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-5 pt-4 pb-5 sm:px-6">
           <Tabs
             value={activeTab}
             onValueChange={(v) => setActiveTab(v as "builtin" | "saved")}
@@ -628,6 +628,10 @@ export function PluginPresetDialog({
                     </Label>
                     <Input
                       id="preset-prefix"
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      spellCheck={false}
+                      className="machine"
                       value={prefix}
                       onChange={(e) => {
                         setPrefixTouched(true);
@@ -668,6 +672,10 @@ export function PluginPresetDialog({
                       <Textarea
                         id="preset-ips"
                         rows={2}
+                        autoCapitalize="none"
+                        autoCorrect="off"
+                        spellCheck={false}
+                        className="machine"
                         value={allowIpsInput}
                         onChange={(e) => setAllowIpsInput(e.target.value)}
                         placeholder={presetI18n("allowIpsPlaceholder")}
@@ -680,6 +688,10 @@ export function PluginPresetDialog({
                       <Textarea
                         id="preset-auth"
                         rows={2}
+                        autoCapitalize="none"
+                        autoCorrect="off"
+                        spellCheck={false}
+                        className="machine"
                         value={basicAuthInput}
                         onChange={(e) => setBasicAuthInput(e.target.value)}
                         placeholder={presetI18n("basicAuthPlaceholder")}
@@ -732,6 +744,10 @@ export function PluginPresetDialog({
                         </Label>
                         <Input
                           id="preset-cors"
+                          autoCapitalize="none"
+                          autoCorrect="off"
+                          spellCheck={false}
+                          className="machine"
                           value={corsOrigin}
                           onChange={(e) => setCorsOrigin(e.target.value)}
                         />
@@ -786,6 +802,10 @@ export function PluginPresetDialog({
                         </Label>
                         <Input
                           id="preset-tpl-name"
+                          autoCapitalize="none"
+                          autoCorrect="off"
+                          spellCheck={false}
+                          className="machine"
                           value={templateName}
                           onChange={(e) => setTemplateName(e.target.value)}
                           placeholder={presetI18n("templateNamePlaceholder")}
@@ -1037,6 +1057,10 @@ export function PluginPresetDialog({
                     </Label>
                     <Input
                       id="existing-tpl-name"
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      spellCheck={false}
+                      className="machine"
                       value={newTplName}
                       onChange={(e) => setNewTplName(e.target.value)}
                       placeholder={presetI18n("templateNamePlaceholder")}

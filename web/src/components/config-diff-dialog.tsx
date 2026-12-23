@@ -25,10 +25,10 @@ export interface ConfigDiffDialogProps {
 
 function diffLineClassName(line: string): string {
   if (line.startsWith("++ ")) {
-    return "font-semibold text-emerald-600 dark:text-emerald-400";
+    return "font-semibold text-ok";
   }
   if (line.startsWith("+ ")) {
-    return "rounded-xs bg-emerald-500/10 px-1 text-emerald-700 dark:text-emerald-300";
+    return "rounded-xs bg-ok/10 px-1 text-ok";
   }
   if (line.startsWith("-- ")) {
     return "font-semibold text-destructive";
@@ -115,20 +115,20 @@ export function ConfigDiffDialog({
             </div>
 
             {needsRestart ? (
-              <div className="rounded-md border border-amber-500/40 bg-amber-500/[0.06] px-3.5 py-2.5 text-xs">
-                <div className="flex items-center gap-1.5 font-medium text-amber-800 dark:text-amber-300">
+              <div className="rounded-md border border-warn/35 bg-warn/[0.08] px-3.5 py-2.5 text-xs text-foreground">
+                <div className="flex items-center gap-1.5 font-medium text-warn">
                   <AlertTriangle className="size-3.5 shrink-0" />
                   <span>{t("diffDialog.restartRequiredTitle")}</span>
                 </div>
-                <p className="mt-1 text-amber-800/90 dark:text-amber-200/90">
+                <p className="mt-1 text-secondary-foreground">
                   {t("diffDialog.restartRequiredDesc")}
                 </p>
                 {restartItems.length > 0 && (
                   <div className="mt-2">
-                    <div className="mb-1 font-medium text-amber-800/90 dark:text-amber-200/90">
+                    <div className="mb-1 font-medium text-secondary-foreground">
                       {t("diffDialog.restartItemsLabel")}:
                     </div>
-                    <ul className="machine max-h-28 space-y-0.5 overflow-y-auto overscroll-contain rounded border border-amber-500/25 bg-card/70 px-2.5 py-1.5 text-[11px] leading-relaxed text-foreground">
+                    <ul className="machine max-h-28 space-y-0.5 overflow-y-auto overscroll-contain rounded border border-warn/25 bg-card/70 px-2.5 py-1.5 text-[11px] leading-relaxed text-foreground">
                       {restartItems.map((item, idx) => (
                         <li key={idx} className="break-all">
                           {item}
@@ -138,14 +138,14 @@ export function ConfigDiffDialog({
                   </div>
                 )}
                 {restartUnsupportedReason && (
-                  <p className="mt-2 border-t border-amber-500/25 pt-2 text-amber-900 dark:text-amber-200">
+                  <p className="mt-2 border-t border-warn/25 pt-2 text-secondary-foreground">
                     {restartUnsupportedReason}
                   </p>
                 )}
               </div>
             ) : (
               diffLines.length > 0 && (
-                <div className="flex items-center gap-2 rounded-md border border-emerald-500/30 bg-emerald-500/[0.05] px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300">
+                <div className="flex items-center gap-2 rounded-md border border-ok/30 bg-ok/[0.08] px-3 py-2 text-xs text-ok">
                   <CheckCircle2 className="size-3.5 shrink-0" />
                   <span>{t("diffDialog.hotReloadOk")}</span>
                 </div>

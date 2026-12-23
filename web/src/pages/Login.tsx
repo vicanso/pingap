@@ -68,7 +68,7 @@ export default function Login() {
             <span className="region-label ml-0.5">admin</span>
           </div>
           <div className="flex items-center gap-1.5">
-            <div className="inline-flex items-center rounded-md border border-border bg-muted/40 p-0.5 text-[11px]">
+            <div className="inline-flex items-center rounded-md border border-border bg-muted/75 p-0.5 text-[11px] dark:bg-canvas">
               <button
                 type="button"
                 aria-pressed={isZh}
@@ -76,7 +76,7 @@ export default function Login() {
                 className={cn(
                   "cursor-pointer rounded-sm px-1.5 py-0.5 font-medium transition-[color,background-color,transform] duration-150 ease-out active:scale-[0.98]",
                   isZh
-                    ? "bg-card text-foreground shadow-2xs"
+                    ? "bg-card text-foreground shadow-2xs dark:bg-surface-subtle"
                     : "text-muted-foreground hover:text-foreground",
                 )}
               >
@@ -89,14 +89,14 @@ export default function Login() {
                 className={cn(
                   "cursor-pointer rounded-sm px-1.5 py-0.5 font-medium transition-[color,background-color,transform] duration-150 ease-out active:scale-[0.98]",
                   !isZh
-                    ? "bg-card text-foreground shadow-2xs"
+                    ? "bg-card text-foreground shadow-2xs dark:bg-surface-subtle"
                     : "text-muted-foreground hover:text-foreground",
                 )}
               >
                 EN
               </button>
             </div>
-            <div className="inline-flex items-center rounded-md border border-border bg-muted/40 p-0.5">
+            <div className="inline-flex items-center rounded-md border border-border bg-muted/75 p-0.5 dark:bg-canvas">
               {(
                 [
                   { id: "light", Icon: Sun, label: t("themeLight") },
@@ -116,7 +116,7 @@ export default function Login() {
                     className={cn(
                       "cursor-pointer rounded-sm p-1 transition-[color,background-color,transform] duration-150 ease-out active:scale-[0.98]",
                       active
-                        ? "bg-card text-foreground shadow-2xs"
+                        ? "bg-card text-foreground shadow-2xs dark:bg-surface-subtle"
                         : "text-muted-foreground hover:text-foreground",
                     )}
                   >
@@ -142,7 +142,7 @@ export default function Login() {
               handleLogin();
             }}
           >
-            <CardContent className="space-y-4 px-5">
+            <CardContent className="space-y-4 px-5 pb-0">
               <div className="space-y-2">
                 <Label htmlFor="account">{loginI18n("account")}</Label>
                 <Input

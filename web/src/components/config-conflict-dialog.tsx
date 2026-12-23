@@ -73,7 +73,7 @@ export function ConfigConflictDialog({
       <DialogContent className="flex max-h-[85vh] flex-col gap-4 sm:max-w-3xl">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
-            <AlertTriangle className="size-4 text-amber-600 dark:text-amber-400" />
+            <AlertTriangle className="size-4 text-warn" />
             <span>{t("conflictDialog.title")}</span>
           </DialogTitle>
           <DialogDescription>

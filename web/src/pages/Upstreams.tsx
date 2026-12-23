@@ -173,11 +173,10 @@ export default function Upstreams() {
                       <span
                         className={cn(
                           "tabular-nums",
-                          status.healthy === 0 &&
-                            "text-rose-600 dark:text-rose-400",
+                          status.healthy === 0 && "font-medium text-down",
                           status.healthy > 0 &&
                             status.healthy < status.total &&
-                            "text-amber-600 dark:text-amber-400",
+                            "font-medium text-warn",
                         )}
                       >
                         {status.healthy}/{status.total}
@@ -947,9 +946,9 @@ export default function Upstreams() {
       {showSchemeInAddrWarning && (
         <div
           role="alert"
-          className="mb-4 flex items-start gap-2.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs text-amber-800 dark:text-amber-200"
+          className="mb-4 flex items-start gap-2.5 rounded-lg border border-warn/35 bg-warn/[0.08] px-4 py-3 text-xs text-foreground"
         >
-          <TriangleAlert className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400" />
+          <TriangleAlert className="mt-0.5 size-4 shrink-0 text-warn" />
           <span>{upstreamI18n("schemeInAddrWarning")}</span>
         </div>
       )}
@@ -965,9 +964,9 @@ export default function Upstreams() {
       {showPort443SniWarning && (
         <div
           role="alert"
-          className="mb-4 flex items-start gap-2.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs text-amber-800 dark:text-amber-200"
+          className="mb-4 flex items-start gap-2.5 rounded-lg border border-warn/35 bg-warn/[0.08] px-4 py-3 text-xs text-foreground"
         >
-          <TriangleAlert className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400" />
+          <TriangleAlert className="mt-0.5 size-4 shrink-0 text-warn" />
           <span>{upstreamI18n("sniPort443Warning")}</span>
         </div>
       )}

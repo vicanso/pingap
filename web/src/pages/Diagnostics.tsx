@@ -38,6 +38,7 @@ import { Textarea } from "@/components/ui/textarea";
 import request from "@/helpers/request";
 import { formatError } from "@/helpers/util";
 import { useI18n } from "@/i18n";
+import { cn } from "@/lib/utils";
 import useConfigState from "@/states/config";
 
 interface MatchedRouteDetail {
@@ -325,27 +326,29 @@ export default function Diagnostics() {
   return (
     <PageShell title={diagI18n("title")} description={diagI18n("description")}>
       <Tabs defaultValue="route-match" className="space-y-4">
-        <TabsList className="grid h-auto w-full max-w-md grid-cols-1 gap-1 group-data-[orientation=horizontal]/tabs:h-auto sm:grid-cols-2 sm:group-data-[orientation=horizontal]/tabs:h-9">
-          <TabsTrigger value="route-match" className="cursor-pointer">
+        <TabsList className="grid w-full grid-cols-2 sm:inline-flex sm:w-fit">
+          <TabsTrigger value="route-match" className="cursor-pointer px-4">
             {diagI18n("tabRouteMatch")}
           </TabsTrigger>
-          <TabsTrigger value="events" className="cursor-pointer">
+          <TabsTrigger value="events" className="cursor-pointer px-4">
             {diagI18n("tabRecentEvents")}
           </TabsTrigger>
         </TabsList>
 
         <TabsContent value="route-match" className="space-y-4">
           <Card className="border-border">
-            <CardHeader className="pb-3">
-              <CardTitle className="text-base">
+            <CardHeader className="border-b px-4 py-2.5 sm:px-5">
+              <CardTitle className="region-label">
                 {diagI18n("simulatorTitle")}
               </CardTitle>
             </CardHeader>
-            <CardContent>
+            <CardContent className="p-4 sm:p-5">
               <form onSubmit={handleSimulate} className="space-y-4">
                 <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-                  <div className="space-y-1.5">
-                    <Label>{diagI18n("serverLabel")}</Label>
+                  <div className="space-y-2">
+                    <Label className="text-[13px] font-medium text-muted-foreground">
+                      {diagI18n("serverLabel")}
+                    </Label>
                     <Select
                       value={selectedServer}
                       onValueChange={setServer}
@@ -365,8 +368,10 @@ export default function Diagnostics() {
                       </SelectContent>
                     </Select>
                   </div>
-                  <div className="space-y-1.5">
-                    <Label>{diagI18n("methodLabel")}</Label>
+                  <div className="space-y-2">
+                    <Label className="text-[13px] font-medium text-muted-foreground">
+                      {diagI18n("methodLabel")}
+                    </Label>
                     <Select value={method} onValueChange={setMethod}>
                       <SelectTrigger className="w-full cursor-pointer">
                         <SelectValue />
@@ -380,23 +385,29 @@ export default function Diagnostics() {
                       </SelectContent>
                     </Select>
                   </div>
-                  <div className="space-y-1.5">
-                    <Label>{diagI18n("hostLabel")}</Label>
+                  <div className="space-y-2">
+                    <Label className="text-[13px] font-medium text-muted-foreground">
+                      {diagI18n("hostLabel")}
+                    </Label>
                     <Input
                       autoCapitalize="none"
                       autoCorrect="off"
                       spellCheck={false}
+                      className="machine"
                       value={host}
                       onChange={(e) => setHost(e.target.value)}
                       placeholder="api.example.com"
                     />
                   </div>
-                  <div className="space-y-1.5">
-                    <Label>{diagI18n("pathLabel")}</Label>
+                  <div className="space-y-2">
+                    <Label className="text-[13px] font-medium text-muted-foreground">
+                      {diagI18n("pathLabel")}
+                    </Label>
                     <Input
                       autoCapitalize="none"
                       autoCorrect="off"
                       spellCheck={false}
+                      className="machine"
                       value={path}
                       onChange={(e) => setPath(e.target.value)}
                       placeholder="/v1/chat/completions"
@@ -405,23 +416,29 @@ export default function Diagnostics() {
                 </div>
 
                 <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                  <div className="space-y-1.5">
-                    <Label>{diagI18n("queryLabel")}</Label>
+                  <div className="space-y-2">
+                    <Label className="text-[13px] font-medium text-muted-foreground">
+                      {diagI18n("queryLabel")}
+                    </Label>
                     <Input
                       autoCapitalize="none"
                       autoCorrect="off"
                       spellCheck={false}
+                      className="machine"
                       value={query}
                       onChange={(e) => setQuery(e.target.value)}
                       placeholder="version=2&debug=1"
                     />
                   </div>
-                  <div className="space-y-1.5">
-                    <Label>{diagI18n("cookieLabel")}</Label>
+                  <div className="space-y-2">
+                    <Label className="text-[13px] font-medium text-muted-foreground">
+                      {diagI18n("cookieLabel")}
+                    </Label>
                     <Input
                       autoCapitalize="none"
                       autoCorrect="off"
                       spellCheck={false}
+                      className="machine"
                       value={cookie}
                       onChange={(e) => setCookie(e.target.value)}
                       placeholder="canary=1; session=abc"
@@ -429,32 +446,36 @@ export default function Diagnostics() {
                   </div>
                 </div>
 
-                <div className="space-y-1.5">
-                  <Label>{diagI18n("headersLabel")}</Label>
+                <div className="space-y-2">
+                  <Label className="text-[13px] font-medium text-muted-foreground">
+                    {diagI18n("headersLabel")}
+                  </Label>
                   <Textarea
                     rows={3}
                     autoCapitalize="none"
                     autoCorrect="off"
                     spellCheck={false}
-                    className="font-mono text-base sm:text-xs"
+                    className="machine text-base sm:text-xs"
                     value={headersText}
                     onChange={(e) => setHeadersText(e.target.value)}
                     placeholder={"x-canary: yes\nauthorization: Bearer token"}
                   />
                 </div>
 
-                <Button
-                  type="submit"
-                  className="cursor-pointer gap-2"
-                  disabled={simulating || serverNames.length === 0}
-                >
-                  {simulating ? (
-                    <LoaderCircle className="h-4 w-4 animate-spin" />
-                  ) : (
-                    <Play className="h-4 w-4" />
-                  )}
-                  {diagI18n("runSimulation")}
-                </Button>
+                <div className="flex items-center justify-end border-t border-border-subtle pt-4">
+                  <Button
+                    type="submit"
+                    className="cursor-pointer gap-2"
+                    disabled={simulating || serverNames.length === 0}
+                  >
+                    {simulating ? (
+                      <LoaderCircle className="h-4 w-4 animate-spin" />
+                    ) : (
+                      <Play className="h-4 w-4" />
+                    )}
+                    {diagI18n("runSimulation")}
+                  </Button>
+                </div>
               </form>
             </CardContent>
           </Card>
@@ -462,13 +483,18 @@ export default function Diagnostics() {
           {simResult && (
             <div className="space-y-4">
               <Card className="border-border">
-                <CardHeader className="pb-3">
+                <CardHeader
+                  className={cn(
+                    "px-4 py-3 sm:px-5",
+                    simResult.matched && "border-b",
+                  )}
+                >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <CardTitle className="flex items-center gap-2 text-base">
                       {simResult.matched ? (
-                        <CheckCircle2 className="h-4 w-4 text-emerald-500" />
+                        <CheckCircle2 className="size-4 shrink-0 text-ok" />
                       ) : (
-                        <XCircle className="h-4 w-4 text-muted-foreground" />
+                        <XCircle className="size-4 shrink-0 text-muted-foreground" />
                       )}
                       {simResult.matched ? (
                         <Link
@@ -486,19 +512,19 @@ export default function Diagnostics() {
                     <Badge
                       variant="outline"
                       title={simResult.normalized_path}
-                      className="max-w-full truncate font-mono text-xs"
+                      className="machine max-w-full truncate text-xs"
                     >
                       {diagI18n("normalizedPath")}: {simResult.normalized_path}
                     </Badge>
                   </div>
                 </CardHeader>
                 {simResult.matched && (
-                  <CardContent className="grid grid-cols-1 gap-3 text-sm sm:grid-cols-2 lg:grid-cols-4">
+                  <CardContent className="grid grid-cols-1 gap-4 p-4 text-sm sm:grid-cols-2 sm:p-5 lg:grid-cols-4">
                     <div>
                       <div className="text-xs text-muted-foreground">
                         {diagI18n("upstreamLabel")}
                       </div>
-                      <div className="font-mono font-medium break-all">
+                      <div className="machine font-medium break-all">
                         {simResult.matched.upstream ? (
                           <Link
                             to={`${UPSTREAMS}?name=${encodeURIComponent(simResult.matched.upstream)}`}
@@ -515,7 +541,7 @@ export default function Diagnostics() {
                       <div className="text-xs text-muted-foreground">
                         {diagI18n("fallbackUpstreamLabel")}
                       </div>
-                      <div className="font-mono font-medium break-all">
+                      <div className="machine font-medium break-all">
                         {simResult.matched.fallback_upstream ? (
                           <Link
                             to={`${UPSTREAMS}?name=${encodeURIComponent(simResult.matched.fallback_upstream)}`}
@@ -532,15 +558,15 @@ export default function Diagnostics() {
                       <div className="text-xs text-muted-foreground">
                         {diagI18n("weightLabel")}
                       </div>
-                      <div className="font-mono font-medium">
-                        {simResult.matched.weight}
+                      <div className="figure font-medium">
+                        {simResult.matched.weight.toLocaleString()}
                       </div>
                     </div>
                     <div>
                       <div className="text-xs text-muted-foreground">
                         {diagI18n("rewrittenUriLabel")}
                       </div>
-                      <div className="font-mono font-medium break-all">
+                      <div className="machine font-medium break-all">
                         {simResult.matched.rewritten_uri || "—"}
                       </div>
                     </div>
@@ -565,68 +591,58 @@ export default function Diagnostics() {
               </Card>
 
               <Card className="border-border">
-                <CardHeader className="pb-2">
-                  <CardTitle className="text-base">
+                <CardHeader className="border-b px-4 py-2.5 sm:px-5">
+                  <CardTitle className="region-label">
                     {diagI18n("candidatesTitle")}
                   </CardTitle>
                 </CardHeader>
                 <CardContent className="p-0">
-                  <Table>
-                    <TableHeader>
-                      <TableRow>
-                        <TableHead>{diagI18n("colLocation")}</TableHead>
-                        <TableHead className="figure text-right">
-                          {diagI18n("colWeight")}
-                        </TableHead>
-                        <TableHead>{diagI18n("colUpstream")}</TableHead>
-                        <TableHead>{diagI18n("colHostPath")}</TableHead>
-                        <TableHead>{diagI18n("colConditions")}</TableHead>
-                        <TableHead>{diagI18n("colReason")}</TableHead>
-                      </TableRow>
-                    </TableHeader>
-                    <TableBody>
-                      {simResult.candidates.length === 0 ? (
-                        <TableRow>
-                          <TableCell
-                            colSpan={6}
-                            className="py-6 text-center text-sm text-muted-foreground"
-                          >
-                            {diagI18n("noCandidates")}
-                          </TableCell>
-                        </TableRow>
-                      ) : (
-                        simResult.candidates.map((item) => (
-                          <TableRow key={item.name}>
-                            <TableCell
-                              className="max-w-[220px] truncate font-mono font-medium"
-                              title={item.name}
-                            >
+                  {simResult.candidates.length === 0 ? (
+                    <p className="px-4 py-6 text-center text-sm text-muted-foreground">
+                      {diagI18n("noCandidates")}
+                    </p>
+                  ) : (
+                    <>
+                      <div className="divide-y divide-border md:hidden">
+                        {simResult.candidates.map((item) => (
+                          <div key={item.name} className="space-y-2 px-4 py-3">
+                            <div className="flex items-start justify-between gap-2">
                               <Link
                                 to={`${LOCATIONS}?name=${encodeURIComponent(item.name)}`}
-                                className="text-primary hover:underline"
+                                title={item.name}
+                                className="machine min-w-0 flex-1 truncate text-xs font-medium text-primary hover:underline"
                               >
                                 {item.name}
                               </Link>
-                            </TableCell>
-                            <TableCell className="figure text-right font-mono">
-                              {item.weight}
-                            </TableCell>
-                            <TableCell
-                              className="max-w-[220px] truncate font-mono text-xs"
-                              title={item.upstream || undefined}
-                            >
-                              {item.upstream ? (
-                                <Link
-                                  to={`${UPSTREAMS}?name=${encodeURIComponent(item.upstream)}`}
-                                  className="text-primary hover:underline"
-                                >
-                                  {item.upstream}
-                                </Link>
-                              ) : (
-                                "—"
-                              )}
-                            </TableCell>
-                            <TableCell>
+                              <Badge
+                                variant={item.matched ? "default" : "outline"}
+                                className="shrink-0"
+                              >
+                                {item.reason}
+                              </Badge>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+                              <span className="figure">
+                                {diagI18n("colWeight")}:{" "}
+                                <span className="font-medium text-foreground">
+                                  {item.weight}
+                                </span>
+                              </span>
+                              <span className="min-w-0 truncate">
+                                {diagI18n("colUpstream")}:{" "}
+                                {item.upstream ? (
+                                  <Link
+                                    to={`${UPSTREAMS}?name=${encodeURIComponent(item.upstream)}`}
+                                    className="machine text-primary hover:underline"
+                                  >
+                                    {item.upstream}
+                                  </Link>
+                                ) : (
+                                  "—"
+                                )}
+                              </span>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-2 text-xs">
                               <Badge
                                 variant={
                                   item.host_path_matched
@@ -634,10 +650,9 @@ export default function Diagnostics() {
                                     : "outline"
                                 }
                               >
+                                {diagI18n("colHostPath")}{" "}
                                 {item.host_path_matched ? "✓" : "✕"}
                               </Badge>
-                            </TableCell>
-                            <TableCell>
                               <Badge
                                 variant={
                                   item.conditions_matched
@@ -645,21 +660,101 @@ export default function Diagnostics() {
                                     : "outline"
                                 }
                               >
+                                {diagI18n("colConditions")}{" "}
                                 {item.conditions_matched ? "✓" : "✕"}
                               </Badge>
-                            </TableCell>
-                            <TableCell>
-                              <Badge
-                                variant={item.matched ? "default" : "outline"}
-                              >
-                                {item.reason}
-                              </Badge>
-                            </TableCell>
-                          </TableRow>
-                        ))
-                      )}
-                    </TableBody>
-                  </Table>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                      <div className="hidden overflow-x-auto md:block">
+                        <Table>
+                          <TableHeader>
+                            <TableRow>
+                              <TableHead className="pl-5">
+                                {diagI18n("colLocation")}
+                              </TableHead>
+                              <TableHead className="figure text-right">
+                                {diagI18n("colWeight")}
+                              </TableHead>
+                              <TableHead>{diagI18n("colUpstream")}</TableHead>
+                              <TableHead>{diagI18n("colHostPath")}</TableHead>
+                              <TableHead>{diagI18n("colConditions")}</TableHead>
+                              <TableHead className="pr-5">
+                                {diagI18n("colReason")}
+                              </TableHead>
+                            </TableRow>
+                          </TableHeader>
+                          <TableBody>
+                            {simResult.candidates.map((item) => (
+                              <TableRow key={item.name}>
+                                <TableCell
+                                  className="machine max-w-[220px] truncate pl-5 font-medium"
+                                  title={item.name}
+                                >
+                                  <Link
+                                    to={`${LOCATIONS}?name=${encodeURIComponent(item.name)}`}
+                                    className="text-primary hover:underline"
+                                  >
+                                    {item.name}
+                                  </Link>
+                                </TableCell>
+                                <TableCell className="figure text-right font-mono">
+                                  {item.weight}
+                                </TableCell>
+                                <TableCell
+                                  className="machine max-w-[220px] truncate text-xs"
+                                  title={item.upstream || undefined}
+                                >
+                                  {item.upstream ? (
+                                    <Link
+                                      to={`${UPSTREAMS}?name=${encodeURIComponent(item.upstream)}`}
+                                      className="text-primary hover:underline"
+                                    >
+                                      {item.upstream}
+                                    </Link>
+                                  ) : (
+                                    "—"
+                                  )}
+                                </TableCell>
+                                <TableCell>
+                                  <Badge
+                                    variant={
+                                      item.host_path_matched
+                                        ? "secondary"
+                                        : "outline"
+                                    }
+                                  >
+                                    {item.host_path_matched ? "✓" : "✕"}
+                                  </Badge>
+                                </TableCell>
+                                <TableCell>
+                                  <Badge
+                                    variant={
+                                      item.conditions_matched
+                                        ? "secondary"
+                                        : "outline"
+                                    }
+                                  >
+                                    {item.conditions_matched ? "✓" : "✕"}
+                                  </Badge>
+                                </TableCell>
+                                <TableCell className="pr-5">
+                                  <Badge
+                                    variant={
+                                      item.matched ? "default" : "outline"
+                                    }
+                                  >
+                                    {item.reason}
+                                  </Badge>
+                                </TableCell>
+                              </TableRow>
+                            ))}
+                          </TableBody>
+                        </Table>
+                      </div>
+                    </>
+                  )}
                 </CardContent>
               </Card>
             </div>
@@ -668,15 +763,18 @@ export default function Diagnostics() {
 
         <TabsContent value="events" className="space-y-4">
           <Card className="border-border">
-            <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-3 pb-3">
+            <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-3 border-b px-4 py-3 sm:px-5">
               <div className="flex items-center gap-2">
-                <Activity className="h-4 w-4 text-muted-foreground" />
-                <CardTitle className="text-base">
+                <Activity className="size-3.5 text-primary" />
+                <CardTitle className="region-label">
                   {diagI18n("eventsTitle")}
                 </CardTitle>
               </div>
-              <div className="flex flex-wrap items-center gap-3">
-                <div className="flex flex-wrap items-center gap-1 rounded-md border border-border p-0.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <div
+                  className="flex flex-wrap items-center gap-0.5 rounded-lg border border-border bg-muted/75 p-[3px] dark:bg-input-surface"
+                  role="group"
+                >
                   {(
                     [
                       "all",
@@ -687,27 +785,32 @@ export default function Diagnostics() {
                       "reload_fail",
                     ] as const
                   ).map((kind) => (
-                    <Button
+                    <button
                       key={kind}
                       type="button"
-                      size="sm"
-                      variant={kindFilter === kind ? "default" : "ghost"}
-                      className="h-7 cursor-pointer px-2.5 text-xs"
+                      className={cn(
+                        "cursor-pointer rounded-md px-2.5 py-1 text-xs font-medium transition-[color,background-color,box-shadow,transform] duration-150 ease-out active:scale-[0.98]",
+                        kindFilter === kind
+                          ? "bg-card text-foreground shadow-2xs dark:bg-surface-subtle"
+                          : "text-muted-foreground hover:text-foreground",
+                      )}
                       onClick={() => setKindFilter(kind)}
                     >
                       {kind === "all" ? diagI18n("filterAll") : kind}
-                    </Button>
+                    </button>
                   ))}
                 </div>
-                <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                <div className="inline-flex h-8 items-center gap-2 rounded-md border border-border bg-card px-2.5">
                   <Switch
+                    size="sm"
                     checked={autoRefresh}
                     onCheckedChange={setAutoRefresh}
                     id="events-auto-refresh"
+                    className="cursor-pointer"
                   />
                   <Label
                     htmlFor="events-auto-refresh"
-                    className="cursor-pointer text-xs"
+                    className="cursor-pointer text-xs font-normal text-secondary-foreground"
                   >
                     {diagI18n("autoRefresh")}
                   </Label>
@@ -790,7 +893,9 @@ export default function Diagnostics() {
                     <Table>
                       <TableHeader>
                         <TableRow>
-                          <TableHead>{diagI18n("colTime")}</TableHead>
+                          <TableHead className="pl-5">
+                            {diagI18n("colTime")}
+                          </TableHead>
                           <TableHead>{diagI18n("colKind")}</TableHead>
                           <TableHead className="figure text-right">
                             {diagI18n("colStatus")}
@@ -798,7 +903,9 @@ export default function Diagnostics() {
                           <TableHead>{diagI18n("colTarget")}</TableHead>
                           <TableHead>{diagI18n("colRequest")}</TableHead>
                           <TableHead>{diagI18n("colClientIp")}</TableHead>
-                          <TableHead>{diagI18n("colMessage")}</TableHead>
+                          <TableHead className="pr-5">
+                            {diagI18n("colMessage")}
+                          </TableHead>
                         </TableRow>
                       </TableHeader>
                       <TableBody>
@@ -811,7 +918,7 @@ export default function Diagnostics() {
                             .join(" ");
                           return (
                             <TableRow key={ev.id}>
-                              <TableCell className="whitespace-nowrap font-mono text-xs text-muted-foreground">
+                              <TableCell className="pl-5 whitespace-nowrap font-mono text-xs text-muted-foreground">
                                 {formatEventTime(ev.ts)}
                               </TableCell>
                               <TableCell>
@@ -840,7 +947,7 @@ export default function Diagnostics() {
                               >
                                 {ev.client_ip || "—"}
                               </TableCell>
-                              <TableCell className="min-w-[240px] max-w-[460px] whitespace-normal break-words text-xs">
+                              <TableCell className="min-w-[240px] max-w-[460px] pr-5 whitespace-normal break-words text-xs">
                                 {ev.message || "—"}
                               </TableCell>
                             </TableRow>

@@ -110,7 +110,7 @@ export const CombinedAuths = React.forwardRef<
       {inputs.map((item, index) => (
         <div
           key={item.id}
-          className="rounded-lg border border-border bg-background/50 p-4"
+          className="rounded-lg border border-border bg-surface-subtle/40 p-4"
         >
           <div className="mb-3 flex items-center justify-between gap-2">
             <span className="figure text-xs font-medium text-muted-foreground">
@@ -133,6 +133,9 @@ export const CombinedAuths = React.forwardRef<
             <div className="space-y-1">
               <Label className="text-xs text-muted-foreground">App ID</Label>
               <Input
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
                 className="machine"
                 value={item.app_id}
                 placeholder={pluginI18n("combinedAuthAuthAppIdPlaceholder")}
@@ -144,6 +147,9 @@ export const CombinedAuths = React.forwardRef<
             <div className="space-y-1">
               <Label className="text-xs text-muted-foreground">Secret</Label>
               <Input
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
                 className="machine"
                 value={item.secret}
                 placeholder={pluginI18n("combinedAuthAuthSecretPlaceholder")}
@@ -155,6 +161,9 @@ export const CombinedAuths = React.forwardRef<
             <div className="space-y-1">
               <Label className="text-xs text-muted-foreground">IP List</Label>
               <Input
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
                 className="machine"
                 value={item.ipText}
                 placeholder={pluginI18n("combinedAuthAuthIpListPlaceholder")}

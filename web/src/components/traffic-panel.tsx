@@ -117,7 +117,7 @@ export function TrafficPanel() {
         {evictions > 0 && (
           <span
             title={homeI18n("cacheEvictionsHint", { count: evictions })}
-            className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[11.5px] text-amber-700 dark:text-amber-300"
+            className="inline-flex items-center gap-1.5 rounded-full border border-warn/35 bg-warn/12 px-2 py-0.5 text-[11.5px] text-warn"
           >
             <span>{homeI18n("cacheEvictions")}</span>
             <span className="figure font-medium">

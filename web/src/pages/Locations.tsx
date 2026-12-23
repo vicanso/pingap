@@ -142,7 +142,7 @@ export default function Locations() {
               const mounted = getLocationMountedServers(config, name);
               if (mounted.length === 0) {
                 return (
-                  <span className="inline-flex items-center rounded border border-amber-500/35 bg-amber-500/10 px-1.5 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                  <span className="inline-flex items-center rounded border border-warn/35 bg-warn/12 px-1.5 py-0.5 text-[11px] font-medium text-warn">
                     {locationI18n("unmountedBadge")}
                   </span>
                 );
@@ -623,7 +623,7 @@ export default function Locations() {
                     ))}
                   </span>
                 ) : (
-                  <span className="inline-flex items-center rounded border border-amber-500/35 bg-amber-500/10 px-1.5 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                  <span className="inline-flex items-center rounded border border-warn/35 bg-warn/12 px-1.5 py-0.5 text-[11px] font-medium text-warn">
                     {locationI18n("unmountedBadge")}
                   </span>
                 ),
@@ -660,9 +660,9 @@ export default function Locations() {
       {currentLocation !== newLocation &&
         mountedServers.length === 0 &&
         serverNames.length > 0 && (
-          <div className="mb-4 flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-700 dark:text-amber-300">
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-warn/35 bg-warn/[0.08] px-3.5 py-2.5 text-xs text-foreground">
             <div className="flex min-w-0 items-start gap-2">
-              <AlertTriangle className="mt-0.5 size-4 shrink-0" />
+              <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warn" />
               <span>{locationI18n("unmountedWarning")}</span>
             </div>
             {!basicInfo.read_only && (
@@ -674,7 +674,7 @@ export default function Locations() {
                     variant="outline"
                     size="sm"
                     disabled={attachingServer !== null}
-                    className="h-7 cursor-pointer border-amber-500/40 bg-card/80 px-2 text-[11.5px]"
+                    className="h-7 cursor-pointer border-warn/40 bg-card px-2 text-[11.5px] hover:bg-accent"
                     onClick={() => handleAttachToServer(srvName)}
                   >
                     <Plus className="size-3" />
@@ -714,7 +714,7 @@ export default function Locations() {
                     className={
                       selected
                         ? "machine cursor-pointer rounded-md border border-primary/50 bg-primary/10 px-2.5 py-1 text-xs font-medium text-primary transition-[background-color,border-color,transform] duration-150 ease-out active:scale-[0.98]"
-                        : "machine cursor-pointer rounded-md border border-border bg-surface-subtle px-2.5 py-1 text-xs text-muted-foreground transition-[background-color,border-color,transform] duration-150 ease-out hover:border-border-strong hover:text-foreground active:scale-[0.98]"
+                        : "machine cursor-pointer rounded-md border border-border bg-surface-subtle px-2.5 py-1 text-xs text-muted-foreground transition-[background-color,border-color,transform] duration-150 ease-out hover:border-foreground/25 hover:text-foreground active:scale-[0.98]"
                     }
                   >
                     {selected ? `✓ ${srvName}` : `+ ${srvName}`}

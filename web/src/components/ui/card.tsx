@@ -7,10 +7,9 @@ function Card({ className, ...props }: React.ComponentProps<"div">) {
     <div
       data-slot="card"
       className={cn(
-        // Console plates are hairline-bordered and own their own padding: the v4
-        // default (py-6 + gap-6) fights the dense label/value rows this app is
-        // built from, and several plates are full-height scroll containers.
-        "flex flex-col rounded-lg border bg-card text-card-foreground",
+        // Console plates are hairline-bordered with balanced header/body insets;
+        // full-bleed tables and scroll panels override CardContent with `p-0`.
+        "flex flex-col overflow-hidden rounded-lg border border-border bg-card text-card-foreground",
         className,
       )}
       {...props}
@@ -23,7 +22,7 @@ function CardHeader({ className, ...props }: React.ComponentProps<"div">) {
     <div
       data-slot="card-header"
       className={cn(
-        "@container/card-header grid auto-rows-min grid-rows-[auto_auto] items-start gap-2 px-6 has-data-[slot=card-action]:grid-cols-[1fr_auto] [.border-b]:pb-6",
+        "@container/card-header grid auto-rows-min grid-rows-[auto_auto] items-start gap-1.5 px-5 pt-4 pb-3 has-data-[slot=card-action]:grid-cols-[1fr_auto] [.border-b]:border-border [.border-b]:bg-surface-subtle [.border-b]:py-3",
         className,
       )}
       {...props}
@@ -68,7 +67,7 @@ function CardContent({ className, ...props }: React.ComponentProps<"div">) {
   return (
     <div
       data-slot="card-content"
-      className={cn("px-6", className)}
+      className={cn("px-5 pb-5", className)}
       {...props}
     />
   );
@@ -78,7 +77,10 @@ function CardFooter({ className, ...props }: React.ComponentProps<"div">) {
   return (
     <div
       data-slot="card-footer"
-      className={cn("flex items-center px-6 [.border-t]:pt-6", className)}
+      className={cn(
+        "flex items-center px-5 pb-5 [.border-t]:border-border [.border-t]:pt-4",
+        className,
+      )}
       {...props}
     />
   );

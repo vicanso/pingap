@@ -200,7 +200,7 @@ export default function Root() {
         {/* The sheet: inset 8px from the window's right and bottom edges,
             a 1px edge, 16px corners, no shadow. On a phone or a tablet the
             frame goes and the sheet is the screen. */}
-        <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-canvas lg:mx-2 lg:mb-2 lg:rounded-2xl lg:border lg:border-border">
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden border-t border-border bg-canvas lg:mx-2 lg:mb-2 lg:rounded-2xl lg:border">
           <Outlet />
         </div>
       </SidebarInset>

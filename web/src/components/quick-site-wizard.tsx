@@ -438,7 +438,7 @@ export function QuickSiteWizard({
         </DialogTrigger>
       )}
       <DialogContent className="flex max-h-[90dvh] flex-col gap-0 overflow-hidden p-0 sm:max-w-xl">
-        <DialogHeader className="shrink-0 border-b border-border px-5 py-4 pr-10 text-left sm:px-6">
+        <DialogHeader className="shrink-0 border-b border-border bg-surface-subtle px-5 py-4 pr-12 text-left sm:px-6">
           <DialogTitle>{wizardI18n("title")}</DialogTitle>
           <DialogDescription>{wizardI18n("description")}</DialogDescription>
         </DialogHeader>
@@ -450,13 +450,13 @@ export function QuickSiteWizard({
           <div className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain px-5 py-4 sm:px-6">
             <div className="space-y-1.5">
               <Label>{wizardI18n("scenarioLabel")}</Label>
-              <div className="grid grid-cols-2 gap-2 rounded-lg border border-border bg-surface-subtle p-1">
+              <div className="grid grid-cols-2 gap-1 rounded-lg border border-border bg-muted/75 p-1 dark:bg-input-surface">
                 <button
                   type="button"
                   onClick={() => setScenarioChoice("proxy")}
                   className={
                     scenario === "proxy"
-                      ? "flex cursor-pointer items-center justify-center gap-1.5 rounded-md bg-card px-3 py-1.5 text-xs font-medium text-foreground shadow-xs transition-[background-color,color,transform] duration-150 ease-out active:scale-[0.98]"
+                      ? "flex cursor-pointer items-center justify-center gap-1.5 rounded-md bg-card px-3 py-1.5 text-xs font-medium text-foreground shadow-2xs transition-[background-color,color,transform] duration-150 ease-out active:scale-[0.98] dark:bg-surface-subtle"
                       : "flex cursor-pointer items-center justify-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium text-muted-foreground transition-[background-color,color,transform] duration-150 ease-out hover:text-foreground active:scale-[0.98]"
                   }
                 >
@@ -468,7 +468,7 @@ export function QuickSiteWizard({
                   onClick={() => setScenarioChoice("static")}
                   className={
                     scenario === "static"
-                      ? "flex cursor-pointer items-center justify-center gap-1.5 rounded-md bg-card px-3 py-1.5 text-xs font-medium text-foreground shadow-xs transition-[background-color,color,transform] duration-150 ease-out active:scale-[0.98]"
+                      ? "flex cursor-pointer items-center justify-center gap-1.5 rounded-md bg-card px-3 py-1.5 text-xs font-medium text-foreground shadow-2xs transition-[background-color,color,transform] duration-150 ease-out active:scale-[0.98] dark:bg-surface-subtle"
                       : "flex cursor-pointer items-center justify-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium text-muted-foreground transition-[background-color,color,transform] duration-150 ease-out hover:text-foreground active:scale-[0.98]"
                   }
                 >
@@ -483,6 +483,10 @@ export function QuickSiteWizard({
                 <Label htmlFor="qs-domains">{wizardI18n("domainsLabel")}</Label>
                 <Input
                   id="qs-domains"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  className="machine"
                   value={domainsInput}
                   onChange={(e) => handleDomainsChange(e.target.value)}
                   placeholder={wizardI18n("domainsPlaceholder")}
@@ -492,6 +496,10 @@ export function QuickSiteWizard({
                 <Label htmlFor="qs-name">{wizardI18n("nameLabel")}</Label>
                 <Input
                   id="qs-name"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  className="machine"
                   value={name}
                   onChange={(e) => {
                     setNameTouched(true);
@@ -511,6 +519,10 @@ export function QuickSiteWizard({
                   </Label>
                   <Input
                     id="qs-upstreams"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
+                    className="machine"
                     value={upstreamsInput}
                     onChange={(e) => {
                       setUpstreamsInput(e.target.value);
@@ -532,6 +544,10 @@ export function QuickSiteWizard({
                   <Label htmlFor="qs-path">{wizardI18n("pathLabel")}</Label>
                   <Input
                     id="qs-path"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
+                    className="machine"
                     value={path}
                     onChange={(e) => setPath(e.target.value)}
                     placeholder="/"
@@ -546,6 +562,9 @@ export function QuickSiteWizard({
                   </Label>
                   <Input
                     id="qs-dir-path"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
                     className="machine"
                     value={dirPath}
                     onChange={(e) => setDirPath(e.target.value)}
@@ -557,6 +576,10 @@ export function QuickSiteWizard({
                   <Label htmlFor="qs-path">{wizardI18n("pathLabel")}</Label>
                   <Input
                     id="qs-path"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
+                    className="machine"
                     value={path}
                     onChange={(e) => setPath(e.target.value)}
                     placeholder="/"
@@ -622,6 +645,10 @@ export function QuickSiteWizard({
                   <Label htmlFor="qs-addr">{wizardI18n("addrLabel")}</Label>
                   <Input
                     id="qs-addr"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
+                    className="machine"
                     value={addr}
                     onChange={(e) => setAddr(e.target.value)}
                     placeholder={effectiveAddr}
@@ -656,6 +683,10 @@ export function QuickSiteWizard({
                     <Label htmlFor="qs-addr">{wizardI18n("addrLabel")}</Label>
                     <Input
                       id="qs-addr"
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      spellCheck={false}
+                      className="machine"
                       value={addr}
                       onChange={(e) => setAddr(e.target.value)}
                       placeholder={effectiveAddr}
@@ -672,6 +703,10 @@ export function QuickSiteWizard({
                   <Textarea
                     id="qs-cert"
                     rows={3}
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
+                    className="machine"
                     value={tlsCert}
                     onChange={(e) => setTlsCert(e.target.value)}
                     placeholder={wizardI18n("tlsCertPlaceholder")}
@@ -682,6 +717,10 @@ export function QuickSiteWizard({
                   <Textarea
                     id="qs-key"
                     rows={3}
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
+                    className="machine"
                     value={tlsKey}
                     onChange={(e) => setTlsKey(e.target.value)}
                     placeholder={wizardI18n("tlsKeyPlaceholder")}
