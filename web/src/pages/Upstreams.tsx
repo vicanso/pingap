@@ -1,5 +1,5 @@
 import React from "react";
-import { Info, TriangleAlert } from "lucide-react";
+import { Activity, Info, TriangleAlert } from "lucide-react";
 import { LoadingPage } from "@/components/loading";
 import { useI18n } from "@/i18n";
 import useConfigState, { Upstream } from "@/states/config";
@@ -21,16 +21,50 @@ import {
   getUpstreamReferencingEntities,
   upstreamHasHostnameWithStaticDiscovery,
 } from "@/helpers/config-relations";
+import request from "@/helpers/request";
 import { Link, useSearchParams } from "react-router-dom";
 import { useShallow } from "zustand/react/shallow";
 import History from "@/pages/History";
+import { Badge } from "@/components/ui/badge";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
 import { EntityBadge } from "@/components/config-entity-badge";
 import { PageShell } from "@/components/page-shell";
 import { ConfigEntityList, EntityText } from "@/components/config-entity-list";
 import { ConfigEntitySummary } from "@/components/config-entity-summary";
-import { UPSTREAMS } from "@/routers";
+import { UPSTREAMS, goToLogin } from "@/routers";
 import useBasicState from "@/states/basic";
 import { cn } from "@/lib/utils";
+
+interface BackendStatusDetail {
+  addr: string;
+  healthy: boolean;
+  circuit_state: "closed" | "half_open" | "open";
+  failure_rate_percent: number;
+  rps: number;
+  total_requests: number;
+}
+
+interface UpstreamStatusEntry {
+  name: string;
+  healthy: number;
+  total: number;
+  processing: number;
+  connected?: number | null;
+  backends: BackendStatusDetail[];
+}
+
+interface UpstreamsStatusResponse {
+  control_panel?: boolean;
+  upstreams: UpstreamStatusEntry[];
+}
 
 function getUpstreamConfig(name: string, upstreams?: Record<string, Upstream>) {
   if (!upstreams) {
@@ -99,6 +133,51 @@ export default function Upstreams() {
     () => (liveState.scope === patchScope ? liveState.patch : {}),
     [liveState, patchScope],
   );
+  const [statusMap, setStatusMap] = React.useState<
+    Record<string, UpstreamStatusEntry>
+  >({});
+  const [statusControlPanel, setStatusControlPanel] = React.useState(false);
+
+  React.useEffect(() => {
+    let active = true;
+    const refreshStatus = () => {
+      if (!active || document.hidden) {
+        return;
+      }
+      request
+        .get<UpstreamsStatusResponse>("/upstreams/status")
+        .then(({ data }) => {
+          if (!active || !data) {
+            return;
+          }
+          setStatusControlPanel(Boolean(data.control_panel));
+          const map: Record<string, UpstreamStatusEntry> = {};
+          (data.upstreams || []).forEach((item) => {
+            map[item.name] = item;
+          });
+          setStatusMap(map);
+        })
+        .catch((err: { status?: number }) => {
+          if (err?.status === 401) {
+            active = false;
+            goToLogin();
+          }
+        });
+    };
+    refreshStatus();
+    const timer = window.setInterval(refreshStatus, 5000);
+    const onVisibility = () => {
+      if (!document.hidden) {
+        refreshStatus();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, []);
 
   if (!initialized) {
     return <LoadingPage />;
@@ -110,9 +189,11 @@ export default function Upstreams() {
       Boolean(values[name]?.discovery),
     );
     const hasAlgo = upstreams.some((name) => Boolean(values[name]?.algo));
-    const hasHealth = upstreams.some(
-      (name) => basicInfo.upstream_healthy_status?.[name],
-    );
+    const hasLiveStatus =
+      !statusControlPanel && Object.keys(statusMap).length > 0;
+    const hasHealth =
+      upstreams.some((name) => basicInfo.upstream_healthy_status?.[name]) ||
+      hasLiveStatus;
     return (
       <ConfigEntityList<Upstream>
         title={upstreamI18n("title")}
@@ -165,21 +246,77 @@ export default function Upstreams() {
                   label: upstreamI18n("healthyStatus"),
                   className: "figure text-right",
                   render: (_value: Upstream | undefined, name: string) => {
+                    const live = statusMap[name];
                     const status = basicInfo.upstream_healthy_status[name];
-                    if (!status) {
+                    const healthy = live?.healthy ?? status?.healthy;
+                    const total = live?.total ?? status?.total;
+                    if (healthy === undefined || total === undefined) {
                       return <EntityText />;
                     }
+                    const tripped = live?.backends.filter(
+                      (b) => b.circuit_state !== "closed",
+                    );
+                    const hasOpen = tripped?.some(
+                      (b) => b.circuit_state === "open",
+                    );
+                    return (
+                      <span className="inline-flex items-center gap-1.5">
+                        <span
+                          className={cn(
+                            "tabular-nums",
+                            healthy === 0 && "font-medium text-down",
+                            healthy > 0 &&
+                              healthy < total &&
+                              "font-medium text-warn",
+                          )}
+                        >
+                          {healthy}/{total}
+                        </span>
+                        {tripped && tripped.length > 0 && (
+                          <span
+                            title={tripped
+                              .map((b) => `${b.addr} (${b.circuit_state})`)
+                              .join(", ")}
+                            className={cn(
+                              "rounded px-1.5 py-0.5 text-[10.5px] font-medium",
+                              hasOpen
+                                ? "bg-down/15 text-down"
+                                : "bg-warn/15 text-warn",
+                            )}
+                          >
+                            {hasOpen
+                              ? upstreamI18n("circuitOpenShort")
+                              : upstreamI18n("circuitHalfOpenShort")}
+                          </span>
+                        )}
+                      </span>
+                    );
+                  },
+                },
+              ]
+            : []),
+          ...(hasLiveStatus
+            ? [
+                {
+                  key: "liveTraffic",
+                  label: upstreamI18n("liveColumn"),
+                  className: "figure text-right",
+                  render: (_value: Upstream | undefined, name: string) => {
+                    const live = statusMap[name];
+                    if (!live) {
+                      return <EntityText />;
+                    }
+                    const rps = live.backends.reduce((s, b) => s + b.rps, 0);
                     return (
                       <span
-                        className={cn(
-                          "tabular-nums",
-                          status.healthy === 0 && "font-medium text-down",
-                          status.healthy > 0 &&
-                            status.healthy < status.total &&
-                            "font-medium text-warn",
-                        )}
+                        title={`${upstreamI18n("poolProcessing")}: ${live.processing}`}
                       >
-                        {status.healthy}/{status.total}
+                        {rps > 0
+                          ? `${rps < 10 ? rps.toFixed(1) : Math.round(rps)}/s`
+                          : "0/s"}
+                        {live.processing > 0
+                          ? ` · ${live.processing} ${upstreamI18n("inFlightShort")}`
+                          : ""}
                       </span>
                     );
                   },
@@ -943,6 +1080,211 @@ export default function Upstreams() {
           ]}
         />
       )}
+      {currentUpstream !== newUpstream &&
+        !statusControlPanel &&
+        statusMap[currentUpstream] &&
+        (() => {
+          const live = statusMap[currentUpstream];
+          return (
+            <Card className="mb-4 overflow-hidden border-border">
+              <CardHeader className="flex flex-wrap flex-row items-center justify-between gap-2 border-b bg-surface-subtle px-4 py-2.5 sm:px-5">
+                <CardTitle className="region-label flex items-center gap-2">
+                  <Activity className="size-3.5 text-primary" />
+                  <span>{upstreamI18n("liveBackendsTitle")}</span>
+                </CardTitle>
+                <div className="figure flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
+                  <span>
+                    {upstreamI18n("poolProcessing")}:{" "}
+                    <span className="font-medium text-foreground">
+                      {live.processing.toLocaleString()}
+                    </span>
+                  </span>
+                  {live.connected != null && (
+                    <span>
+                      {upstreamI18n("poolConnected")}:{" "}
+                      <span className="font-medium text-foreground">
+                        {live.connected.toLocaleString()}
+                      </span>
+                    </span>
+                  )}
+                </div>
+              </CardHeader>
+              <CardContent className="p-0">
+                {live.backends.length === 0 ? (
+                  <p className="px-5 py-6 text-center text-sm text-muted-foreground">
+                    {upstreamI18n("noBackendsResolved")}
+                  </p>
+                ) : (
+                  <>
+                    <div className="divide-y divide-border-subtle sm:hidden">
+                      {live.backends.map((backend) => (
+                        <div key={backend.addr} className="space-y-1.5 px-4 py-3">
+                          <div className="flex items-center justify-between gap-2">
+                            <span
+                              className="machine min-w-0 flex-1 truncate font-medium"
+                              title={backend.addr}
+                            >
+                              {backend.addr}
+                            </span>
+                            <Badge
+                              variant={
+                                backend.circuit_state === "open"
+                                  ? "destructive"
+                                  : backend.circuit_state === "half_open"
+                                    ? "secondary"
+                                    : "outline"
+                              }
+                              className={cn(
+                                "shrink-0 text-[11px]",
+                                backend.circuit_state === "half_open" &&
+                                  "border-warn/40 bg-warn/15 text-warn",
+                                backend.circuit_state === "closed" &&
+                                  backend.healthy &&
+                                  "border-ok/35 bg-ok/10 text-ok",
+                              )}
+                            >
+                              {backend.healthy
+                                ? upstreamI18n("backendHealthy")
+                                : upstreamI18n("backendUnhealthy")}
+                              {backend.circuit_state !== "closed" &&
+                                ` · ${upstreamI18n(
+                                  backend.circuit_state === "open"
+                                    ? "circuitOpenShort"
+                                    : "circuitHalfOpenShort",
+                                )}`}
+                            </Badge>
+                          </div>
+                          <div className="figure flex flex-wrap justify-between gap-2 text-xs text-muted-foreground">
+                            <span>
+                              {backend.rps < 10
+                                ? backend.rps.toFixed(1)
+                                : Math.round(backend.rps)}{" "}
+                              req/s
+                            </span>
+                            <span>
+                              {upstreamI18n("failureRate")}:{" "}
+                              {backend.failure_rate_percent.toFixed(1)}%
+                            </span>
+                            <span>
+                              {upstreamI18n("totalRequests")}:{" "}
+                              {backend.total_requests.toLocaleString()}
+                            </span>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                    <div className="hidden overflow-x-auto sm:block">
+                      <Table className="table-fixed">
+                        <colgroup>
+                          <col className="w-[34%]" />
+                          <col className="w-[14%]" />
+                          <col className="w-[16%]" />
+                          <col className="w-[12%]" />
+                          <col className="w-[12%]" />
+                          <col className="w-[12%]" />
+                        </colgroup>
+                        <TableHeader>
+                          <TableRow>
+                            <TableHead className="pl-5">
+                              {upstreamI18n("backendAddr")}
+                            </TableHead>
+                            <TableHead>{upstreamI18n("healthyStatus")}</TableHead>
+                            <TableHead>{upstreamI18n("circuitState")}</TableHead>
+                            <TableHead className="text-right">RPS</TableHead>
+                            <TableHead className="text-right">
+                              {upstreamI18n("failureRate")}
+                            </TableHead>
+                            <TableHead className="pr-5 text-right">
+                              {upstreamI18n("totalRequests")}
+                            </TableHead>
+                          </TableRow>
+                        </TableHeader>
+                        <TableBody>
+                          {live.backends.map((backend) => (
+                            <TableRow key={backend.addr}>
+                              <TableCell className="pl-5">
+                                <span
+                                  className="machine block truncate font-medium"
+                                  title={backend.addr}
+                                >
+                                  {backend.addr}
+                                </span>
+                              </TableCell>
+                              <TableCell>
+                                <span className="inline-flex items-center gap-1.5 text-xs">
+                                  <span
+                                    className={cn(
+                                      "size-1.5 shrink-0 rounded-full",
+                                      backend.healthy ? "bg-ok" : "bg-down",
+                                    )}
+                                  />
+                                  <span
+                                    className={
+                                      backend.healthy
+                                        ? "text-foreground"
+                                        : "font-medium text-down"
+                                    }
+                                  >
+                                    {backend.healthy
+                                      ? upstreamI18n("backendHealthy")
+                                      : upstreamI18n("backendUnhealthy")}
+                                  </span>
+                                </span>
+                              </TableCell>
+                              <TableCell>
+                                <Badge
+                                  variant={
+                                    backend.circuit_state === "open"
+                                      ? "destructive"
+                                      : backend.circuit_state === "half_open"
+                                        ? "secondary"
+                                        : "outline"
+                                  }
+                                  className={cn(
+                                    "text-[11px]",
+                                    backend.circuit_state === "half_open" &&
+                                      "border-warn/40 bg-warn/15 text-warn",
+                                    backend.circuit_state === "closed" &&
+                                      "border-ok/35 bg-ok/10 text-ok",
+                                  )}
+                                >
+                                  {upstreamI18n(
+                                    backend.circuit_state === "open"
+                                      ? "circuitOpen"
+                                      : backend.circuit_state === "half_open"
+                                        ? "circuitHalfOpen"
+                                        : "circuitClosed",
+                                  )}
+                                </Badge>
+                              </TableCell>
+                              <TableCell className="figure text-right text-secondary-foreground">
+                                {backend.rps < 10
+                                  ? backend.rps.toFixed(1)
+                                  : Math.round(backend.rps).toLocaleString()}
+                              </TableCell>
+                              <TableCell
+                                className={cn(
+                                  "figure text-right text-secondary-foreground",
+                                  backend.failure_rate_percent > 0 &&
+                                    "font-medium text-warn",
+                                )}
+                              >
+                                {backend.failure_rate_percent.toFixed(1)}%
+                              </TableCell>
+                              <TableCell className="figure pr-5 text-right text-secondary-foreground">
+                                {backend.total_requests.toLocaleString()}
+                              </TableCell>
+                            </TableRow>
+                          ))}
+                        </TableBody>
+                      </Table>
+                    </div>
+                  </>
+                )}
+              </CardContent>
+            </Card>
+          );
+        })()}
       {showSchemeInAddrWarning && (
         <div
           role="alert"

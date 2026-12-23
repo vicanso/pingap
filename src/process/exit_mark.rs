@@ -141,7 +141,7 @@ impl ExitMark {
 /// path made absolute) and as the replacement of a restart is given it,
 /// in a short hash. Stable from one build to the next, which the hasher of
 /// the standard library is not.
-fn conf_id(conf: &str) -> String {
+pub(super) fn conf_id(conf: &str) -> String {
     let (source, _) = conf.split_once('?').unwrap_or((conf, ""));
     let source = if source.contains("://") {
         source.to_string()

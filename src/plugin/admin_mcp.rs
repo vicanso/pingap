@@ -18,9 +18,10 @@
 
 use super::ADMIN_SERVER_PLUGIN;
 use super::admin::{
-    AdminServe, ApplyPluginPresetRequest, Identity, QuickSiteRequest, audit,
-    certificates_json, config_error_response, convert_config_from_bytes,
-    get_request_body, recent_events_from_params, upstreams_status_json,
+    AdminServe, ApplyPluginPresetRequest, Identity, QuickSiteRequest,
+    admin_traffic_snapshot, audit, certificates_json, config_error_response,
+    convert_config_from_bytes, get_request_body, recent_events_from_params,
+    upstreams_status_json,
 };
 use super::admin_cache::{
     CacheLookupRequest, CachePurgeRequest, cache_status_json,
@@ -52,7 +53,7 @@ const READ_TOOLS: [&str; 12] = [
     "lookup_cache",
 ];
 
-const WRITE_TOOLS: [&str; 8] = [
+const WRITE_TOOLS: [&str; 9] = [
     "preview_config_diff",
     "upsert_config",
     "delete_config",
@@ -61,6 +62,7 @@ const WRITE_TOOLS: [&str; 8] = [
     "create_snapshot",
     "restore_snapshot",
     "purge_cache",
+    "clear_traffic",
 ];
 
 const CONFIG_CATEGORIES: [&str; 8] = [
@@ -384,8 +386,18 @@ fn read_only_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "get_traffic",
-            "Read the last 15 minutes of in-memory 10-second traffic buckets, status counts, latencies, upstream metrics, stream summaries, and memory cache evictions.",
-            empty_object_schema(),
+            "Read in-memory traffic analytics over a window ('15m', '1h', '24h', or '7d'): global series, per-host/location/upstream breakdowns, stream summaries, memory footprint, and persistence status.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "window": {
+                        "type": "string",
+                        "enum": ["15m", "1h", "24h", "7d"],
+                        "description": "Time window to query (default: '15m')."
+                    }
+                },
+                "additionalProperties": false
+            }),
             ro_idem.clone(),
         ),
         tool_def(
@@ -664,6 +676,12 @@ fn write_tool_definitions() -> Vec<Value> {
             }),
             tool_annotations(false, true, false),
         ),
+        tool_def(
+            "clear_traffic",
+            "Clear all in-memory multi-window traffic analytics buckets and delete persisted traffic snapshot files.",
+            empty_object_schema(),
+            tool_annotations(false, true, false),
+        ),
     ]
 }
 
@@ -902,9 +920,18 @@ async fn call_read_tool(
             tool_get_config(plugin, identity.read_only, &args, id).await
         },
         "get_traffic" => {
-            let val =
-                serde_json::to_value(pingap_performance::traffic_snapshot())
-                    .unwrap_or_else(|_| json!({}));
+            let raw_window = opt_str(&args, "window", id)?;
+            let Some(window) =
+                pingap_performance::TrafficWindow::parse(raw_window.as_deref())
+            else {
+                return Err(JsonRpcFailure::ok(
+                    id.clone(),
+                    -32602,
+                    "Invalid params: 'window' must be one of 15m, 1h, 24h, 7d",
+                ));
+            };
+            let val = serde_json::to_value(admin_traffic_snapshot(window))
+                .unwrap_or_else(|_| json!({}));
             Ok(tool_ok_json(&val))
         },
         "list_certificates" => Ok(tool_ok_json(&certificates_json())),
@@ -1188,6 +1215,7 @@ async fn call_write_tool(
         "purge_cache" => {
             tool_purge_cache(plugin, identity, ip, &args, id).await
         },
+        "clear_traffic" => tool_clear_traffic(identity, ip).await,
         _ => Err(JsonRpcFailure::ok(
             id.clone(),
             -32602,
@@ -1716,6 +1744,37 @@ async fn tool_purge_cache(
     }
 }
 
+async fn tool_clear_traffic(
+    identity: &Identity,
+    ip: &str,
+) -> std::result::Result<Value, JsonRpcFailure> {
+    match crate::process::clear_traffic_all() {
+        Ok(()) => {
+            audit(
+                identity,
+                ip,
+                &Method::POST,
+                "/mcp/clear_traffic",
+                StatusCode::OK,
+            );
+            Ok(tool_ok_json(&json!({
+                "cleared": true,
+                "memory_bytes": pingap_performance::traffic_memory_bytes(),
+            })))
+        },
+        Err(err) => {
+            audit(
+                identity,
+                ip,
+                &Method::POST,
+                "/mcp/clear_traffic",
+                StatusCode::INTERNAL_SERVER_ERROR,
+            );
+            Ok(tool_error_text(err))
+        },
+    }
+}
+
 async fn tool_restore_snapshot(
     plugin: &AdminServe,
     identity: &Identity,
@@ -1836,9 +1895,9 @@ async fn handle_resources_read(
         },
         "pingap://traffic" => (
             "application/json",
-            serde_json::to_string_pretty(
-                &pingap_performance::traffic_snapshot(),
-            )
+            serde_json::to_string_pretty(&admin_traffic_snapshot(
+                pingap_performance::TrafficWindow::FifteenMinutes,
+            ))
             .unwrap_or_default(),
         ),
         "pingap://certificates" => (
@@ -3388,6 +3447,8 @@ enable_mcp = true
 
     #[tokio::test]
     async fn test_mcp_cache_tools_status_lookup_masking_and_clear_all() {
+        let _traffic_lock =
+            crate::process::TRAFFIC_RUNTIME_TEST_LOCK.lock().await;
         use bytes::Bytes;
         use http::header;
         use pingap_core::{CacheInfo, CacheQueryRule, get_cache_key};
@@ -3461,7 +3522,11 @@ ignore_query = ["fbclid"]
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(20, rw_names.len(), "{rw_names:?}");
+        assert_eq!(
+            READ_TOOLS.len() + WRITE_TOOLS.len(),
+            rw_names.len(),
+            "{rw_names:?}"
+        );
 
         // Seed entry directly on isolated FileCache backend.
         let file_cache = pingap_cache::new_cache_backend(&backend_url).unwrap();
@@ -3582,5 +3647,29 @@ ignore_query = ["fbclid"]
             true,
             after_lookup["entries"].as_array().unwrap().is_empty()
         );
+
+        // `get_traffic` supports multi-window queries & `clear_traffic` enforces RO/RW.
+        let traffic_24h = parse_tool_json(
+            &tool_call(&admin, ro, "get_traffic", json!({ "window": "24h" }))
+                .await,
+        );
+        assert_eq!("24h", traffic_24h["window"]);
+
+        let bad_window =
+            tool_call(&admin, ro, "get_traffic", json!({ "window": "30d" }))
+                .await;
+        assert_eq!(-32602, bad_window["error"]["code"], "{bad_window}");
+
+        let ro_clear_traffic =
+            tool_call(&admin, ro, "clear_traffic", json!({})).await;
+        assert_eq!(
+            -32003, ro_clear_traffic["error"]["code"],
+            "{ro_clear_traffic}"
+        );
+
+        let rw_clear_traffic = parse_tool_json(
+            &tool_call(&admin, rw, "clear_traffic", json!({})).await,
+        );
+        assert_eq!(true, rw_clear_traffic["cleared"]);
     }
 }

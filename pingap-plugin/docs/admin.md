@@ -138,7 +138,7 @@ readonly_tokens = ["monitor:9c2b...7d"]
 
 - **Read-only** accounts and tokens get every `GET` of the API and none of
   what changes something: `POST` and `DELETE` under `/configs` (an import
-  included), `POST /restart`, and `POST /cache/purge` are answered
+  included), `POST /restart`, `POST /cache/purge`, and `POST /traffic/clear` are answered
   `403 Forbidden, this account is read-only`. Secret fields, credentials, private keys/certificates, and
   resolved `$ENV:`/`$FILE:` reference values returned across `/api/configs*`,
   `/api/config-history*`, and `/api/configs/snapshots` are masked as `crc32:`
@@ -255,7 +255,8 @@ A request body is read up to 8 MiB; a larger one is answered `413`.
 | `GET` | `/cache/status` | Active memory/disk cache backend status (capacity, disk size, phase hit/miss/stale/revalidated/expired/bypass counters, hit rate, meta-index size, and mounted `cache` plugins/locations) |
 | `POST` | `/cache/lookup` | Side-effect-free inspection of cached metadata (`headers`, status, freshness/TTL, `Cache-Tag`, body byte size, storage tier, and slice manifest) by URL or key (accepts optional `plugin`/`location` context; redacts sensitive headers for read-only accounts) |
 | `POST` | `/cache/purge` | Purge cached HTTP responses by `url` (exact, coding/Vary variants, slices, or `/*` prefix), `key`, `tag`, `namespace`, or `clear_all: true` (with optional `plugin`/`location` context) and broadcast cluster invalidation |
-| `GET` | `/traffic` | Read the last 15 minutes of in-memory 10-second traffic buckets (`interval`, `time`, `requests`, `status_2xx`–`status_5xx`, latency stats, per-upstream buckets, L4 `streams` summaries, and `cache_memory_evictions`) |
+| `GET` | `/traffic` | Read multi-window in-memory & locally persisted traffic analytics (`?window=15m\|1h\|24h\|7d`, default `15m`): `enabled`, `memory_bytes`, `persistence_enabled`, `persisted_path`, `requests`, status counts, `rx_bytes`/`tx_bytes`, latency stats, `hosts` / `locations` / `upstreams` breakdowns, L4 `streams` summaries, and `cache_memory_evictions` |
+| `POST` | `/traffic/clear` | Clear all in-memory traffic buckets and delete persisted traffic snapshot files (read-write credentials only) |
 | `GET` | `/certificates` | Loaded certificates by name: `domains`, `acme`, `not_after`, `not_before`, `issuer`, `issuer_cn`, `is_ca`, `ocsp_stapling`, `ocsp_stapled`, `chain_count`, and `renewal_days`. Not the certificates themselves, nor their keys: both used to be in the response, the key read from its file where the configuration only names one. |
 | `POST` | `/aes` | AES encrypt/decrypt helper used by the UI for secrets |
 | `POST` | `/convert-config` | Converts an Nginx config or Caddyfile snippet (`{ format, content }`) into Pingap TOML and returns `{ toml, warnings }` for preview before importing |
@@ -361,9 +362,9 @@ Configure a read-only (`readonly_tokens`) or read-write (`tokens`) Bearer API to
 ### Tools and resources
 
 - **Read-only tools (12, available to both read-only and read-write credentials):**
-  `get_basic`, `get_config` (accepts optional `name` for single-entry inspection with its `digest` and `include_digests: true` for category digests), `get_traffic`, `list_certificates`, `get_recent_events` (filters `all`, `5xx`, `slow`, `stream_error`, `dry_run`, or `reload_fail` across per-kind isolated 200-entry rings), `simulate_route_match`, `convert_config`, `list_snapshots`, `get_config_history`, `get_upstreams_status` (matches `GET /api/upstreams/status` with per-upstream healthy/total counts, per-backend health, circuit-breaker state, and sliding-window request/failure stats), `get_cache_status` (matches `GET /api/cache/status`), `lookup_cache` (matches `POST /api/cache/lookup` for side-effect-free metadata inspection).
-- **Write-scoped tools (8, read-write credentials only):**
-  `preview_config_diff`, `upsert_config` (accepts optional `expected_digest`: digest hex/`ETag`, `""` create-only, or `"*"` existing-only; returns `{ saved, category, name, digest }` or structured conflict payload on mismatch), `delete_config` (accepts optional `expected_digest`), `quick_site`, `apply_plugin_preset`, `create_snapshot` (captures a manual persisted snapshot with optional `remark`), `restore_snapshot`, `purge_cache` (matches `POST /api/cache/purge` to purge by `url`, `key`, `tag`, `namespace`, or `clear_all` with optional `plugin`/`location` context and cluster broadcast).
+  `get_basic`, `get_config` (accepts optional `name` for single-entry inspection with its `digest` and `include_digests: true` for category digests), `get_traffic` (accepts optional `window`: `'15m'`, `'1h'`, `'24h'`, or `'7d'`), `list_certificates`, `get_recent_events` (filters `all`, `5xx`, `slow`, `stream_error`, `dry_run`, or `reload_fail` across per-kind isolated 200-entry rings), `simulate_route_match`, `convert_config`, `list_snapshots`, `get_config_history`, `get_upstreams_status` (matches `GET /api/upstreams/status` with per-upstream healthy/total counts, per-backend health, circuit-breaker state, and sliding-window request/failure stats), `get_cache_status` (matches `GET /api/cache/status`), `lookup_cache` (matches `POST /api/cache/lookup` for side-effect-free metadata inspection).
+- **Write-scoped tools (9, read-write credentials only):**
+  `preview_config_diff`, `upsert_config` (accepts optional `expected_digest`: digest hex/`ETag`, `""` create-only, or `"*"` existing-only; returns `{ saved, category, name, digest }` or structured conflict payload on mismatch), `delete_config` (accepts optional `expected_digest`), `quick_site`, `apply_plugin_preset`, `create_snapshot` (captures a manual persisted snapshot with optional `remark`), `restore_snapshot`, `purge_cache` (matches `POST /api/cache/purge` to purge by `url`, `key`, `tag`, `namespace`, or `clear_all` with optional `plugin`/`location` context and cluster broadcast), `clear_traffic` (matches `POST /api/traffic/clear` to wipe in-memory buckets and delete persisted snapshots).
 - **Resources & templates:**
   - `pingap://basic` (`application/json`)
   - `pingap://config/full` (`application/toml`, secrets masked as `crc32:` for read-only credentials)

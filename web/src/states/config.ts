@@ -382,6 +382,8 @@ interface Basic {
   docker_labels_enabled?: boolean;
   docker_labels_server?: string;
   docker_labels_tls_server?: string;
+  traffic_enabled?: boolean;
+  traffic_file?: string;
 }
 
 interface Config {

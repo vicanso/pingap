@@ -207,3 +207,12 @@
 # Target TLS server name for Docker container routes with `pingap.tls = "acme"`.
 # Default: `docker_labels_server` or first configured server
 # docker_labels_tls_server = "https"
+
+# Enable multi-window (15m, 1h, 24h, 7d) in-memory traffic & analytics collection.
+# Disabling immediately frees traffic ring buffers. Default `true`
+# traffic_enabled = true
+
+# Optional path for persisting multi-window traffic snapshots across restarts.
+# Leave unset for automatic snapshot path beside config or pid directory,
+# or set `"off"` to disable disk persistence. Default `none`
+# traffic_file = ""

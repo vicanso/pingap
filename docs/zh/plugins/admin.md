@@ -98,7 +98,7 @@ tokens = ["deploy:4f0a...e1"]                    # 名称:sha256(token)
 readonly_tokens = ["monitor:9c2b...7d"]
 ```
 
-- **只读**的账号和 token 可以访问接口的全部 `GET`，不能做任何修改：`/configs` 下的 `POST`、`DELETE`（包括导入）、`POST /restart` 以及 `POST /cache/purge` 返回 `403 Forbidden, this account is read-only`。通过 `/api/configs*`、`/api/config-history*` 和 `/api/configs/snapshots` 返回的配置密钥字段、凭据、私钥/证书以及解析后的 `$ENV:`/`$FILE:` 引用值，会对只读账号和 token 遮蔽为 `crc32:` 校验和；可写账号仍可查看原始值。界面上不再显示这类账号做不了的操作——保存、删除、新建、导入、恢复历史版本、重启——并提示当前账号是只读的。这只是为了看的人方便：这类账号能做什么由接口决定，和页面显示什么无关。
+- **只读**的账号和 token 可以访问接口的全部 `GET`，不能做任何修改：`/configs` 下的 `POST`、`DELETE`（包括导入）、`POST /restart`、`POST /cache/purge` 以及 `POST /traffic/clear` 返回 `403 Forbidden, this account is read-only`。通过 `/api/configs*`、`/api/config-history*` 和 `/api/configs/snapshots` 返回的配置密钥字段、凭据、私钥/证书以及解析后的 `$ENV:`/`$FILE:` 引用值，会对只读账号和 token 遮蔽为 `crc32:` 校验和；可写账号仍可查看原始值。界面上不再显示这类账号做不了的操作——保存、删除、新建、导入、恢复历史版本、重启——并提示当前账号是只读的。这只是为了看的人方便：这类账号能做什么由接口决定，和页面显示什么无关。
 - 一个用户名只能出现在两个列表之一，token 的名称不能重复。只配了只读的账号或 token、没有任何可写的时，插件会被拒绝：那样谁也改不了任何东西。
 - **API token** 给不经过登录页的调用方用——部署脚本、监控：
 
@@ -157,7 +157,8 @@ readonly_tokens = ["monitor:9c2b...7d"]
 | `GET` | `/cache/status` | 查看活跃内存与磁盘缓存后端的实时状态（容量、磁盘占用、Hit/Miss/Stale/Revalidate/Expired/Bypass 原子计数、命中率、元索引条目数以及关联的 `cache` 插件与路由） |
 | `POST` | `/cache/lookup` | 按 URL 或原始 Key 无副作用探测缓存条目元数据（状态码、响应头、新鲜度与剩余 TTL、`Cache-Tag`、响应体字节大小、存储层级及分片清单，支持传入 `plugin`/`location` 上下文；只读账号下自动遮蔽敏感头） |
 | `POST` | `/cache/purge` | 按 `url`（精确含编码/Vary 变体与分片或 `/*` 前缀）、`key`、`tag`、`namespace` 或 `clear_all: true` 清理缓存（支持传入 `plugin`/`location` 上下文），并同步广播集群失效事件 |
-| `GET` | `/traffic` | 读取最近 15 分钟按 10 秒分桶的内存流量统计（`interval`、`time`、`requests`、`status_2xx`–`status_5xx`、延迟统计、按上游分桶、四层 `streams` 汇总及 `cache_memory_evictions`） |
+| `GET` | `/traffic` | 读取内存及本地持久化的多窗口流量统计（支持 `?window=15m\|1h\|24h\|7d`，默认 `15m`）：返回 `enabled`、`memory_bytes`、`persistence_enabled`、`persisted_path`、`requests`、状态码统计、`rx_bytes`/`tx_bytes`、延迟统计、按域名（`hosts`）/路由（`locations`）/上游（`upstreams`）多维度分解、四层 `streams` 汇总及 `cache_memory_evictions` |
+| `POST` | `/traffic/clear` | 清空全部内存统计窗口并删除本地持久化快照文件（仅可写凭证可用） |
 | `GET` | `/certificates` | 已加载证书的 `domains`、`acme`、`not_after`、`not_before`、`issuer`、`issuer_cn`、`is_ca`、`ocsp_stapling`、`ocsp_stapled`、`chain_count` 与 `renewal_days`。不包含证书本身和私钥：以前这两项都在响应里，配置里只写了文件路径的私钥也会从文件里读出来返回。 |
 | `POST` | `/aes` | UI 用于密钥的 AES 加解密辅助 |
 | `POST` | `/convert-config` | 将 Nginx 配置或 Caddyfile（`{ format, content }`）转换为 Pingap TOML 与转换告警（`{ toml, warnings }`），供导入前预览 |
@@ -221,9 +222,9 @@ curl -H "Authorization: $TOKEN:$TS" http://127.0.0.1:3018/api/basic
 ### 工具与资源概览
 
 - **只读工具（12 个，只读和可写凭证均可调用）：**
-  `get_basic`、`get_config`（支持可选 `name` 查询单个条目及其 `digest`，或 `include_digests: true` 返回分类摘要映射）、`get_traffic`、`list_certificates`、`get_recent_events`（支持按 `all`、`5xx`、`slow`、`stream_error`、`dry_run`、`reload_fail` 在按类型隔离的 200 条诊断环中检索）、`simulate_route_match`、`convert_config`、`list_snapshots`、`get_config_history`、`get_upstreams_status`（对应 `GET /api/upstreams/status`，返回每个 upstream 的健康/总计数以及各后端健康状态、熔断器状态与滑动窗口请求/失败率）、`get_cache_status`（对应 `GET /api/cache/status`）、`lookup_cache`（对应 `POST /api/cache/lookup`，无副作用探测缓存元数据）。
-- **变更工具（8 个，仅限可写凭证）：**
-  `preview_config_diff`、`upsert_config`（支持可选 `expected_digest`：摘要值/`ETag`、`""` 表示仅允许新建、`"*"` 表示仅允许更新；成功返回 `{ saved, category, name, digest }`，冲突返回含 `current_digest` 与 `current_config` 的工具错误）、`delete_config`（支持可选 `expected_digest`）、`quick_site`、`apply_plugin_preset`、`create_snapshot`（创建并持久化带可选 `remark` 的手动全量配置快照）、`restore_snapshot`、`purge_cache`（对应 `POST /api/cache/purge`，按 `url`/`key`/`tag`/`namespace` 或 `clear_all` 清理缓存并同步集群失效广播，支持可选 `plugin`/`location` 上下文）。
+  `get_basic`、`get_config`（支持可选 `name` 查询单个条目及其 `digest`，或 `include_digests: true` 返回分类摘要映射）、`get_traffic`（支持可选 `window`：`'15m'`、`'1h'`、`'24h'` 或 `'7d'`）、`list_certificates`、`get_recent_events`（支持按 `all`、`5xx`、`slow`、`stream_error`、`dry_run`、`reload_fail` 在按类型隔离的 200 条诊断环中检索）、`simulate_route_match`、`convert_config`、`list_snapshots`、`get_config_history`、`get_upstreams_status`（对应 `GET /api/upstreams/status`，返回每个 upstream 的健康/总计数以及各后端健康状态、熔断器状态与滑动窗口请求/失败率）、`get_cache_status`（对应 `GET /api/cache/status`）、`lookup_cache`（对应 `POST /api/cache/lookup`，无副作用探测缓存元数据）。
+- **变更工具（9 个，仅限可写凭证）：**
+  `preview_config_diff`、`upsert_config`（支持可选 `expected_digest`：摘要值/`ETag`、`""` 表示仅允许新建、`"*"` 表示仅允许更新；成功返回 `{ saved, category, name, digest }`，冲突返回含 `current_digest` 与 `current_config` 的工具错误）、`delete_config`（支持可选 `expected_digest`）、`quick_site`、`apply_plugin_preset`、`create_snapshot`（创建并持久化带可选 `remark` 的手动全量配置快照）、`restore_snapshot`、`purge_cache`（对应 `POST /api/cache/purge`，按 `url`/`key`/`tag`/`namespace` 或 `clear_all` 清理缓存并同步集群失效广播，支持可选 `plugin`/`location` 上下文）、`clear_traffic`（对应 `POST /api/traffic/clear`，清空全部内存统计桶并删除本地持久化快照文件）。
 - **资源与模板：**
   - `pingap://basic`（`application/json`）
   - `pingap://config/full`（`application/toml`，只读凭证下密钥遮蔽为 `crc32:`）

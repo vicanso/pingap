@@ -534,6 +534,29 @@ export default function Basic() {
   });
 
   items.push({
+    name: "traffic_enabled",
+    label: basicI18n("trafficEnabled"),
+    placeholder: "",
+    tips: basicI18n("trafficEnabledTips"),
+    defaultValue: basic.traffic_enabled,
+    span: 3,
+    section: sec.advanced,
+    category: ExFormItemCategory.RADIOS,
+    options: newBooleanOptions(true),
+  });
+
+  items.push({
+    name: "traffic_file",
+    label: basicI18n("trafficFile"),
+    placeholder: basicI18n("trafficFilePlaceholder"),
+    tips: basicI18n("trafficFileTips"),
+    defaultValue: basic.traffic_file,
+    span: 3,
+    section: sec.advanced,
+    category: ExFormItemCategory.TEXT,
+  });
+
+  items.push({
     name: "error_template",
     label: basicI18n("errorTemplate"),
     placeholder: basicI18n("errorTemplatePlaceholder"),

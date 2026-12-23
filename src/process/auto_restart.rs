@@ -531,6 +531,8 @@ fn copy_hot_reload_basic(
     target.auto_restart_check_interval = source.auto_restart_check_interval;
     target.error_template.clone_from(&source.error_template);
     target.upgrade_sock.clone_from(&source.upgrade_sock);
+    target.traffic_enabled = source.traffic_enabled;
+    target.traffic_file.clone_from(&source.traffic_file);
     copy_hot_reload_docker_labels_basic(target, source);
     copy_hot_reload_log_compress_basic(target, source);
 }
@@ -1382,6 +1384,12 @@ async fn apply_config_without_restart(
             new_config.basic.restart_ready_timeout;
         hot_reload_config.basic.auto_restart_check_interval =
             new_config.basic.auto_restart_check_interval;
+        hot_reload_config.basic.traffic_enabled =
+            new_config.basic.traffic_enabled;
+        hot_reload_config
+            .basic
+            .traffic_file
+            .clone_from(&new_config.basic.traffic_file);
         copy_hot_reload_docker_labels_basic(
             &mut hot_reload_config.basic,
             &new_config.basic,
@@ -1828,6 +1836,7 @@ async fn apply_config_without_restart(
         crate::process::set_restart_ready_timeout(
             running_config.basic.restart_ready_timeout,
         );
+        crate::process::apply_traffic_basic_conf(&running_config.basic);
         config_manager.set_current_config(running_config);
         // Said once the entries are running: the service looks for them
         // there.
@@ -1866,6 +1875,7 @@ async fn apply_config_without_restart(
     crate::process::set_restart_ready_timeout(
         running_config.basic.restart_ready_timeout,
     );
+    crate::process::apply_traffic_basic_conf(&running_config.basic);
     config_manager.set_current_config(running_config);
     pingap_acme::hand_over(&handed_to_acme);
 
@@ -6651,5 +6661,66 @@ locations = ["api"]
             manager.get_current_config().servers["web"].prometheus_metrics
         );
         assert_eq!(true, super::LAST_SEEN.load().is_none());
+    }
+
+    #[tokio::test]
+    async fn test_traffic_basic_config_hot_reloads_in_place() {
+        let _traffic_lock =
+            crate::process::TRAFFIC_RUNTIME_TEST_LOCK.lock().await;
+        let _test_guard = lock_apply_config_test_state().await;
+
+        let parse = |toml_str: &str| {
+            pingap_config::PingapTomlConfig::from_toml(toml_str)
+                .unwrap()
+                .to_running_config(pingap_config::MissingReference::Refuse)
+                .unwrap()
+        };
+
+        let base = parse(
+            r#"
+[upstreams.api]
+addrs = ["127.0.0.1:9000"]
+
+[locations.api]
+upstream = "api"
+path = "/"
+
+[servers.web]
+addr = "127.0.0.1:18391"
+locations = ["api"]
+"#,
+        );
+        let mut wanted = base.clone();
+        wanted.basic.traffic_enabled = Some(false);
+        wanted.basic.traffic_file = Some("off".to_string());
+
+        let left = super::preview_left_for_restart(&base, &wanted);
+        assert_eq!(Vec::<String>::new(), left);
+
+        let manager = std::sync::Arc::new(
+            pingap_config::new_memory_config_manager("", None),
+        );
+        manager.set_current_config(base.clone());
+        super::LAST_SEEN.store(None);
+
+        let should_restart = super::apply_config_without_restart(
+            manager.clone(),
+            &wanted,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(false, should_restart);
+        assert_eq!(
+            Some(false),
+            manager.get_current_config().basic.traffic_enabled
+        );
+        assert_eq!(
+            Some("off".to_string()),
+            manager.get_current_config().basic.traffic_file
+        );
+
+        // Restore global enabled state for subsequent tests.
+        pingap_performance::set_traffic_enabled(true);
     }
 }

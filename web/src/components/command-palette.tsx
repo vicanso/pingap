@@ -5,6 +5,7 @@ import { useShallow } from "zustand/react/shallow";
 import {
   Activity,
   AppWindow,
+  BarChart3,
   Container,
   Database,
   FileCode2,
@@ -43,6 +44,7 @@ import {
   LOCATIONS,
   PLUGINS,
   SERVERS,
+  STATS,
   STORAGES,
   STREAMS,
   UPSTREAMS,
@@ -97,6 +99,20 @@ export function CommandPalette({
       to: HOME,
       icon: LayoutDashboard,
       keywords: ["dashboard", "overview", "home"],
+    },
+    {
+      label: navI18n("stats"),
+      to: STATS,
+      icon: BarChart3,
+      keywords: [
+        "stats",
+        "traffic",
+        "analytics",
+        "hosts",
+        "locations",
+        "bandwidth",
+        "tokens",
+      ],
     },
     {
       label: navI18n("server"),

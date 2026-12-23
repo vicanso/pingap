@@ -781,7 +781,7 @@ assert st == 200 and init["result"]["protocolVersion"] == "2025-03-26", init
 st, notif = post_mcp(ro_tok, {"jsonrpc": "2.0", "method": "notifications/initialized"})
 assert st == 202 and notif is None, (st, notif)
 
-# 2. tools/list RO=12, RW=20 (no restart)
+# 2. tools/list RO=12, RW=21 (no restart)
 _, ro_tools = post_mcp(ro_tok, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
 ro_names = [t["name"] for t in ro_tools["result"]["tools"]]
 assert len(ro_names) == 12, ro_names
@@ -791,9 +791,13 @@ assert "get_cache_status" in ro_names and "lookup_cache" in ro_names, ro_names
 
 _, rw_tools = post_mcp(rw_tok, {"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
 rw_names = [t["name"] for t in rw_tools["result"]["tools"]]
-assert len(rw_names) == 20, rw_names
-assert "create_snapshot" in rw_names and "purge_cache" in rw_names, rw_names
+assert len(rw_names) == 21, rw_names
+assert "create_snapshot" in rw_names and "purge_cache" in rw_names and "clear_traffic" in rw_names, rw_names
 assert not any("restart" in n for n in rw_names), rw_names
+
+traffic_res = call_tool(ro_tok, "get_traffic", {"window": "24h"})
+traffic_data = json.loads(traffic_res["result"]["content"][0]["text"])
+assert traffic_data["window"] == "24h", traffic_data
 
 up_status_res = call_tool(ro_tok, "get_upstreams_status", {})
 up_status_data = json.loads(up_status_res["result"]["content"][0]["text"])
@@ -824,9 +828,14 @@ for ro_tool, ro_args in [
     ("upsert_config", {"category": "upstream", "name": "u_mcp", "config": {"addrs": [f"127.0.0.1:{up_port}"]}}),
     ("create_snapshot", {"remark": "ro-blocked"}),
     ("purge_cache", {"url": "https://mcp.example/a"}),
+    ("clear_traffic", {}),
 ]:
     ro_write = call_tool(ro_tok, ro_tool, ro_args)
     assert ro_write["error"]["code"] == -32003, (ro_tool, ro_write)
+
+clr_traffic_res = call_tool(rw_tok, "clear_traffic", {})
+clr_traffic_data = json.loads(clr_traffic_res["result"]["content"][0]["text"])
+assert clr_traffic_data["cleared"] is True, clr_traffic_data
 
 # 5. RW create_snapshot + dry_run + live upsert_config
 manual_snap = call_tool(rw_tok, "create_snapshot", {"remark": "mcp-e2e-snap"})

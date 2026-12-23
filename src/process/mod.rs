@@ -4,6 +4,7 @@ mod cluster_quota;
 mod common;
 mod docker_labels;
 mod exit_mark;
+mod traffic_persist;
 
 pub use auto_restart::*;
 pub use cache_purge::*;
@@ -20,4 +21,11 @@ pub use exit_mark::{
 #[cfg(test)]
 pub(crate) use exit_mark::{
     SHUTDOWN_STATE_TEST_LOCK, set_shutting_down_for_test,
+};
+#[cfg(test)]
+pub(crate) use traffic_persist::TRAFFIC_RUNTIME_TEST_LOCK;
+pub use traffic_persist::{
+    TrafficFlushService, apply_stored_traffic_config, apply_traffic_basic_conf,
+    clear_traffic_all, flush_traffic_if_dirty, init_traffic_runtime,
+    new_traffic_persist_task, traffic_persistence_meta,
 };

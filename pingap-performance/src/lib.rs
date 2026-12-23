@@ -28,8 +28,15 @@ pub use stream_metrics::{
     stream_connection_open, stream_metrics_snapshot,
 };
 pub use traffic::{
-    StreamTrafficSummary, TRAFFIC_INTERVAL, TrafficSnapshot, UpstreamTraffic,
-    record_traffic, traffic_snapshot,
+    EntityTraffic, PersistedEntityBucket, PersistedEntityState,
+    PersistedGlobalBucket, StreamTrafficSummary, TRAFFIC_INTERVAL,
+    TrafficPersistedState, TrafficSnapshot, TrafficWindow, UpstreamTraffic,
+    clear_traffic, export_traffic_persisted_state,
+    import_traffic_persisted_state, is_traffic_enabled,
+    is_traffic_persist_dirty, mark_traffic_persist_dirty, record_traffic,
+    record_traffic_request, set_traffic_enabled,
+    take_traffic_persisted_state_if_dirty, traffic_memory_bytes,
+    traffic_snapshot, traffic_snapshot_for,
 };
 #[cfg(feature = "tracing")]
 #[derive(Debug, Snafu)]

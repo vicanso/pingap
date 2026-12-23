@@ -823,6 +823,11 @@ fn run_admin_node(args: Args) -> Result<(), Box<dyn Error>> {
     );
     // What this node stores is run elsewhere.
     validate::set_control_panel();
+    process::init_traffic_runtime(
+        &args.conf.clone().unwrap_or_default(),
+        &pingap_config::BasicConf::default(),
+        true,
+    );
 
     // The admin plugin takes the config manager when it is built, so the
     // manager comes first. The other way round the plugin was never created
@@ -834,8 +839,10 @@ fn run_admin_node(args: Args) -> Result<(), Box<dyn Error>> {
     if !error.is_empty() {
         return Err(format!("init plugins fail: {error}").into());
     }
-    tokio::runtime::Runtime::new()?
-        .block_on(migrate_config_layout(&config_manager));
+    tokio::runtime::Runtime::new()?.block_on(async {
+        migrate_config_layout(&config_manager).await;
+        process::apply_stored_traffic_config(&config_manager).await;
+    });
     // `upgrade` stays false: this node does not take over listeners.
     // The configuration goes in at construction. `Server::new` would
     // snapshot pingora's own upgrade socket into `Bootstrap`, and a later
@@ -1447,6 +1454,11 @@ fn run_with_parsed_args(args: Args) -> Result<(), Box<dyn Error>> {
     // its pid. Where it is is worked out here, before the daemon changes
     // its directory.
     process::install_panic_hook();
+    process::init_traffic_runtime(
+        &args.conf.clone().unwrap_or_default(),
+        &config.basic,
+        args.cp,
+    );
     let exit_mark = process::ExitMark::new(
         &args.conf.clone().unwrap_or_default(),
         &config.basic.get_pid_file(),
@@ -1598,6 +1610,10 @@ fn run_with_parsed_args(args: Args) -> Result<(), Box<dyn Error>> {
 
     if let Some(task) = new_storage_clear_service() {
         simple_background_service.add_task("storage_clear", task);
+    }
+    if !args.cp {
+        simple_background_service
+            .add_task("traffic_persist", process::new_traffic_persist_task());
     }
 
     let acme_enabled = std::env::var("PINGAP_DISABLE_ACME")
@@ -1787,6 +1803,12 @@ fn run_with_parsed_args(args: Args) -> Result<(), Box<dyn Error>> {
         "webhook_flush",
         webhook::WebhookFlushService,
     ));
+    if !args.cp {
+        my_server.add_service(background_service(
+            "traffic_flush",
+            process::TrafficFlushService,
+        ));
+    }
 
     let docker_labels_enabled =
         config.basic.docker_labels_enabled.unwrap_or_default() && !args.cp;
@@ -1830,6 +1852,7 @@ fn run_with_parsed_args(args: Args) -> Result<(), Box<dyn Error>> {
     // The end of a fast stop (SIGINT), which says nothing as it begins:
     // the mark goes now. A graceful one took it away as it began.
     process::remove_on_clean_exit();
+    process::flush_traffic_if_dirty();
     #[cfg(feature = "tracing")]
     pingap_otel::shutdown_all_providers();
     webhook::flush_pending_before_exit();

@@ -1417,6 +1417,7 @@ impl AdminServe {
         }
         if basic {
             crate::validate::apply_stored_trusted_proxies(&self.manager).await;
+            crate::process::apply_stored_traffic_config(&self.manager).await;
         }
         Ok(HttpResponse::no_content())
     }
@@ -1692,6 +1693,8 @@ impl AdminServe {
                         &self.manager,
                     )
                     .await;
+                    crate::process::apply_stored_traffic_config(&self.manager)
+                        .await;
                 }
                 preview
             },
@@ -1806,6 +1809,7 @@ impl AdminServe {
             .await;
         }
         crate::validate::apply_stored_trusted_proxies(&self.manager).await;
+        crate::process::apply_stored_traffic_config(&self.manager).await;
 
         Ok(HttpResponse::no_content())
     }
@@ -3176,10 +3180,19 @@ pub(super) async fn handle_request_admin(
         HttpResponse::try_from_json(&basic_info)
             .unwrap_or(HttpResponse::unknown_error("Json serde fail"))
     } else if path == "/traffic" {
-        // The requests of the last fifteen minutes, for the charts of the
-        // home page: kept in memory, in any build.
-        HttpResponse::try_from_json(&pingap_performance::traffic_snapshot())
+        let raw_window =
+            query_param(session.req_header().uri.query(), "window");
+        let Some(window) =
+            pingap_performance::TrafficWindow::parse(raw_window.as_deref())
+        else {
+            return Ok(Some(HttpResponse::bad_request(
+                "invalid window, expected 15m, 1h, 24h or 7d",
+            )));
+        };
+        HttpResponse::try_from_json(&admin_traffic_snapshot(window))
             .unwrap_or(HttpResponse::unknown_error("Json serde fail"))
+    } else if path == "/traffic/clear" && method == Method::POST {
+        clear_traffic_response()
     } else if path == "/restart" && method == Method::POST {
         if let Err(e) = restart_now().await {
             error!(target: LOG_TARGET, error = e.to_string(), "Restart fail");
@@ -3261,7 +3274,31 @@ struct UpstreamStatusEntry {
 
 #[derive(Serialize)]
 struct UpstreamsStatusResponse {
+    control_panel: bool,
     upstreams: Vec<UpstreamStatusEntry>,
+}
+
+pub(super) fn admin_traffic_snapshot(
+    window: pingap_performance::TrafficWindow,
+) -> pingap_performance::TrafficSnapshot {
+    let mut snap = pingap_performance::traffic_snapshot_for(window);
+    snap.control_panel = crate::validate::is_control_panel();
+    let (persistence_enabled, persisted_path) =
+        crate::process::traffic_persistence_meta();
+    snap.persistence_enabled = persistence_enabled;
+    snap.persisted_path = persisted_path;
+    snap
+}
+
+fn clear_traffic_response() -> HttpResponse {
+    match crate::process::clear_traffic_all() {
+        Ok(()) => HttpResponse::try_from_json(&json!({
+            "cleared": true,
+            "memory_bytes": pingap_performance::traffic_memory_bytes(),
+        }))
+        .unwrap_or(HttpResponse::unknown_error("Json serde fail")),
+        Err(err) => HttpResponse::unknown_error(err),
+    }
 }
 
 fn circuit_state_name(code: u8) -> &'static str {
@@ -3346,8 +3383,11 @@ pub(super) fn upstreams_status_json() -> serde_json::Value {
         .into_iter()
         .map(|(name, upstream)| build_upstream_status(name, &upstream))
         .collect();
-    serde_json::to_value(&UpstreamsStatusResponse { upstreams })
-        .unwrap_or_else(|_| json!({ "upstreams": [] }))
+    serde_json::to_value(&UpstreamsStatusResponse {
+        control_panel: crate::validate::is_control_panel(),
+        upstreams,
+    })
+    .unwrap_or_else(|_| json!({ "control_panel": false, "upstreams": [] }))
 }
 
 async fn lookup_cache_response(
@@ -3827,7 +3867,8 @@ fn is_write_request(method: &Method, route: &str) -> bool {
     !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
         && (route.starts_with("/configs")
             || route == "/restart"
-            || route == "/cache/purge")
+            || route == "/cache/purge"
+            || route == "/traffic/clear")
 }
 
 /// One line for one change through the admin: who, from where, what, and
@@ -4848,6 +4889,8 @@ mod tests {
             (Method::GET, "/restart", false),
             (Method::POST, "/cache/purge", true),
             (Method::GET, "/cache/purge", false),
+            (Method::POST, "/traffic/clear", true),
+            (Method::GET, "/traffic", false),
             (Method::GET, "/upstreams/status", false),
             (Method::POST, "/aes", false),
             (Method::GET, "/basic", false),
@@ -8656,5 +8699,142 @@ ignore_query = ["utm_source"]
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn test_admin_traffic_windows_clear_and_toggle() {
+        let _traffic_lock =
+            crate::process::TRAFFIC_RUNTIME_TEST_LOCK.lock().await;
+        use pingap_core::{Plugin, PluginStep, RequestPluginResult};
+        use serde_json::json;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let snap_path = dir.path().join("traffic.json");
+        let file = tempfile::NamedTempFile::with_suffix(".toml").unwrap();
+        std::fs::write(
+            file.path(),
+            format!(
+                r###"
+[basic]
+traffic_enabled = true
+traffic_file = "{}"
+[upstreams.u1]
+addrs = ["127.0.0.1:5000"]
+"###,
+                snap_path.display()
+            ),
+        )
+        .unwrap();
+        let (admin, _) = new_admin_on(
+            file.path(),
+            r###"
+authorizations = ["YWRtaW46cGFzc3dvcmQ="]
+readonly_authorizations = ["cm86cm9wYXNz"]
+"###,
+        );
+        let rw_auth = signed("admin", "password");
+        let ro_auth = signed("ro", "ropass");
+
+        async fn call(
+            admin: &AdminServe,
+            method: &str,
+            path: &str,
+            auth: &str,
+            body: &str,
+        ) -> (u16, String) {
+            let mut raw = format!(
+                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:3018\r\nAuthorization: {auth}\r\n"
+            );
+            if !body.is_empty() {
+                raw.push_str(&format!("Content-Length: {}\r\n", body.len()));
+            }
+            raw.push_str(&format!("\r\n{body}"));
+            let mock_io = Builder::new().read(raw.as_bytes()).build();
+            let mut session = Session::new_h1(Box::new(mock_io));
+            session.read_request().await.unwrap();
+            let resp = admin
+                .handle_request(
+                    PluginStep::Request,
+                    &mut session,
+                    &mut Ctx::default(),
+                )
+                .await
+                .unwrap();
+            match resp {
+                RequestPluginResult::Respond(r) => (
+                    r.status.as_u16(),
+                    String::from_utf8_lossy(&r.body).into_owned(),
+                ),
+                _ => panic!("unexpected result"),
+            }
+        }
+
+        // 1. Valid windows return 200; invalid window returns 400.
+        for window in ["15m", "1h", "24h", "7d"] {
+            let (code, body) = call(
+                &admin,
+                "GET",
+                &format!("/api/traffic?window={window}"),
+                &ro_auth,
+                "",
+            )
+            .await;
+            assert_eq!(200, code, "{window}: {body}");
+            let doc: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(window, doc["window"]);
+            assert_eq!(true, doc["hosts"].is_object());
+            assert_eq!(true, doc["locations"].is_object());
+        }
+        let (bad_code, _) =
+            call(&admin, "GET", "/api/traffic?window=99d", &ro_auth, "").await;
+        assert_eq!(400, bad_code);
+
+        // 2. RO cannot clear; RW clears.
+        let (ro_clr, _) =
+            call(&admin, "POST", "/api/traffic/clear", &ro_auth, "").await;
+        assert_eq!(403, ro_clr);
+        let (rw_clr, rw_clr_body) =
+            call(&admin, "POST", "/api/traffic/clear", &rw_auth, "").await;
+        assert_eq!(200, rw_clr, "{rw_clr_body}");
+        let clr_doc: serde_json::Value =
+            serde_json::from_str(&rw_clr_body).unwrap();
+        assert_eq!(true, clr_doc["cleared"]);
+
+        // 3. Updating basic.traffic_enabled = false applies immediately (0ms).
+        let (save_off_code, save_off_body) = call(
+            &admin,
+            "POST",
+            "/api/configs/pingap/basic",
+            &rw_auth,
+            &json!({
+                "traffic_enabled": false,
+                "traffic_file": snap_path.display().to_string(),
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(204, save_off_code, "{save_off_body}");
+        let (_, disabled_body) =
+            call(&admin, "GET", "/api/traffic?window=15m", &ro_auth, "").await;
+        let disabled_doc: serde_json::Value =
+            serde_json::from_str(&disabled_body).unwrap();
+        assert_eq!(false, disabled_doc["enabled"]);
+        assert_eq!(0, disabled_doc["memory_bytes"]);
+
+        // Re-enable for clean global state.
+        let (save_on_code, _) = call(
+            &admin,
+            "POST",
+            "/api/configs/pingap/basic",
+            &rw_auth,
+            &json!({
+                "traffic_enabled": true,
+                "traffic_file": "off",
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(204, save_on_code);
+        pingap_performance::set_traffic_enabled(true);
     }
 }

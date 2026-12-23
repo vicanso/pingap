@@ -1,6 +1,8 @@
 import request from "@/helpers/request";
 import { create } from "zustand";
 
+export type TrafficWindow = "15m" | "1h" | "24h" | "7d";
+
 export interface StreamTrafficSummary {
   active_connections: number;
   connections_total: number;
@@ -8,9 +10,22 @@ export interface StreamTrafficSummary {
   rx_bytes: number;
 }
 
+export interface EntityTraffic {
+  requests: number[];
+  status_4xx: number[];
+  status_5xx: number[];
+  rx_bytes: number[];
+  tx_bytes: number[];
+  latency_count: number[];
+  latency_avg: number[];
+  latency_max: number[];
+}
+
 export interface UpstreamTraffic {
   requests: number[];
   errors: number[];
+  rx_bytes?: number[];
+  tx_bytes?: number[];
   /** The requests that got a response header: what the wait is of. */
   latency_count: number[];
   latency_avg: number[];
@@ -23,6 +38,12 @@ export interface UpstreamTraffic {
 
 /** What `/api/traffic` answers: one value per bucket, the oldest first. */
 export interface TrafficSnapshot {
+  enabled?: boolean;
+  window?: TrafficWindow | string;
+  control_panel?: boolean;
+  persistence_enabled?: boolean;
+  persisted_path?: string | null;
+  memory_bytes?: number;
   interval: number;
   time: number[];
   requests: number[];
@@ -30,6 +51,8 @@ export interface TrafficSnapshot {
   status_3xx: number[];
   status_4xx: number[];
   status_5xx: number[];
+  rx_bytes?: number[];
+  tx_bytes?: number[];
   /** The requests the latency is of: not the upgraded connections. */
   latency_count: number[];
   latency_avg: number[];
@@ -39,6 +62,8 @@ export interface TrafficSnapshot {
   llm_prompt_tokens?: number[];
   /** Completion/output LLM tokens across all upstreams per bucket. */
   llm_completion_tokens?: number[];
+  hosts?: Record<string, EntityTraffic>;
+  locations?: Record<string, EntityTraffic>;
   upstreams: Record<string, UpstreamTraffic>;
   streams?: Record<string, StreamTrafficSummary>;
   cache_memory_evictions?: number;
@@ -60,6 +85,26 @@ export function formatBytes(bytes: number): string {
     idx += 1;
   }
   return `${value.toFixed(1)} ${units[idx]}`;
+}
+
+export async function fetchTrafficWindow(
+  window: TrafficWindow,
+): Promise<TrafficSnapshot> {
+  const { data } = await request.get<TrafficSnapshot>(
+    `/traffic?window=${encodeURIComponent(window)}`,
+  );
+  return data;
+}
+
+export async function clearTrafficStats(): Promise<{
+  cleared: boolean;
+  memory_bytes: number;
+}> {
+  const { data } = await request.post<{
+    cleared: boolean;
+    memory_bytes: number;
+  }>("/traffic/clear");
+  return data;
 }
 
 interface TrafficState {

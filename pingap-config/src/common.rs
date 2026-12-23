@@ -2957,6 +2957,10 @@ pub struct BasicConf {
     pub docker_labels_server: Option<String>,
     /// Target HTTPS server name for Docker-label routes with `pingap.tls=acme`
     pub docker_labels_tls_server: Option<String>,
+    /// Enable in-memory multi-window traffic & analytics collection (default: true)
+    pub traffic_enabled: Option<bool>,
+    /// Path to persist multi-window traffic snapshots across restarts (default: auto; set `"off"` to disable disk persistence)
+    pub traffic_file: Option<String>,
 }
 
 impl Validate for BasicConf {
@@ -3068,6 +3072,13 @@ impl Validate for BasicConf {
             && !crate::reference::is_reference(webhook)
         {
             pingap_core::parse_ntfy_url(webhook).map_err(invalid)?;
+        }
+        if let Some(value) = &self.traffic_file
+            && value.contains('\0')
+        {
+            return Err(Error::Invalid {
+                message: "traffic_file contains null byte".to_string(),
+            });
         }
 
         Ok(())
@@ -6508,6 +6519,10 @@ restart_ready_timeout = "2m"
             "Invalid error log compress time point hour should be 0 to 23",
             invalid("log_compress_time_point_hour = 24")
         );
+        assert_eq!(
+            "Invalid error traffic_file contains null byte",
+            invalid("traffic_file = \"bad\\u0000path\"")
+        );
 
         for conf in [
             "auto_restart_check_interval = \"1s\"",
@@ -6516,6 +6531,8 @@ restart_ready_timeout = "2m"
             "log_compress_algorithm = \"zstd\"",
             "log_compress_time_point_hour = 23",
             "log_compress_time_point_hour = 0",
+            "traffic_enabled = true\ntraffic_file = \"off\"",
+            "traffic_enabled = false\ntraffic_file = \"/var/lib/pingap/traffic.json\"",
         ] {
             let result = toml::from_str::<BasicConf>(conf).unwrap().validate();
             assert_eq!(true, result.is_ok(), "{conf}: {result:?}");

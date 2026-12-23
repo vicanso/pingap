@@ -4420,7 +4420,11 @@ impl ProxyHttp for Server {
             {
                 observer.on_cache_phase(session.cache.phase());
             }
-            pingap_performance::record_traffic(ctx, e);
+            let host = pingap_core::get_host(session.req_header());
+            let sent_bytes = session.body_bytes_sent() as u64;
+            pingap_performance::record_traffic_request(
+                ctx, host, sent_bytes, e,
+            );
             record_5xx_recent_event(&self.name, session, e, ctx);
         }
 

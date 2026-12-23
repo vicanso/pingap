@@ -274,6 +274,47 @@ function buildWorstCaseDataset(): BreakUiDataset {
   const latencyP95 = latencyAvg.map((v, i) => Math.round(v * 6.5 + i * 2));
   const latencyMax = latencyP95.map((v) => Math.round(v * 2.1));
 
+  const rxBytes = requests.map((r) => r * 380);
+  const txBytes = requests.map((r) => r * 2_840);
+
+  const trafficHosts: NonNullable<TrafficSnapshot["hosts"]> = {
+    "api.enterprise-prod.example.com": {
+      requests: requests.map((r) => Math.round(r * 0.55)),
+      status_4xx: status4xx.map((r) => Math.round(r * 0.45)),
+      status_5xx: status5xx.map((r) => Math.round(r * 0.5)),
+      rx_bytes: rxBytes.map((b) => Math.round(b * 0.55)),
+      tx_bytes: txBytes.map((b) => Math.round(b * 0.55)),
+      latency_count: requests.map((r) => Math.round(r * 0.55)),
+      latency_avg: latencyAvg,
+      latency_max: latencyMax,
+    },
+    "(unmatched)": {
+      requests: requests.map((r) => Math.round(r * 0.02)),
+      status_4xx: requests.map((r) => Math.round(r * 0.02)),
+      status_5xx: requests.map(() => 0),
+      rx_bytes: rxBytes.map((b) => Math.round(b * 0.01)),
+      tx_bytes: txBytes.map((b) => Math.round(b * 0.005)),
+      latency_count: requests.map((r) => Math.round(r * 0.02)),
+      latency_avg: latencyAvg.map((v) => Math.round(v * 0.2)),
+      latency_max: latencyAvg.map((v) => Math.round(v * 0.5)),
+    },
+  };
+
+  const trafficLocations: NonNullable<TrafficSnapshot["locations"]> = {};
+  locationNames.slice(0, 8).forEach((name, idx) => {
+    const scale = Math.max(0.05, 0.4 - idx * 0.04);
+    trafficLocations[name] = {
+      requests: requests.map((r) => Math.round(r * scale)),
+      status_4xx: status4xx.map((r) => Math.round(r * scale)),
+      status_5xx: status5xx.map((r) => Math.round(r * scale)),
+      rx_bytes: rxBytes.map((b) => Math.round(b * scale)),
+      tx_bytes: txBytes.map((b) => Math.round(b * scale)),
+      latency_count: requests.map((r) => Math.round(r * scale)),
+      latency_avg: latencyAvg.map((v) => Math.round(v * (1 + idx * 0.1))),
+      latency_max: latencyMax,
+    };
+  });
+
   const trafficUpstreams: TrafficSnapshot["upstreams"] = {};
   upstreamNames.slice(0, 12).forEach((name, idx) => {
     const scale = Math.max(0.05, 1 - idx * 0.075);
@@ -282,6 +323,8 @@ function buildWorstCaseDataset(): BreakUiDataset {
       errors: requests.map((r, bi) =>
         idx < 2 && bi > buckets - 10 ? Math.round(r * 0.012) : 0,
       ),
+      rx_bytes: rxBytes.map((b) => Math.round(b * scale * 0.2)),
+      tx_bytes: txBytes.map((b) => Math.round(b * scale * 0.2)),
       latency_count: requests.map((r) => Math.round(r * scale * 0.2)),
       latency_avg: latencyAvg.map((v) => Math.round(v * (1 + idx * 0.15))),
       latency_max: latencyMax.map((v) => Math.round(v * (1 + idx * 0.2))),
@@ -375,6 +418,11 @@ function buildWorstCaseDataset(): BreakUiDataset {
     },
     certificateInfos,
     traffic: {
+      enabled: true,
+      window: "15m",
+      memory_bytes: 1_048_576,
+      persistence_enabled: true,
+      persisted_path: "/etc/pingap/.pingap.toml.traffic.json",
       interval: 10,
       time: times,
       requests,
@@ -382,10 +430,14 @@ function buildWorstCaseDataset(): BreakUiDataset {
       status_3xx: status3xx,
       status_4xx: status4xx,
       status_5xx: status5xx,
+      rx_bytes: rxBytes,
+      tx_bytes: txBytes,
       latency_count: requests,
       latency_avg: latencyAvg,
       latency_p95: latencyP95,
       latency_max: latencyMax,
+      hosts: trafficHosts,
+      locations: trafficLocations,
       upstreams: trafficUpstreams,
       streams: trafficStreams,
       cache_memory_evictions: 1_420_891,
@@ -506,6 +558,9 @@ function buildOneDataset(): BreakUiDataset {
       },
     },
     traffic: {
+      enabled: true,
+      window: "15m",
+      memory_bytes: 184_320,
       interval: 10,
       time: [nowSec - 10],
       requests: [1],
@@ -513,10 +568,14 @@ function buildOneDataset(): BreakUiDataset {
       status_3xx: [0],
       status_4xx: [0],
       status_5xx: [0],
+      rx_bytes: [64],
+      tx_bytes: [256],
       latency_count: [1],
       latency_avg: [1],
       latency_p95: [1],
       latency_max: [1],
+      hosts: {},
+      locations: {},
       upstreams: {},
       streams: {},
     },

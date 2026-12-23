@@ -4,6 +4,7 @@ import { Link } from "react-router-dom";
 import {
   Activity,
   AppWindow,
+  BarChart3,
   Network,
   Server,
   Webhook,
@@ -18,6 +19,7 @@ import {
 } from "lucide-react";
 import {
   HOME,
+  STATS,
   BASIC,
   CACHE,
   SERVERS,
@@ -773,6 +775,36 @@ export function MainSidebar({
                       group: "path",
                     }}
                     isActive={pathname === HOME}
+                    currentName={currentName}
+                  />
+                )}
+              </SidebarMenuItem>
+              <SidebarMenuItem>
+                {expanded ? (
+                  <SidebarMenuButton
+                    className="h-9 gap-2.5 px-3"
+                    isActive={pathname === STATS}
+                    asChild
+                  >
+                    <Link
+                      to={STATS}
+                      onClick={closeMobileNav}
+                      aria-current={pathname === STATS ? "page" : undefined}
+                    >
+                      <BarChart3 />
+                      <span>{navI18n("stats")}</span>
+                    </Link>
+                  </SidebarMenuButton>
+                ) : (
+                  <CollapsedNavFlyout
+                    item={{
+                      title: navI18n("stats"),
+                      icon: BarChart3,
+                      path: STATS,
+                      variant: pathname === STATS ? "default" : "ghost",
+                      group: "path",
+                    }}
+                    isActive={pathname === STATS}
                     currentName={currentName}
                   />
                 )}

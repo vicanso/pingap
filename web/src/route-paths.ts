@@ -1,4 +1,5 @@
 export const HOME = "/";
+export const STATS = "/stats";
 export const BASIC = "/basic";
 export const SERVERS = "/servers";
 export const STREAMS = "/streams";

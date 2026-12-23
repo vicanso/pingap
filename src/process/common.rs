@@ -765,6 +765,7 @@ pub async fn restart_now() -> io::Result<()> {
         &stored_restart_pid_file(&cmd.pid_file).await,
         cmd.current_dir.as_deref(),
     );
+    super::flush_traffic_if_dirty();
     info!(target: LOG_TARGET, "pingap will restart");
     send_notification(NotificationData {
         category: "restart".to_string(),

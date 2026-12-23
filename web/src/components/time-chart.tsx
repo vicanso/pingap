@@ -46,10 +46,32 @@ function niceMax(rawMax: number): number {
   return Number((nice * magnitude).toPrecision(10));
 }
 
-function formatTickTime(epochSec: number): string {
+function spansMultipleDays(times: number[]): boolean {
+  if (times.length < 2) {
+    return false;
+  }
+  const first = times[0];
+  const last = times[times.length - 1];
+  if (last - first >= 86_400) {
+    return true;
+  }
+  const d1 = new Date(first * 1000);
+  const d2 = new Date(last * 1000);
+  return (
+    d1.getFullYear() !== d2.getFullYear() ||
+    d1.getMonth() !== d2.getMonth() ||
+    d1.getDate() !== d2.getDate()
+  );
+}
+
+function formatTickTime(epochSec: number, multiDay: boolean): string {
   const date = new Date(epochSec * 1000);
   const pad = (n: number) => n.toString().padStart(2, "0");
-  return `${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  const hm = `${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  if (!multiDay) {
+    return hm;
+  }
+  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${hm}`;
 }
 
 /**
@@ -94,14 +116,19 @@ export function TimeChart({
     );
   };
 
+  const multiDay = spansMultipleDays(times);
   const time =
     hovered !== null
       ? times[hovered]
-        ? new Date(times[hovered] * 1000).toLocaleTimeString()
+        ? multiDay
+          ? formatTickTime(times[hovered], true)
+          : new Date(times[hovered] * 1000).toLocaleTimeString()
         : ""
       : (defaultTimeLabel ??
         (times[lastIndex]
-          ? new Date(times[lastIndex] * 1000).toLocaleTimeString()
+          ? multiDay
+            ? formatTickTime(times[lastIndex], true)
+            : new Date(times[lastIndex] * 1000).toLocaleTimeString()
           : ""));
 
   const midLineY = y(scaleMax / 2);
@@ -198,11 +225,16 @@ export function TimeChart({
         </div>
         {count >= 2 && (
           <div className="figure mt-1 flex items-center justify-between text-[11px] leading-4 text-muted-foreground">
-            <span>{formatTickTime(times[0])}</span>
+            <span>{formatTickTime(times[0], multiDay)}</span>
             {count >= 3 && (
-              <span>{formatTickTime(times[Math.floor((count - 1) / 2)])}</span>
+              <span>
+                {formatTickTime(
+                  times[Math.floor((count - 1) / 2)],
+                  multiDay,
+                )}
+              </span>
             )}
-            <span>{formatTickTime(times[lastIndex])}</span>
+            <span>{formatTickTime(times[lastIndex], multiDay)}</span>
           </div>
         )}
       </div>

@@ -31,7 +31,6 @@ tracing = [
     "dep:prometheus",
     "dep:reqwest",
     "dep:url",
-    "dep:parking_lot",
     "dep:http",
     "dep:snafu",
     "dep:tokio",
@@ -49,7 +48,7 @@ cfg-if = { workspace = true }
 http = { workspace = true, optional = true }
 memory-stats = { workspace = true }
 num_cpus = { workspace = true }
-parking_lot = { workspace = true, optional = true }
+parking_lot = { workspace = true }
 pingap-cache = { workspace = true }
 pingap-certificate = { workspace = true, default-features = false, optional = true }
 pingap-core = { workspace = true }

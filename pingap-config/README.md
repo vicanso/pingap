@@ -610,7 +610,7 @@ containers. A change to a location takes effect in routing as well: the hosts
 and paths a server routes by are rebuilt whenever its locations change. Most
 runtime fields of `[basic]` (`name`, `labels`, `log_level`, `trusted_proxies`,
 `error_template`, `shutdown_drain_delay`, `restart_ready_timeout`,
-`auto_restart_check_interval`, `log_compress_*`, `docker_labels_*`, webhook),
+`auto_restart_check_interval`, `log_compress_*`, `docker_labels_*`, `traffic_*`, webhook),
 `[servers.*]`, and `[streams.*]` — including `access_log` targets, `modules`,
 `prometheus_metrics` (both pull paths and push URLs), `keepalive_request_limit`,
 and `ja4` on existing TLS listeners — also hot-reload in place. What a reload

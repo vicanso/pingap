@@ -3,7 +3,7 @@ import { Link } from "react-router-dom";
 import { useShallow } from "zustand/react/shallow";
 import { useI18n } from "@/i18n";
 import { cn } from "@/lib/utils";
-import { goToLogin, STREAMS, UPSTREAMS } from "@/routers";
+import { goToLogin, STATS, STREAMS, UPSTREAMS } from "@/routers";
 import { Sparkline, TimeChart } from "@/components/time-chart";
 import { formatBytes, useTrafficState } from "@/states/traffic";
 
@@ -74,7 +74,7 @@ export function TrafficPanel() {
     };
   }, [fetchTraffic]);
 
-  if (!traffic) {
+  if (!traffic || traffic.enabled === false) {
     return null;
   }
 
@@ -126,9 +126,17 @@ export function TrafficPanel() {
           </span>
         )}
       </div>
-      <span className="text-[12px] text-muted-foreground">
-        {homeI18n("trafficWindow")}
-      </span>
+      <div className="flex flex-wrap items-center gap-3">
+        <span className="text-[12px] text-muted-foreground">
+          {homeI18n("trafficWindow")}
+        </span>
+        <Link
+          to={STATS}
+          className="text-[12px] font-medium text-primary hover:underline"
+        >
+          {homeI18n("viewStats")} →
+        </Link>
+      </div>
     </div>
   );
 

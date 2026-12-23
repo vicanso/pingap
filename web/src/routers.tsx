@@ -7,6 +7,7 @@ import { LoadingPage } from "@/components/loading";
 // Eager: shell + error boundary. Everything else is route-split so the first
 // paint stays light and unused config pages are not downloaded up front.
 const Home = lazy(() => import("@/pages/Home"));
+const Stats = lazy(() => import("@/pages/Stats"));
 const Basic = lazy(() => import("@/pages/Basic"));
 const Servers = lazy(() => import("@/pages/Servers"));
 const Streams = lazy(() => import("@/pages/Streams"));
@@ -32,6 +33,7 @@ import {
   LOGIN,
   PLUGINS,
   SERVERS,
+  STATS,
   STORAGES,
   STREAMS,
   UPSTREAMS,
@@ -48,6 +50,7 @@ export {
   LOGIN,
   PLUGINS,
   SERVERS,
+  STATS,
   STORAGES,
   STREAMS,
   UPSTREAMS,
@@ -80,6 +83,7 @@ const entityBases = [
 // Everything inside the app shell. Login is deliberately not here.
 const pages = [
   { path: HOME, element: suspense(<Home />) },
+  { path: STATS, element: suspense(<Stats />) },
   { path: BASIC, element: suspense(<Basic />) },
   { path: SERVERS, element: suspense(<Servers />) },
   { path: STREAMS, element: suspense(<Streams />) },
