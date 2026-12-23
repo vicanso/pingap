@@ -35,6 +35,19 @@ pub fn install_default_crypto_provider() {
     }
 }
 
+/// Returns the process-wide rustls crypto provider, installing `aws-lc-rs`
+/// first if no provider has been set yet.
+#[cfg(feature = "tls-rustls")]
+pub fn default_crypto_provider() -> std::sync::Arc<pingora::tls::CryptoProvider>
+{
+    install_default_crypto_provider();
+    pingora::tls::CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| {
+            std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+        })
+}
+
 fn non_empty(value: Option<&str>) -> bool {
     value.is_some_and(|s| !s.is_empty())
 }

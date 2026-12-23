@@ -2485,7 +2485,11 @@ aqcrKJfS+xaKWxXPiNlpBMG5
                         .with_protocol_versions(&[&rustls::version::TLS12])
                         .unwrap()
                     },
-                    None => rustls::ClientConfig::builder(),
+                    None => rustls::ClientConfig::builder_with_provider(
+                        Arc::clone(provider),
+                    )
+                    .with_safe_default_protocol_versions()
+                    .unwrap(),
                 }
                 .dangerous()
                 .with_custom_certificate_verifier(verifier)
@@ -3269,8 +3273,12 @@ aqcrKJfS+xaKWxXPiNlpBMG5
                 {
                     roots.add(cert.unwrap()).unwrap();
                 }
-                let builder =
-                    ClientConfig::builder().with_root_certificates(roots);
+                let builder = ClientConfig::builder_with_provider(
+                    crate::default_crypto_provider(),
+                )
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots);
                 let client_config = match client_auth {
                     Some((cert_pem, key_pem)) => {
                         let certs: Vec<CertificateDer<'static>> =
@@ -3929,8 +3937,12 @@ aqcrKJfS+xaKWxXPiNlpBMG5
                     ) {
                         roots.add(cert.unwrap()).unwrap();
                     }
-                    let builder =
-                        ClientConfig::builder().with_root_certificates(roots);
+                    let builder = ClientConfig::builder_with_provider(
+                        crate::default_crypto_provider(),
+                    )
+                    .with_safe_default_protocol_versions()
+                    .unwrap()
+                    .with_root_certificates(roots);
                     let client_config = match client_auth {
                         Some((cert_pem, key_pem)) => {
                             let certs: Vec<CertificateDer<'static>> =
@@ -4247,10 +4259,14 @@ aqcrKJfS+xaKWxXPiNlpBMG5
             PrivateKeyDer::from_pem_slice(fixture.revoked_key_pem.as_bytes())
                 .unwrap();
         let client_config = Arc::new(
-            ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_client_auth_cert(client_certs, client_key)
-                .unwrap(),
+            ClientConfig::builder_with_provider(
+                crate::default_crypto_provider(),
+            )
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_client_auth_cert(client_certs, client_key)
+            .unwrap(),
         );
         let connector = TlsConnector::from(client_config);
 

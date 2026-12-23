@@ -3331,9 +3331,13 @@ mod tests {
         roots
             .add(pingora::tls::CertificateDer::from(cert.der().to_vec()))
             .unwrap();
-        let client_cfg = pingora::tls::ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        let client_cfg = pingora::tls::ClientConfig::builder_with_provider(
+            pingap_certificate::default_crypto_provider(),
+        )
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
         let connector = pingora::tls::TlsConnector::from(Arc::new(client_cfg));
         let server_name =
             pingora::tls::ServerName::try_from("stream.rustls.test").unwrap();
@@ -4027,8 +4031,12 @@ mod tests {
                 };
                 let mut roots = RootCertStore::empty();
                 roots.add(CertificateDer::from(ca_der.to_vec())).unwrap();
-                let builder =
-                    ClientConfig::builder().with_root_certificates(roots);
+                let builder = ClientConfig::builder_with_provider(
+                    pingap_certificate::default_crypto_provider(),
+                )
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots);
                 let cfg = match rustls_auth {
                     Some((cert_der, key_der)) => builder
                         .with_client_auth_cert(

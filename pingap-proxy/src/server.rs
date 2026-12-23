@@ -12112,9 +12112,13 @@ global_certificates = true
             let mut roots = RootCertStore::empty();
             roots.add(CertificateDer::from(ca_der)).unwrap();
             let client_cfg = Arc::new(
-                ClientConfig::builder()
-                    .with_root_certificates(roots)
-                    .with_no_client_auth(),
+                ClientConfig::builder_with_provider(
+                    pingap_certificate::default_crypto_provider(),
+                )
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
             );
             let connector = TlsConnector::from(client_cfg);
             let mut tls = connector

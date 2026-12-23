@@ -166,7 +166,7 @@ mod imp {
     };
     use arc_swap::ArcSwapOption;
     use pingora::tls::sign::CertifiedKey;
-    use pingora::tls::{CertificateDer, CryptoProvider, PrivateKeyDer};
+    use pingora::tls::{CertificateDer, PrivateKeyDer};
     use rustls_pki_types::pem::PemObject;
     use std::sync::Arc;
 
@@ -177,21 +177,6 @@ mod imp {
         /// The same with an OCSP answer to staple, and the unix seconds
         /// that answer holds until.
         stapled: ArcSwapOption<(Arc<CertifiedKey>, i64)>,
-    }
-
-    /// The process-wide rustls crypto provider, installed on first use.
-    ///
-    /// pingap's ACME client and JWT plugin already link aws-lc-rs, so that is
-    /// what gets installed; pingora's later attempt to install ring is then a
-    /// no-op and the whole process shares one provider.
-    fn crypto_provider() -> Arc<CryptoProvider> {
-        if let Some(provider) = CryptoProvider::get_default() {
-            return provider.clone();
-        }
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        CryptoProvider::get_default().cloned().unwrap_or_else(|| {
-            Arc::new(rustls::crypto::aws_lc_rs::default_provider())
-        })
     }
 
     impl LoadedCertificate {
@@ -216,12 +201,15 @@ mod imp {
                     message: e.to_string(),
                 }
             })?;
-            let certified_key =
-                CertifiedKey::from_der(certs, key, &crypto_provider())
-                    .map_err(|e| Error::Invalid {
-                        category: ERROR_PRIVATE_KEY.to_string(),
-                        message: e.to_string(),
-                    })?;
+            let certified_key = CertifiedKey::from_der(
+                certs,
+                key,
+                &crate::default_crypto_provider(),
+            )
+            .map_err(|e| Error::Invalid {
+                category: ERROR_PRIVATE_KEY.to_string(),
+                message: e.to_string(),
+            })?;
             Ok(Self {
                 certified_key: Arc::new(certified_key),
                 stapled: ArcSwapOption::empty(),

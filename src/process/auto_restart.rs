@@ -4766,10 +4766,14 @@ global_certificates = true
                     PrivateKeyDer::try_from(client.client_key_der.clone())
                         .unwrap();
                 let cfg = Arc::new(
-                    ClientConfig::builder()
-                        .with_root_certificates(roots)
-                        .with_client_auth_cert(client_certs, client_key)
-                        .unwrap(),
+                    ClientConfig::builder_with_provider(
+                        pingap_certificate::default_crypto_provider(),
+                    )
+                    .with_safe_default_protocol_versions()
+                    .unwrap()
+                    .with_root_certificates(roots)
+                    .with_client_auth_cert(client_certs, client_key)
+                    .unwrap(),
                 );
                 let connector = TlsConnector::from(cfg);
                 let server_name =

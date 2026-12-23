@@ -457,11 +457,11 @@ fn build_rustls_auth(
             .add(CertificateDer::from(der.clone()))
             .map_err(|e| client_ca_error(owner, e))?;
     }
-    // The verifier takes the process crypto provider; install aws-lc-rs if
-    // not already set so builder.build() never panics.
-    crate::install_default_crypto_provider();
     let roots = Arc::new(roots);
-    let mut builder = WebPkiClientVerifier::builder(Arc::clone(&roots));
+    let mut builder = WebPkiClientVerifier::builder_with_provider(
+        Arc::clone(&roots),
+        crate::default_crypto_provider(),
+    );
     if let Some(crl_str) = crl {
         let crls = collect_client_crls(owner, crl_str)?;
         builder = builder.with_crls(crls).only_check_end_entity_revocation();

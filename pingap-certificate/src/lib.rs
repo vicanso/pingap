@@ -284,6 +284,8 @@ pub use loaded_certificate::LoadedCertificate;
 pub use ocsp::{Stapling, new_ocsp_stapling_service};
 pub use rcgen;
 pub use self_signed::new_self_signed_certificate_validity_service;
+#[cfg(feature = "tls-rustls")]
+pub use tls_backend::default_crypto_provider;
 pub use tls_backend::{
     install_default_crypto_provider, validate_certificates_tls_for_backend,
     validate_servers_tls_for_backend, validate_streams_tls_for_backend,
