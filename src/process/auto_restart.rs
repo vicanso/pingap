@@ -533,8 +533,21 @@ fn copy_hot_reload_basic(
     target.upgrade_sock.clone_from(&source.upgrade_sock);
     target.traffic_enabled = source.traffic_enabled;
     target.traffic_file.clone_from(&source.traffic_file);
+    copy_hot_reload_auto_backup_basic(target, source);
     copy_hot_reload_docker_labels_basic(target, source);
     copy_hot_reload_log_compress_basic(target, source);
+}
+
+fn copy_hot_reload_auto_backup_basic(
+    target: &mut pingap_config::BasicConf,
+    source: &pingap_config::BasicConf,
+) {
+    target.auto_backup_interval = source.auto_backup_interval;
+    target.auto_backup_dir.clone_from(&source.auto_backup_dir);
+    target.auto_backup_max_count = source.auto_backup_max_count;
+    target
+        .auto_backup_passphrase
+        .clone_from(&source.auto_backup_passphrase);
 }
 
 fn copy_hot_reload_log_compress_basic(
@@ -1390,6 +1403,10 @@ async fn apply_config_without_restart(
             .basic
             .traffic_file
             .clone_from(&new_config.basic.traffic_file);
+        copy_hot_reload_auto_backup_basic(
+            &mut hot_reload_config.basic,
+            &new_config.basic,
+        );
         copy_hot_reload_docker_labels_basic(
             &mut hot_reload_config.basic,
             &new_config.basic,
@@ -6756,5 +6773,69 @@ locations = ["api"]
 
         // Restore global enabled state for subsequent tests.
         pingap_performance::set_traffic_enabled(true);
+    }
+
+    #[tokio::test]
+    async fn test_apply_config_hot_reloads_auto_backup_fields() {
+        let parse = |raw: &str| {
+            pingap_config::PingapTomlConfig::from_toml(raw)
+                .unwrap()
+                .to_running_config(pingap_config::MissingReference::Refuse)
+                .unwrap()
+        };
+
+        let base = parse(
+            r#"
+[upstreams.api]
+addrs = ["127.0.0.1:9000"]
+
+[locations.api]
+upstream = "api"
+path = "/"
+
+[servers.web]
+addr = "127.0.0.1:18392"
+locations = ["api"]
+"#,
+        );
+        let mut wanted = base.clone();
+        wanted.basic.auto_backup_interval =
+            Some(std::time::Duration::from_secs(3600));
+        wanted.basic.auto_backup_dir = Some("/tmp/pingap-backups".to_string());
+        wanted.basic.auto_backup_max_count = Some(14);
+        wanted.basic.auto_backup_passphrase = Some("backup-secret".to_string());
+
+        let left = super::preview_left_for_restart(&base, &wanted);
+        assert_eq!(Vec::<String>::new(), left);
+
+        let manager = std::sync::Arc::new(
+            pingap_config::new_memory_config_manager("", None),
+        );
+        manager.set_current_config(base.clone());
+        super::LAST_SEEN.store(None);
+
+        let should_restart = super::apply_config_without_restart(
+            manager.clone(),
+            &wanted,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(false, should_restart);
+
+        let updated = manager.get_current_config();
+        assert_eq!(
+            Some(std::time::Duration::from_secs(3600)),
+            updated.basic.auto_backup_interval
+        );
+        assert_eq!(
+            Some("/tmp/pingap-backups"),
+            updated.basic.auto_backup_dir.as_deref()
+        );
+        assert_eq!(Some(14), updated.basic.auto_backup_max_count);
+        assert_eq!(
+            Some("backup-secret"),
+            updated.basic.auto_backup_passphrase.as_deref()
+        );
     }
 }

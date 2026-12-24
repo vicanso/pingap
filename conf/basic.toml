@@ -103,6 +103,7 @@
 # "diff_config" (configuration changes), "restart" (application restarts), "restart_fail" (application restart fails),
 # "reload_config" (configuration reloads), "reload_config_fail" (configuration reload fails), "tls_validity" (TLS certificate validity changes),
 # "service_discover_fail" (service discovery failures), "parse_certificate_fail" (a certificate that cannot be parsed),
+# "auto_backup_fail" (scheduled automatic backup failures),
 # "upstream_status" (an upstream as a whole becomes unhealthy or healthy). `["*"]` is all of them, the ones a later
 # version adds included. Default `none`
 # webhook_notifications = ["backend_status"]
@@ -216,3 +217,19 @@
 # Leave unset for automatic snapshot path beside config or pid directory,
 # or set `"off"` to disable disk persistence. Default `none`
 # traffic_file = ""
+
+# Interval for scheduled automatic local backups (e.g. "24h", minimum "1m";
+# unset or "0s" disables scheduled backups). Default `none`
+# auto_backup_interval = "24h"
+
+# Directory where scheduled automatic local backups are written.
+# Default `~/.pingap/backups`
+# auto_backup_dir = "~/.pingap/backups"
+
+# Maximum number of scheduled automatic backup files retained in `auto_backup_dir`.
+# Older `pingap-backup-*.json` files beyond this count are pruned. Default `7`
+# auto_backup_max_count = 7
+
+# Optional passphrase (supports `$ENV:` / `$FILE:` references) used to encrypt
+# scheduled automatic backups (`pingap-backup-encrypted-v1`). Default `none`
+# auto_backup_passphrase = ""

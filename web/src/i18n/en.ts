@@ -173,6 +173,60 @@ export default {
     restoring: "Restoring backup…",
     restoreSuccess: "Backup restored and configuration reloaded",
     restoreFail: "Restore Backup Fail",
+    autoBackupTitle: "Scheduled Automatic Backups",
+    autoBackupDesc:
+      "Automatically export full configuration backups to a local directory on the server and prune older files beyond the retention limit.",
+    autoBackupEnabled: "Enabled",
+    autoBackupDisabled: "Disabled",
+    autoBackupEncrypted: "Encrypted",
+    autoBackupPlain: "Unencrypted JSON",
+    autoBackupStatusInterval: "Schedule Interval",
+    autoBackupStatusDir: "Backup Directory",
+    autoBackupStatusRetention: "Retention Limit",
+    autoBackupStatusRetentionValue: "Up to {{count}} files",
+    autoBackupStatusLastRun: "Last Backup",
+    autoBackupStatusNever: "Never",
+    autoBackupStatusLastFile: "Latest File",
+    autoBackupLastError: "Last Scheduled Backup Error",
+    autoBackupScheduleSection: "Quick Schedule Settings",
+    autoBackupScheduleLabel: "Interval",
+    autoBackupScheduleOff: "Off (Disabled)",
+    autoBackupSchedule12h: "Every 12 hours (12h)",
+    autoBackupSchedule24h: "Every 24 hours (24h)",
+    autoBackupSchedule7d: "Every 7 days (7d)",
+    autoBackupScheduleCustom: "Custom ({{interval}})",
+    autoBackupDirLabel: "Directory Path",
+    autoBackupDirPlaceholder: "Default: ~/.pingap/backups",
+    autoBackupMaxCountLabel: "Max Retained Files",
+    autoBackupMaxCountPlaceholder: "7 (default)",
+    autoBackupMaxCountInvalid:
+      "Max retained files must be an integer greater than or equal to 1",
+    autoBackupPassphraseLabel: "Encryption Passphrase (Optional)",
+    autoBackupPassphrasePlaceholderNew:
+      "Leave blank for plain JSON, or enter a passphrase",
+    autoBackupPassphrasePlaceholderKeep:
+      "Configured (leave blank to keep existing)",
+    autoBackupPassphraseClear: "Clear Passphrase",
+    autoBackupPassphraseUndoClear: "Keep Existing",
+    autoBackupPassphraseWillClear:
+      "Existing passphrase will be removed when saved (future backups will be unencrypted).",
+    autoBackupSaveButton: "Save Schedule",
+    autoBackupSaving: "Saving…",
+    autoBackupSaveSuccess: "Automatic backup schedule saved",
+    autoBackupSaveFail: "Save Automatic Backup Schedule Fail",
+    autoBackupRunNowButton: "Backup Now to Server",
+    autoBackupRunning: "Backing up…",
+    autoBackupRunSuccess: "Backup written to server: {{file}}",
+    autoBackupRunFail: "Automatic Backup Run Fail",
+    autoBackupRefresh: "Refresh",
+    autoBackupLoading: "Loading automatic backup status…",
+    autoBackupLoadFail: "Load Automatic Backup Status Fail",
+    autoBackupFilesTitle: "Retained Server Backup Files ({{count}})",
+    autoBackupFilesEmpty:
+      "No automatic backup files found in the configured directory yet.",
+    autoBackupFileName: "File Name",
+    autoBackupFileSize: "Size",
+    autoBackupFileModified: "Modified",
   },
   diffDialog: {
     title: "Review Configuration Diff",
@@ -847,6 +901,27 @@ export default {
     trafficFilePlaceholder: "Auto (optional custom path, or 'off' to disable)",
     trafficFileTips:
       "Optional path for persisting multi-window traffic analytics across restarts. Leave empty for automatic path next to config/pid, or set 'off' to keep metrics in memory only.",
+    autoBackupInterval: "Auto Backup Interval",
+    autoBackupIntervalPlaceholder: "e.g. 24h, 12h, 7d (0s or empty to disable)",
+    autoBackupIntervalTips:
+      "Interval for writing scheduled full config backups to local disk. Set to 0s or leave empty to disable; minimum active interval is 1m.",
+    autoBackupIntervalMin:
+      "Interval must be disabled (empty/0s) or at least 1m",
+    autoBackupIntervalPresetOff: "Off (0s)",
+    autoBackupDir: "Auto Backup Directory",
+    autoBackupDirPlaceholder: "Default: ~/.pingap/backups",
+    autoBackupDirTips:
+      "Directory on the server where scheduled automatic backup JSON files are stored and rotated.",
+    autoBackupMaxCount: "Auto Backup Retention",
+    autoBackupMaxCountPlaceholder: "7 (default)",
+    autoBackupMaxCountTips:
+      "Maximum number of automatic backup files retained in the backup directory; oldest backups are pruned first (minimum 1).",
+    autoBackupMaxCountMin: "Retention count must be at least 1",
+    autoBackupPassphrase: "Auto Backup Passphrase",
+    autoBackupPassphrasePlaceholder:
+      "Optional passphrase to encrypt scheduled backups",
+    autoBackupPassphraseTips:
+      "When set, scheduled backups are encrypted with AES-256-GCM before writing to disk. Leave empty for unencrypted JSON backups.",
   },
   server: {
     title: "Server",

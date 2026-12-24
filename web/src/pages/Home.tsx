@@ -158,6 +158,9 @@ export default function Home() {
   const [lastBackupAt, setLastBackupAt] = React.useState<number | null>(() =>
     readStoredLastBackupAt(),
   );
+  const [serverLastBackupAt, setServerLastBackupAt] = React.useState<
+    number | null
+  >(null);
 
   React.useEffect(() => {
     const syncBackup = () => setLastBackupAt(readStoredLastBackupAt());
@@ -168,6 +171,33 @@ export default function Home() {
       window.removeEventListener("storage", syncBackup);
     };
   }, []);
+
+  React.useEffect(() => {
+    if (
+      !initialized ||
+      ((basicInfo.admin_auth_enabled ?? true) && !getLoginToken())
+    ) {
+      return;
+    }
+    let active = true;
+    request
+      .get<{ last_backup_at?: number | null }>("/backup/auto")
+      .then(({ data }) => {
+        if (
+          active &&
+          typeof data?.last_backup_at === "number" &&
+          data.last_backup_at > 0
+        ) {
+          setServerLastBackupAt(data.last_backup_at * 1000);
+        }
+      })
+      .catch(() => {
+        // Auto-backup status is best-effort for onboarding completion.
+      });
+    return () => {
+      active = false;
+    };
+  }, [initialized, basicInfo.admin_auth_enabled]);
 
   React.useEffect(() => {
     let active = true;
@@ -735,10 +765,12 @@ export default function Home() {
     .filter(Boolean)
     .join("  ·  ");
 
+  const effectiveLastBackupAt =
+    Math.max(lastBackupAt ?? 0, serverLastBackupAt ?? 0) || null;
   const onboarding = evaluateOnboardingChecklist({
     config,
     basicInfo,
-    lastBackupAt,
+    lastBackupAt: effectiveLastBackupAt,
   });
 
   const stepMeta: Record<
@@ -989,10 +1021,6 @@ export default function Home() {
           <ul className="divide-y divide-border-subtle">
             {onboarding.steps.map((step) => {
               const meta = stepMeta[step.id];
-              const backupTarget =
-                step.id === "first_backup" && basicInfo.read_only
-                  ? `${CONFIG}?tab=snapshots`
-                  : step.ctaTo;
               return (
                 <li
                   key={step.id}
@@ -1073,7 +1101,7 @@ export default function Home() {
                           to={
                             step.ctaAction === "open_quick_site"
                               ? SITES
-                              : backupTarget || HOME
+                              : step.ctaTo || HOME
                           }
                         >
                           <span>{meta.cta}</span>

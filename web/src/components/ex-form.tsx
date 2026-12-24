@@ -319,6 +319,7 @@ export function ExForm({
       switch (item.category) {
         case ExFormItemCategory.NUMBER:
         case ExFormItemCategory.TEXTAREA:
+        case ExFormItemCategory.PASSWORD:
         case ExFormItemCategory.TEXT: {
           defaultValue = "";
           break;

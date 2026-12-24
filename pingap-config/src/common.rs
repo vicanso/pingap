@@ -3143,6 +3143,16 @@ pub struct BasicConf {
     pub traffic_enabled: Option<bool>,
     /// Path to persist multi-window traffic snapshots across restarts (default: auto; set `"off"` to disable disk persistence)
     pub traffic_file: Option<String>,
+    /// Interval for scheduled automatic backups (disabled when unset or `0s`; minimum `1m` when enabled)
+    #[serde(default)]
+    #[serde(with = "pingap_util::duration_serde")]
+    pub auto_backup_interval: Option<Duration>,
+    /// Directory where scheduled automatic backups are written (default: `~/.pingap/backups`)
+    pub auto_backup_dir: Option<String>,
+    /// Maximum number of scheduled automatic backups retained in `auto_backup_dir` (default: 7)
+    pub auto_backup_max_count: Option<usize>,
+    /// Optional passphrase to encrypt scheduled automatic backups (`pingap-backup-encrypted-v1`)
+    pub auto_backup_passphrase: Option<String>,
 }
 
 impl Validate for BasicConf {
@@ -3266,6 +3276,28 @@ impl Validate for BasicConf {
         {
             return Err(Error::Invalid {
                 message: "traffic_file contains null byte".to_string(),
+            });
+        }
+        if let Some(value) = self.auto_backup_interval
+            && !value.is_zero()
+            && value < Duration::from_secs(60)
+        {
+            return Err(Error::Invalid {
+                message: "auto_backup_interval should be at least 1m"
+                    .to_string(),
+            });
+        }
+        if self.auto_backup_max_count == Some(0) {
+            return Err(Error::Invalid {
+                message: "auto_backup_max_count should be at least 1"
+                    .to_string(),
+            });
+        }
+        if let Some(value) = &self.auto_backup_dir
+            && value.contains('\0')
+        {
+            return Err(Error::Invalid {
+                message: "auto_backup_dir contains null byte".to_string(),
             });
         }
 
@@ -6743,6 +6775,18 @@ restart_ready_timeout = "2m"
             "Invalid error traffic_file contains null byte",
             invalid("traffic_file = \"bad\\u0000path\"")
         );
+        assert_eq!(
+            "Invalid error auto_backup_interval should be at least 1m",
+            invalid("auto_backup_interval = \"30s\"")
+        );
+        assert_eq!(
+            "Invalid error auto_backup_max_count should be at least 1",
+            invalid("auto_backup_max_count = 0")
+        );
+        assert_eq!(
+            "Invalid error auto_backup_dir contains null byte",
+            invalid("auto_backup_dir = \"bad\\u0000dir\"")
+        );
 
         for conf in [
             "auto_restart_check_interval = \"1s\"",
@@ -6753,6 +6797,8 @@ restart_ready_timeout = "2m"
             "log_compress_time_point_hour = 0",
             "traffic_enabled = true\ntraffic_file = \"off\"",
             "traffic_enabled = false\ntraffic_file = \"/var/lib/pingap/traffic.json\"",
+            "auto_backup_interval = \"0s\"",
+            "auto_backup_interval = \"1m\"\nauto_backup_max_count = 1\nauto_backup_dir = \"/tmp/backups\"",
         ] {
             let result = toml::from_str::<BasicConf>(conf).unwrap().validate();
             assert_eq!(true, result.is_ok(), "{conf}: {result:?}");

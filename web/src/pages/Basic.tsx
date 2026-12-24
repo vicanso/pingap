@@ -17,6 +17,7 @@ import {
   newZodBytes,
   newZodDuration,
   newZodNumber,
+  parseDurationSeconds,
 } from "@/helpers/util";
 import useBasicState from "@/states/basic";
 import { useShallow } from "zustand/react/shallow";
@@ -63,6 +64,7 @@ export default function Basic() {
   // The categories of notifications there are.
   const webhookCategories = [
     "abnormal_exit",
+    "auto_backup_fail",
     "auto_ban",
     "backend_status",
     "lets_encrypt",
@@ -624,6 +626,57 @@ export default function Basic() {
   });
 
   items.push({
+    name: "auto_backup_interval",
+    label: basicI18n("autoBackupInterval"),
+    placeholder: basicI18n("autoBackupIntervalPlaceholder"),
+    tips: basicI18n("autoBackupIntervalTips"),
+    defaultValue: basic.auto_backup_interval,
+    span: 3,
+    section: sec.advanced,
+    category: ExFormItemCategory.TEXT,
+    presets: [
+      { label: basicI18n("autoBackupIntervalPresetOff"), value: "0s" },
+      { label: "12h", value: "12h" },
+      { label: "24h", value: "24h" },
+      { label: "7d", value: "7d" },
+    ],
+  });
+
+  items.push({
+    name: "auto_backup_max_count",
+    label: basicI18n("autoBackupMaxCount"),
+    placeholder: basicI18n("autoBackupMaxCountPlaceholder"),
+    tips: basicI18n("autoBackupMaxCountTips"),
+    defaultValue: basic.auto_backup_max_count,
+    span: 3,
+    section: sec.advanced,
+    category: ExFormItemCategory.NUMBER,
+  });
+
+  items.push({
+    name: "auto_backup_dir",
+    label: basicI18n("autoBackupDir"),
+    placeholder: basicI18n("autoBackupDirPlaceholder"),
+    tips: basicI18n("autoBackupDirTips"),
+    defaultValue: basic.auto_backup_dir,
+    span: 3,
+    section: sec.advanced,
+    category: ExFormItemCategory.TEXT,
+  });
+
+  items.push({
+    name: "auto_backup_passphrase",
+    label: basicI18n("autoBackupPassphrase"),
+    placeholder: basicI18n("autoBackupPassphrasePlaceholder"),
+    tips: basicI18n("autoBackupPassphraseTips"),
+    defaultValue: basic.auto_backup_passphrase,
+    span: 3,
+    notTrim: true,
+    section: sec.advanced,
+    category: ExFormItemCategory.PASSWORD,
+  });
+
+  items.push({
     name: "error_template",
     label: basicI18n("errorTemplate"),
     placeholder: basicI18n("errorTemplatePlaceholder"),
@@ -650,6 +703,35 @@ export default function Basic() {
     auto_restart_check_interval: newZodDuration().optional(),
     restart_ready_timeout: newZodDuration().optional(),
     webhook_batch_window: newZodDuration().optional(),
+    auto_backup_interval: newZodDuration()
+      .optional()
+      .or(z.null())
+      .refine(
+        (val) => {
+          if (!val || !val.trim()) {
+            return true;
+          }
+          if (/^\$(?:ENV|FILE):.+/.test(val.trim())) {
+            return true;
+          }
+          const secs = parseDurationSeconds(val);
+          return secs !== null && (secs === 0 || secs >= 60);
+        },
+        {
+          error: () => basicI18n("autoBackupIntervalMin"),
+        },
+      ),
+    auto_backup_dir: z.string().optional().or(z.null()),
+    auto_backup_max_count: newZodNumber()
+      .optional()
+      .refine(
+        (val) =>
+          !val || /^\$(?:ENV|FILE):.+/.test(val) || Number(val) >= 1,
+        {
+          error: () => basicI18n("autoBackupMaxCountMin"),
+        },
+      ),
+    auto_backup_passphrase: z.string().optional().or(z.null()),
   });
 
   return (
@@ -707,6 +789,27 @@ export default function Basic() {
           // is another configuration than none, and asks for a restart.
           if (data.labels?.length === 0) {
             data.labels = undefined;
+          }
+          if (!data.auto_backup_interval) {
+            delete data.auto_backup_interval;
+          }
+          if (!data.auto_backup_dir) {
+            delete data.auto_backup_dir;
+          }
+          if (
+            data.auto_backup_max_count == null ||
+            (data.auto_backup_max_count as unknown) === ""
+          ) {
+            delete data.auto_backup_max_count;
+          }
+          if (
+            value.auto_backup_passphrase === "******" &&
+            typeof basic.auto_backup_passphrase === "string" &&
+            basic.auto_backup_passphrase.length > 0
+          ) {
+            data.auto_backup_passphrase = basic.auto_backup_passphrase;
+          } else if (!data.auto_backup_passphrase) {
+            delete data.auto_backup_passphrase;
           }
           const chosen = data.webhook_notifications;
           if (

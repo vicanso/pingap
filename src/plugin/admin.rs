@@ -3387,6 +3387,12 @@ pub(super) async fn handle_request_admin(
     {
         super::admin_backup::handle_backup_request(session, &plugin.manager)
             .await?
+    } else if path == "/backup/auto" && method == Method::GET {
+        super::admin_backup::handle_auto_backup_status_request(&plugin.manager)
+            .await
+    } else if path == "/backup/auto/run" && method == Method::POST {
+        super::admin_backup::handle_auto_backup_run_request(&plugin.manager)
+            .await
     } else if path == "/restore" && method == Method::POST {
         super::admin_backup::handle_restore_request(session, plugin).await?
     } else if path == "/convert-config" && method == Method::POST {
@@ -4378,6 +4384,7 @@ fn is_write_request(method: &Method, route: &str) -> bool {
             || route == "/bans"
             || route.starts_with("/bans/")
             || route == "/backup"
+            || route == "/backup/auto/run"
             || route == "/restore")
 }
 
@@ -4471,7 +4478,7 @@ pub(super) static ROUTE_SIM_TEST_LOCK: LazyLock<tokio::sync::Mutex<()>> =
     LazyLock::new(|| tokio::sync::Mutex::new(()));
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::{
         AdminAsset, AdminServe, EmbeddedStaticFile, api_route,
         certificate_infos, handle_request_admin, local_ca_cert_response,
@@ -9354,7 +9361,7 @@ readonly_authorizations = ["cm86cm9wYXNz"]
         pingap_performance::set_traffic_enabled(true);
     }
 
-    async fn call_with_headers(
+    pub(in crate::plugin) async fn call_with_headers(
         admin: &AdminServe,
         method: &str,
         path: &str,

@@ -1715,6 +1715,10 @@ fn run_with_parsed_args(args: Args) -> Result<(), Box<dyn Error>> {
     if !args.cp {
         simple_background_service
             .add_task("traffic_persist", process::new_traffic_persist_task());
+        simple_background_service.add_task(
+            "auto_backup",
+            plugin::new_auto_backup_task(config_manager.clone()),
+        );
     }
 
     let acme_enabled = std::env::var("PINGAP_DISABLE_ACME")

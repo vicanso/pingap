@@ -35,6 +35,79 @@ export function newZodDuration() {
   });
 }
 
+const DURATION_UNIT_SECONDS: Record<string, number> = {
+  nanos: 1e-9,
+  nsec: 1e-9,
+  ns: 1e-9,
+  usec: 1e-6,
+  us: 1e-6,
+  "µs": 1e-6,
+  millis: 1e-3,
+  msec: 1e-3,
+  ms: 1e-3,
+  seconds: 1,
+  second: 1,
+  secs: 1,
+  sec: 1,
+  s: 1,
+  minutes: 60,
+  minute: 60,
+  mins: 60,
+  min: 60,
+  m: 60,
+  hours: 3600,
+  hour: 3600,
+  hrs: 3600,
+  hr: 3600,
+  h: 3600,
+  days: 86400,
+  day: 86400,
+  d: 86400,
+  weeks: 604800,
+  week: 604800,
+  wks: 604800,
+  wk: 604800,
+  w: 604800,
+  months: 2629746,
+  month: 2629746,
+  M: 2629746,
+  years: 31556952,
+  year: 31556952,
+  yrs: 31556952,
+  yr: 31556952,
+  y: 31556952,
+};
+
+/** Parses a human duration string into seconds, or null if invalid. */
+export function parseDurationSeconds(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === "0") {
+    return 0;
+  }
+  const partRe =
+    /(\d+(?:\.\d+)?)\s*(nanos|nsec|ns|usec|us|µs|millis|msec|ms|seconds|second|secs|sec|s|minutes|minute|mins|min|m|hours|hour|hrs|hr|h|days|day|d|weeks|week|wks|wk|w|months|month|M|years|year|yrs|yr|y)/g;
+  let total = 0;
+  let matchedLen = 0;
+  for (const match of trimmed.matchAll(partRe)) {
+    const val = Number(match[1]);
+    const unit = DURATION_UNIT_SECONDS[match[2]];
+    if (!Number.isFinite(val) || unit === undefined) {
+      return null;
+    }
+    total += val * unit;
+    matchedLen += match[0].length;
+  }
+  const compact = trimmed.replace(/\s+/g, "");
+  const matchedCompactLen = trimmed
+    .match(partRe)
+    ?.join("")
+    .replace(/\s+/g, "").length;
+  if (matchedLen === 0 || matchedCompactLen !== compact.length) {
+    return null;
+  }
+  return total;
+}
+
 export function omitEmptyArrayString(data: Record<string, unknown>) {
   Object.keys(data).forEach((key) => {
     const value = data[key];

@@ -341,7 +341,7 @@ export interface Stream {
   remark?: string;
 }
 
-interface Basic {
+export interface Basic {
   error_template?: string;
   name?: string;
   labels?: string[];
@@ -390,6 +390,10 @@ interface Basic {
   docker_labels_tls_server?: string;
   traffic_enabled?: boolean;
   traffic_file?: string;
+  auto_backup_interval?: string;
+  auto_backup_dir?: string;
+  auto_backup_max_count?: number;
+  auto_backup_passphrase?: string;
 }
 
 interface Config {

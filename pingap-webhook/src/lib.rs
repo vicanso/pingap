@@ -2267,6 +2267,7 @@ mod tests {
         );
         for expected in [
             "abnormal_exit",
+            "auto_backup_fail",
             "auto_ban",
             "backend_status",
             "diff_config",

@@ -1,6 +1,9 @@
 import useConfigState, {
+  type Basic,
+  type ConfigConflictDetail,
   type ConfigDiffResult,
   type ConfigSnapshotItem,
+  isConfigConflictError,
 } from "@/states/config";
 import { formatError } from "@/helpers/util";
 import { useAsync } from "react-async-hook";
@@ -18,12 +21,19 @@ import {
   ChevronDown,
   ChevronUp,
   ClipboardCopy,
+  Clock,
   Download,
   FileUp,
+  Folder,
   GitCompare,
+  HardDriveDownload,
+  KeyRound,
   LoaderCircle,
+  Lock,
+  LockOpen,
   RefreshCw,
   RotateCcw,
+  Save,
   ShieldCheck,
   Sparkles,
   Upload,
@@ -48,12 +58,695 @@ import { goToHome } from "@/routers";
 import React from "react";
 import { useSearchParams } from "react-router-dom";
 import useBasicState from "@/states/basic";
+import { ConfigConflictDialog } from "@/components/config-conflict-dialog";
 import { ConfigDiffDialog } from "@/components/config-diff-dialog";
 import { Loading } from "@/components/loading";
 
 type ImportSourceFormat = "toml" | "hcl" | "kdl" | "nginx" | "caddy";
 type ConfigTabValue =
   "original" | "full" | "hcl" | "kdl" | "snapshots" | "import" | "backup";
+
+interface AutoBackupFileInfo {
+  name: string;
+  size: number;
+  modified_at: number;
+}
+
+interface AutoBackupStatus {
+  enabled: boolean;
+  interval: string | null;
+  interval_secs: number | null;
+  dir: string;
+  max_count: number;
+  encrypted: boolean;
+  last_backup_at: number | null;
+  last_backup_file: string | null;
+  last_error: string | null;
+  files: AutoBackupFileInfo[];
+}
+
+const AUTO_BACKUP_PRESET_INTERVALS = ["12h", "24h", "7d"] as const;
+
+function formatBackupBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 1024) {
+    return `${Math.max(0, Math.round(bytes))} B`;
+  }
+  const units = ["KB", "MB", "GB", "TB"];
+  let value = bytes / 1024;
+  let idx = 0;
+  while (value >= 1024 && idx < units.length - 1) {
+    value /= 1024;
+    idx += 1;
+  }
+  return `${value.toFixed(value >= 10 ? 1 : 2)} ${units[idx]}`;
+}
+
+function normalizeAutoBackupIntervalSelect(interval?: string | null): string {
+  const trimmed = (interval || "").trim();
+  if (!trimmed || trimmed === "0" || trimmed === "0s") {
+    return "off";
+  }
+  return trimmed;
+}
+
+function isMaskedPassphrase(value?: string | null): boolean {
+  if (!value) {
+    return false;
+  }
+  return value === "******" || value.startsWith("crc32:");
+}
+
+function AutoBackupCard({
+  basic,
+  readOnly,
+  onConfigUpdated,
+}: {
+  basic: Basic;
+  readOnly: boolean;
+  onConfigUpdated: () => Promise<void> | void;
+}) {
+  const { t } = useTranslation();
+  const [updateConfig, reloadLatest, runForceWrite] = useConfigState(
+    useShallow((state) => [
+      state.update,
+      state.reloadLatest,
+      state.runForceWrite,
+    ]),
+  );
+
+  const [status, setStatus] = React.useState<AutoBackupStatus | null>(null);
+  const [loading, setLoading] = React.useState(true);
+  const [loadError, setLoadError] = React.useState<string | null>(null);
+  const [runningNow, setRunningNow] = React.useState(false);
+  const [saving, setSaving] = React.useState(false);
+
+  const [intervalValue, setIntervalValue] = React.useState(() =>
+    normalizeAutoBackupIntervalSelect(basic.auto_backup_interval),
+  );
+  const [dirValue, setDirValue] = React.useState(
+    () => basic.auto_backup_dir || "",
+  );
+  const [maxCountValue, setMaxCountValue] = React.useState(() =>
+    basic.auto_backup_max_count != null
+      ? String(basic.auto_backup_max_count)
+      : "",
+  );
+  const [passphraseMode, setPassphraseMode] = React.useState<
+    "keep" | "set" | "clear"
+  >("keep");
+  const [passphraseInput, setPassphraseInput] = React.useState("");
+
+  const [conflictOpen, setConflictOpen] = React.useState(false);
+  const [conflictBusy, setConflictBusy] = React.useState(false);
+  const [conflictState, setConflictState] = React.useState<{
+    detail: ConfigConflictDetail;
+    localPayload: Record<string, unknown>;
+  } | null>(null);
+
+  React.useEffect(() => {
+    let active = true;
+    request
+      .get<AutoBackupStatus>("/backup/auto")
+      .then(({ data }) => {
+        if (active) {
+          setStatus(data);
+          setLoadError(null);
+        }
+      })
+      .catch((err) => {
+        if (active) {
+          setLoadError(formatError(err));
+        }
+      })
+      .finally(() => {
+        if (active) {
+          setLoading(false);
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleRefresh = async () => {
+    if (loading) {
+      return;
+    }
+    setLoading(true);
+    try {
+      const { data } = await request.get<AutoBackupStatus>("/backup/auto");
+      setStatus(data);
+      setLoadError(null);
+    } catch (err) {
+      const msg = formatError(err);
+      setLoadError(msg);
+      toast.error(t("configPage.autoBackupLoadFail"), {
+        description: msg,
+      });
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleRunNow = async () => {
+    if (readOnly || runningNow) {
+      return;
+    }
+    setRunningNow(true);
+    try {
+      const { data } = await request.post<AutoBackupStatus>("/backup/auto/run");
+      setStatus(data);
+      setLoadError(null);
+      recordStoredLastBackupAt(
+        data.last_backup_at ? data.last_backup_at * 1000 : Date.now(),
+      );
+      toast.success(
+        t("configPage.autoBackupRunSuccess", {
+          file: data.last_backup_file || "backup.json",
+        }),
+      );
+    } catch (err) {
+      toast.error(t("configPage.autoBackupRunFail"), {
+        description: formatError(err),
+      });
+      request
+        .get<AutoBackupStatus>("/backup/auto")
+        .then(({ data }) => setStatus(data))
+        .catch(() => {});
+    } finally {
+      setRunningNow(false);
+    }
+  };
+
+  const buildNextBasicPayload = (): Record<string, unknown> | null => {
+    const nextBasic: Record<string, unknown> = { ...basic };
+    if (!intervalValue || intervalValue === "off") {
+      delete nextBasic.auto_backup_interval;
+    } else {
+      nextBasic.auto_backup_interval = intervalValue;
+    }
+
+    const trimmedDir = dirValue.trim();
+    if (!trimmedDir) {
+      delete nextBasic.auto_backup_dir;
+    } else {
+      nextBasic.auto_backup_dir = trimmedDir;
+    }
+
+    const trimmedMax = maxCountValue.trim();
+    if (!trimmedMax) {
+      delete nextBasic.auto_backup_max_count;
+    } else {
+      const parsed = Number(trimmedMax);
+      if (!Number.isInteger(parsed) || parsed < 1) {
+        toast.error(t("configPage.autoBackupMaxCountInvalid"));
+        return null;
+      }
+      nextBasic.auto_backup_max_count = parsed;
+    }
+
+    if (passphraseMode === "clear") {
+      delete nextBasic.auto_backup_passphrase;
+    } else if (
+      passphraseMode === "set" &&
+      passphraseInput.length > 0 &&
+      !isMaskedPassphrase(passphraseInput)
+    ) {
+      nextBasic.auto_backup_passphrase = passphraseInput;
+    } else if (basic.auto_backup_passphrase === "") {
+      delete nextBasic.auto_backup_passphrase;
+    }
+
+    return nextBasic;
+  };
+
+  const handleSaveSchedule = async () => {
+    if (readOnly || saving) {
+      return;
+    }
+    const payload = buildNextBasicPayload();
+    if (!payload) {
+      return;
+    }
+    setSaving(true);
+    try {
+      await updateConfig("pingap", "basic", payload);
+      await onConfigUpdated();
+      toast.success(t("configPage.autoBackupSaveSuccess"));
+    } catch (err) {
+      if (isConfigConflictError(err)) {
+        setConflictState({
+          detail: err.data,
+          localPayload: payload,
+        });
+        setConflictOpen(true);
+        return;
+      }
+      toast.error(t("configPage.autoBackupSaveFail"), {
+        description: formatError(err),
+      });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleReloadConflict = async () => {
+    if (conflictBusy) {
+      return;
+    }
+    setConflictBusy(true);
+    try {
+      await reloadLatest();
+      setConflictOpen(false);
+      setConflictState(null);
+      toast.success(t("conflictDialog.reloadedToast"));
+    } catch (err) {
+      toast.error(t("fetchFail"), {
+        description: formatError(err),
+      });
+    } finally {
+      setConflictBusy(false);
+    }
+  };
+
+  const handleForceConflict = async () => {
+    if (!conflictState || conflictBusy) {
+      return;
+    }
+    setConflictBusy(true);
+    try {
+      await runForceWrite(async () => {
+        await updateConfig("pingap", "basic", conflictState.localPayload);
+      });
+      await onConfigUpdated();
+      setConflictOpen(false);
+      setConflictState(null);
+      toast.success(t("configPage.autoBackupSaveSuccess"));
+    } catch (err) {
+      toast.error(t("configPage.autoBackupSaveFail"), {
+        description: formatError(err),
+      });
+    } finally {
+      setConflictBusy(false);
+    }
+  };
+
+  const hasConfiguredPassphrase =
+    Boolean(basic.auto_backup_passphrase) || Boolean(status?.encrypted);
+  const hasCustomInterval =
+    intervalValue !== "off" &&
+    !AUTO_BACKUP_PRESET_INTERVALS.includes(
+      intervalValue as (typeof AUTO_BACKUP_PRESET_INTERVALS)[number],
+    );
+  const retainedFiles = status?.files || [];
+
+  return (
+    <>
+      <Card className="border-border">
+        <CardHeader className="border-b px-4 py-3 sm:px-5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <CardTitle className="region-label flex items-center gap-2">
+              <Clock className="size-3.5 text-primary" />
+              <span>{t("configPage.autoBackupTitle")}</span>
+            </CardTitle>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {status && (
+                <>
+                  <Badge
+                    variant="outline"
+                    className={cn(
+                      "text-[11px] font-medium",
+                      status.enabled
+                        ? "border-ok/30 bg-ok/10 text-ok"
+                        : "border-border bg-muted/60 text-muted-foreground",
+                    )}
+                  >
+                    {status.enabled
+                      ? t("configPage.autoBackupEnabled")
+                      : t("configPage.autoBackupDisabled")}
+                  </Badge>
+                  <Badge variant="outline" className="gap-1 text-[11px]">
+                    {status.encrypted ? (
+                      <Lock className="size-3 text-ok" />
+                    ) : (
+                      <LockOpen className="size-3 text-muted-foreground" />
+                    )}
+                    {status.encrypted
+                      ? t("configPage.autoBackupEncrypted")
+                      : t("configPage.autoBackupPlain")}
+                  </Badge>
+                </>
+              )}
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={loading}
+                className="h-7 cursor-pointer gap-1 px-2 text-xs"
+                onClick={() => void handleRefresh()}
+              >
+                <RefreshCw
+                  className={cn("size-3", loading && "animate-spin")}
+                />
+                {t("configPage.autoBackupRefresh")}
+              </Button>
+              {!readOnly && (
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={runningNow}
+                  className="h-7 cursor-pointer gap-1.5 px-2.5 text-xs"
+                  onClick={() => void handleRunNow()}
+                >
+                  {runningNow ? (
+                    <LoaderCircle className="size-3.5 animate-spin" />
+                  ) : (
+                    <HardDriveDownload className="size-3.5" />
+                  )}
+                  {runningNow
+                    ? t("configPage.autoBackupRunning")
+                    : t("configPage.autoBackupRunNowButton")}
+                </Button>
+              )}
+            </div>
+          </div>
+        </CardHeader>
+        <CardContent className="space-y-4 p-4 sm:p-5">
+          <p className="text-xs leading-relaxed text-muted-foreground">
+            {t("configPage.autoBackupDesc")}
+          </p>
+
+          {loadError && (
+            <div className="flex items-start gap-2 rounded-md border border-down/30 bg-down/5 p-3 text-xs text-down">
+              <AlertTriangle className="mt-0.5 size-4 shrink-0" />
+              <div className="min-w-0 break-all">{loadError}</div>
+            </div>
+          )}
+
+          {status?.last_error && (
+            <div className="flex items-start gap-2 rounded-md border border-warn/40 bg-warn/10 p-3 text-xs text-foreground">
+              <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warn" />
+              <div className="min-w-0 space-y-0.5">
+                <div className="font-medium">
+                  {t("configPage.autoBackupLastError")}
+                </div>
+                <div className="machine break-all text-muted-foreground">
+                  {status.last_error}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {status && (
+            <div className="grid grid-cols-1 gap-3 rounded-lg border border-border bg-surface-subtle/50 p-3.5 text-xs sm:grid-cols-2 lg:grid-cols-4">
+              <div className="min-w-0 space-y-1">
+                <div className="text-muted-foreground">
+                  {t("configPage.autoBackupStatusInterval")}
+                </div>
+                <div className="machine font-medium text-foreground">
+                  {status.enabled && status.interval
+                    ? status.interval
+                    : t("configPage.autoBackupDisabled")}
+                </div>
+              </div>
+              <div className="min-w-0 space-y-1">
+                <div className="text-muted-foreground">
+                  {t("configPage.autoBackupStatusRetention")}
+                </div>
+                <div className="figure font-medium text-foreground">
+                  {t("configPage.autoBackupStatusRetentionValue", {
+                    count: status.max_count,
+                  })}
+                </div>
+              </div>
+              <div className="min-w-0 space-y-1">
+                <div className="text-muted-foreground">
+                  {t("configPage.autoBackupStatusLastRun")}
+                </div>
+                <div className="figure font-medium text-foreground">
+                  {status.last_backup_at
+                    ? new Date(status.last_backup_at * 1000).toLocaleString()
+                    : t("configPage.autoBackupStatusNever")}
+                </div>
+              </div>
+              <div className="min-w-0 space-y-1">
+                <div className="text-muted-foreground">
+                  {t("configPage.autoBackupStatusDir")}
+                </div>
+                <div
+                  title={status.dir}
+                  className="machine flex items-center gap-1 truncate font-medium text-foreground"
+                >
+                  <Folder className="size-3 shrink-0 text-muted-foreground" />
+                  <span className="truncate">{status.dir}</span>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {!readOnly && (
+            <div className="space-y-3 rounded-lg border border-border p-3.5">
+              <div className="text-xs font-medium text-foreground">
+                {t("configPage.autoBackupScheduleSection")}
+              </div>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <div className="space-y-1.5">
+                  <Label className="text-xs text-muted-foreground">
+                    {t("configPage.autoBackupScheduleLabel")}
+                  </Label>
+                  <Select
+                    value={intervalValue}
+                    onValueChange={setIntervalValue}
+                  >
+                    <SelectTrigger className="w-full cursor-pointer">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="off">
+                        {t("configPage.autoBackupScheduleOff")}
+                      </SelectItem>
+                      <SelectItem value="12h">
+                        {t("configPage.autoBackupSchedule12h")}
+                      </SelectItem>
+                      <SelectItem value="24h">
+                        {t("configPage.autoBackupSchedule24h")}
+                      </SelectItem>
+                      <SelectItem value="7d">
+                        {t("configPage.autoBackupSchedule7d")}
+                      </SelectItem>
+                      {hasCustomInterval && (
+                        <SelectItem value={intervalValue}>
+                          {t("configPage.autoBackupScheduleCustom", {
+                            interval: intervalValue,
+                          })}
+                        </SelectItem>
+                      )}
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                <div className="space-y-1.5">
+                  <Label
+                    htmlFor="auto-backup-dir"
+                    className="text-xs text-muted-foreground"
+                  >
+                    {t("configPage.autoBackupDirLabel")}
+                  </Label>
+                  <Input
+                    id="auto-backup-dir"
+                    type="text"
+                    className="machine text-base sm:text-sm"
+                    value={dirValue}
+                    onChange={(e) => setDirValue(e.target.value)}
+                    placeholder={t("configPage.autoBackupDirPlaceholder")}
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <Label
+                    htmlFor="auto-backup-max-count"
+                    className="text-xs text-muted-foreground"
+                  >
+                    {t("configPage.autoBackupMaxCountLabel")}
+                  </Label>
+                  <Input
+                    id="auto-backup-max-count"
+                    type="number"
+                    min={1}
+                    step={1}
+                    className="figure text-base sm:text-sm"
+                    value={maxCountValue}
+                    onChange={(e) => setMaxCountValue(e.target.value)}
+                    placeholder={t("configPage.autoBackupMaxCountPlaceholder")}
+                  />
+                </div>
+              </div>
+
+              <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
+                <div className="min-w-0 flex-1 space-y-1.5">
+                  <Label
+                    htmlFor="auto-backup-passphrase"
+                    className="flex items-center gap-1.5 text-xs text-muted-foreground"
+                  >
+                    <KeyRound className="size-3" />
+                    <span>{t("configPage.autoBackupPassphraseLabel")}</span>
+                  </Label>
+                  <Input
+                    id="auto-backup-passphrase"
+                    type="password"
+                    autoComplete="new-password"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
+                    disabled={passphraseMode === "clear"}
+                    className="machine text-base sm:text-sm"
+                    value={passphraseMode === "set" ? passphraseInput : ""}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      if (!val) {
+                        setPassphraseInput("");
+                        setPassphraseMode("keep");
+                      } else {
+                        setPassphraseInput(val);
+                        setPassphraseMode("set");
+                      }
+                    }}
+                    placeholder={
+                      hasConfiguredPassphrase
+                        ? t("configPage.autoBackupPassphrasePlaceholderKeep")
+                        : t("configPage.autoBackupPassphrasePlaceholderNew")
+                    }
+                  />
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {hasConfiguredPassphrase && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="cursor-pointer"
+                      onClick={() => {
+                        setPassphraseInput("");
+                        setPassphraseMode((prev) =>
+                          prev === "clear" ? "keep" : "clear",
+                        );
+                      }}
+                    >
+                      {passphraseMode === "clear"
+                        ? t("configPage.autoBackupPassphraseUndoClear")
+                        : t("configPage.autoBackupPassphraseClear")}
+                    </Button>
+                  )}
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    disabled={saving}
+                    className="cursor-pointer gap-1.5"
+                    onClick={() => void handleSaveSchedule()}
+                  >
+                    {saving ? (
+                      <LoaderCircle className="size-4 animate-spin" />
+                    ) : (
+                      <Save className="size-4" />
+                    )}
+                    {saving
+                      ? t("configPage.autoBackupSaving")
+                      : t("configPage.autoBackupSaveButton")}
+                  </Button>
+                </div>
+              </div>
+
+              {passphraseMode === "clear" && (
+                <p className="text-xs text-warn">
+                  {t("configPage.autoBackupPassphraseWillClear")}
+                </p>
+              )}
+            </div>
+          )}
+
+          <div className="space-y-2">
+            <div className="flex items-center justify-between text-xs">
+              <span className="font-medium text-foreground">
+                {t("configPage.autoBackupFilesTitle", {
+                  count: retainedFiles.length,
+                })}
+              </span>
+              {status?.last_backup_file && (
+                <span
+                  title={status.last_backup_file}
+                  className="machine hidden max-w-[260px] truncate text-muted-foreground sm:inline"
+                >
+                  {t("configPage.autoBackupStatusLastFile")}:{" "}
+                  {status.last_backup_file}
+                </span>
+              )}
+            </div>
+
+            {loading && !status ? (
+              <div className="flex items-center gap-2 py-4 text-xs text-muted-foreground">
+                <LoaderCircle className="size-3.5 animate-spin" />
+                <span>{t("configPage.autoBackupLoading")}</span>
+              </div>
+            ) : retainedFiles.length === 0 ? (
+              <div className="rounded-md border border-dashed border-border px-3 py-4 text-center text-xs text-muted-foreground">
+                {t("configPage.autoBackupFilesEmpty")}
+              </div>
+            ) : (
+              <div className="overflow-hidden rounded-md border border-border">
+                <div className="grid grid-cols-[minmax(0,1fr)_auto_auto] gap-3 border-b border-border bg-surface-subtle px-3 py-2 text-[11px] font-medium text-muted-foreground">
+                  <span>{t("configPage.autoBackupFileName")}</span>
+                  <span className="text-right">
+                    {t("configPage.autoBackupFileSize")}
+                  </span>
+                  <span className="text-right">
+                    {t("configPage.autoBackupFileModified")}
+                  </span>
+                </div>
+                <ul className="divide-y divide-border-subtle">
+                  {retainedFiles.map((file) => (
+                    <li
+                      key={file.name}
+                      className="grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-3 px-3 py-2 text-xs"
+                    >
+                      <span
+                        title={file.name}
+                        className="machine min-w-0 truncate font-medium text-foreground"
+                      >
+                        {file.name}
+                      </span>
+                      <span className="figure text-right text-muted-foreground">
+                        {formatBackupBytes(file.size)}
+                      </span>
+                      <span className="figure text-right text-muted-foreground">
+                        {new Date(file.modified_at * 1000).toLocaleString()}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </div>
+        </CardContent>
+      </Card>
+
+      <ConfigConflictDialog
+        open={conflictOpen}
+        onOpenChange={(open) => {
+          if (!conflictBusy) {
+            setConflictOpen(open);
+          }
+        }}
+        conflict={conflictState?.detail || null}
+        action="save"
+        pendingPayload={conflictState?.localPayload}
+        busy={conflictBusy}
+        onReload={handleReloadConflict}
+        onForce={handleForceConflict}
+      />
+    </>
+  );
+}
 
 interface BackupDryRunSummary {
   categories_changed: string[] | number;
@@ -232,7 +925,7 @@ export default function Config() {
   // only look.
   const readOnly = useBasicState((state) => state.data.read_only);
   const validTabs: ConfigTabValue[] = readOnly
-    ? ["original", "full", "hcl", "kdl", "snapshots"]
+    ? ["original", "full", "hcl", "kdl", "snapshots", "backup"]
     : ["original", "full", "hcl", "kdl", "snapshots", "import", "backup"];
   const tabParam = searchParams.get("tab") as ConfigTabValue | null;
   const activeTab: ConfigTabValue =
@@ -283,6 +976,7 @@ export default function Config() {
   );
   const [
     configData,
+    configVersion,
     fetchConfig,
     fetchFullConfig,
     importToml,
@@ -296,6 +990,7 @@ export default function Config() {
   ] = useConfigState(
     useShallow((state) => [
       state.data,
+      state.version,
       state.fetch,
       state.fetchFullConfig,
       state.importToml,
@@ -813,11 +1508,9 @@ export default function Config() {
               {t("import")}
             </TabsTrigger>
           )}
-          {!readOnly && (
-            <TabsTrigger value="backup" className="cursor-pointer px-3.5">
-              {t("configPage.backupTab")}
-            </TabsTrigger>
-          )}
+          <TabsTrigger value="backup" className="cursor-pointer px-3.5">
+            {t("configPage.backupTab")}
+          </TabsTrigger>
         </TabsList>
 
         {/* Fill remaining height under tabs; only the panel body scrolls */}
@@ -1215,14 +1908,24 @@ export default function Config() {
               </CardContent>
             </Card>
           </TabsContent>
-          {!readOnly && (
-            <TabsContent value="backup" className={panelClass}>
-              <div className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain pr-0.5">
-                <Card
-                  ref={backupCardRef}
-                  tabIndex={-1}
-                  className="border-border outline-none"
-                >
+          <TabsContent value="backup" className={panelClass}>
+            <div className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain pr-0.5">
+              <div
+                ref={backupCardRef}
+                tabIndex={-1}
+                className="outline-none"
+              >
+                <AutoBackupCard
+                  key={configVersion}
+                  basic={configData.basic}
+                  readOnly={readOnly}
+                  onConfigUpdated={() => fetchFullConfig()}
+                />
+              </div>
+
+              {!readOnly && (
+                <>
+                  <Card className="border-border">
                   <CardHeader className="border-b px-4 py-3 sm:px-5">
                     <CardTitle className="region-label flex items-center gap-2">
                       <Archive className="size-3.5 text-primary" />
@@ -1464,9 +2167,10 @@ export default function Config() {
                     )}
                   </CardContent>
                 </Card>
-              </div>
-            </TabsContent>
-          )}
+                </>
+              )}
+            </div>
+          </TabsContent>
         </div>
       </Tabs>
 

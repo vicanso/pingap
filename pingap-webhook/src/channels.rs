@@ -55,6 +55,7 @@ pub const SUPPORTED_WEBHOOK_TYPES: &[&str] = &[
 /// Every notification category emitted across Pingap.
 pub const KNOWN_NOTIFICATION_CATEGORIES: &[&str] = &[
     "abnormal_exit",
+    "auto_backup_fail",
     "auto_ban",
     "backend_status",
     "diff_config",

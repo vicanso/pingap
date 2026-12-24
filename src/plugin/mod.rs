@@ -46,6 +46,7 @@ mod health;
 mod stats;
 mod status_page;
 
+pub(crate) use admin_backup::new_auto_backup_task;
 pub(crate) use admin_security::check_and_record_admin_insecure_http;
 
 /// Returns plugin-specific unread/unknown key warnings for binary plugins.

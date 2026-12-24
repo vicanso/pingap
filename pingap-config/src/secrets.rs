@@ -49,6 +49,7 @@ pub fn is_secret_key(key: &str) -> bool {
                 | "client_key"
                 | "credentials"
                 | "acme_eab_hmac"
+                | "auto_backup_passphrase"
                 // `Authorization: Bearer ...` for the receiver.
                 | "webhook_headers"
                 // As long as `tls_cert`, and as little worth reading.
@@ -1117,6 +1118,62 @@ addrs = [
                 && masked_uri.contains("&api_key=crc32:")
                 && masked_uri.ends_with("#frag"),
             "{masked_uri}"
+        );
+    }
+
+    #[test]
+    fn test_mask_auto_backup_passphrase() {
+        assert_eq!(true, is_secret_key("auto_backup_passphrase"));
+        let basic_entry: Value = toml::from_str(
+            "auto_backup_interval = \"24h\"\nauto_backup_dir = \"/tmp/bk\"\nauto_backup_max_count = 7\nauto_backup_passphrase = \"super-backup-secret\"",
+        )
+        .unwrap();
+        let masked_basic = mask_category_toml_value(
+            Category::Basic,
+            &basic_entry,
+            &HashSet::new(),
+        );
+        let serialized = masked_basic.to_string();
+        assert_eq!(
+            false,
+            serialized.contains("super-backup-secret"),
+            "{serialized}"
+        );
+        assert_eq!(true, serialized.contains("crc32:"), "{serialized}");
+
+        let cfg = crate::PingapTomlConfig::from_toml(
+            r#"
+[basic]
+auto_backup_interval = "24h"
+auto_backup_dir = "/tmp/bk"
+auto_backup_max_count = 7
+auto_backup_passphrase = "super-backup-secret"
+"#,
+        )
+        .unwrap()
+        .to_running_config(crate::MissingReference::Refuse)
+        .unwrap();
+        let masked_cfg = mask_pingap_config(&cfg);
+        assert_eq!(
+            Some("/tmp/bk"),
+            masked_cfg.basic.auto_backup_dir.as_deref()
+        );
+        assert_eq!(
+            false,
+            masked_cfg
+                .basic
+                .auto_backup_passphrase
+                .as_deref()
+                .unwrap_or_default()
+                .contains("super-backup-secret")
+        );
+        assert_eq!(
+            true,
+            masked_cfg
+                .basic
+                .auto_backup_passphrase
+                .as_deref()
+                .is_some_and(|v| v.starts_with("crc32:"))
         );
     }
 }

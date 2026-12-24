@@ -134,6 +134,7 @@ export function newStringOptions(
 
 export enum ExFormItemCategory {
   TEXT = "text",
+  PASSWORD = "password",
   CHECKBOX = "checkbox",
   LABEL = "label",
   TEXTAREA = "textarea",
