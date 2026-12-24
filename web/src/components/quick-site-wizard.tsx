@@ -20,7 +20,12 @@ import { useNavigate } from "react-router-dom";
 import { toast } from "sonner";
 import { useShallow } from "zustand/react/shallow";
 import { useI18n } from "@/i18n";
-import { DIAGNOSTICS } from "@/routers";
+import { CERTIFICATES, DIAGNOSTICS } from "@/routers";
+import { CertPreflightPanel } from "@/components/cert-preflight-panel";
+import {
+  buildQuickSitePreflightPayload,
+  type CertPreflightResponse,
+} from "@/helpers/cert-preflight";
 import {
   encodeBasicAuthCredential,
   normalizeUpstreamAddressInput,
@@ -240,6 +245,10 @@ export function QuickSiteWizard({
   const [selectedContainerId, setSelectedContainerId] = useState<string | null>(
     null,
   );
+  const [preflightLoading, setPreflightLoading] = useState(false);
+  const [preflightResult, setPreflightResult] =
+    useState<CertPreflightResponse | null>(null);
+  const [preflightError, setPreflightError] = useState("");
 
   const resetForm = (overrides?: {
     name?: string;
@@ -283,6 +292,9 @@ export function QuickSiteWizard({
     setSelectedContainerId(null);
     setDockerResponse(null);
     setDockerError("");
+    setPreflightLoading(false);
+    setPreflightResult(null);
+    setPreflightError("");
   };
 
   const initialSyncKey = `${open ? 1 : 0}|${defaultScenario}|${initialName ?? ""}|${initialUpstreams ?? ""}|${initialDomains ?? ""}`;
@@ -350,6 +362,26 @@ export function QuickSiteWizard({
     setSelectedContainerId(container.id);
     if (scenario === "docker" && !useDockerLabel) {
       setScenarioChoice("proxy");
+    }
+  };
+
+  const handleRunPreflight = async () => {
+    if (preflightLoading) {
+      return;
+    }
+    setPreflightLoading(true);
+    setPreflightError("");
+    try {
+      const { data } = await request.post<CertPreflightResponse>(
+        "/certificates/preflight",
+        buildQuickSitePreflightPayload(domainsInput),
+      );
+      setPreflightResult(data);
+    } catch (err) {
+      setPreflightResult(null);
+      setPreflightError(formatError(err));
+    } finally {
+      setPreflightLoading(false);
     }
   };
 
@@ -1513,9 +1545,14 @@ export function QuickSiteWizard({
                   <Label>{wizardI18n("tlsModeLabel")}</Label>
                   <Select
                     value={tlsMode}
-                    onValueChange={(v) =>
-                      setTlsMode(v as "none" | "acme" | "custom")
-                    }
+                    onValueChange={(v) => {
+                      const nextMode = v as "none" | "acme" | "custom";
+                      setTlsMode(nextMode);
+                      if (nextMode !== "acme") {
+                        setPreflightResult(null);
+                        setPreflightError("");
+                      }
+                    }}
                   >
                     <SelectTrigger className="w-full">
                       <SelectValue />
@@ -1614,6 +1651,46 @@ export function QuickSiteWizard({
                     </>
                   )}
                 </div>
+              )}
+
+              {tlsMode === "acme" && (
+                <CertPreflightPanel
+                  compact
+                  result={preflightResult}
+                  error={preflightError}
+                  loading={preflightLoading}
+                  onRunCheck={() => void handleRunPreflight()}
+                  recommendLocalCaDetail={wizardI18n("preflightLocalCaHint")}
+                  recommendLocalCaActions={
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className="h-7 cursor-pointer text-xs"
+                        onClick={() => {
+                          setTlsMode("none");
+                          setPreflightResult(null);
+                          setPreflightError("");
+                        }}
+                      >
+                        {wizardI18n("preflightSwitchHttp")}
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="secondary"
+                        className="h-7 cursor-pointer text-xs"
+                        onClick={() => {
+                          setOpen(false);
+                          navigate(`${CERTIFICATES}?name=*`);
+                        }}
+                      >
+                        {wizardI18n("preflightOpenCertificates")}
+                      </Button>
+                    </div>
+                  }
+                />
               )}
 
               {tlsMode === "custom" && (

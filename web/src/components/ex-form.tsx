@@ -214,6 +214,10 @@ function PresetChips({
   );
 }
 
+export interface ExFormHandle {
+  applyValues: (values: Record<string, unknown>) => void;
+}
+
 export type FormContextValue = {
   onSave(data: Record<string, unknown>): Promise<void>;
   onValueChange(data: Record<string, unknown>): void;
@@ -230,6 +234,7 @@ interface ExFormProps {
   cols?: number;
   deleteBlockers?: EntityReference[];
   sectionActions?: Record<string, React.ReactNode>;
+  formRef?: React.RefObject<ExFormHandle | null>;
   onSave?: FormContextValue["onSave"];
   onValueChange?: FormContextValue["onValueChange"];
   onRemove?: FormContextValue["onRemove"];
@@ -244,6 +249,7 @@ export function ExForm({
   allowSave = false,
   deleteBlockers,
   sectionActions,
+  formRef,
   onSave,
   onRemove,
   onValueChange,
@@ -357,6 +363,28 @@ export function ExForm({
     resolver: zodResolver(schema as never) as unknown as Resolver<FieldValues>,
     defaultValues,
   });
+  React.useImperativeHandle(formRef, () => ({
+    applyValues(values: Record<string, unknown>) {
+      if (readOnly) {
+        return;
+      }
+      const nextValues = { ...updatedValuesRef.current };
+      for (const [key, value] of Object.entries(values)) {
+        form.setValue(key, value, {
+          shouldValidate: form.formState.isSubmitted,
+        });
+        if (Object.is(originalValues[key], value)) {
+          delete nextValues[key];
+        } else {
+          nextValues[key] = value;
+        }
+      }
+      updatedValuesRef.current = nextValues;
+      setUpdatedValues(nextValues);
+      setUpdatedCount(Object.keys(nextValues).length);
+      onValueChange?.(nextValues);
+    },
+  }));
   const dirty = !readOnly && updatedCount > 0;
   // Saving and removing navigate on their way out (to the saved entity, or back
   // to the list). Those redirects run before the dirty count is cleared, so the

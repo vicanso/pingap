@@ -380,6 +380,10 @@ export default {
     pickContainerApplyLabel: "Fill container endpoint",
     pickContainerDockerNote:
       "Selecting a container without a pingap.label switches to Reverse Proxy mode to route directly to its host/network endpoint; keep Docker Container mode to match containers by pingap.label.",
+    preflightLocalCaHint:
+      "This domain targets localhost, a local suffix, or an IP address. Use HTTP-only here or configure Local Dev Root CA on the Certificates page.",
+    preflightSwitchHttp: "Switch TLS to None",
+    preflightOpenCertificates: "Open Certificates",
   },
   pluginPreset: {
     trigger: "Presets & Access Lists",
@@ -1583,6 +1587,28 @@ export default {
     ocspEnabled: "OCSP Pending",
     chainCerts: "Intermediate Chain",
     chainCount: "{{count}} cert(s)",
+    preflightTitle: "ACME Pre-Flight Diagnostics",
+    preflightDesc:
+      "Check ACME enablement, domain eligibility, listener readiness (80/443), DNS provider credentials, and public DNS resolution before ordering.",
+    preflightButton: "Pre-flight Check",
+    preflightRunning: "Running checks…",
+    preflightPassed: "Ready for ACME",
+    preflightFailed: "Issues Detected",
+    preflightStatusOk: "Pass",
+    preflightStatusWarn: "Warning",
+    preflightStatusFail: "Fail",
+    preflightLocalCaRecommended: "Local Dev Root CA Recommended",
+    preflightSwitchLocalCa: "Switch to Local CA",
+    preflightSwitchedLocalCa:
+      "Switched form fields to Local Dev Root CA — review and click Save to apply.",
+    preflightLocalCaDetail:
+      "Public ACME CAs cannot issue certificates for localhost, local hostnames, or private IP addresses.",
+    preflightCheckAcmeEnabled: "ACME Enabled",
+    preflightCheckDomainEligibility: "Domain Eligibility",
+    preflightCheckListenerReadiness: "Listener Readiness",
+    preflightCheckDnsCredentials: "DNS-01 Credentials",
+    preflightCheckDnsResolution: "DNS Resolution",
+    preflightRequestFail: "Pre-flight Check Failed",
   },
   plugin: {
     title: "Plugin",

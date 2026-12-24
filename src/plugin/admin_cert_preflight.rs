@@ -1,0 +1,1341 @@
+// Copyright 2024-2026 Tree xie.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! ACME / HTTPS pre-flight diagnostics (`POST /api/certificates/preflight`).
+
+use super::admin::{ErrorResponse, get_request_body};
+use http::StatusCode;
+use pingap_config::{
+    ConfigManager, DnsProvider, MissingReference, PingapConfig,
+    PingapTomlConfig,
+};
+use pingap_core::HttpResponse;
+use pingora::proxy::Session;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, HashMap};
+use std::future::Future;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::pin::Pin;
+use std::time::Duration;
+use url::Url;
+
+const MAX_DNS_LOOKUP_DOMAINS: usize = 10;
+const DNS_LOOKUP_TIMEOUT: Duration = Duration::from_millis(2500);
+const LOCAL_DEV_SUFFIXES: [&str; 6] = [
+    ".localhost",
+    ".test",
+    ".local",
+    ".internal",
+    ".home.arpa",
+    ".lan",
+];
+
+type LookupResult = Result<Vec<IpAddr>, String>;
+type LookupFuture = Pin<Box<dyn Future<Output = LookupResult> + Send>>;
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub(super) struct CertPreflightRequest {
+    #[serde(default)]
+    pub domains: Vec<String>,
+    pub challenge: Option<String>,
+    pub dns_provider: Option<String>,
+    pub dns_service_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(super) struct PreflightCheck {
+    pub id: String,
+    pub status: String,
+    pub code: String,
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(super) struct CertPreflightResponse {
+    pub ok: bool,
+    pub recommend_local_ca: bool,
+    pub checks: Vec<PreflightCheck>,
+}
+
+fn json_error(status: StatusCode, message: impl Into<String>) -> HttpResponse {
+    HttpResponse::try_from_json_status(
+        &ErrorResponse {
+            message: message.into(),
+        },
+        status,
+    )
+    .unwrap_or_else(|_| HttpResponse::unknown_error("Json serde fail"))
+}
+
+fn make_check(
+    id: &str,
+    status: &str,
+    code: &str,
+    detail: impl Into<String>,
+    hint: Option<&str>,
+) -> PreflightCheck {
+    PreflightCheck {
+        id: id.to_string(),
+        status: status.to_string(),
+        code: code.to_string(),
+        detail: detail.into(),
+        hint: hint.map(str::to_string),
+    }
+}
+
+fn normalize_challenge(raw: Option<&str>) -> Result<&'static str, String> {
+    let val = raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("http-01")
+        .to_ascii_lowercase();
+    match val.as_str() {
+        "http-01" => Ok("http-01"),
+        "tls-alpn-01" => Ok("tls-alpn-01"),
+        "dns-01" => Ok("dns-01"),
+        other => Err(format!(
+            "Unsupported ACME challenge '{other}'; expected http-01, tls-alpn-01, or dns-01"
+        )),
+    }
+}
+
+fn normalize_domains(raw: &[String]) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for entry in raw {
+        for part in entry.split(',') {
+            let trimmed =
+                part.trim().trim_end_matches('.').to_ascii_lowercase();
+            if !trimmed.is_empty() && seen.insert(trimmed.clone()) {
+                out.push(trimmed);
+            }
+        }
+    }
+    out
+}
+
+fn is_valid_domain_label(label: &str) -> bool {
+    let bytes = label.as_bytes();
+    if bytes.is_empty() || bytes.len() > 63 {
+        return false;
+    }
+    if bytes[0] == b'-' || bytes[bytes.len() - 1] == b'-' {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+}
+
+fn parse_ip_literal(host: &str) -> Option<IpAddr> {
+    if let Some(inner) = host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+    {
+        return inner.parse::<Ipv6Addr>().ok().map(IpAddr::V6);
+    }
+    host.parse::<IpAddr>().ok()
+}
+
+fn is_local_or_ip_domain(domain: &str) -> bool {
+    if parse_ip_literal(domain).is_some() {
+        return true;
+    }
+    let bare = domain.strip_prefix("*.").unwrap_or(domain);
+    bare == "localhost"
+        || LOCAL_DEV_SUFFIXES
+            .iter()
+            .any(|suffix| bare.ends_with(suffix))
+}
+
+fn is_valid_acme_fqdn(domain: &str) -> bool {
+    let bare = domain.strip_prefix("*.").unwrap_or(domain);
+    if bare.is_empty() || bare.len() > 253 || bare.starts_with('.') {
+        return false;
+    }
+    if !bare.contains('.') {
+        return false;
+    }
+    bare.split('.').all(is_valid_domain_label)
+}
+
+fn check_acme_enabled(acme_disabled: bool) -> PreflightCheck {
+    if acme_disabled {
+        return make_check(
+            "acme_enabled",
+            "fail",
+            "acme_disabled",
+            "ACME ordering is disabled via PINGAP_DISABLE_ACME.",
+            Some(
+                "Unset PINGAP_DISABLE_ACME and restart Pingap to allow automatic ACME issuance.",
+            ),
+        );
+    }
+    make_check(
+        "acme_enabled",
+        "ok",
+        "acme_enabled",
+        "ACME certificate ordering is enabled.",
+        None,
+    )
+}
+
+fn check_domain_eligibility(
+    domains: &[String],
+    challenge: &str,
+) -> (PreflightCheck, bool) {
+    if domains.is_empty() {
+        let check = make_check(
+            "domain_eligibility",
+            "fail",
+            "empty_domains",
+            "At least one domain name is required for ACME issuance.",
+            Some(
+                "Enter one or more public domain names (for example, app.example.com).",
+            ),
+        );
+        return (check, false);
+    }
+
+    if let Some(local) = domains.iter().find(|d| is_local_or_ip_domain(d)) {
+        let check = make_check(
+            "domain_eligibility",
+            "fail",
+            "local_or_ip_domain",
+            format!(
+                "Domain '{local}' is a local/reserved name or IP address that public ACME CAs cannot issue certificates for."
+            ),
+            Some(
+                "Enable Local CA (local_ca = true) for localhost, private IPs, and reserved local suffixes.",
+            ),
+        );
+        return (check, true);
+    }
+
+    if challenge != "dns-01"
+        && let Some(wildcard) = domains.iter().find(|d| d.starts_with("*."))
+    {
+        let check = make_check(
+            "domain_eligibility",
+            "fail",
+            "wildcard_requires_dns01",
+            format!(
+                "Wildcard domain '{wildcard}' cannot use {challenge}; public CAs require DNS-01 for wildcards."
+            ),
+            Some(
+                "Switch the ACME challenge to dns-01 or replace wildcard entries with explicit hostnames.",
+            ),
+        );
+        return (check, false);
+    }
+
+    if let Some(invalid) = domains.iter().find(|d| !is_valid_acme_fqdn(d)) {
+        let check = make_check(
+            "domain_eligibility",
+            "fail",
+            "invalid_domain",
+            format!(
+                "Domain '{invalid}' is not a valid multi-label DNS hostname for ACME issuance."
+            ),
+            Some(
+                "Provide valid fully qualified hostnames such as app.example.com or *.example.com.",
+            ),
+        );
+        return (check, false);
+    }
+
+    let check = make_check(
+        "domain_eligibility",
+        "ok",
+        "domains_eligible",
+        format!(
+            "{} domain(s) eligible for {challenge} ACME issuance.",
+            domains.len()
+        ),
+        None,
+    );
+    (check, false)
+}
+
+fn addr_listens_on_port(addr: &str, target_port: u16) -> bool {
+    let suffix = format!(":{target_port}");
+    addr.split(',').any(|part| {
+        let item = part.trim();
+        !item.starts_with("unix:/") && item.ends_with(&suffix)
+    })
+}
+
+fn check_listener_readiness(
+    config: &PingapConfig,
+    http_listener_active: bool,
+    challenge: &str,
+) -> PreflightCheck {
+    let has_config_80 = config
+        .servers
+        .values()
+        .any(|server| addr_listens_on_port(&server.addr, 80));
+    let has_any_80 = has_config_80 || http_listener_active;
+    let has_443_global_tls = config.servers.values().any(|server| {
+        addr_listens_on_port(&server.addr, 443)
+            && server.global_certificates.unwrap_or(false)
+    });
+    let has_443_plain = config
+        .servers
+        .values()
+        .any(|server| addr_listens_on_port(&server.addr, 443));
+    let has_any_global_tls = config
+        .servers
+        .values()
+        .any(|server| server.global_certificates.unwrap_or(false));
+
+    match challenge {
+        "tls-alpn-01" => {
+            if has_443_global_tls {
+                make_check(
+                    "listener_readiness",
+                    "ok",
+                    "listeners_ready",
+                    "Port 443 listener with global_certificates = true is ready for TLS-ALPN-01.",
+                    None,
+                )
+            } else if has_443_plain {
+                make_check(
+                    "listener_readiness",
+                    "fail",
+                    "missing_tls_443_listener",
+                    "A server listens on port 443, but global_certificates is not enabled.",
+                    Some(
+                        "Enable global_certificates = true on the :443 server so Pingap can serve TLS-ALPN-01 and ACME certificates.",
+                    ),
+                )
+            } else {
+                make_check(
+                    "listener_readiness",
+                    "fail",
+                    "missing_tls_443_listener",
+                    "TLS-ALPN-01 requires an active server listening on port 443 with global_certificates = true.",
+                    Some(
+                        "Add a server listening on 0.0.0.0:443 with global_certificates = true (restart required for new listeners).",
+                    ),
+                )
+            }
+        },
+        "dns-01" => {
+            if has_443_global_tls || has_any_global_tls {
+                make_check(
+                    "listener_readiness",
+                    "ok",
+                    "listeners_ready",
+                    "TLS listener with global_certificates = true is configured; DNS-01 requires no port 80 listener.",
+                    None,
+                )
+            } else {
+                make_check(
+                    "listener_readiness",
+                    "warn",
+                    "missing_tls_443_listener",
+                    "DNS-01 requires no port 80 listener, but no server currently enables global_certificates = true to serve the issued certificate.",
+                    Some(
+                        "Configure a :443 server with global_certificates = true to serve HTTPS traffic with this certificate.",
+                    ),
+                )
+            }
+        },
+        _ => {
+            if !has_any_80 {
+                let hint = if has_443_global_tls {
+                    "Add a :80 server or restart Pingap so it synthesizes its built-in :80 ACME challenge listener."
+                } else {
+                    "Add a :80 server (or restart after saving so Pingap starts its :80 ACME listener) and configure a :443 server with global_certificates = true."
+                };
+                make_check(
+                    "listener_readiness",
+                    "warn",
+                    "missing_http_80_listener",
+                    "No server is currently listening on port 80 for HTTP-01 challenges.",
+                    Some(hint),
+                )
+            } else if !has_443_global_tls {
+                make_check(
+                    "listener_readiness",
+                    "warn",
+                    "missing_tls_443_listener",
+                    "Port 80 HTTP-01 challenge listener is available, but no :443 server enables global_certificates = true yet.",
+                    Some(
+                        "Configure a :443 server with global_certificates = true to serve HTTPS traffic with the issued certificate.",
+                    ),
+                )
+            } else {
+                make_check(
+                    "listener_readiness",
+                    "ok",
+                    "listeners_ready",
+                    "Port 80 (HTTP-01) and port 443 (global_certificates = true) listeners are ready.",
+                    None,
+                )
+            }
+        },
+    }
+}
+
+fn dns_url_hint(provider: DnsProvider) -> &'static str {
+    match provider {
+        DnsProvider::Cf => {
+            "Example: https://api.cloudflare.com?token=$ENV:CF_TOKEN"
+        },
+        DnsProvider::Ali => {
+            "Example: https://alidns.aliyuncs.com?access_key_id=$ENV:ALI_KEY_ID&access_key_secret=$ENV:ALI_KEY_SECRET"
+        },
+        DnsProvider::Tencent => {
+            "Example: https://dnspod.tencentcloudapi.com?access_key_id=$ENV:TC_KEY_ID&access_key_secret=$ENV:TC_KEY_SECRET"
+        },
+        DnsProvider::Huawei => {
+            "Example: https://dns.myhuaweicloud.com?access_key_id=$ENV:HW_KEY_ID&access_key_secret=$ENV:HW_KEY_SECRET"
+        },
+        DnsProvider::Webhook => {
+            "Example: https://dns-hook.example.com/acme?token=$ENV:DNS_WEBHOOK_TOKEN"
+        },
+        DnsProvider::Manual => {
+            "Manual mode requires no dns_service_url; TXT records will be logged."
+        },
+    }
+}
+
+fn resolve_whole_dns_url(raw: &str) -> Result<String, &'static str> {
+    let mut cert_table = toml::map::Map::new();
+    cert_table.insert(
+        "dns_service_url".to_string(),
+        toml::Value::String(raw.to_string()),
+    );
+    let mut certs = toml::map::Map::new();
+    certs.insert("preflight".to_string(), toml::Value::Table(cert_table));
+    let doc = PingapTomlConfig {
+        certificates: Some(certs),
+        ..Default::default()
+    };
+    let resolved = doc
+        .to_running_config(MissingReference::Refuse)
+        .map_err(|_| {
+            "dns_service_url references an unset environment variable or unreadable file."
+        })?;
+    Ok(resolved
+        .certificates
+        .get("preflight")
+        .and_then(|c| c.dns_service_url.clone())
+        .unwrap_or_default())
+}
+
+fn extract_query_params_with_env(
+    parsed: &Url,
+) -> Result<HashMap<String, String>, Vec<String>> {
+    let mut params = HashMap::new();
+    let mut missing_envs = Vec::new();
+    for (k, v) in parsed.query_pairs() {
+        let key = k.into_owned();
+        if let Some(env_name) = v.strip_prefix("$ENV:") {
+            match std::env::var(env_name) {
+                Ok(resolved) if !resolved.is_empty() => {
+                    params.insert(key, resolved);
+                },
+                _ => missing_envs.push(env_name.to_string()),
+            }
+        } else {
+            params.insert(key, v.into_owned());
+        }
+    }
+    if !missing_envs.is_empty() {
+        missing_envs.sort();
+        missing_envs.dedup();
+        return Err(missing_envs);
+    }
+    Ok(params)
+}
+
+fn validate_provider_params(
+    provider: DnsProvider,
+    params: &HashMap<String, String>,
+) -> Option<(&'static str, String)> {
+    let has_non_empty =
+        |name: &str| params.get(name).is_some_and(|val| !val.trim().is_empty());
+    match provider {
+        DnsProvider::Cf => (!has_non_empty("token")).then(|| {
+            (
+                "missing_dns_credentials",
+                "Cloudflare DNS provider requires a non-empty 'token' query parameter."
+                    .to_string(),
+            )
+        }),
+        DnsProvider::Ali | DnsProvider::Tencent | DnsProvider::Huawei => {
+            (!has_non_empty("access_key_id")
+                || !has_non_empty("access_key_secret"))
+            .then(|| {
+                (
+                    "missing_dns_credentials",
+                    format!(
+                        "{} DNS provider requires both 'access_key_id' and 'access_key_secret' query parameters.",
+                        provider.as_str()
+                    ),
+                )
+            })
+        },
+        DnsProvider::Webhook => {
+            if let Some(timeout) =
+                params.get("timeout").map(String::as_str).filter(|v| !v.trim().is_empty())
+                && pingap_util::parse_duration(timeout.trim()).is_err()
+            {
+                return Some((
+                    "invalid_dns_timeout",
+                    "Webhook DNS URL has an invalid 'timeout' duration parameter."
+                        .to_string(),
+                ));
+            }
+            None
+        },
+        DnsProvider::Manual => None,
+    }
+}
+
+fn check_dns_provider_credentials(
+    provider_raw: Option<&str>,
+    url_raw: Option<&str>,
+) -> PreflightCheck {
+    let raw_provider = provider_raw.map(str::trim).unwrap_or_default();
+    let Some(provider) = DnsProvider::parse(raw_provider) else {
+        return make_check(
+            "dns_provider_credentials",
+            "fail",
+            "invalid_dns_provider",
+            format!("Unsupported DNS provider '{raw_provider}'."),
+            Some(
+                "Supported DNS providers: cf, ali, tencent, huawei, webhook, manual.",
+            ),
+        );
+    };
+    if provider == DnsProvider::Manual {
+        return make_check(
+            "dns_provider_credentials",
+            "warn",
+            "dns_manual_mode",
+            "Manual DNS-01 mode is selected; Pingap will log the required _acme-challenge TXT record during issuance.",
+            Some(
+                "Select an automated DNS provider (cf, ali, tencent, huawei, or webhook) for unattended renewals.",
+            ),
+        );
+    }
+
+    let raw_url = url_raw.map(str::trim).unwrap_or_default();
+    if raw_url.is_empty() {
+        return make_check(
+            "dns_provider_credentials",
+            "fail",
+            "missing_dns_service_url",
+            format!(
+                "DNS provider '{}' requires dns_service_url.",
+                provider.as_str()
+            ),
+            Some(dns_url_hint(provider)),
+        );
+    }
+
+    let resolved_url = match resolve_whole_dns_url(raw_url) {
+        Ok(val) => val,
+        Err(msg) => {
+            return make_check(
+                "dns_provider_credentials",
+                "fail",
+                "unresolved_dns_service_url",
+                msg,
+                Some(dns_url_hint(provider)),
+            );
+        },
+    };
+
+    let Ok(parsed) = Url::parse(resolved_url.trim()) else {
+        return make_check(
+            "dns_provider_credentials",
+            "fail",
+            "invalid_dns_service_url",
+            "dns_service_url is not a valid URL.",
+            Some(dns_url_hint(provider)),
+        );
+    };
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none_or(str::is_empty)
+    {
+        return make_check(
+            "dns_provider_credentials",
+            "fail",
+            "invalid_dns_service_url",
+            "dns_service_url must be an http or https URL with a valid host.",
+            Some(dns_url_hint(provider)),
+        );
+    }
+
+    let params = match extract_query_params_with_env(&parsed) {
+        Ok(params) => params,
+        Err(missing_envs) => {
+            return make_check(
+                "dns_provider_credentials",
+                "fail",
+                "missing_dns_env_var",
+                format!(
+                    "DNS service URL references unset or empty environment variable(s): {}.",
+                    missing_envs.join(", ")
+                ),
+                Some(
+                    "Export the referenced environment variables on the Pingap host and retry.",
+                ),
+            );
+        },
+    };
+
+    if let Some((code, detail)) = validate_provider_params(provider, &params) {
+        return make_check(
+            "dns_provider_credentials",
+            "fail",
+            code,
+            detail,
+            Some(dns_url_hint(provider)),
+        );
+    }
+
+    let host = parsed.host_str().unwrap_or_default();
+    make_check(
+        "dns_provider_credentials",
+        "ok",
+        "dns_credentials_valid",
+        format!(
+            "DNS-01 provider '{}' endpoint ({}://{host}) and required parameters are configured.",
+            provider.as_str(),
+            parsed.scheme()
+        ),
+        None,
+    )
+}
+
+fn is_public_ipv4(v4: Ipv4Addr) -> bool {
+    let [a, b, ..] = v4.octets();
+    let is_cgnat = a == 100 && (64..=127).contains(&b);
+    let is_benchmark = a == 198 && (18..=19).contains(&b);
+    !v4.is_private()
+        && !v4.is_loopback()
+        && !v4.is_link_local()
+        && !v4.is_broadcast()
+        && !v4.is_documentation()
+        && !v4.is_unspecified()
+        && !v4.is_multicast()
+        && !is_cgnat
+        && !is_benchmark
+        && a != 0
+        && a < 240
+}
+
+fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_public_ipv4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_public_ipv4(v4);
+            }
+            let seg = v6.segments();
+            let is_doc = seg[0] == 0x2001 && seg[1] == 0x0db8;
+            !v6.is_loopback()
+                && !v6.is_unspecified()
+                && !v6.is_multicast()
+                && !v6.is_unique_local()
+                && !v6.is_unicast_link_local()
+                && !is_doc
+        },
+    }
+}
+
+fn collect_lookup_hosts(domains: &[String]) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut hosts = Vec::new();
+    for domain in domains {
+        let host = domain.strip_prefix("*.").unwrap_or(domain);
+        if is_valid_acme_fqdn(host) && seen.insert(host.to_string()) {
+            hosts.push(host.to_string());
+            if hosts.len() >= MAX_DNS_LOOKUP_DOMAINS {
+                break;
+            }
+        }
+    }
+    hosts
+}
+
+async fn resolve_with_system_dns(host: String) -> LookupResult {
+    let addrs = tokio::net::lookup_host((host.as_str(), 443))
+        .await
+        .map_err(|err| err.to_string())?;
+    let mut seen = BTreeSet::new();
+    let ips: Vec<IpAddr> = addrs
+        .map(|addr| addr.ip())
+        .filter(|ip| seen.insert(*ip))
+        .collect();
+    if ips.is_empty() {
+        return Err("no A/AAAA records returned".to_string());
+    }
+    Ok(ips)
+}
+
+async fn check_dns_resolution<F>(
+    domains: &[String],
+    recommend_local_ca: bool,
+    challenge: &str,
+    resolver: &F,
+) -> PreflightCheck
+where
+    F: Fn(String) -> LookupFuture + Send + Sync,
+{
+    if domains.is_empty() || recommend_local_ca {
+        return make_check(
+            "dns_resolution",
+            "warn",
+            "skipped",
+            "DNS resolution check skipped because domain eligibility did not pass.",
+            None,
+        );
+    }
+    let hosts = collect_lookup_hosts(domains);
+    if hosts.is_empty() {
+        return make_check(
+            "dns_resolution",
+            "warn",
+            "skipped",
+            "DNS resolution check skipped because no valid DNS hostname was provided.",
+            None,
+        );
+    }
+
+    let lookup_res = tokio::time::timeout(DNS_LOOKUP_TIMEOUT, async {
+        let mut results = Vec::with_capacity(hosts.len());
+        for host in hosts {
+            let ips = resolver(host.clone())
+                .await
+                .map_err(|e| (host.clone(), e))?;
+            if ips.is_empty() {
+                return Err((host, "no A/AAAA records returned".to_string()));
+            }
+            results.push((host, ips));
+        }
+        Ok(results)
+    })
+    .await;
+
+    let resolved = match lookup_res {
+        Err(_) => {
+            return make_check(
+                "dns_resolution",
+                "fail",
+                "dns_lookup_timeout",
+                "DNS resolution timed out after 2.5s.",
+                Some(
+                    "Verify the Pingap host has working upstream DNS resolution for these domains.",
+                ),
+            );
+        },
+        Ok(Err((host, err))) => {
+            return make_check(
+                "dns_resolution",
+                "fail",
+                "dns_lookup_failed",
+                format!("Failed resolving DNS records for '{host}': {err}"),
+                Some(
+                    "Publish A/AAAA DNS records for the domain before requesting an ACME certificate.",
+                ),
+            );
+        },
+        Ok(Ok(items)) => items,
+    };
+
+    let non_public_hosts: Vec<String> = resolved
+        .iter()
+        .filter(|(_, ips)| ips.iter().all(|ip| !is_public_ip(*ip)))
+        .map(|(host, _)| host.clone())
+        .collect();
+    let summary: Vec<String> = resolved
+        .iter()
+        .map(|(host, ips)| {
+            let ip_list: Vec<String> =
+                ips.iter().take(3).map(ToString::to_string).collect();
+            format!("{host} -> {}", ip_list.join(", "))
+        })
+        .collect();
+
+    if !non_public_hosts.is_empty()
+        && matches!(challenge, "http-01" | "tls-alpn-01")
+    {
+        return make_check(
+            "dns_resolution",
+            "warn",
+            "non_public_ip",
+            format!(
+                "Domain(s) {} resolved only to non-public/private IP addresses ({}).",
+                non_public_hosts.join(", "),
+                summary.join("; ")
+            ),
+            Some(
+                "Public ACME CAs cannot connect to loopback or private IPs for HTTP-01/TLS-ALPN-01; use a public IP, DNS-01, or Local CA.",
+            ),
+        );
+    }
+
+    make_check(
+        "dns_resolution",
+        "ok",
+        "dns_resolved",
+        format!("Resolved DNS records: {}", summary.join("; ")),
+        None,
+    )
+}
+
+pub(super) async fn run_cert_preflight_with<F>(
+    req: &CertPreflightRequest,
+    config: &PingapConfig,
+    acme_disabled: bool,
+    http_listener_active: bool,
+    resolver: &F,
+) -> Result<CertPreflightResponse, String>
+where
+    F: Fn(String) -> LookupFuture + Send + Sync,
+{
+    let challenge = normalize_challenge(req.challenge.as_deref())?;
+    let domains = normalize_domains(&req.domains);
+    let mut checks = Vec::with_capacity(5);
+
+    checks.push(check_acme_enabled(acme_disabled));
+    let (domain_check, recommend_local_ca) =
+        check_domain_eligibility(&domains, challenge);
+    checks.push(domain_check);
+    checks.push(check_listener_readiness(
+        config,
+        http_listener_active,
+        challenge,
+    ));
+    if challenge == "dns-01" {
+        checks.push(check_dns_provider_credentials(
+            req.dns_provider.as_deref(),
+            req.dns_service_url.as_deref(),
+        ));
+    }
+    checks.push(
+        check_dns_resolution(&domains, recommend_local_ca, challenge, resolver)
+            .await,
+    );
+
+    let ok = !checks.iter().any(|c| c.status == "fail");
+    Ok(CertPreflightResponse {
+        ok,
+        recommend_local_ca,
+        checks,
+    })
+}
+
+async fn load_config_for_preflight(
+    manager: &ConfigManager,
+) -> std::sync::Arc<PingapConfig> {
+    if let Ok(doc) = manager.load_all().await
+        && !doc.servers.as_ref().is_none_or(|map| map.is_empty())
+        && let Ok(Ok(cfg)) = tokio::task::spawn_blocking(move || {
+            doc.to_running_config(MissingReference::Keep)
+        })
+        .await
+    {
+        return std::sync::Arc::new(cfg);
+    }
+    manager.get_current_config()
+}
+
+/// `POST /api/certificates/preflight` handler.
+pub(super) async fn handle_cert_preflight_request(
+    session: &mut Session,
+    manager: &ConfigManager,
+) -> pingora::Result<HttpResponse> {
+    let body = get_request_body(session).await?;
+    let req: CertPreflightRequest = if body.iter().all(u8::is_ascii_whitespace)
+    {
+        CertPreflightRequest::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return Ok(json_error(
+                    StatusCode::BAD_REQUEST,
+                    err.to_string(),
+                ));
+            },
+        }
+    };
+
+    let config = load_config_for_preflight(manager).await;
+    let acme_disabled = !std::env::var("PINGAP_DISABLE_ACME")
+        .unwrap_or_default()
+        .trim()
+        .is_empty();
+    let (_, http_listener_active) = crate::process::acme_here();
+
+    let resolver = |host: String| -> LookupFuture {
+        Box::pin(resolve_with_system_dns(host))
+    };
+
+    match run_cert_preflight_with(
+        &req,
+        config.as_ref(),
+        acme_disabled,
+        http_listener_active,
+        &resolver,
+    )
+    .await
+    {
+        Ok(resp) => {
+            Ok(HttpResponse::try_from_json(&resp).unwrap_or_else(|e| {
+                json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+            }))
+        },
+        Err(err) => Ok(json_error(StatusCode::BAD_REQUEST, err)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pretty_assertions::assert_eq;
+    use sha2::Digest;
+    use std::sync::Arc;
+
+    fn config_from_toml(raw: &str) -> PingapConfig {
+        PingapTomlConfig::from_toml(raw)
+            .unwrap()
+            .to_running_config(MissingReference::Refuse)
+            .unwrap()
+    }
+
+    fn public_resolver() -> impl Fn(String) -> LookupFuture + Send + Sync {
+        |_host: String| -> LookupFuture {
+            Box::pin(async { Ok(vec!["93.184.216.34".parse().unwrap()]) })
+        }
+    }
+
+    fn find_check<'a>(
+        resp: &'a CertPreflightResponse,
+        id: &str,
+    ) -> &'a PreflightCheck {
+        resp.checks.iter().find(|c| c.id == id).unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_preflight_local_and_ip_domains_recommend_local_ca() {
+        let cfg = config_from_toml(
+            r#"
+[servers.http]
+addr = "0.0.0.0:80"
+[servers.https]
+addr = "0.0.0.0:443"
+global_certificates = true
+"#,
+        );
+        let resolver = public_resolver();
+
+        for domain in [
+            "localhost",
+            "app.localhost.",
+            "api.local",
+            "site.test",
+            "nas.home.arpa",
+            "192.168.1.10",
+            "[::1]",
+        ] {
+            let req = CertPreflightRequest {
+                domains: vec![domain.to_string()],
+                challenge: Some("http-01".to_string()),
+                ..Default::default()
+            };
+            let res =
+                run_cert_preflight_with(&req, &cfg, false, true, &resolver)
+                    .await
+                    .unwrap();
+            assert_eq!(false, res.ok, "{domain}: {res:?}");
+            assert_eq!(true, res.recommend_local_ca, "{domain}");
+            let dom = find_check(&res, "domain_eligibility");
+            assert_eq!("fail", dom.status);
+            assert_eq!("local_or_ip_domain", dom.code);
+            let dns = find_check(&res, "dns_resolution");
+            assert_eq!("warn", dns.status);
+            assert_eq!("skipped", dns.code);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_preflight_wildcard_requires_dns01_and_dns01_allows_wildcard()
+    {
+        let cfg = config_from_toml(
+            r#"
+[servers.http]
+addr = "0.0.0.0:80"
+[servers.https]
+addr = "0.0.0.0:443"
+global_certificates = true
+"#,
+        );
+        let resolver = public_resolver();
+
+        let http_req = CertPreflightRequest {
+            domains: vec!["*.example.com".to_string()],
+            challenge: Some("http-01".to_string()),
+            ..Default::default()
+        };
+        let http_res =
+            run_cert_preflight_with(&http_req, &cfg, false, true, &resolver)
+                .await
+                .unwrap();
+        assert_eq!(false, http_res.ok);
+        assert_eq!(false, http_res.recommend_local_ca);
+        assert_eq!(
+            "wildcard_requires_dns01",
+            find_check(&http_res, "domain_eligibility").code
+        );
+
+        let dns_req = CertPreflightRequest {
+            domains: vec!["*.example.com".to_string()],
+            challenge: Some("dns-01".to_string()),
+            dns_provider: Some("cf".to_string()),
+            dns_service_url: Some(
+                "https://api.cloudflare.com?token=cf-super-secret-value"
+                    .to_string(),
+            ),
+        };
+        let dns_res =
+            run_cert_preflight_with(&dns_req, &cfg, false, true, &resolver)
+                .await
+                .unwrap();
+        assert_eq!(true, dns_res.ok, "{dns_res:?}");
+        assert_eq!("ok", find_check(&dns_res, "domain_eligibility").status);
+        assert_eq!(
+            "ok",
+            find_check(&dns_res, "dns_provider_credentials").status
+        );
+        let json_str = serde_json::to_string(&dns_res).unwrap();
+        assert!(!json_str.contains("cf-super-secret-value"), "{json_str}");
+    }
+
+    #[tokio::test]
+    async fn test_preflight_listener_readiness_and_acme_disabled() {
+        let no_443 = config_from_toml(
+            r#"
+[servers.http]
+addr = "0.0.0.0:80"
+"#,
+        );
+        let ready = config_from_toml(
+            r#"
+[servers.http]
+addr = "0.0.0.0:80"
+[servers.https]
+addr = "0.0.0.0:443"
+global_certificates = true
+"#,
+        );
+        let resolver = public_resolver();
+
+        // Missing :443 under tls-alpn-01 -> fail.
+        let alpn_req = CertPreflightRequest {
+            domains: vec!["app.example.com".to_string()],
+            challenge: Some("tls-alpn-01".to_string()),
+            ..Default::default()
+        };
+        let alpn_fail =
+            run_cert_preflight_with(&alpn_req, &no_443, false, true, &resolver)
+                .await
+                .unwrap();
+        assert_eq!(false, alpn_fail.ok);
+        assert_eq!("fail", find_check(&alpn_fail, "listener_readiness").status);
+
+        // :80 / :443 present -> ok.
+        let alpn_ok =
+            run_cert_preflight_with(&alpn_req, &ready, false, true, &resolver)
+                .await
+                .unwrap();
+        assert_eq!(true, alpn_ok.ok);
+        assert_eq!("ok", find_check(&alpn_ok, "listener_readiness").status);
+
+        // Missing :443 under http-01 -> warn (ok stays true).
+        let http_req = CertPreflightRequest {
+            domains: vec!["app.example.com".to_string()],
+            challenge: Some("http-01".to_string()),
+            ..Default::default()
+        };
+        let http_warn =
+            run_cert_preflight_with(&http_req, &no_443, false, true, &resolver)
+                .await
+                .unwrap();
+        assert_eq!(true, http_warn.ok);
+        assert_eq!("warn", find_check(&http_warn, "listener_readiness").status);
+
+        // acme_disabled -> fail.
+        let disabled_res =
+            run_cert_preflight_with(&http_req, &ready, true, true, &resolver)
+                .await
+                .unwrap();
+        assert_eq!(false, disabled_res.ok);
+        assert_eq!(
+            "acme_disabled",
+            find_check(&disabled_res, "acme_enabled").code
+        );
+    }
+
+    #[tokio::test]
+    async fn test_preflight_dns_provider_secret_non_leakage() {
+        let cfg = config_from_toml(
+            r#"
+[servers.https]
+addr = "0.0.0.0:443"
+global_certificates = true
+"#,
+        );
+        let resolver = public_resolver();
+
+        // $FILE: reference resolved in memory without leaking file contents.
+        let mut secret_file = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(
+            &mut secret_file,
+            b"https://alidns.aliyuncs.com?access_key_id=ak123&access_key_secret=top-ali-secret\n",
+        )
+        .unwrap();
+        let file_req = CertPreflightRequest {
+            domains: vec!["app.example.com".to_string()],
+            challenge: Some("dns-01".to_string()),
+            dns_provider: Some("ali".to_string()),
+            dns_service_url: Some(format!(
+                "$FILE:{}",
+                secret_file.path().display()
+            )),
+        };
+        let file_res =
+            run_cert_preflight_with(&file_req, &cfg, false, false, &resolver)
+                .await
+                .unwrap();
+        assert_eq!(true, file_res.ok, "{file_res:?}");
+        let file_json = serde_json::to_string(&file_res).unwrap();
+        assert!(!file_json.contains("ak123"), "{file_json}");
+        assert!(!file_json.contains("top-ali-secret"), "{file_json}");
+        assert!(
+            file_json.contains("https://alidns.aliyuncs.com"),
+            "{file_json}"
+        );
+
+        // Invalid provider fails cleanly; manual provider warns.
+        let bad_provider = CertPreflightRequest {
+            domains: vec!["app.example.com".to_string()],
+            challenge: Some("dns-01".to_string()),
+            dns_provider: Some("route53".to_string()),
+            dns_service_url: None,
+        };
+        let bad_res = run_cert_preflight_with(
+            &bad_provider,
+            &cfg,
+            false,
+            false,
+            &resolver,
+        )
+        .await
+        .unwrap();
+        assert_eq!(false, bad_res.ok);
+        assert_eq!(
+            "invalid_dns_provider",
+            find_check(&bad_res, "dns_provider_credentials").code
+        );
+
+        let manual_req = CertPreflightRequest {
+            domains: vec!["app.example.com".to_string()],
+            challenge: Some("dns-01".to_string()),
+            dns_provider: Some("manual".to_string()),
+            dns_service_url: None,
+        };
+        let manual_res =
+            run_cert_preflight_with(&manual_req, &cfg, false, false, &resolver)
+                .await
+                .unwrap();
+        assert_eq!(true, manual_res.ok);
+        assert_eq!(
+            "dns_manual_mode",
+            find_check(&manual_res, "dns_provider_credentials").code
+        );
+
+        // Unset env var inside query parameter fails and leaks zero values.
+        let missing_env_req = CertPreflightRequest {
+            domains: vec!["app.example.com".to_string()],
+            challenge: Some("dns-01".to_string()),
+            dns_provider: Some("cf".to_string()),
+            dns_service_url: Some(
+                "https://api.cloudflare.com?token=$ENV:PINGAP_NO_SUCH_CF_TOK_999&extra=secret-q"
+                    .to_string(),
+            ),
+        };
+        let missing_env_res = run_cert_preflight_with(
+            &missing_env_req,
+            &cfg,
+            false,
+            false,
+            &resolver,
+        )
+        .await
+        .unwrap();
+        assert_eq!(false, missing_env_res.ok);
+        assert_eq!(
+            "missing_dns_env_var",
+            find_check(&missing_env_res, "dns_provider_credentials").code
+        );
+        let env_json = serde_json::to_string(&missing_env_res).unwrap();
+        assert!(!env_json.contains("secret-q"), "{env_json}");
+    }
+
+    #[tokio::test]
+    async fn test_preflight_mocked_dns_resolution_outcomes() {
+        let cfg = config_from_toml(
+            r#"
+[servers.http]
+addr = "0.0.0.0:80"
+[servers.https]
+addr = "0.0.0.0:443"
+global_certificates = true
+"#,
+        );
+        let req = CertPreflightRequest {
+            domains: vec!["app.example.com".to_string()],
+            challenge: Some("http-01".to_string()),
+            ..Default::default()
+        };
+
+        // Private / loopback IP under http-01 -> warn.
+        let private_resolver = |_host: String| -> LookupFuture {
+            Box::pin(async { Ok(vec!["127.0.0.1".parse().unwrap()]) })
+        };
+        let priv_res =
+            run_cert_preflight_with(&req, &cfg, false, true, &private_resolver)
+                .await
+                .unwrap();
+        assert_eq!(true, priv_res.ok);
+        let priv_dns = find_check(&priv_res, "dns_resolution");
+        assert_eq!("warn", priv_dns.status);
+        assert_eq!("non_public_ip", priv_dns.code);
+
+        // Unresolved -> fail.
+        let err_resolver = |_host: String| -> LookupFuture {
+            Box::pin(async { Err("NXDOMAIN".to_string()) })
+        };
+        let err_res =
+            run_cert_preflight_with(&req, &cfg, false, true, &err_resolver)
+                .await
+                .unwrap();
+        assert_eq!(false, err_res.ok);
+        let err_dns = find_check(&err_res, "dns_resolution");
+        assert_eq!("fail", err_dns.status);
+        assert_eq!("dns_lookup_failed", err_dns.code);
+
+        // Public IP -> ok.
+        let ok_resolver = public_resolver();
+        let ok_res =
+            run_cert_preflight_with(&req, &cfg, false, true, &ok_resolver)
+                .await
+                .unwrap();
+        assert_eq!(true, ok_res.ok);
+        let ok_dns = find_check(&ok_res, "dns_resolution");
+        assert_eq!("ok", ok_dns.status);
+        assert_eq!("dns_resolved", ok_dns.code);
+    }
+
+    #[tokio::test]
+    async fn test_preflight_http_endpoint_allows_readonly_and_auth() {
+        let _sim_lock = crate::plugin::admin::ROUTE_SIM_TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pingap.toml");
+        std::fs::write(
+            &file,
+            r#"
+[basic]
+name = "preflight-http"
+
+[servers.http]
+addr = "0.0.0.0:80"
+
+[servers.https]
+addr = "0.0.0.0:443"
+global_certificates = true
+"#,
+        )
+        .unwrap();
+        crate::config_manager::try_init_config_manager(&file.to_string_lossy())
+            .unwrap();
+        let manager = Arc::new(
+            pingap_config::new_file_config_manager(file.to_str().unwrap())
+                .unwrap(),
+        );
+        let rw_tok = "rw-pf-tok";
+        let ro_tok = "ro-pf-tok";
+        let rw_hash = hex::encode(sha2::Sha256::digest(rw_tok.as_bytes()));
+        let ro_hash = hex::encode(sha2::Sha256::digest(ro_tok.as_bytes()));
+        let admin_conf = toml::from_str::<pingap_config::PluginConf>(&format!(
+            r#"
+category = "admin"
+path = "/"
+tokens = ["rw:{rw_hash}"]
+readonly_tokens = ["ro:{ro_hash}"]
+"#
+        ))
+        .unwrap();
+        let mut admin =
+            crate::plugin::admin::AdminServe::try_from(&admin_conf).unwrap();
+        admin.manager = manager;
+
+        // Unauthenticated -> 401.
+        let unauth = crate::plugin::admin::tests::call_with_headers(
+            &admin,
+            "POST",
+            "/api/certificates/preflight",
+            &[],
+            r#"{"domains":["localhost"]}"#,
+        )
+        .await;
+        assert_eq!(401, unauth.status.as_u16());
+
+        // Read-only token -> 200 OK.
+        let ro_resp = crate::plugin::admin::tests::call_with_headers(
+            &admin,
+            "POST",
+            "/api/certificates/preflight",
+            &[("Authorization", &format!("Bearer {ro_tok}"))],
+            r#"{"domains":["localhost"],"challenge":"http-01"}"#,
+        )
+        .await;
+        assert_eq!(200, ro_resp.status.as_u16());
+        let parsed: CertPreflightResponse =
+            serde_json::from_slice(&ro_resp.body).unwrap();
+        assert_eq!(false, parsed.ok);
+        assert_eq!(true, parsed.recommend_local_ca);
+
+        // Read-write token -> 200 OK, bad JSON -> 400.
+        let bad_resp = crate::plugin::admin::tests::call_with_headers(
+            &admin,
+            "POST",
+            "/api/certificates/preflight",
+            &[("Authorization", &format!("Bearer {rw_tok}"))],
+            "{bad-json",
+        )
+        .await;
+        assert_eq!(400, bad_resp.status.as_u16());
+    }
+}

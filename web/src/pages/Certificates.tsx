@@ -3,7 +3,12 @@ import { useI18n } from "@/i18n";
 import request from "@/helpers/request";
 import useBasicState from "@/states/basic";
 import useConfigState, { Certificate, CertificateInfo } from "@/states/config";
-import { ExForm, ExFormItem } from "@/components/ex-form";
+import { ExForm, ExFormItem, type ExFormHandle } from "@/components/ex-form";
+import { CertPreflightPanel } from "@/components/cert-preflight-panel";
+import {
+  buildCertificatePreflightPayload,
+  type CertPreflightResponse,
+} from "@/helpers/cert-preflight";
 import { z } from "zod";
 import {
   ExFormItemCategory,
@@ -257,6 +262,27 @@ export default function Certificates() {
   certificates.sort();
   // No `name` in the url means the category overview, `*` means the create form.
   const currentCertificate = searchParams.get("name") || "";
+
+  const certFormKey = `${currentCertificate}-${version}`;
+  const exFormRef = React.useRef<ExFormHandle | null>(null);
+  const [patchState, setPatchState] = React.useState<{
+    formKey: string;
+    patch: Record<string, unknown>;
+  }>({ formKey: certFormKey, patch: {} });
+  const livePatch = React.useMemo(
+    () => (patchState.formKey === certFormKey ? patchState.patch : {}),
+    [patchState, certFormKey],
+  );
+  const [preflightLoading, setPreflightLoading] = React.useState(false);
+  const [preflightState, setPreflightState] = React.useState<{
+    formKey: string;
+    result: CertPreflightResponse | null;
+    error: string;
+  }>({ formKey: certFormKey, result: null, error: "" });
+  const activePreflightResult =
+    preflightState.formKey === certFormKey ? preflightState.result : null;
+  const activePreflightError =
+    preflightState.formKey === certFormKey ? preflightState.error : "";
 
   if (!initialized) {
     return <LoadingPage />;
@@ -695,6 +721,65 @@ export default function Certificates() {
   };
 
   const info = infos[currentCertificate];
+  const liveCert: Certificate = {
+    ...certificateConfig,
+    ...(livePatch as Partial<Certificate>),
+  };
+  const showPreflightPanel =
+    liveCert.acme === "lets_encrypt" ||
+    Boolean(activePreflightResult) ||
+    Boolean(activePreflightError);
+
+  const handleRunPreflight = async () => {
+    if (preflightLoading) {
+      return;
+    }
+    setPreflightLoading(true);
+    const payload = buildCertificatePreflightPayload({
+      domains: liveCert.domains,
+      dns_challenge: liveCert.dns_challenge,
+      tls_alpn_challenge: liveCert.tls_alpn_challenge,
+      dns_provider: liveCert.dns_provider,
+      dns_service_url: liveCert.dns_service_url,
+    });
+    try {
+      const { data } = await request.post<CertPreflightResponse>(
+        "/certificates/preflight",
+        payload,
+      );
+      setPreflightState({
+        formKey: certFormKey,
+        result: data,
+        error: "",
+      });
+    } catch (err) {
+      const msg = formatError(err);
+      setPreflightState({
+        formKey: certFormKey,
+        result: null,
+        error: msg,
+      });
+      toast.error(certificateI18n("preflightRequestFail"), {
+        description: msg,
+      });
+    } finally {
+      setPreflightLoading(false);
+    }
+  };
+
+  const handleSwitchToLocalCa = () => {
+    if (basicInfo.read_only) {
+      return;
+    }
+    exFormRef.current?.applyValues({
+      acme: "",
+      dns_challenge: null,
+      tls_alpn_challenge: null,
+      local_ca: true,
+    });
+    toast.success(certificateI18n("preflightSwitchedLocalCa"));
+  };
+
   const serverEntries = Object.values(config.servers || {});
   const streamEntries = Object.values(config.streams || {});
   const hasAnyListeners = serverEntries.length > 0 || streamEntries.length > 0;
@@ -818,12 +903,38 @@ export default function Certificates() {
           <span>{certificateI18n("noGlobalCertificatesWarning")}</span>
         </div>
       )}
+      {showPreflightPanel && (
+        <div className="mb-4">
+          <CertPreflightPanel
+            result={activePreflightResult}
+            error={activePreflightError}
+            loading={preflightLoading}
+            onRunCheck={() => void handleRunPreflight()}
+            recommendLocalCaActions={
+              !basicInfo.read_only && liveCert.acme === "lets_encrypt" ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  className="h-7 cursor-pointer text-xs"
+                  onClick={handleSwitchToLocalCa}
+                >
+                  {certificateI18n("preflightSwitchLocalCa")}
+                </Button>
+              ) : undefined
+            }
+          />
+        </div>
+      )}
       <ExForm
+        formRef={exFormRef}
         category="certificate"
-        key={`${currentCertificate}-${version}`}
+        key={certFormKey}
         items={items}
         schema={schema}
         defaultShow={defaultShow}
+        onValueChange={(nextPatch) => {
+          setPatchState({ formKey: certFormKey, patch: nextPatch });
+        }}
         onRemove={currentCertificate === newCertificate ? undefined : onRemove}
         onSave={async (value) => {
           let name = currentCertificate;

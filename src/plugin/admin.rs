@@ -3334,6 +3334,12 @@ pub(super) async fn handle_request_admin(
             .unwrap_or(HttpResponse::unknown_error("Json serde fail"))
     } else if path == "/certificates/local-ca" && method == Method::GET {
         local_ca_cert_response(None).await
+    } else if path == "/certificates/preflight" && method == Method::POST {
+        super::admin_cert_preflight::handle_cert_preflight_request(
+            session,
+            &plugin.manager,
+        )
+        .await?
     } else if path == "/docker/containers" && method == Method::GET {
         docker_containers_response(&plugin.manager, identity.read_only).await
     } else if path == "/upstreams/status" && method == Method::GET {

@@ -367,6 +367,10 @@ export default {
     pickContainerApplyLabel: "填入容器端点",
     pickContainerDockerNote:
       "选择未配置 pingap.label 的容器时，会自动切换为“反向代理后端”模式以直接转发到容器端口；如需按 pingap.label 动态发现，请保持 Docker 模式并直接输入标签选择器。",
+    preflightLocalCaHint:
+      "当前域名为 localhost、本地域名或 IP 地址，公网 Let's Encrypt 无法签发。可先改为纯 HTTP，或前往“证书配置”页面启用 Local CA。",
+    preflightSwitchHttp: "改为纯 HTTP",
+    preflightOpenCertificates: "前往证书配置",
   },
   pluginPreset: {
     trigger: "策略预设与访问控制",
@@ -1484,6 +1488,28 @@ export default {
     ocspEnabled: "OCSP 待刷新",
     chainCerts: "中间证书链",
     chainCount: "{{count}} 级证书",
+    preflightTitle: "ACME 签发前置诊断",
+    preflightDesc:
+      "申请前预检 ACME 开关状态、域名合规性、80/443 端口监听、DNS 服务商凭据及公网 DNS 解析情况。",
+    preflightButton: "签发前预检",
+    preflightRunning: "正在预检…",
+    preflightPassed: "满足签发条件",
+    preflightFailed: "存在阻断项",
+    preflightStatusOk: "通过",
+    preflightStatusWarn: "警告",
+    preflightStatusFail: "失败",
+    preflightLocalCaRecommended: "建议使用本地开发根证书 (Local CA)",
+    preflightSwitchLocalCa: "一键切换为 Local CA",
+    preflightSwitchedLocalCa:
+      "已将表单切换为本地开发根证书 (Local CA)，请确认后点击保存生效。",
+    preflightLocalCaDetail:
+      "公网 ACME 机构无法为 localhost、本地域名或内网 IP 签发证书。",
+    preflightCheckAcmeEnabled: "ACME 功能状态",
+    preflightCheckDomainEligibility: "域名合规性",
+    preflightCheckListenerReadiness: "监听端口就绪度",
+    preflightCheckDnsCredentials: "DNS-01 凭据校验",
+    preflightCheckDnsResolution: "DNS 域名解析",
+    preflightRequestFail: "预检请求失败",
   },
   plugin: {
     title: "插件配置",

@@ -39,6 +39,7 @@ use tracing::{error, info, warn};
 mod admin;
 mod admin_backup;
 mod admin_cache;
+mod admin_cert_preflight;
 mod admin_live;
 mod admin_mcp;
 mod admin_security;

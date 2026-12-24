@@ -447,6 +447,15 @@ pub fn set_acme_here(orders: bool, http_listener: bool) {
     HTTP_CHALLENGE_LISTENER.store(http_listener, Ordering::Relaxed);
 }
 
+/// Returns `(acme_orders_enabled, http_challenge_listener_active)` recorded
+/// when the server started.
+pub fn acme_here() -> (bool, bool) {
+    (
+        ACME_ORDERS.load(Ordering::Relaxed),
+        HTTP_CHALLENGE_LISTENER.load(Ordering::Relaxed),
+    )
+}
+
 /// Whether this process only ever reloads (`--autoreload`): a change that
 /// takes a restart then waits for somebody to make one.
 static ONLY_HOT_RELOAD: AtomicBool = AtomicBool::new(false);
