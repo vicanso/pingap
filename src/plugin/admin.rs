@@ -3334,6 +3334,8 @@ pub(super) async fn handle_request_admin(
             .unwrap_or(HttpResponse::unknown_error("Json serde fail"))
     } else if path == "/certificates/local-ca" && method == Method::GET {
         local_ca_cert_response(None).await
+    } else if path == "/docker/containers" && method == Method::GET {
+        docker_containers_response(&plugin.manager, identity.read_only).await
     } else if path == "/upstreams/status" && method == Method::GET {
         HttpResponse::try_from_json(&upstreams_status_json())
             .unwrap_or(HttpResponse::unknown_error("Json serde fail"))
@@ -3896,6 +3898,156 @@ pub(super) fn upstreams_status_json() -> serde_json::Value {
         upstreams,
     })
     .unwrap_or_else(|_| json!({ "control_panel": false, "upstreams": [] }))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct AdminDockerContainer {
+    id: String,
+    name: String,
+    image: String,
+    state: String,
+    status: String,
+    ports: Vec<pingap_discovery::LocalDockerPort>,
+    network_ips: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    labels: Option<std::collections::BTreeMap<String, String>>,
+    suggested_upstream: Option<String>,
+    matched_upstreams: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct DockerContainersResponse {
+    available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    containers: Vec<AdminDockerContainer>,
+}
+
+fn format_docker_endpoint(host: &str, port: u16) -> String {
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return std::net::SocketAddr::new(ip, port).to_string();
+    }
+    format!("{host}:{port}")
+}
+
+fn container_candidate_endpoints(
+    container: &pingap_discovery::LocalDockerContainer,
+) -> std::collections::HashSet<String> {
+    let mut endpoints = std::collections::HashSet::new();
+    if let Some(suggested) = &container.suggested_upstream {
+        endpoints.insert(suggested.clone());
+    }
+    for port in &container.ports {
+        if let Some(public_port) = port.public_port.filter(|p| *p > 0) {
+            endpoints.insert(format!("127.0.0.1:{public_port}"));
+            if let Some(ip) = port.ip.as_deref().map(str::trim).filter(|ip| {
+                !ip.is_empty() && !matches!(*ip, "0.0.0.0" | "::" | "[::]")
+            }) {
+                endpoints.insert(format_docker_endpoint(ip, public_port));
+            }
+        }
+        if port.private_port > 0 {
+            for net_ip in &container.network_ips {
+                endpoints
+                    .insert(format_docker_endpoint(net_ip, port.private_port));
+            }
+        }
+    }
+    endpoints
+}
+
+fn strip_upstream_addr_weight(raw: &str) -> Option<&str> {
+    raw.split_whitespace()
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn find_matched_upstreams(
+    container: &pingap_discovery::LocalDockerContainer,
+    config: &PingapConfig,
+) -> Vec<String> {
+    let candidates = container_candidate_endpoints(container);
+    if candidates.is_empty() {
+        return vec![];
+    }
+    let mut matched: Vec<String> = config
+        .upstreams
+        .iter()
+        .filter(|(_, upstream)| {
+            upstream.addrs.iter().any(|addr| {
+                strip_upstream_addr_weight(addr)
+                    .is_some_and(|endpoint| candidates.contains(endpoint))
+            })
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
+    matched.sort();
+    matched
+}
+
+async fn query_docker_containers_for_config(
+    socket_override: Option<&str>,
+    config: &PingapConfig,
+    read_only: bool,
+) -> DockerContainersResponse {
+    match pingap_discovery::list_local_docker_containers(socket_override).await
+    {
+        Ok(list) => {
+            let containers = list
+                .into_iter()
+                .map(|container| {
+                    let matched_upstreams =
+                        find_matched_upstreams(&container, config);
+                    AdminDockerContainer {
+                        id: container.id,
+                        name: container.name,
+                        image: container.image,
+                        state: container.state,
+                        status: container.status,
+                        ports: container.ports,
+                        network_ips: container.network_ips,
+                        labels: (!read_only).then_some(container.labels),
+                        suggested_upstream: container.suggested_upstream,
+                        matched_upstreams,
+                    }
+                })
+                .collect();
+            DockerContainersResponse {
+                available: true,
+                error: None,
+                containers,
+            }
+        },
+        Err(err) => DockerContainersResponse {
+            available: false,
+            error: Some(err.to_string()),
+            containers: vec![],
+        },
+    }
+}
+
+async fn docker_containers_response(
+    manager: &ConfigManager,
+    read_only: bool,
+) -> HttpResponse {
+    let stored_config = match manager.load_all().await {
+        Ok(doc) if !doc.upstreams.as_ref().is_none_or(|map| map.is_empty()) => {
+            tokio::task::spawn_blocking(move || {
+                doc.to_running_config(pingap_config::MissingReference::Keep)
+            })
+            .await
+            .ok()
+            .and_then(|res| res.ok())
+        },
+        _ => None,
+    };
+    let current = manager.get_current_config();
+    let config_ref = stored_config.as_ref().unwrap_or(current.as_ref());
+    let payload =
+        query_docker_containers_for_config(None, config_ref, read_only).await;
+    HttpResponse::try_from_json(&payload)
+        .unwrap_or(HttpResponse::unknown_error("Json serde fail"))
 }
 
 async fn lookup_cache_response(
@@ -10201,6 +10353,7 @@ readonly_tokens = ["ro:{}"]
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("pingap.toml");
         std::fs::write(&file, "[basic]\nname = \"auth-flag\"\n").unwrap();
+        try_init_config_manager(&file.to_string_lossy()).unwrap();
         let manager = Arc::new(
             pingap_config::new_file_config_manager(file.to_str().unwrap())
                 .unwrap(),
@@ -10250,5 +10403,179 @@ readonly_tokens = ["ro:{}"]
         assert_eq!(1, ro_tok_admin.tokens.len());
         let ro_tok_json = ro_tok_admin.basic_info_json(true).await.unwrap();
         assert_eq!(true, ro_tok_json["admin_auth_enabled"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_docker_containers_endpoint_matching_and_readonly_labels() {
+        use std::collections::BTreeMap;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let tempdir = tempfile::tempdir().unwrap();
+        let missing_sock = tempdir.path().join("missing.sock");
+        let cfg = pingap_config::PingapTomlConfig::from_toml(
+            r#"
+[upstreams.web_up]
+addrs = ["127.0.0.1:8080 3"]
+
+[upstreams.net_up]
+addrs = ["172.18.0.5:3000"]
+
+[upstreams.other_up]
+addrs = ["10.9.9.9:9999"]
+"#,
+        )
+        .unwrap()
+        .to_running_config(pingap_config::MissingReference::Refuse)
+        .unwrap();
+
+        let unavailable = super::query_docker_containers_for_config(
+            Some(missing_sock.to_str().unwrap()),
+            &cfg,
+            false,
+        )
+        .await;
+        assert_eq!(false, unavailable.available);
+        assert!(unavailable.error.is_some());
+        assert!(unavailable.containers.is_empty());
+
+        let sock_path = tempdir.path().join("docker.sock");
+        let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+        let payload = r#"[
+  {
+    "Id": "abcdef0123456789",
+    "Names": ["/api-svc"],
+    "Image": "api:latest",
+    "State": "running",
+    "Status": "Up 1h",
+    "Ports": [
+      { "PrivatePort": 3000, "PublicPort": 8080, "IP": "0.0.0.0", "Type": "tcp" }
+    ],
+    "NetworkSettings": {
+      "Networks": {
+        "appnet": { "IPAddress": "172.18.0.5" }
+      }
+    },
+    "Labels": {
+      "pingap.host": "api.example.com",
+      "API_TOKEN": "should-be-filtered"
+    }
+  }
+]"#;
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 1024];
+                    loop {
+                        let n = stream.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                        payload.len()
+                    );
+                    let _ = stream.write_all(reply.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let rw_res = super::query_docker_containers_for_config(
+            Some(sock_path.to_str().unwrap()),
+            &cfg,
+            false,
+        )
+        .await;
+        assert_eq!(true, rw_res.available);
+        assert_eq!(None, rw_res.error);
+        assert_eq!(1, rw_res.containers.len());
+        assert_eq!(
+            vec!["net_up".to_string(), "web_up".to_string()],
+            rw_res.containers[0].matched_upstreams
+        );
+        assert_eq!(
+            Some(BTreeMap::from([(
+                "pingap.host".to_string(),
+                "api.example.com".to_string()
+            )])),
+            rw_res.containers[0].labels
+        );
+
+        let ro_res = super::query_docker_containers_for_config(
+            Some(sock_path.to_str().unwrap()),
+            &cfg,
+            true,
+        )
+        .await;
+        srv.abort();
+        assert_eq!(true, ro_res.available);
+        assert_eq!(None, ro_res.containers[0].labels);
+        let ro_json = serde_json::to_value(&ro_res).unwrap();
+        assert_eq!(
+            false,
+            ro_json["containers"][0]
+                .as_object()
+                .unwrap()
+                .contains_key("labels")
+        );
+
+        // Verify HTTP handler allowlist allows read_only and returns 200 JSON.
+        let cfg_file = tempdir.path().join("pingap.toml");
+        std::fs::write(&cfg_file, "[basic]\nname = \"docker-http\"\n").unwrap();
+        try_init_config_manager(&cfg_file.to_string_lossy()).unwrap();
+        let manager = Arc::new(
+            pingap_config::new_file_config_manager(cfg_file.to_str().unwrap())
+                .unwrap(),
+        );
+        let rw_tok = "rw-docker-tok";
+        let ro_tok = "ro-docker-tok";
+        let admin_conf = toml::from_str::<PluginConf>(&format!(
+            r#"
+category = "admin"
+path = "/"
+tokens = ["rw:{}"]
+readonly_tokens = ["ro:{}"]
+"#,
+            Sha256::digest(rw_tok.as_bytes()).encode_hex::<String>(),
+            Sha256::digest(ro_tok.as_bytes()).encode_hex::<String>(),
+        ))
+        .unwrap();
+        let mut admin = AdminServe::try_from(&admin_conf).unwrap();
+        admin.manager = manager;
+
+        let ro_http = call_with_headers(
+            &admin,
+            "GET",
+            "/api/docker/containers",
+            &[("Authorization", &format!("Bearer {ro_tok}"))],
+            "",
+        )
+        .await;
+        assert_eq!(200, ro_http.status.as_u16());
+        let parsed: super::DockerContainersResponse =
+            serde_json::from_slice(&ro_http.body).unwrap();
+        for c in &parsed.containers {
+            assert_eq!(None, c.labels);
+        }
+
+        let rw_http = call_with_headers(
+            &admin,
+            "GET",
+            "/api/docker/containers",
+            &[("Authorization", &format!("Bearer {rw_tok}"))],
+            "",
+        )
+        .await;
+        assert_eq!(200, rw_http.status.as_u16());
     }
 }

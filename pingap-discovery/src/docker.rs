@@ -23,7 +23,8 @@ use pingap_core::{NotificationData, NotificationLevel, NotificationSender};
 use pingora::lb::discovery::ServiceDiscovery;
 use pingora::lb::{Backend, Backends};
 use pingora::protocols::l4::socket::SocketAddr;
-use std::collections::{BTreeSet, HashMap};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -514,6 +515,215 @@ pub fn new_docker_discover_backends(discovery: &Discovery) -> Result<Backends> {
     Ok(backends)
 }
 
+/// Port mapping reported for a running local Docker container.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LocalDockerPort {
+    pub ip: Option<String>,
+    pub private_port: u16,
+    pub public_port: Option<u16>,
+    pub r#type: String,
+}
+
+/// Summary of a running local Docker container for Admin UI discovery.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LocalDockerContainer {
+    pub id: String,
+    pub name: String,
+    pub image: String,
+    pub state: String,
+    pub status: String,
+    pub ports: Vec<LocalDockerPort>,
+    pub network_ips: Vec<String>,
+    pub labels: BTreeMap<String, String>,
+    pub suggested_upstream: Option<String>,
+}
+
+fn clean_container_id(raw: Option<&str>) -> String {
+    raw.unwrap_or_default().trim().chars().take(12).collect()
+}
+
+fn clean_container_name(names: Option<&[String]>, short_id: &str) -> String {
+    names
+        .and_then(|list| {
+            list.iter()
+                .map(|n| n.trim().trim_start_matches('/'))
+                .find(|n| !n.is_empty())
+        })
+        .map_or_else(|| short_id.to_string(), str::to_string)
+}
+
+fn extract_network_ips(
+    settings: Option<&bollard::models::ContainerSummaryNetworkSettings>,
+) -> Vec<String> {
+    let mut ips = BTreeSet::new();
+    if let Some(networks) = settings.and_then(|s| s.networks.as_ref()) {
+        for network in networks.values() {
+            if let Some(ip) = network
+                .ip_address
+                .as_deref()
+                .map(str::trim)
+                .filter(|ip| !ip.is_empty())
+            {
+                ips.insert(ip.to_string());
+            }
+        }
+    }
+    ips.into_iter().collect()
+}
+
+fn is_sensitive_label_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    ["secret", "password", "passwd", "token", "key"]
+        .iter()
+        .any(|part| lower.contains(part))
+}
+
+fn extract_container_labels(
+    labels: Option<HashMap<String, String>>,
+) -> BTreeMap<String, String> {
+    let Some(raw) = labels else {
+        return BTreeMap::new();
+    };
+    raw.into_iter()
+        .filter(|(k, _)| !is_sensitive_label_key(k))
+        .collect()
+}
+
+fn extract_container_ports(
+    ports: Option<Vec<bollard::models::PortSummary>>,
+) -> Vec<LocalDockerPort> {
+    let mut mapped: Vec<LocalDockerPort> = ports
+        .unwrap_or_default()
+        .into_iter()
+        .map(|port| LocalDockerPort {
+            ip: port
+                .ip
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            private_port: port.private_port,
+            public_port: port.public_port.filter(|p| *p > 0),
+            r#type: port
+                .typ
+                .map(|t| t.to_string())
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| "tcp".to_string()),
+        })
+        .collect();
+    mapped.sort_by(|a, b| {
+        a.public_port
+            .is_none()
+            .cmp(&b.public_port.is_none())
+            .then_with(|| {
+                a.public_port
+                    .unwrap_or(u16::MAX)
+                    .cmp(&b.public_port.unwrap_or(u16::MAX))
+            })
+            .then_with(|| a.private_port.cmp(&b.private_port))
+            .then_with(|| a.r#type.cmp(&b.r#type))
+            .then_with(|| a.ip.cmp(&b.ip))
+    });
+    mapped.dedup();
+    mapped
+}
+
+fn format_host_port(host: &str, port: u16) -> String {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return std::net::SocketAddr::new(ip, port).to_string();
+    }
+    format!("{host}:{port}")
+}
+
+fn compute_suggested_upstream(
+    ports: &[LocalDockerPort],
+    network_ips: &[String],
+) -> Option<String> {
+    let published = ports
+        .iter()
+        .find(|p| {
+            p.public_port.is_some() && p.r#type.eq_ignore_ascii_case("tcp")
+        })
+        .or_else(|| ports.iter().find(|p| p.public_port.is_some()));
+    if let Some(port) = published
+        && let Some(public_port) = port.public_port
+    {
+        let host = match port.ip.as_deref().map(str::trim) {
+            None | Some("" | "0.0.0.0" | "::" | "[::]") => "127.0.0.1",
+            Some(ip) => ip,
+        };
+        return Some(format_host_port(host, public_port));
+    }
+    let first_ip = network_ips.first()?;
+    let private = ports
+        .iter()
+        .find(|p| p.private_port > 0 && p.r#type.eq_ignore_ascii_case("tcp"))
+        .or_else(|| ports.iter().find(|p| p.private_port > 0))?;
+    Some(format_host_port(first_ip, private.private_port))
+}
+
+fn summary_to_local_container(
+    summary: bollard::models::ContainerSummary,
+) -> LocalDockerContainer {
+    let id = clean_container_id(summary.id.as_deref());
+    let name = clean_container_name(summary.names.as_deref(), &id);
+    let ports = extract_container_ports(summary.ports);
+    let network_ips = extract_network_ips(summary.network_settings.as_ref());
+    let labels = extract_container_labels(summary.labels);
+    let suggested_upstream = compute_suggested_upstream(&ports, &network_ips);
+    LocalDockerContainer {
+        id,
+        name,
+        image: summary.image.unwrap_or_default(),
+        state: summary.state.map(|s| s.to_string()).unwrap_or_default(),
+        status: summary.status.unwrap_or_default(),
+        ports,
+        network_ips,
+        labels,
+        suggested_upstream,
+    }
+}
+
+fn connect_docker_client(
+    socket_override: Option<&str>,
+) -> Result<bollard::Docker> {
+    match socket_override.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(path) => bollard::Docker::connect_with_unix(
+            path,
+            3,
+            bollard::API_DEFAULT_VERSION,
+        ),
+        None => bollard::Docker::connect_with_defaults(),
+    }
+    .map_err(|source| Error::Docker { source })
+}
+
+/// Lists running local Docker containers using a 3s timeout, deterministic
+/// port/IP sorting, sensitive label filtering, and `suggested_upstream`
+/// inference.
+pub async fn list_local_docker_containers(
+    socket_override: Option<&str>,
+) -> Result<Vec<LocalDockerContainer>> {
+    let docker = connect_docker_client(socket_override)?;
+    let summaries = tokio::time::timeout(
+        Duration::from_secs(3),
+        docker.list_containers(Some(ListContainersOptions::default())),
+    )
+    .await
+    .map_err(|_| Error::Invalid {
+        message: "docker container listing timed out after 3s".to_string(),
+    })?
+    .map_err(|source| Error::Docker { source })?;
+
+    let mut containers: Vec<LocalDockerContainer> = summaries
+        .into_iter()
+        .map(summary_to_local_container)
+        .collect();
+    containers
+        .sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+    Ok(containers)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -901,5 +1111,176 @@ mod tests {
             *event_cached.lock()
         );
         srv_handle.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_list_local_docker_containers_mock_and_missing_socket() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let tempdir = tempfile::tempdir().unwrap();
+        let missing = tempdir.path().join("does-not-exist.sock");
+        let missing_err =
+            list_local_docker_containers(Some(missing.to_str().unwrap()))
+                .await
+                .unwrap_err();
+        assert!(
+            matches!(missing_err, Error::Docker { .. }),
+            "{missing_err:?}"
+        );
+
+        let sock_path = tempdir.path().join("local-docker.sock");
+        let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+        let payload = r#"[
+  {
+    "Id": "abcdef0123456789abcdef0123456789",
+    "Names": ["/web-published"],
+    "Image": "nginx:1.27",
+    "State": "running",
+    "Status": "Up 2 hours",
+    "Ports": [
+      { "PrivatePort": 80, "PublicPort": 8080, "IP": "0.0.0.0", "Type": "tcp" },
+      { "PrivatePort": 443, "PublicPort": 8443, "IP": "192.168.1.5", "Type": "tcp" }
+    ],
+    "NetworkSettings": {
+      "Networks": {
+        "bridge": { "IPAddress": "172.17.0.2" }
+      }
+    },
+    "Labels": {
+      "pingap.host": "app.example.com",
+      "API_SECRET": "must-hide",
+      "DB_PASSWORD": "must-hide",
+      "LEGACY_PASSWD": "must-hide",
+      "AUTH_TOKEN": "must-hide",
+      "SIGNING_KEY": "must-hide",
+      "com.example.env": "prod"
+    }
+  },
+  {
+    "Id": "11223344556677889900",
+    "Names": ["/internal-api"],
+    "Image": "ghcr.io/example/api:v2",
+    "State": "running",
+    "Status": "Up 10 minutes",
+    "Ports": [
+      { "PrivatePort": 3000, "Type": "tcp" }
+    ],
+    "NetworkSettings": {
+      "Networks": {
+        "znet": { "IPAddress": "172.20.0.8" },
+        "anet": { "IPAddress": "172.18.0.5" }
+      }
+    }
+  },
+  {
+    "Id": "99887766554433221100",
+    "Names": ["/explicit-bind"],
+    "Image": "redis:7",
+    "State": "running",
+    "Status": "Up 5 minutes",
+    "Ports": [
+      { "PrivatePort": 6379, "PublicPort": 16379, "IP": "10.0.0.12", "Type": "tcp" }
+    ],
+    "NetworkSettings": { "Networks": {} }
+  },
+  {
+    "Id": "55667788990011223344",
+    "Names": ["/ipv6-wildcard"],
+    "Image": "caddy:2",
+    "State": "running",
+    "Status": "Up 3 minutes",
+    "Ports": [
+      { "PrivatePort": 80, "PublicPort": 9090, "IP": "::", "Type": "tcp" }
+    ],
+    "NetworkSettings": { "Networks": {} }
+  },
+  {
+    "Id": "0000111122223333",
+    "Names": ["/no-endpoint"],
+    "Image": "busybox:latest",
+    "State": "running",
+    "Status": "Up 1 minute",
+    "Ports": [],
+    "NetworkSettings": { "Networks": {} }
+  }
+]"#;
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 1024];
+                    loop {
+                        let n = stream.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                        payload.len()
+                    );
+                    let _ = stream.write_all(reply.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let listed =
+            list_local_docker_containers(Some(sock_path.to_str().unwrap()))
+                .await
+                .unwrap();
+        srv.abort();
+
+        assert_eq!(5, listed.len());
+        // Sorted by name: explicit-bind, internal-api, ipv6-wildcard, no-endpoint, web-published.
+        assert_eq!("explicit-bind", listed[0].name);
+        assert_eq!(
+            Some("10.0.0.12:16379".to_string()),
+            listed[0].suggested_upstream
+        );
+
+        assert_eq!("internal-api", listed[1].name);
+        assert_eq!("112233445566", listed[1].id);
+        assert_eq!(
+            vec!["172.18.0.5".to_string(), "172.20.0.8".to_string()],
+            listed[1].network_ips
+        );
+        assert_eq!(
+            Some("172.18.0.5:3000".to_string()),
+            listed[1].suggested_upstream
+        );
+
+        assert_eq!("ipv6-wildcard", listed[2].name);
+        assert_eq!(
+            Some("127.0.0.1:9090".to_string()),
+            listed[2].suggested_upstream
+        );
+
+        assert_eq!("no-endpoint", listed[3].name);
+        assert_eq!(None, listed[3].suggested_upstream);
+
+        let web = &listed[4];
+        assert_eq!("web-published", web.name);
+        assert_eq!("abcdef012345", web.id);
+        assert_eq!("nginx:1.27", web.image);
+        assert_eq!("running", web.state);
+        assert_eq!("Up 2 hours", web.status);
+        assert_eq!(Some("127.0.0.1:8080".to_string()), web.suggested_upstream);
+        assert_eq!(
+            BTreeMap::from([
+                ("com.example.env".to_string(), "prod".to_string()),
+                ("pingap.host".to_string(), "app.example.com".to_string()),
+            ]),
+            web.labels
+        );
     }
 }

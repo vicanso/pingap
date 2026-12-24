@@ -2,6 +2,8 @@ import React, { useMemo, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Container,
   FolderOpen,
   Globe,
@@ -10,6 +12,7 @@ import {
   Lock,
   Play,
   Radio,
+  RefreshCw,
   Shield,
   Sparkles,
 } from "lucide-react";
@@ -22,7 +25,15 @@ import {
   encodeBasicAuthCredential,
   normalizeUpstreamAddressInput,
 } from "@/helpers/config-relations";
+import {
+  deriveContainerExposePlan,
+  formatDockerPorts,
+  isContainerExposed,
+  type DockerContainersResponse,
+  type LocalDockerContainer,
+} from "@/helpers/docker";
 import request from "@/helpers/request";
+import useBasicState from "@/states/basic";
 import useConfigState, {
   type QuickSitePayload,
   type Server,
@@ -134,6 +145,9 @@ interface QuickSiteWizardProps {
   onOpenChange?: (open: boolean) => void;
   defaultScenario?: QuickSiteScenario;
   hideTrigger?: boolean;
+  initialName?: string;
+  initialUpstreams?: string;
+  initialDomains?: string;
 }
 
 export function QuickSiteWizard({
@@ -143,10 +157,15 @@ export function QuickSiteWizard({
   onOpenChange: onOpenChangeProp,
   defaultScenario = "proxy",
   hideTrigger = false,
+  initialName,
+  initialUpstreams,
+  initialDomains,
 }: QuickSiteWizardProps) {
   const wizardI18n = useI18n("quickSite");
   const commonI18n = useI18n();
+  const sitesI18n = useI18n("sites");
   const navigate = useNavigate();
+  const readOnly = useBasicState((state) => state.data.read_only);
   const [config, createQuickSite, update] = useConfigState(
     useShallow((state) => [state.data, state.createQuickSite, state.update]),
   );
@@ -212,12 +231,27 @@ export function QuickSiteWizard({
     useState<RouteMatchResponse | null>(null);
   const [routeVerifyError, setRouteVerifyError] = useState("");
 
-  const resetForm = () => {
-    setScenarioChoice(null);
-    setNameTouched(false);
-    setName("");
-    setDomainsInput("");
-    setUpstreamsInput("");
+  // Inline running Docker container picker
+  const [containerPickerOpen, setContainerPickerOpen] = useState(false);
+  const [loadingContainers, setLoadingContainers] = useState(false);
+  const [dockerResponse, setDockerResponse] =
+    useState<DockerContainersResponse | null>(null);
+  const [dockerError, setDockerError] = useState("");
+  const [selectedContainerId, setSelectedContainerId] = useState<string | null>(
+    null,
+  );
+
+  const resetForm = (overrides?: {
+    name?: string;
+    upstreams?: string;
+    domains?: string;
+    scenario?: QuickSiteScenario;
+  }) => {
+    setScenarioChoice(overrides?.scenario ?? null);
+    setNameTouched(Boolean(overrides?.name));
+    setName(overrides?.name ?? "");
+    setDomainsInput(overrides?.domains ?? "");
+    setUpstreamsInput(overrides?.upstreams ?? "");
     setCleanedUrls(false);
     setDirPath("");
     setSpaFallback(true);
@@ -245,10 +279,91 @@ export function QuickSiteWizard({
     setVerifyingRoute(false);
     setRouteVerifyResult(null);
     setRouteVerifyError("");
+    setContainerPickerOpen(false);
+    setSelectedContainerId(null);
+    setDockerResponse(null);
+    setDockerError("");
+  };
+
+  const initialSyncKey = `${open ? 1 : 0}|${defaultScenario}|${initialName ?? ""}|${initialUpstreams ?? ""}|${initialDomains ?? ""}`;
+  const [prevInitialSyncKey, setPrevInitialSyncKey] = useState(initialSyncKey);
+  if (initialSyncKey !== prevInitialSyncKey) {
+    setPrevInitialSyncKey(initialSyncKey);
+    if (open) {
+      resetForm({
+        name: initialName ?? "",
+        upstreams: initialUpstreams ?? "",
+        domains: initialDomains ?? "",
+        scenario: defaultScenario,
+      });
+    }
+  }
+
+  const fetchContainers = async () => {
+    if (loadingContainers) {
+      return;
+    }
+    setLoadingContainers(true);
+    setDockerError("");
+    try {
+      const { data } = await request.get<DockerContainersResponse>(
+        "/docker/containers",
+      );
+      setDockerResponse(data);
+    } catch (err) {
+      setDockerError(formatError(err));
+    } finally {
+      setLoadingContainers(false);
+    }
+  };
+
+  const handleToggleContainerPicker = () => {
+    const next = !containerPickerOpen;
+    setContainerPickerOpen(next);
+    if (next && !dockerResponse && !loadingContainers) {
+      void fetchContainers();
+    }
+  };
+
+  const handleSelectContainer = (container: LocalDockerContainer) => {
+    if (readOnly) {
+      return;
+    }
+    const plan = deriveContainerExposePlan(container);
+    const useDockerLabel =
+      scenario === "docker" && plan.dockerLabelSelector.length > 0;
+    const chosenUpstream = useDockerLabel
+      ? plan.dockerLabelSelector
+      : plan.upstream;
+    if (!chosenUpstream) {
+      return;
+    }
+    if (plan.name) {
+      setName(plan.name);
+      setNameTouched(true);
+    }
+    if (plan.domains) {
+      setDomainsInput(plan.domains);
+    }
+    setUpstreamsInput(chosenUpstream);
+    setCleanedUrls(false);
+    setSelectedContainerId(container.id);
+    if (scenario === "docker" && !useDockerLabel) {
+      setScenarioChoice("proxy");
+    }
   };
 
   const handleOpenChange = (nextOpen: boolean) => {
-    resetForm();
+    if (nextOpen) {
+      resetForm({
+        name: initialName ?? "",
+        upstreams: initialUpstreams ?? "",
+        domains: initialDomains ?? "",
+        scenario: defaultScenario,
+      });
+    } else {
+      resetForm();
+    }
     setOpen(nextOpen);
   };
 
@@ -416,6 +531,9 @@ export function QuickSiteWizard({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (readOnly) {
+      return;
+    }
     const trimmedName = name.trim();
     const domains = splitCommaList(domainsInput);
 
@@ -1130,6 +1248,163 @@ export function QuickSiteWizard({
                 </div>
               )}
 
+              {(scenario === "proxy" || scenario === "docker") && (
+                <div className="space-y-2 rounded-md border border-border bg-surface-subtle/50 p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <button
+                      type="button"
+                      className="flex cursor-pointer items-center gap-1.5 text-xs font-medium text-foreground hover:text-primary"
+                      onClick={handleToggleContainerPicker}
+                    >
+                      <Container className="size-3.5 text-primary" />
+                      <span>{wizardI18n("pickContainerToggle")}</span>
+                      {containerPickerOpen ? (
+                        <ChevronUp className="size-3.5 text-muted-foreground" />
+                      ) : (
+                        <ChevronDown className="size-3.5 text-muted-foreground" />
+                      )}
+                    </button>
+                    {containerPickerOpen && (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        disabled={loadingContainers}
+                        className="h-6 cursor-pointer gap-1 px-2 text-[11.5px]"
+                        onClick={() => void fetchContainers()}
+                      >
+                        <RefreshCw
+                          className={cn(
+                            "size-3",
+                            loadingContainers && "animate-spin",
+                          )}
+                        />
+                        {wizardI18n("pickContainerRefresh")}
+                      </Button>
+                    )}
+                  </div>
+
+                  {containerPickerOpen && (
+                    <div className="space-y-2 pt-1">
+                      {scenario === "docker" && (
+                        <p className="text-[11px] leading-relaxed text-muted-foreground">
+                          {wizardI18n("pickContainerDockerNote")}
+                        </p>
+                      )}
+                      {loadingContainers && !dockerResponse ? (
+                        <div className="flex items-center gap-2 py-2 text-xs text-muted-foreground">
+                          <LoaderCircle className="size-3.5 animate-spin" />
+                          <span>{wizardI18n("pickContainerLoading")}</span>
+                        </div>
+                      ) : dockerError ||
+                        (dockerResponse && !dockerResponse.available) ? (
+                        <div className="space-y-1 rounded border border-warn/40 bg-warn/10 p-2.5 text-xs">
+                          <p className="font-medium text-foreground">
+                            {wizardI18n("pickContainerUnavailable")}
+                          </p>
+                          {(dockerError || dockerResponse?.error) && (
+                            <p className="machine break-all text-[11px] text-muted-foreground">
+                              {dockerError || dockerResponse?.error}
+                            </p>
+                          )}
+                          <p className="text-[11px] text-muted-foreground">
+                            {wizardI18n("pickContainerSocketHint")}
+                          </p>
+                        </div>
+                      ) : !dockerResponse ||
+                        dockerResponse.containers.length === 0 ? (
+                        <p className="py-1 text-xs text-muted-foreground">
+                          {wizardI18n("pickContainerEmpty")}
+                        </p>
+                      ) : (
+                        <div className="max-h-56 space-y-1.5 overflow-y-auto overscroll-contain pr-0.5">
+                          {dockerResponse.containers.map((container) => {
+                            const plan = deriveContainerExposePlan(container);
+                            const canApply =
+                              scenario === "docker"
+                                ? Boolean(
+                                    plan.dockerLabelSelector || plan.upstream,
+                                  )
+                                : plan.canExpose;
+                            const displayTarget =
+                              scenario === "docker" && plan.dockerLabelSelector
+                                ? plan.dockerLabelSelector
+                                : plan.upstream;
+                            const portsText = formatDockerPorts(
+                              container.ports,
+                            ).join(", ");
+                            const exposed = isContainerExposed(container);
+                            const selected =
+                              selectedContainerId === container.id;
+
+                            return (
+                              <button
+                                key={container.id}
+                                type="button"
+                                disabled={readOnly || !canApply}
+                                onClick={() => handleSelectContainer(container)}
+                                className={cn(
+                                  "flex w-full cursor-pointer flex-col gap-1 rounded border px-2.5 py-2 text-left text-xs transition-colors disabled:cursor-not-allowed disabled:opacity-55",
+                                  selected
+                                    ? "border-primary bg-primary/8"
+                                    : "border-border bg-card hover:border-primary/50 hover:bg-accent/40",
+                                )}
+                              >
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <div className="flex min-w-0 items-center gap-1.5">
+                                    <span className="machine truncate font-medium text-foreground">
+                                      {container.name}
+                                    </span>
+                                    {exposed && (
+                                      <Badge
+                                        variant="outline"
+                                        className="border-ok/30 bg-ok/10 text-[10.5px] font-normal text-ok"
+                                      >
+                                        {sitesI18n("dockerAlreadyExposed")}
+                                      </Badge>
+                                    )}
+                                    {selected && (
+                                      <Badge className="text-[10.5px]">
+                                        {wizardI18n("pickContainerSelected")}
+                                      </Badge>
+                                    )}
+                                  </div>
+                                  <span className="machine shrink-0 text-[11px] font-medium text-primary">
+                                    {displayTarget ||
+                                      wizardI18n("pickContainerNoEndpoint")}
+                                  </span>
+                                </div>
+                                <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-muted-foreground">
+                                  <span className="machine truncate">
+                                    {container.image}
+                                  </span>
+                                  <span>{container.status || container.state}</span>
+                                  {portsText && (
+                                    <span className="machine truncate">
+                                      {portsText}
+                                    </span>
+                                  )}
+                                  {exposed && (
+                                    <span className="machine truncate text-ok">
+                                      {wizardI18n("pickContainerMatchedHint", {
+                                        upstreams:
+                                          container.matched_upstreams.join(
+                                            ", ",
+                                          ),
+                                      })}
+                                    </span>
+                                  )}
+                                </div>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+
               {scenario === "auth_app" && (
                 <div className="space-y-3 rounded-md border border-border bg-surface-subtle/50 p-3">
                   <div className="space-y-1.5">
@@ -1509,7 +1784,7 @@ export function QuickSiteWizard({
               >
                 {commonI18n("cancel")}
               </Button>
-              <Button type="submit" disabled={submitting}>
+              <Button type="submit" disabled={submitting || readOnly}>
                 {submitting && <LoaderCircle className="size-4 animate-spin" />}
                 {wizardI18n("submit")}
               </Button>

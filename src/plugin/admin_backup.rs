@@ -2120,6 +2120,7 @@ auto_backup_passphrase = "ultra-secret-passphrase"
             backup_dir.path().display()
         );
         let (_cfg_dir, manager) = setup_manager(&toml).await;
+        let _ = crate::config_manager::try_init_memory_config_manager("", None);
         let admin_conf = toml::from_str::<pingap_config::PluginConf>(&format!(
             r#"
 category = "admin"
