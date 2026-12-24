@@ -8500,20 +8500,35 @@ addr = "127.0.0.1:6188"
         pingap_core::touch_live_tail_lease(0);
         pingap_core::set_live_tail_sample_rate(100);
         let _reset = ResetLiveTail;
+        pingap_performance::set_traffic_enabled(true);
 
         let server = new_server();
 
         // 1. Inactive live tail: should_sample_live_request() is false and no entry is buffered.
         assert_eq!(false, pingap_core::should_sample_live_request());
-        let (mut inactive_session, _client) = new_duplex_session(
-            "GET /inactive/path?token=1 HTTP/1.1\r\nHost: inactive.test\r\nUser-Agent: curl/8.0\r\nReferer: https://ref.example/page\r\nX-Forwarded-For: 198.51.100.10\r\n\r\n",
-        )
-        .await;
-        let mut inactive_ctx = Ctx::default();
-        inactive_ctx.state.status = Some(StatusCode::OK);
-        server
-            .logging(&mut inactive_session, None, &mut inactive_ctx)
+        let before_snap = pingap_performance::traffic_snapshot();
+        let burst = before_snap
+            .top_paths
+            .get(9)
+            .map_or(0, |item| item.requests)
+            .max(
+                before_snap
+                    .top_client_ips
+                    .get(9)
+                    .map_or(0, |item| item.requests),
+            )
+            + 32;
+        for _ in 0..burst {
+            let (mut inactive_session, _client) = new_duplex_session(
+                "GET /inactive/live-tail-top-n-probe?token=1 HTTP/1.1\r\nHost: inactive.test\r\nUser-Agent: curl/8.0\r\nReferer: https://ref.example/page\r\nX-Forwarded-For: 198.51.100.10\r\n\r\n",
+            )
             .await;
+            let mut inactive_ctx = Ctx::default();
+            inactive_ctx.state.status = Some(StatusCode::OK);
+            server
+                .logging(&mut inactive_session, None, &mut inactive_ctx)
+                .await;
+        }
         assert_eq!(
             true,
             pingap_core::query_live_requests(&pingap_core::LiveRequestFilter {
@@ -8527,15 +8542,16 @@ addr = "127.0.0.1:6188"
         let snap = pingap_performance::traffic_snapshot();
         assert_eq!(
             true,
-            snap.top_paths
-                .iter()
-                .any(|item| item.key == "/inactive/path")
+            snap.top_paths.iter().any(|item| {
+                item.key == "/inactive/live-tail-top-n-probe"
+                    && item.requests >= burst
+            })
         );
         assert_eq!(
             true,
-            snap.top_client_ips
-                .iter()
-                .any(|item| item.key == "198.51.100.10")
+            snap.top_client_ips.iter().any(|item| {
+                item.key == "198.51.100.10" && item.requests >= burst
+            })
         );
 
         // 2. Active live tail via subscriber: normal request is sampled and broadcast;

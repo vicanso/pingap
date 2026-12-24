@@ -3653,6 +3653,7 @@ mod tests {
 
     #[test]
     fn test_public_record_traffic_request_with_meta_and_wrapper() {
+        set_traffic_enabled(true);
         let mut ctx = Ctx::default();
         ctx.state.status = Some(pingora::http::StatusCode::OK);
         ctx.upstream.location = "pub_meta".into();
@@ -3661,41 +3662,67 @@ mod tests {
         let unique_path = format!("/meta-probe-{}", std::process::id());
         let unique_country = format!("X{}", std::process::id() % 90 + 10);
 
-        record_traffic_request_with_meta(
-            &ctx,
-            TrafficRequestMeta {
-                host: "meta.example.com",
-                path: &format!("{unique_path}?probe=1"),
-                client_ip: &unique_ip,
-                user_agent: "PostmanRuntime/7.36.0",
-                referer: "https://docs.example.com/start",
-                country: Some(&unique_country),
-                sent_bytes: 64,
-            },
-            None,
-        );
+        let before_snap = traffic_snapshot();
+        let burst = before_snap
+            .top_paths
+            .get(9)
+            .map_or(0, |item| item.requests)
+            .max(
+                before_snap
+                    .top_client_ips
+                    .get(9)
+                    .map_or(0, |item| item.requests),
+            )
+            .max(
+                before_snap
+                    .top_countries
+                    .get(9)
+                    .map_or(0, |item| item.requests),
+            )
+            + 16;
+
+        let path_with_query = format!("{unique_path}?probe=1");
+        for _ in 0..burst {
+            record_traffic_request_with_meta(
+                &ctx,
+                TrafficRequestMeta {
+                    host: "meta.example.com",
+                    path: &path_with_query,
+                    client_ip: &unique_ip,
+                    user_agent: "PostmanRuntime/7.36.0",
+                    referer: "https://docs.example.com/start",
+                    country: Some(&unique_country),
+                    sent_bytes: 64,
+                },
+                None,
+            );
+        }
         record_traffic_request(&ctx, Some("meta.example.com"), 32, None);
 
         let snap = traffic_snapshot();
         assert_eq!(
             true,
-            snap.top_paths.iter().any(|item| item.key == unique_path)
-        );
-        assert_eq!(
-            true,
-            snap.top_client_ips.iter().any(|item| item.key == unique_ip)
-        );
-        assert_eq!(
-            true,
-            snap.top_countries
+            snap.top_paths
                 .iter()
-                .any(|item| item.key == unique_country)
+                .any(|item| item.key == unique_path && item.requests >= burst)
+        );
+        assert_eq!(
+            true,
+            snap.top_client_ips
+                .iter()
+                .any(|item| item.key == unique_ip && item.requests >= burst)
+        );
+        assert_eq!(
+            true,
+            snap.top_countries.iter().any(|item| {
+                item.key == unique_country && item.requests >= burst
+            })
         );
         assert_eq!(
             true,
             snap.top_ua_categories
                 .iter()
-                .any(|item| item.key == "CLI" && item.requests >= 1)
+                .any(|item| item.key == "CLI" && item.requests >= burst)
         );
     }
 }
