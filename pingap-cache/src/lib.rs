@@ -252,9 +252,9 @@ struct MemoryCacheParams {
     max_size: Option<MaxSize>,
     mode: Option<String>,
 }
-impl TryFrom<&str> for MemoryCacheParams {
-    type Error = Error;
-    fn try_from(value: &str) -> Result<Self> {
+impl std::str::FromStr for MemoryCacheParams {
+    type Err = Error;
+    fn from_str(value: &str) -> Result<Self> {
         let params = if let Some((_, query)) = value.split_once('?') {
             serde_qs::from_str(query).map_err(|e| Error::Invalid {
                 message: format!("memory cache params {value} is invalid: {e}"),
@@ -263,6 +263,13 @@ impl TryFrom<&str> for MemoryCacheParams {
             MemoryCacheParams::default()
         };
         Ok(params)
+    }
+}
+
+impl TryFrom<&str> for MemoryCacheParams {
+    type Error = Error;
+    fn try_from(value: &str) -> Result<Self> {
+        <Self as std::str::FromStr>::from_str(value)
     }
 }
 

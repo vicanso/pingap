@@ -232,13 +232,20 @@ impl EtcdStorageParams {
     }
 }
 
-impl TryFrom<&str> for EtcdStorageParams {
-    type Error = Error;
-    fn try_from(value: &str) -> Result<Self> {
+impl std::str::FromStr for EtcdStorageParams {
+    type Err = Error;
+    fn from_str(value: &str) -> Result<Self> {
         let params = serde_qs::from_str(value).map_err(|e| Error::Invalid {
             message: e.to_string(),
         })?;
         Ok(params)
+    }
+}
+
+impl TryFrom<&str> for EtcdStorageParams {
+    type Error = Error;
+    fn try_from(value: &str) -> Result<Self> {
+        <Self as std::str::FromStr>::from_str(value)
     }
 }
 

@@ -269,9 +269,9 @@ pub(crate) struct FileCacheParams {
     max_size: Option<ByteSize>,
 }
 
-impl TryFrom<&str> for FileCacheParams {
-    type Error = Error;
-    fn try_from(value: &str) -> Result<Self> {
+impl std::str::FromStr for FileCacheParams {
+    type Err = Error;
+    fn from_str(value: &str) -> Result<Self> {
         let (dir, query) = value.split_once('?').unwrap_or((value, ""));
         let mut params = if query.is_empty() {
             FileCacheParams::default()
@@ -282,6 +282,13 @@ impl TryFrom<&str> for FileCacheParams {
         };
         params.directory = resolve_path(dir);
         Ok(params)
+    }
+}
+
+impl TryFrom<&str> for FileCacheParams {
+    type Error = Error;
+    fn try_from(value: &str) -> Result<Self> {
+        <Self as std::str::FromStr>::from_str(value)
     }
 }
 

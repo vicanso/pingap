@@ -291,9 +291,9 @@ fn parse_expect_status(
     Ok(ranges)
 }
 
-impl TryFrom<&str> for HealthCheckConf {
-    type Error = Error;
-    fn try_from(value: &str) -> Result<Self> {
+impl std::str::FromStr for HealthCheckConf {
+    type Err = Error;
+    fn from_str(value: &str) -> Result<Self> {
         let trimmed = value.trim();
         if trimmed.eq_ignore_ascii_case("none")
             || trimmed.eq_ignore_ascii_case("off")
@@ -486,6 +486,13 @@ impl TryFrom<&str> for HealthCheckConf {
             udp_send,
             udp_expect,
         })
+    }
+}
+
+impl TryFrom<&str> for HealthCheckConf {
+    type Error = Error;
+    fn try_from(value: &str) -> Result<Self> {
+        <Self as std::str::FromStr>::from_str(value)
     }
 }
 

@@ -688,7 +688,7 @@ fn connect_docker_client(
     socket_override: Option<&str>,
 ) -> Result<bollard::Docker> {
     match socket_override.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(path) => bollard::Docker::connect_with_unix(
+        Some(path) => bollard::Docker::connect_with_local(
             path,
             3,
             bollard::API_DEFAULT_VERSION,

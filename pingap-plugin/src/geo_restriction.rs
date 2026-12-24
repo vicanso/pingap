@@ -220,16 +220,24 @@ pub enum RestrictionCategory {
     Reporting,
 }
 
-impl TryFrom<&str> for RestrictionCategory {
-    type Error = String;
+impl std::str::FromStr for RestrictionCategory {
+    type Err = String;
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
         match value {
             "deny" => Ok(RestrictionCategory::Deny),
             "allow" => Ok(RestrictionCategory::Allow),
             "reporting" => Ok(RestrictionCategory::Reporting),
             _ => Err(format!("invalid restriction category: {value}")),
         }
+    }
+}
+
+impl TryFrom<&str> for RestrictionCategory {
+    type Error = String;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        <Self as std::str::FromStr>::from_str(value)
     }
 }
 
