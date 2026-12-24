@@ -47,8 +47,8 @@ use pingora::server::ShutdownWatch;
 use pingora::services::background::BackgroundService;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use tokio::time::interval;
 use tracing::{debug, error, info, warn};
@@ -1966,8 +1966,12 @@ pub struct AutoRestartService {
     running_hot_reload: AtomicBool,
     config_manager: Arc<ConfigManager>,
     log_reload_handle: LoggerReloadHandle,
-    current_log_level: ArcSwap<String>,
+    current_log_level: Arc<ArcSwap<String>>,
 }
+
+static LOG_RELOAD_STATE: LazyLock<
+    ArcSwapOption<(LoggerReloadHandle, Arc<ArcSwap<String>>)>,
+> = LazyLock::new(ArcSwapOption::empty);
 
 /// Creates a new auto-restart service that checks for config changes periodically
 pub fn new_auto_restart_service(
@@ -1976,12 +1980,18 @@ pub fn new_auto_restart_service(
     interval: Duration,
     only_hot_reload: bool,
 ) -> AutoRestartService {
-    let current_log_level = config_manager
-        .get_current_config()
-        .basic
-        .log_level
-        .clone()
-        .unwrap_or_default();
+    let current_log_level = Arc::new(ArcSwap::from_pointee(
+        config_manager
+            .get_current_config()
+            .basic
+            .log_level
+            .clone()
+            .unwrap_or_default(),
+    ));
+    LOG_RELOAD_STATE.store(Some(Arc::new((
+        log_reload_handle.clone(),
+        current_log_level.clone(),
+    ))));
 
     ONLY_HOT_RELOAD.store(only_hot_reload, Ordering::Relaxed);
     AutoRestartService {
@@ -1990,7 +2000,7 @@ pub fn new_auto_restart_service(
         running_hot_reload: AtomicBool::new(false),
         config_manager,
         log_reload_handle,
-        current_log_level: ArcSwap::from_pointee(current_log_level),
+        current_log_level,
     }
 }
 
@@ -2107,7 +2117,7 @@ impl BackgroundService for AutoRestartService {
 pub struct ConfigObserverService {
     config_manager: Arc<ConfigManager>,
     log_reload_handle: LoggerReloadHandle,
-    current_log_level: ArcSwap<String>,
+    current_log_level: Arc<ArcSwap<String>>,
     /// How often to check for changes
     interval: Duration,
     /// If true, only perform hot reloads when changes detected
@@ -2126,12 +2136,18 @@ pub fn new_observer_service(
     interval: Duration,
     only_hot_reload: bool,
 ) -> ConfigObserverService {
-    let current_log_level = config_manager
-        .get_current_config()
-        .basic
-        .log_level
-        .clone()
-        .unwrap_or_default();
+    let current_log_level = Arc::new(ArcSwap::from_pointee(
+        config_manager
+            .get_current_config()
+            .basic
+            .log_level
+            .clone()
+            .unwrap_or_default(),
+    ));
+    LOG_RELOAD_STATE.store(Some(Arc::new((
+        log_reload_handle.clone(),
+        current_log_level.clone(),
+    ))));
 
     ONLY_HOT_RELOAD.store(only_hot_reload, Ordering::Relaxed);
     ConfigObserverService {
@@ -2139,7 +2155,7 @@ pub fn new_observer_service(
         log_reload_handle,
         interval,
         only_hot_reload,
-        current_log_level: ArcSwap::from_pointee(current_log_level),
+        current_log_level,
         delay: AtomicU32::new(MIN_DELAY),
     }
 }
@@ -2389,7 +2405,13 @@ async fn run_diff_and_update_config(
 pub async fn trigger_hot_reload(
     config_manager: Arc<ConfigManager>,
 ) -> Option<PingapConfig> {
-    run_diff_and_update_config(config_manager, true).await
+    let new_config = run_diff_and_update_config(config_manager, true).await;
+    if let Some(ref cfg) = new_config
+        && let Some(state) = LOG_RELOAD_STATE.load_full()
+    {
+        reload_log_level(&state.0, &state.1, cfg);
+    }
+    new_config
 }
 
 /// Applies the log level of `new_config` when it differs from the one in

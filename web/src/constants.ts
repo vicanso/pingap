@@ -12,6 +12,10 @@ export function getPluginSteps(category: string) {
     ["request", "proxy_upstream", "response"],
     true,
   );
+  const allPluginSteps = newStringOptions(
+    ["request", "proxy_upstream", "response", "early_request"],
+    true,
+  );
 
   const pluginSupportSteps: Record<string, number[]> = {};
   pluginSupportSteps[PluginCategory.STATS] = [0, 1];
@@ -53,15 +57,15 @@ export function getPluginSteps(category: string) {
   pluginSupportSteps[PluginCategory.TOKEN_QUOTA] = [0, 1];
   pluginSupportSteps[PluginCategory.CREDENTIAL_POOL] = [0, 1];
   pluginSupportSteps[PluginCategory.LLM_ROUTER] = [0, 1];
-  pluginSupportSteps[PluginCategory.AUTO_BAN] = [0];
+  pluginSupportSteps[PluginCategory.AUTO_BAN] = [0, 3];
   pluginSupportSteps[PluginCategory.STATUS_PAGE] = [0];
 
   const steps = pluginSupportSteps[category];
   if (steps) {
     const arr: ExFormOption[] = [];
-    for (let index = 0; index < defaultPluginSteps.length; index++) {
+    for (let index = 0; index < allPluginSteps.length; index++) {
       if (steps.indexOf(index) !== -1) {
-        arr.push(defaultPluginSteps[index]);
+        arr.push(allPluginSteps[index]);
       }
     }
     return arr;

@@ -77,7 +77,7 @@ All assets are on the [releases page](https://github.com/vicanso/pingap/releases
 # public domain: certificate requested from Let's Encrypt (HTTP-01 on port 80)
 pingap --domain=pingap.io --upstream=192.168.1.1:3000
 
-# local development domains (.localhost, .local, private/loopback IPs):
+# local development domains (.localhost, .local, .home.arpa, private/loopback IPs):
 # automatically signs a trusted-by-export local Root CA cert without port 80 or Let's Encrypt
 pingap --domain=app.localhost --upstream=127.0.0.1:3000
 pingap --local-ca-export ./pingap-local-ca.pem
@@ -86,7 +86,7 @@ pingap --local-ca-export ./pingap-local-ca.pem
 pingap --domain=pingap.io --upstream=192.168.1.1:3000 --cert=/etc/ssl/pingap.io
 ```
 
-- Without `--cert`, local dev domains (`.localhost`, `.test`, `.local`, `.internal`, `.lan`, private/loopback IPs) automatically use Pingap's built-in local Root CA (`local_ca = true`, no port 80 listener needed); run `pingap --local-ca-export ./pingap-local-ca.pem` to export the public Root CA cert and print OS trust commands. Public domains use Let's Encrypt HTTP-01 (domain must resolve to this host with port 80 reachable; state kept in `~/.pingap/acme/<domains>.toml`).
+- Without `--cert`, local dev domains (`.localhost`, `.test`, `.local`, `.internal`, `.home.arpa`, `.lan`, private/loopback IPs) automatically use Pingap's built-in local Root CA (`local_ca = true`, no port 80 listener needed); run `pingap --local-ca-export ./pingap-local-ca.pem` to export the public Root CA cert and print OS trust commands. Public domains use Let's Encrypt HTTP-01 (domain must resolve to this host with port 80 reachable; state kept in `~/.pingap/acme/<domains>.toml`).
 - `--cert` is the certificate or the directory it is in (`fullchain.pem` / `privkey.pem`, `cert.pem` / `key.pem` and `tls.crt` / `tls.key` are found; `--key` names anything else). `--upstream` and `--domain` take lists separated by commas, `--addr` the address to listen on.
 - By default the configuration is made anew in memory at every start, so the admin cannot persist edits. Pass `--save-conf <path>` (a file, directory, or `etcd://` URL) to persist the generated configuration and run Pingap backed by that storage; on subsequent runs load it with `--conf`. For more than one server use `--conf`, which these flags cannot be combined with.
 

@@ -21,7 +21,9 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use http::header::{self, HeaderValue};
 use http::{Method, StatusCode};
-use pingap_config::{ConfigManager, LocationConf, PingapConfig, PluginConf};
+use pingap_config::{
+    ConfigManager, LocationConf, MissingReference, PingapConfig, PluginConf,
+};
 use pingap_core::{
     Ctx, HTTP_HEADER_NO_STORE, HttpResponse, PluginStep, RequestPluginResult,
     now_sec,
@@ -213,14 +215,22 @@ pub(super) fn build_portal_sites(
     sites
 }
 
-/// Loads stored config via `manager` and computes portal entries using live
-/// runtime upstream health and 1-hour traffic analytics.
+/// Computes portal entries from live running config when initialized,
+/// falling back to loading storage (for control-panel or uninitialized
+/// test managers) with `$ENV:`/`$FILE:` and `includes` resolved.
 pub(super) async fn build_portal_sites_for_manager(
     manager: &ConfigManager,
     include_all: bool,
 ) -> std::result::Result<Vec<PortalSite>, String> {
-    let raw = manager.load_all().await.map_err(|e| e.to_string())?;
-    let config = raw.to_pingap_config(false).map_err(|e| e.to_string())?;
+    let config = if manager.current_config_hash().is_some() {
+        manager.get_current_config()
+    } else {
+        let raw = manager.load_all().await.map_err(|e| e.to_string())?;
+        Arc::new(
+            raw.to_running_config(MissingReference::Keep)
+                .map_err(|e| e.to_string())?,
+        )
+    };
     let upstream_health = get_upstream_provider().healthy_status();
     let traffic_1h = traffic_snapshot_for(TrafficWindow::OneHour);
     Ok(build_portal_sites(
@@ -394,6 +404,9 @@ impl StatusPage {
         HttpResponse::try_from_json(&payload)
             .map(|mut resp| {
                 resp.max_age = Some(0);
+                resp.headers
+                    .get_or_insert_default()
+                    .push(HTTP_HEADER_NO_STORE.clone());
                 resp
             })
             .unwrap_or_else(|e| HttpResponse::unknown_error(e.to_string()))
@@ -422,23 +435,18 @@ fn summarize_overall_status(sites: &[PortalSite]) -> String {
     if sites.is_empty() {
         return "operational".to_string();
     }
-    let mut any_down = false;
-    let mut any_healthy_or_degraded = false;
-    let mut any_degraded = false;
+    let mut down = 0usize;
+    let mut degraded = 0usize;
     for site in sites {
         match site.status.as_str() {
-            "down" => any_down = true,
-            "degraded" => {
-                any_degraded = true;
-                any_healthy_or_degraded = true;
-            },
-            "healthy" => any_healthy_or_degraded = true,
+            "down" => down += 1,
+            "degraded" => degraded += 1,
             _ => {},
         }
     }
-    if any_down && !any_healthy_or_degraded {
+    if down == sites.len() {
         "down".to_string()
-    } else if any_down || any_degraded {
+    } else if down > 0 || degraded > 0 {
         "degraded".to_string()
     } else {
         "healthy".to_string()
@@ -464,7 +472,9 @@ fn is_safe_href(raw: &str) -> bool {
     let trimmed = raw.trim();
     trimmed.starts_with("https://")
         || trimmed.starts_with("http://")
-        || trimmed.starts_with('/')
+        || (trimmed.starts_with('/')
+            && !trimmed.starts_with("//")
+            && !trimmed.chars().any(|c| c.is_whitespace() || c.is_control()))
 }
 
 fn badge_label(status: &str) -> &'static str {
@@ -479,7 +489,7 @@ fn badge_label(status: &str) -> &'static str {
 
 fn badge_class(status: &str) -> &'static str {
     match status {
-        "healthy" => "ok",
+        "healthy" | "operational" => "ok",
         "degraded" => "warn",
         "down" => "down",
         _ => "neutral",
@@ -956,5 +966,94 @@ mod tests {
         assert!(first.get("status").is_none());
         assert!(first.get("healthy_backends").is_none());
         assert!(first.get("availability_1h").is_none());
+    }
+
+    #[tokio::test]
+    async fn test_portal_builder_uses_running_config_and_rejects_protocol_relative_href()
+     {
+        use pingap_config::new_file_config_manager;
+
+        assert_eq!(false, is_safe_href("//evil.example.com"));
+        assert_eq!(false, is_safe_href("/app\nLocation: x"));
+        assert_eq!(true, is_safe_href("/app"));
+        assert_eq!(true, is_safe_href("https://app.test"));
+        assert_eq!("ok", badge_class("operational"));
+        assert_eq!(
+            "degraded",
+            summarize_overall_status(&[
+                PortalSite {
+                    name: "s".to_string(),
+                    location: "s".to_string(),
+                    portal_name: None,
+                    description: None,
+                    portal_description: None,
+                    icon: None,
+                    portal_icon: None,
+                    url: None,
+                    portal_url: None,
+                    status: "static".to_string(),
+                    health: "static".to_string(),
+                    healthy_backends: 0,
+                    total_backends: 0,
+                    availability_1h: None,
+                },
+                PortalSite {
+                    name: "d".to_string(),
+                    location: "d".to_string(),
+                    portal_name: None,
+                    description: None,
+                    portal_description: None,
+                    icon: None,
+                    portal_icon: None,
+                    url: None,
+                    portal_url: None,
+                    status: "down".to_string(),
+                    health: "down".to_string(),
+                    healthy_backends: 0,
+                    total_backends: 1,
+                    availability_1h: None,
+                },
+            ])
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pingap.toml");
+        std::fs::write(
+            &file,
+            r#"
+[storages.portal_frag]
+category = "config"
+value = 'portal_show = true'
+
+[upstreams.api]
+addrs = ["127.0.0.1:8080"]
+
+[locations.env_site]
+upstream = "api"
+path = "/env"
+portal_name = "Env Site"
+portal_url = "https://resolved.app.test"
+includes = ["portal_frag"]
+"#,
+        )
+        .unwrap();
+        let manager = new_file_config_manager(&file.to_string_lossy()).unwrap();
+        let running = manager
+            .load_all()
+            .await
+            .unwrap()
+            .to_running_config(MissingReference::Keep)
+            .unwrap();
+        manager.set_current_config(running);
+
+        // Corrupt the on-disk TOML; public portal continues reading running config.
+        std::fs::write(&file, "[[[broken toml").unwrap();
+
+        let sites = build_portal_sites_for_manager(&manager, false)
+            .await
+            .unwrap();
+        assert_eq!(1, sites.len());
+        assert_eq!("Env Site", sites[0].name);
+        assert_eq!(Some("https://resolved.app.test".to_string()), sites[0].url);
     }
 }

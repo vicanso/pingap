@@ -1,5 +1,6 @@
 import { LoadingPage } from "@/components/loading";
 import { useI18n } from "@/i18n";
+import request from "@/helpers/request";
 import useBasicState from "@/states/basic";
 import useConfigState, { Certificate, CertificateInfo } from "@/states/config";
 import { ExForm, ExFormItem } from "@/components/ex-form";
@@ -9,7 +10,7 @@ import {
   newStringOptions,
   newBooleanOptions,
 } from "@/constants";
-import { daysUntil, omitEmptyArrayString } from "@/helpers/util";
+import { daysUntil, formatError, omitEmptyArrayString } from "@/helpers/util";
 import { cn } from "@/lib/utils";
 import { useSearchParams } from "react-router-dom";
 import { useShallow } from "zustand/react/shallow";
@@ -23,9 +24,132 @@ import {
 } from "@/components/config-entity-list";
 import { ConfigEntitySummary } from "@/components/config-entity-summary";
 import { sortIntoSections } from "@/components/ex-form-sections";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { CERTIFICATES } from "@/routers";
-import { AlertTriangle, Check } from "lucide-react";
+import {
+  AlertTriangle,
+  Check,
+  ClipboardCopy,
+  Download,
+  LoaderCircle,
+} from "lucide-react";
 import React from "react";
+import { toast } from "sonner";
+
+function triggerPemDownload(pem: string, filename: string) {
+  const blob = new Blob([pem], { type: "application/x-pem-file" });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = filename;
+  document.body.appendChild(anchor);
+  anchor.click();
+  document.body.removeChild(anchor);
+  URL.revokeObjectURL(url);
+}
+
+function LocalCaDownloadAction() {
+  const certificateI18n = useI18n("certificate");
+  const rootI18n = useI18n();
+  const [loading, setLoading] = React.useState(false);
+  const [open, setOpen] = React.useState(false);
+  const [instructions, setInstructions] = React.useState("");
+  const [pem, setPem] = React.useState("");
+
+  const handleDownload = async () => {
+    if (loading) {
+      return;
+    }
+    setLoading(true);
+    try {
+      const { data } = await request.get<{
+        pem: string;
+        instructions: string;
+      }>("/certificates/local-ca");
+      setPem(data.pem);
+      setInstructions(data.instructions);
+      triggerPemDownload(data.pem, "pingap-local-root-ca.pem");
+      setOpen(true);
+    } catch (err) {
+      toast.error(certificateI18n("localCaDownloadFail"), {
+        description: formatError(err),
+      });
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <>
+      <Button
+        type="button"
+        variant="outline"
+        size="sm"
+        className="cursor-pointer gap-1.5"
+        disabled={loading}
+        onClick={handleDownload}
+      >
+        {loading ? (
+          <LoaderCircle className="size-3.5 animate-spin" />
+        ) : (
+          <Download className="size-3.5" />
+        )}
+        <span>{certificateI18n("downloadLocalCa")}</span>
+      </Button>
+      <Dialog open={open} onOpenChange={setOpen}>
+        <DialogContent className="flex max-h-[85dvh] flex-col gap-0 overflow-hidden p-0 sm:max-w-xl">
+          <DialogHeader className="shrink-0 border-b border-border bg-surface-subtle px-5 py-4 pr-12 text-left">
+            <DialogTitle>{certificateI18n("localCaDialogTitle")}</DialogTitle>
+            <DialogDescription>
+              {certificateI18n("localCaDialogDesc")}
+            </DialogDescription>
+          </DialogHeader>
+          <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
+            <pre className="machine rounded-md border border-border bg-muted/40 p-3 text-xs whitespace-pre-wrap break-all text-foreground">
+              {instructions}
+            </pre>
+          </div>
+          <DialogFooter className="shrink-0 border-t border-border px-5 py-3">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="cursor-pointer gap-1.5"
+              onClick={() => {
+                if (pem) {
+                  triggerPemDownload(pem, "pingap-local-root-ca.pem");
+                }
+              }}
+            >
+              <Download className="size-3.5" />
+              <span>{certificateI18n("downloadLocalCa")}</span>
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              className="cursor-pointer gap-1.5"
+              onClick={async () => {
+                await navigator.clipboard.writeText(instructions).catch(() => undefined);
+                toast.success(rootI18n("header.copied"));
+              }}
+            >
+              <ClipboardCopy className="size-3.5" />
+              <span>{rootI18n("header.copy")}</span>
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </>
+  );
+}
 
 function getCertificateConfig(
   name: string,
@@ -150,6 +274,9 @@ export default function Certificates() {
     const hasExpiry = certificates.some((name) =>
       Boolean(infos[name]?.not_after),
     );
+    const hasLocalCa = certificates.some((name) =>
+      Boolean(values[name]?.local_ca),
+    );
     const columns: ConfigEntityColumn<Certificate>[] = [];
     if (hasDomains) {
       columns.push({
@@ -239,6 +366,7 @@ export default function Certificates() {
         names={certificates}
         values={values}
         columns={columns}
+        extraActions={hasLocalCa ? <LocalCaDownloadAction /> : undefined}
       />
     );
   }
@@ -590,13 +718,16 @@ export default function Certificates() {
       }
       actions={
         currentCertificate !== newCertificate ? (
-          <History
-            category="certificate"
-            name={currentCertificate}
-            onRestore={async (data) => {
-              await update("certificate", currentCertificate, data);
-            }}
-          />
+          <div className="flex items-center gap-2">
+            {certificateConfig.local_ca && <LocalCaDownloadAction />}
+            <History
+              category="certificate"
+              name={currentCertificate}
+              onRestore={async (data) => {
+                await update("certificate", currentCertificate, data);
+              }}
+            />
+          </div>
         ) : undefined
       }
     >

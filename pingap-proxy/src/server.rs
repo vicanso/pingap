@@ -2912,7 +2912,7 @@ fn record_request_telemetry(
                 client_ip: client_ip.as_ref(),
                 user_agent,
                 referer,
-                country: None,
+                country: ctx.conn.country.as_deref(),
                 sent_bytes,
             },
             e,

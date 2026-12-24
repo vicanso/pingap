@@ -21,9 +21,11 @@ use bytes::Bytes;
 use http::StatusCode;
 use pingap_config::{PluginCategory, PluginConf};
 use pingap_core::{
-    Ctx, HTTP_HEADER_CONTENT_TEXT, HttpResponse, Plugin, PluginStep,
-    RequestPluginResult, ResponsePluginResult, StrikeOutcome, StrikeParams,
-    ensure_client_ip, get_host, is_ip_banned, normalize_path, record_ip_strike,
+    AddrStr, Ctx, HTTP_HEADER_CONTENT_TEXT, HttpResponse, NotificationData,
+    NotificationLevel, Plugin, PluginStep, RequestPluginResult,
+    ResponsePluginResult, StrikeOutcome, StrikeParams,
+    ensure_verified_client_ip, get_host, is_ip_banned, normalize_path,
+    record_ip_strike, send_global_notification,
 };
 use pingap_util::IpRules;
 use pingora::http::ResponseHeader;
@@ -370,7 +372,7 @@ impl AutoBan {
         );
     }
 
-    fn handle_path_outcome(
+    async fn handle_path_outcome(
         &self,
         session: &Session,
         ctx: &Ctx,
@@ -388,6 +390,20 @@ impl AutoBan {
                     location = %ctx.upstream.location,
                     "ip auto-banned by path rule"
                 );
+                send_global_notification(NotificationData {
+                    category: CATEGORY.to_string(),
+                    level: NotificationLevel::Warn,
+                    title: format!("IP auto-banned: {}", entry.ip),
+                    message: format!(
+                        "ip: {}, hits: {}, expires_at: {}, location: {}, reason: {}",
+                        entry.ip,
+                        entry.hits,
+                        entry.expires_at,
+                        ctx.upstream.location,
+                        entry.reason
+                    ),
+                })
+                .await;
                 if self.dry_run.is_on() {
                     RequestPluginResult::Continue
                 } else {
@@ -412,7 +428,7 @@ impl AutoBan {
         }
     }
 
-    fn handle_status_outcome(
+    async fn handle_status_outcome(
         &self,
         session: &Session,
         ctx: &Ctx,
@@ -431,6 +447,20 @@ impl AutoBan {
                     location = %ctx.upstream.location,
                     "ip auto-banned by error status threshold"
                 );
+                send_global_notification(NotificationData {
+                    category: CATEGORY.to_string(),
+                    level: NotificationLevel::Warn,
+                    title: format!("IP auto-banned: {}", entry.ip),
+                    message: format!(
+                        "ip: {}, hits: {}, expires_at: {}, location: {}, reason: {}",
+                        entry.ip,
+                        entry.hits,
+                        entry.expires_at,
+                        ctx.upstream.location,
+                        entry.reason
+                    ),
+                })
+                .await;
             },
             StrikeOutcome::DryRunTriggered { ip, hits, reason } => {
                 let matched = format!("status:{status_code},hits:{hits}");
@@ -470,16 +500,10 @@ impl Plugin for AutoBan {
         if step != self.plugin_step {
             return Ok(RequestPluginResult::Skipped);
         }
-        let _ = ensure_client_ip(session, ctx);
-        let Some(ip_addr) = ctx
-            .conn
-            .client_ip
-            .as_ref()
-            .filter(|ip| !ip.is_empty())
-            .cloned()
-        else {
+        let ip_addr = AddrStr::from(ensure_verified_client_ip(session, ctx));
+        if ip_addr.is_empty() {
             return Ok(RequestPluginResult::Continue);
-        };
+        }
         let ip = ip_addr.as_str();
         if self.is_whitelisted(ip) {
             return Ok(RequestPluginResult::Continue);
@@ -507,12 +531,9 @@ impl Plugin for AutoBan {
                 source: CATEGORY,
                 dry_run: self.dry_run.is_on(),
             });
-            return Ok(self.handle_path_outcome(
-                session,
-                ctx,
-                matched_pattern,
-                outcome,
-            ));
+            return Ok(self
+                .handle_path_outcome(session, ctx, matched_pattern, outcome)
+                .await);
         }
         Ok(RequestPluginResult::Continue)
     }
@@ -528,16 +549,10 @@ impl Plugin for AutoBan {
         if !self.error_statuses.matches(status_code) {
             return Ok(ResponsePluginResult::Unchanged);
         }
-        let _ = ensure_client_ip(session, ctx);
-        let Some(ip_addr) = ctx
-            .conn
-            .client_ip
-            .as_ref()
-            .filter(|ip| !ip.is_empty())
-            .cloned()
-        else {
+        let ip_addr = AddrStr::from(ensure_verified_client_ip(session, ctx));
+        if ip_addr.is_empty() {
             return Ok(ResponsePluginResult::Unchanged);
-        };
+        }
         let ip = ip_addr.as_str();
         if self.is_whitelisted(ip) {
             return Ok(ResponsePluginResult::Unchanged);
@@ -556,7 +571,8 @@ impl Plugin for AutoBan {
             source: CATEGORY,
             dry_run: self.dry_run.is_on(),
         });
-        self.handle_status_outcome(session, ctx, status_code, outcome);
+        self.handle_status_outcome(session, ctx, status_code, outcome)
+            .await;
         Ok(ResponsePluginResult::Unchanged)
     }
 }
@@ -907,5 +923,103 @@ dry_run = true
                     && ev.message.contains("status 403")
             })
         );
+    }
+
+    #[tokio::test]
+    async fn test_auto_ban_ignores_spoofed_xff_and_emits_webhook_notification()
+    {
+        use parking_lot::Mutex;
+        use pingap_core::{
+            Notification, NotificationSender, set_global_notification_sender,
+        };
+        use std::sync::Arc;
+
+        struct CaptureSender(Arc<Mutex<Vec<NotificationData>>>);
+        #[async_trait]
+        impl Notification for CaptureSender {
+            async fn notify(&self, data: NotificationData) {
+                self.0.lock().push(data);
+            }
+        }
+        struct SenderGuard;
+        impl Drop for SenderGuard {
+            fn drop(&mut self) {
+                set_global_notification_sender(None);
+            }
+        }
+
+        let _guard = AUTO_BAN_TEST_LOCK.lock().await;
+        clear_all_bans();
+        let _clean = CleanBansGuard;
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let sender: NotificationSender =
+            Box::new(CaptureSender(captured.clone()));
+        set_global_notification_sender(Some(Arc::new(sender)));
+        let _sender_guard = SenderGuard;
+
+        let plugin = new_plugin(
+            r#"
+block_paths = ["/.env"]
+block_path_threshold = 1
+whitelist = ["10.0.0.0/8"]
+max_errors = 2
+error_statuses = "404"
+"#,
+        )
+        .unwrap();
+
+        // Untrusted peer spoofing both a whitelisted IP and a victim IP in XFF
+        // must ban the real peer (`198.51.100.77`) rather than trusting XFF.
+        let real_peer = "198.51.100.77";
+        let input = b"GET /.env HTTP/1.1\r\nHost: app.test\r\nX-Forwarded-For: 10.9.8.7, 203.0.113.55\r\n\r\n";
+        let mock_io = Builder::new().read(input).build();
+        let mut session = Session::new_h1(Box::new(mock_io));
+        session.read_request().await.unwrap();
+        let mut ctx = Ctx {
+            conn: ConnectionInfo {
+                remote_addr: Some(real_peer.into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let res = plugin
+            .handle_request(PluginStep::Request, &mut session, &mut ctx)
+            .await
+            .unwrap();
+        assert!(matches!(res, RequestPluginResult::Respond(_)));
+        assert_eq!(true, is_ip_banned(real_peer).is_some());
+        assert_eq!(None, is_ip_banned("203.0.113.55"));
+
+        // Also verify status-based automatic ban emits an auto_ban notification.
+        let peer_two = "198.51.100.78";
+        for _ in 0..2 {
+            let input2 = b"GET /missing HTTP/1.1\r\nHost: app.test\r\nX-Forwarded-For: 10.1.2.3\r\n\r\n";
+            let mock_io2 = Builder::new().read(input2).build();
+            let mut s2 = Session::new_h1(Box::new(mock_io2));
+            s2.read_request().await.unwrap();
+            let mut c2 = Ctx {
+                conn: ConnectionInfo {
+                    remote_addr: Some(peer_two.into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut resp = ResponseHeader::build(404, None).unwrap();
+            plugin
+                .handle_response(&mut s2, &mut c2, &mut resp)
+                .await
+                .unwrap();
+        }
+        assert_eq!(true, is_ip_banned(peer_two).is_some());
+
+        let events = captured.lock().clone();
+        assert_eq!(2, events.len());
+        assert_eq!("auto_ban", events[0].category);
+        assert_eq!(NotificationLevel::Warn, events[0].level);
+        assert_eq!(true, events[0].message.contains(real_peer));
+        assert_eq!("auto_ban", events[1].category);
+        assert_eq!(true, events[1].message.contains(peer_two));
     }
 }

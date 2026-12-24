@@ -282,8 +282,14 @@ function matchesLiveFilter(
   },
 ): boolean {
   const host = filter.host.trim().toLowerCase();
-  if (host && !entry.host.toLowerCase().includes(host)) {
-    return false;
+  if (host) {
+    const entryHost = entry.host.toLowerCase();
+    const matchExact = host.includes(":")
+      ? entryHost === host
+      : entryHost.split(":")[0] === host;
+    if (!matchExact) {
+      return false;
+    }
   }
   if (
     filter.method &&
@@ -642,6 +648,13 @@ export default function Diagnostics() {
             newlineIdx = buffer.indexOf("\n");
           }
         }
+        if (mounted && !controller.signal.aborted) {
+          setLiveStreamState("connecting");
+          await new Promise((resolve) => window.setTimeout(resolve, 1000));
+          if (mounted && !controller.signal.aborted) {
+            setLiveReconnectSeq((prev) => prev + 1);
+          }
+        }
       } catch (err) {
         if (
           !mounted ||
@@ -672,15 +685,18 @@ export default function Diagnostics() {
         : selectedServer;
     const targetMethod = entry.method || "GET";
     const targetHost = entry.host || "";
-    const targetUri = entry.uri || entry.path || "/";
+    const rawUri = entry.uri || entry.path || "/";
+    const qIdx = rawUri.indexOf("?");
+    const targetPath = qIdx === -1 ? rawUri : rawUri.slice(0, qIdx) || "/";
+    const targetQuery = qIdx === -1 ? "" : rawUri.slice(qIdx + 1);
 
     if (targetServer) {
       setServer(targetServer);
     }
     setMethod(targetMethod);
     setHost(targetHost);
-    setPath(targetUri);
-    setQuery("");
+    setPath(targetPath);
+    setQuery(targetQuery);
     setCookie("");
     setHeadersText("");
     handleTabChange("route-match");
@@ -689,7 +705,8 @@ export default function Diagnostics() {
       server: targetServer || undefined,
       method: targetMethod,
       host: targetHost.trim() || undefined,
-      path: targetUri,
+      path: targetPath,
+      query: targetQuery || undefined,
     });
   };
 

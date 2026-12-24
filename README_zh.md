@@ -77,7 +77,7 @@ curl -sSL https://raw.githubusercontent.com/vicanso/pingap/main/install.sh | sh
 # 公网域名：自动向 Let's Encrypt 申请（HTTP-01，需 80 端口可达）
 pingap --domain=pingap.io --upstream=192.168.1.1:3000
 
-# 本地开发域名（.localhost、.local、内网/回环 IP）：
+# 本地开发域名（.localhost、.local、.home.arpa、内网/回环 IP）：
 # 自动启用本地 Root CA 签发 HTTPS 证书，无需 80 端口与 Let's Encrypt
 pingap --domain=app.localhost --upstream=127.0.0.1:3000
 pingap --local-ca-export ./pingap-local-ca.pem
@@ -86,7 +86,7 @@ pingap --local-ca-export ./pingap-local-ca.pem
 pingap --domain=pingap.io --upstream=192.168.1.1:3000 --cert=/etc/ssl/pingap.io
 ```
 
-- 不带 `--cert` 时：若 `--domain` 为本地域名（`.localhost`、`.test`、`.local`、`.internal`、`.lan` 或私网/回环 IP），Pingap 自动启用内置本地开发 Root CA（`local_ca = true`，无需监听 80 端口）；可运行 `pingap --local-ca-export ./pingap-local-ca.pem` 导出公钥根证书并查看各系统信任命令。公网域名则通过 HTTP-01 向 Let's Encrypt 申请证书（域名须解析到本机且 80 端口可达，状态保存在 `~/.pingap/acme/<domains>.toml`）。
+- 不带 `--cert` 时：若 `--domain` 为本地域名（`.localhost`、`.test`、`.local`、`.internal`、`.home.arpa`、`.lan` 或私网/回环 IP），Pingap 自动启用内置本地开发 Root CA（`local_ca = true`，无需监听 80 端口）；可运行 `pingap --local-ca-export ./pingap-local-ca.pem` 导出公钥根证书并查看各系统信任命令。公网域名则通过 HTTP-01 向 Let's Encrypt 申请证书（域名须解析到本机且 80 端口可达，状态保存在 `~/.pingap/acme/<domains>.toml`）。
 - `--cert` 可以是证书文件或它所在的目录（自动识别 `fullchain.pem` / `privkey.pem`、`cert.pem` / `key.pem`、`tls.crt` / `tls.key`，其他命名用 `--key` 指定）。`--upstream` 和 `--domain` 是逗号分隔的列表，`--addr` 指定监听地址。
 - 默认情况下配置在每次启动时于内存中重新生成，不能通过管理后台持久化修改。传入 `--save-conf <path>`（文件、目录或 `etcd://` 地址）可将生成的配置落盘并以该持久化存储运行，后续可直接用 `--conf` 启动。超过一个 server 的需求请使用 `--conf`，它不能和这些参数同时使用。
 

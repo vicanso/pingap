@@ -49,7 +49,7 @@ webhook_notifications = [
 | `reload_config` / `reload_config_fail` | 热更新结果。存储里的配置校验不通过时、以及存储根本读不到时（etcd 不可达、文件权限被改）也会发 `reload_config_fail`：在开始出问题时发一次，不是每一轮都发。`--autoreload` 下出现了要用 HTTP-01 验证的证书（新增的，或者改成这种验证方式的）、而进程没有 80 端口的 server 时，也会发一条 `warn` 级别的 `reload_config_fail`；`--autoreload` 下出现其他只有重启才能生效的变更（server 的 `addr`、`[basic]` 的大部分键）时同样如此：消息里列出哪些变更在等重启，同一组变更只发一次 |
 | `restart` / `restart_fail` | 优雅重启结果 |
 | `abnormal_exit` | 上一次运行没有正常退出——崩溃、panic 或被强制结束——之后被监管方重新拉起，见[异常退出](#异常退出) |
-| `auto_ban` | 安全或限流策略触发自动封禁 |
+| `auto_ban` | 安全/限流策略触发 `auto_ban` 自动封禁，或通过 `POST /api/bans` 手动封禁客户端 IP |
 
 每条通知带类别、级别（`Info`、`Warn`、`Error`）、标题与消息。载荷还含主机名与本地 IP 列表，多实例部署时可区分报告节点。
 

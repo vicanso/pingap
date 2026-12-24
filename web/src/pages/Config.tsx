@@ -58,8 +58,10 @@ interface BackupDryRunSummary {
   categories_changed: string[] | number;
   items_added: number;
   items_updated: number;
+  items_removed?: number;
   items_unchanged: number;
   acme_files_count: number;
+  local_ca_files_count?: number;
   has_traffic_snapshot: boolean;
 }
 
@@ -600,6 +602,8 @@ export default function Config() {
         return t("configPage.snapshotSourceBeforeQuickSite");
       case "before_preset":
         return t("configPage.snapshotSourceBeforePreset");
+      case "before_restore":
+        return t("configPage.snapshotSourceBeforeRestore");
       default:
         return source;
     }
@@ -1364,6 +1368,14 @@ export default function Config() {
                           </div>
                           <div>
                             <div className="text-muted-foreground">
+                              {t("configPage.restoreItemsRemoved")}
+                            </div>
+                            <div className="figure text-base font-medium text-down">
+                              {(restoreDiff.items_removed ?? 0).toLocaleString()}
+                            </div>
+                          </div>
+                          <div>
+                            <div className="text-muted-foreground">
                               {t("configPage.restoreItemsUnchanged")}
                             </div>
                             <div className="figure text-base font-medium text-foreground">
@@ -1376,6 +1388,14 @@ export default function Config() {
                             </div>
                             <div className="figure text-base font-medium text-foreground">
                               {restoreDiff.acme_files_count.toLocaleString()}
+                            </div>
+                          </div>
+                          <div>
+                            <div className="text-muted-foreground">
+                              {t("configPage.restoreLocalCaFiles")}
+                            </div>
+                            <div className="figure text-base font-medium text-foreground">
+                              {(restoreDiff.local_ca_files_count ?? 0).toLocaleString()}
                             </div>
                           </div>
                           <div>

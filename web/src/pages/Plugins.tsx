@@ -261,6 +261,7 @@ export default function Plugins() {
     session_ttl: newZodDuration().optional(),
     ban_duration: newZodDuration().optional(),
     window: newZodDuration().optional(),
+    refresh_interval: newZodDuration().optional(),
   });
   let key = `${currentPlugin}-${version}`;
   if (currentPlugin == newPlugin) {
@@ -476,8 +477,12 @@ export default function Plugins() {
             name = value["_name_"] as string;
           }
           delete value["_name_"];
-          omitEmptyArrayString(value);
-          await update("plugin", name, value);
+          const data = {
+            ...pluginConfig,
+            ...value,
+          };
+          omitEmptyArrayString(data);
+          await update("plugin", name, data);
           if (currentPlugin === newPlugin) {
             setDraftName("");
             setCurrentCategory("");

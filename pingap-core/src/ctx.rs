@@ -417,6 +417,8 @@ pub struct ConnectionInfo {
     pub reused: bool,
     /// 1-based HTTP/1.x request index on the current downstream keep-alive connection.
     pub requests_on_connection: u32,
+    /// The ISO country code resolved for the client IP by a GeoIP plugin, if any.
+    pub country: Option<AddrStr>,
 }
 
 impl Default for ConnectionInfo {
@@ -437,6 +439,7 @@ impl Default for ConnectionInfo {
             proxy_protocol_tlvs: None,
             reused: false,
             requests_on_connection: 1,
+            country: None,
         }
     }
 }

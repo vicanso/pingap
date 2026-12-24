@@ -25,7 +25,7 @@
 # logs of the processes it ran.
 set -u
 
-CASES="samples proxy mcp compression retry_cache reload webhook abnormal_exit foreground proxy_protocol stream direction_d v017 v019 daemon restart restart_guard upgrade systemd"
+CASES="samples proxy mcp compression retry_cache reload webhook abnormal_exit foreground proxy_protocol stream direction_d v017 v019 v020 daemon restart restart_guard upgrade systemd"
 
 BIN_ARG=${1:-target/release/pingap}
 if [ ! -x "$BIN_ARG" ]; then
@@ -727,6 +727,7 @@ CONF
   pingap "$DIR/pingap.log" -c "$DIR/c" \
     --admin "admin:adminpass@127.0.0.1:$admin/?token=rw:$rw_sha&readonly_token=ro:$ro_sha&enable_mcp=true"
   wait_port "$admin" || fail "mcp admin listens on $admin"
+  wait_port "$proxy" || fail "mcp proxy listens on $proxy"
 
   expect "GET /api/basic reports mcp_enabled=true" ok "$(
     body -H "Authorization: Bearer $rw_tok" "http://127.0.0.1:$admin/api/basic" |
@@ -738,10 +739,10 @@ CONF
     "$(status -X POST -H 'Content-Type: application/json' -d '{}' "http://127.0.0.1:$admin/api/mcp")"
 
   expect "MCP initialize, notifications/initialized, tools/list, masking, upserts, guards, and snapshot restore" ok "$(
-    python3 - "$admin" "$rw_tok" "$ro_tok" "$up" <<'PY'
-import json, sys, urllib.error, urllib.request
+    python3 - "$admin" "$rw_tok" "$ro_tok" "$up" "$proxy" <<'PY'
+import json, sys, time, urllib.error, urllib.request
 
-port, rw_tok, ro_tok, up_port = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+port, rw_tok, ro_tok, up_port, proxy_port = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
 url = f"http://127.0.0.1:{port}/api/mcp"
 
 def post_mcp(token, payload):
@@ -781,19 +782,46 @@ assert st == 200 and init["result"]["protocolVersion"] == "2025-03-26", init
 st, notif = post_mcp(ro_tok, {"jsonrpc": "2.0", "method": "notifications/initialized"})
 assert st == 202 and notif is None, (st, notif)
 
-# 2. tools/list RO=12, RW=21 (no restart)
+# 2. tools/list RO=14, RW=23 (no restart)
 _, ro_tools = post_mcp(ro_tok, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
 ro_names = [t["name"] for t in ro_tools["result"]["tools"]]
-assert len(ro_names) == 12, ro_names
+assert len(ro_names) == 14, ro_names
 assert "upsert_config" not in ro_names, ro_names
 assert "get_upstreams_status" in ro_names, ro_names
 assert "get_cache_status" in ro_names and "lookup_cache" in ro_names, ro_names
+assert "get_recent_requests" in ro_names and "list_banned_ips" in ro_names, ro_names
 
 _, rw_tools = post_mcp(rw_tok, {"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
 rw_names = [t["name"] for t in rw_tools["result"]["tools"]]
-assert len(rw_names) == 21, rw_names
+assert len(rw_names) == 23, rw_names
 assert "create_snapshot" in rw_names and "purge_cache" in rw_names and "clear_traffic" in rw_names, rw_names
 assert not any("restart" in n for n in rw_names), rw_names
+
+# 2b. get_recent_requests activates lease, captures proxied request, and masks secrets for RO
+lease_res = call_tool(ro_tok, "get_recent_requests", {"lease_secs": 15, "limit": 5})
+lease_data = json.loads(lease_res["result"]["content"][0]["text"])
+assert lease_data["active"] is True, lease_data
+req_probe = urllib.request.Request(
+    f"http://127.0.0.1:{proxy_port}/mcp-probe?access_token=mcp-secret-999&ok=1",
+    headers={"Host": "mcp-live.local"},
+)
+with urllib.request.urlopen(req_probe, timeout=5) as pr:
+    assert pr.status == 200
+captured_ro = None
+for _ in range(15):
+    res = call_tool(ro_tok, "get_recent_requests", {"host": "mcp-live.local", "limit": 5})
+    data = json.loads(res["result"]["content"][0]["text"])
+    if data["requests"]:
+        captured_ro = data["requests"][0]
+        break
+    time.sleep(0.1)
+assert captured_ro is not None, "expected captured request via MCP get_recent_requests"
+assert captured_ro["path"] == "/mcp-probe", captured_ro
+assert "ok=1" in captured_ro["uri"] and "mcp-secret-999" not in captured_ro["uri"], captured_ro
+captured_rw = json.loads(
+    call_tool(rw_tok, "get_recent_requests", {"host": "mcp-live.local", "limit": 5})["result"]["content"][0]["text"]
+)["requests"][0]
+assert "mcp-secret-999" in captured_rw["uri"], captured_rw
 
 traffic_res = call_tool(ro_tok, "get_traffic", {"window": "24h"})
 traffic_data = json.loads(traffic_res["result"]["content"][0]["text"])
@@ -5077,6 +5105,579 @@ PY
 
   expect "v19 pingap process stayed alive across hot reloads" yes "$(alive "$v19_pid" && echo yes || echo no)"
   stop "$mock_pid"
+}
+
+# ---------------------------------------------------------------------------
+# v020: Local CA (.home.arpa + SNI-less IP + /certificates/local-ca), auto_ban
+# (trusted_proxies anti-spoof + webhook + DELETE /bans), live tail + SSE (no
+# compression, RO secret masking/sample_rate guard, disconnect cleanup), admin
+# TOTP (replay protection, interactive header, subpath cookie, /logout), full
+# encrypted backup/restore (dry_run items_removed, broken-ref refusal, $ENV: &
+# Local CA restoration, before_restore snapshot), status_page & webhook test.
+case_v020() {
+  if ! command -v python3 >/dev/null; then
+    skip "python3 is required for case_v020"
+    return 0
+  fi
+
+  local https_proxy=$((PORT_BASE + 500)) http_proxy=$((PORT_BASE + 501))
+  local up=$((PORT_BASE + 502)) wh_mock=$((PORT_BASE + 503))
+  local dst_http=$((PORT_BASE + 504))
+  local rw_tok="v20-rw-tok" ro_tok="v20-ro-tok" rw_sha ro_sha
+  local totp_secret="JBSWY3DPEHPK3PXP"
+  local admin_b64 ro_b64
+  rw_sha=$(printf '%s' "$rw_tok" | python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')
+  ro_sha=$(printf '%s' "$ro_tok" | python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')
+  admin_b64=$(printf 'v20rw:rwpass123' | python3 -c 'import base64,sys; print(base64.b64encode(sys.stdin.buffer.read()).decode())')
+  ro_b64=$(printf 'v20ro:ropass123' | python3 -c 'import base64,sys; print(base64.b64encode(sys.stdin.buffer.read()).decode())')
+
+  mkdir -p "$DIR/home" "$DIR/local-ca" "$DIR/acme" "$DIR/state" "$DIR/c"
+  mkdir -p "$DIR/dst_home" "$DIR/dst-local-ca" "$DIR/dst-acme" "$DIR/dst_c"
+  printf 'X-Test-Ref: v20-file-header\n' >"$DIR/wh_header.txt"
+
+  backend "$up" b_v20
+  cat >"$DIR/wh_mock.py" <<'PY'
+import json, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+log_path = sys.argv[2]
+
+class H(BaseHTTPRequestHandler):
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", "0") or "0")
+        body = self.rfile.read(n).decode("utf-8", errors="replace")
+        rec = {
+            "path": self.path,
+            "headers": {k.lower(): v for k, v in self.headers.items()},
+            "body": body,
+        }
+        with open(log_path, "a") as f:
+            f.write(json.dumps(rec) + "\n")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", "11")
+        self.end_headers()
+        self.wfile.write(b'{"ok":true}')
+
+    def log_message(self, *args):
+        pass
+
+HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+PY
+  run_bg "$DIR/wh_mock.out" python3 -u "$DIR/wh_mock.py" "$wh_mock" "$DIR/state/webhooks.jsonl"
+  wait_port "$wh_mock" || fail "v020 webhook mock listens on $wh_mock"
+
+  cat >"$DIR/c/basic.toml" <<CONF
+[basic]
+log_level = "info"
+auto_restart_check_interval = "1s"
+pid_file = "$DIR/pingap.pid"
+upgrade_sock = "$DIR/pingap_upgrade.sock"
+webhook = "\$ENV:V020_WH_URL"
+webhook_type = "normal"
+webhook_notifications = ["auto_ban"]
+webhook_batch_window = "0s"
+webhook_secret = "stored-secret-should-clear"
+webhook_headers = ["\$FILE:$DIR/wh_header.txt"]
+CONF
+
+  cat >"$DIR/c/upstreams.toml" <<CONF
+[upstreams.app_up]
+addrs = ["127.0.0.1:$up"]
+CONF
+
+  cat >"$DIR/c/certificates.toml" <<'CONF'
+[certificates.local_dev]
+domains = "app.home.arpa, 127.0.0.1"
+local_ca = true
+CONF
+
+  cat >"$DIR/c/plugins.toml" <<CONF
+[plugins.v20_comp]
+category = "compression"
+step = "request"
+gzip_level = 6
+br_level = 6
+
+[plugins.v20_admin]
+category = "admin"
+path = "/admin"
+totp_secret = "$totp_secret"
+authorizations = ["$admin_b64"]
+readonly_authorizations = ["$ro_b64"]
+tokens = ["rw:$rw_sha"]
+readonly_tokens = ["ro:$ro_sha"]
+
+[plugins.v20_ban]
+category = "auto_ban"
+step = "early_request"
+ban_duration = "5m"
+window = "1m"
+max_errors = 5
+block_path_threshold = 1
+block_paths = ["/.env"]
+
+[plugins.v20_status]
+category = "status_page"
+path = "/status"
+title = "V020 Gateway Status"
+refresh_interval = "15s"
+CONF
+
+  cat >"$DIR/c/locations.toml" <<'CONF'
+[locations.admin_loc]
+path = "/admin"
+plugins = ["v20_comp", "v20_admin"]
+weight = 100
+
+[locations.status_loc]
+path = "/status"
+plugins = ["v20_status"]
+weight = 90
+
+[locations.ban_app]
+path = "/app"
+upstream = "app_up"
+plugins = ["v20_ban"]
+portal_show = true
+portal_name = "Public App"
+portal_description = "Edge App"
+portal_url = "https://app.home.arpa/app"
+weight = 50
+
+[locations.root_app]
+path = "/"
+upstream = "app_up"
+plugins = ["v20_ban"]
+weight = 10
+CONF
+
+  cat >"$DIR/c/servers.toml" <<CONF
+[servers.https_srv]
+addr = "127.0.0.1:$https_proxy"
+global_certificates = true
+locations = ["admin_loc", "status_loc", "ban_app", "root_app"]
+
+[servers.http_srv]
+addr = "127.0.0.1:$http_proxy"
+locations = ["admin_loc", "status_loc", "ban_app", "root_app"]
+CONF
+
+  run_bg "$DIR/pingap.log" env \
+    HOME="$DIR/home" \
+    PINGAP_HOME="$DIR/home" \
+    PINGAP_LOCAL_CA_DIR="$DIR/local-ca" \
+    PINGAP_ACME_DIR="$DIR/acme" \
+    V020_WH_URL="http://127.0.0.1:$wh_mock/hook" \
+    "$BIN" --autoreload -c "$DIR/c"
+  local v20_pid=$LAST_PID
+  wait_port "$https_proxy" || fail "v020 https proxy listens on $https_proxy"
+  wait_port "$http_proxy" || fail "v020 http proxy listens on $http_proxy"
+
+  expect "Local CA HTTPS, GET /certificates/local-ca, auto_ban, live SSE, TOTP, status_page, and webhook test" ok "$(
+    python3 - "$https_proxy" "$http_proxy" "$wh_mock" "$rw_tok" "$ro_tok" "$totp_secret" "$DIR" "$DIR/state/webhooks.jsonl" <<'PY'
+import base64, hashlib, hmac, json, os, socket, ssl, struct, sys, time, urllib.error, urllib.request
+
+https_p, http_p, wh_p, rw_tok, ro_tok, totp_b32, workdir, wh_log = sys.argv[1:9]
+base_http = f"http://127.0.0.1:{http_p}"
+
+def req_json(url, method="GET", headers=None, data=None):
+    hdrs = dict(headers or {})
+    body_bytes = json.dumps(data).encode() if isinstance(data, (dict, list)) else data
+    if isinstance(data, (dict, list)):
+        hdrs.setdefault("Content-Type", "application/json")
+    r = urllib.request.Request(url, data=body_bytes, method=method, headers=hdrs)
+    try:
+        with urllib.request.urlopen(r, timeout=8) as resp:
+            raw = resp.read().decode()
+            ct = resp.headers.get("Content-Type", "").lower()
+            parsed = (
+                json.loads(raw)
+                if (raw and "application/json" in ct)
+                else (raw if raw else None)
+            )
+            return resp.status, dict(resp.headers), parsed
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode()
+        return e.code, dict(e.headers), raw
+
+def totp_code(secret_b32, step_offset=0):
+    key = base64.b32decode(secret_b32, casefold=True)
+    counter = (int(time.time()) // 30) + step_offset
+    msg = struct.pack(">Q", counter)
+    digest = hmac.new(key, msg, hashlib.sha1).digest()
+    off = digest[-1] & 0x0F
+    code = (struct.unpack(">I", digest[off:off + 4])[0] & 0x7FFFFFFF) % 1000000
+    return f"{code:06d}"
+
+def account_auth(user, pw):
+    ts = str(int(time.time()))
+    dig = hashlib.sha256(f"{user}:{pw}:{ts}".encode()).hexdigest()
+    return f"{dig}:{ts}"
+
+# 1. GET /admin/api/certificates/local-ca (RO allowed, PEM only) + Local CA HTTPS (.home.arpa & SNI-less 127.0.0.1)
+st, _, ca_doc = req_json(f"{base_http}/admin/api/certificates/local-ca", headers={"Authorization": f"Bearer {ro_tok}"})
+assert st == 200 and "BEGIN CERTIFICATE" in ca_doc["pem"] and "PRIVATE KEY" not in ca_doc["pem"], (st, ca_doc)
+ca_pem_file = os.path.join(workdir, "fetched_root_ca.pem")
+with open(ca_pem_file, "w") as f:
+    f.write(ca_doc["pem"])
+
+# Verify SNI app.home.arpa trusts exported Root CA
+ctx_sni = ssl.create_default_context(cafile=ca_pem_file)
+with socket.create_connection(("127.0.0.1", int(https_p)), timeout=5) as raw:
+    with ctx_sni.wrap_socket(raw, server_hostname="app.home.arpa") as ssock:
+        cert = ssock.getpeercert()
+        sans = cert.get("subjectAltName", ())
+        assert ("DNS", "app.home.arpa") in sans, sans
+        ssock.sendall(b"GET /app HTTP/1.1\r\nHost: app.home.arpa\r\nConnection: close\r\n\r\n")
+        resp = ssock.recv(4096).decode(errors="replace")
+        assert "200 OK" in resp, resp
+
+# Verify SNI-less direct IP TLS handshake returns valid cert for 127.0.0.1 trusted by Root CA
+ctx_ip = ssl.create_default_context(cafile=ca_pem_file)
+ctx_ip.check_hostname = False
+with socket.create_connection(("127.0.0.1", int(https_p)), timeout=5) as raw:
+    with ctx_ip.wrap_socket(raw, server_hostname=None) as ssock:
+        cert = ssock.getpeercert()
+        sans = cert.get("subjectAltName", ())
+        assert ("IP Address", "127.0.0.1") in sans, sans
+        ssock.sendall(b"GET /app HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        resp = ssock.recv(4096).decode(errors="replace")
+        assert "200 OK" in resp, resp
+
+# 2. TOTP contract: replay protection, Interactive header, subpath Path=/admin cookie, and /admin/api/logout
+if int(time.time()) % 30 >= 27:
+    time.sleep(3.5)
+auth_hdr = account_auth("v20rw", "rwpass123")
+st, hdrs, _ = req_json(f"{base_http}/admin/api/basic", headers={"Authorization": auth_hdr})
+assert st == 401 and any(k.lower() == "x-pingap-totp-required" and v == "true" for k, v in hdrs.items()), (st, hdrs)
+
+code = totp_code(totp_b32)
+st, hdrs, basic_doc = req_json(
+    f"{base_http}/admin/api/basic",
+    headers={"Authorization": auth_hdr, "X-Pingap-Totp": code},
+)
+assert st == 200 and basic_doc["totp_enabled"] is True, (st, basic_doc)
+set_cookie = next((v for k, v in hdrs.items() if k.lower() == "set-cookie"), "")
+assert "Path=/admin" in set_cookie and "HttpOnly" in set_cookie, set_cookie
+sess_tok = next((v for k, v in hdrs.items() if k.lower() == "x-pingap-totp-session"), "")
+assert sess_tok, hdrs
+
+# Replay of same 6-digit code fails
+st_replay, _, _ = req_json(
+    f"{base_http}/admin/api/basic",
+    headers={"Authorization": auth_hdr, "X-Pingap-Totp": code},
+)
+assert st_replay == 401, st_replay
+
+# Session token succeeds normally, but X-Pingap-Totp-Interactive: true refuses session/cookie reuse
+st_sess, _, _ = req_json(
+    f"{base_http}/admin/api/basic",
+    headers={"Authorization": auth_hdr, "X-Pingap-Totp-Session": sess_tok},
+)
+assert st_sess == 200, st_sess
+st_inter, _, _ = req_json(
+    f"{base_http}/admin/api/basic",
+    headers={
+        "Authorization": auth_hdr,
+        "Cookie": f"pingap_totp={sess_tok}",
+        "X-Pingap-Totp-Interactive": "true",
+    },
+)
+assert st_inter == 401, st_inter
+
+# POST /admin/api/logout clears cookie with Max-Age=0
+st_out, hdrs_out, _ = req_json(f"{base_http}/admin/api/logout", method="POST")
+assert st_out == 204, st_out
+out_cookie = " ".join(v for k, v in hdrs_out.items() if k.lower() == "set-cookie")
+assert "Max-Age=0" in out_cookie and "Path=/admin" in out_cookie, hdrs_out
+
+# 3. Live tail + SSE: disable compression, mask secrets for RO, block RO sample_rate, immediate disconnect cleanup
+st, _, _ = req_json(
+    f"{base_http}/admin/api/debug/requests?limit=10&sample_rate=5&lease_secs=20",
+    headers={"Authorization": f"Bearer {ro_tok}"},
+)
+assert st == 200
+st, _, snap_after_ro = req_json(
+    f"{base_http}/admin/api/debug/requests?limit=10",
+    headers={"Authorization": f"Bearer {rw_tok}"},
+)
+assert st == 200 and snap_after_ro["sample_rate"] == 100, snap_after_ro
+
+sse_sock = socket.create_connection(("127.0.0.1", int(http_p)), timeout=5)
+sse_req = (
+    f"GET /admin/api/debug/requests/stream?host=live.home.arpa HTTP/1.1\r\n"
+    f"Host: 127.0.0.1:{http_p}\r\n"
+    f"Authorization: Bearer {ro_tok}\r\n"
+    f"Accept-Encoding: gzip, br\r\n\r\n"
+)
+sse_sock.sendall(sse_req.encode())
+sse_buf = b""
+while b": connected\n\n" not in sse_buf:
+    sse_buf += sse_sock.recv(4096)
+head_text = sse_buf.split(b"\r\n\r\n", 1)[0].decode().lower()
+assert "text/event-stream" in head_text and "content-encoding:" not in head_text, head_text
+
+# Hit proxied endpoint with secret query param while SSE stream is active
+req_json(f"{base_http}/app?token=v20secret99&ok=1", headers={"Host": "live.home.arpa"})
+sse_deadline = time.time() + 3
+while b'"/app' not in sse_buf and time.time() < sse_deadline:
+    sse_buf += sse_sock.recv(4096)
+sse_text = sse_buf.decode(errors="replace")
+assert '"/app' in sse_text and "ok=1" in sse_text and "v20secret99" not in sse_text, sse_text
+
+# Close SSE socket without sending more events and verify subscriber count drops to 0 immediately
+sse_sock.close()
+subs_dropped = False
+for _ in range(20):
+    _, _, live_doc = req_json(
+        f"{base_http}/admin/api/debug/requests?limit=5",
+        headers={"Authorization": f"Bearer {rw_tok}"},
+    )
+    if live_doc["subscribers"] == 0:
+        subs_dropped = True
+        break
+    time.sleep(0.1)
+assert subs_dropped, "SSE subscriber count stayed > 0 after client closed socket"
+
+# 4. auto_ban: spoofed X-Forwarded-For ignored without trusted_proxies; block path bans real peer & emits webhook
+st, _, _ = req_json(
+    f"{base_http}/app/.env",
+    headers={"X-Forwarded-For": "198.51.100.222"},
+)
+assert st in (403, 200), st  # dry_run is false -> 403 block response
+st_subsequent, _, _ = req_json(f"{base_http}/app", headers={"X-Forwarded-For": "198.51.100.223"})
+assert st_subsequent == 403, f"expected real peer 127.0.0.1 banned regardless of spoofed XFF, got {st_subsequent}"
+
+st_bans, _, bans_doc = req_json(f"{base_http}/admin/api/bans", headers={"Authorization": f"Bearer {ro_tok}"})
+assert st_bans == 200
+banned_ips = [b["ip"] for b in bans_doc["bans"]]
+assert "127.0.0.1" in banned_ips and "198.51.100.222" not in banned_ips, bans_doc
+
+wh_found = False
+for _ in range(40):
+    if os.path.exists(wh_log):
+        lines = [json.loads(l) for l in open(wh_log) if l.strip()]
+        if any('"auto_ban"' in l["body"] and "127.0.0.1" in l["body"] for l in lines):
+            wh_found = True
+            break
+    time.sleep(0.15)
+assert wh_found, "expected auto_ban webhook notification for 127.0.0.1"
+
+st_unban, _, unban_doc = req_json(
+    f"{base_http}/admin/api/bans/127.0.0.1",
+    method="DELETE",
+    headers={"Authorization": f"Bearer {rw_tok}"},
+)
+assert st_unban == 200 and unban_doc["removed"] is True, unban_doc
+st_after_unban, _, _ = req_json(f"{base_http}/app")
+assert st_after_unban == 200, st_after_unban
+
+# 5. status_page: HTML, JSON with Cache-Control: no-store, and rejecting protocol-relative portal_url
+st_html, _, html_body = req_json(f"{base_http}/status")
+assert st_html == 200 and "V020 Gateway Status" in html_body and "Public App" in html_body, (st_html, html_body[:300])
+st_js, js_hdrs, js_doc = req_json(f"{base_http}/status?format=json")
+assert st_js == 200, st_js
+cc = next((v for k, v in js_hdrs.items() if k.lower() == "cache-control"), "")
+assert "no-store" in cc.lower(), js_hdrs
+pub_site = next((s for s in js_doc["sites"] if s["name"] == "Public App"), None)
+assert pub_site is not None and pub_site.get("url") == "https://app.home.arpa/app", pub_site
+st_bad_portal, _, _ = req_json(
+    f"{base_http}/admin/api/configs/location/evil_portal",
+    method="POST",
+    headers={"Authorization": f"Bearer {rw_tok}"},
+    data={
+        "path": "/evil",
+        "upstream": "app_up",
+        "portal_show": True,
+        "portal_name": "Evil",
+        "portal_url": "//evil.example/phish",
+    },
+)
+assert st_bad_portal == 400, st_bad_portal
+
+# 6. /admin/api/notifications/test: $FILE: resolved, empty webhook_secret clears stored value
+st_wh, _, wh_doc = req_json(
+    f"{base_http}/admin/api/notifications/test",
+    method="POST",
+    headers={"Authorization": f"Bearer {rw_tok}"},
+    data={
+        "webhook": f"http://127.0.0.1:{wh_p}/manual-test",
+        "webhook_type": "normal",
+        "webhook_secret": "",
+    },
+)
+assert st_wh == 200 and wh_doc["ok"] is True, (st_wh, wh_doc)
+wh_lines = [json.loads(l) for l in open(wh_log) if l.strip()]
+manual_wh = next((l for l in wh_lines if l["path"] == "/manual-test"), None)
+assert manual_wh is not None and manual_wh["headers"].get("x-test-ref") == "v20-file-header", manual_wh
+
+# 7. Export passphrase-encrypted backup bundle for clean restore test
+st_bk, _, bk_bundle = req_json(
+    f"{base_http}/admin/api/backup",
+    method="POST",
+    headers={"Authorization": f"Bearer {rw_tok}"},
+    data={"passphrase": "v20-backup-pass"},
+)
+assert st_bk == 200 and bk_bundle.get("encrypted") is True, (st_bk, bk_bundle)
+with open(os.path.join(workdir, "backup_encrypted.json"), "w") as f:
+    json.dump(bk_bundle, f)
+
+print("ok")
+PY
+  )"
+
+  # Reload status_page title via config update and confirm /status reflects live config
+  python3 - "$DIR/c/plugins.toml" <<'PY'
+import sys
+p = sys.argv[1]
+txt = open(p).read()
+with open(p, "w") as f:
+    f.write(txt.replace("V020 Gateway Status", "V020 Live Reloaded Status"))
+PY
+  local v20_status_reloaded
+  v20_status_reloaded() {
+    body "http://127.0.0.1:$http_proxy/status" 2>/dev/null | grep -q "V020 Live Reloaded Status"
+  }
+  wait_for 10 v20_status_reloaded
+  expect_match "status_page reflects live reloaded title" 'V020 Live Reloaded Status' \
+    "$(body "http://127.0.0.1:$http_proxy/status")"
+
+  # Stop source instance so dst can cleanly apply & hot-reload restored config (same listener ports)
+  stop "$v20_pid"
+
+  # 8. Destination instance: dry_run restore (items_removed + local_ca_files_count), broken-ref rejection, live restore
+  cat >"$DIR/dst_c/basic.toml" <<CONF
+[basic]
+log_level = "info"
+auto_restart_check_interval = "1s"
+pid_file = "$DIR/dst_pingap.pid"
+upgrade_sock = "$DIR/dst_pingap_upgrade.sock"
+CONF
+  cat >"$DIR/dst_c/upstreams.toml" <<CONF
+[upstreams.legacy_rm]
+addrs = ["127.0.0.1:$up"]
+CONF
+  cat >"$DIR/dst_c/plugins.toml" <<CONF
+[plugins.dst_admin]
+category = "admin"
+path = "/admin"
+tokens = ["rw:$rw_sha"]
+CONF
+  cat >"$DIR/dst_c/locations.toml" <<'CONF'
+[locations.dst_admin_loc]
+path = "/admin"
+plugins = ["dst_admin"]
+CONF
+  cat >"$DIR/dst_c/servers.toml" <<CONF
+[servers.dst_srv]
+addr = "127.0.0.1:$dst_http"
+locations = ["dst_admin_loc"]
+CONF
+
+  run_bg "$DIR/dst_pingap.log" env \
+    HOME="$DIR/dst_home" \
+    PINGAP_HOME="$DIR/dst_home" \
+    PINGAP_LOCAL_CA_DIR="$DIR/dst-local-ca" \
+    PINGAP_ACME_DIR="$DIR/dst-acme" \
+    V020_WH_URL="http://127.0.0.1:$wh_mock/hook" \
+    "$BIN" --autoreload -c "$DIR/dst_c"
+  local dst_pid=$LAST_PID
+  wait_port "$dst_http" || fail "v020 dst admin listens on $dst_http"
+
+  expect 'restore dry_run, broken plugin refusal, live restore ($ENV:, Local CA 0600, before_restore snapshot)' ok "$(
+    python3 - "$dst_http" "$rw_tok" "$DIR" "$DIR/dst_c" "$DIR/dst-local-ca" <<'PY'
+import base64, json, os, stat, sys, urllib.error, urllib.request
+
+dst_p, rw_tok, workdir, dst_c, dst_ca = sys.argv[1:6]
+base = f"http://127.0.0.1:{dst_p}"
+bk = json.load(open(os.path.join(workdir, "backup_encrypted.json")))
+
+def post_json(path, payload):
+    r = urllib.request.Request(
+        base + path,
+        data=json.dumps(payload).encode(),
+        method="POST",
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {rw_tok}"},
+    )
+    try:
+        with urllib.request.urlopen(r, timeout=10) as resp:
+            return resp.status, json.loads(resp.read().decode())
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode()
+
+# Dry run reports items_removed >= 1 (legacy_rm + dst entities) and local_ca_files_count == 2
+st_dry, dry_doc = post_json("/admin/api/restore?dry_run=1", {"backup": bk, "passphrase": "v20-backup-pass"})
+assert st_dry == 200 and dry_doc["dry_run"] is True, (st_dry, dry_doc)
+assert dry_doc["items_removed"] >= 1 and dry_doc["local_ca_files_count"] == 2, dry_doc
+assert not os.path.exists(os.path.join(dst_ca, "rootCA-key.pem"))
+
+# Broken plugin reference rejected 400 before writing Local CA files
+broken_bundle = {
+    "bundle": {
+        "format": "pingap-backup-v1",
+        "version": "0.18.0",
+        "created_at": 1700000000,
+        "config": '[basic]\nname = "bad"\n[upstreams.u1]\naddrs = ["127.0.0.1:4000"]\n[locations.l1]\npath = "/"\nupstream = "u1"\nplugins = ["no_such_plugin"]\n',
+        "local_ca_files": {"rootCA.pem": base64.b64encode(b"should-not-exist").decode()},
+    }
+}
+st_bad, bad_msg = post_json("/admin/api/restore", broken_bundle)
+assert st_bad == 400 and "no_such_plugin" in str(bad_msg), (st_bad, bad_msg)
+assert not os.path.exists(os.path.join(dst_ca, "rootCA.pem"))
+
+# Apply restore
+st_ok, ok_doc = post_json("/admin/api/restore", {"backup": bk, "passphrase": "v20-backup-pass"})
+assert st_ok == 200 and ok_doc["applied"] is True and ok_doc["items_removed"] >= 1, (st_ok, ok_doc)
+
+# Check raw $ENV:V020_WH_URL preserved on disk, Local CA file permissions (0644/0600), and before_restore snapshot
+basic_raw = open(os.path.join(dst_c, "basic.toml")).read()
+assert "$ENV:V020_WH_URL" in basic_raw, basic_raw
+cert_p = os.path.join(dst_ca, "rootCA.pem")
+key_p = os.path.join(dst_ca, "rootCA-key.pem")
+assert os.path.isfile(cert_p) and os.path.isfile(key_p)
+assert (stat.S_IMODE(os.stat(cert_p).st_mode) & 0o777) == 0o644
+assert (stat.S_IMODE(os.stat(key_p).st_mode) & 0o777) == 0o600
+print("ok")
+PY
+  )"
+  expect "v20 restored dst pingap stays alive" yes "$(alive "$dst_pid" && echo yes || echo no)"
+  stop "$dst_pid"
+
+  # Restart pingap on restored dst_c to confirm before_restore snapshot, $ENV:, and restored Local CA boot cleanly
+  run_bg "$DIR/dst_restarted.log" env \
+    HOME="$DIR/dst_home" \
+    PINGAP_HOME="$DIR/dst_home" \
+    PINGAP_LOCAL_CA_DIR="$DIR/dst-local-ca" \
+    PINGAP_ACME_DIR="$DIR/dst-acme" \
+    V020_WH_URL="http://127.0.0.1:$wh_mock/hook" \
+    "$BIN" -c "$DIR/dst_c"
+  local dst2_pid=$LAST_PID
+  wait_port "$http_proxy" || fail "v20 restored pingap listens on $http_proxy"
+  wait_port "$https_proxy" || fail "v20 restored pingap listens on $https_proxy"
+  expect "v20 restarted dst exposes before_restore snapshot and serves restored Local CA HTTPS" ok "$(
+    python3 - "$http_proxy" "$https_proxy" "$rw_tok" "$DIR/dst-local-ca/rootCA.pem" <<'PY'
+import json, socket, ssl, sys, urllib.request
+
+http_p, https_p, rw_tok, ca_pem = sys.argv[1:5]
+req = urllib.request.Request(
+    f"http://127.0.0.1:{http_p}/admin/api/configs/snapshots",
+    headers={"Authorization": f"Bearer {rw_tok}"},
+)
+with urllib.request.urlopen(req, timeout=5) as sr:
+    snaps = json.loads(sr.read().decode())["snapshots"]
+assert any(s["source"] == "before_restore" for s in snaps), snaps
+
+ctx = ssl.create_default_context(cafile=ca_pem)
+with socket.create_connection(("127.0.0.1", int(https_p)), timeout=5) as raw:
+    with ctx.wrap_socket(raw, server_hostname="app.home.arpa") as ssock:
+        ssock.sendall(b"GET /app HTTP/1.1\r\nHost: app.home.arpa\r\nConnection: close\r\n\r\n")
+        resp = ssock.recv(4096).decode(errors="replace")
+        assert "200 OK" in resp, resp
+print("ok")
+PY
+  )"
+  stop "$dst2_pid"
 }
 
 # ---------------------------------------------------------------------------

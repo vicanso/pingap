@@ -55,7 +55,7 @@ export default function Login() {
     setLoading(true);
     try {
       await saveLoginToken(account, password);
-      await fetchBasicInfo(showTotp && totp ? totp : undefined);
+      await fetchBasicInfo(showTotp && totp ? totp : undefined, true);
       await fetchConfig();
       goToHome();
     } catch (err) {

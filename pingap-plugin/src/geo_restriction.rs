@@ -379,7 +379,7 @@ impl Plugin for GeoRestriction {
         // By an address the client cannot choose, see `ip_restriction`:
         // the country of whatever `X-Forwarded-For` claimed was the
         // country the client picked.
-        let ip = ensure_verified_client_ip(session, ctx);
+        let ip = ensure_verified_client_ip(session, ctx).to_string();
 
         // `::ffff:1.2.3.4` is looked up as `1.2.3.4`: as an IPv6 address
         // it has no country. Something that is no address has none either,
@@ -403,6 +403,9 @@ impl Plugin for GeoRestriction {
                 .map(|code| Cow::Borrowed(code.as_ref())),
         };
         let country_code_str = country_code.as_deref().unwrap_or("??");
+        if let Some(code) = country_code.as_deref().filter(|c| !c.is_empty()) {
+            ctx.conn.country = Some(pingap_core::AddrStr::from(code));
+        }
 
         // What the upstream is told is what was found here and nothing
         // else: a header of that name the client sent is taken off, also

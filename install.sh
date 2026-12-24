@@ -233,8 +233,6 @@ download_and_install() {
     exit 1
   fi
 
-  chmod +x "${binary_path}"
-
   if [ "${platform}" = "Windows" ]; then
     info "Windows detected. Please manually move ${binary_path} to a directory in your PATH."
   else
@@ -243,9 +241,9 @@ download_and_install() {
       as_root mkdir -p "${target_dir}"
     fi
     if [ -w "${target_dir}" ]; then
-      mv "${binary_path}" "${TARGET_BIN}"
+      install -m 0755 "${binary_path}" "${TARGET_BIN}"
     elif has sudo; then
-      sudo mv "${binary_path}" "${TARGET_BIN}"
+      sudo install -m 0755 "${binary_path}" "${TARGET_BIN}"
     else
       error "No write permission to ${target_dir} and sudo not available."
       exit 1

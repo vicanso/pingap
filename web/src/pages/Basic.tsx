@@ -93,8 +93,8 @@ export default function Basic() {
         webhook: webhookUrl,
         webhook_type: currentBasic.webhook_type ?? undefined,
         webhook_headers: currentBasic.webhook_headers,
-        webhook_secret: currentBasic.webhook_secret || undefined,
-        webhook_template: currentBasic.webhook_template || undefined,
+        webhook_secret: currentBasic.webhook_secret ?? "",
+        webhook_template: currentBasic.webhook_template ?? "",
       });
       toast.success(basicI18n("testNotifySuccess"), { id: toastId });
     } catch (err) {

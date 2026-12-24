@@ -54,7 +54,7 @@ webhook_notifications = [
 | `reload_config` / `reload_config_fail` | Hot reload outcome. `reload_config_fail` is also sent when the stored configuration does not validate, when the storage can not be read at all (an etcd that is away, a file that lost its permissions): once when it starts, not at every pass; and, with level `warn`, when `--autoreload` is given a certificate to order with the HTTP-01 challenge and the process has no server on port 80, or any other change that only a restart applies (the `addr` of a server, most of `[basic]`): the message lists what is waiting, once for the same set of changes |
 | `restart` / `restart_fail` | Graceful restart outcome |
 | `abnormal_exit` | The run before this one did not end cleanly - it crashed, panicked or was killed - and the process was started again by whoever watches it; see [Abnormal exits](#abnormal-exits) |
-| `auto_ban` | An IP or client was automatically banned by security or rate-limiting rules |
+| `auto_ban` | An IP or client was banned automatically by `auto_ban` rules or manually via `POST /api/bans` |
 
 Each notification carries a category, a level (`Info`, `Warn`, `Error`), a title
 and a message. The payload also includes the hostname and the local IP list, so

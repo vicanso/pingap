@@ -11,9 +11,11 @@ import {
   Wrench,
   ClipboardCopy,
   PowerOff,
+  LogOut,
   Search,
 } from "lucide-react";
-import { goToConfig } from "@/routers";
+import { goToConfig, goToLogin } from "@/routers";
+import { getLoginToken, removeLoginToken } from "@/states/token";
 import { useTheme } from "@/components/theme-provider";
 import { Button } from "@/components/ui/button";
 import {
@@ -337,6 +339,22 @@ export function MainHeader({
               <PowerOff className={iconClassName} />
               <span>{t("restart")}</span>
             </DropdownMenuItem>
+          )}
+          {Boolean(getLoginToken()) && (
+            <>
+              <DropdownMenuSeparator />
+              <DropdownMenuItem
+                className="cursor-pointer"
+                onClick={async () => {
+                  await request.post("/logout").catch(() => undefined);
+                  removeLoginToken();
+                  goToLogin();
+                }}
+              >
+                <LogOut className={iconClassName} />
+                <span>{t("header.logout")}</span>
+              </DropdownMenuItem>
+            </>
           )}
         </DropdownMenuContent>
       </DropdownMenu>

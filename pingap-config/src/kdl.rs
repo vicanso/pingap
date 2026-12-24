@@ -44,6 +44,12 @@ fn is_always_list(field: &str) -> bool {
             | "deny_ips"
             | "credentials"
             | "cooldown_status_codes"
+            | "block_paths"
+            | "whitelist"
+            | "tokens"
+            | "readonly_tokens"
+            | "authorizations"
+            | "readonly_authorizations"
     )
 }
 
@@ -1620,5 +1626,60 @@ max_body_bytes = "64KiB"
         let cfg =
             crate::convert_pingap_config(toml_back.as_bytes(), false).unwrap();
         cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn test_repeated_kdl_list_nodes_preserve_all_entries() {
+        let kdl_input = r#"
+plugin "ban" {
+    category "auto_ban"
+    block_paths "/.env"
+    block_paths "/wp-admin"
+    whitelist "127.0.0.1"
+    whitelist "10.0.0.0/8"
+}
+plugin "adm" {
+    category "admin"
+    path "/admin"
+    tokens "rw:abc"
+    tokens "rw2:def"
+    readonly_tokens "ro:123"
+    readonly_tokens "ro2:456"
+    authorizations "YWRtaW46cGFzcw=="
+    authorizations "b3BzOnBhc3M="
+    readonly_authorizations "cm86cGFzcw=="
+    readonly_authorizations "cm8yOnBhc3M="
+}
+"#;
+        let toml_out = convert_kdl_to_toml(kdl_input).unwrap();
+        let value: TomlValue = toml::from_str(&toml_out).unwrap();
+        let to_strs = |v: &TomlValue| -> Vec<String> {
+            v.as_array()
+                .unwrap()
+                .iter()
+                .map(|x| x.as_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(
+            vec!["/.env".to_string(), "/wp-admin".to_string()],
+            to_strs(&value["plugins"]["ban"]["block_paths"])
+        );
+        assert_eq!(
+            vec!["127.0.0.1".to_string(), "10.0.0.0/8".to_string()],
+            to_strs(&value["plugins"]["ban"]["whitelist"])
+        );
+        assert_eq!(2, to_strs(&value["plugins"]["adm"]["tokens"]).len());
+        assert_eq!(
+            2,
+            to_strs(&value["plugins"]["adm"]["readonly_tokens"]).len()
+        );
+        assert_eq!(
+            2,
+            to_strs(&value["plugins"]["adm"]["authorizations"]).len()
+        );
+        assert_eq!(
+            2,
+            to_strs(&value["plugins"]["adm"]["readonly_authorizations"]).len()
+        );
     }
 }

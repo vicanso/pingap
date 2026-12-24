@@ -16,7 +16,7 @@ use ahash::AHashMap;
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 use pingap_certificate::{
-    CertificatePair, CertificateProvider, DynamicCertificates,
+    CertificatePair, CertificateProvider, DynamicCertificates, TlsCertificate,
     is_unused_certificate_key, lookup_certificates, unused_certificate_key,
     update_certificates,
 };
@@ -255,6 +255,52 @@ fn update_except(
 static FAILED_FILES: LazyLock<Mutex<HashMap<String, String>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+fn is_loaded_certificate_current(
+    cert: &TlsCertificate,
+    name: &str,
+    conf: &CertificateConf,
+    hash: &str,
+) -> bool {
+    if cert.name.as_deref() != Some(name) {
+        return false;
+    }
+    let is_local_ca = conf.local_ca.unwrap_or_default()
+        && conf.tls_cert.as_deref().is_none_or(|s| s.trim().is_empty())
+        && conf.tls_key.as_deref().is_none_or(|s| s.trim().is_empty());
+    if is_local_ca {
+        cert.hash_key
+            .split_once(':')
+            .is_some_and(|(base, _)| base == hash)
+    } else {
+        cert.hash_key == hash
+    }
+}
+
+fn stale_file_certificates(
+    certificate_configs: &HashMap<String, CertificateConf>,
+    current: &DynamicCertificates,
+    failed: &mut HashMap<String, String>,
+    hashes: &mut HashMap<String, String>,
+) -> HashMap<String, CertificateConf> {
+    let stale: HashMap<String, CertificateConf> = certificate_configs
+        .iter()
+        .filter(|(_, conf)| conf.reads_files())
+        .filter(|(name, conf)| {
+            let hash = conf.hash_key();
+            let loaded = current.values().any(|cert| {
+                is_loaded_certificate_current(cert, name, conf, &hash)
+            });
+            let reported = failed.get(*name) == Some(&hash);
+            hashes.insert((*name).clone(), hash);
+            !loaded && !reported
+        })
+        .map(|(name, conf)| (name.clone(), conf.clone()))
+        .collect();
+    // What is no longer a certificate from files has nothing to report.
+    failed.retain(|name, _| hashes.contains_key(name));
+    stale
+}
+
 /// Loads again the certificates given as files whose files are not the
 /// ones that are loaded, and leaves every other certificate as it is.
 ///
@@ -272,23 +318,12 @@ pub fn try_reload_certificate_files(
     let current = CERTIFICATE_PROVIDER.list();
     let mut failed = FAILED_FILES.lock();
     let mut hashes = HashMap::new();
-    let stale: HashMap<String, CertificateConf> = certificate_configs
-        .iter()
-        .filter(|(_, conf)| conf.reads_files())
-        .filter(|(name, conf)| {
-            let hash = conf.hash_key();
-            let loaded = current.values().any(|cert| {
-                cert.name.as_deref() == Some(name.as_str())
-                    && cert.hash_key == hash
-            });
-            let reported = failed.get(*name) == Some(&hash);
-            hashes.insert((*name).clone(), hash);
-            !loaded && !reported
-        })
-        .map(|(name, conf)| (name.clone(), conf.clone()))
-        .collect();
-    // What is no longer a certificate from files has nothing to report.
-    failed.retain(|name, _| hashes.contains_key(name));
+    let stale = stale_file_certificates(
+        certificate_configs,
+        &current,
+        &mut failed,
+        &mut hashes,
+    );
     if stale.is_empty() {
         return (vec![], String::new());
     }
@@ -981,5 +1016,47 @@ mod tests {
         let (_, errors) = try_update_certificates_except(&map, |_| false);
         assert_eq!("", errors);
         assert_eq!(false, CERTIFICATE_PROVIDER.has_client_auth_overrides());
+    }
+
+    #[cfg(feature = "openssl")]
+    #[test]
+    fn test_local_ca_with_client_ca_file_does_not_churn_reload() {
+        use pingap_config::Hashable;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ca_dir = tempfile::tempdir().unwrap();
+        let ca_path = dir.path().join("client-ca.pem");
+        std::fs::write(&ca_path, new_ca_pem("Local CA Client Root")).unwrap();
+
+        let conf = CertificateConf {
+            local_ca: Some(true),
+            domains: Some("localhost".to_string()),
+            tls_client_ca: Some(ca_path.to_string_lossy().to_string()),
+            tls_client_auth: Some("optional".to_string()),
+            ..Default::default()
+        };
+        let map = HashMap::from([("local_dev".to_string(), conf.clone())]);
+        let mut cert =
+            TlsCertificate::new_local_ca("localhost", Some(ca_dir.path()))
+                .unwrap();
+        cert.name = Some("local_dev".to_string());
+        cert.hash_key = format!("{}:{}", conf.hash_key(), cert.hash_key);
+        let mut current = DynamicCertificates::new();
+        current.insert("localhost".to_string(), Arc::new(cert));
+
+        // Unchanged client CA file must not mark local_ca entry stale.
+        let mut failed = HashMap::new();
+        let mut hashes = HashMap::new();
+        let stale =
+            stale_file_certificates(&map, &current, &mut failed, &mut hashes);
+        assert_eq!(true, stale.is_empty());
+
+        // Rotating the client CA file changes conf.hash_key(), marking it stale.
+        std::fs::write(&ca_path, new_ca_pem("Local CA Client Root v2"))
+            .unwrap();
+        let mut hashes2 = HashMap::new();
+        let stale2 =
+            stale_file_certificates(&map, &current, &mut failed, &mut hashes2);
+        assert_eq!(true, stale2.contains_key("local_dev"));
     }
 }

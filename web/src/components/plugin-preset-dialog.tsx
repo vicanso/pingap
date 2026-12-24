@@ -360,7 +360,7 @@ export function PluginPresetDialog({
           name: `${pfx}-forward-auth`,
           config: {
             category: "forward_auth",
-            url: forwardAuthUrl.trim(),
+            auth_url: forwardAuthUrl.trim(),
           },
         });
       }

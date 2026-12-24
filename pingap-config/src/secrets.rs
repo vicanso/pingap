@@ -300,6 +300,27 @@ pub fn mask_secrets(table: &Table) -> Table {
         .collect()
 }
 
+/// Masks sensitive query parameter values (such as `token`, `api_key`,
+/// `secret`, `password`, `key`) inside a request URI while preserving the
+/// path, fragment, and non-secret parameters.
+pub fn mask_uri_query_secrets(uri: &str) -> String {
+    let Some((path, rest)) = uri.split_once('?') else {
+        return uri.to_string();
+    };
+    let (query, fragment) = match rest.split_once('#') {
+        Some((q, f)) => (q, Some(f)),
+        None => (rest, None),
+    };
+    let (masked_query, changed) = mask_secret_query_params(query);
+    if !changed {
+        return uri.to_string();
+    }
+    match fragment {
+        Some(frag) => format!("{path}?{masked_query}#{frag}"),
+        None => format!("{path}?{masked_query}"),
+    }
+}
+
 /// `value` with every string that is one of `referenced` replaced by its
 /// checksum.
 fn mask_referenced(value: &mut Value, referenced: &HashSet<String>) {
@@ -1076,5 +1097,26 @@ addrs = [
         assert_eq!(false, diff_text.contains("consul-secret-a"), "{diff_text}");
         assert_eq!(false, diff_text.contains("consul-secret-c"), "{diff_text}");
         assert_eq!(true, diff_text.contains("crc32:"), "{diff_text}");
+    }
+
+    #[test]
+    fn test_mask_uri_query_secrets() {
+        assert_eq!("/api/items", mask_uri_query_secrets("/api/items"));
+        assert_eq!(
+            "/api/items?page=1&sort=asc",
+            mask_uri_query_secrets("/api/items?page=1&sort=asc")
+        );
+        let masked_uri = mask_uri_query_secrets(
+            "/api/items?page=1&token=super-secret&api_key=key123#frag",
+        );
+        assert_eq!(false, masked_uri.contains("super-secret"), "{masked_uri}");
+        assert_eq!(false, masked_uri.contains("key123"), "{masked_uri}");
+        assert_eq!(
+            true,
+            masked_uri.starts_with("/api/items?page=1&token=crc32:")
+                && masked_uri.contains("&api_key=crc32:")
+                && masked_uri.ends_with("#frag"),
+            "{masked_uri}"
+        );
     }
 }

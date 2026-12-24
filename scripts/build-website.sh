@@ -322,7 +322,7 @@ curl -sSL https://raw.githubusercontent.com/vicanso/pingap/main/install.sh | sh
 # public domain: certificate requested from Let's Encrypt (HTTP-01 on port 80)
 pingap --domain=pingap.io --upstream=192.168.1.1:3000
 
-# local development domains (.localhost, .local, private/loopback IPs):
+# local development domains (.localhost, .local, .home.arpa, private/loopback IPs):
 # automatically signs a local Root CA cert without port 80 or Let's Encrypt
 pingap --domain=app.localhost --upstream=127.0.0.1:3000
 pingap --local-ca-export ./pingap-local-ca.pem
@@ -554,7 +554,7 @@ curl -sSL https://raw.githubusercontent.com/vicanso/pingap/main/install.sh | sh
 # 公网域名：证书向 Let's Encrypt 申请（HTTP-01：域名须解析到本机，80 端口可达）
 pingap --domain=pingap.io --upstream=192.168.1.1:3000
 
-# 本地开发域名（.localhost、.local、私网/回环 IP）：
+# 本地开发域名（.localhost、.local、.home.arpa、私网/回环 IP）：
 # 自动启用本地 Root CA 签发 HTTPS 证书，无需 80 端口与 Let's Encrypt
 pingap --domain=app.localhost --upstream=127.0.0.1:3000
 pingap --local-ca-export ./pingap-local-ca.pem

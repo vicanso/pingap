@@ -468,7 +468,7 @@ pub use reference::{
 };
 pub use secrets::{
     is_secret_key, mask_category_toml_value, mask_pingap_config, mask_secrets,
-    masked_toml,
+    mask_uri_query_secrets, masked_toml,
 };
 pub use storage::*;
 pub use unknown::known_keys_for_category;

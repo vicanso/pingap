@@ -29,6 +29,7 @@ use super::{
 };
 use pingap_config::CertificateConf;
 use pingap_config::Hashable;
+use std::net::IpAddr;
 use std::path::Path;
 use std::sync::Arc;
 use tracing::{info, warn};
@@ -148,17 +149,11 @@ impl TryFrom<&CertificateConf> for TlsCertificate {
     }
 }
 
-/// Creates a new certificate signed by the given CA certificate
-///
-/// # Arguments
-/// * `root_ca` - The CA certificate to sign with
-/// * `cn` - The common name for the new certificate
-///
-/// # Returns
-/// A tuple containing the new certificate, private key, and expiration timestamp
-fn new_certificate_with_ca(
+/// Creates a new certificate with explicit SAN entries signed by `root_ca`.
+fn new_certificate_with_ca_sans(
     root_ca: &TlsCertificate,
-    cn: &str,
+    common_name: &str,
+    sans: Vec<rcgen::SanType>,
 ) -> Result<(LoadedCertificate, i64)> {
     let Some(info) = &root_ca.info else {
         return Err(Error::Invalid {
@@ -220,30 +215,7 @@ fn new_certificate_with_ca(
         })?;
 
     let mut params = rcgen::CertificateParams::default();
-    let (common_name, san) =
-        if let Some(ip) = parse_ip_literal(cn) {
-            (ip.to_string(), rcgen::SanType::IpAddress(ip))
-        } else {
-            let trimmed = cn.trim();
-            let stripped = trimmed
-                .strip_suffix('.')
-                .filter(|s| !s.is_empty())
-                .unwrap_or(trimmed);
-            if stripped.is_empty() {
-                return Err(Error::Invalid {
-                    message: "server name cannot be empty".to_string(),
-                    category: ERROR_CA.to_string(),
-                });
-            }
-            let dns = stripped.to_string().try_into().map_err(|e| {
-                Error::Invalid {
-                    message: format!("{e}"),
-                    category: ERROR_CA.to_string(),
-                }
-            })?;
-            (stripped.to_string(), rcgen::SanType::DnsName(dns))
-        };
-    params.subject_alt_names = vec![san];
+    params.subject_alt_names = sans;
     let mut dn = rcgen::DistinguishedName::new();
     dn.push(rcgen::DnType::CommonName, common_name);
     if let Some(organ) = ca_organization {
@@ -295,6 +267,45 @@ fn new_certificate_with_ca(
     Ok((certificate, not_after.unix_timestamp()))
 }
 
+/// Creates a new certificate signed by the given CA certificate
+///
+/// # Arguments
+/// * `root_ca` - The CA certificate to sign with
+/// * `cn` - The common name for the new certificate
+///
+/// # Returns
+/// A tuple containing the new certificate, private key, and expiration timestamp
+fn new_certificate_with_ca(
+    root_ca: &TlsCertificate,
+    cn: &str,
+) -> Result<(LoadedCertificate, i64)> {
+    let (common_name, san) =
+        if let Some(ip) = parse_ip_literal(cn) {
+            let ip = ip.to_canonical();
+            (ip.to_string(), rcgen::SanType::IpAddress(ip))
+        } else {
+            let trimmed = cn.trim();
+            let stripped = trimmed
+                .strip_suffix('.')
+                .filter(|s| !s.is_empty())
+                .unwrap_or(trimmed);
+            if stripped.is_empty() {
+                return Err(Error::Invalid {
+                    message: "server name cannot be empty".to_string(),
+                    category: ERROR_CA.to_string(),
+                });
+            }
+            let dns = stripped.to_string().try_into().map_err(|e| {
+                Error::Invalid {
+                    message: format!("{e}"),
+                    category: ERROR_CA.to_string(),
+                }
+            })?;
+            (stripped.to_string(), rcgen::SanType::DnsName(dns))
+        };
+    new_certificate_with_ca_sans(root_ca, &common_name, vec![san])
+}
+
 impl TlsCertificate {
     /// Constructs a local-development CA [`TlsCertificate`] backed by an
     /// auto-generated ECDSA P-256 Root CA in `dir` (or [`default_local_ca_dir`]
@@ -338,7 +349,11 @@ impl TlsCertificate {
                     .strip_suffix('.')
                     .filter(|s| !s.is_empty())
                     .unwrap_or(trimmed);
-                stripped.to_ascii_lowercase()
+                if let Some(ip) = parse_ip_literal(stripped) {
+                    ip.to_canonical().to_string()
+                } else {
+                    stripped.to_ascii_lowercase()
+                }
             })
             .collect();
         info.domains = parsed_domains.clone();
@@ -413,7 +428,11 @@ impl TlsCertificate {
         }
         // Format the common name (converts subdomain.example.com to
         // *.example.com, and keeps IP literals intact for IP SANs).
-        let cn = Self::format_common_name(server_name);
+        let cn = if self.local_only {
+            Self::format_local_ca_common_name(&self.domains, server_name)
+        } else {
+            Self::format_common_name(server_name)
+        };
         // The key has the CA's content in it, not only its name: a CA that
         // is replaced under the same name used to go on handing out what
         // the old one had signed, for as long as the names stayed in use.
@@ -450,31 +469,110 @@ impl TlsCertificate {
         ))
     }
 
+    /// Gets or creates a leaf certificate carrying IP SANs for all IP literals
+    /// configured on a `local_ca` entry, used for SNI-less TLS connections
+    /// (such as `https://127.0.0.1` or `https://[::1]` per RFC 6066 §3).
+    pub fn get_self_signed_ip_certificate(
+        &self,
+    ) -> Result<Arc<SelfSignedCertificate>> {
+        let ips: Vec<IpAddr> = self
+            .domains
+            .iter()
+            .filter_map(|d| parse_ip_literal(d).map(|ip| ip.to_canonical()))
+            .collect();
+        if ips.is_empty() {
+            return Err(Error::Invalid {
+                category: ERROR_CA.to_string(),
+                message: "no IP address configured in local_ca domains for SNI-less connection"
+                    .to_string(),
+            });
+        }
+        let cache_key = format!(
+            "{}:{}:@ips",
+            self.name.as_deref().unwrap_or_default(),
+            self.hash_key
+        );
+        if let Some(cert) = get_self_signed_certificate(&cache_key) {
+            let now = pingap_core::now_sec() as i64;
+            let ca_expired =
+                self.info.as_ref().is_some_and(|info| info.not_after <= now);
+            if !cert.is_expired(now) || ca_expired {
+                return Ok(cert);
+            }
+        }
+        let common_name = ips[0].to_string();
+        let sans = ips.into_iter().map(rcgen::SanType::IpAddress).collect();
+        let (certificate, not_after) =
+            new_certificate_with_ca_sans(self, &common_name, sans)?;
+        info!(
+            target: LOG_TARGET,
+            ca_common_name = self.name,
+            common_name,
+            "create new self signed ip certificate"
+        );
+        Ok(add_self_signed_certificate(
+            cache_key,
+            certificate,
+            not_after,
+        ))
+    }
+
+    fn normalize_host(server_name: &str) -> String {
+        let trimmed = server_name.trim();
+        let stripped = trimmed
+            .strip_suffix('.')
+            .filter(|s| !s.is_empty())
+            .unwrap_or(trimmed);
+        if stripped.bytes().any(|b| b.is_ascii_uppercase()) {
+            stripped.to_ascii_lowercase()
+        } else {
+            stripped.to_string()
+        }
+    }
+
+    fn format_local_ca_common_name(
+        configured_domains: &[String],
+        server_name: &str,
+    ) -> String {
+        if let Some(ip) = parse_ip_literal(server_name) {
+            return ip.to_canonical().to_string();
+        }
+        let normalized = Self::normalize_host(server_name);
+        // Never broaden `.home.arpa` (two-label special-use suffix) or concrete
+        // configured subdomains into unconfigured wildcards.
+        if let Some((_, parent)) = normalized.split_once('.')
+            && parent.contains('.')
+            && !parent.eq_ignore_ascii_case("home.arpa")
+        {
+            let wild = format!("*.{parent}");
+            if is_local_dev_host(&wild)
+                && configured_domains.iter().any(|d| d == &wild)
+            {
+                return wild;
+            }
+        }
+        normalized
+    }
+
     /// Formats a server name into a common name by converting subdomain patterns
     /// For example, converts "subdomain.example.com" into "*.example.com".
     /// IP literals (e.g., "127.0.0.1", "::1", "[::1]") are returned as
     /// canonical IP strings rather than DNS wildcards.
     fn format_common_name(server_name: &str) -> String {
         if let Some(ip) = parse_ip_literal(server_name) {
-            return ip.to_string();
+            return ip.to_canonical().to_string();
         }
-        let trimmed = server_name.trim();
-        let stripped = trimmed
-            .strip_suffix('.')
-            .filter(|s| !s.is_empty())
-            .unwrap_or(trimmed);
-        let lower;
-        let normalized = if stripped.bytes().any(|b| b.is_ascii_uppercase()) {
-            lower = stripped.to_ascii_lowercase();
-            lower.as_str()
-        } else {
-            stripped
-        };
+        let normalized = Self::normalize_host(server_name);
         // Three labels or more (sub.example.com) become the wildcard of the
         // parent (*.example.com); the parent itself is kept as is.
         match normalized.split_once('.') {
-            Some((_, parent)) if parent.contains('.') => format!("*.{parent}"),
-            _ => normalized.to_string(),
+            Some((_, parent))
+                if parent.contains('.')
+                    && !parent.eq_ignore_ascii_case("home.arpa") =>
+            {
+                format!("*.{parent}")
+            },
+            _ => normalized,
         }
     }
 }
@@ -731,6 +829,49 @@ kknq2XUsBMCyIW1BqgLVEyeNxg==
             (vec![], vec!["::1".parse::<IpAddr>().unwrap()]),
             parse_sans(&ipv6_bracketed)
         );
+
+        // `.home.arpa` never collapses to `*.home.arpa`, and concrete
+        // local_ca subdomains stay concrete when no wildcard is configured.
+        let concrete_ca = TlsCertificate::new_local_ca(
+            "api.concrete.test,nas.home.arpa,127.0.0.1,[::1]",
+            Some(dir1.path()),
+        )
+        .unwrap();
+        let home_leaf = concrete_ca
+            .get_self_signed_certificate("nas.home.arpa")
+            .unwrap();
+        assert_eq!(
+            (vec!["nas.home.arpa".to_string()], vec![]),
+            parse_sans(&home_leaf)
+        );
+        let concrete_sub = concrete_ca
+            .get_self_signed_certificate("api.concrete.test")
+            .unwrap();
+        assert_eq!(
+            (vec!["api.concrete.test".to_string()], vec![]),
+            parse_sans(&concrete_sub)
+        );
+        assert_eq!(
+            "nas.home.arpa",
+            TlsCertificate::format_common_name("nas.home.arpa")
+        );
+
+        // SNI-less IP certificate packs all configured IP literals into IP SANs,
+        // and DNS-only local_ca refuses SNI-less IP issuance.
+        let ip_bundle = concrete_ca.get_self_signed_ip_certificate().unwrap();
+        let (ip_dns, ip_addrs) = parse_sans(&ip_bundle);
+        assert_eq!(Vec::<String>::new(), ip_dns);
+        assert_eq!(
+            vec![
+                "127.0.0.1".parse::<IpAddr>().unwrap(),
+                "::1".parse::<IpAddr>().unwrap()
+            ],
+            ip_addrs
+        );
+        let dns_only_ca =
+            TlsCertificate::new_local_ca("localhost", Some(dir1.path()))
+                .unwrap();
+        assert_eq!(true, dns_only_ca.get_self_signed_ip_certificate().is_err());
 
         // Public SNIs and bare "*" are immediately refused.
         for forbidden in [

@@ -963,13 +963,14 @@ impl AdminServe {
         req_header: &RequestHeader,
     ) -> std::result::Result<Identity, TokenRejection> {
         self.auth_validate_with_method(req_header)
-            .map(|(identity, _)| identity)
+            .map(|(identity, _, _)| identity)
     }
 
     fn auth_validate_with_method(
         &self,
         req_header: &RequestHeader,
-    ) -> std::result::Result<(Identity, AuthMethod), TokenRejection> {
+    ) -> std::result::Result<(Identity, AuthMethod, String), TokenRejection>
+    {
         if !self.has_credentials() {
             return Ok((
                 Identity {
@@ -977,6 +978,7 @@ impl AdminServe {
                     read_only: false,
                 },
                 AuthMethod::Anonymous,
+                String::new(),
             ));
         }
         let path = req_header.uri.path();
@@ -1010,6 +1012,7 @@ impl AdminServe {
                         read_only: item.read_only,
                     },
                     AuthMethod::Bearer,
+                    String::new(),
                 )),
                 None => {
                     error!(target: LOG_TARGET, path, "auth validate fail: unknown api token");
@@ -1058,6 +1061,7 @@ impl AdminServe {
                         read_only,
                     },
                     AuthMethod::Account,
+                    pass.clone(),
                 ));
             }
         }
@@ -2084,7 +2088,9 @@ impl AdminServe {
                 .map(|obstacle| obstacle.code().to_string())
                 .unwrap_or_default(),
             mcp_enabled: self.enable_mcp,
-            totp_enabled: self.totp_secret.is_some(),
+            totp_enabled: self.totp_secret.is_some()
+                && (!self.authorizations.is_empty()
+                    || !self.readonly_authorizations.is_empty()),
             admin_insecure_http: super::admin_security::is_admin_insecure_http(
             ),
             git_hash: crate::git_hash().to_string(),
@@ -3094,6 +3100,17 @@ pub(super) async fn handle_request_admin(
             });
         return Ok(Some(static_file(&path, gzip)));
     };
+    if method == Method::POST && route == "/logout" {
+        let headers = super::admin_security::build_totp_logout_headers(
+            &super::admin_security::admin_cookie_path(&plugin.path),
+            ctx.conn.tls_version.is_some(),
+        );
+        return Ok(Some(HttpResponse {
+            status: StatusCode::NO_CONTENT,
+            headers: Some(headers),
+            ..Default::default()
+        }));
+    }
     if !plugin.has_credentials()
         && let Some(reason) = refuse_without_credentials(
             session.req_header(),
@@ -3135,7 +3152,7 @@ pub(super) async fn handle_request_admin(
             ..Default::default()
         }));
     }
-    let (identity, auth_method) =
+    let (identity, auth_method, account_secret) =
         match plugin.auth_validate_with_method(session.req_header()) {
             Ok(result) => result,
             Err(rejection) => {
@@ -3159,6 +3176,8 @@ pub(super) async fn handle_request_admin(
         session.req_header(),
         &identity,
         auth_method,
+        &account_secret,
+        ctx.conn.tls_version.is_some(),
         ip,
     ) {
         Ok(headers) => headers,
@@ -3311,6 +3330,8 @@ pub(super) async fn handle_request_admin(
     } else if path == "/certificates" {
         HttpResponse::try_from_json(&certificates_json())
             .unwrap_or(HttpResponse::unknown_error("Json serde fail"))
+    } else if path == "/certificates/local-ca" && method == Method::GET {
+        local_ca_cert_response(None).await
     } else if path == "/upstreams/status" && method == Method::GET {
         HttpResponse::try_from_json(&upstreams_status_json())
             .unwrap_or(HttpResponse::unknown_error("Json serde fail"))
@@ -3336,10 +3357,18 @@ pub(super) async fn handle_request_admin(
         recent_events_response(session)
             .unwrap_or_else(|err| config_error_response(&err))
     } else if path == "/debug/requests" && method == Method::GET {
-        super::admin_live::handle_get_requests(session.req_header().uri.query())
+        super::admin_live::handle_get_requests(
+            session.req_header().uri.query(),
+            identity.read_only,
+        )
     } else if path == "/debug/requests/stream" && method == Method::GET {
-        super::admin_live::handle_requests_stream(session, ctx, &totp_headers)
-            .await?
+        super::admin_live::handle_requests_stream(
+            session,
+            ctx,
+            identity.read_only,
+            &totp_headers,
+        )
+        .await?
     } else if path == "/bans" && method == Method::GET {
         super::admin_live::handle_get_bans()
     } else if path == "/bans" && method == Method::POST {
@@ -3357,8 +3386,7 @@ pub(super) async fn handle_request_admin(
         super::admin_backup::handle_backup_request(session, &plugin.manager)
             .await?
     } else if path == "/restore" && method == Method::POST {
-        super::admin_backup::handle_restore_request(session, &plugin.manager)
-            .await?
+        super::admin_backup::handle_restore_request(session, plugin).await?
     } else if path == "/convert-config" && method == Method::POST {
         convert_config_response(session)
             .await
@@ -3393,6 +3421,8 @@ fn verify_totp_for_request(
     req_header: &RequestHeader,
     identity: &Identity,
     auth_method: AuthMethod,
+    account_secret: &str,
+    is_tls: bool,
     ip: &str,
 ) -> std::result::Result<Vec<(HeaderName, HeaderValue)>, HttpResponse> {
     if auth_method != AuthMethod::Account {
@@ -3402,25 +3432,38 @@ fn verify_totp_for_request(
         return Ok(Vec::new());
     };
     let now = pingap_core::now_sec();
-    let has_valid_session =
-        pingap_core::get_req_header_value(req_header, "x-pingap-totp-session")
+    let interactive = pingap_core::get_req_header_value(
+        req_header,
+        "x-pingap-totp-interactive",
+    )
+    .is_some_and(|val| {
+        let trimmed = val.trim();
+        trimmed.eq_ignore_ascii_case("true") || trimmed == "1"
+    });
+    let account_bytes = account_secret.as_bytes();
+    let has_valid_session = !interactive
+        && (pingap_core::get_req_header_value(
+            req_header,
+            "x-pingap-totp-session",
+        )
+        .is_some_and(|tok| {
+            super::admin_security::verify_totp_session(
+                secret,
+                tok,
+                &identity.name,
+                account_bytes,
+                now,
+            )
+        }) || super::admin_security::extract_totp_cookie(req_header)
             .is_some_and(|tok| {
                 super::admin_security::verify_totp_session(
                     secret,
-                    tok,
+                    &tok,
                     &identity.name,
+                    account_bytes,
                     now,
                 )
-            })
-            || super::admin_security::extract_totp_cookie(req_header)
-                .is_some_and(|tok| {
-                    super::admin_security::verify_totp_session(
-                        secret,
-                        &tok,
-                        &identity.name,
-                        now,
-                    )
-                });
+            }));
     if has_valid_session {
         return Ok(Vec::new());
     }
@@ -3430,17 +3473,28 @@ fn verify_totp_for_request(
     let Some(code) = code else {
         return Err(super::admin_security::totp_required_response(false));
     };
-    if !super::admin_security::verify_totp_code(secret, code, now) {
+    if !super::admin_security::verify_and_consume_totp_code(
+        secret,
+        &identity.name,
+        code,
+        now,
+    ) {
         plugin.ip_fail_limit.inc(ip);
         return Err(super::admin_security::totp_required_response(true));
     }
     let token = super::admin_security::issue_totp_session(
         secret,
         &identity.name,
+        account_bytes,
         plugin.max_age.as_secs(),
         now,
     );
-    Ok(super::admin_security::build_totp_session_headers(&token))
+    let cookie_path = super::admin_security::admin_cookie_path(&plugin.path);
+    Ok(super::admin_security::build_totp_session_headers(
+        &token,
+        &cookie_path,
+        is_tls,
+    ))
 }
 
 #[derive(Deserialize, Default)]
@@ -3459,11 +3513,134 @@ fn webhook_test_error_status(err: &str) -> StatusCode {
         || lower.contains("header")
         || lower.contains("template")
         || lower.contains("secret")
+        || lower.contains("missing chat_id")
     {
         StatusCode::BAD_REQUEST
     } else {
         StatusCode::BAD_GATEWAY
     }
+}
+
+fn normalize_optional_str(raw: String) -> Option<String> {
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn normalize_optional_vec(values: Vec<String>) -> Option<Vec<String>> {
+    let cleaned: Vec<String> = values
+        .into_iter()
+        .map(|val| val.trim().to_string())
+        .filter(|val| !val.is_empty())
+        .collect();
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+fn set_toml_opt_str(
+    table: &mut toml::map::Map<String, toml::Value>,
+    key: &str,
+    val: Option<String>,
+) {
+    if let Some(raw) = val {
+        if let Some(clean) = normalize_optional_str(raw) {
+            table.insert(key.to_string(), toml::Value::String(clean));
+        } else {
+            table.remove(key);
+        }
+    }
+}
+
+fn apply_webhook_test_overrides(
+    toml_cfg: &mut PingapTomlConfig,
+    req: TestWebhookRequest,
+) {
+    let basic_val = toml_cfg
+        .basic
+        .get_or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
+    let Some(table) = basic_val.as_table_mut() else {
+        return;
+    };
+    set_toml_opt_str(table, "webhook", req.webhook);
+    set_toml_opt_str(table, "webhook_type", req.webhook_type);
+    if let Some(values) = req.webhook_headers {
+        if let Some(cleaned) = normalize_optional_vec(values) {
+            table.insert(
+                "webhook_headers".to_string(),
+                toml::Value::Array(
+                    cleaned.into_iter().map(toml::Value::String).collect(),
+                ),
+            );
+        } else {
+            table.remove("webhook_headers");
+        }
+    }
+    set_toml_opt_str(table, "webhook_secret", req.webhook_secret);
+    set_toml_opt_str(table, "webhook_template", req.webhook_template);
+}
+
+fn validate_telegram_test_url(
+    parsed: &url::Url,
+) -> std::result::Result<(), String> {
+    let mut has_chat_id = false;
+    for (key, value) in parsed.query_pairs() {
+        let trimmed = value.trim();
+        if key == "chat_id" && !trimmed.is_empty() {
+            has_chat_id = true;
+        } else if key == "message_thread_id" && !trimmed.is_empty() {
+            trimmed.parse::<i64>().map_err(|_| {
+                "invalid telegram message_thread_id".to_string()
+            })?;
+        }
+    }
+    if !has_chat_id {
+        return Err("invalid telegram webhook url: missing chat_id".to_string());
+    }
+    Ok(())
+}
+
+fn validate_webhook_test_target(
+    basic: &BasicConf,
+) -> std::result::Result<(), String> {
+    let raw_url = basic.webhook.as_deref().map(str::trim).unwrap_or("");
+    if raw_url.is_empty() {
+        return Err("webhook url is empty".to_string());
+    }
+    let parsed = url::Url::parse(raw_url)
+        .map_err(|_| "invalid webhook url".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none_or(str::is_empty)
+    {
+        return Err(
+            "invalid webhook url: expected http or https host".to_string()
+        );
+    }
+    let kind = basic
+        .webhook_type
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or_default();
+    if kind.eq_ignore_ascii_case("telegram") {
+        validate_telegram_test_url(&parsed)?;
+    } else if pingap_core::is_ntfy_notification(kind) {
+        let _ = pingap_core::parse_ntfy_url(raw_url)?;
+    }
+    Ok(())
+}
+
+fn prepare_webhook_test_basic(
+    mut toml_cfg: PingapTomlConfig,
+    req: TestWebhookRequest,
+) -> std::result::Result<BasicConf, String> {
+    apply_webhook_test_overrides(&mut toml_cfg, req);
+    let basic_only = PingapTomlConfig {
+        basic: toml_cfg.basic,
+        ..Default::default()
+    };
+    let running = basic_only
+        .to_running_config(pingap_config::MissingReference::Refuse)
+        .map_err(|e| format!("invalid webhook configuration reference: {e}"))?;
+    validate_webhook_test_target(&running.basic)?;
+    let _ = crate::webhook::build_test_sender(&running.basic)?;
+    Ok(running.basic)
 }
 
 async fn test_webhook_response(
@@ -3472,17 +3649,7 @@ async fn test_webhook_response(
 ) -> HttpResponse {
     let body = match get_request_body(session).await {
         Ok(buf) => buf,
-        Err(err) => {
-            return HttpResponse::try_from_json_status(
-                &ErrorResponse {
-                    message: err.to_string(),
-                },
-                StatusCode::BAD_REQUEST,
-            )
-            .unwrap_or_else(|_| {
-                HttpResponse::unknown_error("Json serde fail")
-            });
-        },
+        Err(err) => return config_error_response(&err),
     };
     let req: TestWebhookRequest = if body.is_empty() {
         TestWebhookRequest::default()
@@ -3502,28 +3669,26 @@ async fn test_webhook_response(
             },
         }
     };
-    let mut basic = match plugin.manager.load_all().await {
-        Ok(toml_cfg) => toml_cfg
-            .to_running_config(pingap_config::MissingReference::Keep)
-            .map(|cfg| cfg.basic)
-            .unwrap_or_default(),
-        Err(_) => BasicConf::default(),
+    let toml_cfg = plugin.manager.load_all().await.unwrap_or_default();
+    let basic = match tokio::task::spawn_blocking(move || {
+        prepare_webhook_test_basic(toml_cfg, req)
+    })
+    .await
+    {
+        Ok(Ok(basic)) => basic,
+        Ok(Err(message)) => {
+            return HttpResponse::try_from_json_status(
+                &ErrorResponse { message },
+                StatusCode::BAD_REQUEST,
+            )
+            .unwrap_or_else(|_| {
+                HttpResponse::unknown_error("Json serde fail")
+            });
+        },
+        Err(err) => {
+            return HttpResponse::unknown_error(err.to_string());
+        },
     };
-    if let Some(val) = req.webhook {
-        basic.webhook = Some(val);
-    }
-    if let Some(val) = req.webhook_type {
-        basic.webhook_type = Some(val);
-    }
-    if let Some(val) = req.webhook_headers {
-        basic.webhook_headers = Some(val);
-    }
-    if let Some(val) = req.webhook_secret {
-        basic.webhook_secret = Some(val);
-    }
-    if let Some(val) = req.webhook_template {
-        basic.webhook_template = Some(val);
-    }
     match crate::webhook::send_test_webhook(Some(&basic)).await {
         Ok(()) => HttpResponse::try_from_json(&json!({ "ok": true }))
             .unwrap_or_else(|_| HttpResponse::unknown_error("Json serde fail")),
@@ -3534,6 +3699,30 @@ async fn test_webhook_response(
             webhook_test_error_status(&err),
         )
         .unwrap_or_else(|_| HttpResponse::unknown_error("Json serde fail")),
+    }
+}
+
+async fn local_ca_cert_response(
+    ca_dir: Option<std::path::PathBuf>,
+) -> HttpResponse {
+    let res = tokio::task::spawn_blocking(move || {
+        let dir =
+            ca_dir.unwrap_or_else(pingap_certificate::default_local_ca_dir);
+        let (pem, _key_pem) = pingap_certificate::ensure_local_ca(&dir)?;
+        let instructions = pingap_certificate::local_ca_trust_instructions(
+            &dir.join("rootCA.pem"),
+        );
+        Ok::<_, pingap_certificate::Error>((pem, instructions))
+    })
+    .await;
+    match res {
+        Ok(Ok((pem, instructions))) => HttpResponse::try_from_json(&json!({
+            "pem": pem,
+            "instructions": instructions,
+        }))
+        .unwrap_or_else(|_| HttpResponse::unknown_error("Json serde fail")),
+        Ok(Err(err)) => HttpResponse::unknown_error(err.to_string()),
+        Err(err) => HttpResponse::unknown_error(err.to_string()),
     }
 }
 
@@ -4243,7 +4432,7 @@ impl Plugin for AdminServe {
         &self,
         step: PluginStep,
         session: &mut Session,
-        _ctx: &mut Ctx,
+        ctx: &mut Ctx,
     ) -> pingora::Result<RequestPluginResult> {
         if self.plugin_step != step {
             return Ok(RequestPluginResult::Skipped);
@@ -4251,8 +4440,9 @@ impl Plugin for AdminServe {
         if !session.req_header().uri.path().starts_with(&self.path) {
             return Ok(RequestPluginResult::Skipped);
         }
-        let resp = handle_request_admin(self, session, _ctx).await?;
+        let resp = handle_request_admin(self, session, ctx).await?;
         if let Some(mut resp) = resp {
+            ctx.state.admin = true;
             if resp.status.as_u16() < 900 {
                 resp.headers
                     .get_or_insert_default()
@@ -4282,7 +4472,8 @@ pub(super) static ROUTE_SIM_TEST_LOCK: LazyLock<tokio::sync::Mutex<()>> =
 mod tests {
     use super::{
         AdminAsset, AdminServe, EmbeddedStaticFile, api_route,
-        certificate_infos, handle_request_admin, token_time_is_current,
+        certificate_infos, handle_request_admin, local_ca_cert_response,
+        token_time_is_current,
     };
     use crate::config_manager::try_init_config_manager;
     use hex::ToHex;
@@ -9204,7 +9395,7 @@ readonly_authorizations = ["cm86cm9wYXNz"]
                 .unwrap(),
         );
         // spellchecker:off
-        let raw_secret = "JBSWY3DPEHPK3PXP";
+        let raw_secret = "MZXW6YTBOI======";
         // spellchecker:on
         let decoded_secret =
             crate::plugin::admin_security::decode_base32(raw_secret).unwrap();
@@ -9529,7 +9720,7 @@ readonly_tokens = ["ro:{ro_hash}"]
         assert_eq!(true, unban_json["removed"]);
 
         // 5. GET /api/debug/requests + SSE stream over duplex IO dropping subscriber guard on close.
-        let live_snapshot = call_with_headers(
+        let ro_live_snapshot = call_with_headers(
             &admin,
             "GET",
             "/api/debug/requests?limit=10&sample_rate=50&lease_secs=5",
@@ -9537,10 +9728,23 @@ readonly_tokens = ["ro:{ro_hash}"]
             "",
         )
         .await;
-        assert_eq!(200, live_snapshot.status.as_u16());
-        let live_json: serde_json::Value =
-            serde_json::from_slice(&live_snapshot.body).unwrap();
-        assert_eq!(50, live_json["sample_rate"]);
+        assert_eq!(200, ro_live_snapshot.status.as_u16());
+        let ro_live_json: serde_json::Value =
+            serde_json::from_slice(&ro_live_snapshot.body).unwrap();
+        assert_eq!(100, ro_live_json["sample_rate"]);
+
+        let rw_live_snapshot = call_with_headers(
+            &admin,
+            "GET",
+            "/api/debug/requests?limit=10&sample_rate=50&lease_secs=5",
+            &[("Authorization", &rw_auth)],
+            "",
+        )
+        .await;
+        assert_eq!(200, rw_live_snapshot.status.as_u16());
+        let rw_live_json: serde_json::Value =
+            serde_json::from_slice(&rw_live_snapshot.body).unwrap();
+        assert_eq!(50, rw_live_json["sample_rate"]);
         pingap_core::set_live_tail_sample_rate(100);
         pingap_core::touch_live_tail_lease(0);
 
@@ -9638,36 +9842,348 @@ readonly_tokens = ["ro:{ro_hash}"]
         assert!(sse_text.contains("sse.example"), "{sse_text}");
         drop(client_read);
 
-        // Emit one more event so the server write fails promptly if still in select.
-        for _ in 0..5 {
-            if sse_task.is_finished() {
-                break;
-            }
-            pingap_core::record_live_request(pingap_core::LiveRequestEntry {
-                id: 0,
-                timestamp: 1_700_000_000_001,
-                server: "web".to_string(),
-                scheme: "https".to_string(),
-                host: "sse.example".to_string(),
-                method: "GET".to_string(),
-                uri: "/ping2".to_string(),
-                path: "/ping2".to_string(),
-                location: "pub_loc".to_string(),
-                upstream: "u1".to_string(),
-                upstream_addr: "127.0.0.1:4000".to_string(),
-                client_ip: "127.0.0.1".to_string(),
-                status: 200,
-                latency_ms: 1,
-                upstream_latency_ms: Some(1),
-                req_bytes: 0,
-                resp_bytes: 4,
-                request_id: None,
-                proto: "HTTP/1.1".to_string(),
-                tls_version: None,
-            });
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
         let _ = tokio::time::timeout(Duration::from_secs(2), sse_task).await;
         assert_eq!(before_subs, pingap_core::live_tail_subscriber_count());
+    }
+
+    #[tokio::test]
+    async fn test_totp_replay_interactive_logout_subpath_and_token_only_flags()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pingap.toml");
+        std::fs::write(&file, "[basic]\nname = \"totp-v020\"\n").unwrap();
+        let manager = Arc::new(
+            pingap_config::new_file_config_manager(file.to_str().unwrap())
+                .unwrap(),
+        );
+        // spellchecker:off
+        let raw_secret = "MZXW6YTBOI======";
+        // spellchecker:on
+        let decoded_secret =
+            crate::plugin::admin_security::decode_base32(raw_secret).unwrap();
+
+        // Token-only config reports totp_enabled: false despite totp_secret.
+        let tok_hash = Sha256::digest(b"tok").encode_hex::<String>();
+        let tok_conf = toml::from_str::<PluginConf>(&format!(
+            r#"
+category = "admin"
+path = "/admin"
+totp_secret = "{raw_secret}"
+tokens = ["rw:{tok_hash}"]
+"#
+        ))
+        .unwrap();
+        let mut tok_admin = AdminServe::try_from(&tok_conf).unwrap();
+        tok_admin.manager = manager.clone();
+        let tok_basic = call_with_headers(
+            &tok_admin,
+            "GET",
+            "/admin/api/basic",
+            &[("Authorization", "Bearer tok")],
+            "",
+        )
+        .await;
+        let tok_json: serde_json::Value =
+            serde_json::from_slice(&tok_basic.body).unwrap();
+        assert_eq!(false, tok_json["totp_enabled"]);
+
+        let conf = toml::from_str::<PluginConf>(&format!(
+            r#"
+category = "admin"
+path = "/admin"
+totp_secret = "{raw_secret}"
+authorizations = ["{}"]
+"#,
+            pingap_util::base64_encode("totp_replay_user:pw-old"),
+        ))
+        .unwrap();
+        let mut admin = AdminServe::try_from(&conf).unwrap();
+        admin.manager = manager.clone();
+
+        let now = pingap_core::now_sec();
+        let ts = now.to_string();
+        let login_hash =
+            Sha256::digest(format!("totp_replay_user:pw-old:{ts}").as_bytes())
+                .encode_hex::<String>();
+        let auth = format!("{login_hash}:{ts}");
+
+        // First use of code succeeds and scopes cookie to Path=/admin + Secure under TLS.
+        let code = crate::plugin::admin_security::generate_totp_at_step(
+            &decoded_secret,
+            now / 30,
+        );
+        let mut tls_ctx = Ctx::default();
+        tls_ctx.conn.tls_version = Some("TLSv1.3".into());
+        let raw_tls_req = format!(
+            "GET /admin/api/basic HTTP/1.1\r\nHost: 127.0.0.1:3018\r\nAuthorization: {auth}\r\nX-Pingap-Totp: {code}\r\n\r\n"
+        );
+        let mock_io = Builder::new().read(raw_tls_req.as_bytes()).build();
+        let mut session = Session::new_h1(Box::new(mock_io));
+        session.read_request().await.unwrap();
+        let result = admin
+            .handle_request(PluginStep::Request, &mut session, &mut tls_ctx)
+            .await
+            .unwrap();
+        assert_eq!(true, tls_ctx.state.admin);
+        let ok_resp = match result {
+            pingap_core::RequestPluginResult::Respond(resp) => resp,
+            other => panic!("expected Respond, got {other:?}"),
+        };
+        assert_eq!(200, ok_resp.status.as_u16());
+        let hdrs = ok_resp.headers.unwrap_or_default();
+        let session_tok = hdrs
+            .iter()
+            .find(|(k, _)| k.as_str() == "x-pingap-totp-session")
+            .unwrap()
+            .1
+            .to_str()
+            .unwrap()
+            .to_string();
+        let cookie_hdr = hdrs
+            .iter()
+            .find(|(k, _)| k == header::SET_COOKIE)
+            .unwrap()
+            .1
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(cookie_hdr.contains("Path=/admin"), "{cookie_hdr}");
+        assert!(cookie_hdr.contains("; Secure"), "{cookie_hdr}");
+
+        // Replay of the same 6-digit code fails even without valid session.
+        let replay = call_with_headers(
+            &admin,
+            "GET",
+            "/admin/api/basic",
+            &[("Authorization", &auth), ("X-Pingap-Totp", &code)],
+            "",
+        )
+        .await;
+        assert_eq!(401, replay.status.as_u16());
+
+        // Valid cookie fails when X-Pingap-Totp-Interactive: true is present.
+        let interactive = call_with_headers(
+            &admin,
+            "GET",
+            "/admin/api/basic",
+            &[
+                ("Authorization", &auth),
+                ("Cookie", &format!("pingap_totp={session_tok}")),
+                ("X-Pingap-Totp-Interactive", "true"),
+            ],
+            "",
+        )
+        .await;
+        assert_eq!(401, interactive.status.as_u16());
+
+        // Password change invalidates existing session token for same username.
+        let rotated_conf = toml::from_str::<PluginConf>(&format!(
+            r#"
+category = "admin"
+path = "/admin"
+totp_secret = "{raw_secret}"
+authorizations = ["{}"]
+"#,
+            pingap_util::base64_encode("totp_replay_user:pw-new"),
+        ))
+        .unwrap();
+        let mut rotated_admin = AdminServe::try_from(&rotated_conf).unwrap();
+        rotated_admin.manager = manager;
+        let new_hash =
+            Sha256::digest(format!("totp_replay_user:pw-new:{ts}").as_bytes())
+                .encode_hex::<String>();
+        let stale = call_with_headers(
+            &rotated_admin,
+            "GET",
+            "/admin/api/basic",
+            &[
+                ("Authorization", &format!("{new_hash}:{ts}")),
+                ("Cookie", &format!("pingap_totp={session_tok}")),
+            ],
+            "",
+        )
+        .await;
+        assert_eq!(401, stale.status.as_u16());
+
+        // POST /admin/api/logout returns 204 and clears cookie on /admin and /.
+        let logout =
+            call_with_headers(&admin, "POST", "/admin/api/logout", &[], "")
+                .await;
+        assert_eq!(204, logout.status.as_u16());
+        let clear_cookies: Vec<String> = logout
+            .headers
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(k, _)| *k == header::SET_COOKIE)
+            .map(|(_, v)| v.to_str().unwrap().to_string())
+            .collect();
+        assert!(
+            clear_cookies
+                .iter()
+                .any(|c| c.contains("Path=/admin") && c.contains("Max-Age=0"))
+        );
+        assert!(
+            clear_cookies
+                .iter()
+                .any(|c| c.contains("Path=/") && c.contains("Max-Age=0"))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_ro_live_tail_masking_local_ca_endpoint_and_webhook_env() {
+        let mut hdr_file = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(
+            &mut hdr_file,
+            b"X-From-Ref: resolved-ref-ok\n",
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pingap.toml");
+        let ref_toml = format!(
+            r#"
+[basic]
+name = "wh-env"
+webhook_secret = "old-secret"
+webhook_headers = ["$FILE:{}"]
+"#,
+            hdr_file.path().to_string_lossy()
+        );
+        std::fs::write(&file, &ref_toml).unwrap();
+        let manager = Arc::new(
+            pingap_config::new_file_config_manager(file.to_str().unwrap())
+                .unwrap(),
+        );
+        let ro_tok = "ro-v020";
+        let rw_tok = "rw-v020";
+        let conf = toml::from_str::<PluginConf>(&format!(
+            r#"
+category = "admin"
+path = "/"
+tokens = ["rw:{}"]
+readonly_tokens = ["ro:{}"]
+"#,
+            Sha256::digest(rw_tok.as_bytes()).encode_hex::<String>(),
+            Sha256::digest(ro_tok.as_bytes()).encode_hex::<String>(),
+        ))
+        .unwrap();
+        let mut admin = AdminServe::try_from(&conf).unwrap();
+        admin.manager = manager;
+        let ro_auth = format!("Bearer {ro_tok}");
+        let rw_auth = format!("Bearer {rw_tok}");
+
+        // RO live requests mask query secrets and cannot mutate global sample_rate.
+        pingap_core::set_live_tail_sample_rate(100);
+        pingap_core::record_live_request(pingap_core::LiveRequestEntry {
+            id: 0,
+            timestamp: 1_700_000_000_010,
+            server: "web".to_string(),
+            scheme: "https".to_string(),
+            host: "ro-mask.example".to_string(),
+            method: "GET".to_string(),
+            uri: "/auth?access_token=topsecret999&safe=ok".to_string(),
+            path: "/auth".to_string(),
+            location: "l1".to_string(),
+            upstream: "u1".to_string(),
+            upstream_addr: "127.0.0.1:4000".to_string(),
+            client_ip: "127.0.0.1".to_string(),
+            status: 200,
+            latency_ms: 1,
+            upstream_latency_ms: Some(1),
+            req_bytes: 0,
+            resp_bytes: 2,
+            request_id: None,
+            proto: "HTTP/1.1".to_string(),
+            tls_version: None,
+        });
+        let ro_live = call_with_headers(
+            &admin,
+            "GET",
+            "/api/debug/requests?host=ro-mask.example&sample_rate=10",
+            &[("Authorization", &ro_auth)],
+            "",
+        )
+        .await;
+        assert_eq!(200, ro_live.status.as_u16());
+        let ro_json: serde_json::Value =
+            serde_json::from_slice(&ro_live.body).unwrap();
+        assert_eq!(100, ro_json["sample_rate"]);
+        let masked_uri = ro_json["requests"][0]["uri"].as_str().unwrap();
+        assert!(masked_uri.contains("safe=ok"), "{masked_uri}");
+        assert!(!masked_uri.contains("topsecret999"), "{masked_uri}");
+
+        // local_ca_cert_response emits PEM + instructions and never private key.
+        let ca_dir = tempfile::tempdir().unwrap();
+        let ca_resp =
+            local_ca_cert_response(Some(ca_dir.path().to_path_buf())).await;
+        assert_eq!(200, ca_resp.status.as_u16());
+        let ca_json: serde_json::Value =
+            serde_json::from_slice(&ca_resp.body).unwrap();
+        assert!(
+            ca_json["pem"]
+                .as_str()
+                .unwrap()
+                .contains("BEGIN CERTIFICATE")
+        );
+        assert!(!ca_json["pem"].as_str().unwrap().contains("PRIVATE KEY"));
+        assert!(ca_json["instructions"].as_str().unwrap().contains("macOS"));
+
+        // Invalid Telegram / URL schemes rejected with 400.
+        let bad_tg = call_with_headers(
+            &admin,
+            "POST",
+            "/api/notifications/test",
+            &[("Authorization", &rw_auth)],
+            r#"{"webhook":"https://api.telegram.org/bot1/sendMessage","webhook_type":"telegram"}"#,
+        )
+        .await;
+        assert_eq!(400, bad_tg.status.as_u16());
+
+        // Missing $ENV: reference is rejected with 400.
+        let missing_env = call_with_headers(
+            &admin,
+            "POST",
+            "/api/notifications/test",
+            &[("Authorization", &rw_auth)],
+            r#"{"webhook":"$ENV:PINGAP_NO_SUCH_REF_99999","webhook_type":"normal"}"#,
+        )
+        .await;
+        assert_eq!(400, missing_env.status.as_u16());
+
+        // Stored $FILE: header is resolved while empty webhook_secret clears stored value.
+        let listener =
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let wh_addr = listener.local_addr().unwrap();
+        let captured = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await;
+            let _ = sock.shutdown().await;
+            String::from_utf8_lossy(&buf[..n]).to_string()
+        });
+        let wh_resp = call_with_headers(
+            &admin,
+            "POST",
+            "/api/notifications/test",
+            &[("Authorization", &rw_auth)],
+            &json!({
+                "webhook": format!("http://{wh_addr}/hook"),
+                "webhook_type": "normal",
+                "webhook_secret": ""
+            })
+            .to_string(),
+        )
+        .await;
+        let raw_req = captured.await.unwrap();
+        assert_eq!(200, wh_resp.status.as_u16());
+        let lower_req = raw_req.to_ascii_lowercase();
+        assert!(
+            lower_req.contains("x-from-ref: resolved-ref-ok"),
+            "{raw_req}"
+        );
+        assert!(!lower_req.contains("x-signature"), "{raw_req}");
     }
 }

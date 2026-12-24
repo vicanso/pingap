@@ -132,6 +132,7 @@ export default {
     snapshotSourceBeforeImport: "Before Import",
     snapshotSourceBeforeQuickSite: "Before Quick Site",
     snapshotSourceBeforePreset: "Before Preset",
+    snapshotSourceBeforeRestore: "Before Restore",
     snapshotCreated: "Snapshot created",
     snapshotCreateFail: "Create Snapshot Fail",
     snapshotRollbackSuccess: "Rolled back to selected snapshot",
@@ -161,8 +162,10 @@ export default {
     restoreDiffTitle: "Restore Dry-Run Summary",
     restoreItemsAdded: "Items Added",
     restoreItemsUpdated: "Items Updated",
+    restoreItemsRemoved: "Items Removed",
     restoreItemsUnchanged: "Items Unchanged",
     restoreAcmeFiles: "ACME Files",
+    restoreLocalCaFiles: "Local CA Files",
     restoreTrafficSnapshot: "Traffic Snapshot",
     restoreCategoriesChanged: "Categories Changed",
     restoreConfirmButton: "Confirm Restore",
@@ -439,6 +442,7 @@ export default {
     computeAndCopy: "Compute & Copy",
     copy: "Copy Result",
     copied: "Copied to clipboard",
+    logout: "Log out",
   },
   nav: {
     home: "Dashboard",
@@ -1393,7 +1397,12 @@ export default {
     isCa: "Certificate Authority",
     localCa: "Local Dev Root CA",
     localCaTips:
-      "Auto-generate and trust a local development Root CA for localhost, .local, .test, .internal, or private IP domains (cannot be combined with ACME).",
+      "Auto-generate and trust a local development Root CA for localhost, .local, .home.arpa, .test, .internal, or private IP domains (cannot be combined with ACME).",
+    downloadLocalCa: "Download Root CA",
+    localCaDownloadFail: "Failed to download Local Root CA",
+    localCaDialogTitle: "Install & Trust Pingap Local Root CA",
+    localCaDialogDesc:
+      "The public Root CA certificate (pingap-local-root-ca.pem) has been downloaded. Follow the instructions below to trust it in your system or browser:",
     bufferDays: "Buffer Days",
     bufferDaysPlaceholder: "Input the buffer days for certificate",
     acmeDirectory: "ACME Directory",
@@ -1504,6 +1513,10 @@ export default {
     adminEnableMcp: "Enable MCP Server",
     adminEnableMcpTips:
       "Expose an opt-in stateless MCP Streamable HTTP endpoint at <path>/api/mcp for inspecting and managing configuration. Admin plugins cannot be modified or deleted and server restarts are not exposed via MCP.",
+    adminTotpSecret: "TOTP Secret (2FA)",
+    adminTotpSecretPlaceholder: "Optional Base32 RFC 6238 secret (or $ENV:VAR)",
+    adminTotpSecretTips:
+      "Requires a 6-digit TOTP code alongside password login. Can also be supplied via PINGAP_ADMIN_TOTP_SECRET.",
     dirPath: "Directory",
     dirPathPlaceholder: "Input the path for static serve",
     dirIndex: "Index",
@@ -2239,7 +2252,7 @@ export default {
     autoBanWindowTips:
       "Time window over which error strikes or blocked-path hits are counted.",
     autoBanMaxErrors: "Max Error Strikes",
-    autoBanMaxErrorsPlaceholder: "e.g. 20 (0 = disabled)",
+    autoBanMaxErrorsPlaceholder: "e.g. 20 (>= 1, default: 20)",
     autoBanMaxErrorsTips:
       "Number of error status responses in the window before banning the client IP.",
     autoBanErrorStatuses: "Error Statuses",

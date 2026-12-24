@@ -15,6 +15,7 @@
 use super::client_auth::{
     ClientAuthMode, ClientAuthPolicy, ListenerClientAuth,
 };
+use super::local_ca::parse_ip_literal;
 use super::{
     CertificateProvider, DynamicCertificates, Error, LOG_TARGET,
     LoadedCertificate, TlsCertificate, certificate_key, split_certificate_key,
@@ -299,6 +300,7 @@ fn update_certificates_with_local_ca_dir(
             && conf.acme.as_deref().is_some_and(|acme| !acme.is_empty());
         (acme, name.as_str())
     });
+    let mut ip_fallback: [Option<Arc<TlsCertificate>>; 2] = [None, None];
     for (name, conf) in entries {
         let no_cert_or_key =
             conf.tls_cert.as_deref().is_none_or(|s| s.trim().is_empty())
@@ -373,8 +375,12 @@ fn update_certificates_with_local_ca_dir(
         // handshake ever asked for.
         let is_rsa = cert_arc.is_rsa();
         let mut held = false;
+        let mut has_ip_domain = false;
         // `a.example.com,` names one domain, not that and none.
         for domain in domains_to_serve.iter().filter(|d| !d.is_empty()) {
+            if parse_ip_literal(domain).is_some() {
+                has_ip_domain = true;
+            }
             let key = certificate_key(&domain.to_lowercase(), is_rsa);
             held |= claim(&mut dynamic_certs, key, &cert_arc);
         }
@@ -382,11 +388,27 @@ fn update_certificates_with_local_ca_dir(
         if conf.is_default.unwrap_or_default() {
             let key = certificate_key(DEFAULT_SERVER_NAME, is_rsa);
             held |= claim(&mut dynamic_certs, key, &cert_arc);
+        } else if is_local_ca && has_ip_domain {
+            let slot = usize::from(is_rsa);
+            if ip_fallback[slot].is_none() {
+                ip_fallback[slot] = Some(Arc::clone(&cert_arc));
+            }
         }
         // One that serves nothing - it names no domain, or others have
         // them all - is in the store all the same.
         if !held {
             keep_unused(&mut dynamic_certs, &cert_arc);
+        }
+    }
+    // Let explicit `is_default` certificates take priority; if none was
+    // claimed, allow a `local_ca` entry with IP domains to answer SNI-less
+    // IP handshakes (RFC 6066 §3).
+    for (slot, is_rsa) in [(0, false), (1, true)] {
+        let default_key = certificate_key(DEFAULT_SERVER_NAME, is_rsa);
+        if !dynamic_certs.contains_key(&default_key)
+            && let Some(cert) = ip_fallback[slot].as_ref()
+        {
+            dynamic_certs.insert(default_key, Arc::clone(cert));
         }
     }
     (dynamic_certs, errors, updated)
@@ -1266,25 +1288,32 @@ fn apply_sni_client_auth(
     apply_resolved_client_auth(provider, &listener_policy, cache, ssl)
 }
 
-fn select_provider_certificates(
+fn select_provider_certificates_for_handshake(
     provider: &dyn CertificateProvider,
-    sni: &str,
+    raw_sni: Option<&str>,
 ) -> [Option<Arc<LoadedCertificate>>; 2] {
+    let sni_opt = raw_sni.filter(|s| !s.is_empty());
+    let lookup = sni_opt.unwrap_or(DEFAULT_SERVER_NAME);
     let lower;
-    let sni = if sni.bytes().any(|byte| byte.is_ascii_uppercase()) {
-        lower = sni.to_ascii_lowercase();
+    let lookup = if lookup.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        lower = lookup.to_ascii_lowercase();
         lower.as_str()
     } else {
-        sni
+        lookup
     };
-    let pair = provider.get_pair(sni);
+    let pair = provider.get_pair(lookup);
     if pair.is_empty() {
-        error!(target: LOG_TARGET, sni, "no match certificate");
+        error!(target: LOG_TARGET, sni = lookup, "no match certificate");
     }
     [pair.other, pair.rsa].map(|d| {
         let d = d?;
         if d.is_ca {
-            return match d.get_self_signed_certificate(sni) {
+            let cert = if sni_opt.is_none() && d.local_only {
+                d.get_self_signed_ip_certificate()
+            } else {
+                d.get_self_signed_certificate(lookup)
+            };
+            return match cert {
                 Ok(cert) => Some(cert.certificate.clone()),
                 Err(err) => {
                     error!(target: LOG_TARGET, error = %err, "get self signed cert fail");
@@ -1296,14 +1325,22 @@ fn select_provider_certificates(
     })
 }
 
+#[cfg(test)]
+fn select_provider_certificates(
+    provider: &dyn CertificateProvider,
+    sni: &str,
+) -> [Option<Arc<LoadedCertificate>>; 2] {
+    let raw_sni = (sni != DEFAULT_SERVER_NAME).then_some(sni);
+    select_provider_certificates_for_handshake(provider, raw_sni)
+}
+
 #[cfg(feature = "openssl")]
 fn apply_selected_certificates(
     provider: &dyn CertificateProvider,
     ssl: &mut SslRef,
 ) {
-    let sni = ssl
-        .servername(NameType::HOST_NAME)
-        .unwrap_or(DEFAULT_SERVER_NAME);
+    let raw_sni = ssl.servername(NameType::HOST_NAME);
+    let sni = raw_sni.unwrap_or(DEFAULT_SERVER_NAME);
     if ssl.selected_alpn_protocol() == Some(ACME_TLS_ALPN_PROTOCOL)
         && let Some(challenge_cert) = get_acme_alpn_cert(sni)
     {
@@ -1324,7 +1361,8 @@ fn apply_selected_certificates(
     // Both of them where the name has two: OpenSSL keeps one
     // certificate for each kind of key, each with its own chain, and
     // signs with the one the client can verify.
-    let certificates = select_provider_certificates(provider, sni);
+    let certificates =
+        select_provider_certificates_for_handshake(provider, raw_sni);
     for certificate in certificates.iter().flatten() {
         certificate.apply(ssl);
     }
@@ -1664,11 +1702,16 @@ impl pingora::tls::ResolvesServerCert for GlobalCertificate {
         &self,
         client_hello: pingora::tls::ClientHello<'_>,
     ) -> Option<Arc<pingora::tls::sign::CertifiedKey>> {
-        let sni = client_hello.server_name().unwrap_or(DEFAULT_SERVER_NAME);
-        debug!(target: LOG_TARGET, server_name = sni);
-        let [other, rsa] =
-            select_provider_certificates(self.provider.as_ref(), sni)
-                .map(|certificate| Some(certificate?.certified_key()));
+        let raw_sni = client_hello.server_name();
+        debug!(
+            target: LOG_TARGET,
+            server_name = raw_sni.unwrap_or(DEFAULT_SERVER_NAME)
+        );
+        let [other, rsa] = select_provider_certificates_for_handshake(
+            self.provider.as_ref(),
+            raw_sni,
+        )
+        .map(|certificate| Some(certificate?.certified_key()));
         // Where the name has one of each kind of key: the one that is not
         // RSA for every client that can verify it, which is the cheaper
         // signature, and the RSA one for the rest. A client that can
@@ -2352,6 +2395,53 @@ aqcrKJfS+xaKWxXPiNlpBMG5
             assert_eq!(true, updated.is_empty());
             assert_eq!(true, Arc::ptr_eq(&cert, &of(&kept, "localhost")));
         }
+
+        // SNI-less IP literal handshakes (e.g. https://127.0.0.1) succeed
+        // for both is_default=true and is_default=false when IP literals
+        // are configured, and refuse when only DNS domains are configured.
+        let sni_less_default = select_provider_certificates_for_handshake(
+            &Store(certs.clone()),
+            None,
+        );
+        assert_eq!(true, sni_less_default[0].is_some());
+
+        let non_default_ip_configs = HashMap::from([(
+            "ip_only".to_string(),
+            CertificateConf {
+                local_ca: Some(true),
+                domains: Some("127.0.0.1, [::1]".to_string()),
+                is_default: Some(false),
+                ..Default::default()
+            },
+        )]);
+        let (ip_certs, ip_errors, _) = update_certificates_with_local_ca_dir(
+            &non_default_ip_configs,
+            &AHashMap::new(),
+            Some(ca_dir.path()),
+        );
+        assert_eq!(true, ip_errors.is_empty(), "{ip_errors:?}");
+        let sni_less_non_default =
+            select_provider_certificates_for_handshake(&Store(ip_certs), None);
+        assert_eq!(true, sni_less_non_default[0].is_some());
+
+        let dns_only_configs = HashMap::from([(
+            "dns_only".to_string(),
+            CertificateConf {
+                local_ca: Some(true),
+                domains: Some("localhost".to_string()),
+                is_default: Some(true),
+                ..Default::default()
+            },
+        )]);
+        let (dns_certs, dns_errors, _) = update_certificates_with_local_ca_dir(
+            &dns_only_configs,
+            &AHashMap::new(),
+            Some(ca_dir.path()),
+        );
+        assert_eq!(true, dns_errors.is_empty(), "{dns_errors:?}");
+        let sni_less_dns_only =
+            select_provider_certificates_for_handshake(&Store(dns_certs), None);
+        assert_eq!(true, sni_less_dns_only[0].is_none());
     }
 
     /// A store as the binary keeps it: both certificates of a name.

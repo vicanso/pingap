@@ -710,7 +710,7 @@ export function QuickSiteWizard({
         } else {
           await update("plugin", authPluginName, {
             category: "forward_auth",
-            url: forwardAuthUrl.trim(),
+            auth_url: forwardAuthUrl.trim(),
           });
         }
         locationPlugins.push(authPluginName);

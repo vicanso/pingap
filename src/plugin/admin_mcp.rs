@@ -443,6 +443,11 @@ fn read_only_tool_definitions() -> Vec<Value> {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": pingap_core::MAX_LIVE_REQUESTS
+                    },
+                    "lease_secs": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 30
                     }
                 },
                 "additionalProperties": false
@@ -965,7 +970,9 @@ async fn call_read_tool(
         },
         "list_certificates" => Ok(tool_ok_json(&certificates_json())),
         "get_recent_events" => tool_get_recent_events(&args, id),
-        "get_recent_requests" => tool_get_recent_requests(&args, id),
+        "get_recent_requests" => {
+            tool_get_recent_requests(&args, identity.read_only, id)
+        },
         "list_banned_ips" => Ok(tool_ok_json(&json!({
             "bans": pingap_core::list_active_bans()
         }))),
@@ -1171,6 +1178,30 @@ fn parse_live_requests_limit(
     }
 }
 
+fn parse_live_requests_lease(
+    args: &Map<String, Value>,
+    id: &Value,
+) -> std::result::Result<u64, JsonRpcFailure> {
+    match args.get("lease_secs") {
+        None | Some(Value::Null) => Ok(15),
+        Some(Value::Number(num)) => {
+            let Some(val) = num.as_u64() else {
+                return Err(JsonRpcFailure::ok(
+                    id.clone(),
+                    -32602,
+                    "Invalid params: 'lease_secs' must be a non-negative integer",
+                ));
+            };
+            Ok(val.clamp(0, 30))
+        },
+        Some(_) => Err(JsonRpcFailure::ok(
+            id.clone(),
+            -32602,
+            "Invalid params: 'lease_secs' must be an integer",
+        )),
+    }
+}
+
 fn opt_trimmed_str(
     args: &Map<String, Value>,
     key: &str,
@@ -1183,8 +1214,11 @@ fn opt_trimmed_str(
 
 fn tool_get_recent_requests(
     args: &Map<String, Value>,
+    read_only: bool,
     id: &Value,
 ) -> std::result::Result<Value, JsonRpcFailure> {
+    let lease_secs = parse_live_requests_lease(args, id)?;
+    pingap_core::touch_live_tail_lease(lease_secs);
     let filter = pingap_core::LiveRequestFilter {
         host: opt_trimmed_str(args, "host", id)?,
         status: opt_trimmed_str(args, "status", id)?,
@@ -1193,7 +1227,15 @@ fn tool_get_recent_requests(
         method: opt_trimmed_str(args, "method", id)?,
         limit: parse_live_requests_limit(args, id)?,
     };
-    let requests = pingap_core::query_live_requests(&filter);
+    let requests: Vec<_> = pingap_core::query_live_requests(&filter)
+        .into_iter()
+        .map(|mut entry| {
+            if read_only {
+                entry.uri = pingap_config::mask_uri_query_secrets(&entry.uri);
+            }
+            entry
+        })
+        .collect();
     Ok(tool_ok_json(&json!({
         "active": pingap_core::is_live_tail_active(),
         "sample_rate": pingap_core::live_tail_sample_rate(),
@@ -3772,7 +3814,7 @@ ignore_query = ["fbclid"]
         );
         let ro = "Bearer tok-ro";
 
-        pingap_core::touch_live_tail_lease(10);
+        pingap_core::touch_live_tail_lease(0);
         pingap_core::record_live_request(pingap_core::LiveRequestEntry {
             id: 0,
             timestamp: 1_700_000_000_000,
@@ -3780,7 +3822,7 @@ ignore_query = ["fbclid"]
             scheme: "https".to_string(),
             host: "mcp-live.example".to_string(),
             method: "GET".to_string(),
-            uri: "/v1/health?ok=1".to_string(),
+            uri: "/v1/health?ok=1&token=super-secret-val".to_string(),
             path: "/v1/health".to_string(),
             location: "l1".to_string(),
             upstream: "u1".to_string(),
@@ -3801,7 +3843,11 @@ ignore_query = ["fbclid"]
                 &admin,
                 ro,
                 "get_recent_requests",
-                json!({ "host": "mcp-live.example", "limit": 5 }),
+                json!({
+                    "host": "mcp-live.example",
+                    "limit": 5,
+                    "lease_secs": 20
+                }),
             )
             .await,
         );
@@ -3809,6 +3855,10 @@ ignore_query = ["fbclid"]
         let reqs = live["requests"].as_array().unwrap();
         assert_eq!(1, reqs.len());
         assert_eq!("/v1/health", reqs[0]["path"]);
+        let uri = reqs[0]["uri"].as_str().unwrap();
+        assert!(uri.contains("ok=1"), "{uri}");
+        assert!(!uri.contains("super-secret-val"), "{uri}");
+        pingap_core::touch_live_tail_lease(0);
 
         let ban_ip = "203.0.113.77";
         pingap_core::ban_ip_manual(ban_ip, 60, "mcp ro check").unwrap();

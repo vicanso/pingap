@@ -95,6 +95,7 @@ static CURRENT_WEBHOOK: LazyLock<Arc<NotificationSender>> =
 /// Puts the webhook configured in `basic` into effect.
 pub fn set_webhook_notification_sender(basic: &BasicConf) {
     WEBHOOK.store(Arc::new(new_sender(basic)));
+    pingap_core::set_global_notification_sender(get_webhook_sender());
 }
 
 /// Brings the webhook settings in `current` up to those in `new` and puts
@@ -153,7 +154,7 @@ pub async fn send_notification(data: NotificationData) {
     WEBHOOK.load_full().send_notification(data).await;
 }
 
-fn build_test_sender(
+pub(crate) fn build_test_sender(
     basic: &BasicConf,
 ) -> Result<WebhookNotificationSender, String> {
     let options = WebhookOptions::parse(

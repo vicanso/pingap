@@ -1553,15 +1553,14 @@ fn run_with_parsed_args(args: Args) -> Result<(), Box<dyn Error>> {
     // its pid. Where it is is worked out here, before the daemon changes
     // its directory.
     process::install_panic_hook();
-    process::init_traffic_runtime(
-        &args.conf.clone().unwrap_or_default(),
-        &config.basic,
-        args.cp,
-    );
-    let exit_mark = process::ExitMark::new(
-        &args.conf.clone().unwrap_or_default(),
-        &config.basic.get_pid_file(),
-    );
+    let conf_source = args
+        .conf
+        .as_deref()
+        .or(args.save_conf.as_deref())
+        .unwrap_or_default();
+    process::init_traffic_runtime(conf_source, &config.basic, args.cp);
+    let exit_mark =
+        process::ExitMark::new(conf_source, &config.basic.get_pid_file());
     my_server
         .add_service(background_service(
             "exit_mark",

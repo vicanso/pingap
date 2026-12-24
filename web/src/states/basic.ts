@@ -58,7 +58,7 @@ interface AbnormalExit {
 interface ConfigState {
   data: Basic;
   initialized: boolean;
-  fetch: (totpCode?: string) => Promise<Basic>;
+  fetch: (totpCode?: string, interactive?: boolean) => Promise<Basic>;
   restart: () => Promise<void>;
 }
 
@@ -93,13 +93,18 @@ const useBasicState = create<ConfigState>()((set) => ({
     restart_unsupported: "",
   },
   initialized: false,
-  fetch: async (totpCode?: string) => {
+  fetch: async (totpCode?: string, interactive?: boolean) => {
     const trimmedTotp = totpCode?.trim();
+    const headers: Record<string, string> = {};
+    if (trimmedTotp) {
+      headers["X-Pingap-Totp"] = trimmedTotp;
+    }
+    if (interactive) {
+      headers["X-Pingap-Totp-Interactive"] = "true";
+    }
     const { data } = await request.get<Basic>(
       "/basic",
-      trimmedTotp
-        ? { headers: { "X-Pingap-Totp": trimmedTotp } }
-        : undefined,
+      Object.keys(headers).length > 0 ? { headers } : undefined,
     );
     set({
       initialized: true,

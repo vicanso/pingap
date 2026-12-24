@@ -17,6 +17,7 @@
 use super::admin::{ErrorResponse, get_request_body, is_dry_run_query};
 use super::admin_security::hmac_sha256;
 use http::StatusCode;
+use pingap_certificate::default_local_ca_dir;
 use pingap_config::{
     ConfigManager, MissingReference, PingapConfig, PingapTomlConfig,
 };
@@ -30,6 +31,7 @@ use pingora::proxy::Session;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use tracing::{error, warn};
 
@@ -39,6 +41,8 @@ const BACKUP_FORMAT_V1: &str = "pingap-backup-v1";
 const BACKUP_FORMAT_ENCRYPTED_V1: &str = "pingap-backup-encrypted-v1";
 const PBKDF2_ITERATIONS: u32 = 100_000;
 const ACME_DIR_DEFAULT: &str = "~/.pingap/acme";
+const LOCAL_CA_CERT_FILENAME: &str = "rootCA.pem";
+const LOCAL_CA_KEY_FILENAME: &str = "rootCA-key.pem";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct BackupBundle {
@@ -48,6 +52,8 @@ pub(super) struct BackupBundle {
     pub config: serde_json::Value,
     #[serde(default)]
     pub acme_files: BTreeMap<String, String>,
+    #[serde(default)]
+    pub local_ca_files: BTreeMap<String, String>,
     #[serde(default)]
     pub traffic_snapshot: Option<TrafficPersistedState>,
 }
@@ -68,8 +74,12 @@ pub(super) struct BackupDryRunSummary {
     pub categories_changed: Vec<String>,
     pub items_added: usize,
     pub items_updated: usize,
+    #[serde(default)]
+    pub items_removed: usize,
     pub items_unchanged: usize,
     pub acme_files_count: usize,
+    #[serde(default)]
+    pub local_ca_files_count: usize,
     pub has_traffic_snapshot: bool,
 }
 
@@ -184,6 +194,48 @@ fn decrypt_backup_bundle(
         .map_err(|e| format!("invalid decrypted backup JSON: {e}"))
 }
 
+fn is_safe_single_filename(name: &str) -> bool {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains(['/', '\\', '\0'])
+        || name.contains("..")
+        || name.starts_with('.')
+    {
+        return false;
+    }
+    let mut components = Path::new(name).components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(Component::Normal(_)), None)
+    )
+}
+
+fn read_non_symlink_file(
+    path: &Path,
+    label: &str,
+) -> Result<Option<Vec<u8>>, String> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(None);
+        },
+        Err(err) => {
+            return Err(format!(
+                "failed reading {label} metadata {}: {err}",
+                path.display()
+            ));
+        },
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Ok(None);
+    }
+    let bytes = std::fs::read(path).map_err(|e| {
+        format!("failed reading {label} file {}: {e}", path.display())
+    })?;
+    Ok(Some(bytes))
+}
+
 fn collect_acme_files(
     acme_dir: &Path,
 ) -> Result<BTreeMap<String, String>, String> {
@@ -203,95 +255,179 @@ fn collect_acme_files(
     for entry_res in entries {
         let entry = entry_res.map_err(|e| e.to_string())?;
         let path = entry.path();
-        let meta = match std::fs::symlink_metadata(&path) {
-            Ok(meta) => meta,
-            Err(_) => continue,
-        };
-        if !meta.is_file() {
-            continue;
-        }
         let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        if !name.ends_with(".toml") {
+        if name.starts_with('.') || !name.ends_with(".toml") {
             continue;
         }
-        let bytes = std::fs::read(&path).map_err(|e| {
-            format!("failed reading ACME file {}: {e}", path.display())
-        })?;
-        files.insert(name.to_string(), base64_encode(bytes));
+        if let Some(bytes) = read_non_symlink_file(&path, "ACME")? {
+            files.insert(name.to_string(), base64_encode(bytes));
+        }
+    }
+    Ok(files)
+}
+
+fn collect_local_ca_files(
+    ca_dir: &Path,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut files = BTreeMap::new();
+    for name in [LOCAL_CA_CERT_FILENAME, LOCAL_CA_KEY_FILENAME] {
+        let path = ca_dir.join(name);
+        if let Some(bytes) = read_non_symlink_file(&path, "local CA")? {
+            files.insert(name.to_string(), base64_encode(bytes));
+        }
     }
     Ok(files)
 }
 
 fn validate_acme_filename(name: &str) -> Result<&str, String> {
-    if name.is_empty()
-        || name == "."
-        || name == ".."
-        || name.contains(['/', '\\', '\0'])
-        || name.contains("..")
-        || name.starts_with('.')
-    {
+    if !is_safe_single_filename(name) || !name.ends_with(".toml") {
         return Err(format!("invalid ACME filename: {name:?}"));
     }
-    let mut components = Path::new(name).components();
-    match (components.next(), components.next()) {
-        (Some(Component::Normal(_)), None) => Ok(name),
-        _ => Err(format!("unsafe ACME filename: {name:?}")),
+    Ok(name)
+}
+
+fn local_ca_file_mode(name: &str) -> Result<u32, String> {
+    if !is_safe_single_filename(name) {
+        return Err(format!("invalid local CA filename: {name:?}"));
+    }
+    match name {
+        LOCAL_CA_CERT_FILENAME => Ok(0o644),
+        LOCAL_CA_KEY_FILENAME => Ok(0o600),
+        _ => Err(format!("invalid local CA filename: {name:?}")),
     }
 }
 
 fn decode_and_validate_acme_files(
     files: &BTreeMap<String, String>,
-) -> Result<Vec<(String, Vec<u8>)>, String> {
+) -> Result<Vec<(String, Vec<u8>, u32)>, String> {
     let mut decoded = Vec::with_capacity(files.len());
     for (name, encoded) in files {
         validate_acme_filename(name)?;
         let bytes = base64_decode(encoded).map_err(|e| {
             format!("invalid base64 payload for ACME file {name:?}: {e}")
         })?;
-        decoded.push((name.clone(), bytes));
+        decoded.push((name.clone(), bytes, 0o600));
     }
     Ok(decoded)
 }
 
-fn write_acme_files_secure(
-    acme_dir: &Path,
-    files: &[(String, Vec<u8>)],
+fn decode_and_validate_local_ca_files(
+    files: &BTreeMap<String, String>,
+) -> Result<Vec<(String, Vec<u8>, u32)>, String> {
+    let mut decoded = Vec::with_capacity(files.len());
+    for (name, encoded) in files {
+        let mode = local_ca_file_mode(name)?;
+        let bytes = base64_decode(encoded).map_err(|e| {
+            format!("invalid base64 payload for local CA file {name:?}: {e}")
+        })?;
+        decoded.push((name.clone(), bytes, mode));
+    }
+    Ok(decoded)
+}
+
+fn write_single_file_atomic(
+    dir: &Path,
+    name: &str,
+    bytes: &[u8],
+    mode: u32,
+    label: &str,
+) -> Result<(), String> {
+    let target = dir.join(name);
+    if let Ok(meta) = std::fs::symlink_metadata(&target)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!(
+            "refusing to write {label} file through symlink {}",
+            target.display()
+        ));
+    }
+    let tmp = dir.join(format!(".{name}.tmp-{}", nanoid::nanoid!(12)));
+    let write_res: Result<(), String> = (|| {
+        #[cfg(unix)]
+        let mut file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(mode)
+                .open(&tmp)
+                .map_err(|e| {
+                    format!(
+                        "failed creating temporary {label} file {}: {e}",
+                        tmp.display()
+                    )
+                })?
+        };
+        #[cfg(not(unix))]
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| {
+                format!(
+                    "failed creating temporary {label} file {}: {e}",
+                    tmp.display()
+                )
+            })?;
+        file.write_all(bytes).map_err(|e| {
+            format!("failed writing {label} file {}: {e}", tmp.display())
+        })?;
+        drop(file);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                &tmp,
+                std::fs::Permissions::from_mode(mode),
+            )
+            .map_err(|e| {
+                format!(
+                    "failed setting {mode:o} permissions on {}: {e}",
+                    tmp.display()
+                )
+            })?;
+        }
+        std::fs::rename(&tmp, &target).map_err(|e| {
+            format!("failed committing {label} file {}: {e}", target.display())
+        })
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    write_res
+}
+
+fn write_dir_files_atomic(
+    dir: &Path,
+    files: &[(String, Vec<u8>, u32)],
+    label: &str,
 ) -> Result<(), String> {
     if files.is_empty() {
         return Ok(());
     }
-    std::fs::create_dir_all(acme_dir).map_err(|e| {
-        format!("failed creating ACME directory {}: {e}", acme_dir.display())
+    if let Ok(meta) = std::fs::symlink_metadata(dir)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!(
+            "refusing to write {label} files into symlink directory {}",
+            dir.display()
+        ));
+    }
+    std::fs::create_dir_all(dir).map_err(|e| {
+        format!("failed creating {label} directory {}: {e}", dir.display())
     })?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(
-            acme_dir,
+            dir,
             std::fs::Permissions::from_mode(0o700),
         );
     }
-    for (name, bytes) in files {
-        let target = acme_dir.join(name);
-        std::fs::write(&target, bytes).map_err(|e| {
-            format!("failed writing ACME file {}: {e}", target.display())
-        })?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(
-                &target,
-                std::fs::Permissions::from_mode(0o600),
-            )
-            .map_err(|e| {
-                format!(
-                    "failed setting 0600 permissions on {}: {e}",
-                    target.display()
-                )
-            })?;
-        }
+    for (name, bytes, mode) in files {
+        write_single_file_atomic(dir, name, bytes, *mode, label)?;
     }
     Ok(())
 }
@@ -341,6 +477,7 @@ fn compute_diff_summary(
     current: &PingapConfig,
     candidate: &PingapConfig,
     acme_files_count: usize,
+    local_ca_files_count: usize,
     has_traffic_snapshot: bool,
     dry_run: bool,
 ) -> BackupDryRunSummary {
@@ -350,6 +487,7 @@ fn compute_diff_summary(
     let mut categories = BTreeSet::new();
     let mut items_added = 0usize;
     let mut items_updated = 0usize;
+    let mut items_removed = 0usize;
     let mut items_unchanged = 0usize;
 
     for ((cat, name), new_data) in &new_map {
@@ -369,6 +507,7 @@ fn compute_diff_summary(
     }
     for (cat, name) in current_map.keys() {
         if !new_map.contains_key(&(*cat, name.clone())) {
+            items_removed += 1;
             categories.insert((*cat).to_string());
         }
     }
@@ -379,8 +518,10 @@ fn compute_diff_summary(
         categories_changed: categories.into_iter().collect(),
         items_added,
         items_updated,
+        items_removed,
         items_unchanged,
         acme_files_count,
+        local_ca_files_count,
         has_traffic_snapshot,
     }
 }
@@ -438,95 +579,158 @@ fn decode_backup_value(
     }
 }
 
+struct PreparedRestore {
+    candidate_toml: PingapTomlConfig,
+    acme_decoded: Vec<(String, Vec<u8>, u32)>,
+    local_ca_decoded: Vec<(String, Vec<u8>, u32)>,
+    traffic_snapshot: Option<TrafficPersistedState>,
+    summary: BackupDryRunSummary,
+}
+
+fn prepare_restore_sync(
+    body: &[u8],
+    stored_toml: &PingapTomlConfig,
+    dry_run: bool,
+) -> Result<PreparedRestore, String> {
+    let (backup_val, passphrase) = parse_restore_bundle_from_bytes(body)?;
+    let bundle = decode_backup_value(backup_val, passphrase.as_deref())?;
+    let acme_decoded = decode_and_validate_acme_files(&bundle.acme_files)?;
+    let local_ca_decoded =
+        decode_and_validate_local_ca_files(&bundle.local_ca_files)?;
+    let config_toml = extract_config_toml(&bundle.config)?;
+
+    let candidate_toml = PingapTomlConfig::from_toml(&config_toml)
+        .map_err(|e| format!("invalid TOML config in backup: {e}"))?;
+    let acme_files_count = acme_decoded.len();
+    let local_ca_files_count = local_ca_decoded.len();
+    let has_traffic_snapshot = bundle.traffic_snapshot.is_some();
+
+    let summary =
+        pingap_cache::dry_run(|| -> Result<BackupDryRunSummary, String> {
+            crate::validate::validate_stored(&candidate_toml)
+                .map_err(|e| e.to_string())?;
+            let candidate = candidate_toml
+                .to_running_config(MissingReference::Keep)
+                .map_err(|e| e.to_string())?;
+            let current = stored_toml
+                .to_running_config(MissingReference::Keep)
+                .unwrap_or_default();
+            Ok(compute_diff_summary(
+                &current,
+                &candidate,
+                acme_files_count,
+                local_ca_files_count,
+                has_traffic_snapshot,
+                dry_run,
+            ))
+        })?;
+
+    Ok(PreparedRestore {
+        candidate_toml,
+        acme_decoded,
+        local_ca_decoded,
+        traffic_snapshot: bundle.traffic_snapshot,
+        summary,
+    })
+}
+
 pub(super) async fn export_backup_json(
     manager: &ConfigManager,
     acme_dir: &Path,
+    local_ca_dir: &Path,
     passphrase: Option<&str>,
 ) -> Result<serde_json::Value, String> {
     let raw_toml = manager
         .load_all_raw()
         .await
         .map_err(|e| format!("failed reading stored config: {e}"))?;
-    let acme_files = collect_acme_files(acme_dir)?;
+    let acme_dir = acme_dir.to_path_buf();
+    let local_ca_dir = local_ca_dir.to_path_buf();
+    let passphrase =
+        passphrase.filter(|val| !val.is_empty()).map(str::to_string);
     let traffic_snapshot = Some(export_traffic_persisted_state());
-    let bundle = BackupBundle {
-        format: BACKUP_FORMAT_V1.to_string(),
-        version: env!("CARGO_PKG_VERSION").to_string(),
-        created_at: now_sec(),
-        config: serde_json::Value::String(raw_toml),
-        acme_files,
-        traffic_snapshot,
-    };
-    if let Some(pass) = passphrase.filter(|val| !val.is_empty()) {
-        let encrypted = encrypt_backup_bundle(&bundle, pass)?;
-        serde_json::to_value(encrypted).map_err(|e| e.to_string())
-    } else {
-        serde_json::to_value(bundle).map_err(|e| e.to_string())
-    }
+
+    tokio::task::spawn_blocking(move || {
+        let acme_files = collect_acme_files(&acme_dir)?;
+        let local_ca_files = collect_local_ca_files(&local_ca_dir)?;
+        let bundle = BackupBundle {
+            format: BACKUP_FORMAT_V1.to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            created_at: now_sec(),
+            config: serde_json::Value::String(raw_toml),
+            acme_files,
+            local_ca_files,
+            traffic_snapshot,
+        };
+        if let Some(pass) = passphrase.as_deref() {
+            let encrypted = encrypt_backup_bundle(&bundle, pass)?;
+            serde_json::to_value(encrypted).map_err(|e| e.to_string())
+        } else {
+            serde_json::to_value(bundle).map_err(|e| e.to_string())
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 pub(super) async fn restore_backup_from_bytes(
     manager: &std::sync::Arc<ConfigManager>,
     acme_dir: &Path,
+    local_ca_dir: &Path,
+    plugin: Option<&super::admin::AdminServe>,
     body: &[u8],
     dry_run: bool,
 ) -> Result<BackupDryRunSummary, String> {
-    let (backup_val, passphrase) = parse_restore_bundle_from_bytes(body)?;
-    let bundle = decode_backup_value(backup_val, passphrase.as_deref())?;
-    let acme_decoded = decode_and_validate_acme_files(&bundle.acme_files)?;
-    let config_toml = extract_config_toml(&bundle.config)?;
-
-    let candidate_toml = PingapTomlConfig::from_toml(&config_toml)
-        .map_err(|e| format!("invalid TOML config in backup: {e}"))?;
     let stored_toml = manager.load_all().await.unwrap_or_default();
-
-    let acme_files_count = acme_decoded.len();
-    let has_traffic_snapshot = bundle.traffic_snapshot.is_some();
-
-    let (candidate_toml, summary) = tokio::task::spawn_blocking(move || {
-        pingap_cache::dry_run(
-            || -> Result<(PingapTomlConfig, BackupDryRunSummary), String> {
-                let candidate = candidate_toml
-                    .to_running_config(MissingReference::Keep)
-                    .map_err(|e| e.to_string())?;
-                candidate.validate().map_err(|e| e.to_string())?;
-
-                let current = stored_toml
-                    .to_running_config(MissingReference::Keep)
-                    .unwrap_or_default();
-                let summary = compute_diff_summary(
-                    &current,
-                    &candidate,
-                    acme_files_count,
-                    has_traffic_snapshot,
-                    dry_run,
-                );
-                Ok((candidate_toml, summary))
-            },
-        )
+    let body_owned = body.to_vec();
+    let prepared = tokio::task::spawn_blocking(move || {
+        prepare_restore_sync(&body_owned, &stored_toml, dry_run)
     })
     .await
     .map_err(|e| e.to_string())??;
 
     if dry_run {
-        return Ok(summary);
+        return Ok(prepared.summary);
     }
 
-    write_acme_files_secure(acme_dir, &acme_decoded)?;
+    let pre_snapshot = manager.load_all().await.ok();
     manager
-        .save_all(&candidate_toml)
+        .save_all(&prepared.candidate_toml)
         .await
         .map_err(|e| format!("failed saving restored config: {e}"))?;
 
-    if let Some(ref snapshot) = bundle.traffic_snapshot {
+    let acme_dir = acme_dir.to_path_buf();
+    let local_ca_dir = local_ca_dir.to_path_buf();
+    let acme_decoded = prepared.acme_decoded;
+    let local_ca_decoded = prepared.local_ca_decoded;
+    tokio::task::spawn_blocking(move || {
+        write_dir_files_atomic(&acme_dir, &acme_decoded, "ACME")?;
+        write_dir_files_atomic(&local_ca_dir, &local_ca_decoded, "local CA")
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    if let (Some(admin), Some(stored)) = (plugin, pre_snapshot) {
+        admin
+            .record_snapshot_from_toml(
+                &stored,
+                "before_restore",
+                "restore",
+                true,
+            )
+            .await;
+    }
+
+    if let Some(ref snapshot) = prepared.traffic_snapshot {
         import_traffic_persisted_state(snapshot);
     }
 
     crate::validate::apply_stored_trusted_proxies(manager).await;
     crate::process::apply_stored_traffic_config(manager).await;
-    if crate::process::trigger_hot_reload(manager.clone())
-        .await
-        .is_none()
+    if !crate::validate::is_control_panel()
+        && crate::process::trigger_hot_reload(manager.clone())
+            .await
+            .is_none()
     {
         warn!(
             target: LOG_TARGET,
@@ -534,7 +738,7 @@ pub(super) async fn restore_backup_from_bytes(
         );
     }
 
-    Ok(summary)
+    Ok(prepared.summary)
 }
 
 /// `GET` / `POST /api/backup` handler.
@@ -563,7 +767,15 @@ pub(super) async fn handle_backup_request(
     };
 
     let acme_dir = resolve_acme_dir();
-    match export_backup_json(manager, &acme_dir, passphrase.as_deref()).await {
+    let local_ca_dir = default_local_ca_dir();
+    match export_backup_json(
+        manager,
+        &acme_dir,
+        &local_ca_dir,
+        passphrase.as_deref(),
+    )
+    .await
+    {
         Ok(val) => Ok(HttpResponse::try_from_json(&val).unwrap_or_else(|e| {
             json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
         })),
@@ -577,12 +789,22 @@ pub(super) async fn handle_backup_request(
 /// `POST /api/restore` handler.
 pub(super) async fn handle_restore_request(
     session: &mut Session,
-    manager: &std::sync::Arc<ConfigManager>,
+    plugin: &super::admin::AdminServe,
 ) -> pingora::Result<HttpResponse> {
     let dry_run = is_dry_run_query(session.req_header().uri.query());
     let body = get_request_body(session).await?;
     let acme_dir = resolve_acme_dir();
-    match restore_backup_from_bytes(manager, &acme_dir, &body, dry_run).await {
+    let local_ca_dir = default_local_ca_dir();
+    match restore_backup_from_bytes(
+        &plugin.manager,
+        &acme_dir,
+        &local_ca_dir,
+        Some(plugin),
+        &body,
+        dry_run,
+    )
+    .await
+    {
         Ok(summary) => Ok(HttpResponse::try_from_json(&summary)
             .unwrap_or_else(|e| {
                 json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
@@ -600,10 +822,12 @@ mod tests {
     use pingap_config::new_file_config_manager;
     use pretty_assertions::assert_eq;
 
-    const SAMPLE_RAW_TOML: &str = r#"
+    fn sample_raw_toml(env_name: &str) -> String {
+        format!(
+            r#"
 [basic]
 name = "backup-gw"
-webhook_secret = "$ENV:PINGAP_BACKUP_TEST_SECRET"
+webhook_secret = "$ENV:{env_name}"
 
 [upstreams.api]
 addrs = ["127.0.0.1:4001"]
@@ -611,7 +835,9 @@ addrs = ["127.0.0.1:4001"]
 [locations.api_loc]
 path = "/api"
 upstream = "api"
-"#;
+"#
+        )
+    }
 
     async fn setup_manager(
         toml: &str,
@@ -629,16 +855,34 @@ upstream = "api"
     }
 
     #[tokio::test]
-    async fn test_backup_export_and_restore_preserves_env_and_acme() {
+    async fn test_backup_export_and_restore_preserves_env_acme_local_ca_and_snapshots()
+     {
         let _sim_lock = crate::plugin::admin::ROUTE_SIM_TEST_LOCK.lock().await;
-        let (_src_dir, src_manager) = setup_manager(SAMPLE_RAW_TOML).await;
+        let (env_key, _) = std::env::vars()
+            .find(|(k, v)| {
+                !v.is_empty()
+                    && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            })
+            .expect("process has at least one plain env var");
+        let env_ref = format!("$ENV:{env_key}");
+        let (_src_dir, src_manager) =
+            setup_manager(&sample_raw_toml(&env_key)).await;
         let src_acme = tempfile::tempdir().unwrap();
         let acme_file = src_acme.path().join("example.com.toml");
         std::fs::write(&acme_file, b"cert = \"pem-data\"\n").unwrap();
+        std::fs::write(src_acme.path().join(".hidden.toml"), b"ignore")
+            .unwrap();
+
+        let src_ca = tempfile::tempdir().unwrap();
+        std::fs::write(src_ca.path().join("rootCA.pem"), b"ca-cert-pem")
+            .unwrap();
+        std::fs::write(src_ca.path().join("rootCA-key.pem"), b"ca-key-pem")
+            .unwrap();
 
         let exported = export_backup_json(
             &src_manager,
             src_acme.path(),
+            src_ca.path(),
             Some("s3cret-pass"),
         )
         .await
@@ -646,14 +890,27 @@ upstream = "api"
         assert_eq!("pingap-backup-encrypted-v1", exported["format"]);
         assert_eq!(true, exported["encrypted"]);
 
-        let (_dst_dir, dst_manager) = setup_manager(
+        let (_dst_dir, mut dst_manager) = setup_manager(
             r#"
 [basic]
 name = "empty-gw"
+
+[upstreams.legacy]
+addrs = ["127.0.0.1:4099"]
 "#,
         )
         .await;
+        let _ = &mut dst_manager;
+        let admin_conf = toml::from_str::<pingap_config::PluginConf>(
+            r#"category = "admin"
+path = "/""#,
+        )
+        .unwrap();
+        let mut admin =
+            crate::plugin::admin::AdminServe::try_from(&admin_conf).unwrap();
+        admin.manager = dst_manager.clone();
         let dst_acme = tempfile::tempdir().unwrap();
+        let dst_ca = tempfile::tempdir().unwrap();
 
         // Missing or wrong passphrase rejected cleanly.
         let wrong_req = serde_json::to_vec(&serde_json::json!({
@@ -664,6 +921,8 @@ name = "empty-gw"
         let err = restore_backup_from_bytes(
             &dst_manager,
             dst_acme.path(),
+            dst_ca.path(),
+            Some(&admin),
             &wrong_req,
             true,
         )
@@ -671,7 +930,8 @@ name = "empty-gw"
         .unwrap_err();
         assert!(err.contains("decrypt"), "{err}");
 
-        // Dry run returns accurate summary without mutating destination.
+        // Dry run returns accurate summary including removed/local CA counts
+        // without mutating destination.
         let ok_req = serde_json::to_vec(&serde_json::json!({
             "backup": exported,
             "passphrase": "s3cret-pass",
@@ -680,6 +940,8 @@ name = "empty-gw"
         let preview = restore_backup_from_bytes(
             &dst_manager,
             dst_acme.path(),
+            dst_ca.path(),
+            Some(&admin),
             &ok_req,
             true,
         )
@@ -688,15 +950,21 @@ name = "empty-gw"
         assert_eq!(true, preview.dry_run);
         assert_eq!(false, preview.applied);
         assert_eq!(1, preview.acme_files_count);
+        assert_eq!(2, preview.local_ca_files_count);
         assert_eq!(true, preview.has_traffic_snapshot);
         assert_eq!(2, preview.items_added);
         assert_eq!(1, preview.items_updated);
+        assert_eq!(1, preview.items_removed);
         assert!(!dst_acme.path().join("example.com.toml").exists());
+        assert!(!dst_ca.path().join("rootCA-key.pem").exists());
 
-        // Apply restore and verify raw $ENV: preserved and ACME file restored.
+        // Apply restore and verify raw $ENV:, ACME, Local CA (0644/0600), and
+        // "before_restore" snapshot recording.
         let applied = restore_backup_from_bytes(
             &dst_manager,
             dst_acme.path(),
+            dst_ca.path(),
+            Some(&admin),
             &ok_req,
             false,
         )
@@ -704,33 +972,63 @@ name = "empty-gw"
         .unwrap();
         assert_eq!(false, applied.dry_run);
         assert_eq!(true, applied.applied);
+        assert_eq!(1, applied.items_removed);
+        assert_eq!(2, applied.local_ca_files_count);
         let raw_after = dst_manager.load_all_raw().await.unwrap();
+        assert!(raw_after.contains(&env_ref), "{raw_after}");
+        let snapshots = admin.list_config_snapshots(false).await;
         assert!(
-            raw_after.contains("$ENV:PINGAP_BACKUP_TEST_SECRET"),
-            "{raw_after}"
+            snapshots.iter().any(|snap| snap.source == "before_restore"),
+            "{snapshots:?}"
         );
+
         let restored_acme = dst_acme.path().join("example.com.toml");
         assert!(restored_acme.is_file());
         assert_eq!(
             b"cert = \"pem-data\"\n".to_vec(),
             std::fs::read(&restored_acme).unwrap()
         );
+        let restored_ca_cert = dst_ca.path().join("rootCA.pem");
+        let restored_ca_key = dst_ca.path().join("rootCA-key.pem");
+        assert_eq!(
+            b"ca-cert-pem".to_vec(),
+            std::fs::read(&restored_ca_cert).unwrap()
+        );
+        assert_eq!(
+            b"ca-key-pem".to_vec(),
+            std::fs::read(&restored_ca_key).unwrap()
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&restored_acme)
+            let acme_mode = std::fs::metadata(&restored_acme)
                 .unwrap()
                 .permissions()
                 .mode()
                 & 0o777;
-            assert_eq!(0o600, mode);
+            assert_eq!(0o600, acme_mode);
+            let cert_mode = std::fs::metadata(&restored_ca_cert)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(0o644, cert_mode);
+            let key_mode = std::fs::metadata(&restored_ca_key)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(0o600, key_mode);
         }
     }
 
     #[tokio::test]
-    async fn test_restore_rejects_acme_path_traversal_before_writes() {
+    async fn test_restore_rejects_broken_plugin_ref_and_unsafe_paths_before_writes()
+     {
+        let _sim_lock = crate::plugin::admin::ROUTE_SIM_TEST_LOCK.lock().await;
         let (_dir, manager) = setup_manager("[basic]\nname = \"old\"\n").await;
         let acme_dir = tempfile::tempdir().unwrap();
+        let ca_dir = tempfile::tempdir().unwrap();
 
         for bad_name in [
             "../escape.toml",
@@ -738,6 +1036,7 @@ name = "empty-gw"
             "a\\b.toml",
             "..",
             ".hidden.toml",
+            "not-toml.txt",
         ] {
             let payload = serde_json::to_vec(&serde_json::json!({
                 "bundle": {
@@ -755,6 +1054,8 @@ name = "empty-gw"
             let err = restore_backup_from_bytes(
                 &manager,
                 acme_dir.path(),
+                ca_dir.path(),
+                None,
                 &payload,
                 false,
             )
@@ -762,6 +1063,37 @@ name = "empty-gw"
             .unwrap_err();
             assert!(err.contains("ACME filename"), "{bad_name}: {err}");
         }
+
+        // Broken plugin reference in candidate config is rejected before ACME/CA writes.
+        let broken_payload = serde_json::to_vec(&serde_json::json!({
+            "bundle": {
+                "format": "pingap-backup-v1",
+                "version": "0.18.0",
+                "created_at": 1_700_000_000u64,
+                "config": "[basic]\nname = \"broken\"\n\n[upstreams.u1]\naddrs = [\"127.0.0.1:4000\"]\n\n[locations.l1]\npath = \"/\"\nupstream = \"u1\"\nplugins = [\"missing_plugin\"]\n",
+                "acme_files": {
+                    "good.toml": base64_encode(b"should-not-write")
+                },
+                "local_ca_files": {
+                    "rootCA.pem": base64_encode(b"should-not-write")
+                }
+            }
+        }))
+        .unwrap();
+        let broken_err = restore_backup_from_bytes(
+            &manager,
+            acme_dir.path(),
+            ca_dir.path(),
+            None,
+            &broken_payload,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(broken_err.contains("missing_plugin"), "{broken_err}");
+        assert!(!acme_dir.path().join("good.toml").exists());
+        assert!(!ca_dir.path().join("rootCA.pem").exists());
+
         let still_old = manager.load_all_raw().await.unwrap();
         assert!(still_old.contains("old"), "{still_old}");
     }

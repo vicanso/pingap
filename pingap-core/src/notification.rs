@@ -12,9 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use http::{HeaderName, HeaderValue};
 use std::fmt::Display;
+use std::sync::{Arc, LazyLock};
 
 /// Variants are declared from least to most severe so the derived `Ord`
 /// ranks them: a merged batch reports the highest level in it.
@@ -225,6 +227,21 @@ pub trait Notification {
 
 /// Type alias for a boxed Notification trait object that can be shared between threads
 pub type NotificationSender = Box<dyn Notification + Send + Sync>;
+
+static GLOBAL_NOTIFICATION_SENDER: LazyLock<ArcSwapOption<NotificationSender>> =
+    LazyLock::new(ArcSwapOption::empty);
+
+/// Installs or clears the process-wide [`NotificationSender`] used by plugins.
+pub fn set_global_notification_sender(sender: Option<Arc<NotificationSender>>) {
+    GLOBAL_NOTIFICATION_SENDER.store(sender);
+}
+
+/// Sends `data` through the process-wide [`NotificationSender`] when one is installed.
+pub async fn send_global_notification(data: NotificationData) {
+    if let Some(sender) = GLOBAL_NOTIFICATION_SENDER.load_full() {
+        sender.notify(data).await;
+    }
+}
 
 #[cfg(test)]
 mod tests {

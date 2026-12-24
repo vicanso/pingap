@@ -106,6 +106,15 @@ export const PLUGIN_FIELDS: Partial<
       options: newBooleanOptions(),
     },
     {
+      name: "totp_secret",
+      label: t("adminTotpSecret"),
+      placeholder: t("adminTotpSecretPlaceholder"),
+      tips: t("adminTotpSecretTips"),
+      defaultValue: (conf.totp_secret || "") as string,
+      span: 3,
+      category: ExFormItemCategory.TEXT,
+    },
+    {
       name: "authorizations",
       label: t("adminAuthorization"),
       placeholder: t("adminAuthorizationPlaceholder"),

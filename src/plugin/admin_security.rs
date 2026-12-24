@@ -18,20 +18,29 @@
 use bytes::Bytes;
 use http::StatusCode;
 use http::header::{self, HeaderName, HeaderValue};
+use parking_lot::Mutex;
 use pingap_core::{HttpResponse, constant_time_eq};
 use pingora::http::RequestHeader;
 use sha2::{Digest, Sha256};
+use std::collections::VecDeque;
 use std::net::IpAddr;
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const TOTP_PERIOD_SECS: u64 = 30;
 const TOTP_MIN_SESSION_TTL_SECS: u64 = 60;
+const TOTP_REPLAY_TTL_SECS: u64 = 90;
+const TOTP_REPLAY_MAX_ENTRIES: usize = 1024;
 const TOTP_SESSION_HEADER: HeaderName =
     HeaderName::from_static("x-pingap-totp-session");
 const TOTP_REQUIRED_HEADER: HeaderName =
     HeaderName::from_static("x-pingap-totp-required");
 
+type TotpReplayEntry = ([u8; 32], u64);
+
 static ADMIN_INSECURE_HTTP: AtomicBool = AtomicBool::new(false);
+static USED_TOTP_CODES: LazyLock<Mutex<VecDeque<TotpReplayEntry>>> =
+    LazyLock::new(|| Mutex::new(VecDeque::new()));
 
 /// Returns whether any running admin server was detected listening over
 /// plaintext HTTP on a non-loopback IP address.
@@ -332,30 +341,73 @@ pub(crate) fn verify_totp_code(
     matched
 }
 
-/// Issues an HMAC-SHA256 signed TOTP session token bound to `(username, expiry)`.
+/// Verifies a 6-digit RFC 6238 TOTP code and enforces one-time consumption per
+/// `(secret, username, code)` within a 90s replay window covering `+-1` steps.
+pub(crate) fn verify_and_consume_totp_code(
+    secret: &[u8],
+    username: &str,
+    code: &str,
+    now_secs: u64,
+) -> bool {
+    if !verify_totp_code(secret, code, now_secs) {
+        return false;
+    }
+    let trimmed = code.trim();
+    let mut hasher = Sha256::new();
+    hasher.update(b"pingap-totp-used-v1");
+    hasher.update([0]);
+    hasher.update(secret);
+    hasher.update([0]);
+    hasher.update(username.as_bytes());
+    hasher.update([0]);
+    hasher.update(trimmed.as_bytes());
+    let digest: [u8; 32] = hasher.finalize().into();
+
+    let mut cache = USED_TOTP_CODES.lock();
+    cache.retain(|(_, expiry)| *expiry > now_secs);
+    if cache
+        .iter()
+        .any(|(seen, _)| constant_time_eq(seen, &digest))
+    {
+        return false;
+    }
+    while cache.len() >= TOTP_REPLAY_MAX_ENTRIES {
+        cache.pop_front();
+    }
+    cache.push_back((digest, now_secs.saturating_add(TOTP_REPLAY_TTL_SECS)));
+    true
+}
+
+fn account_secret_digest_hex(account_secret: &[u8]) -> String {
+    hex::encode(Sha256::digest(account_secret))
+}
+
+/// Issues an HMAC-SHA256 signed TOTP session token bound to
+/// `(username, account_secret, expiry)`.
 pub(crate) fn issue_totp_session(
     secret: &[u8],
     username: &str,
+    account_secret: &[u8],
     ttl_secs: u64,
     now_secs: u64,
 ) -> String {
     let expiry =
         now_secs.saturating_add(ttl_secs.max(TOTP_MIN_SESSION_TTL_SECS));
-    let payload = format!("pingap-totp-session-v1:{expiry}:{username}");
+    let user_hex = hex::encode(username.as_bytes());
+    let pass_hash = account_secret_digest_hex(account_secret);
+    let payload =
+        format!("pingap-totp-session-v1:{expiry}:{user_hex}:{pass_hash}");
     let mac = hmac_sha256(secret, payload.as_bytes());
-    format!(
-        "{}.{}.{}",
-        hex::encode(username.as_bytes()),
-        expiry,
-        hex::encode(mac)
-    )
+    format!("{user_hex}.{expiry}.{}", hex::encode(mac))
 }
 
-/// Verifies an `X-Pingap-Totp-Session` or `pingap_totp` token for `username`.
+/// Verifies an `X-Pingap-Totp-Session` or `pingap_totp` token for
+/// `(username, account_secret)`.
 pub(crate) fn verify_totp_session(
     secret: &[u8],
     token: &str,
     username: &str,
+    account_secret: &[u8],
     now_secs: u64,
 ) -> bool {
     let mut parts = token.trim().split('.');
@@ -382,7 +434,11 @@ pub(crate) fn verify_totp_session(
     if sig_bytes.len() != 32 {
         return false;
     }
-    let payload = format!("pingap-totp-session-v1:{expiry}:{username}");
+    let expected_user_hex = hex::encode(username.as_bytes());
+    let pass_hash = account_secret_digest_hex(account_secret);
+    let payload = format!(
+        "pingap-totp-session-v1:{expiry}:{expected_user_hex}:{pass_hash}"
+    );
     let expected = hmac_sha256(secret, payload.as_bytes());
     constant_time_eq(&sig_bytes, &expected)
 }
@@ -410,17 +466,73 @@ pub(crate) fn extract_totp_cookie(
     None
 }
 
+/// Normalizes an admin plugin mount path into an HTTP cookie `Path` value.
+pub(crate) fn admin_cookie_path(plugin_path: &str) -> String {
+    let trimmed = plugin_path.trim().trim_end_matches('/');
+    if trimmed.is_empty() || !trimmed.starts_with('/') {
+        "/".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn format_totp_cookie(
+    value: &str,
+    cookie_path: &str,
+    is_tls: bool,
+    clear: bool,
+) -> String {
+    let path = admin_cookie_path(cookie_path);
+    let mut cookie = if clear {
+        format!(
+            "pingap_totp=; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; SameSite=Strict; Path={path}"
+        )
+    } else {
+        format!("pingap_totp={value}; HttpOnly; SameSite=Strict; Path={path}")
+    };
+    if is_tls {
+        cookie.push_str("; Secure");
+    }
+    cookie
+}
+
 /// Builds `X-Pingap-Totp-Session` and `Set-Cookie: pingap_totp=...` response headers.
 pub(crate) fn build_totp_session_headers(
     token: &str,
+    cookie_path: &str,
+    is_tls: bool,
 ) -> Vec<(HeaderName, HeaderValue)> {
     let mut headers = Vec::with_capacity(2);
     if let Ok(val) = HeaderValue::from_str(token) {
         headers.push((TOTP_SESSION_HEADER, val));
     }
-    let cookie =
-        format!("pingap_totp={token}; HttpOnly; SameSite=Strict; Path=/");
+    let cookie = format_totp_cookie(token, cookie_path, is_tls, false);
     if let Ok(val) = HeaderValue::from_str(&cookie) {
+        headers.push((header::SET_COOKIE, val));
+    }
+    headers
+}
+
+/// Builds `Set-Cookie` headers clearing `pingap_totp` on `cookie_path`
+/// (and `/` when mounted under a sub-path).
+pub(crate) fn build_totp_logout_headers(
+    cookie_path: &str,
+    is_tls: bool,
+) -> Vec<(HeaderName, HeaderValue)> {
+    let normalized = admin_cookie_path(cookie_path);
+    let mut headers = Vec::with_capacity(2);
+    if let Ok(val) = HeaderValue::from_str(&format_totp_cookie(
+        "",
+        &normalized,
+        is_tls,
+        true,
+    )) {
+        headers.push((header::SET_COOKIE, val));
+    }
+    if normalized != "/"
+        && let Ok(val) =
+            HeaderValue::from_str(&format_totp_cookie("", "/", is_tls, true))
+    {
         headers.push((header::SET_COOKIE, val));
     }
     headers
@@ -574,31 +686,115 @@ mod tests {
     fn test_totp_session_binding_and_expiry() {
         let secret = decode_base32("JBSWY3DPEHPK3PXP").unwrap();
         let now = 1_700_000_000;
-        let token = issue_totp_session(&secret, "alice:ops", 300, now);
+        let pass = b"secret-1";
+        let token = issue_totp_session(&secret, "alice:ops", pass, 300, now);
 
         assert_eq!(
             true,
-            verify_totp_session(&secret, &token, "alice:ops", now + 10)
+            verify_totp_session(&secret, &token, "alice:ops", pass, now + 10)
         );
         assert_eq!(
             false,
-            verify_totp_session(&secret, &token, "bob", now + 10)
+            verify_totp_session(&secret, &token, "bob", pass, now + 10)
         );
         assert_eq!(
             false,
-            verify_totp_session(&secret, &token, "alice:ops", now + 300)
+            verify_totp_session(
+                &secret,
+                &token,
+                "alice:ops",
+                b"secret-2",
+                now + 10
+            )
+        );
+        assert_eq!(
+            false,
+            verify_totp_session(&secret, &token, "alice:ops", pass, now + 300)
         );
 
         let tampered = format!("{token}0");
         assert_eq!(
             false,
-            verify_totp_session(&secret, &tampered, "alice:ops", now + 10)
+            verify_totp_session(
+                &secret,
+                &tampered,
+                "alice:ops",
+                pass,
+                now + 10
+            )
         );
 
         let wrong_secret = decode_base32("MZXW6YTBOI======").unwrap();
         assert_eq!(
             false,
-            verify_totp_session(&wrong_secret, &token, "alice:ops", now + 10)
+            verify_totp_session(
+                &wrong_secret,
+                &token,
+                "alice:ops",
+                pass,
+                now + 10
+            )
+        );
+    }
+
+    #[test]
+    fn test_totp_replay_protection_and_cookie_attributes() {
+        let secret = decode_base32("JBSWY3DPEHPK3PXP").unwrap();
+        let now = 1_700_001_200;
+        let code = generate_totp_at_step(&secret, now / 30);
+
+        // Wrong code must not burn a valid code.
+        assert_eq!(
+            false,
+            verify_and_consume_totp_code(&secret, "alice", "000000", now)
+        );
+        assert_eq!(
+            true,
+            verify_and_consume_totp_code(&secret, "alice", &code, now)
+        );
+        // Second use within the 90s replay window fails, while a distinct account
+        // or timestamp past the replay window behaves independently.
+        assert_eq!(
+            false,
+            verify_and_consume_totp_code(&secret, "alice", &code, now + 15)
+        );
+        assert_eq!(
+            true,
+            verify_and_consume_totp_code(&secret, "bob", &code, now + 15)
+        );
+
+        assert_eq!("/", admin_cookie_path(""));
+        assert_eq!("/", admin_cookie_path("/"));
+        assert_eq!("/admin", admin_cookie_path("/admin/"));
+
+        let tls_hdrs = build_totp_session_headers("tok123", "/admin/", true);
+        let tls_cookie = tls_hdrs
+            .iter()
+            .find(|(k, _)| *k == header::SET_COOKIE)
+            .unwrap()
+            .1
+            .to_str()
+            .unwrap();
+        assert_eq!(
+            "pingap_totp=tok123; HttpOnly; SameSite=Strict; Path=/admin; Secure",
+            tls_cookie
+        );
+
+        let logout_hdrs = build_totp_logout_headers("/admin", true);
+        assert_eq!(2, logout_hdrs.len());
+        assert!(
+            logout_hdrs[0]
+                .1
+                .to_str()
+                .unwrap()
+                .contains("Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; SameSite=Strict; Path=/admin; Secure")
+        );
+        assert!(
+            logout_hdrs[1]
+                .1
+                .to_str()
+                .unwrap()
+                .contains("Path=/; Secure")
         );
     }
 

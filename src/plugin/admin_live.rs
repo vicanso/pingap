@@ -76,8 +76,13 @@ fn non_empty_query(query: Option<&str>, key: &str) -> Option<String> {
         .filter(|val| !val.is_empty())
 }
 
-fn apply_live_controls(query: Option<&str>, allow_lease: bool) {
-    if let Some(raw_rate) = non_empty_query(query, "sample_rate")
+fn apply_live_controls(
+    query: Option<&str>,
+    allow_sample_rate: bool,
+    allow_lease: bool,
+) {
+    if allow_sample_rate
+        && let Some(raw_rate) = non_empty_query(query, "sample_rate")
         && let Ok(rate) = raw_rate.parse::<u32>()
         && (1..=100).contains(&rate)
     {
@@ -89,6 +94,16 @@ fn apply_live_controls(query: Option<&str>, allow_lease: bool) {
     {
         touch_live_tail_lease(secs);
     }
+}
+
+fn mask_live_entry(
+    mut entry: LiveRequestEntry,
+    read_only: bool,
+) -> LiveRequestEntry {
+    if read_only {
+        entry.uri = pingap_config::mask_uri_query_secrets(&entry.uri);
+    }
+    entry
 }
 
 fn parse_live_filter(query: Option<&str>) -> LiveRequestFilter {
@@ -125,10 +140,16 @@ fn ignore_response() -> HttpResponse {
 }
 
 /// `GET /api/debug/requests` handler.
-pub(super) fn handle_get_requests(query: Option<&str>) -> HttpResponse {
-    apply_live_controls(query, true);
+pub(super) fn handle_get_requests(
+    query: Option<&str>,
+    read_only: bool,
+) -> HttpResponse {
+    apply_live_controls(query, !read_only, true);
     let filter = parse_live_filter(query);
-    let requests = query_live_requests(&filter);
+    let requests = query_live_requests(&filter)
+        .into_iter()
+        .map(|entry| mask_live_entry(entry, read_only))
+        .collect();
     let payload = LiveRequestsResponse {
         active: is_live_tail_active(),
         subscribers: live_tail_subscriber_count(),
@@ -175,9 +196,17 @@ fn format_sse_event(entry: &LiveRequestEntry) -> Option<Bytes> {
     Some(Bytes::from(format!("data: {json}\n\n")))
 }
 
+async fn wait_for_client_disconnect(session: &mut Session) {
+    match session.downstream_session.read_body_or_idle(true).await {
+        Err(_) => {},
+        Ok(_) => std::future::pending::<()>().await,
+    }
+}
+
 async fn stream_sse_loop(
     session: &mut Session,
     filter: &LiveRequestFilter,
+    read_only: bool,
     rx: &mut broadcast::Receiver<LiveRequestEntry>,
 ) -> bool {
     let mut keepalive = tokio::time::interval(SSE_KEEPALIVE_INTERVAL);
@@ -199,7 +228,7 @@ async fn stream_sse_loop(
                 match recv {
                     Ok(entry) => {
                         if entry.matches(filter)
-                            && let Some(chunk) = format_sse_event(&entry)
+                            && let Some(chunk) = format_sse_event(&mask_live_entry(entry, read_only))
                             && !write_sse_chunk(session, chunk).await
                         {
                             return false;
@@ -214,6 +243,7 @@ async fn stream_sse_loop(
                     Err(broadcast::error::RecvError::Closed) => return true,
                 }
             }
+            _ = wait_for_client_disconnect(session) => return false,
         }
     }
 }
@@ -222,10 +252,11 @@ async fn stream_sse_loop(
 pub(super) async fn handle_requests_stream(
     session: &mut Session,
     ctx: &mut Ctx,
+    read_only: bool,
     extra_headers: &[(HeaderName, HeaderValue)],
 ) -> pingora::Result<HttpResponse> {
     let query = session.req_header().uri.query().map(str::to_string);
-    apply_live_controls(query.as_deref(), false);
+    apply_live_controls(query.as_deref(), !read_only, false);
     let filter = parse_live_filter(query.as_deref());
 
     let (_guard, mut rx) = match subscribe_live_requests() {
@@ -234,6 +265,14 @@ pub(super) async fn handle_requests_stream(
             return Ok(json_error(StatusCode::TOO_MANY_REQUESTS, reason));
         },
     };
+
+    if let Some(c) = session
+        .downstream_modules_ctx
+        .get_mut::<pingap_core::ResponseCompression>()
+        && c.is_header_phase()
+    {
+        c.adjust_level(0);
+    }
 
     let header = build_sse_header(extra_headers)?;
     ctx.state.status = Some(StatusCode::OK);
@@ -247,7 +286,7 @@ pub(super) async fn handle_requests_stream(
         return Ok(ignore_response());
     }
 
-    if stream_sse_loop(session, &filter, &mut rx).await {
+    if stream_sse_loop(session, &filter, read_only, &mut rx).await {
         let _ = session.write_response_body(None, true).await;
         let _ = session.finish_body().await;
     }
