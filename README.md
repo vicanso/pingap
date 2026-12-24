@@ -2,7 +2,7 @@
 
 A reverse proxy and application gateway built on [Cloudflare Pingora](https://github.com/cloudflare/pingora). It is configured through TOML files or a web admin that is part of the binary, takes changes without a restart, and comes with more than thirty plugins.
 
-[中文说明](./README_zh.md) | [Documentation](https://pingap.io/) · [中文文档](https://pingap.io/zh/) | [Examples](./examples/README.md) | [Plugins](./pingap-plugin/README.md) | [Crates](./docs/README.md) | [Upgrading](https://pingap.io/guide/upgrading)
+[中文说明](./README_zh.md) | [Documentation](https://pingap.io/) · [中文文档](https://pingap.io/zh/) | [Solo Developer Handbook](./docs/solo_developer.md) | [Examples](./examples/README.md) | [Plugins](./pingap-plugin/README.md) | [Crates](./docs/README.md) | [Upgrading](https://pingap.io/guide/upgrading)
 
 ![Requests from the internet pass through Pingap, which routes them by host and path to groups of upstream servers](./asset/pingap-flow.svg)
 

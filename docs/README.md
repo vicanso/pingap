@@ -1,7 +1,9 @@
 # Documents
 
+- [Solo Developer Handbook](./solo_developer.md) — low-memory VPS, homelab Docker, Nginx/Caddy migration, Cloudflare CDN, and `*.localhost` HTTPS dev
 - [acme chart](./acme_chart.md)
 - [modules](./modules.md)
+- [tunneling](./tunneling.md)
 - **Chinese translations** — [zh/](./zh/) (home, plugins, crates, guide)
 - **Documentation site** (VitePress, bilingual) — assembled by
   [`scripts/build-website.sh`](../scripts/build-website.sh), built under

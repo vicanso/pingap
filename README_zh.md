@@ -2,7 +2,7 @@
 
 基于 [Cloudflare Pingora](https://github.com/cloudflare/pingora) 的反向代理和应用网关。通过 TOML 文件或内置在二进制里的 Web 管理后台配置，配置变更不需要重启，自带三十多个插件。
 
-[English](./README.md) | [详细文档](https://pingap.io/zh/) · [Documentation](https://pingap.io/) | [使用示例](./examples/README.md) | [插件](./pingap-plugin/README.md) | [组件](./docs/README.md) | [升级说明](https://pingap.io/zh/guide/upgrading)
+[English](./README.md) | [详细文档](https://pingap.io/zh/) · [Documentation](https://pingap.io/) | [独立开发者实战手册](./docs/zh/guide/solo-developer.md) | [使用示例](./examples/README.md) | [插件](./pingap-plugin/README.md) | [组件](./docs/README.md) | [升级说明](https://pingap.io/zh/guide/upgrading)
 
 ![来自互联网的请求经 Pingap 按域名和路径转发到各组上游服务](./asset/pingap-flow-zh.svg)
 

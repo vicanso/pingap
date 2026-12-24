@@ -77,6 +77,10 @@ rewrite_links() {
     -e 's|\(\./docs/README\.md\)|(/guide/modules)|g' \
     -e 's|\(\.\./examples/README\.md\)|(/guide/examples)|g' \
     -e 's|\(\./examples/README\.md\)|(/guide/examples)|g' \
+    -e 's|\(\.\./docs/solo_developer\.md\)|(/guide/solo-developer)|g' \
+    -e 's|\(\./solo_developer\.md\)|(/guide/solo-developer)|g' \
+    -e 's|\(\.\./docs/acme_chart\.md\)|(/guide/acme-flow)|g' \
+    -e 's|\(\./acme_chart\.md\)|(/guide/acme-flow)|g' \
     -e 's|\(\.\./README\.md\)|(/)|g' \
     -e 's|\(\./README_zh\.md\)|(/zh/)|g' \
     -e 's|\(\./asset/pingap-logo\.png\)|(/logo.png)|g' \
@@ -195,6 +199,12 @@ build_en() {
   rewrite_links "${EN}/guide/tunneling.md" guide
   append_source_footer "${EN}/guide/tunneling.md" "docs/tunneling.md" \
     "https://github.com/vicanso/pingap/blob/main/docs/tunneling.md"
+
+  cp "${ROOT}/docs/solo_developer.md" "${EN}/guide/solo-developer.md"
+  rewrite_links "${EN}/guide/solo-developer.md" guide
+  strip_md_links "${EN}/guide/solo-developer.md"
+  append_source_footer "${EN}/guide/solo-developer.md" "docs/solo_developer.md" \
+    "https://github.com/vicanso/pingap/blob/main/docs/solo_developer.md"
 
   cp "${ROOT}/examples/README.md" "${EN}/guide/examples.md"
   # rewrite_links strips README.md before this substitution can see it,
@@ -342,6 +352,7 @@ Listens on `0.0.0.0:443` (override with `--addr`); `--upstream` and `--domain` t
 | [Plugins](/plugins/) | Full plugin index and configuration |
 | [Crates](/crates/) | Workspace crate reference |
 | [Examples](/guide/examples) | API gateway, gRPC-Web, static serve, and more |
+| [Solo Developer Handbook](/guide/solo-developer) | Low-memory VPS, homelab Docker, Nginx migration, Cloudflare, and local HTTPS dev |
 | [ACME flow](/guide/acme-flow) | Certificate issuance sequence diagrams |
 | [Homelab Tunneling](/guide/tunneling) | Expose Pingap safely behind CGNAT via Cloudflare Tunnel or frp |
 | [Upgrading](/guide/upgrading) | What changes between releases for a configuration that stays the same |
@@ -574,6 +585,7 @@ pingap --domain=pingap.io --upstream=192.168.1.1:3000 --cert=/etc/ssl/pingap.io
 | [插件](/zh/plugins/) | 插件索引与配置说明 |
 | [组件](/zh/crates/) | 工作区 crate 参考 |
 | [示例](/zh/guide/examples) | API 网关、gRPC-Web、静态站点等 |
+| [独立开发者实战手册](/zh/guide/solo-developer) | 低配 VPS、家庭 Docker、Nginx 迁移、Cloudflare 与本地 HTTPS 调试 |
 | [ACME 流程](/zh/guide/acme-flow) | 证书签发时序图 |
 | [内网穿透指南](/zh/guide/tunneling) | 无公网 IP 场景通过 Cloudflare Tunnel / frp 暴露 Pingap |
 | [升级说明](/zh/guide/upgrading) | 配置不变时，版本之间会发生哪些变化 |

@@ -121,6 +121,7 @@ function crateSidebar(prefix: string, indexLabel: string) {
 
 function guideSidebar(prefix: string, labels: {
   modules: string;
+  soloDeveloper: string;
   acme: string;
   tunneling: string;
   examples: string;
@@ -128,6 +129,7 @@ function guideSidebar(prefix: string, labels: {
 }) {
   return [
     { text: labels.modules, link: `${prefix}/guide/modules` },
+    { text: labels.soloDeveloper, link: `${prefix}/guide/solo-developer` },
     { text: labels.acme, link: `${prefix}/guide/acme-flow` },
     { text: labels.tunneling, link: `${prefix}/guide/tunneling` },
     { text: labels.examples, link: `${prefix}/guide/examples` },
@@ -207,6 +209,7 @@ export default withMermaid(
           sidebar: {
             "/guide/": guideSidebar("", {
               modules: "Architecture",
+              soloDeveloper: "Solo Developer Handbook",
               acme: "ACME flow",
               tunneling: "Homelab Tunneling",
               examples: "Examples",
@@ -260,6 +263,7 @@ export default withMermaid(
           sidebar: {
             "/zh/guide/": guideSidebar("/zh", {
               modules: "架构",
+              soloDeveloper: "独立开发者实战手册",
               acme: "ACME 流程",
               tunneling: "内网穿透指南",
               examples: "示例",

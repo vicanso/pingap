@@ -6,7 +6,7 @@
 
 | | |
 | --- | --- |
-| **从这里开始** | [快速开始](#快速开始docker) · [插件](plugins/) · [组件](crates/) · [架构](guide/modules.md) · [示例](guide/examples.md) |
+| **从这里开始** | [快速开始](#快速开始docker) · [独立开发者手册](guide/solo-developer.md) · [插件](plugins/) · [组件](crates/) · [架构](guide/modules.md) · [示例](guide/examples.md) |
 | **链接** | [English](/) · [GitHub](https://github.com/vicanso/pingap) · [Releases](https://github.com/vicanso/pingap/releases) |
 
 ## 核心特性
