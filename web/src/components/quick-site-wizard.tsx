@@ -7,6 +7,7 @@ import {
   Container,
   FolderOpen,
   Globe,
+  Laptop,
   Layers,
   LoaderCircle,
   Lock,
@@ -22,10 +23,16 @@ import { useShallow } from "zustand/react/shallow";
 import { useI18n } from "@/i18n";
 import { CERTIFICATES, DIAGNOSTICS } from "@/routers";
 import { CertPreflightPanel } from "@/components/cert-preflight-panel";
+import { LocalCaTrustCard } from "@/components/local-ca-trust-card";
 import {
   buildQuickSitePreflightPayload,
   type CertPreflightResponse,
 } from "@/helpers/cert-preflight";
+import {
+  buildLocalDevPreviewUrl,
+  LOCAL_DEV_LISTEN_ADDR_PRESETS,
+  LOCAL_DEV_UPSTREAM_PRESETS,
+} from "@/helpers/local-ca";
 import {
   encodeBasicAuthCredential,
   normalizeUpstreamAddressInput,
@@ -70,7 +77,14 @@ import { Separator } from "@/components/ui/separator";
 import { cn } from "@/lib/utils";
 
 export type QuickSiteScenario =
-  "proxy" | "static" | "spa_api" | "auth_app" | "docker" | "ws_grpc" | "lan_only";
+  | "proxy"
+  | "static"
+  | "spa_api"
+  | "auth_app"
+  | "docker"
+  | "ws_grpc"
+  | "lan_only"
+  | "local_dev";
 
 interface MatchedRouteDetail {
   name: string;
@@ -93,6 +107,8 @@ interface SavedVerificationState {
   upstream: string;
   host: string;
   path: string;
+  tlsMode: "none" | "acme" | "local_ca" | "custom";
+  listenAddr: string;
 }
 
 function splitCommaList(value: string): string[] {
@@ -220,7 +236,9 @@ export function QuickSiteWizard({
   const [serverMode, setServerMode] = useState<"new" | "existing">("new");
   const [existingServer, setExistingServer] = useState("");
   const [addr, setAddr] = useState("");
-  const [tlsMode, setTlsMode] = useState<"none" | "acme" | "custom">("none");
+  const [tlsMode, setTlsMode] = useState<
+    "none" | "acme" | "local_ca" | "custom"
+  >("none");
   const [tlsCert, setTlsCert] = useState("");
   const [tlsKey, setTlsKey] = useState("");
   const [enableProxyHeaders, setEnableProxyHeaders] = useState(true);
@@ -256,11 +274,15 @@ export function QuickSiteWizard({
     domains?: string;
     scenario?: QuickSiteScenario;
   }) => {
+    const effectiveScenario = overrides?.scenario ?? defaultScenario;
+    const isLocalDev = effectiveScenario === "local_dev";
     setScenarioChoice(overrides?.scenario ?? null);
     setNameTouched(Boolean(overrides?.name));
-    setName(overrides?.name ?? "");
-    setDomainsInput(overrides?.domains ?? "");
-    setUpstreamsInput(overrides?.upstreams ?? "");
+    setName(overrides?.name ?? (isLocalDev ? "app" : ""));
+    setDomainsInput(overrides?.domains ?? (isLocalDev ? "app.localhost" : ""));
+    setUpstreamsInput(
+      overrides?.upstreams ?? (isLocalDev ? "127.0.0.1:5173" : ""),
+    );
     setCleanedUrls(false);
     setDirPath("");
     setSpaFallback(true);
@@ -277,12 +299,12 @@ export function QuickSiteWizard({
     setPath("/");
     setServerMode("new");
     setExistingServer(existingServers[0] || "");
-    setAddr("");
-    setTlsMode("none");
+    setAddr(isLocalDev ? "127.0.0.1:8443" : "");
+    setTlsMode(isLocalDev ? "local_ca" : "none");
     setTlsCert("");
     setTlsKey("");
     setEnableProxyHeaders(true);
-    setEnableCompression(true);
+    setEnableCompression(!isLocalDev);
     setEnableSecurityHeaders(true);
     setSavedInfo(null);
     setVerifyingRoute(false);
@@ -297,15 +319,45 @@ export function QuickSiteWizard({
     setPreflightError("");
   };
 
+  const handleSelectScenario = (nextId: QuickSiteScenario) => {
+    const prevId = scenario;
+    setScenarioChoice(nextId);
+    if (nextId === "local_dev") {
+      if (!domainsInput.trim()) {
+        setDomainsInput("app.localhost");
+        if (!nameTouched && !name.trim()) {
+          setName("app");
+        }
+      }
+      if (!upstreamsInput.trim()) {
+        setUpstreamsInput("127.0.0.1:5173");
+      }
+      if (
+        !addr.trim() ||
+        addr.trim() === "0.0.0.0:80" ||
+        addr.trim() === "0.0.0.0:443"
+      ) {
+        setAddr("127.0.0.1:8443");
+      }
+      setTlsMode("local_ca");
+      setPreflightResult(null);
+      setPreflightError("");
+      setEnableCompression(false);
+      setEnableProxyHeaders(true);
+    } else if (prevId === "local_dev") {
+      setEnableCompression(true);
+    }
+  };
+
   const initialSyncKey = `${open ? 1 : 0}|${defaultScenario}|${initialName ?? ""}|${initialUpstreams ?? ""}|${initialDomains ?? ""}`;
   const [prevInitialSyncKey, setPrevInitialSyncKey] = useState(initialSyncKey);
   if (initialSyncKey !== prevInitialSyncKey) {
     setPrevInitialSyncKey(initialSyncKey);
     if (open) {
       resetForm({
-        name: initialName ?? "",
-        upstreams: initialUpstreams ?? "",
-        domains: initialDomains ?? "",
+        name: initialName,
+        upstreams: initialUpstreams,
+        domains: initialDomains,
         scenario: defaultScenario,
       });
     }
@@ -388,9 +440,9 @@ export function QuickSiteWizard({
   const handleOpenChange = (nextOpen: boolean) => {
     if (nextOpen) {
       resetForm({
-        name: initialName ?? "",
-        upstreams: initialUpstreams ?? "",
-        domains: initialDomains ?? "",
+        name: initialName,
+        upstreams: initialUpstreams,
+        domains: initialDomains,
         scenario: defaultScenario,
       });
     } else {
@@ -416,7 +468,12 @@ export function QuickSiteWizard({
 
   const effectiveName = name.trim() || "<name>";
   const effectiveAddr =
-    addr.trim() || (tlsMode === "none" ? "0.0.0.0:80" : "0.0.0.0:443");
+    addr.trim() ||
+    (tlsMode === "none"
+      ? "0.0.0.0:80"
+      : scenario === "local_dev"
+        ? "127.0.0.1:8443"
+        : "0.0.0.0:443");
 
   const needsDirectory = scenario === "static" || scenario === "spa_api";
   const needsUpstream = scenario !== "static";
@@ -441,7 +498,9 @@ export function QuickSiteWizard({
     if (scenario === "lan_only") {
       items.push(`Plugin: ${effectiveName}-lan-allow (ip_restriction)`);
     }
-    if (tlsMode !== "none") {
+    if (tlsMode === "local_ca") {
+      items.push(`Certificate: ${effectiveName} (Local CA)`);
+    } else if (tlsMode !== "none") {
       items.push(`Certificate: ${effectiveName}`);
     }
     if (enableCompression) {
@@ -499,6 +558,11 @@ export function QuickSiteWizard({
         domains: params.domains.join(","),
         acme: "lets_encrypt",
       });
+    } else if (tlsMode === "local_ca") {
+      await update("certificate", params.trimmedName, {
+        domains: params.domains.join(","),
+        local_ca: true,
+      });
     } else if (tlsMode === "custom") {
       await update("certificate", params.trimmedName, {
         ...(params.domains.length > 0
@@ -525,6 +589,9 @@ export function QuickSiteWizard({
         ),
         ...(hasTls && existingSrv.global_certificates === undefined
           ? { global_certificates: true }
+          : {}),
+        ...(hasTls && existingSrv.enabled_h2 === undefined
+          ? { enabled_h2: true }
           : {}),
       });
     } else {
@@ -582,6 +649,10 @@ export function QuickSiteWizard({
       toast.error(wizardI18n("domainsRequiredForAcme"));
       return;
     }
+    if (tlsMode === "local_ca" && domains.length === 0) {
+      toast.error(wizardI18n("domainsRequiredForLocalCa"));
+      return;
+    }
     if (tlsMode === "custom" && (!tlsCert.trim() || !tlsKey.trim())) {
       toast.error(wizardI18n("customTlsRequired"));
       return;
@@ -589,8 +660,12 @@ export function QuickSiteWizard({
 
     const firstDomain = domains[0] || "";
     const testPath = toDiagnosticsTestPath(path);
+    const resolvedListenAddr =
+      serverMode === "existing" && existingServer
+        ? config.servers?.[existingServer]?.addr || effectiveAddr
+        : effectiveAddr;
 
-    if (scenario === "proxy") {
+    if (scenario === "proxy" || scenario === "local_dev") {
       const { items: upstreams, cleaned } =
         normalizeUpstreamsList(upstreamsInput);
       if (cleaned) {
@@ -631,6 +706,8 @@ export function QuickSiteWizard({
           upstream: result.upstream,
           host: firstDomain,
           path: testPath,
+          tlsMode,
+          listenAddr: resolvedListenAddr,
         };
         setSavedInfo(target);
         toast.success(wizardI18n("createSuccessTitle"), {
@@ -765,6 +842,8 @@ export function QuickSiteWizard({
           upstream: staticPluginName,
           host: firstDomain,
           path: testPath,
+          tlsMode,
+          listenAddr: resolvedListenAddr,
         };
         setSavedInfo(target);
         toast.success(wizardI18n("createSuccessTitle"), {
@@ -818,6 +897,8 @@ export function QuickSiteWizard({
           upstream: apiName,
           host: firstDomain,
           path: testPath,
+          tlsMode,
+          listenAddr: resolvedListenAddr,
         };
         setSavedInfo(target);
         toast.success(wizardI18n("createSuccessTitle"), {
@@ -898,6 +979,8 @@ export function QuickSiteWizard({
         upstream: trimmedName,
         host: firstDomain,
         path: testPath,
+        tlsMode,
+        listenAddr: resolvedListenAddr,
       };
       setSavedInfo(target);
       toast.success(wizardI18n("createSuccessTitle"), {
@@ -923,6 +1006,7 @@ export function QuickSiteWizard({
     Icon: React.ComponentType<{ className?: string }>;
   }[] = [
     { id: "proxy", label: wizardI18n("scenarioProxy"), Icon: Globe },
+    { id: "local_dev", label: wizardI18n("scenarioLocalDev"), Icon: Laptop },
     { id: "static", label: wizardI18n("scenarioStatic"), Icon: FolderOpen },
     { id: "spa_api", label: wizardI18n("scenarioSpaApi"), Icon: Layers },
     { id: "auth_app", label: wizardI18n("scenarioAuthApp"), Icon: Lock },
@@ -1092,6 +1176,16 @@ export function QuickSiteWizard({
                   </Button>
                 </div>
               </div>
+
+              {savedInfo.tlsMode === "local_ca" && (
+                <LocalCaTrustCard
+                  previewUrl={buildLocalDevPreviewUrl(
+                    savedInfo.host,
+                    savedInfo.listenAddr,
+                    savedInfo.path,
+                  )}
+                />
+              )}
             </div>
 
             <DialogFooter className="shrink-0 border-t border-border bg-surface-subtle px-5 py-3.5 sm:px-6">
@@ -1128,7 +1222,7 @@ export function QuickSiteWizard({
                       <button
                         key={id}
                         type="button"
-                        onClick={() => setScenarioChoice(id)}
+                        onClick={() => handleSelectScenario(id)}
                         className={cn(
                           "flex min-w-0 cursor-pointer items-center gap-1.5 rounded-md px-2.5 py-1.5 text-left text-xs font-medium transition-[background-color,color,transform] duration-150 ease-out active:scale-[0.98]",
                           active
@@ -1159,8 +1253,17 @@ export function QuickSiteWizard({
                     className="machine"
                     value={domainsInput}
                     onChange={(e) => handleDomainsChange(e.target.value)}
-                    placeholder={wizardI18n("domainsPlaceholder")}
+                    placeholder={
+                      scenario === "local_dev"
+                        ? "app.localhost"
+                        : wizardI18n("domainsPlaceholder")
+                    }
                   />
+                  {scenario === "local_dev" && (
+                    <p className="text-[11px] leading-relaxed text-muted-foreground">
+                      {wizardI18n("localDevDomainsHint")}
+                    </p>
+                  )}
                 </div>
                 <div className="space-y-1.5">
                   <Label htmlFor="qs-name">{wizardI18n("nameLabel")}</Label>
@@ -1252,6 +1355,37 @@ export function QuickSiteWizard({
                       <p className="text-[11.5px] text-primary">
                         {wizardI18n("cleanedUrlsNotice")}
                       </p>
+                    )}
+                    {scenario === "local_dev" && (
+                      <div className="space-y-1 pt-0.5">
+                        <span className="text-[11px] text-muted-foreground">
+                          {wizardI18n("localDevPortPresetsLabel")}
+                        </span>
+                        <div className="flex flex-wrap gap-1.5">
+                          {LOCAL_DEV_UPSTREAM_PRESETS.map((preset) => {
+                            const active =
+                              upstreamsInput.trim() === preset.value;
+                            return (
+                              <button
+                                key={preset.value}
+                                type="button"
+                                onClick={() => {
+                                  setUpstreamsInput(preset.value);
+                                  setCleanedUrls(false);
+                                }}
+                                className={cn(
+                                  "machine cursor-pointer rounded border px-2 py-0.5 text-[11px] transition-colors",
+                                  active
+                                    ? "border-primary/50 bg-primary/10 text-foreground"
+                                    : "border-border bg-surface-subtle text-muted-foreground hover:border-primary/45 hover:text-foreground",
+                                )}
+                              >
+                                {preset.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
                     )}
                   </div>
                   <div className="space-y-1.5">
@@ -1546,7 +1680,11 @@ export function QuickSiteWizard({
                   <Select
                     value={tlsMode}
                     onValueChange={(v) => {
-                      const nextMode = v as "none" | "acme" | "custom";
+                      const nextMode = v as
+                        | "none"
+                        | "acme"
+                        | "local_ca"
+                        | "custom";
                       setTlsMode(nextMode);
                       if (nextMode !== "acme") {
                         setPreflightResult(null);
@@ -1563,6 +1701,9 @@ export function QuickSiteWizard({
                       </SelectItem>
                       <SelectItem value="acme">
                         {wizardI18n("tlsModeAcme")}
+                      </SelectItem>
+                      <SelectItem value="local_ca">
+                        {wizardI18n("tlsModeLocalCa")}
                       </SelectItem>
                       <SelectItem value="custom">
                         {wizardI18n("tlsModeCustom")}
@@ -1610,6 +1751,25 @@ export function QuickSiteWizard({
                       onChange={(e) => setAddr(e.target.value)}
                       placeholder={effectiveAddr}
                     />
+                    {scenario === "local_dev" && (
+                      <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                        {LOCAL_DEV_LISTEN_ADDR_PRESETS.map((presetAddr) => (
+                          <button
+                            key={presetAddr}
+                            type="button"
+                            onClick={() => setAddr(presetAddr)}
+                            className={cn(
+                              "machine cursor-pointer rounded border px-2 py-0.5 text-[11px] transition-colors",
+                              addr.trim() === presetAddr
+                                ? "border-primary/50 bg-primary/10 text-foreground"
+                                : "border-border bg-surface-subtle text-muted-foreground hover:border-primary/45 hover:text-foreground",
+                            )}
+                          >
+                            {presetAddr}
+                          </button>
+                        ))}
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
@@ -1648,6 +1808,31 @@ export function QuickSiteWizard({
                         onChange={(e) => setAddr(e.target.value)}
                         placeholder={effectiveAddr}
                       />
+                      {scenario === "local_dev" && (
+                        <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                          <span className="text-[11px] text-muted-foreground">
+                            {wizardI18n("localDevListenPresetsLabel")}:
+                          </span>
+                          {LOCAL_DEV_LISTEN_ADDR_PRESETS.map((presetAddr) => (
+                            <button
+                              key={presetAddr}
+                              type="button"
+                              onClick={() => setAddr(presetAddr)}
+                              className={cn(
+                                "machine cursor-pointer rounded border px-2 py-0.5 text-[11px] transition-colors",
+                                addr.trim() === presetAddr
+                                  ? "border-primary/50 bg-primary/10 text-foreground"
+                                  : "border-border bg-surface-subtle text-muted-foreground hover:border-primary/45 hover:text-foreground",
+                              )}
+                            >
+                              {presetAddr}
+                              {presetAddr.endsWith(":8443")
+                                ? ` (${wizardI18n("localDevListenNonRoot")})`
+                                : ""}
+                            </button>
+                          ))}
+                        </div>
+                      )}
                     </>
                   )}
                 </div>
@@ -1663,6 +1848,18 @@ export function QuickSiteWizard({
                   recommendLocalCaDetail={wizardI18n("preflightLocalCaHint")}
                   recommendLocalCaActions={
                     <div className="flex flex-wrap items-center gap-1.5">
+                      <Button
+                        type="button"
+                        size="sm"
+                        className="h-7 cursor-pointer text-xs"
+                        onClick={() => {
+                          setTlsMode("local_ca");
+                          setPreflightResult(null);
+                          setPreflightError("");
+                        }}
+                      >
+                        {wizardI18n("preflightSwitchToLocalCa")}
+                      </Button>
                       <Button
                         type="button"
                         size="sm"
@@ -1810,6 +2007,11 @@ export function QuickSiteWizard({
                     <p className="text-xs text-muted-foreground">
                       {wizardI18n("compressionHint")}
                     </p>
+                    {scenario === "local_dev" && (
+                      <p className="mt-0.5 text-[11px] text-primary">
+                        {wizardI18n("localDevCompressionNote")}
+                      </p>
+                    )}
                   </div>
                   <Switch
                     className="shrink-0"

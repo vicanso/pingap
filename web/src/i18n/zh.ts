@@ -371,6 +371,18 @@ export default {
       "当前域名为 localhost、本地域名或 IP 地址，公网 Let's Encrypt 无法签发。可先改为纯 HTTP，或前往“证书配置”页面启用 Local CA。",
     preflightSwitchHttp: "改为纯 HTTP",
     preflightOpenCertificates: "前往证书配置",
+    scenarioLocalDev: "本地开发 (*.localhost)",
+    tlsModeLocalCa: "本地开发根证书 (Local CA)",
+    domainsRequiredForLocalCa:
+      "启用本地开发根证书 (Local CA) 时请至少填写一个本地域名（如 app.localhost）。",
+    preflightSwitchToLocalCa: "切换为 Local CA",
+    localDevDomainsHint:
+      "*.localhost 域名无需修改 /etc/hosts 即可直接解析到 127.0.0.1（亦支持 .local、.test、.home.arpa）。",
+    localDevPortPresetsLabel: "常用本地开发端口快捷填入",
+    localDevListenPresetsLabel: "本地监听端口",
+    localDevListenNonRoot: "免 root 权限推荐",
+    localDevCompressionNote:
+      "本地开发模式默认关闭压缩，避免缓冲 Vite / Next.js HMR 热更新或 SSE 流式响应。",
   },
   pluginPreset: {
     trigger: "策略预设与访问控制",
@@ -1546,6 +1558,15 @@ export default {
     preflightCheckDnsCredentials: "DNS-01 凭据校验",
     preflightCheckDnsResolution: "DNS 域名解析",
     preflightRequestFail: "预检请求失败",
+    localCaTrustSectionTitle: "下载并信任本地根证书 (Local CA)",
+    localCaTrustDownloadBtn: "下载 rootCA.pem",
+    localCaTrustDownloaded: "已下载 rootCA.pem",
+    localCaTrustCommandsHint:
+      "在保存 rootCA.pem 的目录中执行对应系统的命令，即可让浏览器无警告信任本地 HTTPS：",
+    localCaTrustOsMac: "macOS（系统钥匙串）",
+    localCaTrustOsLinux: "Linux（Debian / Ubuntu）",
+    localCaTrustOsWindows: "Windows（管理员 PowerShell / CMD）",
+    localCaTrustPreviewUrl: "本地 HTTPS 访问地址",
   },
   plugin: {
     title: "插件配置",

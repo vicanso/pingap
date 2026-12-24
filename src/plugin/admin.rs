@@ -2360,6 +2360,17 @@ fn build_quick_site_certificate(
                 ..Default::default()
             }))
         },
+        "local_ca" => {
+            if domains.is_empty() {
+                return Err("domains are required when tls_mode is local_ca"
+                    .to_string());
+            }
+            Ok(Some(CertificateConf {
+                domains: Some(domains.join(",")),
+                local_ca: Some(true),
+                ..Default::default()
+            }))
+        },
         "custom" => {
             let cert = req
                 .tls_cert
@@ -2385,7 +2396,7 @@ fn build_quick_site_certificate(
             }))
         },
         other => Err(format!(
-            "invalid tls_mode: {other} (expected none, acme, or custom)"
+            "invalid tls_mode: {other} (expected none, acme, local_ca, or custom)"
         )),
     }
 }
@@ -2467,11 +2478,19 @@ fn attach_location_to_server(
         if !list.contains(&loc_value) {
             list.push(loc_value);
         }
-        if has_tls && !table.contains_key("global_certificates") {
-            table.insert(
-                "global_certificates".to_string(),
-                toml::Value::Boolean(true),
-            );
+        if has_tls {
+            if !table.contains_key("global_certificates") {
+                table.insert(
+                    "global_certificates".to_string(),
+                    toml::Value::Boolean(true),
+                );
+            }
+            if !table.contains_key("enabled_h2") {
+                table.insert(
+                    "enabled_h2".to_string(),
+                    toml::Value::Boolean(true),
+                );
+            }
         }
         return Ok((existing.to_string(), false));
     }
@@ -6258,6 +6277,116 @@ path = "/api"
             vec!["site_a".to_string(), "site_b".to_string()],
             stored.servers["site_a"].locations.clone().unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn test_quick_site_local_ca_success_and_rejections() {
+        let dir = tempfile::tempdir().unwrap();
+        let (admin, manager) = new_admin_on(dir.path(), "");
+
+        // 1. Valid local_ca quick site -> 201 Created and persists local_ca/global_certificates/enabled_h2/reverse_proxy_headers.
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "name": "local_vite",
+            "domains": ["app.localhost"],
+            "upstreams": ["127.0.0.1:5173"],
+            "addr": "127.0.0.1:8443",
+            "tls_mode": "local_ca"
+        }))
+        .unwrap();
+        let created =
+            admin.create_quick_site_from_bytes(&payload).await.unwrap();
+        assert_eq!(201, created.status.as_u16());
+        let resp: serde_json::Value =
+            serde_json::from_slice(&created.body).unwrap();
+        assert_eq!("local_vite", resp["server"].as_str().unwrap());
+        assert_eq!("local_vite", resp["certificate"].as_str().unwrap());
+
+        let stored = manager
+            .load_all()
+            .await
+            .unwrap()
+            .to_pingap_config(false)
+            .unwrap();
+        assert_eq!(Some(true), stored.certificates["local_vite"].local_ca);
+        assert_eq!(
+            Some("app.localhost".to_string()),
+            stored.certificates["local_vite"].domains
+        );
+        assert_eq!("127.0.0.1:8443", stored.servers["local_vite"].addr);
+        assert_eq!(
+            Some(true),
+            stored.servers["local_vite"].global_certificates
+        );
+        assert_eq!(Some(true), stored.servers["local_vite"].enabled_h2);
+        assert_eq!(
+            Some(true),
+            stored.locations["local_vite"].enable_reverse_proxy_headers
+        );
+        assert_eq!(
+            vec!["127.0.0.1:5173".to_string()],
+            stored.upstreams["local_vite"].addrs
+        );
+
+        // 2. local_ca with empty domains fails cleanly (400) without mutating stored config.
+        let empty_domains_payload = serde_json::to_vec(&serde_json::json!({
+            "name": "local_empty",
+            "domains": [],
+            "upstreams": ["127.0.0.1:5173"],
+            "addr": "127.0.0.1:8444",
+            "tls_mode": "local_ca"
+        }))
+        .unwrap();
+        let empty_err = admin
+            .create_quick_site_from_bytes(&empty_domains_payload)
+            .await
+            .unwrap_err();
+        let empty_http = super::config_error_response(&empty_err);
+        assert_eq!(400, empty_http.status.as_u16());
+
+        // 3. local_ca with public domain fails validate_stored cleanly (400).
+        let public_domain_payload = serde_json::to_vec(&serde_json::json!({
+            "name": "local_public",
+            "domains": ["example.com"],
+            "upstreams": ["127.0.0.1:5173"],
+            "addr": "127.0.0.1:8445",
+            "tls_mode": "local_ca"
+        }))
+        .unwrap();
+        let pub_err = admin
+            .create_quick_site_from_bytes(&public_domain_payload)
+            .await
+            .unwrap_err();
+        let pub_http = super::config_error_response(&pub_err);
+        assert_eq!(400, pub_http.status.as_u16());
+
+        // 4. Unknown tls_mode mentions local_ca in the error message.
+        let bad_mode_payload = serde_json::to_vec(&serde_json::json!({
+            "name": "local_bad_mode",
+            "domains": ["app.localhost"],
+            "upstreams": ["127.0.0.1:5173"],
+            "tls_mode": "bogus"
+        }))
+        .unwrap();
+        let bad_err = admin
+            .create_quick_site_from_bytes(&bad_mode_payload)
+            .await
+            .unwrap_err();
+        let bad_http = super::config_error_response(&bad_err);
+        assert_eq!(400, bad_http.status.as_u16());
+        assert!(
+            String::from_utf8_lossy(&bad_http.body)
+                .contains("expected none, acme, local_ca, or custom")
+        );
+
+        let after = manager
+            .load_all()
+            .await
+            .unwrap()
+            .to_pingap_config(false)
+            .unwrap();
+        assert_eq!(false, after.certificates.contains_key("local_empty"));
+        assert_eq!(false, after.certificates.contains_key("local_public"));
+        assert_eq!(false, after.upstreams.contains_key("local_public"));
     }
 
     #[tokio::test]

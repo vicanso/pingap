@@ -625,7 +625,7 @@ fn write_tool_definitions() -> Vec<Value> {
                     "path": { "type": "string" },
                     "addr": { "type": "string" },
                     "existing_server": { "type": "string" },
-                    "tls_mode": { "type": "string", "enum": ["none", "acme", "custom"] },
+                    "tls_mode": { "type": "string", "enum": ["none", "acme", "local_ca", "custom"] },
                     "tls_cert": { "type": "string" },
                     "tls_key": { "type": "string" },
                     "enable_reverse_proxy_headers": { "type": "boolean" },

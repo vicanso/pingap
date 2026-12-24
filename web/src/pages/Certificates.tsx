@@ -9,6 +9,8 @@ import {
   buildCertificatePreflightPayload,
   type CertPreflightResponse,
 } from "@/helpers/cert-preflight";
+import { triggerPemDownload } from "@/helpers/local-ca";
+import { fetchLocalCaCertificate } from "@/helpers/local-ca-api";
 import { z } from "zod";
 import {
   ExFormItemCategory,
@@ -49,18 +51,6 @@ import {
 import React from "react";
 import { toast } from "sonner";
 
-function triggerPemDownload(pem: string, filename: string) {
-  const blob = new Blob([pem], { type: "application/x-pem-file" });
-  const url = URL.createObjectURL(blob);
-  const anchor = document.createElement("a");
-  anchor.href = url;
-  anchor.download = filename;
-  document.body.appendChild(anchor);
-  anchor.click();
-  document.body.removeChild(anchor);
-  URL.revokeObjectURL(url);
-}
-
 function LocalCaDownloadAction() {
   const certificateI18n = useI18n("certificate");
   const rootI18n = useI18n();
@@ -75,10 +65,7 @@ function LocalCaDownloadAction() {
     }
     setLoading(true);
     try {
-      const { data } = await request.get<{
-        pem: string;
-        instructions: string;
-      }>("/certificates/local-ca");
+      const data = await fetchLocalCaCertificate();
       setPem(data.pem);
       setInstructions(data.instructions);
       triggerPemDownload(data.pem, "pingap-local-root-ca.pem");

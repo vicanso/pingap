@@ -419,7 +419,7 @@ export interface QuickSitePayload {
   path?: string;
   addr?: string;
   existing_server?: string;
-  tls_mode: "none" | "acme" | "custom";
+  tls_mode: "none" | "acme" | "local_ca" | "custom";
   tls_cert?: string;
   tls_key?: string;
   enable_reverse_proxy_headers?: boolean;

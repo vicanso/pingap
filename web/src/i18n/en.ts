@@ -384,6 +384,18 @@ export default {
       "This domain targets localhost, a local suffix, or an IP address. Use HTTP-only here or configure Local Dev Root CA on the Certificates page.",
     preflightSwitchHttp: "Switch TLS to None",
     preflightOpenCertificates: "Open Certificates",
+    scenarioLocalDev: "Local Dev (*.localhost)",
+    tlsModeLocalCa: "Local Dev Root CA (localhost)",
+    domainsRequiredForLocalCa:
+      "At least one local domain (e.g. app.localhost) is required for Local CA.",
+    preflightSwitchToLocalCa: "Switch to Local CA",
+    localDevDomainsHint:
+      "*.localhost resolves to 127.0.0.1 automatically without editing /etc/hosts (also supports .local, .test, .home.arpa).",
+    localDevPortPresetsLabel: "Common Local Dev Servers",
+    localDevListenPresetsLabel: "Local Listen Port",
+    localDevListenNonRoot: "Non-root friendly",
+    localDevCompressionNote:
+      "Disabled by default for Local Dev so Vite / Next.js HMR and SSE streams are never buffered.",
   },
   pluginPreset: {
     trigger: "Presets & Access Lists",
@@ -1646,6 +1658,15 @@ export default {
     preflightCheckDnsCredentials: "DNS-01 Credentials",
     preflightCheckDnsResolution: "DNS Resolution",
     preflightRequestFail: "Pre-flight Check Failed",
+    localCaTrustSectionTitle: "Download & Trust Local Root CA",
+    localCaTrustDownloadBtn: "Download rootCA.pem",
+    localCaTrustDownloaded: "Downloaded rootCA.pem",
+    localCaTrustCommandsHint:
+      "Run the command for your OS in the directory where you saved rootCA.pem so browsers trust local HTTPS without warnings:",
+    localCaTrustOsMac: "macOS (System Keychain)",
+    localCaTrustOsLinux: "Linux (Debian / Ubuntu)",
+    localCaTrustOsWindows: "Windows (Admin PowerShell / CMD)",
+    localCaTrustPreviewUrl: "Local HTTPS URL",
   },
   plugin: {
     title: "Plugin",
