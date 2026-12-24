@@ -5,6 +5,7 @@ import {
   Activity,
   AppWindow,
   BarChart3,
+  Globe,
   Network,
   Server,
   Webhook,
@@ -20,6 +21,7 @@ import {
 import {
   HOME,
   STATS,
+  SITES,
   BASIC,
   CACHE,
   SERVERS,
@@ -35,6 +37,7 @@ import useConfigState from "@/states/config";
 import useBasicState from "@/states/basic";
 import { useI18n } from "@/i18n";
 import { daysUntil } from "@/helpers/util";
+import { deriveSitesFromConfig } from "@/helpers/sites";
 import { Input } from "@/components/ui/input";
 import React from "react";
 import { useShallow } from "zustand/react/shallow";
@@ -450,8 +453,34 @@ export function MainSidebar({
     }
   });
 
+  const derivedSites = deriveSitesFromConfig(
+    config,
+    certificateInfos,
+    basicInfo.upstream_healthy_status,
+  );
+  const sitesHealthDown = derivedSites.filter(
+    (site) => site.healthTone === "down",
+  ).length;
+  const sitesHealthWarn = derivedSites.filter(
+    (site) => site.healthTone === "degraded",
+  ).length;
+  const sitesCertCritical = derivedSites.filter(
+    (site) =>
+      site.certificate &&
+      (!site.certificate.valid ||
+        (typeof site.certificate.notAfter === "number" &&
+          daysUntil(site.certificate.notAfter) <= 7)),
+  ).length;
+  const sitesCertWarn = derivedSites.filter(
+    (site) =>
+      site.certificate &&
+      typeof site.certificate.notAfter === "number" &&
+      daysUntil(site.certificate.notAfter) <= 30,
+  ).length;
+
   const badgeMeta = (
     category:
+      | "site"
       | "server"
       | "stream"
       | "location"
@@ -464,6 +493,28 @@ export function MainSidebar({
   ): { label: string; badgeTone?: BadgeTone; badgeTitle?: string } => {
     if (!initialized || count === 0) {
       return { label: "" };
+    }
+    if (category === "site") {
+      if (sitesHealthDown > 0 || sitesCertCritical > 0) {
+        return {
+          label: count.toString(),
+          badgeTone: "down",
+          badgeTitle:
+            sitesHealthDown > 0
+              ? navI18n("upstreamsDown", { count: sitesHealthDown })
+              : navI18n("certsAlert", { count: sitesCertCritical }),
+        };
+      }
+      if (sitesHealthWarn > 0 || sitesCertWarn > 0) {
+        return {
+          label: count.toString(),
+          badgeTone: "warn",
+          badgeTitle:
+            sitesHealthWarn > 0
+              ? navI18n("upstreamsDown", { count: sitesHealthWarn })
+              : navI18n("certsAlert", { count: sitesCertWarn }),
+        };
+      }
     }
     if (category === "upstream" && upstreamsDown > 0) {
       return {
@@ -485,6 +536,7 @@ export function MainSidebar({
     };
   };
 
+  const siteBadge = badgeMeta("site", derivedSites.length);
   const serverBadge = badgeMeta("server", servers.length);
   const streamBadge = badgeMeta("stream", streams.length);
   const locationBadge = badgeMeta("location", locations.length);
@@ -538,12 +590,49 @@ export function MainSidebar({
     return arr;
   };
 
+  const siteChildren: NavChildItem[] =
+    expanded && !activeKeyword && !pathname.startsWith(SITES)
+      ? []
+      : derivedSites
+          .filter((site) => {
+            if (!activeKeyword) {
+              return true;
+            }
+            return (
+              site.id.toLowerCase().includes(activeKeyword) ||
+              site.domains.some((d) => d.toLowerCase().includes(activeKeyword))
+            );
+          })
+          .map((site) => ({
+            title: site.id,
+            variant:
+              pathname === SITES && currentName === site.id
+                ? "default"
+                : "ghost",
+            path: `${SITES}?name=${encodeURIComponent(site.id)}`,
+            tone:
+              site.healthTone === "down"
+                ? "down"
+                : site.healthTone === "degraded"
+                  ? "warn"
+                  : undefined,
+          }));
+
   // Dashboard is reached via the Pingap brand in the sidebar header, not a nav item.
   //
   // Order is the request's own order — a request meets a server, then a
   // location, then an upstream — so the nav teaches the pipeline instead of
   // listing seven unrelated config sections alphabetically.
   const items: NavLink[] = [
+    {
+      title: navI18n("sites"),
+      icon: Globe,
+      variant: getVariant(SITES),
+      ...siteBadge,
+      path: SITES,
+      group: "path",
+      children: siteChildren,
+    },
     {
       title: navI18n("server"),
       icon: Server,

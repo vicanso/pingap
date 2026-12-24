@@ -11,6 +11,7 @@ import {
   FileCode2,
   FileUp,
   FolderOpen,
+  Globe,
   LayoutDashboard,
   Network,
   PlugZap,
@@ -34,6 +35,7 @@ import { cn } from "@/lib/utils";
 import useConfigState from "@/states/config";
 import useBasicState from "@/states/basic";
 import { useI18n } from "@/i18n";
+import { deriveSitesFromConfig } from "@/helpers/sites";
 import {
   BASIC,
   CACHE,
@@ -44,6 +46,7 @@ import {
   LOCATIONS,
   PLUGINS,
   SERVERS,
+  SITES,
   STATS,
   STORAGES,
   STREAMS,
@@ -74,7 +77,9 @@ export function CommandPalette({
   const storageI18n = useI18n("storage");
   const navigate = useNavigate();
 
-  const [config] = useConfigState(useShallow((state) => [state.data]));
+  const [config, certificateInfos] = useConfigState(
+    useShallow((state) => [state.data, state.certificateInfos]),
+  );
   const basicInfo = useBasicState((state) => state.data);
 
   React.useEffect(() => {
@@ -113,6 +118,12 @@ export function CommandPalette({
         "bandwidth",
         "tokens",
       ],
+    },
+    {
+      label: navI18n("sites"),
+      to: SITES,
+      icon: Globe,
+      keywords: ["sites", "domains", "hosts", "https", "tls", "routes"],
     },
     {
       label: navI18n("server"),
@@ -199,6 +210,30 @@ export function CommandPalette({
     to: string;
     icon: React.ComponentType<{ className?: string }>;
   }[] = [];
+
+  deriveSitesFromConfig(
+    config,
+    certificateInfos,
+    basicInfo.upstream_healthy_status,
+  ).forEach((site) => {
+    const tone =
+      site.healthTone === "down"
+        ? "down"
+        : site.healthTone === "degraded"
+          ? "warn"
+          : undefined;
+    const ports = site.servers.map((s) => s.addr).filter(Boolean).join(", ");
+    const target = site.upstreams.map((u) => u.name).join(", ");
+    entities.push({
+      id: `site:${site.id}`,
+      name: site.isCatchAll ? site.id : site.domains.join(", "),
+      category: navI18n("sites"),
+      detail: [ports, target].filter(Boolean).join(" → "),
+      tone,
+      to: `${SITES}?name=${encodeURIComponent(site.id)}`,
+      icon: Globe,
+    });
+  });
 
   Object.entries(config.servers || {})
     .sort(([a], [b]) => a.localeCompare(b))

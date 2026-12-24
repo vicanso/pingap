@@ -8,6 +8,7 @@ import { LoadingPage } from "@/components/loading";
 // paint stays light and unused config pages are not downloaded up front.
 const Home = lazy(() => import("@/pages/Home"));
 const Stats = lazy(() => import("@/pages/Stats"));
+const Sites = lazy(() => import("@/pages/Sites"));
 const Basic = lazy(() => import("@/pages/Basic"));
 const Servers = lazy(() => import("@/pages/Servers"));
 const Streams = lazy(() => import("@/pages/Streams"));
@@ -33,6 +34,7 @@ import {
   LOGIN,
   PLUGINS,
   SERVERS,
+  SITES,
   STATS,
   STORAGES,
   STREAMS,
@@ -50,6 +52,7 @@ export {
   LOGIN,
   PLUGINS,
   SERVERS,
+  SITES,
   STATS,
   STORAGES,
   STREAMS,
@@ -71,6 +74,7 @@ function RedirectNamedEntity({ base }: { base: string }) {
 }
 
 const entityBases = [
+  SITES,
   SERVERS,
   STREAMS,
   LOCATIONS,
@@ -84,6 +88,7 @@ const entityBases = [
 const pages = [
   { path: HOME, element: suspense(<Home />) },
   { path: STATS, element: suspense(<Stats />) },
+  { path: SITES, element: suspense(<Sites />) },
   { path: BASIC, element: suspense(<Basic />) },
   { path: SERVERS, element: suspense(<Servers />) },
   { path: STREAMS, element: suspense(<Streams />) },

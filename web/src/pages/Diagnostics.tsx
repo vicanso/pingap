@@ -370,6 +370,30 @@ export default function Diagnostics() {
     null,
   );
   const handledAutorunRef = React.useRef("");
+  const querySyncKey =
+    autorunParam === "1"
+      ? ""
+      : `${serverParam}|${methodParam}|${hostParam}|${pathParam}`;
+  const [prevQuerySyncKey, setPrevQuerySyncKey] = React.useState(querySyncKey);
+  if (
+    querySyncKey &&
+    querySyncKey !== "|||" &&
+    querySyncKey !== prevQuerySyncKey
+  ) {
+    setPrevQuerySyncKey(querySyncKey);
+    if (serverParam) {
+      setServer(serverParam);
+    }
+    if (methodParam) {
+      setMethod(methodParam);
+    }
+    if (hostParam) {
+      setHost(hostParam);
+    }
+    if (pathParam) {
+      setPath(pathParam);
+    }
+  }
 
   React.useEffect(() => {
     if (autorunParam !== "1" || serverNames.length === 0) {
