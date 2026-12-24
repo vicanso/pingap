@@ -893,6 +893,42 @@ export default {
     autoBackupPassphrasePlaceholder: "可选口令，设置后定时备份将加密保存",
     autoBackupPassphraseTips:
       "设置后定时备份在写入磁盘前使用 AES-256-GCM 加密；留空则保存未加密 JSON。",
+    resourcePresetsTitle: "硬件资源调优预设",
+    resourcePresetsDesc:
+      "按主机规格一键切换线程池、连接池、日志缓冲与优雅停机参数（均为显式 opt-in，保存前可预览全部变更）。",
+    resourcePresetsHostInfo: "当前主机：{{cpus}} vCPU · {{memory}} 内存",
+    resourcePresetsHostUnknown: "正在读取主机硬件规格…",
+    resourcePresetRecommendedBadge: "推荐当前主机使用",
+    resourcePresetActiveBadge: "当前已生效",
+    resourcePresetLowMemoryTitle: "低内存 / 1C1G 轻量 VPS",
+    resourcePresetLowMemoryDesc:
+      "1 工作线程、16 阻塞线程、32 保活连接、32KB 日志缓冲、快速优雅停机。",
+    resourcePresetBalancedTitle: "均衡生产模式 (2C4G+)",
+    resourcePresetBalancedDesc:
+      "{{threads}} 工作线程、开启工作窃取、64 阻塞线程、128 保活连接、64KB 缓冲。",
+    resourcePresetDefaultTitle: "Pingap 默认值（清空调优项）",
+    resourcePresetDefaultDesc:
+      "清空以上 9 项资源调优字段，恢复 Pingap 内置默认行为。",
+    resourcePresetApplyButton: "预览并应用",
+    resourcePresetDialogTitle: "应用资源预设：{{preset}}",
+    resourcePresetDialogDesc:
+      "保存前请确认以下 [basic] 配置字段变更。",
+    resourcePresetNoChanges: "当前配置已与该预设一致，无需更改。",
+    resourcePresetRestartNotice:
+      "本次变更包含需要重启 Pingap 进程才能生效的运行时参数（仅日志压缩参数支持热重载）。",
+    resourcePresetHotReloadNotice:
+      "本次预设中的所有变更字段均支持热重载，无需重启进程。",
+    resourcePresetColField: "配置字段",
+    resourcePresetColCurrent: "当前值",
+    resourcePresetColTarget: "目标值",
+    resourcePresetColMode: "生效方式",
+    resourcePresetUnsetValue: "默认（未设置）",
+    resourcePresetModeRestart: "需重启生效",
+    resourcePresetModeHotReload: "热重载",
+    resourcePresetConfirmButton: "确认应用预设",
+    resourcePresetApplying: "应用中…",
+    resourcePresetApplySuccess: "资源预设已保存",
+    resourcePresetApplyFail: "应用资源预设失败",
   },
   server: {
     title: "服务配置",

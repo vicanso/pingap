@@ -1,8 +1,22 @@
 import React from "react";
-import { LoaderCircle, Send } from "lucide-react";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Cpu,
+  Gauge,
+  LoaderCircle,
+  RotateCcw,
+  Send,
+  SlidersHorizontal,
+} from "lucide-react";
+import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { LoadingPage } from "@/components/loading";
-import useConfigState from "@/states/config";
+import useConfigState, {
+  isConfigConflictError,
+  type ConfigConflictDetail,
+} from "@/states/config";
+import { ConfigConflictDialog } from "@/components/config-conflict-dialog";
 import { ExForm, ExFormItem } from "@/components/ex-form";
 import { z } from "zod";
 import { useI18n } from "@/i18n";
@@ -12,6 +26,15 @@ import {
   newBooleanOptions,
 } from "@/constants";
 import request from "@/helpers/request";
+import {
+  buildBasicWithResourcePreset,
+  clampBalancedThreads,
+  diffResourcePreset,
+  isLowMemoryHost,
+  type ResourcePresetId,
+  type ResourceTuningKey,
+  type ResourceTuningScalar,
+} from "@/helpers/resource-presets";
 import {
   formatError,
   newZodBytes,
@@ -23,19 +46,36 @@ import useBasicState from "@/states/basic";
 import { useShallow } from "zustand/react/shallow";
 import History from "@/pages/History";
 import { PageShell } from "@/components/page-shell";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { cn } from "@/lib/utils";
 
 export default function Basic() {
+  const { t } = useTranslation();
   const basicI18n = useI18n("basic");
-  const [basicInfo] = useBasicState(useShallow((state) => [state.data]));
-  const [config, initialized, update, version] = useConfigState(
-    useShallow((state) => [
-      state.data,
-      state.initialized,
-      state.update,
-      state.version,
-    ]),
+  const [basicInfo, restartProcess] = useBasicState(
+    useShallow((state) => [state.data, state.restart]),
   );
+  const [config, initialized, update, version, reloadLatest, runForceWrite] =
+    useConfigState(
+      useShallow((state) => [
+        state.data,
+        state.initialized,
+        state.update,
+        state.version,
+        state.reloadLatest,
+        state.runForceWrite,
+      ]),
+    );
   const [testingNotify, setTestingNotify] = React.useState(false);
   const [patchState, setPatchState] = React.useState<{
     version: string;
@@ -45,6 +85,15 @@ export default function Basic() {
     () => (patchState.version === version ? patchState.patch : {}),
     [patchState, version],
   );
+  const [selectedPresetId, setSelectedPresetId] =
+    React.useState<ResourcePresetId | null>(null);
+  const [applyingPreset, setApplyingPreset] = React.useState(false);
+  const [presetConflict, setPresetConflict] = React.useState<{
+    detail: ConfigConflictDetail;
+    payload: Record<string, unknown>;
+    restartRequired: boolean;
+  } | null>(null);
+  const [presetConflictBusy, setPresetConflictBusy] = React.useState(false);
 
   if (!initialized) {
     return <LoadingPage />;
@@ -747,6 +796,425 @@ export default function Basic() {
         />
       }
     >
+      {(() => {
+        const lowMemHost = isLowMemoryHost(
+          basicInfo.total_memory,
+          basicInfo.cpus,
+        );
+        const balancedThreads = clampBalancedThreads(basicInfo.cpus);
+        const presetMeta: {
+          id: ResourcePresetId;
+          title: string;
+          desc: string;
+          Icon: React.ComponentType<{ className?: string }>;
+          recommended?: boolean;
+        }[] = [
+          {
+            id: "low_memory",
+            title: basicI18n("resourcePresetLowMemoryTitle"),
+            desc: basicI18n("resourcePresetLowMemoryDesc"),
+            Icon: Cpu,
+            recommended: lowMemHost,
+          },
+          {
+            id: "balanced",
+            title: basicI18n("resourcePresetBalancedTitle"),
+            desc: basicI18n("resourcePresetBalancedDesc", {
+              threads: balancedThreads,
+            }),
+            Icon: Gauge,
+          },
+          {
+            id: "default",
+            title: basicI18n("resourcePresetDefaultTitle"),
+            desc: basicI18n("resourcePresetDefaultDesc"),
+            Icon: RotateCcw,
+          },
+        ];
+
+        const fieldLabel = (field: ResourceTuningKey): string => {
+          switch (field) {
+            case "threads":
+              return basicI18n("threads");
+            case "work_stealing":
+              return basicI18n("workStealing");
+            case "max_blocking_threads":
+              return basicI18n("maxBlockingThreads");
+            case "upstream_keepalive_pool_size":
+              return basicI18n("upstreamKeepalivePoolSize");
+            case "log_buffered_size":
+              return basicI18n("logBufferedSize");
+            case "log_compress_algorithm":
+              return basicI18n("logCompressAlgorithm");
+            case "log_compress_days_ago":
+              return basicI18n("logCompressDaysAgo");
+            case "grace_period":
+              return basicI18n("gracePeriod");
+            case "graceful_shutdown_timeout":
+              return basicI18n("gracefulShutdownTimeout");
+          }
+        };
+
+        const formatScalar = (value: ResourceTuningScalar | null): string => {
+          if (value === null) {
+            return basicI18n("resourcePresetUnsetValue");
+          }
+          if (typeof value === "boolean") {
+            return value ? t("optionYes") : t("optionNo");
+          }
+          return String(value);
+        };
+
+        const selectedPreset =
+          presetMeta.find((p) => p.id === selectedPresetId) || null;
+        const selectedDiffs = selectedPresetId
+          ? diffResourcePreset(basic, selectedPresetId, basicInfo.cpus)
+          : [];
+        const selectedNeedsRestart = selectedDiffs.some(
+          (d) => d.restartRequired,
+        );
+
+        const showPresetAppliedToast = (restartRequired: boolean) => {
+          if (restartRequired) {
+            toast.warning(t("saveRestartRequiredTitle"), {
+              description: basicI18n("resourcePresetRestartNotice"),
+              action: !basicInfo.restart_unsupported
+                ? {
+                    label: t("restart"),
+                    onClick: () => {
+                      const toastId = toast.loading(t("restartPending"));
+                      restartProcess()
+                        .then(() =>
+                          toast.success(t("restartSuccess"), { id: toastId }),
+                        )
+                        .catch((err) =>
+                          toast.error(t("restartFail"), {
+                            id: toastId,
+                            description: formatError(err),
+                          }),
+                        );
+                    },
+                  }
+                : undefined,
+            });
+          } else {
+            toast.success(basicI18n("resourcePresetApplySuccess"));
+          }
+        };
+
+        const handleConfirmPreset = async () => {
+          if (
+            !selectedPresetId ||
+            basicInfo.read_only ||
+            applyingPreset ||
+            selectedDiffs.length === 0
+          ) {
+            return;
+          }
+          const payload = buildBasicWithResourcePreset(
+            basic,
+            selectedPresetId,
+            basicInfo.cpus,
+          );
+          setApplyingPreset(true);
+          try {
+            await update("pingap", "basic", payload);
+            setPatchState({
+              version: useConfigState.getState().version,
+              patch: {},
+            });
+            setSelectedPresetId(null);
+            showPresetAppliedToast(selectedNeedsRestart);
+          } catch (err) {
+            if (isConfigConflictError(err)) {
+              setSelectedPresetId(null);
+              setPresetConflict({
+                detail: err.data,
+                payload,
+                restartRequired: selectedNeedsRestart,
+              });
+              return;
+            }
+            toast.error(basicI18n("resourcePresetApplyFail"), {
+              description: formatError(err),
+            });
+          } finally {
+            setApplyingPreset(false);
+          }
+        };
+
+        return (
+          <>
+            <Card className="mb-4 border-border">
+              <CardHeader className="border-b px-4 py-3 sm:px-5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <CardTitle className="region-label flex items-center gap-2">
+                    <SlidersHorizontal className="size-3.5 text-primary" />
+                    <span>{basicI18n("resourcePresetsTitle")}</span>
+                  </CardTitle>
+                  <span className="figure text-xs text-muted-foreground">
+                    {basicInfo.cpus > 0 && basicInfo.total_memory
+                      ? basicI18n("resourcePresetsHostInfo", {
+                          cpus: basicInfo.cpus,
+                          memory: basicInfo.total_memory,
+                        })
+                      : basicI18n("resourcePresetsHostUnknown")}
+                  </span>
+                </div>
+              </CardHeader>
+              <CardContent className="space-y-3 p-4 sm:p-5">
+                <p className="text-xs leading-relaxed text-muted-foreground">
+                  {basicI18n("resourcePresetsDesc")}
+                </p>
+                <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+                  {presetMeta.map(({ id, title, desc, Icon, recommended }) => {
+                    const diffs = diffResourcePreset(
+                      basic,
+                      id,
+                      basicInfo.cpus,
+                    );
+                    const isActive = diffs.length === 0;
+                    return (
+                      <div
+                        key={id}
+                        className={cn(
+                          "flex flex-col justify-between gap-3 rounded-lg border p-3.5",
+                          recommended
+                            ? "border-primary/45 bg-primary/[0.04]"
+                            : "border-border bg-surface-subtle/35",
+                        )}
+                      >
+                        <div className="space-y-1.5">
+                          <div className="flex flex-wrap items-center justify-between gap-1.5">
+                            <div className="flex items-center gap-1.5 text-sm font-medium text-foreground">
+                              <Icon className="size-4 shrink-0 text-primary" />
+                              <span>{title}</span>
+                            </div>
+                            {recommended && (
+                              <Badge
+                                variant="outline"
+                                className="border-primary/35 bg-primary/10 text-[10.5px] font-medium text-primary"
+                              >
+                                {basicI18n("resourcePresetRecommendedBadge")}
+                              </Badge>
+                            )}
+                            {isActive && (
+                              <Badge
+                                variant="outline"
+                                className="border-ok/30 bg-ok/10 text-[10.5px] font-medium text-ok"
+                              >
+                                {basicI18n("resourcePresetActiveBadge")}
+                              </Badge>
+                            )}
+                          </div>
+                          <p className="text-xs leading-relaxed text-muted-foreground">
+                            {desc}
+                          </p>
+                        </div>
+                        <div className="flex justify-end">
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant={recommended ? "default" : "outline"}
+                            disabled={basicInfo.read_only || applyingPreset}
+                            className="cursor-pointer text-xs"
+                            onClick={() => setSelectedPresetId(id)}
+                          >
+                            {basicI18n("resourcePresetApplyButton")}
+                          </Button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </CardContent>
+            </Card>
+
+            <Dialog
+              open={Boolean(selectedPreset)}
+              onOpenChange={(open) => {
+                if (!open && !applyingPreset) {
+                  setSelectedPresetId(null);
+                }
+              }}
+            >
+              <DialogContent className="flex max-h-[85dvh] flex-col gap-0 overflow-hidden p-0 sm:max-w-2xl">
+                <DialogHeader className="shrink-0 border-b border-border bg-surface-subtle px-5 py-4 pr-12 text-left sm:px-6">
+                  <DialogTitle>
+                    {basicI18n("resourcePresetDialogTitle", {
+                      preset: selectedPreset?.title || "",
+                    })}
+                  </DialogTitle>
+                  <DialogDescription>
+                    {basicI18n("resourcePresetDialogDesc")}
+                  </DialogDescription>
+                </DialogHeader>
+
+                <div className="min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain px-5 py-4 sm:px-6">
+                  {selectedDiffs.length === 0 ? (
+                    <div className="flex items-center gap-2 rounded-md border border-border bg-surface-subtle/50 p-3 text-xs text-muted-foreground">
+                      <CheckCircle2 className="size-4 shrink-0 text-ok" />
+                      <span>{basicI18n("resourcePresetNoChanges")}</span>
+                    </div>
+                  ) : (
+                    <>
+                      <div
+                        className={cn(
+                          "flex items-start gap-2 rounded-md border p-3 text-xs",
+                          selectedNeedsRestart
+                            ? "border-warn/40 bg-warn/10 text-foreground"
+                            : "border-ok/30 bg-ok/10 text-foreground",
+                        )}
+                      >
+                        {selectedNeedsRestart ? (
+                          <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warn" />
+                        ) : (
+                          <CheckCircle2 className="mt-0.5 size-4 shrink-0 text-ok" />
+                        )}
+                        <span>
+                          {selectedNeedsRestart
+                            ? basicI18n("resourcePresetRestartNotice")
+                            : basicI18n("resourcePresetHotReloadNotice")}
+                        </span>
+                      </div>
+
+                      <div className="overflow-hidden rounded-md border border-border">
+                        <div className="grid grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)_minmax(0,1fr)_auto] gap-2 border-b border-border bg-surface-subtle px-3 py-2 text-[11px] font-medium text-muted-foreground">
+                          <span>{basicI18n("resourcePresetColField")}</span>
+                          <span>{basicI18n("resourcePresetColCurrent")}</span>
+                          <span>{basicI18n("resourcePresetColTarget")}</span>
+                          <span>{basicI18n("resourcePresetColMode")}</span>
+                        </div>
+                        <ul className="divide-y divide-border-subtle">
+                          {selectedDiffs.map((item) => (
+                            <li
+                              key={item.field}
+                              className="grid grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)_minmax(0,1fr)_auto] items-center gap-2 px-3 py-2 text-xs"
+                            >
+                              <div className="min-w-0">
+                                <div className="truncate font-medium text-foreground">
+                                  {fieldLabel(item.field)}
+                                </div>
+                                <div className="machine truncate text-[11px] text-muted-foreground">
+                                  {item.field}
+                                </div>
+                              </div>
+                              <span className="machine min-w-0 truncate text-muted-foreground">
+                                {formatScalar(item.currentValue)}
+                              </span>
+                              <span className="machine min-w-0 truncate font-medium text-foreground">
+                                {formatScalar(item.targetValue)}
+                              </span>
+                              <Badge
+                                variant="outline"
+                                className={cn(
+                                  "text-[10.5px] font-normal",
+                                  item.restartRequired
+                                    ? "border-warn/40 bg-warn/10 text-warn"
+                                    : "border-ok/30 bg-ok/10 text-ok",
+                                )}
+                              >
+                                {item.restartRequired
+                                  ? basicI18n("resourcePresetModeRestart")
+                                  : basicI18n("resourcePresetModeHotReload")}
+                              </Badge>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    </>
+                  )}
+                </div>
+
+                <DialogFooter className="shrink-0 border-t border-border bg-surface-subtle px-5 py-3.5 sm:px-6">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    disabled={applyingPreset}
+                    onClick={() => setSelectedPresetId(null)}
+                  >
+                    {t("cancel")}
+                  </Button>
+                  <Button
+                    type="button"
+                    disabled={
+                      basicInfo.read_only ||
+                      applyingPreset ||
+                      selectedDiffs.length === 0
+                    }
+                    className="cursor-pointer gap-1.5"
+                    onClick={() => void handleConfirmPreset()}
+                  >
+                    {applyingPreset && (
+                      <LoaderCircle className="size-3.5 animate-spin" />
+                    )}
+                    <span>
+                      {applyingPreset
+                        ? basicI18n("resourcePresetApplying")
+                        : basicI18n("resourcePresetConfirmButton")}
+                    </span>
+                  </Button>
+                </DialogFooter>
+              </DialogContent>
+            </Dialog>
+
+            <ConfigConflictDialog
+              open={Boolean(presetConflict)}
+              onOpenChange={(open) => {
+                if (!open && !presetConflictBusy) {
+                  setPresetConflict(null);
+                }
+              }}
+              conflict={presetConflict?.detail || null}
+              action="save"
+              pendingPayload={presetConflict?.payload}
+              busy={presetConflictBusy}
+              onReload={async () => {
+                setPresetConflictBusy(true);
+                try {
+                  await reloadLatest();
+                  setPatchState({
+                    version: useConfigState.getState().version,
+                    patch: {},
+                  });
+                  setPresetConflict(null);
+                  toast.success(t("conflictDialog.reloadedToast"));
+                } catch (err) {
+                  toast.error(t("fetchFail"), {
+                    description: formatError(err),
+                  });
+                } finally {
+                  setPresetConflictBusy(false);
+                }
+              }}
+              onForce={async () => {
+                if (!presetConflict) {
+                  return;
+                }
+                setPresetConflictBusy(true);
+                try {
+                  await runForceWrite(() =>
+                    update("pingap", "basic", presetConflict.payload),
+                  );
+                  setPatchState({
+                    version: useConfigState.getState().version,
+                    patch: {},
+                  });
+                  const restartNeeded = presetConflict.restartRequired;
+                  setPresetConflict(null);
+                  showPresetAppliedToast(restartNeeded);
+                } catch (err) {
+                  toast.error(basicI18n("resourcePresetApplyFail"), {
+                    description: formatError(err),
+                  });
+                } finally {
+                  setPresetConflictBusy(false);
+                }
+              }}
+            />
+          </>
+        );
+      })()}
       <ExForm
         key={version}
         category="basic"

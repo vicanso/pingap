@@ -939,6 +939,43 @@ export default {
       "Optional passphrase to encrypt scheduled backups",
     autoBackupPassphraseTips:
       "When set, scheduled backups are encrypted with AES-256-GCM before writing to disk. Leave empty for unencrypted JSON backups.",
+    resourcePresetsTitle: "Hardware Resource Presets",
+    resourcePresetsDesc:
+      "Opt-in tuning profiles for thread pools, keepalive buffers, log compression, and graceful shutdown. Changes are previewed before saving.",
+    resourcePresetsHostInfo: "Detected host: {{cpus}} vCPU · {{memory}} RAM",
+    resourcePresetsHostUnknown: "Host capacity telemetry loading…",
+    resourcePresetRecommendedBadge: "Recommended for this host",
+    resourcePresetActiveBadge: "Active",
+    resourcePresetLowMemoryTitle: "Low-Memory / 1C1G VPS",
+    resourcePresetLowMemoryDesc:
+      "1 worker, 16 blocking threads, 32 keepalive slots, 32KB log buffer, fast shutdown.",
+    resourcePresetBalancedTitle: "Balanced Production (2C4G+)",
+    resourcePresetBalancedDesc:
+      "{{threads}} workers, work stealing enabled, 64 blocking threads, 128 keepalive slots, 64KB buffer.",
+    resourcePresetDefaultTitle: "Pingap Defaults (Unset)",
+    resourcePresetDefaultDesc:
+      "Clear these 9 tuning keys so Pingap falls back to built-in runtime defaults.",
+    resourcePresetApplyButton: "Review & Apply",
+    resourcePresetDialogTitle: "Apply Resource Preset: {{preset}}",
+    resourcePresetDialogDesc:
+      "Review the exact Basic configuration changes before saving.",
+    resourcePresetNoChanges:
+      "Current Basic settings already match this preset.",
+    resourcePresetRestartNotice:
+      "One or more changed fields require a Pingap process restart to take full effect (only log compression settings hot-reload).",
+    resourcePresetHotReloadNotice:
+      "All changed fields in this preset hot-reload without restarting.",
+    resourcePresetColField: "Field",
+    resourcePresetColCurrent: "Current",
+    resourcePresetColTarget: "Target",
+    resourcePresetColMode: "Reload",
+    resourcePresetUnsetValue: "Default (Unset)",
+    resourcePresetModeRestart: "Restart required",
+    resourcePresetModeHotReload: "Hot reload",
+    resourcePresetConfirmButton: "Apply Preset",
+    resourcePresetApplying: "Applying…",
+    resourcePresetApplySuccess: "Resource preset applied",
+    resourcePresetApplyFail: "Failed to apply resource preset",
   },
   server: {
     title: "Server",
