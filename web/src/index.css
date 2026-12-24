@@ -247,6 +247,48 @@
     user-select: none;
   }
 
+  /*
+   * Tailwind CSS v4 dropped v3's global `cursor: pointer` on `<button>` for
+   * the browser default (`cursor: default`). Restore `pointer` on enabled
+   * interactive controls in `@layer base` so utility overrides (`cursor-help`,
+   * `cursor-not-allowed`, `cursor-w-resize`) still win cleanly.
+   */
+  button:not(:disabled):not([aria-disabled="true"]),
+  summary,
+  [role="button"]:not(:disabled):not([aria-disabled="true"]),
+  [role="tab"]:not(:disabled):not([aria-disabled="true"]),
+  [role="switch"]:not(:disabled):not([aria-disabled="true"]),
+  [role="checkbox"]:not(:disabled):not([aria-disabled="true"]),
+  [role="radio"]:not(:disabled):not([aria-disabled="true"]),
+  [role="menuitem"]:not([data-disabled=""]):not([data-disabled="true"]):not(
+      [aria-disabled="true"]
+    ),
+  [role="menuitemcheckbox"]:not([data-disabled=""]):not(
+      [data-disabled="true"]
+    ):not([aria-disabled="true"]),
+  [role="menuitemradio"]:not([data-disabled=""]):not(
+      [data-disabled="true"]
+    ):not([aria-disabled="true"]),
+  [role="option"]:not([data-disabled=""]):not([data-disabled="true"]):not(
+      [aria-disabled="true"]
+    ),
+  input[type="button"]:not(:disabled),
+  input[type="submit"]:not(:disabled),
+  input[type="reset"]:not(:disabled),
+  input[type="checkbox"]:not(:disabled),
+  input[type="radio"]:not(:disabled),
+  input[type="file"]:not(:disabled)::file-selector-button,
+  select:not(:disabled),
+  label:has(
+    input[type="checkbox"]:not(:disabled),
+    input[type="radio"]:not(:disabled),
+    [role="checkbox"]:not(:disabled):not([aria-disabled="true"]),
+    [role="radio"]:not(:disabled):not([aria-disabled="true"]),
+    [role="switch"]:not(:disabled):not([aria-disabled="true"])
+  ) {
+    cursor: pointer;
+  }
+
   ::selection {
     background-color: hsl(var(--chart-1) / 0.2);
   }

@@ -565,6 +565,43 @@ else = 1
                 }
             }
 
+            if rel == "index.css"
+                && (!content.contains("button:not(:disabled)")
+                    || !content.contains("cursor: pointer;"))
+            {
+                violations.push(
+                    "web/src/index.css: base layer must set `cursor: pointer;` for enabled buttons"
+                        .to_string(),
+                );
+            }
+
+            if matches!(
+                rel.as_str(),
+                "components/ui/button.tsx"
+                    | "components/ui/tabs.tsx"
+                    | "components/ui/select.tsx"
+                    | "components/ui/switch.tsx"
+                    | "components/ui/checkbox.tsx"
+                    | "components/ui/radio-group.tsx"
+                    | "components/ui/sidebar.tsx"
+            ) && !content.contains("cursor-pointer")
+            {
+                violations.push(format!(
+                    "web/src/{rel}: interactive UI primitive must set `cursor-pointer`"
+                ));
+            }
+
+            if matches!(
+                rel.as_str(),
+                "components/ui/dropdown-menu.tsx" | "components/ui/command.tsx"
+            ) && (!content.contains("cursor-pointer")
+                || content.contains("cursor-default"))
+            {
+                violations.push(format!(
+                    "web/src/{rel}: menu/command items must use `cursor-pointer`, not `cursor-default`"
+                ));
+            }
+
             if rel == "pages/Root.tsx"
                 && content.contains("@/dev/")
                 && !content.contains("import.meta.env.DEV")

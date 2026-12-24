@@ -144,6 +144,10 @@ This document captures the visual language, layout resilience rules, mobile-nati
   `user-select: none` applies only to interactive controls (`button, summary, [role="button"], [role="tab"], [data-slot="tabs-trigger"]`); tables, logs, `.machine` values, and `<pre>` remain selectable. `touch-action: manipulation` removes 300ms double-tap delay on controls, and `-webkit-tap-highlight-color: transparent` removes default gray flash (`web/src/index.css`). Enforced by `test_web_admin_design_guardrails`.
   <!-- 2026-11-28: mobile-native pass in web/index.html + web/src/index.css -->
 
+- **Enabled interactive controls always show `cursor: pointer`.**
+  Because Tailwind CSS v4 restores the browser default (`cursor: default`) on `<button>`, `web/src/index.css` sets `cursor: pointer` inside `@layer base` for enabled `button`, `summary`, ARIA `button`/`tab`/`switch`/`checkbox`/`radio`/`menuitem*`/`option` roles, native button/checkbox/radio/file/select controls, and associated `<label>` wrappers, while base primitives (`Button`, `TabsTrigger`, `SelectTrigger`, `Switch`, `DropdownMenu*Item`/`SubTrigger`, `CommandItem`, `Sidebar*Button`/`Action`) explicitly carry `cursor-pointer` so `@layer utilities` overrides (`cursor-help`, `cursor-w-resize`/`cursor-e-resize`, `disabled:cursor-not-allowed`) remain authoritative and `[role="combobox"]` text inputs (`CommandInput`) keep an I-beam cursor. Enforced by `test_web_admin_design_guardrails`.
+  <!-- 2026-12-25: cursor: pointer unification across index.css and components/ui/* -->
+
 - **Machine/technical inputs disable iOS autocapitalize, autocorrect, and spellcheck.**
   Hosts, paths, queries, cookies, config textareas, filter/command inputs, and account login set `autoCapitalize="none" autoCorrect="off" spellCheck={false}` plus appropriate `enterKeyHint` (`search` / `next` / `go`).
   <!-- 2026-11-28: mobile-native pass in Login.tsx, command.tsx, sidebar-nav.tsx, config-entity-list.tsx, Config.tsx, Diagnostics.tsx -->

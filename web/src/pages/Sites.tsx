@@ -504,7 +504,9 @@ function EditSiteDialogContent({
 
         <div className="space-y-3">
           <div className="space-y-1.5">
-            <Label htmlFor="site-edit-tls">{sitesI18n("editTlsModeLabel")}</Label>
+            <Label htmlFor="site-edit-tls">
+              {sitesI18n("editTlsModeLabel")}
+            </Label>
             <Select
               value={tlsMode}
               onValueChange={(v) => setTlsMode(v as SiteTlsMode)}
@@ -623,7 +625,7 @@ function EditSiteDialogContent({
             <div className="min-w-0">
               <Label
                 htmlFor="site-edit-compression"
-                className="text-sm font-medium"
+                className="cursor-pointer text-sm font-medium"
               >
                 {sitesI18n("editCompressionLabel")}
               </Label>
@@ -643,7 +645,7 @@ function EditSiteDialogContent({
             <div className="min-w-0">
               <Label
                 htmlFor="site-edit-security-headers"
-                className="text-sm font-medium"
+                className="cursor-pointer text-sm font-medium"
               >
                 {sitesI18n("editSecurityHeadersLabel")}
               </Label>
@@ -663,7 +665,7 @@ function EditSiteDialogContent({
             <div className="min-w-0">
               <Label
                 htmlFor="site-edit-auto-ban"
-                className="text-sm font-medium"
+                className="cursor-pointer text-sm font-medium"
               >
                 {sitesI18n("editAutoBanLabel")}
               </Label>
@@ -721,12 +723,9 @@ function DeletePlanSection({
             variant="outline"
             className={cn(
               "machine max-w-full break-all font-normal",
-              tone === "delete" &&
-                "border-down/35 bg-down/10 text-down",
-              tone === "update" &&
-                "border-warn/35 bg-warn/10 text-warn",
-              tone === "preserved" &&
-                "border-ok/35 bg-ok/10 text-ok",
+              tone === "delete" && "border-down/35 bg-down/10 text-down",
+              tone === "update" && "border-warn/35 bg-warn/10 text-warn",
+              tone === "preserved" && "border-ok/35 bg-ok/10 text-ok",
             )}
           >
             {item}
@@ -1249,8 +1248,7 @@ function SiteCard({
                       "border-down/30 bg-down/12 text-down",
                     certExpiryTone === "warn" &&
                       "border-warn/30 bg-warn/12 text-warn",
-                    certExpiryTone === "ok" &&
-                      "border-ok/30 bg-ok/12 text-ok",
+                    certExpiryTone === "ok" && "border-ok/30 bg-ok/12 text-ok",
                   )}
                 >
                   {certExpiryText}
@@ -1433,9 +1431,8 @@ export default function Sites() {
     setDockerLoading(true);
     setDockerError("");
     try {
-      const { data } = await request.get<DockerContainersResponse>(
-        "/docker/containers",
-      );
+      const { data } =
+        await request.get<DockerContainersResponse>("/docker/containers");
       setDockerResponse(data);
     } catch (err) {
       setDockerError(formatError(err));
@@ -1635,11 +1632,7 @@ export default function Sites() {
                 [
                   ["all", sitesI18n("filterAll"), sites.length],
                   ["tls", sitesI18n("filterTls"), tlsCount],
-                  [
-                    "attention",
-                    sitesI18n("filterAttention"),
-                    attentionCount,
-                  ],
+                  ["attention", sitesI18n("filterAttention"), attentionCount],
                   ["catchAll", sitesI18n("filterCatchAll"), catchAllCount],
                 ] as const
               )
@@ -1821,10 +1814,7 @@ export default function Sites() {
                 onClick={() => void fetchDockerContainers()}
               >
                 <RefreshCw
-                  className={cn(
-                    "size-3.5",
-                    dockerLoading && "animate-spin",
-                  )}
+                  className={cn("size-3.5", dockerLoading && "animate-spin")}
                 />
                 {sitesI18n("dockerRefresh")}
               </Button>
@@ -1837,8 +1827,7 @@ export default function Sites() {
                 <LoaderCircle className="size-4 animate-spin" />
                 <span>{sitesI18n("dockerLoading")}</span>
               </div>
-            ) : dockerError ||
-              (dockerResponse && !dockerResponse.available) ? (
+            ) : dockerError || (dockerResponse && !dockerResponse.available) ? (
               <div className="space-y-2 rounded-lg border border-warn/40 bg-warn/10 p-4 text-xs">
                 <div className="flex items-center gap-2 font-semibold text-foreground">
                   <AlertTriangle className="size-4 shrink-0 text-warn" />
@@ -1863,8 +1852,7 @@ export default function Sites() {
                   const plan = deriveContainerExposePlan(container);
                   const portsList = formatDockerPorts(container.ports);
                   const exposed = isContainerExposed(container);
-                  const exposeDisabled =
-                    basicInfo.read_only || !plan.canExpose;
+                  const exposeDisabled = basicInfo.read_only || !plan.canExpose;
                   const disabledTitle = basicInfo.read_only
                     ? sitesI18n("dockerExposeDisabledReadOnly")
                     : !plan.canExpose

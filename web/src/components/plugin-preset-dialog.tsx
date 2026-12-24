@@ -35,7 +35,12 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 
 type BuiltinRecipe =
-  "access_list" | "hardening" | "api_guard" | "static_perf" | "auth_app" | "lan_allowlist";
+  | "access_list"
+  | "hardening"
+  | "api_guard"
+  | "static_perf"
+  | "auth_app"
+  | "lan_allowlist";
 
 interface SavedPresetTemplate {
   name: string;
@@ -810,7 +815,10 @@ export function PluginPresetDialog({
                       </div>
                     )}
                     <div className="flex items-center justify-between gap-3">
-                      <Label htmlFor="preset-sec-hdr" className="font-normal">
+                      <Label
+                        htmlFor="preset-sec-hdr"
+                        className="cursor-pointer font-normal"
+                      >
                         {presetI18n("enableSecurityHeadersLabel")}
                       </Label>
                       <Switch
@@ -821,7 +829,10 @@ export function PluginPresetDialog({
                     </div>
                     {recipe === "access_list" && (
                       <div className="flex items-center justify-between gap-3">
-                        <Label htmlFor="preset-uri-blk" className="font-normal">
+                        <Label
+                          htmlFor="preset-uri-blk"
+                          className="cursor-pointer font-normal"
+                        >
                           {presetI18n("enableUriBlockLabel")}
                         </Label>
                         <Switch
@@ -848,9 +859,7 @@ export function PluginPresetDialog({
                           <SelectValue />
                         </SelectTrigger>
                         <SelectContent>
-                          <SelectItem value="basic_auth">
-                            basic_auth
-                          </SelectItem>
+                          <SelectItem value="basic_auth">basic_auth</SelectItem>
                           <SelectItem value="forward_auth">
                             forward_auth
                           </SelectItem>
@@ -897,7 +906,7 @@ export function PluginPresetDialog({
                     <div className="flex items-center justify-between gap-3">
                       <Label
                         htmlFor="preset-auth-sec-hdr"
-                        className="font-normal"
+                        className="cursor-pointer font-normal"
                       >
                         {presetI18n("enableSecurityHeadersLabel")}
                       </Label>
@@ -912,7 +921,10 @@ export function PluginPresetDialog({
 
                 {recipe === "hardening" && (
                   <div className="flex items-center justify-between gap-3">
-                    <Label htmlFor="preset-autoban" className="font-normal">
+                    <Label
+                      htmlFor="preset-autoban"
+                      className="cursor-pointer font-normal"
+                    >
                       {presetI18n("enableAutoBanLabel")}
                     </Label>
                     <Switch
@@ -959,7 +971,10 @@ export function PluginPresetDialog({
                 {((recipe === "access_list" && enableUriBlock) ||
                   recipe === "hardening") && (
                   <div className="flex items-center justify-between gap-3">
-                    <Label htmlFor="preset-dry-run" className="font-normal">
+                    <Label
+                      htmlFor="preset-dry-run"
+                      className="cursor-pointer font-normal"
+                    >
                       {presetI18n("uriBlockDryRunLabel")}
                     </Label>
                     <Switch
@@ -971,7 +986,10 @@ export function PluginPresetDialog({
                 )}
 
                 <div className="flex items-center justify-between gap-3">
-                  <Label htmlFor="preset-overwrite" className="font-normal">
+                  <Label
+                    htmlFor="preset-overwrite"
+                    className="cursor-pointer font-normal"
+                  >
                     {presetI18n("overwritePluginsLabel")}
                   </Label>
                   <Switch
@@ -985,7 +1003,10 @@ export function PluginPresetDialog({
 
                 <div className="space-y-2.5">
                   <div className="flex items-center justify-between gap-3">
-                    <Label htmlFor="preset-save-tpl" className="font-medium">
+                    <Label
+                      htmlFor="preset-save-tpl"
+                      className="cursor-pointer font-medium"
+                    >
                       {presetI18n("saveAsTemplateLabel")}
                     </Label>
                     <Switch
@@ -1312,10 +1333,7 @@ export function PluginPresetDialog({
                             )
                           }
                         />
-                        <span
-                          className="machine min-w-0 truncate"
-                          title={name}
-                        >
+                        <span className="machine min-w-0 truncate" title={name}>
                           {name}
                         </span>
                       </label>
