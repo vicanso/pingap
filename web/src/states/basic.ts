@@ -40,6 +40,7 @@ interface Basic {
   restart_unsupported: string;
   mcp_enabled?: boolean;
   totp_enabled?: boolean;
+  admin_auth_enabled?: boolean;
   admin_insecure_http?: boolean;
   upstream_healthy_status: Record<string, UpstreamHealthyStatus>;
   // The run before this one, where it did not end cleanly: it crashed,

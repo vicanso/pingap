@@ -595,6 +595,37 @@ export default {
     portalStaticMode: "静态 / 本地服务",
     portalBackends: "后端节点",
     portalAvailability: "1h 可用率",
+    onboardingTitle: "上线准备与安全检查清单",
+    onboardingDesc:
+      "在正式承载流量前，建议逐项完成管理鉴权、首条路由、HTTPS 证书、告警通知与配置备份。",
+    onboardingProgress: "已完成 {{done}} / {{total}}",
+    onboardingAllDone: "全部检查项已完成",
+    onboardingDismiss: "收起清单",
+    onboardingReopen: "上线检查清单 ({{done}}/{{total}})",
+    onboardingTotpBadge: "已开启 2FA 双因素",
+    onboardingStepDone: "已完成",
+    onboardingStepPending: "待配置",
+    onboardingAdminAuthTitle: "开启管理后台鉴权",
+    onboardingAdminAuthDesc:
+      "配置管理员账号密码或 API Token（可选开启 TOTP 双因素认证），避免管理后台暴露在无鉴权状态。",
+    onboardingAdminAuthCta: "配置鉴权",
+    onboardingFirstSiteTitle: "配置首个代理或静态站点",
+    onboardingFirstSiteDesc:
+      "至少将一个 Location 路由挂载到监听 Server 上，开始转发业务流量。",
+    onboardingFirstSiteCta: "快速建站",
+    onboardingFirstSiteViewCta: "查看站点",
+    onboardingHttpsTitle: "配置 HTTPS / TLS 证书",
+    onboardingHttpsDesc:
+      "添加 ACME 自动证书、本地开发 CA 或自定义证书（或在监听器开启全局证书 / 内联 TLS）。",
+    onboardingHttpsCta: "配置证书",
+    onboardingNotificationsTitle: "配置异常告警 Webhook",
+    onboardingNotificationsDesc:
+      "在基础配置中填写 Webhook 通知地址，及时接收证书过期、重载失败与后端异常告警。",
+    onboardingNotificationsCta: "配置通知",
+    onboardingFirstBackupTitle: "导出首次全量配置备份",
+    onboardingFirstBackupDesc:
+      "在生产变更前导出包含配置与证书状态的可移植全量备份包。",
+    onboardingFirstBackupCta: "前往备份",
   },
   basic: {
     title: "基础配置",

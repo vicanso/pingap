@@ -2,13 +2,17 @@ import useConfigState, { compareLocationsByPriority } from "@/states/config";
 import {
   CheckCircle2,
   ChevronRight,
+  Circle,
   ExternalLink,
   FileUp,
   FolderOpen,
   Globe,
   LayoutGrid,
+  ListChecks,
   Plus,
+  ShieldCheck,
   Sparkles,
+  X,
 } from "lucide-react";
 import { Link } from "react-router-dom";
 import { cn } from "@/lib/utils";
@@ -20,6 +24,7 @@ import {
   LOCATIONS,
   PLUGINS,
   SERVERS,
+  SITES,
   STORAGES,
   STREAMS,
   UPSTREAMS,
@@ -41,8 +46,16 @@ import {
   type PathStage,
 } from "@/components/traffic-path";
 import { TrafficPanel } from "@/components/traffic-panel";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { QuickSiteWizard } from "@/components/quick-site-wizard";
+import {
+  evaluateOnboardingChecklist,
+  readOnboardingDismissed,
+  readStoredLastBackupAt,
+  writeOnboardingDismissed,
+  type OnboardingStepId,
+} from "@/helpers/onboarding";
 
 interface Summary {
   name: string;
@@ -139,6 +152,22 @@ export default function Home() {
     useShallow((state) => [state.data, state.fetch]),
   );
   const [portalSites, setPortalSites] = React.useState<PortalSite[]>([]);
+  const [onboardingDismissed, setOnboardingDismissed] = React.useState(() =>
+    readOnboardingDismissed(),
+  );
+  const [lastBackupAt, setLastBackupAt] = React.useState<number | null>(() =>
+    readStoredLastBackupAt(),
+  );
+
+  React.useEffect(() => {
+    const syncBackup = () => setLastBackupAt(readStoredLastBackupAt());
+    window.addEventListener("focus", syncBackup);
+    window.addEventListener("storage", syncBackup);
+    return () => {
+      window.removeEventListener("focus", syncBackup);
+      window.removeEventListener("storage", syncBackup);
+    };
+  }, []);
 
   React.useEffect(() => {
     let active = true;
@@ -706,13 +735,77 @@ export default function Home() {
     .filter(Boolean)
     .join("  ·  ");
 
+  const onboarding = evaluateOnboardingChecklist({
+    config,
+    basicInfo,
+    lastBackupAt,
+  });
+
+  const stepMeta: Record<
+    OnboardingStepId,
+    { title: string; desc: string; cta: string }
+  > = {
+    admin_auth: {
+      title: homeI18n("onboardingAdminAuthTitle"),
+      desc: homeI18n("onboardingAdminAuthDesc"),
+      cta: homeI18n("onboardingAdminAuthCta"),
+    },
+    first_site: {
+      title: homeI18n("onboardingFirstSiteTitle"),
+      desc: homeI18n("onboardingFirstSiteDesc"),
+      cta: basicInfo.read_only
+        ? homeI18n("onboardingFirstSiteViewCta")
+        : homeI18n("onboardingFirstSiteCta"),
+    },
+    https: {
+      title: homeI18n("onboardingHttpsTitle"),
+      desc: homeI18n("onboardingHttpsDesc"),
+      cta: homeI18n("onboardingHttpsCta"),
+    },
+    notifications: {
+      title: homeI18n("onboardingNotificationsTitle"),
+      desc: homeI18n("onboardingNotificationsDesc"),
+      cta: homeI18n("onboardingNotificationsCta"),
+    },
+    first_backup: {
+      title: homeI18n("onboardingFirstBackupTitle"),
+      desc: homeI18n("onboardingFirstBackupDesc"),
+      cta: homeI18n("onboardingFirstBackupCta"),
+    },
+  };
+
+  const progressPercent =
+    onboarding.totalCount > 0
+      ? Math.round((onboarding.completedCount / onboarding.totalCount) * 100)
+      : 0;
+
   return (
     <PageShell
       title={homeI18n("dashboard")}
       description={config.basic?.name || undefined}
       actions={
-        (buildTags.length > 0 || !basicInfo.read_only) && (
+        (buildTags.length > 0 || !basicInfo.read_only || onboardingDismissed) && (
           <div className="flex flex-wrap items-center gap-2">
+            {onboardingDismissed && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="cursor-pointer gap-1.5"
+                onClick={() => {
+                  setOnboardingDismissed(false);
+                  writeOnboardingDismissed(false);
+                }}
+              >
+                <ListChecks className="size-3.5 text-primary" />
+                <span className="figure">
+                  {homeI18n("onboardingReopen", {
+                    done: onboarding.completedCount,
+                    total: onboarding.totalCount,
+                  })}
+                </span>
+              </Button>
+            )}
             {buildTags.length > 0 && (
               <div className="hidden flex-wrap items-center gap-1.5 sm:flex">
                 {buildTags.map((tag) => (
@@ -831,6 +924,170 @@ export default function Home() {
         onOpenChange={setWizardOpen}
         defaultScenario={wizardScenario}
       />
+
+      {!onboardingDismissed && (
+        <section className="mb-4 overflow-hidden rounded-lg border border-border bg-card">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border bg-surface-subtle px-4 py-3 sm:px-5">
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <ListChecks className="size-4 shrink-0 text-primary" />
+                <h2 className="region-label">{homeI18n("onboardingTitle")}</h2>
+                <Badge
+                  variant="outline"
+                  className={cn(
+                    "figure text-[11px] font-medium",
+                    onboarding.allDone
+                      ? "border-ok/30 bg-ok/12 text-ok"
+                      : "border-border bg-card text-foreground",
+                  )}
+                >
+                  {onboarding.allDone
+                    ? homeI18n("onboardingAllDone")
+                    : homeI18n("onboardingProgress", {
+                        done: onboarding.completedCount,
+                        total: onboarding.totalCount,
+                      })}
+                </Badge>
+              </div>
+              <p className="mt-0.5 text-xs text-muted-foreground">
+                {homeI18n("onboardingDesc")}
+              </p>
+            </div>
+
+            <div className="flex items-center gap-3">
+              <div
+                className="hidden h-1.5 w-24 overflow-hidden rounded-full bg-muted sm:block"
+                aria-hidden="true"
+              >
+                <div
+                  className={cn(
+                    "h-full transition-[width] duration-300",
+                    onboarding.allDone ? "bg-ok" : "bg-primary",
+                  )}
+                  style={{ width: `${progressPercent}%` }}
+                />
+              </div>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="h-7 cursor-pointer gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
+                aria-label={homeI18n("onboardingDismiss")}
+                onClick={() => {
+                  setOnboardingDismissed(true);
+                  writeOnboardingDismissed(true);
+                }}
+              >
+                <X className="size-3.5" />
+                <span className="hidden sm:inline">
+                  {homeI18n("onboardingDismiss")}
+                </span>
+              </Button>
+            </div>
+          </div>
+
+          <ul className="divide-y divide-border-subtle">
+            {onboarding.steps.map((step) => {
+              const meta = stepMeta[step.id];
+              const backupTarget =
+                step.id === "first_backup" && basicInfo.read_only
+                  ? `${CONFIG}?tab=snapshots`
+                  : step.ctaTo;
+              return (
+                <li
+                  key={step.id}
+                  className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-5"
+                >
+                  <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                    {step.done ? (
+                      <CheckCircle2 className="mt-0.5 size-4 shrink-0 text-ok" />
+                    ) : (
+                      <Circle className="mt-0.5 size-4 shrink-0 text-muted-foreground/60" />
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span
+                          className={cn(
+                            "text-sm font-medium",
+                            step.done
+                              ? "text-foreground"
+                              : "text-card-foreground",
+                          )}
+                        >
+                          {meta.title}
+                        </span>
+                        <Badge
+                          variant="outline"
+                          className={cn(
+                            "text-[11px] font-normal",
+                            step.done
+                              ? "border-ok/30 bg-ok/10 text-ok"
+                              : "border-border bg-muted/60 text-muted-foreground",
+                          )}
+                        >
+                          {step.done
+                            ? homeI18n("onboardingStepDone")
+                            : homeI18n("onboardingStepPending")}
+                        </Badge>
+                        {step.id === "admin_auth" && step.totpActive && (
+                          <Badge
+                            variant="outline"
+                            className="gap-1 border-ok/30 bg-ok/10 text-[11px] font-medium text-ok"
+                          >
+                            <ShieldCheck className="size-3" />
+                            {homeI18n("onboardingTotpBadge")}
+                          </Badge>
+                        )}
+                      </div>
+                      <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
+                        {meta.desc}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="shrink-0">
+                    {step.ctaAction === "open_quick_site" &&
+                    !basicInfo.read_only ? (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant={step.done ? "ghost" : "outline"}
+                        className="cursor-pointer gap-1"
+                        onClick={() => {
+                          setWizardScenario("proxy");
+                          setWizardOpen(true);
+                        }}
+                      >
+                        <span>{meta.cta}</span>
+                        <ChevronRight className="size-3.5" />
+                      </Button>
+                    ) : (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant={step.done ? "ghost" : "outline"}
+                        className="cursor-pointer gap-1"
+                        asChild
+                      >
+                        <Link
+                          to={
+                            step.ctaAction === "open_quick_site"
+                              ? SITES
+                              : backupTarget || HOME
+                          }
+                        >
+                          <span>{meta.cta}</span>
+                          <ChevronRight className="size-3.5" />
+                        </Link>
+                      </Button>
+                    )}
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+      )}
 
       <TrafficPath
         title={homeI18n("pathTitle")}

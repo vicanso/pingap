@@ -614,6 +614,37 @@ export default {
     portalStaticMode: "Static / Local",
     portalBackends: "Backends",
     portalAvailability: "1h avail",
+    onboardingTitle: "Getting Started Checklist",
+    onboardingDesc:
+      "Complete these essential security, routing, alerting, and backup checks before going live.",
+    onboardingProgress: "{{done}} / {{total}} completed",
+    onboardingAllDone: "All checks complete",
+    onboardingDismiss: "Dismiss",
+    onboardingReopen: "Setup checklist ({{done}}/{{total}})",
+    onboardingTotpBadge: "2FA TOTP Active",
+    onboardingStepDone: "Done",
+    onboardingStepPending: "Pending",
+    onboardingAdminAuthTitle: "Secure Admin Access",
+    onboardingAdminAuthDesc:
+      "Configure admin password/token authentication (and optional TOTP 2FA) so the control plane is not open without credentials.",
+    onboardingAdminAuthCta: "Configure Auth",
+    onboardingFirstSiteTitle: "Publish Your First Site",
+    onboardingFirstSiteDesc:
+      "Mount at least one location onto a listening server so Pingap can route live traffic.",
+    onboardingFirstSiteCta: "Quick Site",
+    onboardingFirstSiteViewCta: "View Sites",
+    onboardingHttpsTitle: "Enable HTTPS / TLS",
+    onboardingHttpsDesc:
+      "Add an ACME, Local CA, or custom certificate (or enable Global Certificates / inline TLS on a listener).",
+    onboardingHttpsCta: "Configure TLS",
+    onboardingNotificationsTitle: "Set Up Alert Webhook",
+    onboardingNotificationsDesc:
+      "Configure a webhook URL in Basic settings to receive reload failures, cert expiry, and backend alerts.",
+    onboardingNotificationsCta: "Configure Webhook",
+    onboardingFirstBackupTitle: "Export First Full Backup",
+    onboardingFirstBackupDesc:
+      "Download a portable backup archive (config + ACME / Local CA state) before making production changes.",
+    onboardingFirstBackupCta: "Open Backup",
   },
   basic: {
     title: "Basic",

@@ -368,6 +368,7 @@ struct BasicInfo {
     restart_unsupported: String,
     mcp_enabled: bool,
     totp_enabled: bool,
+    admin_auth_enabled: bool,
     admin_insecure_http: bool,
     git_hash: String,
     now: u64,
@@ -2091,6 +2092,7 @@ impl AdminServe {
             totp_enabled: self.totp_secret.is_some()
                 && (!self.authorizations.is_empty()
                     || !self.readonly_authorizations.is_empty()),
+            admin_auth_enabled: self.has_credentials(),
             admin_insecure_http: super::admin_security::is_admin_insecure_http(
             ),
             git_hash: crate::git_hash().to_string(),
@@ -10185,5 +10187,61 @@ readonly_tokens = ["ro:{}"]
             "{raw_req}"
         );
         assert!(!lower_req.contains("x-signature"), "{raw_req}");
+    }
+
+    #[tokio::test]
+    async fn test_admin_auth_enabled_in_basic_info_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pingap.toml");
+        std::fs::write(&file, "[basic]\nname = \"auth-flag\"\n").unwrap();
+        let manager = Arc::new(
+            pingap_config::new_file_config_manager(file.to_str().unwrap())
+                .unwrap(),
+        );
+
+        let build_admin = |body: &str| {
+            let conf = toml::from_str::<PluginConf>(body).unwrap();
+            let mut admin = AdminServe::try_from(&conf).unwrap();
+            admin.manager = manager.clone();
+            admin
+        };
+
+        // Unauthenticated admin reports admin_auth_enabled: false.
+        let open_admin = build_admin("category = \"admin\"\npath = \"/\"\n");
+        let open_json = open_admin.basic_info_json(false).await.unwrap();
+        assert_eq!(false, open_json["admin_auth_enabled"]);
+
+        // Basic authorization reports admin_auth_enabled: true.
+        let auth_admin = build_admin(&format!(
+            "category = \"admin\"\npath = \"/\"\nauthorizations = [\"{}\"]\n",
+            pingap_util::base64_encode("rw:pw"),
+        ));
+        let auth_json = auth_admin.basic_info_json(false).await.unwrap();
+        assert_eq!(true, auth_json["admin_auth_enabled"]);
+
+        // Bearer tokens (rw and ro) report admin_auth_enabled: true.
+        let rw_tok = Sha256::digest(b"rw-tok").encode_hex::<String>();
+        let ro_tok = Sha256::digest(b"ro-tok").encode_hex::<String>();
+        let tok_admin = build_admin(&format!(
+            "category = \"admin\"\npath = \"/\"\ntokens = [\"rw:{rw_tok}\"]\nreadonly_tokens = [\"ro:{ro_tok}\"]\n",
+        ));
+        let tok_json = tok_admin.basic_info_json(false).await.unwrap();
+        assert_eq!(true, tok_json["admin_auth_enabled"]);
+
+        // Also cover readonly_authorizations and readonly_tokens independently.
+        let mut ro_auth_admin = build_admin(&format!(
+            "category = \"admin\"\npath = \"/\"\nauthorizations = [\"{}\"]\nreadonly_authorizations = [\"{}\"]\n",
+            pingap_util::base64_encode("rw:pw"),
+            pingap_util::base64_encode("ro:pw"),
+        ));
+        ro_auth_admin.authorizations.clear();
+        let ro_auth_json = ro_auth_admin.basic_info_json(true).await.unwrap();
+        assert_eq!(true, ro_auth_json["admin_auth_enabled"]);
+
+        let mut ro_tok_admin = tok_admin;
+        ro_tok_admin.tokens.retain(|token| token.read_only);
+        assert_eq!(1, ro_tok_admin.tokens.len());
+        let ro_tok_json = ro_tok_admin.basic_info_json(true).await.unwrap();
+        assert_eq!(true, ro_tok_json["admin_auth_enabled"]);
     }
 }

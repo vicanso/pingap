@@ -43,6 +43,7 @@ import request from "@/helpers/request";
 import { cn } from "@/lib/utils";
 import { Textarea } from "@/components/ui/textarea";
 import { PageShell } from "@/components/page-shell";
+import { recordStoredLastBackupAt } from "@/helpers/onboarding";
 import { goToHome } from "@/routers";
 import React from "react";
 import { useSearchParams } from "react-router-dom";
@@ -217,6 +218,7 @@ export default function Config() {
     React.useState<BackupDryRunSummary | null>(null);
   const [restoringBackup, setRestoringBackup] = React.useState(false);
   const restoreFileInputRef = React.useRef<HTMLInputElement | null>(null);
+  const backupCardRef = React.useRef<HTMLDivElement | null>(null);
 
   React.useEffect(() => {
     return () => {
@@ -235,6 +237,13 @@ export default function Config() {
   const tabParam = searchParams.get("tab") as ConfigTabValue | null;
   const activeTab: ConfigTabValue =
     tabParam && validTabs.includes(tabParam) ? tabParam : "original";
+
+  React.useEffect(() => {
+    if (activeTab === "backup") {
+      backupCardRef.current?.scrollIntoView({ block: "nearest" });
+      backupCardRef.current?.focus({ preventScroll: true });
+    }
+  }, [activeTab]);
   const setActiveTab = React.useCallback(
     (next: ConfigTabValue) => {
       setSearchParams(
@@ -632,6 +641,7 @@ export default function Config() {
         content,
         "application/json;charset=utf-8",
       );
+      recordStoredLastBackupAt();
       toast.success(t("configPage.backupExportSuccess"), { id: toastId });
     } catch (err) {
       toast.error(t("configPage.backupExportFail"), {
@@ -1208,7 +1218,11 @@ export default function Config() {
           {!readOnly && (
             <TabsContent value="backup" className={panelClass}>
               <div className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain pr-0.5">
-                <Card className="border-border">
+                <Card
+                  ref={backupCardRef}
+                  tabIndex={-1}
+                  className="border-border outline-none"
+                >
                   <CardHeader className="border-b px-4 py-3 sm:px-5">
                     <CardTitle className="region-label flex items-center gap-2">
                       <Archive className="size-3.5 text-primary" />
