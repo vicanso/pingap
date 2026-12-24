@@ -35,6 +35,7 @@ use pingora::tls::ssl::{
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
+use std::path::Path;
 use std::sync::Arc;
 #[cfg(feature = "openssl")]
 use tracing::info;
@@ -225,6 +226,59 @@ pub fn update_certificates(
     certificate_configs: &HashMap<String, CertificateConf>,
     previous: &DynamicCertificates,
 ) -> (DynamicCertificates, Vec<(String, String)>, Vec<String>) {
+    update_certificates_with_local_ca_dir(certificate_configs, previous, None)
+}
+
+fn build_local_ca_certificate(
+    conf: &CertificateConf,
+    conf_hash_key: &str,
+    local_ca_dir: Option<&Path>,
+) -> Result<TlsCertificate> {
+    if conf.acme.as_deref().is_some_and(|v| !v.trim().is_empty()) {
+        return Err(Error::Invalid {
+            category: "certificate".to_string(),
+            message: "local_ca cannot be combined with acme".to_string(),
+        });
+    }
+    if conf.dns_challenge.unwrap_or_default()
+        || conf.tls_alpn_challenge.unwrap_or_default()
+    {
+        return Err(Error::Invalid {
+            category: "certificate".to_string(),
+            message: "local_ca cannot be combined with dns_challenge or tls_alpn_challenge"
+                .to_string(),
+        });
+    }
+    let domains = conf.domains.as_deref().unwrap_or_default();
+    let mut cert = TlsCertificate::new_local_ca(domains, local_ca_dir)?;
+    cert.hash_key = format!("{conf_hash_key}:{}", cert.hash_key);
+    cert.buffer_days = conf.buffer_days.unwrap_or_default();
+    cert.client_auth =
+        ClientAuthPolicy::from_certificate_conf("certificate", conf)?;
+    Ok(cert)
+}
+
+fn is_reusable_certificate(
+    cert: &TlsCertificate,
+    is_local_ca: bool,
+    conf_hash_key: &str,
+) -> bool {
+    if is_local_ca {
+        cert.local_only
+            && cert
+                .hash_key
+                .split_once(':')
+                .is_some_and(|(hash, _)| hash == conf_hash_key)
+    } else {
+        !cert.local_only && cert.hash_key == conf_hash_key
+    }
+}
+
+fn update_certificates_with_local_ca_dir(
+    certificate_configs: &HashMap<String, CertificateConf>,
+    previous: &DynamicCertificates,
+    local_ca_dir: Option<&Path>,
+) -> (DynamicCertificates, Vec<(String, String)>, Vec<String>) {
     let mut previous_by_name: AHashMap<&str, &Arc<TlsCertificate>> =
         AHashMap::with_capacity(previous.len());
     for cert in previous.values() {
@@ -241,11 +295,16 @@ pub fn update_certificates(
     // is served by the same certificate either way.
     let mut entries: Vec<_> = certificate_configs.iter().collect();
     entries.sort_by_key(|(name, conf)| {
-        let acme = conf.acme.as_deref().is_some_and(|acme| !acme.is_empty());
+        let acme = !conf.local_ca.unwrap_or_default()
+            && conf.acme.as_deref().is_some_and(|acme| !acme.is_empty());
         (acme, name.as_str())
     });
     for (name, conf) in entries {
-        if conf.tls_cert.is_none() || conf.tls_key.is_none() {
+        let no_cert_or_key =
+            conf.tls_cert.as_deref().is_none_or(|s| s.trim().is_empty())
+                || conf.tls_key.as_deref().is_none_or(|s| s.trim().is_empty());
+        let is_local_ca = conf.local_ca.unwrap_or_default() && no_cert_or_key;
+        if !is_local_ca && (conf.tls_cert.is_none() || conf.tls_key.is_none()) {
             continue;
         }
         // The hash covers the configuration and, for file paths, the
@@ -253,44 +312,57 @@ pub fn update_certificates(
         let hash_key = conf.hash_key();
         let reused = previous_by_name
             .get(name.as_str())
-            .filter(|cert| cert.hash_key == hash_key)
+            .filter(|cert| {
+                is_reusable_certificate(cert, is_local_ca, &hash_key)
+            })
             .map(|cert| Arc::clone(cert));
         let cert_arc = match reused {
             Some(cert) => cert,
-            None => match TlsCertificate::try_from(conf) {
-                Ok(mut cert) => {
-                    cert.name = Some(name.clone());
-                    updated.push(name.clone());
-                    Arc::new(cert)
-                },
-                // A certificate that cannot be built is reported, and the
-                // one it was to replace goes on serving: dropping the entry
-                // took its domains off the air over a bad upload. It
-                // serves what it served, not what the entry that failed
-                // says: the new `domains` and `is_default` belong to a
-                // certificate that is not there.
-                Err(e) => {
-                    errors.push((name.clone(), e.to_string()));
-                    let mut kept = None;
-                    let mut held = false;
-                    for (key, cert) in previous.iter() {
-                        if cert.name.as_deref() == Some(name.as_str()) {
-                            held |=
-                                claim(&mut dynamic_certs, key.clone(), cert);
-                            kept = Some(cert);
+            None => {
+                let built = if is_local_ca {
+                    build_local_ca_certificate(conf, &hash_key, local_ca_dir)
+                } else {
+                    TlsCertificate::try_from(conf)
+                };
+                match built {
+                    Ok(mut cert) => {
+                        cert.name = Some(name.clone());
+                        updated.push(name.clone());
+                        Arc::new(cert)
+                    },
+                    // A certificate that cannot be built is reported, and the
+                    // one it was to replace goes on serving: dropping the entry
+                    // took its domains off the air over a bad upload. It
+                    // serves what it served, not what the entry that failed
+                    // says: the new `domains` and `is_default` belong to a
+                    // certificate that is not there.
+                    Err(e) => {
+                        errors.push((name.clone(), e.to_string()));
+                        let mut kept = None;
+                        let mut held = false;
+                        for (key, cert) in previous.iter() {
+                            if cert.name.as_deref() == Some(name.as_str()) {
+                                held |= claim(
+                                    &mut dynamic_certs,
+                                    key.clone(),
+                                    cert,
+                                );
+                                kept = Some(cert);
+                            }
                         }
-                    }
-                    if let Some(cert) = kept.filter(|_| !held) {
-                        keep_unused(&mut dynamic_certs, cert);
-                    }
-                    continue;
-                },
+                        if let Some(cert) = kept.filter(|_| !held) {
+                            keep_unused(&mut dynamic_certs, cert);
+                        }
+                        continue;
+                    },
+                }
             },
         };
 
         // Determine which domains this certificate should be served for.
-        let domains_to_serve: Cow<[String]> = if let Some(value) = &conf.domains
-        {
+        let domains_to_serve: Cow<[String]> = if is_local_ca {
+            Cow::Borrowed(&cert_arc.domains)
+        } else if let Some(value) = &conf.domains {
             Cow::Owned(value.split(',').map(|s| s.trim().to_string()).collect())
         } else {
             Cow::Borrowed(&cert_arc.domains)
@@ -2158,6 +2230,127 @@ aqcrKJfS+xaKWxXPiNlpBMG5
                 names(&lookup_certificates(&certs, name)),
                 "{name}"
             );
+        }
+    }
+
+    #[test]
+    fn test_local_ca_certificate_loading_reuse_and_public_domain_rejection() {
+        let ca_dir = tempfile::tempdir().unwrap();
+        let configs = HashMap::from([(
+            "dev".to_string(),
+            CertificateConf {
+                local_ca: Some(true),
+                domains: Some(
+                    "localhost, *.Dev.Test, 127.0.0.1, local.internal."
+                        .to_string(),
+                ),
+                is_default: Some(true),
+                ..Default::default()
+            },
+        )]);
+
+        let (certs, errors, updated) = update_certificates_with_local_ca_dir(
+            &configs,
+            &AHashMap::new(),
+            Some(ca_dir.path()),
+        );
+        assert_eq!(true, errors.is_empty(), "{errors:?}");
+        assert_eq!(vec!["dev".to_string()], updated);
+        let cert = of(&certs, "localhost");
+        assert_eq!(true, cert.is_ca);
+        assert_eq!(true, cert.local_only);
+        assert_eq!(
+            vec!["dev"],
+            names(&lookup_certificates(&certs, "api.dev.test"))
+        );
+        assert_eq!(
+            vec!["dev"],
+            names(&lookup_certificates(&certs, "127.0.0.1"))
+        );
+        assert_eq!(
+            vec!["dev"],
+            names(&lookup_certificates(&certs, "local.internal"))
+        );
+
+        // Unchanged local_ca config reuses the same Arc<TlsCertificate>.
+        let (reused, errors, updated) = update_certificates_with_local_ca_dir(
+            &configs,
+            &certs,
+            Some(ca_dir.path()),
+        );
+        assert_eq!(true, errors.is_empty(), "{errors:?}");
+        assert_eq!(true, updated.is_empty());
+        assert_eq!(true, Arc::ptr_eq(&cert, &of(&reused, "localhost")));
+
+        // GlobalCertificate selects leaf certs on local SNIs and refuses public SNIs
+        // under both OpenSSL and rustls.
+        let provider = Arc::new(Store(certs.clone()));
+        let selected_local =
+            select_provider_certificates(provider.as_ref(), "api.dev.test");
+        assert_eq!(true, selected_local[0].is_some());
+        let selected_public =
+            select_provider_certificates(provider.as_ref(), "example.com");
+        assert_eq!(true, selected_public[0].is_none());
+        assert_eq!(true, selected_public[1].is_none());
+
+        #[cfg(feature = "tls-rustls")]
+        {
+            let global = GlobalCertificate::new(provider.clone());
+            let _settings = global
+                .new_tls_settings(&TlsSettingParams {
+                    server_name: "local-rustls".to_string(),
+                    enabled_h2: true,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        #[cfg(feature = "openssl")]
+        {
+            let global = GlobalCertificate::new(provider);
+            let _settings = global
+                .new_tls_settings(&TlsSettingParams {
+                    server_name: "local-openssl".to_string(),
+                    enabled_h2: true,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+
+        // Public domains, empty domains, and ACME combinations are rejected,
+        // and the previous valid local_ca entry keeps serving.
+        for bad_conf in [
+            CertificateConf {
+                local_ca: Some(true),
+                domains: Some("example.com".to_string()),
+                ..Default::default()
+            },
+            CertificateConf {
+                local_ca: Some(true),
+                domains: Some("localhost,8.8.8.8".to_string()),
+                ..Default::default()
+            },
+            CertificateConf {
+                local_ca: Some(true),
+                domains: None,
+                ..Default::default()
+            },
+            CertificateConf {
+                local_ca: Some(true),
+                domains: Some("localhost".to_string()),
+                acme: Some("lets_encrypt".to_string()),
+                ..Default::default()
+            },
+        ] {
+            let bad_configs = HashMap::from([("dev".to_string(), bad_conf)]);
+            let (kept, errors, updated) = update_certificates_with_local_ca_dir(
+                &bad_configs,
+                &certs,
+                Some(ca_dir.path()),
+            );
+            assert_eq!(1, errors.len());
+            assert_eq!("dev", errors[0].0);
+            assert_eq!(true, updated.is_empty());
+            assert_eq!(true, Arc::ptr_eq(&cert, &of(&kept, "localhost")));
         }
     }
 

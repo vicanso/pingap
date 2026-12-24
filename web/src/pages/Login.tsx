@@ -15,13 +15,22 @@ import { saveLoginToken } from "@/states/token";
 import useBasicState from "@/states/basic";
 import { goToHome } from "@/routers";
 import useConfigState from "@/states/config";
+import HTTPError from "@/helpers/http-error";
 import { formatError } from "@/helpers/util";
 import { useShallow } from "zustand/react/shallow";
 import { toast } from "sonner";
 import Logo from "@/assets/pingap.png";
 import { useTheme } from "@/components/theme-provider";
 import { cn } from "@/lib/utils";
-import { Eye, EyeOff, LoaderCircle, Monitor, Moon, Sun } from "lucide-react";
+import {
+  Eye,
+  EyeOff,
+  KeyRound,
+  LoaderCircle,
+  Monitor,
+  Moon,
+  Sun,
+} from "lucide-react";
 
 export default function Login() {
   const loginI18n = useI18n("login");
@@ -30,20 +39,40 @@ export default function Login() {
 
   const [account, setAccount] = React.useState("");
   const [password, setPassword] = React.useState("");
+  const [totp, setTotp] = React.useState("");
+  const [totpRequired, setTotpRequired] = React.useState(false);
   const [showPassword, setShowPassword] = React.useState(false);
   const [loading, setLoading] = React.useState(false);
-  const [fetchBasicInfo] = useBasicState(useShallow((state) => [state.fetch]));
+  const totpInputRef = React.useRef<HTMLInputElement | null>(null);
+  const [fetchBasicInfo, totpEnabled] = useBasicState(
+    useShallow((state) => [state.fetch, state.data.totp_enabled]),
+  );
   const [fetchConfig] = useConfigState(useShallow((state) => [state.fetch]));
+  const showTotp = Boolean(totpEnabled || totpRequired);
   const isZh = i18n.language === "zh" || i18n.language.startsWith("zh");
   const handleLogin = async () => {
     if (loading) return;
     setLoading(true);
     try {
       await saveLoginToken(account, password);
-      await fetchBasicInfo();
+      await fetchBasicInfo(showTotp && totp ? totp : undefined);
       await fetchConfig();
       goToHome();
     } catch (err) {
+      if (err instanceof HTTPError && err.status === 401 && err.totpRequired) {
+        setTotpRequired(true);
+        if (!totp) {
+          toast.info(loginI18n("totpRequiredHint"));
+        } else {
+          toast.error(loginI18n("fail"), {
+            description: formatError(err),
+          });
+        }
+        requestAnimationFrame(() => {
+          totpInputRef.current?.focus();
+        });
+        return;
+      }
       toast.error(loginI18n("fail"), {
         description: formatError(err),
       });
@@ -168,7 +197,7 @@ export default function Login() {
                     autoCapitalize="none"
                     autoCorrect="off"
                     spellCheck={false}
-                    enterKeyHint="go"
+                    enterKeyHint={showTotp ? "next" : "go"}
                     autoComplete="current-password"
                     className="h-10 pr-9"
                     onChange={(e) => {
@@ -194,12 +223,47 @@ export default function Login() {
                   </button>
                 </div>
               </div>
+              {showTotp && (
+                <div className="space-y-2">
+                  <Label htmlFor="totp" className="flex items-center gap-1.5">
+                    <KeyRound className="size-3.5 text-primary" />
+                    <span>{loginI18n("totp")}</span>
+                  </Label>
+                  <Input
+                    id="totp"
+                    ref={totpInputRef}
+                    type="text"
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
+                    maxLength={6}
+                    pattern="[0-9]*"
+                    enterKeyHint="go"
+                    placeholder="000000"
+                    className="machine h-10 tracking-widest"
+                    value={totp}
+                    onChange={(e) => {
+                      setTotp(e.target.value.replace(/\D/g, "").slice(0, 6));
+                    }}
+                  />
+                  <p className="text-xs text-muted-foreground">
+                    {loginI18n("totpHint")}
+                  </p>
+                </div>
+              )}
             </CardContent>
             <CardFooter className="px-5 pt-5 pb-5">
               <Button
                 type="submit"
                 className="h-10 w-full cursor-pointer"
-                disabled={loading || !account || !password}
+                disabled={
+                  loading ||
+                  !account ||
+                  !password ||
+                  (showTotp && totp.trim().length < 6)
+                }
               >
                 {loading && (
                   <LoaderCircle className="mr-2 size-4 animate-spin" />

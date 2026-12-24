@@ -1,7 +1,12 @@
 import axios, { AxiosRequestConfig, AxiosResponse } from "axios";
 import HTTPError from "./http-error";
 
-import { getLoginToken, removeLoginToken } from "@/states/token";
+import {
+  getLoginToken,
+  getTotpSession,
+  removeLoginToken,
+  saveTotpSession,
+} from "@/states/token";
 
 const requestedAt = "X-Requested-At";
 const request = axios.create({
@@ -9,11 +14,34 @@ const request = axios.create({
   timeout: 10 * 1000,
 });
 
+function readHeaderValue(
+  headers: AxiosResponse["headers"] | undefined,
+  name: string,
+): string {
+  if (!headers) {
+    return "";
+  }
+  const lower = name.toLowerCase();
+  if (typeof (headers as { get?: (k: string) => unknown }).get === "function") {
+    const val = (headers as { get: (k: string) => unknown }).get(lower);
+    if (typeof val === "string") {
+      return val;
+    }
+  }
+  const record = headers as Record<string, unknown>;
+  const direct = record[lower] ?? record[name];
+  return typeof direct === "string" ? direct : "";
+}
+
 request.interceptors.request.use(
   (config) => {
     const token = getLoginToken();
     if (token) {
       config.headers["Authorization"] = token;
+    }
+    const totpSession = getTotpSession();
+    if (totpSession) {
+      config.headers["X-Pingap-Totp-Session"] = totpSession;
     }
     // 对请求的query部分清空值
     if (config.params) {
@@ -66,6 +94,10 @@ const timeoutErrorCodes = ["ECONNABORTED", "ECONNREFUSED", "ECONNRESET"];
 request.interceptors.response.use(
   async (res) => {
     addRequestStats(res.config, res, undefined);
+    const totpSession = readHeaderValue(res.headers, "x-pingap-totp-session");
+    if (totpSession) {
+      saveTotpSession(totpSession);
+    }
     // 根据请求开始时间计算耗时，并判断是否需要延时响应
     if (res.config.method != "get" && res.config.headers) {
       const value = res.config.headers[requestedAt];
@@ -84,6 +116,15 @@ request.interceptors.response.use(
     const he = new HTTPError("Unknown error");
     // Axios network failures have no response — guard before reading status.
     he.status = response?.status ?? 0;
+    if (response) {
+      const totpReq = readHeaderValue(
+        response.headers,
+        "x-pingap-totp-required",
+      );
+      if (totpReq.trim().toLowerCase() === "true") {
+        he.totpRequired = true;
+      }
+    }
     if (he.status == 401) {
       removeLoginToken();
       // Hash router: avoid a hard reload, and don't bounce if already on login.

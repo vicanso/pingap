@@ -24,13 +24,13 @@ pub struct PingapConfig {
 | `basic` | 进程级设置：线程、用户/组、pid 文件、日志、webhook、Sentry、Pyroscope、可信代理 |
 | `servers` | 监听器：地址、TLS、HTTP/2、访问日志、指标、服务的 location |
 | `streams` | 四层监听器：地址、默认/SNI 路由上游、本地 TLS/mTLS、PROXY protocol、访问日志 |
-| `locations` | 路由规则：主机/路径匹配、改写、头、插件、限制 |
+| `locations` | 路由规则：主机/路径匹配、改写、头、插件、限制、服务导航门户元数据（`portal_show`、`portal_name`、`portal_description`、`portal_icon`、`portal_url`） |
 | `upstreams` | 后端池：地址、发现、负载均衡、健康检查、超时、熔断 |
-| `plugins` | 插件实例，按名称索引，`category` 选择实现 |
-| `certificates` | TLS 证书，含 ACME 设置 |
+| `plugins` | 插件实例，按名称索引，`category` 选择实现（`PluginCategory`，含 `auto_ban`、`status_page`） |
+| `certificates` | TLS 证书，含 ACME 设置与本地开发 Root CA（`local_ca`） |
 | `storages` | 可被 `includes` 引用的可复用片段；ACME 也在此保存 challenge 状态 |
 
-每个 section 实现 `Validate`。`pingap -t` 加载配置、运行全部校验器后退出——可在 CI 与重载前使用。除了校验器之外，它还会按启动时的方式构建每一个 upstream、location 和插件，所以未知的 `alpn`、加载不了的 `ca`、编译不过的路径或域名正则、格式不对的 `rewrite` 规则、无效的插件配置（包括类型写错的值），都在这一步报告，而不是等到下次启动。证书会和私钥一起加载，所以配了另一张证书的私钥也会在这里报告。校验器还会检查条目之间的引用：location 的 upstream 和插件、server 的 location，以及 `traffic_splitting` 插件的 upstream。`access_log` 既不是带占位符的格式、也不是预设名、也不是文件路径后跟这两者之一时，会被拒绝。它只读取配置，磁盘上的配置保持原样。
+每个 section 实现 `Validate`。`pingap -t` 加载配置、运行全部校验器后退出——可在 CI 与重载前使用。除了校验器之外，它还会按启动时的方式构建每一个 upstream、location 和插件，所以未知的 `alpn`、加载不了的 `ca`、编译不过的路径或域名正则、格式不对的 `rewrite` 规则、无效的插件配置（包括类型写错的值），都在这一步报告，而不是等到下次启动。证书会和私钥一起加载，所以配了另一张证书的私钥也会在这里报告。校验器还会检查条目之间的引用：location 的 upstream 和插件、server 的 location，以及 `traffic_splitting` 插件的 upstream。`access_log` 既不是带占位符的格式、也不是预设名、也不是文件路径后跟这两者之一时，会被拒绝。它只读取配置，磁盘上的配置保持原样。`BasicConf` 还会提前校验特定 webhook 目标（如 `ntfy` topic URL 与要求携带 `chat_id` 查询参数的 `telegram` Bot URL），`CertificateConf` 校验 `local_ca` 仅允许本地/内网域名与 IP 且不可与 ACME 同时启用，`LocationConf` 校验 `portal_url`（仅允许 `http://`、`https://` 或 `/` 相对路径）。
 
 pingap 不认识的键和分段在读取时会被忽略。这不算错误，但会被报告：`--test`、启动、以及每次重载有变化的配置时，每一处都会打印一条告警，并给出最可能的正确写法：
 

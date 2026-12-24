@@ -9,6 +9,7 @@ The `pingap-certificate` crate is a robust TLS certificate management library de
 - **Wildcard Certificate Support**: Natively handles wildcard certificates (e.g., `*.example.com`) for securing multiple subdomains.
 - **RSA and ECDSA for One Domain**: A domain can have two certificates, one with an RSA key and one with an ECDSA key. Each handshake is signed with the one its client can verify, so old clients keep working while the rest get the smaller and cheaper ECDSA signature.
 - **On-the-Fly Self-Signed Certificate Generation**: Includes a feature to act as a local Certificate Authority (CA) to generate self-signed certificates dynamically. This is particularly useful for development environments or for services that terminate TLS for arbitrary domains. At most 2048 issued certificates are kept at a time; past that a certificate is still issued for the handshake but not cached, so the server names clients send cannot grow the cache without bound. The cache goes by the CA's content as well as its name, so a CA replaced under the same name signs anew instead of handing out what the old one issued; an issued certificate that has expired is issued again, and the daily check drops what expires within two days.
+- **Local Development Root CA**: `TlsCertificate::new_local_ca` and `local_ca` manage a persisted 10-year ECDSA P-256 local Root CA (`rootCA.pem` / `rootCA-key.pem`), enforce a strict local/private host and IP allowlist (`local_only = true`), issue IP SANs (`SanType::IpAddress`) for IP literals and concrete/wildcard DNS SANs for local domains, and include `[leaf_pem, ca_pem]` in every issued chain.
 - **OCSP Stapling**: With `ocsp_stapling` on a certificate, the answer of the CA's OCSP responder is fetched in the background and sent along in the handshake, so clients do not have to ask the CA whether the certificate was revoked.
 - **Certificate Validity Monitoring**: A background service periodically checks for certificates that are nearing their expiration date and can be configured to send notifications, preventing unexpected outages. Each certificate is checked once and reported by its configured name (with its domains in the log), however many domains it serves.
 - **Let's Encrypt Chain Support**: Bundles common Let's Encrypt intermediate certificates to ensure proper chain of trust for certificates issued by Let's Encrypt.
@@ -234,6 +235,39 @@ Under OpenSSL, a `tls_cipher_list`, `tls_ciphersuites`, `tls_min_version` or
 is built, so the server does not come up with other settings than the
 configured ones.
 
+### Local development Root CA (`local_ca`)
+
+For local HTTPS development and homelab LANs without manual `mkcert` setup,
+`pingap-certificate` includes a dedicated local CA helper (`local_ca.rs`) and
+`TlsCertificate::new_local_ca(domains, dir)`:
+
+- **Strict local/private allowlist**: `is_local_dev_host` and
+  `validate_local_dev_domains` accept only loopback (`127.0.0.0/8`, `::1`),
+  RFC 1918 private (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`),
+  CGNAT/Tailscale (`100.64.0.0/10`), IPv6 unique-local (`fc00::/7`), and
+  link-local (`169.254.0.0/16`, `fe80::/10`) IP literals (including bracketed
+  `[::1]`), plus `localhost` and `.localhost`, `.test`, `.local`, `.internal`,
+  `.home.arpa`, and `.lan` DNS names (with an optional leading `*.` wildcard
+  and trailing dot). Public domains and public IPs are rejected, and a
+  `local_only = true` CA refuses any non-local SNI in
+  `get_self_signed_certificate` with `Error::Invalid`.
+- **Persistence and permissions**: `default_local_ca_dir` checks
+  `PINGAP_LOCAL_CA_DIR`, then `$HOME/.pingap/local-ca`, falling back to
+  `.pingap/local-ca`. `ensure_local_ca` creates the directory (`0700` on Unix)
+  and reuses existing valid `rootCA.pem` / `rootCA-key.pem` files, or generates
+  a 10-year ECDSA P-256 Root CA (`CN = "Pingap Local Development CA"`,
+  `O = "Pingap Local Development"`, `BasicConstraints::Ca`,
+  `KeyCertSign | CrlSign`) writing `rootCA-key.pem` (`0600`) and `rootCA.pem`
+  (`0644`).
+- **Safe export and trust instructions**: `export_local_ca_cert` writes only
+  the public Root CA certificate (never the private key) to a target file or
+  `<dir>/pingap-local-root-ca.pem`, and `local_ca_trust_instructions` formats
+  concise trust store commands for macOS, Debian/Ubuntu, RHEL/Fedora, Windows,
+  iOS, and Android.
+- **IP & DNS SANs + full chain**: `get_self_signed_certificate` emits
+  `SanType::IpAddress` for IP targets instead of DNS wildcards and bundles
+  `[leaf_pem, ca_pem]` (plus any upstream intermediates) in `LoadedCertificate`.
+
 ## Modules
 
 The crate is organized into several modules, each with a specific responsibility:
@@ -241,6 +275,7 @@ The crate is organized into several modules, each with a specific responsibility
 - `lib.rs`: The main entry point of the crate. It defines the primary `Certificate` data structure and utility functions for parsing PEM-encoded certificates and keys.
 - `client_auth.rs`: Implements `ClientAuthMode`, `ClientAuthPolicy`, `ListenerClientAuth`, `DynamicRustlsClientVerifier` (`tls-rustls`), and policy resolution/fingerprinting for listener and per-SNI mTLS.
 - `dynamic_certificate.rs`: Contains the core logic for dynamic certificate management and SNI-based selection. It defines the `GlobalCertificate` struct and manages the global certificate store.
+- `local_ca.rs`: Local development Root CA lifecycle (`ensure_local_ca`, `export_local_ca_cert`, `default_local_ca_dir`, `local_ca_trust_instructions`) and local host/IP allowlist validation (`is_local_dev_host`, `validate_local_dev_domains`).
 - `tls_backend.rs`: `TLS_BACKEND`, `install_default_crypto_provider`, `validate_servers_tls_for_backend`, `validate_streams_tls_for_backend`, and `validate_certificates_tls_for_backend`.
 - `tls_certificate.rs`: Defines the `TlsCertificate` struct, which encapsulates a certificate, private key, and associated metadata. It also contains the logic for generating new certificates signed by a CA.
 - `ocsp.rs`: OCSP stapling: the request for a certificate, the check of a responder's answer, and the background task that keeps the answers current.

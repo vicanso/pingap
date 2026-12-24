@@ -25,7 +25,7 @@ webhook_notifications = [
 | Key | Description |
 | --- | --- |
 | `webhook` | 目标 URL。空则禁用通知。 |
-| `webhook_type` | `wecom`、`dingtalk`、`ntfy`，或其他值表示通用 JSON POST。 |
+| `webhook_type` | `normal`、`wecom`、`dingtalk`、`feishu`、`lark`、`telegram`、`bark`、`slack`、`discord`、`serverchan`、`ntfy`，或其他值表示通用 JSON POST。 |
 | `webhook_notifications` | 要投递的类别，`["*"]` 表示全部。**未列出的类别会被丢弃。** |
 | `webhook_batch_window` | 间隔不超过该时长的通知合并为一条（默认 `10s`，`0s` 关闭合并）。 |
 | `webhook_batch_max_events` | 一条消息最多合并的通知数（默认 `5`，`1` 关闭合并）。 |
@@ -49,6 +49,7 @@ webhook_notifications = [
 | `reload_config` / `reload_config_fail` | 热更新结果。存储里的配置校验不通过时、以及存储根本读不到时（etcd 不可达、文件权限被改）也会发 `reload_config_fail`：在开始出问题时发一次，不是每一轮都发。`--autoreload` 下出现了要用 HTTP-01 验证的证书（新增的，或者改成这种验证方式的）、而进程没有 80 端口的 server 时，也会发一条 `warn` 级别的 `reload_config_fail`；`--autoreload` 下出现其他只有重启才能生效的变更（server 的 `addr`、`[basic]` 的大部分键）时同样如此：消息里列出哪些变更在等重启，同一组变更只发一次 |
 | `restart` / `restart_fail` | 优雅重启结果 |
 | `abnormal_exit` | 上一次运行没有正常退出——崩溃、panic 或被强制结束——之后被监管方重新拉起，见[异常退出](#异常退出) |
+| `auto_ban` | 安全或限流策略触发自动封禁 |
 
 每条通知带类别、级别（`Info`、`Warn`、`Error`）、标题与消息。载荷还含主机名与本地 IP 列表，多实例部署时可区分报告节点。
 
@@ -101,8 +102,14 @@ labels = ["cluster:sh-prod", "env:prod", "region:cn-east"]
 | --- | --- |
 | `wecom` | 企业微信 markdown 消息，按级别着色 |
 | `dingtalk` | 钉钉 markdown 消息 |
+| `feishu` / `lark` | 飞书 / Lark 自定义机器人 v2 JSON（`{"msg_type":"text","content":{"text":...}}`）；配置 `webhook_secret` 时自动附带 `timestamp`（Unix 秒）与 `sign` |
+| `telegram` | Telegram Bot `sendMessage` JSON（`{"chat_id":...,"text":...}`，可选 `message_thread_id`），从 URL 查询参数（`?chat_id=<ID>[&message_thread_id=<TID>]`）提取并清理查询串后发往基础 `/sendMessage` 地址 |
+| `bark` | Bark 推送 JSON（`{"title":...,"body":...,"group":"pingap","level":"timeSensitive"\|"active"}`，`Error` 级别为 `timeSensitive`，其余为 `active`） |
+| `slack` | Slack Incoming Webhook JSON（`{"text":...}`） |
+| `discord` | Discord Webhook JSON（`{"content":...}`），按 UTF-8 字符安全截断至最多 2000 字符 |
+| `serverchan` | Server酱 JSON（`{"title":...,"desp":...}`） |
 | `ntfy` | [ntfy](https://ntfy.sh/) 的消息，按级别设置优先级和图标，见 [ntfy](#ntfy) |
-| 其他 | 通用 JSON POST：一个对象，包含 `name`（`basic.name`，不设置时是 `pingap`）、`title`、`level`（`info`、`warn`、`error`）、`category`、`message`、`hostname`、`ip`（本机地址，以 `;` 分隔）、`version`（pingap 的版本）和 `labels`（一个对象，`{"cluster": "sh-prod"}`，没有标签时为空）。以前其中没有 `title`，`name` 也不管配置了什么都是 `pingap`。 |
+| `normal` / 其他 | 通用 JSON POST：一个对象，包含 `name`（`basic.name`，不设置时是 `pingap`）、`title`、`level`（`info`、`warn`、`error`）、`category`、`message`、`hostname`、`ip`（本机地址，以 `;` 分隔）、`version`（pingap 的版本）和 `labels`（一个对象，`{"cluster": "sh-prod"}`，没有标签时为空）。以前其中没有 `title`，`name` 也不管配置了什么都是 `pingap`。 |
 
 `Warn` 与 `Error` 用警告色；`Info` 以评论样式渲染。
 
@@ -160,9 +167,9 @@ webhook_min_level = "warn"      # ……里级别是 warn 及以上的
   webhook_template = "**{{title}}** ({{level}})\n\n{{message}}\n\n{{hostname}}"
   ```
 
-- `ntfy`：模板是消息的正文，按原样显示。标题、优先级和标签仍然是内置的。
+- `feishu`、`lark`、`telegram`、`bark`、`slack`、`discord`、`serverchan` 与 `ntfy`：模板替换消息正文文本（`content.text`、`text`、`body`、`content`、`desp` 或 `message`），保留各渠道固定的 JSON 结构。`ntfy` 的标题、优先级和标签仍然是内置的。
 
-- 其他类型：模板是请求的**整个正文**，填入的内容按 JSON 字符串的文本转义——每个占位符要放在引号里（`{{count}}` 这样的数字可以不加引号）。这样可以把请求做成接收方要求的格式，比如 Slack：
+- `normal` 及其他通用类型：模板是请求的**整个正文**，填入的内容按 JSON 字符串的文本转义——每个占位符要放在引号里（`{{count}}` 这样的数字可以不加引号）。这样可以把请求做成接收方要求的格式：
 
   ```toml
   webhook_template = '{"text":"[{{level}}] {{title}}: {{message}}","username":"{{name}}@{{hostname}}"}'
@@ -173,25 +180,40 @@ webhook_min_level = "warn"      # ……里级别是 warn 及以上的
 ## 签名
 
 - **`dingtalk`**：`webhook_secret` 是开启了“加签”的机器人的密钥。每次请求的 url 上会带 `timestamp` 和 `sign`，算法和钉钉文档一致：用密钥对 `<timestamp>\n<secret>` 做 HMAC-SHA256，再 base64。
-- **自己的接收服务**（`wecom`、`dingtalk`、`ntfy` 之外的类型）：对正文签名，请求带 `X-Pingap-Signature: sha256=<hex>`，值是用密钥对正文做的 HMAC-SHA256。接收方对收到的字节做同样的计算并比较。
-- **`wecom`** 和 **`ntfy`** 没有签名机制，这个密钥在那里不起作用。
+- **`feishu` / `lark`**：`webhook_secret` 会在 JSON 正文中写入 `timestamp`（Unix 秒）与 `sign`：`base64(HMAC-SHA256(key = "<timestamp>\n<secret>", msg = ""))`。
+- **自己的接收服务**（`normal` 等通用类型）：对正文签名，请求带 `X-Pingap-Signature: sha256=<hex>`，值是用密钥对正文做的 HMAC-SHA256。接收方对收到的字节做同样的计算并比较。
+- **`wecom`**、**`telegram`**、**`bark`**、**`slack`**、**`discord`**、**`serverchan`** 和 **`ntfy`** 没有签名机制，这个密钥在那里不起作用。
 
 ## 投递
 
-- 响应状态码小于 `400` 即算投递成功。`wecom` 和 `dingtalk` 还会读取响应内容：这两者不管怎么处理请求都返回 `200`，在正文里说明是否接受（`{"errcode":310000,"errmsg":"sign not match"}`）。`errcode` 不是 `0` 时按失败记日志，带上错误码和说明。以前这种情况被记成发送成功。`ntfy` 用状态码回答，并在正文里说明原因，日志里会一起记下：`status 403 Forbidden: forbidden`。
-- 配了 `webhook_retries` 时，没有得到响应、或者响应是 `5xx` / `429` 的请求会重发这么多次：间隔 1 秒、2 秒、4 秒……最长 5 分钟。接收方明确拒绝的（其他 `4xx`、`errcode`）不重发。其中包括表示“消息太多”的 `errcode`：两种聊天机器人对这种情况同样返回 `200`，这里不区分错误码。重试在后台进行：发出通知的一方不等它，下一条消息也不等，所以正在重试的消息可能比后产生的消息晚到。每条失败的消息各有一个任务，直到投递成功或者放弃。
+- 响应状态码小于 `400` 即算投递成功。多个渠道还会检查响应 JSON 内容（常常在 HTTP `200` 里返回错误码，Telegram 也可能在 HTTP `400` 里返回 JSON 描述）：
+  - `wecom` 和 `dingtalk`：`errcode` 不是 `0` 时视为拒绝（`errcode <n>: <errmsg>`）。
+  - `feishu`、`lark` 与 `serverchan`：响应 JSON 中 `code != 0` 时视为拒绝。
+  - `bark`：响应 JSON 中 `code != 200` 时视为拒绝。
+  - `telegram`：响应中 `ok == false` 时以 `description` 视为拒绝；URL 查询中缺少 `chat_id` 时在发送前即拒绝。
+  - `ntfy` 用状态码回答，并在正文里说明原因，日志里会一起记下：`status 403 Forbidden: forbidden`。
+- 配了 `webhook_retries` 时，没有得到响应、或者响应是 `5xx` / `429` 的请求会重发这么多次：间隔 1 秒、2 秒、4 秒……最长 5 分钟。接收方明确拒绝的（其他 `4xx`、`errcode`、`code` 或 `ok: false`）不重发。重试在后台进行：发出通知的一方不等它，下一条消息也不等，所以正在重试的消息可能比后产生的消息晚到。每条失败的消息各有一个任务，直到投递成功或者放弃。
 
 ## 用法
 
 ```rust
-use pingap_webhook::WebhookNotificationSender;
+use pingap_core::{NotificationData, NotificationLevel};
+use pingap_webhook::{
+    KNOWN_NOTIFICATION_CATEGORIES, SUPPORTED_WEBHOOK_TYPES,
+    WebhookNotificationSender,
+};
 
 let sender = WebhookNotificationSender::new(
     "https://example.com/hook".to_string(),
     "wecom".to_string(),
     vec!["backend_status".to_string(), "tls_validity".to_string()],
 );
+
+// 立即发送单条测试通知，绕过批量合并与类别/级别过滤：
+// sender.send_test_notification(NotificationData { ... }).await?;
 ```
+
+`SUPPORTED_WEBHOOK_TYPES` 导出所有内置 `webhook_type`，`KNOWN_NOTIFICATION_CATEGORIES` 导出所有内置通知类别。
 
 ## 说明
 

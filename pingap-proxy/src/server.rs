@@ -1594,8 +1594,12 @@ impl Server {
                 .handle_request(PluginStep::Request, session, ctx)
                 .await?;
             if let RequestPluginResult::Respond(resp) = result {
-                ctx.state.status = Some(resp.status);
-                resp.send(session).await?;
+                // ignore status >= 900 (e.g. streaming SSE handlers writing
+                // directly to `session`)
+                if resp.status.as_u16() < 900 {
+                    ctx.state.status = Some(resp.status);
+                    resp.send(session).await?;
+                }
                 return Ok(true);
             }
             ctx.state.admin = false;
@@ -2787,6 +2791,150 @@ fn record_slow_recent_event(
         category,
         message,
     ));
+}
+
+struct LiveRequestMeta<'a> {
+    uri: &'a http::Uri,
+    path: &'a str,
+    host: &'a str,
+    client_ip: std::borrow::Cow<'a, str>,
+    latency_ms: u64,
+    resp_bytes: u64,
+}
+
+fn upstream_latency_ms(ctx: &Ctx) -> Option<u64> {
+    match (
+        ctx.get_upstream_processing_time(),
+        ctx.get_upstream_response_time(),
+    ) {
+        (Some(proc_ms), resp_ms) => {
+            Some(u64::from(proc_ms) + resp_ms.map_or(0, u64::from))
+        },
+        (None, Some(resp_ms)) => Some(u64::from(resp_ms)),
+        (None, None) => None,
+    }
+}
+
+fn build_live_request_entry(
+    server_name: &str,
+    session: &Session,
+    ctx: &Ctx,
+    meta: LiveRequestMeta<'_>,
+) -> pingap_core::LiveRequestEntry {
+    let scheme = if ctx.conn.tls_version.is_some() {
+        "https"
+    } else {
+        "http"
+    };
+    let uri = meta.uri.path_and_query().map_or_else(
+        || meta.uri.path().to_string(),
+        |pq| pq.as_str().to_string(),
+    );
+    let proto = if session.is_http2() {
+        "HTTP/2.0"
+    } else {
+        "HTTP/1.1"
+    };
+    pingap_core::LiveRequestEntry {
+        id: 0,
+        timestamp: pingap_core::now_ms(),
+        server: server_name.to_string(),
+        scheme: scheme.to_string(),
+        host: meta.host.to_string(),
+        method: session.req_header().method.as_str().to_string(),
+        uri,
+        path: meta.path.to_string(),
+        location: ctx.upstream.location.to_string(),
+        upstream: ctx.upstream.name.to_string(),
+        upstream_addr: ctx.upstream.address.to_string(),
+        status: ctx.state.status.map_or(0, |status| status.as_u16()),
+        latency_ms: meta.latency_ms,
+        upstream_latency_ms: upstream_latency_ms(ctx),
+        req_bytes: ctx.state.payload_size as u64,
+        resp_bytes: meta.resp_bytes,
+        client_ip: meta.client_ip.into_owned(),
+        request_id: ctx.state.request_id.clone(),
+        proto: proto.to_string(),
+        tls_version: ctx.conn.tls_version.as_deref().map(str::to_string),
+    }
+}
+
+fn record_request_telemetry(
+    server_name: &str,
+    session: &Session,
+    e: Option<&pingora::Error>,
+    ctx: &Ctx,
+    latency_ms: u64,
+) {
+    let traffic_enabled = pingap_performance::is_traffic_enabled();
+    let live_tail_sample = pingap_core::should_sample_live_request();
+    if !traffic_enabled && !live_tail_sample {
+        record_5xx_recent_event(server_name, session, e, ctx);
+        return;
+    }
+    let req_header = session.req_header();
+    let uri = ctx
+        .features
+        .as_ref()
+        .and_then(|features| features.original_uri.as_ref())
+        .unwrap_or(&req_header.uri);
+    let norm_path = pingap_core::normalize_path(uri.path());
+    let path = if norm_path.is_empty() {
+        "/"
+    } else {
+        norm_path.as_ref()
+    };
+    let host = pingap_core::get_host(req_header).unwrap_or_default();
+    let client_ip = match &ctx.conn.client_ip {
+        Some(ip) => std::borrow::Cow::Borrowed(ip.as_str()),
+        None => pingap_core::resolve_client_ip_str(
+            session,
+            ctx.conn.remote_addr.as_deref(),
+        ),
+    };
+    let sent_bytes = session.body_bytes_sent() as u64;
+    if traffic_enabled {
+        let user_agent = req_header
+            .headers
+            .get(http::header::USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        let referer = req_header
+            .headers
+            .get(http::header::REFERER)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        pingap_performance::record_traffic_request_with_meta(
+            ctx,
+            pingap_performance::TrafficRequestMeta {
+                host,
+                path,
+                client_ip: client_ip.as_ref(),
+                user_agent,
+                referer,
+                country: None,
+                sent_bytes,
+            },
+            e,
+        );
+    }
+    record_5xx_recent_event(server_name, session, e, ctx);
+    if live_tail_sample {
+        let entry = build_live_request_entry(
+            server_name,
+            session,
+            ctx,
+            LiveRequestMeta {
+                uri,
+                path,
+                host,
+                client_ip,
+                latency_ms,
+                resp_bytes: sent_bytes,
+            },
+        );
+        pingap_core::record_live_request(entry);
+    }
 }
 
 impl Server {
@@ -4420,12 +4568,13 @@ impl ProxyHttp for Server {
             {
                 observer.on_cache_phase(session.cache.phase());
             }
-            let host = pingap_core::get_host(session.req_header());
-            let sent_bytes = session.body_bytes_sent() as u64;
-            pingap_performance::record_traffic_request(
-                ctx, host, sent_bytes, e,
+            record_request_telemetry(
+                &self.name,
+                session,
+                e,
+                ctx,
+                request_elapsed.as_millis() as u64,
             );
-            record_5xx_recent_event(&self.name, session, e, ctx);
         }
 
         #[cfg(feature = "tracing")]
@@ -8330,6 +8479,146 @@ addr = "127.0.0.1:6188"
                     && ev.message.contains("ConnectRefused")
             })
         );
+    }
+
+    #[tokio::test]
+    async fn test_logging_live_tail_sampling_and_top_n_meta() {
+        static LIVE_TAIL_TEST_LOCK: tokio::sync::Mutex<()> =
+            tokio::sync::Mutex::const_new(());
+
+        struct ResetLiveTail;
+        impl Drop for ResetLiveTail {
+            fn drop(&mut self) {
+                pingap_core::clear_live_requests();
+                pingap_core::touch_live_tail_lease(0);
+                pingap_core::set_live_tail_sample_rate(100);
+            }
+        }
+
+        let _guard = LIVE_TAIL_TEST_LOCK.lock().await;
+        pingap_core::clear_live_requests();
+        pingap_core::touch_live_tail_lease(0);
+        pingap_core::set_live_tail_sample_rate(100);
+        let _reset = ResetLiveTail;
+
+        let server = new_server();
+
+        // 1. Inactive live tail: should_sample_live_request() is false and no entry is buffered.
+        assert_eq!(false, pingap_core::should_sample_live_request());
+        let (mut inactive_session, _client) = new_duplex_session(
+            "GET /inactive/path?token=1 HTTP/1.1\r\nHost: inactive.test\r\nUser-Agent: curl/8.0\r\nReferer: https://ref.example/page\r\nX-Forwarded-For: 198.51.100.10\r\n\r\n",
+        )
+        .await;
+        let mut inactive_ctx = Ctx::default();
+        inactive_ctx.state.status = Some(StatusCode::OK);
+        server
+            .logging(&mut inactive_session, None, &mut inactive_ctx)
+            .await;
+        assert_eq!(
+            true,
+            pingap_core::query_live_requests(&pingap_core::LiveRequestFilter {
+                limit: 50,
+                ..Default::default()
+            })
+            .is_empty()
+        );
+
+        // Top-N traffic metadata was still recorded when traffic collection is enabled.
+        let snap = pingap_performance::traffic_snapshot();
+        assert_eq!(
+            true,
+            snap.top_paths
+                .iter()
+                .any(|item| item.key == "/inactive/path")
+        );
+        assert_eq!(
+            true,
+            snap.top_client_ips
+                .iter()
+                .any(|item| item.key == "198.51.100.10")
+        );
+
+        // 2. Active live tail via subscriber: normal request is sampled and broadcast;
+        //    admin requests and subrequests are skipped.
+        let (_sub_guard, mut rx) =
+            pingap_core::subscribe_live_requests().unwrap();
+        assert_eq!(true, pingap_core::is_live_tail_active());
+
+        let (mut active_session, _client) = new_duplex_session(
+            "POST /rewritten HTTP/1.1\r\nHost: live.test\r\nUser-Agent: Mozilla/5.0\r\nX-Forwarded-For: 203.0.113.88\r\n\r\n",
+        )
+        .await;
+        let mut active_ctx = Ctx::default();
+        active_ctx.conn.tls_version = Some("TLSv1.3".into());
+        active_ctx.upstream.location = "api-loc".into();
+        active_ctx.upstream.name = "api-up".into();
+        active_ctx.upstream.address = "10.0.0.5:8080".into();
+        active_ctx.state.status = Some(StatusCode::CREATED);
+        active_ctx.state.payload_size = 256;
+        active_ctx.state.request_id = Some("req-live-1".to_string());
+        active_ctx.timing.upstream_processing = Some(12);
+        active_ctx.timing.upstream_response = Some(5);
+        active_ctx.features.get_or_insert_default().original_uri =
+            Some("/v1/items?page=2".parse().unwrap());
+        server
+            .logging(&mut active_session, None, &mut active_ctx)
+            .await;
+
+        // Admin request must NOT be recorded.
+        let (mut admin_session, _client) = new_duplex_session(
+            "GET /api/basic HTTP/1.1\r\nHost: live.test\r\n\r\n",
+        )
+        .await;
+        let mut admin_ctx = Ctx::default();
+        admin_ctx.state.admin = true;
+        admin_ctx.state.status = Some(StatusCode::OK);
+        server
+            .logging(&mut admin_session, None, &mut admin_ctx)
+            .await;
+
+        // Subrequest must NOT be recorded.
+        let (mut sub_session, _client) = new_duplex_session(
+            "GET /slice/0 HTTP/1.1\r\nHost: live.test\r\n\r\n",
+        )
+        .await;
+        sub_session.subrequest_ctx =
+            Some(Box::new(pingora::proxy::subrequest::Ctx::builder().build()));
+        let mut sub_ctx = Ctx::default();
+        sub_ctx.state.status = Some(StatusCode::OK);
+        server.logging(&mut sub_session, None, &mut sub_ctx).await;
+
+        let entries =
+            pingap_core::query_live_requests(&pingap_core::LiveRequestFilter {
+                host: Some("live.test".to_string()),
+                limit: 10,
+                ..Default::default()
+            });
+        assert_eq!(1, entries.len());
+        let entry = &entries[0];
+        assert_eq!("test", entry.server);
+        assert_eq!("https", entry.scheme);
+        assert_eq!("live.test", entry.host);
+        assert_eq!("POST", entry.method);
+        assert_eq!("/v1/items?page=2", entry.uri);
+        assert_eq!("/v1/items", entry.path);
+        assert_eq!("api-loc", entry.location);
+        assert_eq!("api-up", entry.upstream);
+        assert_eq!("10.0.0.5:8080", entry.upstream_addr);
+        assert_eq!(201, entry.status);
+        assert_eq!(Some(17), entry.upstream_latency_ms);
+        assert_eq!(256, entry.req_bytes);
+        assert_eq!("203.0.113.88", entry.client_ip);
+        assert_eq!(Some("req-live-1".to_string()), entry.request_id);
+        assert_eq!("HTTP/1.1", entry.proto);
+        assert_eq!(Some("TLSv1.3".to_string()), entry.tls_version);
+
+        let streamed = rx.try_recv().unwrap();
+        assert_eq!(entry, &streamed);
+        assert!(rx.try_recv().is_err());
+
+        drop(_sub_guard);
+        pingap_core::touch_live_tail_lease(0);
+        assert_eq!(false, pingap_core::should_sample_live_request());
     }
 
     #[tokio::test]
@@ -15758,5 +16047,112 @@ locations = ["lo"]
         proxy_task.abort();
         p_h.abort();
         b_h.abort();
+    }
+
+    #[tokio::test]
+    async fn test_serve_admin_skips_send_for_status_900_plus() {
+        use async_trait::async_trait;
+        use bytes::Bytes;
+
+        struct StreamingAdminPlugin {
+            streamed: bool,
+        }
+
+        #[async_trait]
+        impl Plugin for StreamingAdminPlugin {
+            fn config_key(&self) -> std::borrow::Cow<'_, str> {
+                std::borrow::Cow::Borrowed("admin-test")
+            }
+
+            async fn handle_request(
+                &self,
+                _step: PluginStep,
+                session: &mut Session,
+                ctx: &mut Ctx,
+            ) -> pingora::Result<RequestPluginResult> {
+                if self.streamed {
+                    let header = ResponseHeader::build(200, None).unwrap();
+                    session
+                        .write_response_header(Box::new(header), false)
+                        .await?;
+                    session
+                        .write_response_body(
+                            Some(Bytes::from_static(b"data: ok\n\n")),
+                            true,
+                        )
+                        .await?;
+                    session.finish_body().await?;
+                    ctx.state.status = Some(StatusCode::OK);
+                    return Ok(RequestPluginResult::Respond(
+                        pingap_core::HttpResponse {
+                            status: StatusCode::from_u16(999).unwrap(),
+                            ..Default::default()
+                        },
+                    ));
+                }
+                Ok(RequestPluginResult::Respond(
+                    pingap_core::HttpResponse::builder(StatusCode::OK)
+                        .body("normal")
+                        .finish(),
+                ))
+            }
+        }
+
+        struct AdminProvider(Arc<dyn Plugin>);
+        impl PluginProvider for AdminProvider {
+            fn get(&self, name: &str) -> Option<Arc<dyn Plugin>> {
+                (name == "pingap:admin").then(|| self.0.clone())
+            }
+        }
+
+        // 1. Streaming plugin returning status 999 skips resp.send and keeps ctx.state.status.
+        let srv_stream = new_multi_server_with_plugin(
+            TEST_TOML,
+            Some(Arc::new(AdminProvider(Arc::new(StreamingAdminPlugin {
+                streamed: true,
+            })))),
+        );
+        let (mut session, client) =
+            new_duplex_session("GET /api/debug/requests/stream HTTP/1.1\r\nHost: admin.test\r\n\r\n")
+                .await;
+        let mut ctx = Ctx::default();
+        assert_eq!(
+            true,
+            srv_stream
+                .serve_admin(&mut session, &mut ctx)
+                .await
+                .unwrap()
+        );
+        drop(session);
+        assert_eq!(Some(StatusCode::OK), ctx.state.status);
+        let raw = read_response(client).await;
+        assert!(raw.starts_with("HTTP/1.1 200 OK"), "{raw}");
+        assert!(raw.contains("data: ok\n\n"), "{raw}");
+        assert_eq!(false, raw.contains("999"), "{raw}");
+
+        // 2. Normal response (< 900) sends and updates ctx.state.status as before.
+        let srv_normal = new_multi_server_with_plugin(
+            TEST_TOML,
+            Some(Arc::new(AdminProvider(Arc::new(StreamingAdminPlugin {
+                streamed: false,
+            })))),
+        );
+        let (mut session, client) = new_duplex_session(
+            "GET /api/basic HTTP/1.1\r\nHost: admin.test\r\n\r\n",
+        )
+        .await;
+        let mut ctx = Ctx::default();
+        assert_eq!(
+            true,
+            srv_normal
+                .serve_admin(&mut session, &mut ctx)
+                .await
+                .unwrap()
+        );
+        drop(session);
+        assert_eq!(Some(StatusCode::OK), ctx.state.status);
+        let raw = read_response(client).await;
+        assert!(raw.starts_with("HTTP/1.1 200 OK"), "{raw}");
+        assert!(raw.ends_with("normal"), "{raw}");
     }
 }

@@ -259,6 +259,8 @@ export default function Plugins() {
     clock_skew: newZodDuration().optional(),
     database_refresh: newZodDuration().optional(),
     session_ttl: newZodDuration().optional(),
+    ban_duration: newZodDuration().optional(),
+    window: newZodDuration().optional(),
   });
   let key = `${currentPlugin}-${version}`;
   if (currentPlugin == newPlugin) {

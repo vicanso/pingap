@@ -3,6 +3,13 @@ import { create } from "zustand";
 
 export type TrafficWindow = "15m" | "1h" | "24h" | "7d";
 
+export interface TopTrafficItem {
+  key: string;
+  requests: number;
+  errors: number;
+  bytes: number;
+}
+
 export interface StreamTrafficSummary {
   active_connections: number;
   connections_total: number;
@@ -67,6 +74,13 @@ export interface TrafficSnapshot {
   upstreams: Record<string, UpstreamTraffic>;
   streams?: Record<string, StreamTrafficSummary>;
   cache_memory_evictions?: number;
+  top_client_ips?: TopTrafficItem[];
+  top_paths?: TopTrafficItem[];
+  top_ua_categories?: TopTrafficItem[];
+  top_referers?: TopTrafficItem[]; // spellchecker:disable-line
+  top_countries?: TopTrafficItem[];
+  bot_requests?: number;
+  bot_ratio?: number;
 }
 
 /** Formats a byte count into `0 B` or 1-decimal binary units (`KiB`..`TiB`). */

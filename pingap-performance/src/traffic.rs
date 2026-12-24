@@ -21,6 +21,11 @@
 //! memory remains strictly bounded even with 7 days of per-host, per-location,
 //! and per-upstream history.
 
+use crate::top_n::{
+    PersistedTopNBucket, TopNCollector, TopNRecord, TopStat, TopTrafficItem,
+    TrafficRequestMeta, UaCategory, classify_user_agent, normalize_client_ip,
+    normalize_country, normalize_path, normalize_referer,
+};
 use ahash::AHashMap;
 use arc_swap::{ArcSwap, ArcSwapOption};
 use parking_lot::Mutex;
@@ -42,13 +47,13 @@ pub const UNMATCHED_KEY: &str = "(unmatched)";
 /// Reserved key for matched requests whose host was empty or exceeded the host cap.
 pub const OTHER_KEY: &str = "(other)";
 
-const SHARDS: usize = 16;
+pub(crate) const SHARDS: usize = 16;
 const HOT_SLOTS: usize = 8;
-const TIER_COUNT: usize = 4;
-const TIER_INTERVALS: [u64; TIER_COUNT] = [10, 60, 600, 3_600];
-const TIER_BUCKETS: [usize; TIER_COUNT] = [90, 60, 144, 168];
+pub(crate) const TIER_COUNT: usize = 4;
+pub(crate) const TIER_INTERVALS: [u64; TIER_COUNT] = [10, 60, 600, 3_600];
+pub(crate) const TIER_BUCKETS: [usize; TIER_COUNT] = [90, 60, 144, 168];
 const SEVEN_DAYS_SECS: u64 = 7 * 86_400;
-const EMPTY_EPOCH: u64 = u64::MAX;
+pub(crate) const EMPTY_EPOCH: u64 = u64::MAX;
 
 /// Upper bounds of the latency histogram per bucket, in milliseconds.
 /// The trailing slot captures everything above 10_000 ms.
@@ -64,7 +69,7 @@ thread_local! {
 }
 
 #[inline]
-fn current_shard() -> usize {
+pub(crate) fn current_shard() -> usize {
     SHARD_INDEX.with(|idx| *idx)
 }
 
@@ -105,7 +110,7 @@ impl TrafficWindow {
         }
     }
 
-    const fn tier_index(self) -> usize {
+    pub(crate) const fn tier_index(self) -> usize {
         match self {
             Self::FifteenMinutes => 0,
             Self::OneHour => 1,
@@ -173,12 +178,16 @@ fn atomic_max(target: &AtomicU64, value: u64) {
 }
 
 #[inline]
-fn tier_epoch(epoch10: u64, tier: usize) -> u64 {
+pub(crate) fn tier_epoch(epoch10: u64, tier: usize) -> u64 {
     (epoch10 * TRAFFIC_INTERVAL) / TIER_INTERVALS[tier]
 }
 
 #[inline]
-fn window_bounds(now: u64, interval: u64, buckets: usize) -> (u64, u64) {
+pub(crate) fn window_bounds(
+    now: u64,
+    interval: u64,
+    buckets: usize,
+) -> (u64, u64) {
     let last = now / interval;
     let first = (last + 1).saturating_sub(buckets as u64);
     (first, last)
@@ -196,6 +205,7 @@ struct GlobalDelta {
     histogram: [u64; HIST_LEN],
     llm_prompt_tokens: u64,
     llm_completion_tokens: u64,
+    ua_categories: [TopStat; UaCategory::COUNT],
 }
 
 #[repr(align(128))]
@@ -212,6 +222,7 @@ struct GlobalHotSlot {
     latency_histogram: [AtomicU64; HIST_LEN],
     llm_prompt_tokens: AtomicU64,
     llm_completion_tokens: AtomicU64,
+    ua_categories: [[AtomicU64; 3]; UaCategory::COUNT],
 }
 
 impl Default for GlobalHotSlot {
@@ -229,6 +240,9 @@ impl Default for GlobalHotSlot {
             latency_histogram: std::array::from_fn(|_| AtomicU64::new(0)),
             llm_prompt_tokens: AtomicU64::new(0),
             llm_completion_tokens: AtomicU64::new(0),
+            ua_categories: std::array::from_fn(|_| {
+                std::array::from_fn(|_| AtomicU64::new(0))
+            }),
         }
     }
 }
@@ -260,6 +274,15 @@ impl GlobalHotSlot {
             self.llm_completion_tokens
                 .fetch_add(req.llm_completion_tokens, Ordering::Relaxed);
         }
+        let ua_idx = req.ua_category as usize;
+        self.ua_categories[ua_idx][0].fetch_add(1, Ordering::Relaxed);
+        if req.is_error {
+            self.ua_categories[ua_idx][1].fetch_add(1, Ordering::Relaxed);
+        }
+        if req.tx_bytes > 0 {
+            self.ua_categories[ua_idx][2]
+                .fetch_add(req.tx_bytes, Ordering::Relaxed);
+        }
         self.dirty.store(true, Ordering::Release);
     }
 
@@ -283,6 +306,11 @@ impl GlobalHotSlot {
             llm_completion_tokens: self
                 .llm_completion_tokens
                 .swap(0, Ordering::Relaxed),
+            ua_categories: std::array::from_fn(|i| TopStat {
+                requests: self.ua_categories[i][0].swap(0, Ordering::Relaxed),
+                errors: self.ua_categories[i][1].swap(0, Ordering::Relaxed),
+                bytes: self.ua_categories[i][2].swap(0, Ordering::Relaxed),
+            }),
         }
     }
 }
@@ -300,6 +328,7 @@ struct GlobalHistBucket {
     histogram: [u64; HIST_LEN],
     llm_prompt_tokens: u64,
     llm_completion_tokens: u64,
+    ua_categories: [TopStat; UaCategory::COUNT],
 }
 
 impl Default for GlobalHistBucket {
@@ -316,6 +345,7 @@ impl Default for GlobalHistBucket {
             histogram: [0; HIST_LEN],
             llm_prompt_tokens: 0,
             llm_completion_tokens: 0,
+            ua_categories: [TopStat::default(); UaCategory::COUNT],
         }
     }
 }
@@ -497,6 +527,11 @@ impl HistBucket for GlobalHistBucket {
         }
         self.llm_prompt_tokens += d.llm_prompt_tokens;
         self.llm_completion_tokens += d.llm_completion_tokens;
+        for (dst, src) in self.ua_categories.iter_mut().zip(&d.ua_categories) {
+            dst.requests += src.requests;
+            dst.errors += src.errors;
+            dst.bytes += src.bytes;
+        }
     }
 
     fn is_empty(&self) -> bool {
@@ -506,6 +541,7 @@ impl HistBucket for GlobalHistBucket {
             && self.latency_count == 0
             && self.llm_prompt_tokens == 0
             && self.llm_completion_tokens == 0
+            && self.ua_categories.iter().all(|c| c.requests == 0)
     }
 }
 
@@ -622,6 +658,11 @@ impl<B: HistBucket> TierHistory<B> {
 type GlobalShard = [GlobalHotSlot; HOT_SLOTS];
 type EntityShard = [EntityHotSlot; HOT_SLOTS];
 
+struct GlobalExport {
+    global: [Vec<PersistedGlobalBucket>; TIER_COUNT],
+    ua_categories: [Vec<PersistedTopNBucket>; TIER_COUNT],
+}
+
 struct GlobalCollector {
     shards: Box<[GlobalShard]>,
     history: Mutex<TierHistory<GlobalHistBucket>>,
@@ -705,6 +746,7 @@ impl GlobalCollector {
         let (first, last) = window_bounds(now, interval, window.buckets());
         let history = self.history.lock();
         let ring = &history.tiers[window.tier_index()];
+        let mut ua_totals = [TopStat::default(); UaCategory::COUNT];
         for epoch in first..=last {
             snapshot.time.push(epoch * interval);
             let Some(b) = ring.get(epoch) else {
@@ -730,14 +772,43 @@ impl GlobalCollector {
             ));
             snapshot.llm_prompt_tokens.push(b.llm_prompt_tokens);
             snapshot.llm_completion_tokens.push(b.llm_completion_tokens);
+            for (dst, src) in ua_totals.iter_mut().zip(&b.ua_categories) {
+                dst.requests += src.requests;
+                dst.errors += src.errors;
+                dst.bytes += src.bytes;
+            }
         }
+        let total_requests: u64 = snapshot.requests.iter().sum();
+        let bot_requests = ua_totals[UaCategory::Bot as usize].requests;
+        snapshot.bot_requests = bot_requests;
+        snapshot.bot_ratio = if total_requests == 0 {
+            0.0
+        } else {
+            bot_requests as f64 / total_requests as f64
+        };
+        let mut cat_items: Vec<TopTrafficItem> = UaCategory::ALL
+            .into_iter()
+            .filter_map(|cat| {
+                let stat = ua_totals[cat as usize];
+                (stat.requests > 0).then(|| TopTrafficItem {
+                    key: cat.as_str().to_string(),
+                    requests: stat.requests,
+                    errors: stat.errors,
+                    bytes: stat.bytes,
+                })
+            })
+            .collect();
+        cat_items.sort_by(|a, b| {
+            b.requests.cmp(&a.requests).then_with(|| a.key.cmp(&b.key))
+        });
+        snapshot.top_ua_categories = cat_items;
     }
 
     fn export_from_history(
         history: &TierHistory<GlobalHistBucket>,
         now: u64,
-    ) -> [Vec<PersistedGlobalBucket>; TIER_COUNT] {
-        std::array::from_fn(|t| {
+    ) -> GlobalExport {
+        let global = std::array::from_fn(|t| {
             let (first, last) =
                 window_bounds(now, TIER_INTERVALS[t], TIER_BUCKETS[t]);
             history.tiers[t]
@@ -757,19 +828,51 @@ impl GlobalCollector {
                     llm_completion_tokens: b.llm_completion_tokens,
                 })
                 .collect()
-        })
+        });
+        let ua_categories = std::array::from_fn(|t| {
+            let (first, last) =
+                window_bounds(now, TIER_INTERVALS[t], TIER_BUCKETS[t]);
+            history.tiers[t]
+                .iter_valid(first, last)
+                .into_iter()
+                .filter_map(|b| {
+                    let mut items: Vec<TopTrafficItem> = UaCategory::ALL
+                        .into_iter()
+                        .filter_map(|cat| {
+                            let stat = b.ua_categories[cat as usize];
+                            (stat.requests > 0).then(|| TopTrafficItem {
+                                key: cat.as_str().to_string(),
+                                requests: stat.requests,
+                                errors: stat.errors,
+                                bytes: stat.bytes,
+                            })
+                        })
+                        .collect();
+                    items.sort_by(|a, b| {
+                        b.requests
+                            .cmp(&a.requests)
+                            .then_with(|| a.key.cmp(&b.key))
+                    });
+                    (!items.is_empty()).then_some(PersistedTopNBucket {
+                        epoch: b.epoch,
+                        items,
+                    })
+                })
+                .collect()
+        });
+        GlobalExport {
+            global,
+            ua_categories,
+        }
     }
 
-    fn export(&self, now: u64) -> [Vec<PersistedGlobalBucket>; TIER_COUNT] {
+    fn export(&self, now: u64) -> GlobalExport {
         self.fold();
         let history = self.history.lock();
         Self::export_from_history(&history, now)
     }
 
-    fn take_export_if_dirty(
-        &self,
-        now: u64,
-    ) -> Option<[Vec<PersistedGlobalBucket>; TIER_COUNT]> {
+    fn take_export_if_dirty(&self, now: u64) -> Option<GlobalExport> {
         self.fold();
         let mut history = self.history.lock();
         if !history.persist_dirty {
@@ -782,6 +885,7 @@ impl GlobalCollector {
     fn import(
         &self,
         tiers: &[Vec<PersistedGlobalBucket>; TIER_COUNT],
+        ua_tiers: &[Vec<PersistedTopNBucket>; TIER_COUNT],
         now: u64,
     ) {
         let mut history = self.history.lock();
@@ -803,6 +907,30 @@ impl GlobalCollector {
                     histogram: b.histogram,
                     llm_prompt_tokens: b.llm_prompt_tokens,
                     llm_completion_tokens: b.llm_completion_tokens,
+                    ua_categories: [TopStat::default(); UaCategory::COUNT],
+                };
+                history.tiers[t].merge(b.epoch, &delta);
+            }
+        }
+        for (t, buckets) in ua_tiers.iter().enumerate() {
+            let (first, last) =
+                window_bounds(now, TIER_INTERVALS[t], TIER_BUCKETS[t]);
+            for b in buckets {
+                if b.epoch < first || b.epoch > last + 1 {
+                    continue;
+                }
+                let mut ua_categories = [TopStat::default(); UaCategory::COUNT];
+                for item in &b.items {
+                    if let Some(cat) = UaCategory::parse(&item.key) {
+                        let dst = &mut ua_categories[cat as usize];
+                        dst.requests += item.requests;
+                        dst.errors += item.errors;
+                        dst.bytes += item.bytes;
+                    }
+                }
+                let delta = GlobalDelta {
+                    ua_categories,
+                    ..Default::default()
                 };
                 history.tiers[t].merge(b.epoch, &delta);
             }
@@ -1231,6 +1359,7 @@ struct Traffic {
     hosts: EntityMap,
     locations: EntityMap,
     upstreams: EntityMap,
+    top_n: ArcSwapOption<TopNCollector>,
 }
 
 static TRAFFIC: LazyLock<Traffic> = LazyLock::new(Traffic::new);
@@ -1243,6 +1372,7 @@ impl Traffic {
             hosts: EntityMap::new(Some(MAX_TRACKED_HOSTS)),
             locations: EntityMap::new(None),
             upstreams: EntityMap::new(None),
+            top_n: ArcSwapOption::from_pointee(TopNCollector::new()),
         }
     }
 
@@ -1256,19 +1386,25 @@ impl Traffic {
             if !was || self.global.load().is_none() {
                 self.global.store(Some(Arc::new(GlobalCollector::new())));
             }
+            if !was || self.top_n.load().is_none() {
+                self.top_n.store(Some(Arc::new(TopNCollector::new())));
+            }
         } else {
             self.global.store(None);
             self.hosts.clear();
             self.locations.clear();
             self.upstreams.clear();
+            self.top_n.store(None);
         }
     }
 
     fn clear(&self) {
         if self.is_enabled() {
             self.global.store(Some(Arc::new(GlobalCollector::new())));
+            self.top_n.store(Some(Arc::new(TopNCollector::new())));
         } else {
             self.global.store(None);
+            self.top_n.store(None);
         }
         self.hosts.clear();
         self.locations.clear();
@@ -1303,10 +1439,16 @@ impl Traffic {
         let Some(global) = guard.as_deref() else {
             return 0;
         };
+        let top_n_bytes = self
+            .top_n
+            .load()
+            .as_deref()
+            .map_or(0, TopNCollector::memory_bytes);
         global.memory_bytes()
             + self.hosts.memory_bytes()
             + self.locations.memory_bytes()
             + self.upstreams.memory_bytes()
+            + top_n_bytes
     }
 
     fn record(&self, now: u64, request: &Request<'_>) {
@@ -1319,6 +1461,20 @@ impl Traffic {
         };
         let epoch10 = now / TRAFFIC_INTERVAL;
         global.record(epoch10, request);
+
+        if let Some(top_n) = self.top_n.load().as_deref() {
+            top_n.record(
+                epoch10,
+                &TopNRecord {
+                    path: request.path,
+                    client_ip: request.client_ip,
+                    referer: Cow::Borrowed(request.referer.as_ref()),
+                    country: request.country,
+                    is_error: request.is_error,
+                    bytes: request.tx_bytes,
+                },
+            );
+        }
 
         let err_4xx =
             u64::from(request.status.is_some_and(|s| (400..500).contains(&s)));
@@ -1423,6 +1579,9 @@ impl Traffic {
         snapshot.hosts = self.hosts.collect_entities(now, window);
         snapshot.locations = self.locations.collect_entities(now, window);
         snapshot.upstreams = self.upstreams.collect_upstreams(now, window);
+        if let Some(top_n) = self.top_n.load().as_deref() {
+            top_n.fill_snapshot(now, window, &mut snapshot);
+        }
         snapshot.memory_bytes = self.memory_bytes();
         snapshot
     }
@@ -1443,13 +1602,27 @@ impl Traffic {
                 ..Default::default()
             };
         };
+        let global_export = global.export(now);
+        let top_n_export = self
+            .top_n
+            .load()
+            .as_deref()
+            .map(|t| t.export(now))
+            .unwrap_or_default();
         TrafficPersistedState {
             version: 1,
             saved_at: now,
-            global: global.export(now),
+            global: global_export.global,
             hosts: self.hosts.export(now),
             locations: self.locations.export(now),
             upstreams: self.upstreams.export(now),
+            top_client_ips: top_n_export.client_ips,
+            top_paths: top_n_export.paths,
+            top_ua_categories: global_export.ua_categories,
+            // spellchecker:off
+            top_referers: top_n_export.referrers,
+            // spellchecker:on
+            top_countries: top_n_export.countries,
         }
     }
 
@@ -1462,14 +1635,27 @@ impl Traffic {
         }
         let guard = self.global.load();
         let global = guard.as_deref()?;
-        let global_tiers = global.take_export_if_dirty(now)?;
+        let global_export = global.take_export_if_dirty(now)?;
+        let top_n_export = self
+            .top_n
+            .load()
+            .as_deref()
+            .map(|t| t.export(now))
+            .unwrap_or_default();
         Some(TrafficPersistedState {
             version: 1,
             saved_at: now,
-            global: global_tiers,
+            global: global_export.global,
             hosts: self.hosts.export(now),
             locations: self.locations.export(now),
             upstreams: self.upstreams.export(now),
+            top_client_ips: top_n_export.client_ips,
+            top_paths: top_n_export.paths,
+            top_ua_categories: global_export.ua_categories,
+            // spellchecker:off
+            top_referers: top_n_export.referrers,
+            // spellchecker:on
+            top_countries: top_n_export.countries,
         })
     }
 
@@ -1484,14 +1670,28 @@ impl Traffic {
         if self.global.load().is_none() {
             self.global.store(Some(Arc::new(GlobalCollector::new())));
         }
+        if self.top_n.load().is_none() {
+            self.top_n.store(Some(Arc::new(TopNCollector::new())));
+        }
         let guard = self.global.load();
         let Some(global) = guard.as_deref() else {
             return;
         };
-        global.import(&state.global, now);
+        global.import(&state.global, &state.top_ua_categories, now);
         self.hosts.import(&state.hosts, now);
         self.locations.import(&state.locations, now);
         self.upstreams.import(&state.upstreams, now);
+        if let Some(top_n) = self.top_n.load().as_deref() {
+            // spellchecker:off
+            top_n.import(
+                now,
+                &state.top_client_ips,
+                &state.top_paths,
+                &state.top_referers,
+                &state.top_countries,
+            );
+            // spellchecker:on
+        }
     }
 }
 
@@ -1530,6 +1730,35 @@ struct Request<'a> {
     fallback_from: Option<&'a str>,
     llm_prompt_tokens: u64,
     llm_completion_tokens: u64,
+    is_error: bool,
+    ua_category: UaCategory,
+    path: &'a str,
+    client_ip: Option<&'a str>,
+    referer: Cow<'a, str>,
+    country: Option<&'a str>,
+}
+
+impl Default for Request<'_> {
+    fn default() -> Self {
+        Self {
+            status: None,
+            latency: None,
+            host: None,
+            location: "",
+            rx_bytes: 0,
+            tx_bytes: 0,
+            upstream: None,
+            fallback_from: None,
+            llm_prompt_tokens: 0,
+            llm_completion_tokens: 0,
+            is_error: false,
+            ua_category: UaCategory::Other,
+            path: "/",
+            client_ip: None,
+            referer: Cow::Borrowed("(direct)"),
+            country: None,
+        }
+    }
 }
 
 impl<'a> Request<'a> {
@@ -1550,10 +1779,9 @@ impl<'a> Request<'a> {
         }
     }
 
-    fn of(
+    fn of_meta(
         ctx: &'a Ctx,
-        host: Option<&'a str>,
-        sent_bytes: u64,
+        meta: &TrafficRequestMeta<'a>,
         error: Option<&pingora::Error>,
     ) -> Self {
         let client_gone = error.is_some_and(|err| {
@@ -1576,6 +1804,9 @@ impl<'a> Request<'a> {
             });
         let status = ctx.state.status.map(|status| status.as_u16());
         let usage = ctx.features.as_ref().and_then(|f| f.llm_usage);
+        let is_error = status.is_some_and(|code| code >= 500)
+            || (error.is_some() && !client_gone);
+        let host = (!meta.host.trim().is_empty()).then_some(meta.host);
         Self {
             status,
             latency: (status != Some(101))
@@ -1583,7 +1814,7 @@ impl<'a> Request<'a> {
             host,
             location: ctx.upstream.location.as_ref(),
             rx_bytes: ctx.state.payload_size as u64,
-            tx_bytes: sent_bytes,
+            tx_bytes: meta.sent_bytes,
             upstream,
             fallback_from: ctx
                 .upstream
@@ -1594,7 +1825,31 @@ impl<'a> Request<'a> {
             llm_completion_tokens: usage
                 .and_then(|u| u.completion_tokens)
                 .unwrap_or(0),
+            is_error,
+            ua_category: classify_user_agent(meta.user_agent),
+            path: normalize_path(meta.path),
+            client_ip: normalize_client_ip(meta.client_ip),
+            referer: normalize_referer(meta.referer),
+            country: normalize_country(meta.country),
         }
+    }
+
+    #[cfg(test)]
+    fn of(
+        ctx: &'a Ctx,
+        host: Option<&'a str>,
+        sent_bytes: u64,
+        error: Option<&pingora::Error>,
+    ) -> Self {
+        Self::of_meta(
+            ctx,
+            &TrafficRequestMeta {
+                host: host.unwrap_or_default(),
+                sent_bytes,
+                ..Default::default()
+            },
+            error,
+        )
     }
 }
 
@@ -1649,13 +1904,29 @@ pub fn record_traffic_request(
     sent_bytes: u64,
     error: Option<&pingora::Error>,
 ) {
+    record_traffic_request_with_meta(
+        ctx,
+        TrafficRequestMeta {
+            host: host.unwrap_or_default(),
+            sent_bytes,
+            ..Default::default()
+        },
+        error,
+    );
+}
+
+/// Records the request of `ctx` together with full request metadata (`host`,
+/// `path`, `client_ip`, `user_agent`, `referer`, `country`, `sent_bytes`) for
+/// multi-window dashboard and Top-N analytics.
+pub fn record_traffic_request_with_meta(
+    ctx: &Ctx,
+    meta: TrafficRequestMeta<'_>,
+    err: Option<&pingora::Error>,
+) {
     if !TRAFFIC.is_enabled() {
         return;
     }
-    TRAFFIC.record(
-        pingap_core::now_sec(),
-        &Request::of(ctx, host, sent_bytes, error),
-    );
+    TRAFFIC.record(pingap_core::now_sec(), &Request::of_meta(ctx, &meta, err));
 }
 
 fn summarize_streams(
@@ -1680,7 +1951,7 @@ fn summarize_streams(
 }
 
 /// Aggregated Layer 4 stream connection and byte counts for one stream listener.
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreamTrafficSummary {
     pub active_connections: i64,
     pub connections_total: u64,
@@ -1689,7 +1960,7 @@ pub struct StreamTrafficSummary {
 }
 
 /// Per-host or per-location traffic series over the requested [`TrafficWindow`].
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct EntityTraffic {
     pub requests: Vec<u64>,
     pub status_4xx: Vec<u64>,
@@ -1719,7 +1990,7 @@ impl EntityTraffic {
 }
 
 /// Multi-window traffic analytics snapshot returned by `/api/traffic` and MCP.
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct TrafficSnapshot {
     pub enabled: bool,
     pub window: String,
@@ -1751,6 +2022,22 @@ pub struct TrafficSnapshot {
     pub upstreams: BTreeMap<String, UpstreamTraffic>,
     pub streams: BTreeMap<String, StreamTrafficSummary>,
     pub cache_memory_evictions: u64,
+    #[serde(default)]
+    pub top_client_ips: Vec<TopTrafficItem>,
+    #[serde(default)]
+    pub top_paths: Vec<TopTrafficItem>,
+    #[serde(default)]
+    pub top_ua_categories: Vec<TopTrafficItem>,
+    // spellchecker:off
+    #[serde(default)]
+    pub top_referers: Vec<TopTrafficItem>,
+    // spellchecker:on
+    #[serde(default)]
+    pub top_countries: Vec<TopTrafficItem>,
+    #[serde(default)]
+    pub bot_requests: u64,
+    #[serde(default)]
+    pub bot_ratio: f64,
 }
 
 impl TrafficSnapshot {
@@ -1776,7 +2063,7 @@ impl TrafficSnapshot {
 }
 
 /// Per-upstream traffic series over the requested [`TrafficWindow`].
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct UpstreamTraffic {
     pub requests: Vec<u64>,
     pub errors: Vec<u64>,
@@ -1879,6 +2166,18 @@ pub struct TrafficPersistedState {
     pub locations: BTreeMap<String, PersistedEntityState>,
     #[serde(default)]
     pub upstreams: BTreeMap<String, PersistedEntityState>,
+    #[serde(default)]
+    pub top_client_ips: [Vec<PersistedTopNBucket>; TIER_COUNT],
+    #[serde(default)]
+    pub top_paths: [Vec<PersistedTopNBucket>; TIER_COUNT],
+    #[serde(default)]
+    pub top_ua_categories: [Vec<PersistedTopNBucket>; TIER_COUNT],
+    // spellchecker:off
+    #[serde(default)]
+    pub top_referers: [Vec<PersistedTopNBucket>; TIER_COUNT],
+    // spellchecker:on
+    #[serde(default)]
+    pub top_countries: [Vec<PersistedTopNBucket>; TIER_COUNT],
 }
 
 /// Snapshot for the default 15-minute window.
@@ -1913,6 +2212,7 @@ pub fn import_traffic_persisted_state(state: &TrafficPersistedState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::top_n::MAX_TOP_N_ITEMS;
     use pretty_assertions::assert_eq;
 
     fn request(status: u16, latency: u64) -> Request<'static> {
@@ -1921,12 +2221,8 @@ mod tests {
             latency: Some(latency),
             host: Some("app.example.com"),
             location: "web",
-            rx_bytes: 0,
-            tx_bytes: 0,
-            upstream: None,
-            fallback_from: None,
-            llm_prompt_tokens: 0,
-            llm_completion_tokens: 0,
+            is_error: status >= 500,
+            ..Default::default()
         }
     }
 
@@ -1940,12 +2236,9 @@ mod tests {
             latency,
             host: Some("api.example.com"),
             location: "api_loc",
-            rx_bytes: 0,
-            tx_bytes: 0,
             upstream: Some((name, UpstreamRequest { error, latency })),
-            fallback_from: None,
-            llm_prompt_tokens: 0,
-            llm_completion_tokens: 0,
+            is_error: error,
+            ..Default::default()
         }
     }
 
@@ -2001,14 +2294,7 @@ mod tests {
             &Request {
                 status: None,
                 latency: Some(7),
-                host: None,
-                location: "",
-                rx_bytes: 0,
-                tx_bytes: 0,
-                upstream: None,
-                fallback_from: None,
-                llm_prompt_tokens: 0,
-                llm_completion_tokens: 0,
+                ..Default::default()
             },
         );
         // a WebSocket of an hour: counted, its time not
@@ -2016,15 +2302,7 @@ mod tests {
             now + 10,
             &Request {
                 status: Some(101),
-                latency: None,
-                host: None,
-                location: "",
-                rx_bytes: 0,
-                tx_bytes: 0,
-                upstream: None,
-                fallback_from: None,
-                llm_prompt_tokens: 0,
-                llm_completion_tokens: 0,
+                ..Default::default()
             },
         );
 
@@ -2386,6 +2664,8 @@ mod tests {
                             fallback_from: None,
                             llm_prompt_tokens: 0,
                             llm_completion_tokens: 0,
+                            is_error: is_err,
+                            ..Default::default()
                         },
                     );
                 }
@@ -2752,5 +3032,670 @@ mod tests {
         );
         let expected = total_ops + (threads as u64) + 1;
         assert_eq!(expected, snap.requests.iter().sum::<u64>());
+    }
+
+    mod test_json {
+        use serde::Deserialize;
+        use serde::de::value::{
+            Error as DeError, MapDeserializer, SeqDeserializer,
+        };
+        use serde::de::{Error as _, IntoDeserializer};
+
+        #[derive(Clone)]
+        enum JsonVal {
+            Null,
+            Bool(bool),
+            U64(u64),
+            F64(f64),
+            Str(String),
+            Arr(Vec<JsonVal>),
+            Obj(Vec<(String, JsonVal)>),
+        }
+
+        impl<'de> IntoDeserializer<'de, DeError> for JsonVal {
+            type Deserializer = Self;
+
+            fn into_deserializer(self) -> Self::Deserializer {
+                self
+            }
+        }
+
+        impl<'de> serde::Deserializer<'de> for JsonVal {
+            type Error = DeError;
+
+            fn deserialize_any<V>(
+                self,
+                visitor: V,
+            ) -> Result<V::Value, Self::Error>
+            where
+                V: serde::de::Visitor<'de>,
+            {
+                match self {
+                    Self::Null => visitor.visit_unit(),
+                    Self::Bool(v) => visitor.visit_bool(v),
+                    Self::U64(v) => visitor.visit_u64(v),
+                    Self::F64(v) => visitor.visit_f64(v),
+                    Self::Str(v) => visitor.visit_string(v),
+                    Self::Arr(v) => {
+                        visitor.visit_seq(SeqDeserializer::new(v.into_iter()))
+                    },
+                    Self::Obj(v) => {
+                        visitor.visit_map(MapDeserializer::new(v.into_iter()))
+                    },
+                }
+            }
+
+            fn deserialize_option<V>(
+                self,
+                visitor: V,
+            ) -> Result<V::Value, Self::Error>
+            where
+                V: serde::de::Visitor<'de>,
+            {
+                match self {
+                    Self::Null => visitor.visit_none(),
+                    other => visitor.visit_some(other),
+                }
+            }
+
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char str string
+                bytes byte_buf unit unit_struct newtype_struct seq tuple
+                tuple_struct map struct enum identifier ignored_any
+            }
+        }
+
+        struct Parser<'a> {
+            bytes: &'a [u8],
+            pos: usize,
+        }
+
+        impl<'a> Parser<'a> {
+            fn skip_ws(&mut self) {
+                while self.pos < self.bytes.len()
+                    && self.bytes[self.pos].is_ascii_whitespace()
+                {
+                    self.pos += 1;
+                }
+            }
+
+            fn next_byte(&mut self) -> Option<u8> {
+                self.skip_ws();
+                self.bytes.get(self.pos).copied()
+            }
+
+            fn parse_str(&mut self) -> Result<String, DeError> {
+                self.skip_ws();
+                if self.bytes.get(self.pos) != Some(&b'"') {
+                    return Err(DeError::custom("expected '\"'"));
+                }
+                self.pos += 1;
+                let start = self.pos;
+                while self.pos < self.bytes.len()
+                    && self.bytes[self.pos] != b'"'
+                {
+                    if self.bytes[self.pos] == b'\\' {
+                        self.pos += 1;
+                    }
+                    self.pos += 1;
+                }
+                let s = std::str::from_utf8(&self.bytes[start..self.pos])
+                    .map_err(DeError::custom)?;
+                self.pos += 1;
+                Ok(s.to_string())
+            }
+
+            fn parse_num(&mut self) -> Result<JsonVal, DeError> {
+                let start = self.pos;
+                while self.pos < self.bytes.len()
+                    && (self.bytes[self.pos].is_ascii_digit()
+                        || self.bytes[self.pos] == b'.')
+                {
+                    self.pos += 1;
+                }
+                let s = std::str::from_utf8(&self.bytes[start..self.pos])
+                    .map_err(DeError::custom)?;
+                if s.contains('.') {
+                    s.parse::<f64>().map(JsonVal::F64).map_err(DeError::custom)
+                } else {
+                    s.parse::<u64>().map(JsonVal::U64).map_err(DeError::custom)
+                }
+            }
+
+            fn parse_array(&mut self) -> Result<JsonVal, DeError> {
+                self.pos += 1;
+                let mut arr = Vec::new();
+                while self.next_byte() != Some(b']') {
+                    arr.push(self.parse_value()?);
+                    if self.next_byte() == Some(b',') {
+                        self.pos += 1;
+                    }
+                }
+                self.pos += 1;
+                Ok(JsonVal::Arr(arr))
+            }
+
+            fn parse_object(&mut self) -> Result<JsonVal, DeError> {
+                self.pos += 1;
+                let mut obj = Vec::new();
+                while self.next_byte() != Some(b'}') {
+                    let key = self.parse_str()?;
+                    if self.next_byte() != Some(b':') {
+                        return Err(DeError::custom("expected ':'"));
+                    }
+                    self.pos += 1;
+                    let val = self.parse_value()?;
+                    obj.push((key, val));
+                    if self.next_byte() == Some(b',') {
+                        self.pos += 1;
+                    }
+                }
+                self.pos += 1;
+                Ok(JsonVal::Obj(obj))
+            }
+
+            fn parse_value(&mut self) -> Result<JsonVal, DeError> {
+                match self.next_byte() {
+                    Some(b'"') => self.parse_str().map(JsonVal::Str),
+                    Some(b'[') => self.parse_array(),
+                    Some(b'{') => self.parse_object(),
+                    Some(b't') => {
+                        self.pos += 4;
+                        Ok(JsonVal::Bool(true))
+                    },
+                    Some(b'f') => {
+                        self.pos += 5;
+                        Ok(JsonVal::Bool(false))
+                    },
+                    Some(b'n') => {
+                        self.pos += 4;
+                        Ok(JsonVal::Null)
+                    },
+                    Some(b) if b.is_ascii_digit() => self.parse_num(),
+                    _ => Err(DeError::custom("unexpected json token")),
+                }
+            }
+        }
+
+        pub fn from_str<'de, T: Deserialize<'de>>(
+            raw: &str,
+        ) -> Result<T, DeError> {
+            let mut parser = Parser {
+                bytes: raw.as_bytes(),
+                pos: 0,
+            };
+            let val = parser.parse_value()?;
+            T::deserialize(val)
+        }
+    }
+
+    #[test]
+    fn test_top_n_meta_dimensions_sorting_and_bot_ratio() {
+        let traffic = Traffic::new();
+        let now = 9_000_000;
+
+        // Empty snapshot yields 0.0 bot_ratio and empty Top-N lists.
+        let empty = traffic.snapshot(now);
+        assert_eq!(0, empty.bot_requests);
+        assert_eq!(0.0, empty.bot_ratio);
+        assert_eq!(true, empty.top_client_ips.is_empty());
+        assert_eq!(true, empty.top_paths.is_empty());
+        assert_eq!(true, empty.top_ua_categories.is_empty());
+        // spellchecker:off
+        assert_eq!(true, empty.top_referers.is_empty());
+        // spellchecker:on
+        assert_eq!(true, empty.top_countries.is_empty());
+
+        let mut ok_ctx = Ctx::default();
+        ok_ctx.state.status = Some(pingora::http::StatusCode::OK);
+        ok_ctx.upstream.location = "web".into();
+
+        let mut err_ctx = Ctx::default();
+        err_ctx.state.status = Some(pingora::http::StatusCode::BAD_GATEWAY);
+        err_ctx.upstream.location = "web".into();
+
+        // Record 4 requests: 2 Browser, 1 Bot (error), 1 CLI.
+        // Tie-breaking check on paths: `/alpha` and `/beta` both have 1 req,
+        // `/home` has 2 reqs.
+        let records = [
+            (
+                &ok_ctx,
+                TrafficRequestMeta {
+                    host: "app.example.com",
+                    path: "/home?utm_source=x",
+                    client_ip: "203.0.113.10",
+                    user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X) Chrome/120.0.0.0 Safari/537.36",
+                    referer: "https://Google.COM:443/search?q=pingap",
+                    country: Some("US"),
+                    sent_bytes: 1_000,
+                },
+                None,
+            ),
+            (
+                &ok_ctx,
+                TrafficRequestMeta {
+                    host: "app.example.com",
+                    path: "/home?ref=nav",
+                    client_ip: "203.0.113.10",
+                    user_agent: "Mozilla/5.0 (X11; Linux x86_64) Firefox/120.0",
+                    referer: "",
+                    country: Some("  "),
+                    sent_bytes: 500,
+                },
+                None,
+            ),
+            (
+                &err_ctx,
+                TrafficRequestMeta {
+                    host: "app.example.com",
+                    path: "/beta?debug=1",
+                    client_ip: "198.51.100.2",
+                    user_agent: "Mozilla/5.0 (compatible; GPTBot/1.0)",
+                    referer: "http://Partner.Example.org:8080/docs",
+                    country: Some("DE"),
+                    sent_bytes: 200,
+                },
+                None,
+            ),
+            (
+                &ok_ctx,
+                TrafficRequestMeta {
+                    host: "app.example.com",
+                    path: "?only_query=1",
+                    client_ip: "198.51.100.1",
+                    user_agent: "curl/8.4.0",
+                    referer: "   ",
+                    country: None,
+                    sent_bytes: 300,
+                },
+                None,
+            ),
+        ];
+
+        for (ctx, meta, err) in records {
+            traffic.record(now, &Request::of_meta(ctx, &meta, err));
+        }
+
+        let snap = traffic.snapshot(now);
+        assert_eq!(1, snap.bot_requests);
+        assert!((snap.bot_ratio - 0.25).abs() < 1e-12);
+
+        assert_eq!(
+            vec![
+                TopTrafficItem {
+                    key: "203.0.113.10".to_string(),
+                    requests: 2,
+                    errors: 0,
+                    bytes: 1_500,
+                },
+                TopTrafficItem {
+                    key: "198.51.100.1".to_string(),
+                    requests: 1,
+                    errors: 0,
+                    bytes: 300,
+                },
+                TopTrafficItem {
+                    key: "198.51.100.2".to_string(),
+                    requests: 1,
+                    errors: 1,
+                    bytes: 200,
+                },
+            ],
+            snap.top_client_ips
+        );
+        assert_eq!(
+            vec![
+                TopTrafficItem {
+                    key: "/home".to_string(),
+                    requests: 2,
+                    errors: 0,
+                    bytes: 1_500,
+                },
+                TopTrafficItem {
+                    key: "/".to_string(),
+                    requests: 1,
+                    errors: 0,
+                    bytes: 300,
+                },
+                TopTrafficItem {
+                    key: "/beta".to_string(),
+                    requests: 1,
+                    errors: 1,
+                    bytes: 200,
+                },
+            ],
+            snap.top_paths
+        );
+        assert_eq!(
+            vec![
+                TopTrafficItem {
+                    key: "Browser".to_string(),
+                    requests: 2,
+                    errors: 0,
+                    bytes: 1_500,
+                },
+                TopTrafficItem {
+                    key: "Bot".to_string(),
+                    requests: 1,
+                    errors: 1,
+                    bytes: 200,
+                },
+                TopTrafficItem {
+                    key: "CLI".to_string(),
+                    requests: 1,
+                    errors: 0,
+                    bytes: 300,
+                },
+            ],
+            snap.top_ua_categories
+        );
+        // spellchecker:off
+        assert_eq!(
+            vec![
+                TopTrafficItem {
+                    key: "(direct)".to_string(),
+                    requests: 2,
+                    errors: 0,
+                    bytes: 800,
+                },
+                TopTrafficItem {
+                    key: "google.com".to_string(),
+                    requests: 1,
+                    errors: 0,
+                    bytes: 1_000,
+                },
+                TopTrafficItem {
+                    key: "partner.example.org".to_string(),
+                    requests: 1,
+                    errors: 1,
+                    bytes: 200,
+                },
+            ],
+            snap.top_referers
+        );
+        // spellchecker:on
+        assert_eq!(
+            vec![
+                TopTrafficItem {
+                    key: "DE".to_string(),
+                    requests: 1,
+                    errors: 1,
+                    bytes: 200,
+                },
+                TopTrafficItem {
+                    key: "US".to_string(),
+                    requests: 1,
+                    errors: 0,
+                    bytes: 1_000,
+                },
+            ],
+            snap.top_countries
+        );
+    }
+
+    #[test]
+    fn test_top_n_bounded_capacity_and_multi_window_memory() {
+        let traffic = Traffic::new();
+        let baseline_mem = traffic.memory_bytes();
+        let t0 = 3_600 * 3_000;
+
+        let mut ctx = Ctx::default();
+        ctx.state.status = Some(pingora::http::StatusCode::OK);
+        ctx.upstream.location = "app".into();
+
+        // Fill 64 cold keys first, then drive a heavy hitter + extra cold noise
+        // in the same bucket to exercise eviction & top-10 truncation.
+        for i in 0..80 {
+            let ip = format!("10.0.0.{i}");
+            let path = format!("/item/{i:03}");
+            let ref_url = format!("https://ref-{i:03}.example.com/p");
+            let country = format!("C{i:02}");
+            let meta = TrafficRequestMeta {
+                host: "app.example.com",
+                path: &path,
+                client_ip: &ip,
+                user_agent: "Mozilla/5.0 Chrome/120.0.0.0",
+                referer: &ref_url,
+                country: Some(&country),
+                sent_bytes: 100,
+            };
+            traffic.record(t0, &Request::of_meta(&ctx, &meta, None));
+        }
+        for _ in 0..40 {
+            let hot = TrafficRequestMeta {
+                host: "app.example.com",
+                path: "/hot?token=secret",
+                client_ip: "192.0.2.99",
+                user_agent: "ClaudeBot/1.0",
+                referer: "https://hot.example.org/landing",
+                country: Some("JP"),
+                sent_bytes: 256,
+            };
+            traffic.record(t0, &Request::of_meta(&ctx, &hot, None));
+        }
+
+        // Add another window point 30 minutes later (`t0 + 1800`): outside 15m,
+        // inside 1h/24h/7d.
+        let t1 = t0 + 1_800;
+        let mobile_meta = TrafficRequestMeta {
+            host: "app.example.com",
+            path: "/mobile",
+            client_ip: "198.51.100.77",
+            user_agent: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0) Safari/604.1",
+            referer: "",
+            country: Some("SG"),
+            sent_bytes: 512,
+        };
+        traffic.record(t1, &Request::of_meta(&ctx, &mobile_meta, None));
+
+        let snap_15m = traffic.snapshot_for(t1, TrafficWindow::FifteenMinutes);
+        assert_eq!(1, snap_15m.top_paths.len());
+        assert_eq!("/mobile", snap_15m.top_paths[0].key);
+        assert_eq!(0, snap_15m.bot_requests);
+        assert_eq!(0.0, snap_15m.bot_ratio);
+
+        let snap_1h = traffic.snapshot_for(t1, TrafficWindow::OneHour);
+        assert_eq!(MAX_TOP_N_ITEMS, snap_1h.top_client_ips.len());
+        assert_eq!(MAX_TOP_N_ITEMS, snap_1h.top_paths.len());
+        // spellchecker:off
+        assert_eq!(MAX_TOP_N_ITEMS, snap_1h.top_referers.len());
+        assert_eq!(MAX_TOP_N_ITEMS, snap_1h.top_countries.len());
+        assert_eq!("192.0.2.99", snap_1h.top_client_ips[0].key);
+        assert_eq!(40, snap_1h.top_client_ips[0].requests);
+        assert_eq!("/hot", snap_1h.top_paths[0].key);
+        assert_eq!("hot.example.org", snap_1h.top_referers[0].key);
+        // spellchecker:on
+        assert_eq!("JP", snap_1h.top_countries[0].key);
+        assert_eq!(40, snap_1h.bot_requests);
+        assert!((snap_1h.bot_ratio - (40.0 / 121.0)).abs() < 1e-12);
+
+        let snap_7d = traffic.snapshot_for(t1, TrafficWindow::SevenDays);
+        assert_eq!("/hot", snap_7d.top_paths[0].key);
+        assert_eq!(40, snap_7d.bot_requests);
+
+        let used_mem = traffic.memory_bytes();
+        assert!(used_mem > baseline_mem);
+        // Bounded memory: even across 4 tiers with 64-entry tables, footprint
+        // stays strictly bounded.
+        assert!(used_mem - baseline_mem < 512 * 1024);
+
+        // Clearing wipes Top-N state and returns memory footprint to baseline.
+        traffic.clear();
+        let cleared = traffic.snapshot_for(t1, TrafficWindow::SevenDays);
+        assert_eq!(true, cleared.top_client_ips.is_empty());
+        assert_eq!(true, cleared.top_paths.is_empty());
+        assert_eq!(true, cleared.top_ua_categories.is_empty());
+        // spellchecker:off
+        assert_eq!(true, cleared.top_referers.is_empty());
+        // spellchecker:on
+        assert_eq!(true, cleared.top_countries.is_empty());
+        assert_eq!(0, cleared.bot_requests);
+        assert_eq!(0.0, cleared.bot_ratio);
+        assert_eq!(baseline_mem, traffic.memory_bytes());
+
+        // Disabling releases all memory including Top-N.
+        traffic.set_enabled(false);
+        assert_eq!(0, traffic.memory_bytes());
+    }
+
+    #[test]
+    fn test_persisted_state_backward_compat_and_top_n_round_trip() {
+        let now = 3_600 * 4_000;
+        let epoch10 = now / TRAFFIC_INTERVAL;
+        // Legacy `.traffic.json` payload lacking all Top-N fields.
+        let legacy_json = format!(
+            r#"{{
+                "version": 1,
+                "saved_at": {now},
+                "global": [
+                    [{{"epoch": {epoch10}, "requests": 4, "status": [4, 0, 0, 0]}}],
+                    [],
+                    [],
+                    []
+                ],
+                "hosts": {{}},
+                "locations": {{}},
+                "upstreams": {{}}
+            }}"#
+        );
+        let parsed: TrafficPersistedState =
+            test_json::from_str(&legacy_json).unwrap();
+        assert_eq!(1, parsed.version);
+        assert_eq!(true, parsed.top_client_ips[0].is_empty());
+        assert_eq!(true, parsed.top_paths[0].is_empty());
+        assert_eq!(true, parsed.top_ua_categories[0].is_empty());
+        // spellchecker:off
+        assert_eq!(true, parsed.top_referers[0].is_empty());
+        // spellchecker:on
+        assert_eq!(true, parsed.top_countries[0].is_empty());
+
+        let restored_legacy = Traffic::new();
+        restored_legacy.import_persisted_state_at(&parsed, now);
+        let snap = restored_legacy.snapshot(now);
+        assert_eq!(4, snap.requests.iter().sum::<u64>());
+        assert_eq!(0, snap.bot_requests);
+        assert_eq!(0.0, snap.bot_ratio);
+        assert_eq!(true, snap.top_client_ips.is_empty());
+
+        // Legacy TrafficSnapshot payload lacking Top-N fields deserializes cleanly too.
+        let legacy_snap_json = r#"{
+            "enabled": true,
+            "window": "15m",
+            "control_panel": false,
+            "persistence_enabled": false,
+            "persisted_path": null,
+            "memory_bytes": 100,
+            "interval": 10,
+            "time": [0],
+            "requests": [1],
+            "status_2xx": [1],
+            "status_3xx": [0],
+            "status_4xx": [0],
+            "status_5xx": [0],
+            "rx_bytes": [0],
+            "tx_bytes": [0],
+            "latency_count": [1],
+            "latency_avg": [5],
+            "latency_p95": [5],
+            "latency_max": [5],
+            "llm_prompt_tokens": [0],
+            "llm_completion_tokens": [0],
+            "hosts": {},
+            "locations": {},
+            "upstreams": {},
+            "streams": {},
+            "cache_memory_evictions": 0
+        }"#;
+        let parsed_snap: TrafficSnapshot =
+            test_json::from_str(legacy_snap_json).unwrap();
+        assert_eq!(true, parsed_snap.top_paths.is_empty());
+        assert_eq!(0, parsed_snap.bot_requests);
+        assert_eq!(0.0, parsed_snap.bot_ratio);
+
+        // Full Top-N export -> import round-trip across windows.
+        let src = Traffic::new();
+        let mut ctx = Ctx::default();
+        ctx.state.status = Some(pingora::http::StatusCode::OK);
+        ctx.upstream.location = "web".into();
+        let bot_meta = TrafficRequestMeta {
+            host: "site.example.com",
+            path: "/robots.txt?v=1",
+            client_ip: "203.0.113.55",
+            user_agent: "Googlebot/2.1",
+            referer: "",
+            country: Some("US"),
+            sent_bytes: 128,
+        };
+        src.record(now, &Request::of_meta(&ctx, &bot_meta, None));
+        let exported = src.export_persisted_state_at(now);
+        assert_eq!(1, exported.top_client_ips[0].len());
+        assert_eq!(1, exported.top_ua_categories[3].len());
+
+        let dst = Traffic::new();
+        // Import 30 minutes later: 15m expires, while 1h & 7d retain Top-N.
+        dst.import_persisted_state_at(&exported, now + 1_800);
+        let snap_15m =
+            dst.snapshot_for(now + 1_800, TrafficWindow::FifteenMinutes);
+        assert_eq!(0, snap_15m.bot_requests);
+        assert_eq!(true, snap_15m.top_paths.is_empty());
+
+        let snap_7d = dst.snapshot_for(now + 1_800, TrafficWindow::SevenDays);
+        assert_eq!(1, snap_7d.bot_requests);
+        assert_eq!(1.0, snap_7d.bot_ratio);
+        assert_eq!("/robots.txt", snap_7d.top_paths[0].key);
+        assert_eq!("203.0.113.55", snap_7d.top_client_ips[0].key);
+        assert_eq!("Bot", snap_7d.top_ua_categories[0].key);
+        // spellchecker:off
+        assert_eq!("(direct)", snap_7d.top_referers[0].key);
+        // spellchecker:on
+        assert_eq!("US", snap_7d.top_countries[0].key);
+    }
+
+    #[test]
+    fn test_public_record_traffic_request_with_meta_and_wrapper() {
+        let mut ctx = Ctx::default();
+        ctx.state.status = Some(pingora::http::StatusCode::OK);
+        ctx.upstream.location = "pub_meta".into();
+
+        let unique_ip = format!("198.51.100.{}", std::process::id() % 250 + 1);
+        let unique_path = format!("/meta-probe-{}", std::process::id());
+        let unique_country = format!("X{}", std::process::id() % 90 + 10);
+
+        record_traffic_request_with_meta(
+            &ctx,
+            TrafficRequestMeta {
+                host: "meta.example.com",
+                path: &format!("{unique_path}?probe=1"),
+                client_ip: &unique_ip,
+                user_agent: "PostmanRuntime/7.36.0",
+                referer: "https://docs.example.com/start",
+                country: Some(&unique_country),
+                sent_bytes: 64,
+            },
+            None,
+        );
+        record_traffic_request(&ctx, Some("meta.example.com"), 32, None);
+
+        let snap = traffic_snapshot();
+        assert_eq!(
+            true,
+            snap.top_paths.iter().any(|item| item.key == unique_path)
+        );
+        assert_eq!(
+            true,
+            snap.top_client_ips.iter().any(|item| item.key == unique_ip)
+        );
+        assert_eq!(
+            true,
+            snap.top_countries
+                .iter()
+                .any(|item| item.key == unique_country)
+        );
+        assert_eq!(
+            true,
+            snap.top_ua_categories
+                .iter()
+                .any(|item| item.key == "CLI" && item.requests >= 1)
+        );
     }
 }

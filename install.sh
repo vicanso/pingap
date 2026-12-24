@@ -7,7 +7,6 @@ BOLD="$(tput bold 2>/dev/null || printf '')"
 GREY="$(tput setaf 0 2>/dev/null || printf '')"
 GREEN="$(tput setaf 2 2>/dev/null || printf '')"
 YELLOW="$(tput setaf 3 2>/dev/null || printf '')"
-BLUE="$(tput setaf 4 2>/dev/null || printf '')"
 RED="$(tput setaf 1 2>/dev/null || printf '')"
 NO_COLOR="$(tput sgr0 2>/dev/null || printf '')"
 
@@ -58,12 +57,15 @@ if [ "${TLS_BACKEND}" = "rustls" ]; then
 fi
 
 # PINGAP_VERSION=0.15.0 (or nightly) installs that release instead of the latest one.
-# PINGAP_SERVICE=1 to also install a systemd service. Linux with systemd only.
+# PINGAP_SERVICE=1 to also install a systemd unit (Linux) or launchd daemon (macOS).
 INSTALL_SERVICE="${PINGAP_SERVICE:-0}"
 
 TARGET_BIN="/usr/local/bin/pingap"
 SERVICE_UNIT="/etc/systemd/system/pingap.service"
 SERVICE_CONF_DIR="/etc/pingap/conf"
+LAUNCHD_PLIST="/Library/LaunchDaemons/io.pingap.daemon.plist"
+LAUNCHD_CONF_DIR="/usr/local/etc/pingap/conf"
+LAUNCHD_LOG_DIR="/var/log/pingap"
 
 # Downloads $1 to the file $2.
 fetch() {
@@ -236,12 +238,16 @@ download_and_install() {
   if [ "${platform}" = "Windows" ]; then
     info "Windows detected. Please manually move ${binary_path} to a directory in your PATH."
   else
-    if [ -w "$(dirname "${TARGET_BIN}")" ]; then
+    target_dir="$(dirname "${TARGET_BIN}")"
+    if [ ! -d "${target_dir}" ]; then
+      as_root mkdir -p "${target_dir}"
+    fi
+    if [ -w "${target_dir}" ]; then
       mv "${binary_path}" "${TARGET_BIN}"
     elif has sudo; then
       sudo mv "${binary_path}" "${TARGET_BIN}"
     else
-      error "No write permission to $(dirname "${TARGET_BIN}") and sudo not available."
+      error "No write permission to ${target_dir} and sudo not available."
       exit 1
     fi
     completed "Installed to ${TARGET_BIN}"
@@ -250,18 +256,31 @@ download_and_install() {
   rm -rf "${filename}" "${extract_dir}"
 }
 
+# Installs the starter basic.toml into $2 only when the directory is empty.
+install_starter_config() {
+  conf_url="$1"
+  conf_dir="$2"
+  conf_tmp="$3"
+
+  # A config directory with anything in it is the user's: leave it alone.
+  if [ -n "$(ls -A "${conf_dir}" 2>/dev/null)" ]; then
+    info "Keeping the existing configuration in ${conf_dir}"
+  elif fetch "${conf_url}" "${conf_tmp}/basic.toml"; then
+    as_root cp "${conf_tmp}/basic.toml" "${conf_dir}/basic.toml"
+    as_root chmod 644 "${conf_dir}/basic.toml"
+    completed "Created ${conf_dir}/basic.toml"
+  else
+    warn "Failed to download ${conf_url}; create your configuration in ${conf_dir}."
+  fi
+}
+
 # Installs the systemd unit from the repository, pointed at the binary this
 # script installed, and the config directory the unit reads. Like the .deb it
 # neither enables nor starts the service: the shipped configuration defines no
 # server, so starting it would only produce a failed unit.
-install_service() {
+install_systemd_service() {
   version="$1"
-  platform="$2"
 
-  if [ "${platform}" != "Linux" ]; then
-    warn "PINGAP_SERVICE needs Linux with systemd; service not installed."
-    return 0
-  fi
   if ! has systemctl || [ ! -d /run/systemd/system ]; then
     warn "systemd is not running here; service not installed."
     return 0
@@ -296,16 +315,7 @@ install_service() {
   as_root chmod 644 "${SERVICE_UNIT}"
   completed "Installed ${SERVICE_UNIT}"
 
-  # A config directory with anything in it is the user's: leave it alone.
-  if [ -n "$(ls -A "${SERVICE_CONF_DIR}" 2>/dev/null)" ]; then
-    info "Keeping the existing configuration in ${SERVICE_CONF_DIR}"
-  elif fetch "${conf_url}" "${service_tmp}/basic.toml"; then
-    as_root cp "${service_tmp}/basic.toml" "${SERVICE_CONF_DIR}/basic.toml"
-    as_root chmod 644 "${SERVICE_CONF_DIR}/basic.toml"
-    completed "Created ${SERVICE_CONF_DIR}/basic.toml"
-  else
-    warn "Failed to download ${conf_url}; create your configuration in ${SERVICE_CONF_DIR}."
-  fi
+  install_starter_config "${conf_url}" "${SERVICE_CONF_DIR}" "${service_tmp}"
   rm -rf "${service_tmp}"
 
   as_root systemctl daemon-reload
@@ -315,6 +325,75 @@ install_service() {
   else
     info "Add your servers to ${SERVICE_CONF_DIR}, then run: sudo systemctl enable --now pingap"
   fi
+}
+
+# Installs the launchd daemon plist from the repository, pointed at the binary
+# this script installed, and the config/log directories it reads. Like systemd,
+# it neither loads nor starts the daemon because the starter config defines no
+# server yet.
+install_launchd_service() {
+  version="$1"
+
+  if ! has launchctl; then
+    warn "launchctl not found; service not installed."
+    return 0
+  fi
+
+  info "Installing launchd daemon..."
+  service_tmp="pingap_service_tmp"
+  rm -rf "${service_tmp}"
+  mkdir -p "${service_tmp}"
+
+  plist_url="https://raw.githubusercontent.com/${REPO}/main/packaging/macos/io.pingap.daemon.plist"
+  conf_url="https://raw.githubusercontent.com/${REPO}/${version}/conf/basic.toml"
+
+  if ! fetch "${plist_url}" "${service_tmp}/io.pingap.daemon.plist.in"; then
+    error "Failed to download ${plist_url}"
+    rm -rf "${service_tmp}"
+    exit 1
+  fi
+  sed \
+    -e "s|/usr/local/bin/pingap|${TARGET_BIN}|g" \
+    -e "s|/usr/local/etc/pingap/conf|${LAUNCHD_CONF_DIR}|g" \
+    -e "s|/var/log/pingap|${LAUNCHD_LOG_DIR}|g" \
+    "${service_tmp}/io.pingap.daemon.plist.in" > "${service_tmp}/io.pingap.daemon.plist"
+  if ! grep -q "<string>io.pingap.daemon</string>" "${service_tmp}/io.pingap.daemon.plist" || \
+     ! grep -q "<string>${TARGET_BIN}</string>" "${service_tmp}/io.pingap.daemon.plist"; then
+    error "Unexpected content in ${plist_url}; service not installed."
+    rm -rf "${service_tmp}"
+    exit 1
+  fi
+
+  as_root mkdir -p "$(dirname "${LAUNCHD_PLIST}")" "${LAUNCHD_CONF_DIR}" "${LAUNCHD_LOG_DIR}"
+  as_root cp "${service_tmp}/io.pingap.daemon.plist" "${LAUNCHD_PLIST}"
+  as_root chown root:wheel "${LAUNCHD_PLIST}"
+  as_root chmod 644 "${LAUNCHD_PLIST}"
+  completed "Installed ${LAUNCHD_PLIST}"
+
+  install_starter_config "${conf_url}" "${LAUNCHD_CONF_DIR}" "${service_tmp}"
+  rm -rf "${service_tmp}"
+
+  if launchctl print system/io.pingap.daemon >/dev/null 2>&1; then
+    info "io.pingap.daemon is loaded. Use the new version with: sudo launchctl kickstart -k system/io.pingap.daemon"
+  else
+    info "Add your servers to ${LAUNCHD_CONF_DIR}, then run:"
+    info "  sudo launchctl bootstrap system ${LAUNCHD_PLIST}"
+    info "  sudo launchctl enable system/io.pingap.daemon"
+  fi
+}
+
+install_service() {
+  version="$1"
+  platform="$2"
+
+  case "${platform}" in
+    Linux) install_systemd_service "${version}" ;;
+    Darwin) install_launchd_service "${version}" ;;
+    *)
+      warn "PINGAP_SERVICE needs Linux with systemd or macOS with launchd; service not installed."
+      return 0
+      ;;
+  esac
 }
 
 main() {
@@ -333,7 +412,11 @@ main() {
     info "Variant: default (set PINGAP_FULL=1 for the full-featured build)"
   fi
   if [ "${INSTALL_SERVICE}" = "1" ]; then
-    info "Service: systemd unit requested (PINGAP_SERVICE=1)"
+    case "${platform}" in
+      Linux) info "Service: systemd unit requested (PINGAP_SERVICE=1)" ;;
+      Darwin) info "Service: launchd daemon requested (PINGAP_SERVICE=1)" ;;
+      *) info "Service: requested (PINGAP_SERVICE=1)" ;;
+    esac
   fi
 
   target="${platform}_${arch}"

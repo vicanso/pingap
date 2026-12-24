@@ -11,8 +11,10 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useShallow } from "zustand/react/shallow";
 import {
   AlertTriangle,
+  Archive,
   Camera,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
   ClipboardCopy,
@@ -22,7 +24,9 @@ import {
   LoaderCircle,
   RefreshCw,
   RotateCcw,
+  ShieldCheck,
   Sparkles,
+  Upload,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -48,7 +52,16 @@ import { Loading } from "@/components/loading";
 
 type ImportSourceFormat = "toml" | "hcl" | "kdl" | "nginx" | "caddy";
 type ConfigTabValue =
-  "original" | "full" | "hcl" | "kdl" | "snapshots" | "import";
+  "original" | "full" | "hcl" | "kdl" | "snapshots" | "import" | "backup";
+
+interface BackupDryRunSummary {
+  categories_changed: string[] | number;
+  items_added: number;
+  items_updated: number;
+  items_unchanged: number;
+  acme_files_count: number;
+  has_traffic_snapshot: boolean;
+}
 
 function downloadTextFile(
   filename: string,
@@ -191,6 +204,18 @@ export default function Config() {
   const [rollingBack, setRollingBack] = React.useState(false);
   const snapshotCopyTimerRef = React.useRef<number | null>(null);
 
+  // Full Backup & Restore state
+  const [backupPassphrase, setBackupPassphrase] = React.useState("");
+  const [exportingBackup, setExportingBackup] = React.useState(false);
+  const [restorePassphrase, setRestorePassphrase] = React.useState("");
+  const [restoreFileName, setRestoreFileName] = React.useState("");
+  const [restorePayload, setRestorePayload] = React.useState<unknown>(null);
+  const [previewingRestore, setPreviewingRestore] = React.useState(false);
+  const [restoreDiff, setRestoreDiff] =
+    React.useState<BackupDryRunSummary | null>(null);
+  const [restoringBackup, setRestoringBackup] = React.useState(false);
+  const restoreFileInputRef = React.useRef<HTMLInputElement | null>(null);
+
   React.useEffect(() => {
     return () => {
       if (snapshotCopyTimerRef.current !== null) {
@@ -204,7 +229,7 @@ export default function Config() {
   const readOnly = useBasicState((state) => state.data.read_only);
   const validTabs: ConfigTabValue[] = readOnly
     ? ["original", "full", "hcl", "kdl", "snapshots"]
-    : ["original", "full", "hcl", "kdl", "snapshots", "import"];
+    : ["original", "full", "hcl", "kdl", "snapshots", "import", "backup"];
   const tabParam = searchParams.get("tab") as ConfigTabValue | null;
   const activeTab: ConfigTabValue =
     tabParam && validTabs.includes(tabParam) ? tabParam : "original";
@@ -246,6 +271,8 @@ export default function Config() {
     [setSearchParams],
   );
   const [
+    configData,
+    fetchConfig,
     fetchFullConfig,
     importToml,
     previewImportDiff,
@@ -257,6 +284,8 @@ export default function Config() {
     kdl,
   ] = useConfigState(
     useShallow((state) => [
+      state.data,
+      state.fetch,
       state.fetchFullConfig,
       state.importToml,
       state.previewImportDiff,
@@ -576,6 +605,120 @@ export default function Config() {
     }
   };
 
+  const handleExportFullBackup = async () => {
+    if (readOnly || exportingBackup) {
+      return;
+    }
+    setExportingBackup(true);
+    const toastId = toast.loading(t("configPage.backupExporting"));
+    try {
+      const res = await request.post<unknown>("/backup", {
+        passphrase: backupPassphrase || undefined,
+      });
+      const content =
+        typeof res.data === "string"
+          ? res.data
+          : JSON.stringify(res.data, null, 2);
+      const rawName = (configData.basic?.name || "pingap")
+        .trim()
+        .replace(/[^a-zA-Z0-9._-]+/g, "-");
+      const prefix = rawName || "pingap";
+      downloadTextFile(
+        `${prefix}-pingap-backup.json`,
+        content,
+        "application/json;charset=utf-8",
+      );
+      toast.success(t("configPage.backupExportSuccess"), { id: toastId });
+    } catch (err) {
+      toast.error(t("configPage.backupExportFail"), {
+        id: toastId,
+        description: formatError(err),
+      });
+    } finally {
+      setExportingBackup(false);
+    }
+  };
+
+  const runRestoreDryRun = async (
+    payload: unknown,
+    passphraseValue: string,
+  ) => {
+    if (readOnly || previewingRestore || !payload) {
+      return;
+    }
+    setPreviewingRestore(true);
+    try {
+      const res = await request.post<BackupDryRunSummary>(
+        "/restore?dry_run=1",
+        {
+          backup: payload,
+          passphrase: passphraseValue || undefined,
+        },
+      );
+      setRestoreDiff(res.data);
+    } catch (err) {
+      setRestoreDiff(null);
+      toast.error(t("configPage.restorePreviewFail"), {
+        description: formatError(err),
+      });
+    } finally {
+      setPreviewingRestore(false);
+    }
+  };
+
+  const handlePickBackupFile = async (
+    e: React.ChangeEvent<HTMLInputElement>,
+  ) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) {
+      return;
+    }
+    try {
+      const raw = await file.text();
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      setRestoreFileName(file.name);
+      setRestorePayload(parsed);
+      setRestoreDiff(null);
+      if (!parsed.encrypted) {
+        await runRestoreDryRun(parsed, restorePassphrase);
+      }
+    } catch (err) {
+      toast.error(t("configPage.loadFileFail"), {
+        description: formatError(err),
+      });
+    }
+  };
+
+  const handleConfirmRestoreBackup = async () => {
+    if (readOnly || restoringBackup || !restorePayload) {
+      return;
+    }
+    setRestoringBackup(true);
+    const toastId = toast.loading(t("configPage.restoring"));
+    try {
+      await request.post("/restore", {
+        backup: restorePayload,
+        passphrase: restorePassphrase || undefined,
+      });
+      await fetchConfig();
+      await fetchFullConfig();
+      await loadSnapshots();
+      setRestoreDiff(null);
+      setRestorePayload(null);
+      setRestoreFileName("");
+      setRestorePassphrase("");
+      toast.success(t("configPage.restoreSuccess"), { id: toastId });
+    } catch (err) {
+      toast.error(t("configPage.restoreFail"), {
+        id: toastId,
+        description: formatError(err),
+      });
+    } finally {
+      setRestoringBackup(false);
+    }
+  };
+
   const different = fullToml !== originalToml;
 
   const nativeFormatPlaceholder =
@@ -654,6 +797,11 @@ export default function Config() {
           {!readOnly && (
             <TabsTrigger value="import" className="cursor-pointer px-3.5">
               {t("import")}
+            </TabsTrigger>
+          )}
+          {!readOnly && (
+            <TabsTrigger value="backup" className="cursor-pointer px-3.5">
+              {t("configPage.backupTab")}
             </TabsTrigger>
           )}
         </TabsList>
@@ -1053,6 +1201,238 @@ export default function Config() {
               </CardContent>
             </Card>
           </TabsContent>
+          {!readOnly && (
+            <TabsContent value="backup" className={panelClass}>
+              <div className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain pr-0.5">
+                <Card className="border-border">
+                  <CardHeader className="border-b px-4 py-3 sm:px-5">
+                    <CardTitle className="region-label flex items-center gap-2">
+                      <Archive className="size-3.5 text-primary" />
+                      <span>{t("configPage.backupExportTitle")}</span>
+                    </CardTitle>
+                  </CardHeader>
+                  <CardContent className="space-y-3 p-4 sm:p-5">
+                    <p className="text-xs leading-relaxed text-muted-foreground">
+                      {t("configPage.backupExportDesc")}
+                    </p>
+                    <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
+                      <div className="min-w-0 flex-1 space-y-1.5">
+                        <Label
+                          htmlFor="backup-export-passphrase"
+                          className="text-xs font-medium text-muted-foreground"
+                        >
+                          {t("configPage.backupPassphraseLabel")}
+                        </Label>
+                        <Input
+                          id="backup-export-passphrase"
+                          type="password"
+                          autoCapitalize="none"
+                          autoCorrect="off"
+                          spellCheck={false}
+                          className="machine text-base sm:text-sm"
+                          value={backupPassphrase}
+                          onChange={(e) => setBackupPassphrase(e.target.value)}
+                          placeholder={t(
+                            "configPage.backupPassphrasePlaceholder",
+                          )}
+                        />
+                      </div>
+                      <Button
+                        type="button"
+                        disabled={exportingBackup}
+                        className="cursor-pointer gap-1.5"
+                        onClick={() => void handleExportFullBackup()}
+                      >
+                        {exportingBackup ? (
+                          <LoaderCircle className="size-4 animate-spin" />
+                        ) : (
+                          <Download className="size-4" />
+                        )}
+                        {t("configPage.backupExportButton")}
+                      </Button>
+                    </div>
+                  </CardContent>
+                </Card>
+
+                <Card className="border-border">
+                  <CardHeader className="border-b px-4 py-3 sm:px-5">
+                    <CardTitle className="region-label flex items-center gap-2">
+                      <Upload className="size-3.5 text-primary" />
+                      <span>{t("configPage.backupRestoreTitle")}</span>
+                    </CardTitle>
+                  </CardHeader>
+                  <CardContent className="space-y-4 p-4 sm:p-5">
+                    <p className="text-xs leading-relaxed text-muted-foreground">
+                      {t("configPage.backupRestoreDesc")}
+                    </p>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <input
+                        ref={restoreFileInputRef}
+                        type="file"
+                        accept=".json,application/json"
+                        className="hidden"
+                        onChange={(e) => {
+                          void handlePickBackupFile(e);
+                        }}
+                      />
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="cursor-pointer gap-1.5"
+                        onClick={() => restoreFileInputRef.current?.click()}
+                      >
+                        <FileUp className="size-3.5" />
+                        {t("configPage.backupSelectFile")}
+                      </Button>
+                      {restoreFileName && (
+                        <span
+                          title={restoreFileName}
+                          className="machine min-w-0 truncate rounded border border-border bg-surface-subtle px-2.5 py-1 text-xs text-foreground"
+                        >
+                          {restoreFileName}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
+                      <div className="min-w-0 flex-1 space-y-1.5">
+                        <Label
+                          htmlFor="backup-restore-passphrase"
+                          className="text-xs font-medium text-muted-foreground"
+                        >
+                          {t("configPage.restorePassphraseLabel")}
+                        </Label>
+                        <Input
+                          id="backup-restore-passphrase"
+                          type="password"
+                          autoCapitalize="none"
+                          autoCorrect="off"
+                          spellCheck={false}
+                          className="machine text-base sm:text-sm"
+                          value={restorePassphrase}
+                          onChange={(e) => setRestorePassphrase(e.target.value)}
+                          placeholder={t(
+                            "configPage.restorePassphrasePlaceholder",
+                          )}
+                        />
+                      </div>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        disabled={!restorePayload || previewingRestore}
+                        className="cursor-pointer gap-1.5"
+                        onClick={() =>
+                          void runRestoreDryRun(
+                            restorePayload,
+                            restorePassphrase,
+                          )
+                        }
+                      >
+                        {previewingRestore ? (
+                          <LoaderCircle className="size-4 animate-spin" />
+                        ) : (
+                          <GitCompare className="size-4" />
+                        )}
+                        {t("configPage.restorePreviewButton")}
+                      </Button>
+                    </div>
+
+                    {restoreDiff && (
+                      <div className="space-y-3 rounded-lg border border-border bg-surface-subtle/50 p-4">
+                        <div className="flex items-center gap-2 text-sm font-medium text-foreground">
+                          <CheckCircle2 className="size-4 shrink-0 text-ok" />
+                          <span>{t("configPage.restoreDiffTitle")}</span>
+                        </div>
+                        <div className="grid grid-cols-2 gap-3 text-xs sm:grid-cols-3">
+                          <div>
+                            <div className="text-muted-foreground">
+                              {t("configPage.restoreItemsAdded")}
+                            </div>
+                            <div className="figure text-base font-medium text-ok">
+                              {restoreDiff.items_added.toLocaleString()}
+                            </div>
+                          </div>
+                          <div>
+                            <div className="text-muted-foreground">
+                              {t("configPage.restoreItemsUpdated")}
+                            </div>
+                            <div className="figure text-base font-medium text-warn">
+                              {restoreDiff.items_updated.toLocaleString()}
+                            </div>
+                          </div>
+                          <div>
+                            <div className="text-muted-foreground">
+                              {t("configPage.restoreItemsUnchanged")}
+                            </div>
+                            <div className="figure text-base font-medium text-foreground">
+                              {restoreDiff.items_unchanged.toLocaleString()}
+                            </div>
+                          </div>
+                          <div>
+                            <div className="text-muted-foreground">
+                              {t("configPage.restoreAcmeFiles")}
+                            </div>
+                            <div className="figure text-base font-medium text-foreground">
+                              {restoreDiff.acme_files_count.toLocaleString()}
+                            </div>
+                          </div>
+                          <div>
+                            <div className="text-muted-foreground">
+                              {t("configPage.restoreTrafficSnapshot")}
+                            </div>
+                            <div className="text-sm font-medium text-foreground">
+                              {restoreDiff.has_traffic_snapshot
+                                ? t("home.yes")
+                                : t("home.no")}
+                            </div>
+                          </div>
+                          <div>
+                            <div className="text-muted-foreground">
+                              {t("configPage.restoreCategoriesChanged")}
+                            </div>
+                            <div className="figure text-sm font-medium text-foreground">
+                              {Array.isArray(restoreDiff.categories_changed)
+                                ? restoreDiff.categories_changed.length.toLocaleString()
+                                : Number(
+                                    restoreDiff.categories_changed ?? 0,
+                                  ).toLocaleString()}
+                            </div>
+                          </div>
+                        </div>
+                        {Array.isArray(restoreDiff.categories_changed) &&
+                          restoreDiff.categories_changed.length > 0 && (
+                            <div className="flex flex-wrap gap-1.5">
+                              {restoreDiff.categories_changed.map((cat) => (
+                                <Badge key={cat} variant="secondary">
+                                  {cat}
+                                </Badge>
+                              ))}
+                            </div>
+                          )}
+                        <div className="flex justify-end pt-1">
+                          <Button
+                            type="button"
+                            disabled={restoringBackup}
+                            className="cursor-pointer gap-1.5"
+                            onClick={() => void handleConfirmRestoreBackup()}
+                          >
+                            {restoringBackup ? (
+                              <LoaderCircle className="size-4 animate-spin" />
+                            ) : (
+                              <ShieldCheck className="size-4" />
+                            )}
+                            {t("configPage.restoreConfirmButton")}
+                          </Button>
+                        </div>
+                      </div>
+                    )}
+                  </CardContent>
+                </Card>
+              </div>
+            </TabsContent>
+          )}
         </div>
       </Tabs>
 

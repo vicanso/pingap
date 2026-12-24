@@ -132,17 +132,44 @@ println!("{} MB, {} threads, {} fds", info.memory_mb, info.threads, info.fd_coun
 ## 最近的流量
 
 ```rust
-use pingap_performance::{record_traffic, traffic_snapshot};
+use pingap_performance::{
+    TrafficRequestMeta, TrafficWindow, record_traffic_request_with_meta,
+    traffic_snapshot_for,
+};
 
-record_traffic(&ctx); // 请求结束时
-let snapshot = traffic_snapshot();
+record_traffic_request_with_meta(
+    &ctx,
+    TrafficRequestMeta {
+        host: "app.example.com",
+        path: "/api/items?page=1",
+        client_ip: "203.0.113.10",
+        user_agent: "Mozilla/5.0 Chrome/120.0.0.0",
+        referer: "https://www.google.com/search?q=pingap",
+        country: Some("US"),
+        sent_bytes: 1024,
+    },
+    None,
+);
+let snapshot = traffic_snapshot_for(TrafficWindow::FifteenMinutes);
 ```
 
-最近 15 分钟请求的统计，保存在内存里，任何构建都有，供管理后台首页使用（`/api/traffic`）：没有 Prometheus 的部署也能在那里看到自己的流量。代理在每个请求结束时计数，管理后台自己应答的请求除外，否则空闲进程显示的就全是它自己的轮询；缓存在后台刷新过期内容的请求也不计。
+提供 `15m`（`10s × 90`）、`1h`（`1m × 60`）、`24h`（`10m × 144`）与 `7d`（`1h × 168`）四个时间窗口的内存统计，任何构建都有，供管理后台使用（`/api/traffic`）：没有 Prometheus 的部署也能在那里看到自己的流量。代理在每个请求结束时计数，管理后台自己应答的请求除外，否则空闲进程显示的就全是它自己的轮询；缓存在后台刷新过期内容的请求也不计。`record_traffic` 与 `record_traffic_request` 作为兼容包装转发给 `record_traffic_request_with_meta`。
 
-时间按 10 秒切成桶，90 个桶组成一个环；桶转回来时重新开始计数。每个桶记录请求数、客户端收到的状态码类别（2xx 到 5xx）、耗时（升级后的连接如 WebSocket 不计耗时，它的时长是整条隧道的）：总和、最大值，以及一个粗粒度直方图，用来给出偏大的 p95 估计（它所在直方图区间的上界），同时在有 LLM 用量时累计 `llm_prompt_tokens` 与 `llm_completion_tokens`。对请求被发往的每个上游，同样的环记录请求数、错误数（5xx 响应，或者根本没有响应，包括在那里找不到后端的请求，但不包括客户端先断开的）、`llm_prompt_tokens` / `llm_completion_tokens` 与到响应头为止的等待时间（按拿到响应头的请求求平均）。原上游接不了、转到 location 的 `fallback_upstream` 的请求，同时也算原上游的一次错误。由插件或缓存直接应答的请求不算任何上游的。窗口内没有请求的上游会被移除。
+每个桶记录请求数、客户端收到的状态码类别（2xx 到 5xx）、收发字节数、耗时（升级后的连接如 WebSocket 不计耗时，它的时长是整条隧道的）：总和、最大值，以及一个粗粒度直方图，用来给出偏大的 p95 估计（它所在直方图区间的上界），同时在有 LLM 用量时累计 `llm_prompt_tokens` 与 `llm_completion_tokens`。对请求被发往的每个上游，同样的环记录请求数、错误数（5xx 响应，或者根本没有响应，包括在那里找不到后端的请求，但不包括客户端先断开的）、`llm_prompt_tokens` / `llm_completion_tokens` 与到响应头为止的等待时间（按拿到响应头的请求求平均）。原上游接不了、转到 location 的 `fallback_upstream` 的请求，同时也算原上游的一次错误。由插件或缓存直接应答的请求不算任何上游的。匹配的 Host 最多独立保留 64 个活跃条目（超出计入 `(other)`，未匹配路由计入 `(unmatched)`），7 天无流量后过期释放。
 
-每个请求的计数只是几次原子加法，不加锁。桶重新开始的瞬间到来的计数可能丢失：这些数字是用来看的，不是用来对账的。进程启动时从零开始。
+### 有界 Top-N 重度访问者分析
+
+四个时间层同时维护基于 Space-Saving 的有界 Top-N 统计（每个桶每个维度最多跟踪 64 个键，快照按 `requests` 降序、相同请求数按 `key` 升序返回前 10 项），其堆内存占用完整计入 `traffic_memory_bytes()`：
+
+- `top_client_ips` — 客户端 IP 排行（仅当 `client_ip` 非空时记录）。
+- `top_paths` — 请求路径排行：去除 `?.*` 查询串，空路径归一化为 `/`，并按 UTF-8 字符边界截断至最多 256 字节。
+- `top_ua_categories` — 无正则的快速 ASCII 大小写无关 User-Agent 分类（`Bot`、`Mobile`、`Browser`、`CLI`、`Other`），同时计算 `bot_requests` 与 `bot_ratio`（总请求为 0 时为 `0.0`）。
+- `top_referers` — 从 `Referer` 提取归一化主机名（去除协议、凭据、端口与路径），为空时记为 `(direct)`。
+- `top_countries` — 国家/地区排行（仅当 `country` 为 `Some(非空)` 时记录）。
+
+多窗口与全部 Top-N 状态可通过 `TrafficPersistedState`（`export_traffic_persisted_state` / `import_traffic_persisted_state`）导出与恢复；新增字段均标注 `#[serde(default)]`，可无缝兼容反序列化旧版 `.traffic.json` 快照文件；调用 `clear_traffic()` 会一并清空 Top-N 状态。
+
+请求计数通过 16 个线程本地分片完成以减少锁竞争。桶翻新或达到 64 键上限发生淘汰时的统计为近似值：这些数字用于流量观测而非精确对账。进程启动时从零开始，或从持久化快照恢复。
 
 ## 许可证
 

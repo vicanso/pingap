@@ -39,6 +39,8 @@ interface Basic {
   // "container", "foreground" or "platform". Empty where it can.
   restart_unsupported: string;
   mcp_enabled?: boolean;
+  totp_enabled?: boolean;
+  admin_insecure_http?: boolean;
   upstream_healthy_status: Record<string, UpstreamHealthyStatus>;
   // The run before this one, where it did not end cleanly: it crashed,
   // panicked or was killed, and was started again.
@@ -56,7 +58,7 @@ interface AbnormalExit {
 interface ConfigState {
   data: Basic;
   initialized: boolean;
-  fetch: () => Promise<Basic>;
+  fetch: (totpCode?: string) => Promise<Basic>;
   restart: () => Promise<void>;
 }
 
@@ -91,8 +93,14 @@ const useBasicState = create<ConfigState>()((set) => ({
     restart_unsupported: "",
   },
   initialized: false,
-  fetch: async () => {
-    const { data } = await request.get<Basic>("/basic");
+  fetch: async (totpCode?: string) => {
+    const trimmedTotp = totpCode?.trim();
+    const { data } = await request.get<Basic>(
+      "/basic",
+      trimmedTotp
+        ? { headers: { "X-Pingap-Totp": trimmedTotp } }
+        : undefined,
+    );
     set({
       initialized: true,
       data,

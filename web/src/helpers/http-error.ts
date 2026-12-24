@@ -6,6 +6,7 @@ class HTTPError extends Error {
   category?: string;
   code?: string;
   data?: unknown;
+  totpRequired?: boolean;
   constructor(message: string) {
     super(message);
     this.message = message;

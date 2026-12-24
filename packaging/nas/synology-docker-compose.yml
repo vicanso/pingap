@@ -1,0 +1,36 @@
+services:
+  pingap:
+    # Use :full for Prometheus metrics, OpenTelemetry tracing, and image optimization.
+    # For production stability, pin an explicit release tag such as vicanso/pingap:0.18.0-full
+    # (or use -distroless / -rustls-full variants; note -distroless has no shell for the healthcheck below).
+    image: vicanso/pingap:full
+    container_name: pingap
+    restart: unless-stopped
+    ports:
+      # Synology DSM reserves host ports 80 and 443 by default for its built-in nginx.
+      # Remap to 8080/8443 here (and forward router/tunnel traffic), or use macvlan / free 80/443.
+      - "8080:80"
+      - "8443:443"
+      # Admin UI port: bind to 127.0.0.1:3018:3018 if only accessed via SSH tunnel,
+      # or keep restricted to your LAN and always set a strong PINGAP_ADMIN_PASSWORD.
+      - "3018:3018"
+    volumes:
+      # Persistent Synology shared folder storing conf/, certificates, and cache data.
+      - /volume1/docker/pingap:/opt/pingap
+    environment:
+      TZ: UTC
+      PINGAP_CONF: /opt/pingap/conf
+      PINGAP_ADMIN_ADDR: 0.0.0.0:3018
+      PINGAP_ADMIN_USER: pingap
+      # CHANGE THIS before starting: 0.0.0.0:3018 is non-loopback and reachable on your network.
+      PINGAP_ADMIN_PASSWORD: change-me-strong-password
+      PINGAP_AUTORELOAD: "true"
+    command: ["pingap", "--autoreload"]
+    # The official Debian slim image does not ship curl/wget; probe the Admin UI socket with bash /dev/tcp.
+    # Update the port if PINGAP_ADMIN_ADDR changes, or remove this block on -distroless images.
+    healthcheck:
+      test: ["CMD-SHELL", "timeout 3 bash -c ': > /dev/tcp/127.0.0.1/3018' || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s

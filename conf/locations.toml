@@ -137,3 +137,18 @@ upstream = "charts"
 
 # Description of this location
 # remark = ""
+
+# Show this location in the Web Admin service portal. Default `false`
+# portal_show = false
+
+# Display title in the service portal
+# portal_name = "My App"
+
+# Short description in the service portal
+# portal_description = "Internal application service"
+
+# Icon identifier or URL in the service portal
+# portal_icon = "globe"
+
+# Explicit destination URL (`http://`, `https://`, or relative `/...`) for the service portal card
+# portal_url = "https://app.example.com"

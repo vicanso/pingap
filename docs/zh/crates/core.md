@@ -32,6 +32,8 @@ Pingap Core 是 Pingap 项目的基础库，提供一组核心组件与工具，
 - `proxy_protocol`：连接发起端的 PROXY protocol。`new_proxy_protocol_header` 按客户端地址生成 v1 或 v2 TCP 头，`new_udp_proxy_protocol_v2_header` 为 UDP 报文生成 v2 `DGRAM`（`UDP4`/`UDP6`）头，`ProxyProtocolConnector` 是一个 pingora `Connect`，把这个头作为连接的最初几个字节写出去（`PeerOptions::custom_l4`）。upstream 的 `send_proxy_protocol` 及其健康检查使用它；监听端的读取在 `pingap-proxy`。
 - `compression`：pingora 的响应压缩模块，但会把 brotli 流补完整。pingora 0.9.0 压缩出的每个流都漏掉了最后一个块（[#256](https://github.com/vicanso/pingap/issues/256)）。`ResponseCompressionBuilder` 取代 pingora 的 builder；`ResponseCompression` deref 到 pingora 的 `ResponseCompressionCtx`，在 `downstream_modules_ctx` 里要按这个类型取。`BrotliTail` 负责补全 pingora 某个 brotli 编码器的流。只有 `brotli_needs_tail()` 检测到 pingora 的编码器仍然不补全流时，这些才会生效；等 pingora 自己补全了，这个模块就删掉。
 - `recent_events`：内存运行异常诊断采样（`RecentEvent`、`RecentEventKind`：`Status5xx`、`Slow`、`StreamError`、`DryRun`、`ReloadFail`），按事件类型拆分为相互隔离的 200 条环形队列，防止高频流量异常挤出控制面配置重载告警。
+- `live_requests`：未开启时零开销的实时请求采样模块（`LiveRequestEntry`、`LiveRequestFilter`、`LiveTailGuard`），通过原子订阅计数、租约与可配置采样率控制（`should_sample_live_request`、`touch_live_tail_lease`），内置 500 条有界环形队列与 `tokio::sync::broadcast` 实时广播通道（`subscribe_live_requests`、`MAX_LIVE_TAIL_SUBSCRIBERS`）。
+- `auto_ban_store`：进程内有界 IP 违规计数与封禁存储（`BanEntry`、`StrikeOutcome`、`StrikeParams`），支持最多 `MAX_STRIKE_IPS` 个计数窗口与 `MAX_BANNED_IPS` 条生效封禁记录（`is_ip_banned`、`record_ip_strike`、`ban_ip_manual`、`unban_ip`、`list_active_bans`），提供规范化 IP 解析、dry-run 演练及优先淘汰过期条目的有界驱逐策略。
 - `util`：杂项工具。`now_sec` / `now_ms` 直接读系统时钟，另外还有主机名获取。
 
 ## 许可证

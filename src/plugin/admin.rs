@@ -32,7 +32,7 @@ use flate2::write::GzEncoder;
 use hex::ToHex;
 use hex::encode;
 use http::Method;
-use http::{HeaderValue, StatusCode, header};
+use http::{HeaderName, HeaderValue, StatusCode, header};
 use parking_lot::RwLock;
 use pingap_config::hcl::convert_toml_to_hcl;
 use pingap_config::kdl::convert_toml_to_kdl;
@@ -200,6 +200,34 @@ pub struct AdminServe {
     hash_value: String,
     ip_fail_limit: TtlLruLimit,
     pub(super) enable_mcp: bool,
+    totp_secret: Option<Vec<u8>>,
+}
+
+const ADMIN_KNOWN_KEYS: [&str; 12] = [
+    "category",
+    "step",
+    "remark",
+    "path",
+    "max_age",
+    "ip_fail_limit",
+    "enable_mcp",
+    "authorizations",
+    "readonly_authorizations",
+    "tokens",
+    "readonly_tokens",
+    "totp_secret",
+];
+
+/// Returns unrecognized keys configured on an `admin` plugin.
+pub(super) fn unread_keys(value: &PluginConf) -> Vec<String> {
+    let known: HashSet<&str> = ADMIN_KNOWN_KEYS.into_iter().collect();
+    let mut found: Vec<String> = value
+        .keys()
+        .filter(|key| !known.contains(key.as_str()))
+        .map(|key| format!("unknown key \"{key}\""))
+        .collect();
+    found.sort();
+    found
 }
 
 /// A token of the API, as the configuration keeps it: by a name to tell
@@ -298,8 +326,8 @@ fn parse_tokens(
 }
 
 #[derive(Serialize, Deserialize)]
-struct ErrorResponse {
-    message: String,
+pub(super) struct ErrorResponse {
+    pub(super) message: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -339,6 +367,8 @@ struct BasicInfo {
     /// instead of offering it. Nothing where it can.
     restart_unsupported: String,
     mcp_enabled: bool,
+    totp_enabled: bool,
+    admin_insecure_http: bool,
     git_hash: String,
     now: u64,
     /// The run before this one, where it did not end cleanly: it crashed,
@@ -504,6 +534,25 @@ impl TryFrom<&PluginConf> for AdminServe {
         }
 
         let enable_mcp = get_bool_conf(value, "enable_mcp");
+        let raw_totp_secret = match value.get("totp_secret") {
+            None => String::new(),
+            Some(toml::Value::String(val)) => val.clone(),
+            Some(_) => {
+                return Err(Error::Invalid {
+                    category: "admin".to_string(),
+                    message: "totp_secret must be a base32 string".to_string(),
+                });
+            },
+        };
+        let env_totp_secret = std::env::var("PINGAP_ADMIN_TOTP_SECRET").ok();
+        let totp_secret = super::admin_security::resolve_totp_secret(
+            &raw_totp_secret,
+            env_totp_secret.as_deref(),
+        )
+        .map_err(|message| Error::Invalid {
+            category: "admin".to_string(),
+            message,
+        })?;
 
         let params = AdminServe {
             hash_value,
@@ -523,6 +572,7 @@ impl TryFrom<&PluginConf> for AdminServe {
             readonly_authorizations,
             tokens,
             enable_mcp,
+            totp_secret,
         };
 
         Ok(params)
@@ -882,6 +932,14 @@ impl TokenRejection {
     }
 }
 
+/// How a request authenticated against the admin API.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum AuthMethod {
+    Anonymous,
+    Bearer,
+    Account,
+}
+
 impl AdminServe {
     pub fn new(params: &PluginConf) -> Result<Self> {
         debug!(target: LOG_TARGET, params = pingap_config::masked_toml(params), "new admin server plugin");
@@ -899,15 +957,27 @@ impl AdminServe {
             || !self.tokens.is_empty()
     }
 
+    #[cfg(test)]
     fn auth_validate(
         &self,
         req_header: &RequestHeader,
     ) -> std::result::Result<Identity, TokenRejection> {
+        self.auth_validate_with_method(req_header)
+            .map(|(identity, _)| identity)
+    }
+
+    fn auth_validate_with_method(
+        &self,
+        req_header: &RequestHeader,
+    ) -> std::result::Result<(Identity, AuthMethod), TokenRejection> {
         if !self.has_credentials() {
-            return Ok(Identity {
-                name: "anonymous".to_string(),
-                read_only: false,
-            });
+            return Ok((
+                Identity {
+                    name: "anonymous".to_string(),
+                    read_only: false,
+                },
+                AuthMethod::Anonymous,
+            ));
         }
         let path = req_header.uri.path();
         let value =
@@ -934,10 +1004,13 @@ impl AdminServe {
                 }
             }
             return match found {
-                Some(item) => Ok(Identity {
-                    name: format!("token:{}", item.name),
-                    read_only: item.read_only,
-                }),
+                Some(item) => Ok((
+                    Identity {
+                        name: format!("token:{}", item.name),
+                        read_only: item.read_only,
+                    },
+                    AuthMethod::Bearer,
+                )),
                 None => {
                     error!(target: LOG_TARGET, path, "auth validate fail: unknown api token");
                     Err(TokenRejection::Mismatch)
@@ -979,10 +1052,13 @@ impl AdminServe {
                 hash256.encode_hex::<String>().as_bytes(),
                 token.as_bytes(),
             ) {
-                return Ok(Identity {
-                    name: user.clone(),
-                    read_only,
-                });
+                return Ok((
+                    Identity {
+                        name: user.clone(),
+                        read_only,
+                    },
+                    AuthMethod::Account,
+                ));
             }
         }
         error!(
@@ -2008,6 +2084,9 @@ impl AdminServe {
                 .map(|obstacle| obstacle.code().to_string())
                 .unwrap_or_default(),
             mcp_enabled: self.enable_mcp,
+            totp_enabled: self.totp_secret.is_some(),
+            admin_insecure_http: super::admin_security::is_admin_insecure_http(
+            ),
             git_hash: crate::git_hash().to_string(),
             now: pingap_core::now_sec(),
             abnormal_exit: abnormal_exit(),
@@ -2755,7 +2834,10 @@ struct ConfigDiffResponse {
     restart_unsupported: String,
 }
 
-fn query_param<'a>(query: Option<&'a str>, key: &str) -> Option<Cow<'a, str>> {
+pub(super) fn query_param<'a>(
+    query: Option<&'a str>,
+    key: &str,
+) -> Option<Cow<'a, str>> {
     query.unwrap_or_default().split('&').find_map(|pair| {
         if pair.is_empty() {
             return None;
@@ -2765,7 +2847,7 @@ fn query_param<'a>(query: Option<&'a str>, key: &str) -> Option<Cow<'a, str>> {
     })
 }
 
-fn is_dry_run_query(query: Option<&str>) -> bool {
+pub(super) fn is_dry_run_query(query: Option<&str>) -> bool {
     query_param(query, "dry_run").is_some_and(|val| {
         let trimmed = val.trim();
         trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
@@ -3053,23 +3135,34 @@ pub(super) async fn handle_request_admin(
             ..Default::default()
         }));
     }
-    let identity = match plugin.auth_validate(session.req_header()) {
-        Ok(identity) => identity,
-        Err(rejection) => {
-            // A failed login is one that was tried. A request without
-            // credentials - the page polling before the login, or after
-            // its token ran out - is turned away and not counted: ten of
-            // those locked the administrator out, and anyone who could
-            // make their browser send ten requests could do it for them.
-            if rejection.counts_as_a_failed_login() {
-                plugin.ip_fail_limit.inc(ip);
-            }
-            return Ok(Some(HttpResponse {
-                status: StatusCode::UNAUTHORIZED,
-                body: Bytes::from_static(rejection.message()),
-                ..Default::default()
-            }));
-        },
+    let (identity, auth_method) =
+        match plugin.auth_validate_with_method(session.req_header()) {
+            Ok(result) => result,
+            Err(rejection) => {
+                // A failed login is one that was tried. A request without
+                // credentials - the page polling before the login, or after
+                // its token ran out - is turned away and not counted: ten of
+                // those locked the administrator out, and anyone who could
+                // make their browser send ten requests could do it for them.
+                if rejection.counts_as_a_failed_login() {
+                    plugin.ip_fail_limit.inc(ip);
+                }
+                return Ok(Some(HttpResponse {
+                    status: StatusCode::UNAUTHORIZED,
+                    body: Bytes::from_static(rejection.message()),
+                    ..Default::default()
+                }));
+            },
+        };
+    let totp_headers = match verify_totp_for_request(
+        plugin,
+        session.req_header(),
+        &identity,
+        auth_method,
+        ip,
+    ) {
+        Ok(headers) => headers,
+        Err(resp) => return Ok(Some(resp)),
     };
     let path = route.to_string();
     // What changes something: the configuration, or the process. Each of
@@ -3077,15 +3170,18 @@ pub(super) async fn handle_request_admin(
     let is_write = is_write_request(&method, &path);
     if is_write && identity.read_only {
         audit(&identity, ip, &method, &path, StatusCode::FORBIDDEN);
-        return Ok(Some(HttpResponse {
+        let mut resp = HttpResponse {
             status: StatusCode::FORBIDDEN,
             body: Bytes::from_static(b"Forbidden, this account is read-only"),
             ..Default::default()
-        }));
+        };
+        attach_totp_headers(&mut resp, totp_headers);
+        return Ok(Some(resp));
     }
     if path == "/mcp" {
-        let resp =
+        let mut resp =
             handle_mcp_route(plugin, session, &identity, ip, &method).await?;
+        attach_totp_headers(&mut resp, totp_headers);
         return Ok(Some(resp));
     }
     let params: Vec<String> = path
@@ -3239,6 +3335,30 @@ pub(super) async fn handle_request_admin(
     } else if path == "/debug/events" && method == Method::GET {
         recent_events_response(session)
             .unwrap_or_else(|err| config_error_response(&err))
+    } else if path == "/debug/requests" && method == Method::GET {
+        super::admin_live::handle_get_requests(session.req_header().uri.query())
+    } else if path == "/debug/requests/stream" && method == Method::GET {
+        super::admin_live::handle_requests_stream(session, ctx, &totp_headers)
+            .await?
+    } else if path == "/bans" && method == Method::GET {
+        super::admin_live::handle_get_bans()
+    } else if path == "/bans" && method == Method::POST {
+        super::admin_live::handle_post_ban(session).await?
+    } else if path.starts_with("/bans/") && method == Method::DELETE {
+        super::admin_live::handle_delete_ban(
+            path.strip_prefix("/bans/").unwrap_or_default(),
+        )
+    } else if path == "/notifications/test" && method == Method::POST {
+        test_webhook_response(plugin, session).await
+    } else if path == "/portal" && method == Method::GET {
+        portal_response(&plugin.manager, session).await
+    } else if path == "/backup" && matches!(method, Method::GET | Method::POST)
+    {
+        super::admin_backup::handle_backup_request(session, &plugin.manager)
+            .await?
+    } else if path == "/restore" && method == Method::POST {
+        super::admin_backup::handle_restore_request(session, &plugin.manager)
+            .await?
     } else if path == "/convert-config" && method == Method::POST {
         convert_config_response(session)
             .await
@@ -3246,10 +3366,201 @@ pub(super) async fn handle_request_admin(
     } else {
         HttpResponse::not_found("Not Found")
     };
+    let mut resp = resp;
+    attach_totp_headers(&mut resp, totp_headers);
     if is_write {
-        audit(&identity, ip, &method, &path, resp.status);
+        let log_status = if resp.status.as_u16() >= 900 {
+            ctx.state.status.unwrap_or(StatusCode::OK)
+        } else {
+            resp.status
+        };
+        audit(&identity, ip, &method, &path, log_status);
     }
     Ok(Some(resp))
+}
+
+fn attach_totp_headers(
+    resp: &mut HttpResponse,
+    totp_headers: Vec<(HeaderName, HeaderValue)>,
+) {
+    if !totp_headers.is_empty() && resp.status.as_u16() < 900 {
+        resp.headers.get_or_insert_default().extend(totp_headers);
+    }
+}
+
+fn verify_totp_for_request(
+    plugin: &AdminServe,
+    req_header: &RequestHeader,
+    identity: &Identity,
+    auth_method: AuthMethod,
+    ip: &str,
+) -> std::result::Result<Vec<(HeaderName, HeaderValue)>, HttpResponse> {
+    if auth_method != AuthMethod::Account {
+        return Ok(Vec::new());
+    }
+    let Some(secret) = plugin.totp_secret.as_deref() else {
+        return Ok(Vec::new());
+    };
+    let now = pingap_core::now_sec();
+    let has_valid_session =
+        pingap_core::get_req_header_value(req_header, "x-pingap-totp-session")
+            .is_some_and(|tok| {
+                super::admin_security::verify_totp_session(
+                    secret,
+                    tok,
+                    &identity.name,
+                    now,
+                )
+            })
+            || super::admin_security::extract_totp_cookie(req_header)
+                .is_some_and(|tok| {
+                    super::admin_security::verify_totp_session(
+                        secret,
+                        &tok,
+                        &identity.name,
+                        now,
+                    )
+                });
+    if has_valid_session {
+        return Ok(Vec::new());
+    }
+    let code = pingap_core::get_req_header_value(req_header, "x-pingap-totp")
+        .map(str::trim)
+        .filter(|val| !val.is_empty());
+    let Some(code) = code else {
+        return Err(super::admin_security::totp_required_response(false));
+    };
+    if !super::admin_security::verify_totp_code(secret, code, now) {
+        plugin.ip_fail_limit.inc(ip);
+        return Err(super::admin_security::totp_required_response(true));
+    }
+    let token = super::admin_security::issue_totp_session(
+        secret,
+        &identity.name,
+        plugin.max_age.as_secs(),
+        now,
+    );
+    Ok(super::admin_security::build_totp_session_headers(&token))
+}
+
+#[derive(Deserialize, Default)]
+struct TestWebhookRequest {
+    webhook: Option<String>,
+    webhook_type: Option<String>,
+    webhook_headers: Option<Vec<String>>,
+    webhook_secret: Option<String>,
+    webhook_template: Option<String>,
+}
+
+fn webhook_test_error_status(err: &str) -> StatusCode {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("empty")
+        || lower.contains("invalid")
+        || lower.contains("header")
+        || lower.contains("template")
+        || lower.contains("secret")
+    {
+        StatusCode::BAD_REQUEST
+    } else {
+        StatusCode::BAD_GATEWAY
+    }
+}
+
+async fn test_webhook_response(
+    plugin: &AdminServe,
+    session: &mut Session,
+) -> HttpResponse {
+    let body = match get_request_body(session).await {
+        Ok(buf) => buf,
+        Err(err) => {
+            return HttpResponse::try_from_json_status(
+                &ErrorResponse {
+                    message: err.to_string(),
+                },
+                StatusCode::BAD_REQUEST,
+            )
+            .unwrap_or_else(|_| {
+                HttpResponse::unknown_error("Json serde fail")
+            });
+        },
+    };
+    let req: TestWebhookRequest = if body.is_empty() {
+        TestWebhookRequest::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return HttpResponse::try_from_json_status(
+                    &ErrorResponse {
+                        message: err.to_string(),
+                    },
+                    StatusCode::BAD_REQUEST,
+                )
+                .unwrap_or_else(|_| {
+                    HttpResponse::unknown_error("Json serde fail")
+                });
+            },
+        }
+    };
+    let mut basic = match plugin.manager.load_all().await {
+        Ok(toml_cfg) => toml_cfg
+            .to_running_config(pingap_config::MissingReference::Keep)
+            .map(|cfg| cfg.basic)
+            .unwrap_or_default(),
+        Err(_) => BasicConf::default(),
+    };
+    if let Some(val) = req.webhook {
+        basic.webhook = Some(val);
+    }
+    if let Some(val) = req.webhook_type {
+        basic.webhook_type = Some(val);
+    }
+    if let Some(val) = req.webhook_headers {
+        basic.webhook_headers = Some(val);
+    }
+    if let Some(val) = req.webhook_secret {
+        basic.webhook_secret = Some(val);
+    }
+    if let Some(val) = req.webhook_template {
+        basic.webhook_template = Some(val);
+    }
+    match crate::webhook::send_test_webhook(Some(&basic)).await {
+        Ok(()) => HttpResponse::try_from_json(&json!({ "ok": true }))
+            .unwrap_or_else(|_| HttpResponse::unknown_error("Json serde fail")),
+        Err(err) => HttpResponse::try_from_json_status(
+            &ErrorResponse {
+                message: err.clone(),
+            },
+            webhook_test_error_status(&err),
+        )
+        .unwrap_or_else(|_| HttpResponse::unknown_error("Json serde fail")),
+    }
+}
+
+async fn portal_response(
+    manager: &ConfigManager,
+    session: &Session,
+) -> HttpResponse {
+    let include_all =
+        query_param(session.req_header().uri.query(), "include_all")
+            .is_some_and(|val| {
+                let trimmed = val.trim();
+                trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+            });
+    match super::status_page::build_portal_sites_for_manager(
+        manager,
+        include_all,
+    )
+    .await
+    {
+        Ok(sites) => HttpResponse::try_from_json(&json!({ "sites": sites }))
+            .unwrap_or_else(|_| HttpResponse::unknown_error("Json serde fail")),
+        Err(message) => HttpResponse::try_from_json_status(
+            &ErrorResponse { message },
+            StatusCode::INTERNAL_SERVER_ERROR,
+        )
+        .unwrap_or_else(|_| HttpResponse::unknown_error("Json serde fail")),
+    }
 }
 
 #[derive(Serialize)]
@@ -3864,11 +4175,19 @@ async fn convert_config_response(
 /// configuration, all of it (an import), or the process (a restart).
 /// `/aes` is a `POST` that only computes.
 fn is_write_request(method: &Method, route: &str) -> bool {
+    if *method == Method::GET && route == "/backup" {
+        return true;
+    }
     !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
         && (route.starts_with("/configs")
             || route == "/restart"
             || route == "/cache/purge"
-            || route == "/traffic/clear")
+            || route == "/traffic/clear"
+            || route == "/notifications/test"
+            || route == "/bans"
+            || route.starts_with("/bans/")
+            || route == "/backup"
+            || route == "/restore")
 }
 
 /// One line for one change through the admin: who, from where, what, and
@@ -3897,7 +4216,7 @@ pub(super) fn audit(
 /// type says and nothing a browser guesses; and the address of a page,
 /// which names entries of the configuration, is not told to the sites it
 /// links to.
-fn security_headers() -> Vec<pingap_core::HttpHeader> {
+pub(super) fn security_headers() -> Vec<pingap_core::HttpHeader> {
     [
         ("x-frame-options", "DENY"),
         ("content-security-policy", "frame-ancestors 'none'"),
@@ -3934,9 +4253,11 @@ impl Plugin for AdminServe {
         }
         let resp = handle_request_admin(self, session, _ctx).await?;
         if let Some(mut resp) = resp {
-            resp.headers
-                .get_or_insert_default()
-                .extend(security_headers());
+            if resp.status.as_u16() < 900 {
+                resp.headers
+                    .get_or_insert_default()
+                    .extend(security_headers());
+            }
             return Ok(RequestPluginResult::Respond(resp));
         }
         Ok(RequestPluginResult::Continue)
@@ -3965,10 +4286,12 @@ mod tests {
     };
     use crate::config_manager::try_init_config_manager;
     use hex::ToHex;
+    use http::header;
     use pingap_config::PluginConf;
-    use pingap_core::{Ctx, HttpResponse};
+    use pingap_core::{Ctx, HttpResponse, Plugin, PluginStep};
     use pingora::proxy::Session;
     use pretty_assertions::assert_eq;
+    use serde_json::json;
     use sha2::{Digest, Sha256};
     use std::sync::Arc;
     use std::time::Duration;
@@ -8836,5 +9159,515 @@ readonly_authorizations = ["cm86cm9wYXNz"]
         .await;
         assert_eq!(204, save_on_code);
         pingap_performance::set_traffic_enabled(true);
+    }
+
+    async fn call_with_headers(
+        admin: &AdminServe,
+        method: &str,
+        path: &str,
+        extra_headers: &[(&str, &str)],
+        body: &str,
+    ) -> HttpResponse {
+        let mut raw =
+            format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:3018\r\n");
+        for (k, v) in extra_headers {
+            raw.push_str(&format!("{k}: {v}\r\n"));
+        }
+        if !body.is_empty() {
+            raw.push_str(&format!("Content-Length: {}\r\n", body.len()));
+        }
+        raw.push_str(&format!("\r\n{body}"));
+        let mock_io = Builder::new().read(raw.as_bytes()).build();
+        let mut session = Session::new_h1(Box::new(mock_io));
+        session.read_request().await.unwrap();
+        match admin
+            .handle_request(
+                PluginStep::Request,
+                &mut session,
+                &mut Ctx::default(),
+            )
+            .await
+            .unwrap()
+        {
+            pingap_core::RequestPluginResult::Respond(resp) => resp,
+            other => panic!("expected Respond, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_totp_auth_contract_lockout_and_bearer_exemption() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pingap.toml");
+        std::fs::write(&file, "[basic]\nname = \"totp-gw\"\n").unwrap();
+        let manager = Arc::new(
+            pingap_config::new_file_config_manager(file.to_str().unwrap())
+                .unwrap(),
+        );
+        // spellchecker:off
+        let raw_secret = "JBSWY3DPEHPK3PXP";
+        // spellchecker:on
+        let decoded_secret =
+            crate::plugin::admin_security::decode_base32(raw_secret).unwrap();
+        let rw_tok = "totp-rw-token";
+        let rw_hash = Sha256::digest(rw_tok.as_bytes()).encode_hex::<String>();
+
+        let mut conf = toml::from_str::<PluginConf>(&format!(
+            r#"
+category = "admin"
+path = "/"
+ip_fail_limit = 3
+totp_secret = "{raw_secret}"
+authorizations = ["{}"]
+tokens = ["rw:{rw_hash}"]
+"#,
+            pingap_util::base64_encode("admin:secret123"),
+        ))
+        .unwrap();
+        let mut admin = AdminServe::try_from(&conf).unwrap();
+        admin.manager = manager;
+
+        // Invalid Base32 totp_secret fails config construction.
+        conf.insert("totp_secret".to_string(), "111!".into());
+        assert!(AdminServe::try_from(&conf).is_err());
+
+        let now = pingap_core::now_sec();
+        let ts = now.to_string();
+        let login_hash =
+            Sha256::digest(format!("admin:secret123:{ts}").as_bytes())
+                .encode_hex::<String>();
+        let auth = format!("{login_hash}:{ts}");
+
+        // 1. Bearer token stays exempt from TOTP and sees totp_enabled: true.
+        let bearer_resp = call_with_headers(
+            &admin,
+            "GET",
+            "/api/basic",
+            &[("Authorization", &format!("Bearer {rw_tok}"))],
+            "",
+        )
+        .await;
+        assert_eq!(200, bearer_resp.status.as_u16());
+        let basic_doc: serde_json::Value =
+            serde_json::from_slice(&bearer_resp.body).unwrap();
+        assert_eq!(true, basic_doc["totp_enabled"]);
+
+        // 2. Missing X-Pingap-Totp returns 401 + X-Pingap-Totp-Required: true
+        // and does NOT count against failed-login lockout.
+        for _ in 0..4 {
+            let missing = call_with_headers(
+                &admin,
+                "GET",
+                "/api/basic",
+                &[("Authorization", &auth)],
+                "",
+            )
+            .await;
+            assert_eq!(401, missing.status.as_u16());
+            let has_req_header = missing.headers.as_ref().is_some_and(|hdrs| {
+                hdrs.iter().any(|(k, v)| {
+                    k.as_str() == "x-pingap-totp-required"
+                        && v.to_str().ok() == Some("true")
+                })
+            });
+            assert_eq!(true, has_req_header);
+        }
+
+        // 3. Valid X-Pingap-Totp succeeds and sets BOTH X-Pingap-Totp-Session
+        // and Set-Cookie: pingap_totp=...; HttpOnly; SameSite=Strict; Path=/.
+        let code = crate::plugin::admin_security::generate_totp_at_step(
+            &decoded_secret,
+            now / 30,
+        );
+        let ok_resp = call_with_headers(
+            &admin,
+            "GET",
+            "/api/basic",
+            &[("Authorization", &auth), ("X-Pingap-Totp", &code)],
+            "",
+        )
+        .await;
+        assert_eq!(200, ok_resp.status.as_u16());
+        let hdrs = ok_resp.headers.unwrap_or_default();
+        let session_tok = hdrs
+            .iter()
+            .find(|(k, _)| k.as_str() == "x-pingap-totp-session")
+            .and_then(|(_, v)| v.to_str().ok())
+            .expect("X-Pingap-Totp-Session must be returned")
+            .to_string();
+        let set_cookie = hdrs
+            .iter()
+            .find(|(k, _)| k == header::SET_COOKIE)
+            .and_then(|(_, v)| v.to_str().ok())
+            .expect("Set-Cookie must be returned")
+            .to_string();
+        assert!(
+            set_cookie.starts_with(&format!(
+                "pingap_totp={session_tok}; HttpOnly; SameSite=Strict; Path=/"
+            )),
+            "{set_cookie}"
+        );
+
+        // 4. Subsequent request using X-Pingap-Totp-Session OR pingap_totp cookie succeeds.
+        let by_header = call_with_headers(
+            &admin,
+            "GET",
+            "/api/basic",
+            &[
+                ("Authorization", &auth),
+                ("X-Pingap-Totp-Session", &session_tok),
+            ],
+            "",
+        )
+        .await;
+        assert_eq!(200, by_header.status.as_u16());
+
+        let by_cookie = call_with_headers(
+            &admin,
+            "GET",
+            "/api/basic",
+            &[
+                ("Authorization", &auth),
+                ("Cookie", &format!("pingap_totp={session_tok}")),
+            ],
+            "",
+        )
+        .await;
+        assert_eq!(200, by_cookie.status.as_u16());
+
+        // 5. Invalid non-empty X-Pingap-Totp counts toward lockout (limit = 3).
+        for attempt in 0..3 {
+            let bad = call_with_headers(
+                &admin,
+                "GET",
+                "/api/basic",
+                &[("Authorization", &auth), ("X-Pingap-Totp", "000000")],
+                "",
+            )
+            .await;
+            assert_eq!(401, bad.status.as_u16(), "attempt {attempt}");
+        }
+        let locked = call_with_headers(
+            &admin,
+            "GET",
+            "/api/basic",
+            &[("Authorization", &auth), ("X-Pingap-Totp", &code)],
+            "",
+        )
+        .await;
+        assert_eq!(403, locked.status.as_u16());
+    }
+
+    #[tokio::test]
+    async fn test_webhook_portal_bans_backup_and_sse_endpoints() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pingap.toml");
+        std::fs::write(
+            &file,
+            r#"
+[basic]
+name = "portal-gw"
+
+[locations.pub_loc]
+path = "/pub"
+portal_show = true
+portal_name = "Public Site"
+
+[locations.priv_loc]
+path = "/priv"
+portal_show = false
+"#,
+        )
+        .unwrap();
+        let manager = Arc::new(
+            pingap_config::new_file_config_manager(file.to_str().unwrap())
+                .unwrap(),
+        );
+        let rw_tok = "all-rw-tok";
+        let ro_tok = "all-ro-tok";
+        let rw_hash = Sha256::digest(rw_tok.as_bytes()).encode_hex::<String>();
+        let ro_hash = Sha256::digest(ro_tok.as_bytes()).encode_hex::<String>();
+        let conf = toml::from_str::<PluginConf>(&format!(
+            r#"
+category = "admin"
+path = "/"
+tokens = ["rw:{rw_hash}"]
+readonly_tokens = ["ro:{ro_hash}"]
+"#
+        ))
+        .unwrap();
+        let mut admin = AdminServe::try_from(&conf).unwrap();
+        admin.manager = manager;
+        let rw_auth = format!("Bearer {rw_tok}");
+        let ro_auth = format!("Bearer {ro_tok}");
+
+        // 1. Backup & restore reject read-only tokens (including GET /api/backup).
+        for (method, path, body) in [
+            ("GET", "/api/backup", ""),
+            ("POST", "/api/backup", "{}"),
+            ("POST", "/api/restore?dry_run=1", "{}"),
+            ("POST", "/api/notifications/test", "{}"),
+            ("POST", "/api/bans", r#"{"ip":"192.0.2.5"}"#),
+            ("DELETE", "/api/bans/192.0.2.5", ""),
+        ] {
+            let resp = call_with_headers(
+                &admin,
+                method,
+                path,
+                &[("Authorization", &ro_auth)],
+                body,
+            )
+            .await;
+            assert_eq!(403, resp.status.as_u16(), "{method} {path}");
+        }
+
+        // 2. Portal endpoint allows RO and supports ?include_all=1.
+        let portal_pub = call_with_headers(
+            &admin,
+            "GET",
+            "/api/portal",
+            &[("Authorization", &ro_auth)],
+            "",
+        )
+        .await;
+        assert_eq!(200, portal_pub.status.as_u16());
+        let pub_json: serde_json::Value =
+            serde_json::from_slice(&portal_pub.body).unwrap();
+        assert_eq!(1, pub_json["sites"].as_array().unwrap().len());
+        assert_eq!("Public Site", pub_json["sites"][0]["name"]);
+
+        let portal_all = call_with_headers(
+            &admin,
+            "GET",
+            "/api/portal?include_all=1",
+            &[("Authorization", &ro_auth)],
+            "",
+        )
+        .await;
+        assert_eq!(200, portal_all.status.as_u16());
+        let all_json: serde_json::Value =
+            serde_json::from_slice(&portal_all.body).unwrap();
+        assert_eq!(2, all_json["sites"].as_array().unwrap().len());
+
+        // 3. Notifications test: 400 on empty URL, 200 on local HTTP listener.
+        let empty_wh = call_with_headers(
+            &admin,
+            "POST",
+            "/api/notifications/test",
+            &[("Authorization", &rw_auth)],
+            r#"{"webhook":""}"#,
+        )
+        .await;
+        assert_eq!(400, empty_wh.status.as_u16());
+
+        let listener =
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let wh_addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+                    )
+                    .await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        let ok_wh = call_with_headers(
+            &admin,
+            "POST",
+            "/api/notifications/test",
+            &[("Authorization", &rw_auth)],
+            &json!({
+                "webhook": format!("http://{wh_addr}/hook"),
+                "webhook_type": "normal",
+            })
+            .to_string(),
+        )
+        .await;
+        let _ = server_task.await;
+        assert_eq!(200, ok_wh.status.as_u16());
+        let ok_wh_json: serde_json::Value =
+            serde_json::from_slice(&ok_wh.body).unwrap();
+        assert_eq!(true, ok_wh_json["ok"]);
+
+        // 4. Bans: POST -> GET -> DELETE URL-encoded IPv6.
+        let ban_resp = call_with_headers(
+            &admin,
+            "POST",
+            "/api/bans",
+            &[("Authorization", &rw_auth)],
+            r#"{"ip":"2001:db8::99","duration_secs":120}"#,
+        )
+        .await;
+        assert_eq!(200, ban_resp.status.as_u16());
+        let list_bans = call_with_headers(
+            &admin,
+            "GET",
+            "/api/bans",
+            &[("Authorization", &ro_auth)],
+            "",
+        )
+        .await;
+        assert_eq!(200, list_bans.status.as_u16());
+        assert!(
+            String::from_utf8_lossy(&list_bans.body).contains("2001:db8::99")
+        );
+        let unban_resp = call_with_headers(
+            &admin,
+            "DELETE",
+            "/api/bans/2001%3Adb8%3A%3A99",
+            &[("Authorization", &rw_auth)],
+            "",
+        )
+        .await;
+        assert_eq!(200, unban_resp.status.as_u16());
+        let unban_json: serde_json::Value =
+            serde_json::from_slice(&unban_resp.body).unwrap();
+        assert_eq!(true, unban_json["removed"]);
+
+        // 5. GET /api/debug/requests + SSE stream over duplex IO dropping subscriber guard on close.
+        let live_snapshot = call_with_headers(
+            &admin,
+            "GET",
+            "/api/debug/requests?limit=10&sample_rate=50&lease_secs=5",
+            &[("Authorization", &ro_auth)],
+            "",
+        )
+        .await;
+        assert_eq!(200, live_snapshot.status.as_u16());
+        let live_json: serde_json::Value =
+            serde_json::from_slice(&live_snapshot.body).unwrap();
+        assert_eq!(50, live_json["sample_rate"]);
+        pingap_core::set_live_tail_sample_rate(100);
+        pingap_core::touch_live_tail_lease(0);
+
+        let before_subs = pingap_core::live_tail_subscriber_count();
+        let (client_io, server_io) = tokio::io::duplex(8192);
+        let req_bytes = format!(
+            "GET /api/debug/requests/stream?host=sse.example HTTP/1.1\r\nHost: 127.0.0.1:3018\r\nAuthorization: {ro_auth}\r\n\r\n"
+        );
+        let (mut client_read, mut client_write) = tokio::io::split(client_io);
+        tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            let _ = client_write.write_all(req_bytes.as_bytes()).await;
+            let _ = client_write.flush().await;
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            // Keep write open briefly until read finishes below.
+            drop(client_write);
+        });
+
+        let mut sse_session = Session::new_h1(Box::new(server_io));
+        sse_session.read_request().await.unwrap();
+        let admin_arc = Arc::new(admin);
+        let sse_admin = admin_arc.clone();
+        let sse_task = tokio::spawn(async move {
+            let res = sse_admin
+                .handle_request(
+                    PluginStep::Request,
+                    &mut sse_session,
+                    &mut Ctx::default(),
+                )
+                .await
+                .unwrap();
+            match res {
+                pingap_core::RequestPluginResult::Respond(resp) => {
+                    assert_eq!(999, resp.status.as_u16());
+                },
+                other => panic!("expected Respond(999), got {other:?}"),
+            }
+        });
+
+        // Wait until SSE header + `: connected` arrives, emit a matching live request,
+        // then drop the client reader to verify clean teardown decrements subscriber count.
+        use tokio::io::AsyncReadExt;
+        let mut received = Vec::new();
+        let mut buf = [0u8; 2048];
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let mut emitted = false;
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(
+                Duration::from_millis(200),
+                client_read.read(&mut buf),
+            )
+            .await
+            {
+                Ok(Ok(0)) | Err(_) => break,
+                Ok(Ok(n)) => {
+                    received.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&received);
+                    if !emitted && text.contains(": connected") {
+                        emitted = true;
+                        pingap_core::record_live_request(
+                            pingap_core::LiveRequestEntry {
+                                id: 0,
+                                timestamp: 1_700_000_000_000,
+                                server: "web".to_string(),
+                                scheme: "https".to_string(),
+                                host: "sse.example".to_string(),
+                                method: "GET".to_string(),
+                                uri: "/ping".to_string(),
+                                path: "/ping".to_string(),
+                                location: "pub_loc".to_string(),
+                                upstream: "u1".to_string(),
+                                upstream_addr: "127.0.0.1:4000".to_string(),
+                                client_ip: "127.0.0.1".to_string(),
+                                status: 200,
+                                latency_ms: 2,
+                                upstream_latency_ms: Some(1),
+                                req_bytes: 0,
+                                resp_bytes: 4,
+                                request_id: None,
+                                proto: "HTTP/1.1".to_string(),
+                                tls_version: None,
+                            },
+                        );
+                    }
+                    if text.contains("sse.example") {
+                        break;
+                    }
+                },
+                Ok(Err(_)) => break,
+            }
+        }
+        let sse_text = String::from_utf8_lossy(&received).to_string();
+        assert!(sse_text.contains("text/event-stream"), "{sse_text}");
+        assert!(sse_text.contains(": connected"), "{sse_text}");
+        assert!(sse_text.contains("sse.example"), "{sse_text}");
+        drop(client_read);
+
+        // Emit one more event so the server write fails promptly if still in select.
+        for _ in 0..5 {
+            if sse_task.is_finished() {
+                break;
+            }
+            pingap_core::record_live_request(pingap_core::LiveRequestEntry {
+                id: 0,
+                timestamp: 1_700_000_000_001,
+                server: "web".to_string(),
+                scheme: "https".to_string(),
+                host: "sse.example".to_string(),
+                method: "GET".to_string(),
+                uri: "/ping2".to_string(),
+                path: "/ping2".to_string(),
+                location: "pub_loc".to_string(),
+                upstream: "u1".to_string(),
+                upstream_addr: "127.0.0.1:4000".to_string(),
+                client_ip: "127.0.0.1".to_string(),
+                status: 200,
+                latency_ms: 1,
+                upstream_latency_ms: Some(1),
+                req_bytes: 0,
+                resp_bytes: 4,
+                request_id: None,
+                proto: "HTTP/1.1".to_string(),
+                tls_version: None,
+            });
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(2), sse_task).await;
+        assert_eq!(before_subs, pingap_core::live_tail_subscriber_count());
     }
 }

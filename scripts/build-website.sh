@@ -191,6 +191,11 @@ build_en() {
   append_source_footer "${EN}/guide/acme-flow.md" "docs/acme_chart.md" \
     "https://github.com/vicanso/pingap/blob/main/docs/acme_chart.md"
 
+  cp "${ROOT}/docs/tunneling.md" "${EN}/guide/tunneling.md"
+  rewrite_links "${EN}/guide/tunneling.md" guide
+  append_source_footer "${EN}/guide/tunneling.md" "docs/tunneling.md" \
+    "https://github.com/vicanso/pingap/blob/main/docs/tunneling.md"
+
   cp "${ROOT}/examples/README.md" "${EN}/guide/examples.md"
   # rewrite_links strips README.md before this substitution can see it,
   # which leaves ./static-serve/ — a route the site does not have.
@@ -314,8 +319,13 @@ curl -sSL https://raw.githubusercontent.com/vicanso/pingap/main/install.sh | sh
 ### One-command HTTPS proxy
 
 ```bash
-# certificate requested from Let's Encrypt (HTTP-01: the domain must resolve here, port 80 reachable)
+# public domain: certificate requested from Let's Encrypt (HTTP-01 on port 80)
 pingap --domain=pingap.io --upstream=192.168.1.1:3000
+
+# local development domains (.localhost, .local, private/loopback IPs):
+# automatically signs a local Root CA cert without port 80 or Let's Encrypt
+pingap --domain=app.localhost --upstream=127.0.0.1:3000
+pingap --local-ca-export ./pingap-local-ca.pem
 
 # or bring your own certificate: a file, or a directory holding
 # fullchain.pem/privkey.pem, cert.pem/key.pem or tls.crt/tls.key
@@ -333,6 +343,7 @@ Listens on `0.0.0.0:443` (override with `--addr`); `--upstream` and `--domain` t
 | [Crates](/crates/) | Workspace crate reference |
 | [Examples](/guide/examples) | API gateway, gRPC-Web, static serve, and more |
 | [ACME flow](/guide/acme-flow) | Certificate issuance sequence diagrams |
+| [Homelab Tunneling](/guide/tunneling) | Expose Pingap safely behind CGNAT via Cloudflare Tunnel or frp |
 | [Upgrading](/guide/upgrading) | What changes between releases for a configuration that stays the same |
 
 ## Configuration sketch
@@ -540,8 +551,13 @@ curl -sSL https://raw.githubusercontent.com/vicanso/pingap/main/install.sh | sh
 ### 一条命令 HTTPS 代理
 
 ```bash
-# 证书向 Let's Encrypt 申请（HTTP-01：域名须解析到本机，80 端口可达）
+# 公网域名：证书向 Let's Encrypt 申请（HTTP-01：域名须解析到本机，80 端口可达）
 pingap --domain=pingap.io --upstream=192.168.1.1:3000
+
+# 本地开发域名（.localhost、.local、私网/回环 IP）：
+# 自动启用本地 Root CA 签发 HTTPS 证书，无需 80 端口与 Let's Encrypt
+pingap --domain=app.localhost --upstream=127.0.0.1:3000
+pingap --local-ca-export ./pingap-local-ca.pem
 
 # 或使用自己的证书：证书文件，或存放 fullchain.pem/privkey.pem、
 # cert.pem/key.pem、tls.crt/tls.key 的目录
@@ -559,6 +575,7 @@ pingap --domain=pingap.io --upstream=192.168.1.1:3000 --cert=/etc/ssl/pingap.io
 | [组件](/zh/crates/) | 工作区 crate 参考 |
 | [示例](/zh/guide/examples) | API 网关、gRPC-Web、静态站点等 |
 | [ACME 流程](/zh/guide/acme-flow) | 证书签发时序图 |
+| [内网穿透指南](/zh/guide/tunneling) | 无公网 IP 场景通过 Cloudflare Tunnel / frp 暴露 Pingap |
 | [升级说明](/zh/guide/upgrading) | 配置不变时，版本之间会发生哪些变化 |
 
 中文源文件维护在仓库 [`docs/zh/`](https://github.com/vicanso/pingap/tree/main/docs/zh)。

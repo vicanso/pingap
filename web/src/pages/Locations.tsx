@@ -71,6 +71,7 @@ export default function Locations() {
     headers: locationI18n("sectionHeaders"),
     limit: locationI18n("sectionLimit"),
     plugins: locationI18n("sectionPlugins"),
+    portal: locationI18n("sectionPortal"),
   };
 
   const newLocation = "*";
@@ -476,6 +477,55 @@ export default function Locations() {
       options: plugins,
     },
     {
+      name: "portal_show",
+      section: sec.portal,
+      label: locationI18n("portalShow"),
+      placeholder: "",
+      tips: locationI18n("portalShowTips"),
+      defaultValue: locationConfig.portal_show,
+      span: 3,
+      category: ExFormItemCategory.RADIOS,
+      options: newBooleanOptions(false),
+    },
+    {
+      name: "portal_name",
+      section: sec.portal,
+      label: locationI18n("portalName"),
+      placeholder: locationI18n("portalNamePlaceholder"),
+      defaultValue: locationConfig.portal_name,
+      span: 3,
+      category: ExFormItemCategory.TEXT,
+    },
+    {
+      name: "portal_icon",
+      section: sec.portal,
+      label: locationI18n("portalIcon"),
+      placeholder: locationI18n("portalIconPlaceholder"),
+      tips: locationI18n("portalIconTips"),
+      defaultValue: locationConfig.portal_icon,
+      span: 3,
+      category: ExFormItemCategory.TEXT,
+    },
+    {
+      name: "portal_url",
+      section: sec.portal,
+      label: locationI18n("portalUrl"),
+      placeholder: locationI18n("portalUrlPlaceholder"),
+      tips: locationI18n("portalUrlTips"),
+      defaultValue: locationConfig.portal_url,
+      span: 3,
+      category: ExFormItemCategory.TEXT,
+    },
+    {
+      name: "portal_description",
+      section: sec.portal,
+      label: locationI18n("portalDescription"),
+      placeholder: locationI18n("portalDescriptionPlaceholder"),
+      defaultValue: locationConfig.portal_description,
+      span: 6,
+      category: ExFormItemCategory.TEXT,
+    },
+    {
       name: "remark",
       section: sec.match,
       label: locationI18n("remark"),
@@ -497,11 +547,11 @@ export default function Locations() {
     });
   }
 
-  // Matching + upstream are the routing essentials; headers / limits / plugins
-  // stay behind "More Settings".
+  // Matching + upstream are the routing essentials; headers / limits / plugins /
+  // portal stay behind "More Settings".
   const defaultShow = sortIntoSections(
     items,
-    [sec.match, sec.upstream, sec.headers, sec.limit, sec.plugins],
+    [sec.match, sec.upstream, sec.headers, sec.limit, sec.plugins, sec.portal],
     [sec.match, sec.upstream],
   );
 

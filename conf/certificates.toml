@@ -29,6 +29,11 @@
 # each server name on demand. Default `false`
 # is_ca = false
 
+# Automatically issue and manage a local development Root CA for localhost,
+# `.localhost`/`.test`/`.local`/`.internal`/`.home.arpa`/`.lan` domains, or
+# private/loopback IPs (cannot be combined with `acme`). Default `false`
+# local_ca = false
+
 # For a certificate with `acme`: answer the DNS-01 challenge instead of
 # HTTP-01. Needed for wildcard domains. Default `false`
 # dns_challenge = true

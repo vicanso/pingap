@@ -30,7 +30,7 @@ webhook_notifications = [
 | Key | Description |
 | --- | --- |
 | `webhook` | Destination URL. Empty disables notifications. |
-| `webhook_type` | `wecom`, `dingtalk`, `ntfy`, or anything else for a generic JSON POST. |
+| `webhook_type` | `normal`, `wecom`, `dingtalk`, `feishu`, `lark`, `telegram`, `bark`, `slack`, `discord`, `serverchan`, `ntfy`, or any other value for a generic JSON POST. |
 | `webhook_notifications` | Categories to deliver, or `["*"]` for all of them. **A category not listed here is dropped.** |
 | `webhook_batch_window` | Notifications no more than this far apart are merged into one post (default `10s`, `0s` disables merging). |
 | `webhook_batch_max_events` | Notifications per post at most (default `5`, `1` disables merging). |
@@ -54,6 +54,7 @@ webhook_notifications = [
 | `reload_config` / `reload_config_fail` | Hot reload outcome. `reload_config_fail` is also sent when the stored configuration does not validate, when the storage can not be read at all (an etcd that is away, a file that lost its permissions): once when it starts, not at every pass; and, with level `warn`, when `--autoreload` is given a certificate to order with the HTTP-01 challenge and the process has no server on port 80, or any other change that only a restart applies (the `addr` of a server, most of `[basic]`): the message lists what is waiting, once for the same set of changes |
 | `restart` / `restart_fail` | Graceful restart outcome |
 | `abnormal_exit` | The run before this one did not end cleanly - it crashed, panicked or was killed - and the process was started again by whoever watches it; see [Abnormal exits](#abnormal-exits) |
+| `auto_ban` | An IP or client was automatically banned by security or rate-limiting rules |
 
 Each notification carries a category, a level (`Info`, `Warn`, `Error`), a title
 and a message. The payload also includes the hostname and the local IP list, so
@@ -168,8 +169,14 @@ every notification immediately. Embedders set the same policy with
 | --- | --- |
 | `wecom` | WeCom (企业微信) markdown message, colour-coded by level |
 | `dingtalk` | DingTalk (钉钉) markdown message |
+| `feishu` / `lark` | Feishu / Lark custom bot v2 JSON (`{"msg_type":"text","content":{"text":...}}`); when `webhook_secret` is set, adds `timestamp` (Unix seconds) and `sign` |
+| `telegram` | Telegram Bot `sendMessage` JSON (`{"chat_id":...,"text":...}` with optional `message_thread_id`) extracted from the URL query (`?chat_id=<ID>[&message_thread_id=<TID>]`) and posted to the cleaned `/sendMessage` URL |
+| `bark` | Bark push JSON (`{"title":...,"body":...,"group":"pingap","level":"timeSensitive"\|"active"}`, using `timeSensitive` for `Error` and `active` otherwise) |
+| `slack` | Slack Incoming Webhook JSON (`{"text":...}`) |
+| `discord` | Discord Webhook JSON (`{"content":...}`), UTF-8 safely truncated to 2000 characters |
+| `serverchan` | ServerChan (Server酱) JSON (`{"title":...,"desp":...}`) |
 | `ntfy` | A message of [ntfy](https://ntfy.sh/), with a priority and a sign by level, see [ntfy](#ntfy) |
-| anything else | Generic JSON POST: an object with `name` (`basic.name`, `pingap` unless set), `title`, `level` (`info`, `warn`, `error`), `category`, `message`, `hostname`, `ip` (the local addresses, `;` separated), `version` (of pingap) and `labels` (an object, `{"cluster": "sh-prod"}`, empty without labels). `title` used to be missing from it, and `name` used to be `pingap` whatever was configured. |
+| `normal` / anything else | Generic JSON POST: an object with `name` (`basic.name`, `pingap` unless set), `title`, `level` (`info`, `warn`, `error`), `category`, `message`, `hostname`, `ip` (the local addresses, `;` separated), `version` (of pingap) and `labels` (an object, `{"cluster": "sh-prod"}`, empty without labels). `title` used to be missing from it, and `name` used to be `pingap` whatever was configured. |
 
 `Warn` and `Error` render in warning colour; `Info` renders as a comment.
 
@@ -260,13 +267,12 @@ post merges).
   webhook_template = "**{{title}}** ({{level}})\n\n{{message}}\n\n{{hostname}}"
   ```
 
-- For `ntfy` the template is the text of the message, shown as it is written.
-  Title, priority and tags stay the built-in ones.
+- For `feishu`, `lark`, `telegram`, `bark`, `slack`, `discord`, `serverchan` and `ntfy` the template replaces the message text (`content.text`, `text`, `body`, `content`, `desp`, or `message`), keeping the channel's JSON envelope intact. For `ntfy`, title, priority and tags stay the built-in ones.
 
-- For any other type the template is the **whole body** of the post, and what
+- For `normal` (or any other generic type) the template is the **whole body** of the post, and what
   is filled in is escaped as the text of a JSON string - put each placeholder
   between quotes (a number like `{{count}}` may stand without). This is how
-  the post is given the shape a receiver expects, Slack for one:
+  the post is given the shape a custom receiver expects:
 
   ```toml
   webhook_template = '{"text":"[{{level}}] {{title}}: {{message}}","username":"{{name}}@{{hostname}}"}'
@@ -281,27 +287,28 @@ post merges).
   ("加签") switched on. Each post then carries `timestamp` and `sign` in its
   url, as DingTalk describes it: the HMAC-SHA256 of `<timestamp>\n<secret>`
   under the secret, in base64.
-- **A receiver of your own** (any type but `wecom`, `dingtalk` and `ntfy`):
+- **`feishu` / `lark`**: `webhook_secret` adds `timestamp` (Unix seconds) and
+  `sign` into the JSON body: `base64(HMAC-SHA256(key = "<timestamp>\n<secret>", msg = ""))`.
+- **A receiver of your own** (`normal` or any other generic type):
   the body is signed, and the post carries `X-Pingap-Signature: sha256=<hex>`, the
   HMAC-SHA256 of the body under the secret. The receiver computes the same
   over the bytes it got and compares.
-- **`wecom`** and **`ntfy`** have no signing; the secret is not used there.
+- **`wecom`**, **`telegram`**, **`bark`**, **`slack`**, **`discord`**, **`serverchan`** and **`ntfy`** have no signing; the secret is not used there.
 
 ## Delivery
 
-- A post that is answered with a status below `400` counts as delivered. For
-  `wecom` and `dingtalk` the answer is read as well: both answer `200`
-  whatever they made of the post and say in the body whether they took it
-  (`{"errcode":310000,"errmsg":"sign not match"}`). An `errcode` other than
-  `0` is logged as a failure, with the code and the message. It used to be
-  logged as a success. `ntfy` answers with a status, and says why in the
-  body, which is logged with it: `status 403 Forbidden: forbidden`.
+- A post that is answered with a status below `400` counts as delivered.
+  Several providers also indicate failures in their response JSON body (often
+  with HTTP `200`, or HTTP `400` for Telegram):
+  - `wecom` and `dingtalk`: `errcode != 0` is refused (`errcode <n>: <errmsg>`).
+  - `feishu`, `lark` and `serverchan`: `code != 0` in response JSON is refused.
+  - `bark`: `code != 200` in response JSON is refused.
+  - `telegram`: `ok == false` is refused with `description`, and missing `chat_id` in the URL query is refused before sending.
+  - `ntfy` answers with a status and says why in the body, which is logged with it: `status 403 Forbidden: forbidden`.
 - With `webhook_retries`, a post that was not answered, or was answered with
   a `5xx` or a `429`, is sent again that many times: after a second, then
   two, four... and no longer than five minutes apart. What the receiver
-  refuses - another `4xx`, an `errcode` - is not sent again. That includes
-  an `errcode` that says there were too many messages: the two chats answer
-  `200` for that as well, and the codes are not told apart. The retries are
+  refuses - another `4xx`, or a JSON rejection code (`errcode`, `code`, `ok: false`) - is not sent again. The retries are
   made in the background: what raised the notification does not wait for
   them, and neither does the next post, so a post that is being retried can
   arrive after one that was raised later. Each failed post has a task of its
@@ -310,14 +317,23 @@ post merges).
 ## Usage
 
 ```rust
-use pingap_webhook::WebhookNotificationSender;
+use pingap_core::{NotificationData, NotificationLevel};
+use pingap_webhook::{
+    KNOWN_NOTIFICATION_CATEGORIES, SUPPORTED_WEBHOOK_TYPES,
+    WebhookNotificationSender,
+};
 
 let sender = WebhookNotificationSender::new(
     "https://example.com/hook".to_string(),
     "wecom".to_string(),
     vec!["backend_status".to_string(), "tls_validity".to_string()],
 );
+
+// Send a one-off test notification bypassing batching and category/min_level filters:
+// sender.send_test_notification(NotificationData { ... }).await?;
 ```
+
+`SUPPORTED_WEBHOOK_TYPES` lists every built-in `webhook_type`, and `KNOWN_NOTIFICATION_CATEGORIES` lists every built-in notification category.
 
 ## Notes
 

@@ -171,7 +171,12 @@ struct Args {
     #[arg(
         short,
         long,
-        required_unless_present_any = ["upstream", "from_nginx", "from_caddy"]
+        required_unless_present_any = [
+            "upstream",
+            "from_nginx",
+            "from_caddy",
+            "local_ca_export",
+        ]
     )]
     conf: Option<String>,
     /// Upstream addresses ("host:port", comma separated). Starts a proxy
@@ -250,6 +255,9 @@ struct Args {
     /// Import a Caddyfile and output Pingap TOML
     #[arg(long, value_name = "FILE", conflicts_with = "from_nginx")]
     from_caddy: Option<String>,
+    /// Export the local development Root CA public certificate to PATH and exit
+    #[arg(long, value_name = "PATH")]
+    local_ca_export: Option<String>,
     /// Print what would change if the configuration at this address
     /// replaced the one of --conf, and exit
     #[arg(long, conflicts_with = "upstream")]
@@ -821,6 +829,10 @@ fn run_admin_node(args: Args) -> Result<(), Box<dyn Error>> {
         &proxy_plugin_info,
         &server_conf.addr,
     );
+    warn_if_admin_insecure_http([(
+        server_conf.addr.as_str(),
+        server_conf.global_certificates,
+    )]);
     // What this node stores is run elsewhere.
     validate::set_control_panel();
     process::init_traffic_runtime(
@@ -955,9 +967,14 @@ where
     for arg in input.into_iter().map(Into::into) {
         // `--upstream` builds the config from the command line, it conflicts
         // with `-c`, so the PINGAP_CONF fallback must not be applied either.
-        for item in
-            ["-c", "--conf", "--upstream", "--from-nginx", "--from-caddy"]
-        {
+        for item in [
+            "-c",
+            "--conf",
+            "--upstream",
+            "--from-nginx",
+            "--from-caddy",
+            "--local-ca-export",
+        ] {
             if arg == item
                 || arg.to_string_lossy().starts_with(&format!("{item}="))
             {
@@ -1033,6 +1050,74 @@ fn handle_import_args(args: &Args) -> Result<bool, Box<dyn Error>> {
     Ok(true)
 }
 
+fn export_local_ca_to_path(
+    ca_dir: &std::path::Path,
+    export_path: &std::path::Path,
+) -> Result<String, Box<dyn Error>> {
+    let written =
+        pingap_certificate::export_local_ca_cert(ca_dir, export_path)?;
+    Ok(pingap_certificate::local_ca_trust_instructions(&written))
+}
+
+fn handle_local_ca_export_arg(args: &Args) -> Result<bool, Box<dyn Error>> {
+    let Some(export_path) = args.local_ca_export.as_deref() else {
+        return Ok(false);
+    };
+    let instructions = export_local_ca_to_path(
+        &pingap_certificate::default_local_ca_dir(),
+        std::path::Path::new(export_path),
+    )?;
+    print!("{instructions}");
+    Ok(true)
+}
+
+fn server_has_admin_plugin(config: &PingapConfig, server: &ServerConf) -> bool {
+    if server.admin {
+        return true;
+    }
+    server.locations.iter().any(|loc_name| {
+        config
+            .locations
+            .get(loc_name)
+            .and_then(|loc| loc.plugins.as_ref())
+            .is_some_and(|plugins| {
+                plugins.iter().any(|plugin_name| {
+                    config
+                        .plugins
+                        .get(plugin_name)
+                        .and_then(|conf| conf.get("category"))
+                        .and_then(|val| val.as_str())
+                        == Some("admin")
+                })
+            })
+    })
+}
+
+fn collect_admin_server_listeners<'a>(
+    config: &PingapConfig,
+    servers: &'a [ServerConf],
+) -> Vec<(&'a str, bool)> {
+    servers
+        .iter()
+        .filter(|server| server_has_admin_plugin(config, server))
+        .map(|server| (server.addr.as_str(), server.global_certificates))
+        .collect()
+}
+
+fn warn_if_admin_insecure_http<'a>(
+    admin_servers: impl IntoIterator<Item = (&'a str, bool)>,
+) {
+    let insecure_addrs =
+        plugin::check_and_record_admin_insecure_http(admin_servers);
+    if !insecure_addrs.is_empty() {
+        warn!(
+            target: LOG_TARGET,
+            addrs = insecure_addrs.join(","),
+            "admin server is listening over plaintext HTTP on a non-loopback address; bind to 127.0.0.1 or a unix socket, enable TLS, or tunnel over SSH/WireGuard"
+        );
+    }
+}
+
 fn start_access_logger(
     access_log: Option<&String>,
     my_server: &mut pingora::server::Server,
@@ -1081,6 +1166,9 @@ fn run_with_parsed_args(args: Args) -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
     if handle_import_args(&args)? {
+        return Ok(());
+    }
+    if handle_local_ca_export_arg(&args)? {
         return Ok(());
     }
 
@@ -1252,6 +1340,17 @@ fn run_with_parsed_args(args: Args) -> Result<(), Box<dyn Error>> {
         })?;
     if let Some(log_path) = log_path {
         application_log_paths.push(log_path);
+    }
+    if args.upstream.is_some()
+        && config
+            .certificates
+            .values()
+            .any(|cert| cert.local_ca == Some(true))
+    {
+        info!(
+            target: LOG_TARGET,
+            "local development CA enabled for quick-start domains; export and trust the root CA with: pingap --local-ca-export ./pingap-local-ca.pem"
+        );
     }
     // After the logger is there, so that `--test` shows it like a start
     // does: the document is valid, and says something pingap does not read.
@@ -1508,6 +1607,9 @@ fn run_with_parsed_args(args: Args) -> Result<(), Box<dyn Error>> {
 
     let server_conf_list =
         servers_to_run(&config, get_admin_addr().as_deref())?;
+    let admin_servers =
+        collect_admin_server_listeners(&config, &server_conf_list);
+    warn_if_admin_insecure_http(admin_servers);
     let mut current_listen_addresses = listen_addresses(&server_conf_list);
     append_stream_listen_addresses(
         &config.streams,
@@ -1995,6 +2097,17 @@ addr = "127.0.0.1:80"
             addrs(&format!("{servers}{on_80}{acme}"), None)
                 .contains(&"0.0.0.0:80/None".to_string())
         );
+
+        let local_ca = r#"
+[certificates.local_site]
+local_ca = true
+domains = "app.localhost"
+"#;
+        assert_eq!(
+            false,
+            addrs(&format!("{servers}{local_ca}"), None)
+                .contains(&"0.0.0.0:80/None".to_string())
+        );
     }
 
     #[test]
@@ -2192,6 +2305,35 @@ value = 'addrs = ["127.0.0.1:9001"]'
         assert_eq!(true, parsed.daemon);
         assert_eq!(true, parsed.upgrade);
         assert_eq!(Some("/tmp/x.toml".to_string()), parsed.conf);
+    }
+
+    #[test]
+    fn test_local_ca_export_cli_arg_and_instructions() {
+        let parsed = try_parse_arguments_from_with_env(
+            ["my-gw", "--local-ca-export", "./pingap-local-ca.pem"],
+            |key| match key {
+                "conf" => "/tmp/ignored.toml".to_string(),
+                _ => String::new(),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(None, parsed.conf);
+        assert_eq!(
+            Some("./pingap-local-ca.pem".to_string()),
+            parsed.local_ca_export
+        );
+
+        let ca_dir = tempfile::tempdir().unwrap();
+        let out_dir = tempfile::tempdir().unwrap();
+        let out_file = out_dir.path().join("pingap-local-ca.pem");
+        let instructions =
+            export_local_ca_to_path(ca_dir.path(), &out_file).unwrap();
+        assert!(out_file.is_file());
+        let pem = std::fs::read_to_string(&out_file).unwrap();
+        assert!(pem.contains("BEGIN CERTIFICATE"));
+        assert!(!pem.contains("PRIVATE KEY"));
+        assert!(instructions.contains("pingap-local-ca.pem"));
     }
 
     #[test]

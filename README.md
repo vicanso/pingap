@@ -8,10 +8,10 @@ A reverse proxy and application gateway built on [Cloudflare Pingora](https://gi
 
 ## What sets it apart
 
-- **A web admin in the binary.** Every setting has a form. A change is checked the way `pingap -t` checks it before it is stored, earlier versions can be kept and restored, and there are read-only accounts and API tokens. Its home page charts the traffic of the last fifteen minutes - rate, status, latency, each upstream - without Prometheus, alongside a **Diagnostics** page for live route-match simulation and inspecting recent 5xx / `dry_run` / reload-failure events, plus Nginx/Caddyfile conversion preview on import (`--from-nginx` / `--from-caddy`).
+- **A web admin in the binary.** Every setting has a form. A change is checked the way `pingap -t` checks it before it is stored, earlier versions can be kept and restored, and there are read-only accounts, API tokens, and optional RFC 6238 TOTP 2FA. Its home page displays multi-window traffic analytics (15m/1h/24h/7d) and a Service Portal without Prometheus, alongside a **Diagnostics** page for live request tailing (SSE), auto-ban IP management, route-match simulation, and recent 5xx / `dry_run` / reload-failure events, plus passphrase-encrypted full backup/restore and Nginx/Caddyfile conversion preview (`--from-nginx` / `--from-caddy`).
 - **Changes without downtime.** Upstreams, locations, plugins and certificates are replaced in the running process (`--autoreload`), and containers carrying `pingap.enable=true` labels can synthesize runtime routes automatically (`basic.docker_labels_enabled`). What needs new listeners is applied by a restart that hands the sockets over (`--autorestart`, for a daemon on Linux), and the running process keeps serving if its replacement does not come up.
-- **Over thirty plugins**, per location and in the order you list them: authentication (JWT, OIDC, key, basic, HMAC, forward auth), access rules (IP, referer, user agent, blocked paths), traffic (rate and bandwidth limits, cache, mirroring, traffic splitting), content (compression, body substitution, redirects, static files, image optimisation) and operations (maintenance mode, health endpoint, error pages). [All plugins](./pingap-plugin/README.md)
-- **Certificates without a cron job.** Let's Encrypt or any other ACME CA, by HTTP-01 or DNS-01 (Alibaba Cloud, Cloudflare, Tencent Cloud, Huawei Cloud), RSA and ECDSA side by side, OCSP stapling, and mutual TLS towards clients and towards upstreams.
+- **Over thirty plugins**, per location and in the order you list them: authentication (JWT, OIDC, key, basic, HMAC, forward auth), access rules (IP, referer, user agent, blocked paths, `auto_ban`), traffic (rate and bandwidth limits, cache, mirroring, traffic splitting), content (compression, body substitution, redirects, static files, image optimisation) and operations (maintenance mode, health endpoint, `status_page`, error pages). [All plugins](./pingap-plugin/README.md)
+- **Certificates without a cron job.** Let's Encrypt or any other ACME CA, by HTTP-01 or DNS-01 (Alibaba Cloud, Cloudflare, Tencent Cloud, Huawei Cloud), built-in local dev Root CA (`local_ca` & `--local-ca-export`) for `.localhost` / local IPs, RSA and ECDSA side by side, OCSP stapling, and mutual TLS towards clients and towards upstreams.
 - **Configuration that is checked before it runs.** `-t` builds everything a start would, `--strict` refuses keys it does not know, `--diff` shows what a change would do. TOML, HCL or KDL, in files or in etcd, with secrets taken from the environment or from files.
 - **Made to be watched.** Prometheus metrics (pull and push), OpenTelemetry traces, access logs as text or JSON with more than thirty fields, and JA4 TLS fingerprints of the clients.
 
@@ -74,14 +74,19 @@ All assets are on the [releases page](https://github.com/vicanso/pingap/releases
 ### One command, no configuration file
 
 ```bash
-# the certificate comes from Let's Encrypt
+# public domain: certificate requested from Let's Encrypt (HTTP-01 on port 80)
 pingap --domain=pingap.io --upstream=192.168.1.1:3000
+
+# local development domains (.localhost, .local, private/loopback IPs):
+# automatically signs a trusted-by-export local Root CA cert without port 80 or Let's Encrypt
+pingap --domain=app.localhost --upstream=127.0.0.1:3000
+pingap --local-ca-export ./pingap-local-ca.pem
 
 # or bring your own
 pingap --domain=pingap.io --upstream=192.168.1.1:3000 --cert=/etc/ssl/pingap.io
 ```
 
-- Without `--cert` the certificate is ordered by HTTP-01: the domain has to resolve to this host, with port 80 reachable. It is kept in `~/.pingap/acme/<domains>.toml` and used again at the next start. Do not delete it, issuing is rate limited.
+- Without `--cert`, local dev domains (`.localhost`, `.test`, `.local`, `.internal`, `.lan`, private/loopback IPs) automatically use Pingap's built-in local Root CA (`local_ca = true`, no port 80 listener needed); run `pingap --local-ca-export ./pingap-local-ca.pem` to export the public Root CA cert and print OS trust commands. Public domains use Let's Encrypt HTTP-01 (domain must resolve to this host with port 80 reachable; state kept in `~/.pingap/acme/<domains>.toml`).
 - `--cert` is the certificate or the directory it is in (`fullchain.pem` / `privkey.pem`, `cert.pem` / `key.pem` and `tls.crt` / `tls.key` are found; `--key` names anything else). `--upstream` and `--domain` take lists separated by commas, `--addr` the address to listen on.
 - By default the configuration is made anew in memory at every start, so the admin cannot persist edits. Pass `--save-conf <path>` (a file, directory, or `etcd://` URL) to persist the generated configuration and run Pingap backed by that storage; on subsequent runs load it with `--conf`. For more than one server use `--conf`, which these flags cannot be combined with.
 

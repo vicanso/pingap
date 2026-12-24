@@ -37,10 +37,25 @@ use std::sync::{LazyLock, Once};
 use tracing::{error, info, warn};
 
 mod admin;
+mod admin_backup;
 mod admin_cache;
+mod admin_live;
 mod admin_mcp;
+mod admin_security;
 mod health;
 mod stats;
+mod status_page;
+
+pub(crate) use admin_security::check_and_record_admin_insecure_http;
+
+/// Returns plugin-specific unread/unknown key warnings for binary plugins.
+pub fn unread_keys(conf: &PluginConf) -> Vec<String> {
+    match get_str_conf(conf, "category").as_str() {
+        "admin" => admin::unread_keys(conf),
+        "status_page" => status_page::unread_keys(conf),
+        _ => vec![],
+    }
+}
 
 /// The factory every plugin of this build is created by. pingap-plugin
 /// fills it with its own plugins the first time it is asked for; the
@@ -56,6 +71,7 @@ pub fn plugin_factory() -> &'static PluginFactory {
         admin::register();
         health::register();
         stats::register();
+        status_page::register();
         #[cfg(feature = "imageoptim")]
         pingap_imageoptim::register();
     });
@@ -136,6 +152,7 @@ pub fn parse_admin_plugin(
     let mut readonly_authorizations = vec![];
     let mut tokens = vec![];
     let mut readonly_tokens = vec![];
+    let mut totp_secret = None;
     let mut enable_mcp = false;
     for pair in info.query().unwrap_or_default().split('&') {
         let Some((key, value)) = pair.split_once('=') else {
@@ -172,6 +189,12 @@ pub fn parse_admin_plugin(
             // built.
             "token" => tokens.push(value),
             "readonly_token" => readonly_tokens.push(value),
+            "totp_secret" => {
+                let trimmed = value.trim();
+                if !trimmed.is_empty() {
+                    totp_secret = Some(trimmed.to_string());
+                }
+            },
             "enable_mcp" => {
                 enable_mcp = match value.trim().to_ascii_lowercase().as_str() {
                     "true" | "1" => true,
@@ -198,6 +221,9 @@ pub fn parse_admin_plugin(
     conf.insert("max_age".to_string(), max_age.into());
     if enable_mcp {
         conf.insert("enable_mcp".to_string(), true.into());
+    }
+    if let Some(secret) = totp_secret {
+        conf.insert("totp_secret".to_string(), secret.into());
     }
     for (key, values) in [
         ("readonly_authorizations", readonly_authorizations),

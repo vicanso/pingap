@@ -2,14 +2,17 @@ import useConfigState, { compareLocationsByPriority } from "@/states/config";
 import {
   CheckCircle2,
   ChevronRight,
+  ExternalLink,
   FileUp,
   FolderOpen,
   Globe,
+  LayoutGrid,
   Plus,
   Sparkles,
 } from "lucide-react";
 import { Link } from "react-router-dom";
 import { cn } from "@/lib/utils";
+import request from "@/helpers/request";
 import {
   CERTIFICATES,
   CONFIG,
@@ -74,6 +77,49 @@ interface Alert {
   title?: string;
 }
 
+interface PortalSite {
+  name: string;
+  location?: string;
+  portal_name?: string;
+  description?: string;
+  portal_description?: string;
+  icon?: string;
+  portal_icon?: string;
+  url?: string;
+  portal_url?: string;
+  health?: "healthy" | "degraded" | "down" | "static" | string;
+  status?: "healthy" | "degraded" | "down" | "static" | string;
+  healthy?: number;
+  total?: number;
+  healthy_backends?: number;
+  total_backends?: number;
+  availability?: number | null;
+  availability_1h?: number | null;
+  availability_percent?: number | null;
+}
+
+function isSafePortalUrl(raw: string): boolean {
+  const trimmed = raw.trim();
+  return (
+    trimmed.startsWith("https://") ||
+    trimmed.startsWith("http://") ||
+    trimmed.startsWith("/")
+  );
+}
+
+function portalHealthClasses(health: string): string {
+  switch (health) {
+    case "healthy":
+      return "bg-ok/12 text-ok border-ok/30";
+    case "degraded":
+      return "bg-warn/12 text-warn border-warn/30";
+    case "down":
+      return "bg-down/12 text-down border-down/30";
+    default:
+      return "bg-muted text-muted-foreground border-border";
+  }
+}
+
 export default function Home() {
   const homeI18n = useI18n("home");
   const [wizardOpen, setWizardOpen] = React.useState(false);
@@ -92,6 +138,39 @@ export default function Home() {
   const [basicInfo, fetchBasicInfo] = useBasicState(
     useShallow((state) => [state.data, state.fetch]),
   );
+  const [portalSites, setPortalSites] = React.useState<PortalSite[]>([]);
+
+  React.useEffect(() => {
+    let active = true;
+    const loadPortal = () => {
+      if (!active || document.hidden) {
+        return;
+      }
+      request
+        .get<{ sites?: PortalSite[] }>("/portal")
+        .then(({ data }) => {
+          if (active && Array.isArray(data?.sites)) {
+            setPortalSites(data.sites);
+          }
+        })
+        .catch(() => {
+          // Portal is optional; leave silent if unavailable.
+        });
+    };
+    loadPortal();
+    const timer = setInterval(loadPortal, 15_000);
+    const onVisibility = () => {
+      if (!document.hidden) {
+        loadPortal();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      active = false;
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, []);
 
   // /basic was only fetched once when the app mounted, so every counter on this
   // page froze the moment it opened. Refresh while the dashboard is on screen —
@@ -825,6 +904,145 @@ export default function Home() {
           </ul>
         )}
       </section>
+
+      {portalSites.length > 0 && (
+        <section className="mt-4 overflow-hidden rounded-lg border border-border bg-card">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-surface-subtle px-4 py-2.5 sm:px-5">
+            <div className="flex items-center gap-2">
+              <LayoutGrid className="size-3.5 text-primary" />
+              <h2 className="region-label">{homeI18n("portalTitle")}</h2>
+            </div>
+            <span className="figure text-xs text-muted-foreground">
+              {portalSites.length.toLocaleString()}
+            </span>
+          </div>
+          <div className="grid grid-cols-1 gap-3 p-4 sm:grid-cols-2 sm:p-5 lg:grid-cols-3">
+            {portalSites.map((site, idx) => {
+              const displayName = site.portal_name || site.name;
+              const desc = site.description ?? site.portal_description ?? "";
+              const rawIcon = (site.icon ?? site.portal_icon ?? "").trim();
+              const rawUrl = (site.url ?? site.portal_url ?? "").trim();
+              const safeUrl = isSafePortalUrl(rawUrl) ? rawUrl : "";
+              const healthState = (
+                site.health ??
+                site.status ??
+                "static"
+              ).toLowerCase();
+              const healthyCount = site.healthy ?? site.healthy_backends;
+              const totalCount = site.total ?? site.total_backends;
+              const availRaw =
+                site.availability_1h ??
+                site.availability ??
+                site.availability_percent;
+              const healthLabelKey =
+                healthState === "healthy"
+                  ? "portalHealthy"
+                  : healthState === "degraded"
+                    ? "portalDegraded"
+                    : healthState === "down"
+                      ? "portalDown"
+                      : "portalStatic";
+              const isIconUrl =
+                rawIcon.startsWith("https://") ||
+                rawIcon.startsWith("http://") ||
+                rawIcon.startsWith("/");
+              const locName = site.location || site.name;
+
+              return (
+                <div
+                  key={`${locName}-${idx}`}
+                  className="flex min-w-0 flex-col justify-between gap-2.5 rounded-lg border border-border bg-surface-subtle/40 p-3.5 transition-colors hover:border-primary/45"
+                >
+                  <div className="flex min-w-0 items-start justify-between gap-2">
+                    <div className="flex min-w-0 flex-1 items-center gap-2">
+                      {rawIcon ? (
+                        isIconUrl ? (
+                          <img
+                            src={rawIcon}
+                            alt=""
+                            className="size-6 shrink-0 rounded object-contain"
+                          />
+                        ) : (
+                          <span
+                            className="flex size-6 shrink-0 items-center justify-center rounded border border-border bg-card text-sm leading-none"
+                            aria-hidden="true"
+                          >
+                            {rawIcon}
+                          </span>
+                        )
+                      ) : (
+                        <span className="flex size-6 shrink-0 items-center justify-center rounded border border-border bg-card text-muted-foreground">
+                          <Globe className="size-3.5" />
+                        </span>
+                      )}
+                      <Link
+                        to={`${LOCATIONS}?name=${encodeURIComponent(locName)}`}
+                        title={displayName}
+                        className="min-w-0 flex-1 truncate text-sm font-medium text-foreground hover:text-primary hover:underline"
+                      >
+                        {displayName}
+                      </Link>
+                    </div>
+                    <span
+                      className={cn(
+                        "inline-flex shrink-0 items-center rounded-full border px-2 py-0.5 text-[11px] font-medium",
+                        portalHealthClasses(healthState),
+                      )}
+                    >
+                      {homeI18n(healthLabelKey)}
+                    </span>
+                  </div>
+
+                  {desc && (
+                    <p
+                      title={desc}
+                      className="line-clamp-2 min-w-0 break-words text-xs leading-relaxed text-muted-foreground"
+                    >
+                      {desc}
+                    </p>
+                  )}
+
+                  <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-1 text-xs text-muted-foreground">
+                    {totalCount !== undefined &&
+                    totalCount > 0 &&
+                    healthState !== "static" ? (
+                      <span className="figure">
+                        {homeI18n("portalBackends")}:{" "}
+                        <span className="font-medium text-foreground">
+                          {healthyCount ?? 0}/{totalCount}
+                        </span>
+                      </span>
+                    ) : (
+                      <span>{homeI18n("portalStaticMode")}</span>
+                    )}
+                    {typeof availRaw === "number" && Number.isFinite(availRaw) && (
+                      <span className="figure">
+                        {homeI18n("portalAvailability")}:{" "}
+                        <span className="font-medium text-foreground">
+                          {availRaw.toFixed(1)}%
+                        </span>
+                      </span>
+                    )}
+                  </div>
+
+                  {safeUrl && (
+                    <a
+                      href={safeUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      title={safeUrl}
+                      className="machine inline-flex min-w-0 items-center gap-1.5 text-xs text-primary hover:underline"
+                    >
+                      <span className="min-w-0 truncate">{safeUrl}</span>
+                      <ExternalLink className="size-3 shrink-0" />
+                    </a>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
 
       <TrafficPanel />
 

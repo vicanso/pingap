@@ -34,7 +34,8 @@ import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 
-type BuiltinRecipe = "access_list" | "hardening" | "api_guard" | "static_perf";
+type BuiltinRecipe =
+  "access_list" | "hardening" | "api_guard" | "static_perf" | "auth_app" | "lan_allowlist";
 
 interface SavedPresetTemplate {
   name: string;
@@ -139,6 +140,8 @@ const DEFAULT_PREFIX_BY_RECIPE: Record<BuiltinRecipe, string> = {
   hardening: "hardening",
   api_guard: "api-guard",
   static_perf: "static-opt",
+  auth_app: "auth-app",
+  lan_allowlist: "lan-only",
 };
 
 export function PluginPresetDialog({
@@ -183,6 +186,11 @@ export function PluginPresetDialog({
   const [enableSecurityHeaders, setEnableSecurityHeaders] = useState(true);
   const [rateMax, setRateMax] = useState("120");
   const [corsOrigin, setCorsOrigin] = useState("*");
+  const [authKind, setAuthKind] = useState<"basic_auth" | "forward_auth">(
+    "basic_auth",
+  );
+  const [forwardAuthUrl, setForwardAuthUrl] = useState("");
+  const [enableAutoBan, setEnableAutoBan] = useState(false);
   const [overwritePlugins, setOverwritePlugins] = useState(false);
   const [saveAsTemplate, setSaveAsTemplate] = useState(false);
   const [templateName, setTemplateName] = useState("");
@@ -216,6 +224,9 @@ export function PluginPresetDialog({
       setEnableSecurityHeaders(true);
       setRateMax("120");
       setCorsOrigin("*");
+      setAuthKind("basic_auth");
+      setForwardAuthUrl("");
+      setEnableAutoBan(false);
       setOverwritePlugins(false);
       setSaveAsTemplate(false);
       setTemplateName("");
@@ -238,6 +249,11 @@ export function PluginPresetDialog({
     }
     if (next === "hardening") {
       setEnableUriBlock(true);
+    }
+    if (next === "lan_allowlist") {
+      setAllowIpsInput(
+        "127.0.0.1, ::1, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16",
+      );
     }
   };
 
@@ -298,6 +314,69 @@ export function PluginPresetDialog({
       return defs;
     }
 
+    if (recipe === "lan_allowlist") {
+      const ips = splitTokens(allowIpsInput);
+      if (ips.length > 0) {
+        defs.push({
+          name: `${pfx}-ip-allow`,
+          config: {
+            category: "ip_restriction",
+            type: "allow",
+            ip_list: ips,
+          },
+        });
+      }
+      if (enableSecurityHeaders) {
+        defs.push({
+          name: `${pfx}-security-headers`,
+          config: {
+            category: "response_headers",
+            preset: "security",
+            always: true,
+          },
+        });
+      }
+      return defs;
+    }
+
+    if (recipe === "auth_app") {
+      if (authKind === "basic_auth") {
+        const auths = basicAuthInput
+          .split(/\n+/)
+          .map(encodeBasicAuthLine)
+          .filter((v) => v.length > 0);
+        if (auths.length > 0) {
+          defs.push({
+            name: `${pfx}-basic-auth`,
+            config: {
+              category: "basic_auth",
+              authorizations: auths,
+              hide_credentials: true,
+            },
+          });
+        }
+      } else if (forwardAuthUrl.trim()) {
+        defs.push({
+          name: `${pfx}-forward-auth`,
+          config: {
+            category: "forward_auth",
+            url: forwardAuthUrl.trim(),
+          },
+        });
+      }
+      if (enableSecurityHeaders) {
+        defs.push({
+          name: `${pfx}-security-headers`,
+          config: {
+            category: "response_headers",
+            preset: "security",
+            always: true,
+          },
+        });
+      }
+      return defs;
+    }
+
     if (recipe === "hardening") {
       defs.push({
         name: `${pfx}-uri-block`,
@@ -309,6 +388,21 @@ export function PluginPresetDialog({
           dry_run: uriBlockDryRun,
         },
       });
+      if (enableAutoBan) {
+        defs.push({
+          name: `${pfx}-auto-ban`,
+          config: {
+            category: "auto_ban",
+            ban_duration: "15m",
+            window: "1m",
+            max_errors: 20,
+            error_statuses: "401,403,404",
+            block_path_threshold: 1,
+            block_paths: ["/.env", "/wp-admin", "/.git"],
+            dry_run: uriBlockDryRun,
+          },
+        });
+      }
       defs.push({
         name: `${pfx}-rate-limit`,
         config: {
@@ -392,6 +486,9 @@ export function PluginPresetDialog({
     enableSecurityHeaders,
     rateMax,
     corsOrigin,
+    authKind,
+    forwardAuthUrl,
+    enableAutoBan,
   ]);
 
   const toggleLocation = (
@@ -598,6 +695,16 @@ export function PluginPresetDialog({
                           presetI18n("recipeStaticPerf"),
                           presetI18n("recipeStaticPerfDesc"),
                         ],
+                        [
+                          "auth_app",
+                          presetI18n("recipeAuthApp"),
+                          presetI18n("recipeAuthAppDesc"),
+                        ],
+                        [
+                          "lan_allowlist",
+                          presetI18n("recipeLanAllowlist"),
+                          presetI18n("recipeLanAllowlistDesc"),
+                        ],
                       ] as const
                     ).map(([key, title, desc]) => (
                       <button
@@ -663,7 +770,7 @@ export function PluginPresetDialog({
                   </div>
                 </div>
 
-                {recipe === "access_list" && (
+                {(recipe === "access_list" || recipe === "lan_allowlist") && (
                   <div className="space-y-3">
                     <div className="space-y-1.5">
                       <Label htmlFor="preset-ips">
@@ -681,25 +788,27 @@ export function PluginPresetDialog({
                         placeholder={presetI18n("allowIpsPlaceholder")}
                       />
                     </div>
-                    <div className="space-y-1.5">
-                      <Label htmlFor="preset-auth">
-                        {presetI18n("basicAuthLabel")}
-                      </Label>
-                      <Textarea
-                        id="preset-auth"
-                        rows={2}
-                        autoCapitalize="none"
-                        autoCorrect="off"
-                        spellCheck={false}
-                        className="machine"
-                        value={basicAuthInput}
-                        onChange={(e) => setBasicAuthInput(e.target.value)}
-                        placeholder={presetI18n("basicAuthPlaceholder")}
-                      />
-                      <p className="text-xs text-muted-foreground">
-                        {presetI18n("basicAuthHint")}
-                      </p>
-                    </div>
+                    {recipe === "access_list" && (
+                      <div className="space-y-1.5">
+                        <Label htmlFor="preset-auth">
+                          {presetI18n("basicAuthLabel")}
+                        </Label>
+                        <Textarea
+                          id="preset-auth"
+                          rows={2}
+                          autoCapitalize="none"
+                          autoCorrect="off"
+                          spellCheck={false}
+                          className="machine"
+                          value={basicAuthInput}
+                          onChange={(e) => setBasicAuthInput(e.target.value)}
+                          placeholder={presetI18n("basicAuthPlaceholder")}
+                        />
+                        <p className="text-xs text-muted-foreground">
+                          {presetI18n("basicAuthHint")}
+                        </p>
+                      </div>
+                    )}
                     <div className="flex items-center justify-between gap-3">
                       <Label htmlFor="preset-sec-hdr" className="font-normal">
                         {presetI18n("enableSecurityHeadersLabel")}
@@ -710,16 +819,107 @@ export function PluginPresetDialog({
                         onCheckedChange={setEnableSecurityHeaders}
                       />
                     </div>
+                    {recipe === "access_list" && (
+                      <div className="flex items-center justify-between gap-3">
+                        <Label htmlFor="preset-uri-blk" className="font-normal">
+                          {presetI18n("enableUriBlockLabel")}
+                        </Label>
+                        <Switch
+                          id="preset-uri-blk"
+                          checked={enableUriBlock}
+                          onCheckedChange={setEnableUriBlock}
+                        />
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {recipe === "auth_app" && (
+                  <div className="space-y-3">
+                    <div className="space-y-1.5">
+                      <Label>{presetI18n("authTypeLabel")}</Label>
+                      <Select
+                        value={authKind}
+                        onValueChange={(v) =>
+                          setAuthKind(v as "basic_auth" | "forward_auth")
+                        }
+                      >
+                        <SelectTrigger className="w-full">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="basic_auth">
+                            basic_auth
+                          </SelectItem>
+                          <SelectItem value="forward_auth">
+                            forward_auth
+                          </SelectItem>
+                        </SelectContent>
+                      </Select>
+                    </div>
+                    {authKind === "basic_auth" ? (
+                      <div className="space-y-1.5">
+                        <Label htmlFor="preset-auth-app">
+                          {presetI18n("basicAuthLabel")}
+                        </Label>
+                        <Textarea
+                          id="preset-auth-app"
+                          rows={2}
+                          autoCapitalize="none"
+                          autoCorrect="off"
+                          spellCheck={false}
+                          className="machine"
+                          value={basicAuthInput}
+                          onChange={(e) => setBasicAuthInput(e.target.value)}
+                          placeholder={presetI18n("basicAuthPlaceholder")}
+                        />
+                        <p className="text-xs text-muted-foreground">
+                          {presetI18n("basicAuthHint")}
+                        </p>
+                      </div>
+                    ) : (
+                      <div className="space-y-1.5">
+                        <Label htmlFor="preset-forward-url">
+                          {presetI18n("forwardAuthUrlLabel")}
+                        </Label>
+                        <Input
+                          id="preset-forward-url"
+                          autoCapitalize="none"
+                          autoCorrect="off"
+                          spellCheck={false}
+                          className="machine"
+                          value={forwardAuthUrl}
+                          onChange={(e) => setForwardAuthUrl(e.target.value)}
+                          placeholder="http://127.0.0.1:4180/oauth2/auth"
+                        />
+                      </div>
+                    )}
                     <div className="flex items-center justify-between gap-3">
-                      <Label htmlFor="preset-uri-blk" className="font-normal">
-                        {presetI18n("enableUriBlockLabel")}
+                      <Label
+                        htmlFor="preset-auth-sec-hdr"
+                        className="font-normal"
+                      >
+                        {presetI18n("enableSecurityHeadersLabel")}
                       </Label>
                       <Switch
-                        id="preset-uri-blk"
-                        checked={enableUriBlock}
-                        onCheckedChange={setEnableUriBlock}
+                        id="preset-auth-sec-hdr"
+                        checked={enableSecurityHeaders}
+                        onCheckedChange={setEnableSecurityHeaders}
                       />
                     </div>
+                  </div>
+                )}
+
+                {recipe === "hardening" && (
+                  <div className="flex items-center justify-between gap-3">
+                    <Label htmlFor="preset-autoban" className="font-normal">
+                      {presetI18n("enableAutoBanLabel")}
+                    </Label>
+                    <Switch
+                      id="preset-autoban"
+                      checked={enableAutoBan}
+                      onCheckedChange={setEnableAutoBan}
+                    />
                   </div>
                 )}
 
@@ -857,7 +1057,7 @@ export function PluginPresetDialog({
                       {locationNames.map((loc) => (
                         <label
                           key={loc}
-                          className="flex cursor-pointer items-center gap-2 rounded px-1.5 py-1 text-xs hover:bg-accent/50"
+                          className="flex min-w-0 cursor-pointer items-center gap-2 rounded px-1.5 py-1 text-xs hover:bg-accent/50"
                         >
                           <Checkbox
                             checked={selectedLocations.includes(loc)}
@@ -870,7 +1070,12 @@ export function PluginPresetDialog({
                               )
                             }
                           />
-                          <span className="machine truncate">{loc}</span>
+                          <span
+                            className="machine min-w-0 truncate"
+                            title={loc}
+                          >
+                            {loc}
+                          </span>
                         </label>
                       ))}
                     </div>
@@ -886,9 +1091,12 @@ export function PluginPresetDialog({
                       <Badge
                         key={item.name}
                         variant="secondary"
-                        className="machine max-w-full font-normal"
+                        className="machine min-w-0 max-w-full font-normal"
                       >
-                        <span className="truncate">
+                        <span
+                          className="min-w-0 truncate"
+                          title={`${item.name} (${String(item.config.category)})`}
+                        >
                           {item.name} ({String(item.config.category)})
                         </span>
                       </Badge>
@@ -952,9 +1160,11 @@ export function PluginPresetDialog({
                                 <Badge
                                   key={p}
                                   variant="secondary"
-                                  className="machine max-w-full text-[11px] font-normal"
+                                  className="machine min-w-0 max-w-full text-[11px] font-normal"
                                 >
-                                  <span className="truncate">{p}</span>
+                                  <span className="min-w-0 truncate" title={p}>
+                                    {p}
+                                  </span>
                                 </Badge>
                               ))}
                             </div>
@@ -1004,7 +1214,7 @@ export function PluginPresetDialog({
                           {locationNames.map((loc) => (
                             <label
                               key={loc}
-                              className="flex cursor-pointer items-center gap-2 rounded px-1.5 py-1 text-xs hover:bg-accent/50"
+                              className="flex min-w-0 cursor-pointer items-center gap-2 rounded px-1.5 py-1 text-xs hover:bg-accent/50"
                             >
                               <Checkbox
                                 checked={mountLocations.includes(loc)}
@@ -1017,7 +1227,12 @@ export function PluginPresetDialog({
                                   )
                                 }
                               />
-                              <span className="machine truncate">{loc}</span>
+                              <span
+                                className="machine min-w-0 truncate"
+                                title={loc}
+                              >
+                                {loc}
+                              </span>
                             </label>
                           ))}
                         </div>
@@ -1084,7 +1299,7 @@ export function PluginPresetDialog({
                     {existingPluginNames.map((name) => (
                       <label
                         key={name}
-                        className="flex cursor-pointer items-center gap-2 rounded px-1.5 py-1 text-xs hover:bg-accent/50"
+                        className="flex min-w-0 cursor-pointer items-center gap-2 rounded px-1.5 py-1 text-xs hover:bg-accent/50"
                       >
                         <Checkbox
                           checked={newTplPlugins.includes(name)}
@@ -1097,7 +1312,12 @@ export function PluginPresetDialog({
                             )
                           }
                         />
-                        <span className="machine truncate">{name}</span>
+                        <span
+                          className="machine min-w-0 truncate"
+                          title={name}
+                        >
+                          {name}
+                        </span>
                       </label>
                     ))}
                   </div>

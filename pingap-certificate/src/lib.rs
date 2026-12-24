@@ -22,6 +22,7 @@ mod chain;
 mod client_auth;
 mod dynamic_certificate;
 mod loaded_certificate;
+mod local_ca;
 mod ocsp;
 mod self_signed;
 mod tls_backend;
@@ -281,6 +282,10 @@ pub use client_auth::{
 };
 pub use dynamic_certificate::*;
 pub use loaded_certificate::LoadedCertificate;
+pub use local_ca::{
+    default_local_ca_dir, ensure_local_ca, export_local_ca_cert,
+    is_local_dev_host, local_ca_trust_instructions, validate_local_dev_domains,
+};
 pub use ocsp::{Stapling, new_ocsp_stapling_service};
 pub use rcgen;
 pub use self_signed::new_self_signed_certificate_validity_service;

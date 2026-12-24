@@ -15,7 +15,7 @@ import useBasicState from "@/states/basic";
 import { useShallow } from "zustand/react/shallow";
 import useConfigState from "@/states/config";
 import { Button } from "@/components/ui/button";
-import { LoaderCircle } from "lucide-react";
+import { AlertTriangle, LoaderCircle, X } from "lucide-react";
 import { toast } from "sonner";
 import { goToHome, goToLogin, HOME } from "@/routers";
 import { cn } from "@/lib/utils";
@@ -128,6 +128,9 @@ export default function Root() {
   const [quickSiteScenario, setQuickSiteScenario] = useState<
     "proxy" | "static"
   >("proxy");
+  const [insecureBannerDismissed, setInsecureBannerDismissed] = useState(
+    () => window.sessionStorage.getItem("pingap:dismissInsecureHttp") === "1",
+  );
   // The mobile sheet is always full width; ignore the desktop collapse state there.
   const isMobile = useIsCompact();
   const showBrand = open || isMobile;
@@ -201,6 +204,37 @@ export default function Root() {
             a 1px edge, 16px corners, no shadow. On a phone or a tablet the
             frame goes and the sheet is the screen. */}
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden border-t border-border bg-canvas lg:mx-2 lg:mb-2 lg:rounded-2xl lg:border">
+          {basicInfo.admin_insecure_http && !insecureBannerDismissed && (
+            <div
+              role="alert"
+              className="flex shrink-0 items-start gap-2.5 border-b border-warn/35 bg-warn/12 px-4 py-2.5 text-xs text-foreground sm:px-5"
+            >
+              <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warn" />
+              <p className="min-w-0 flex-1 leading-relaxed break-words">
+                <span className="font-semibold">
+                  {t("root.insecureHttpTitle")}{" "}
+                </span>
+                <span className="text-secondary-foreground">
+                  {t("root.insecureHttpDesc")}
+                </span>
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  window.sessionStorage.setItem(
+                    "pingap:dismissInsecureHttp",
+                    "1",
+                  );
+                  setInsecureBannerDismissed(true);
+                }}
+                aria-label={t("root.dismissBanner")}
+                title={t("root.dismissBanner")}
+                className="shrink-0 cursor-pointer rounded p-1 text-muted-foreground transition-colors hover:bg-warn/20 hover:text-foreground"
+              >
+                <X className="size-3.5" />
+              </button>
+            </div>
+          )}
           <Outlet />
         </div>
       </SidebarInset>

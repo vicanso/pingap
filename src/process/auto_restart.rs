@@ -2384,6 +2384,14 @@ async fn run_diff_and_update_config(
     new_config
 }
 
+/// Immediately evaluates and applies stored configuration changes via hot
+/// reload without triggering a process restart.
+pub async fn trigger_hot_reload(
+    config_manager: Arc<ConfigManager>,
+) -> Option<PingapConfig> {
+    run_diff_and_update_config(config_manager, true).await
+}
+
 /// Applies the log level of `new_config` when it differs from the one in
 /// place, and remembers it so an unchanged level is not re-applied on the
 /// next pass.

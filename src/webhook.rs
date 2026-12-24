@@ -15,7 +15,9 @@
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use pingap_config::BasicConf;
-use pingap_core::{Notification, NotificationData, NotificationSender};
+use pingap_core::{
+    Notification, NotificationData, NotificationLevel, NotificationSender,
+};
 use pingap_webhook::{
     DEFAULT_BATCH_MAX_EVENTS, DEFAULT_BATCH_WINDOW, WebhookNotificationSender,
     WebhookOptions,
@@ -149,6 +151,43 @@ pub async fn send_notification(data: NotificationData) {
     }
     // `load_full`, not `load`: a guard must not be held across the HTTP send.
     WEBHOOK.load_full().send_notification(data).await;
+}
+
+fn build_test_sender(
+    basic: &BasicConf,
+) -> Result<WebhookNotificationSender, String> {
+    let options = WebhookOptions::parse(
+        basic.webhook_min_level.as_deref(),
+        basic.webhook_headers.as_deref().unwrap_or_default(),
+        basic.webhook_secret.as_deref(),
+        basic.webhook_template.as_deref(),
+        basic.webhook_retries,
+    )?;
+    Ok(WebhookNotificationSender::new(
+        basic.webhook.clone().unwrap_or_default(),
+        basic.webhook_type.clone().unwrap_or_default(),
+        basic.webhook_notifications.clone().unwrap_or_default(),
+    )
+    .with_options(options))
+}
+
+/// Sends a single test notification using `override_basic` if provided, or
+/// the currently active webhook settings otherwise.
+pub async fn send_test_webhook(
+    override_basic: Option<&BasicConf>,
+) -> Result<(), String> {
+    let data = NotificationData {
+        category: "test".to_string(),
+        level: NotificationLevel::Info,
+        title: "Pingap Test Notification".to_string(),
+        message: "This is a test notification from Pingap.".to_string(),
+    };
+    if let Some(basic) = override_basic {
+        let sender = build_test_sender(basic)?;
+        return sender.send_test_notification(data).await;
+    }
+    let sender = WEBHOOK.load_full();
+    sender.send_test_notification(data).await
 }
 
 /// Posts what the webhook is still collecting, without waiting for the batch
@@ -348,5 +387,23 @@ mod tests {
         while bodies.try_recv().is_ok() {}
         notify("test_webhook_a").await;
         assert_eq!(true, bodies.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn test_send_test_webhook_with_override_and_empty_url() {
+        let err = send_test_webhook(Some(&BasicConf::default()))
+            .await
+            .unwrap_err();
+        assert!(err.contains("empty"), "{err}");
+
+        let (url, mut bodies) = spawn_endpoint().await;
+        let basic = BasicConf {
+            webhook: Some(url),
+            webhook_type: Some("normal".to_string()),
+            ..Default::default()
+        };
+        send_test_webhook(Some(&basic)).await.unwrap();
+        let body = bodies.try_recv().expect("test webhook body expected");
+        assert!(body.contains("Pingap Test Notification"), "{body}");
     }
 }

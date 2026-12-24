@@ -418,8 +418,10 @@ fn unread_plugin_keys(config: &PingapConfig) -> Vec<String> {
     names
         .into_iter()
         .flat_map(|name| {
-            pingap_plugin::unread_keys(&config.plugins[name])
+            let plugin = &config.plugins[name];
+            pingap_plugin::unread_keys(plugin)
                 .into_iter()
+                .chain(crate::plugin::unread_keys(plugin))
                 .map(move |message| format!("plugin({name}): {message}"))
         })
         .collect()
@@ -1216,13 +1218,18 @@ category = "limit"
 tag = "header"
 key = "X-User"
 max = 10
+
+[plugins.statusBad]
+category = "status_page"
+bogus = 1
 "#,
         )
         .to_running_config(MissingReference::Refuse)
         .unwrap();
         assert_eq!(
             vec![
-                "plugin(byIp): key is only read with a header, cookie or query tag, not with tag ip"
+                "plugin(byIp): key is only read with a header, cookie or query tag, not with tag ip",
+                "plugin(statusBad): unknown key \"bogus\""
             ],
             unread_plugin_keys(&config)
         );

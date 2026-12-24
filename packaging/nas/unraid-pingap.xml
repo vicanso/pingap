@@ -1,0 +1,32 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>pingap</Name>
+  <Repository>vicanso/pingap:full</Repository>
+  <Registry>https://hub.docker.com/r/vicanso/pingap</Registry>
+  <Network>bridge</Network>
+  <MyIP/>
+  <Shell>bash</Shell>
+  <Privileged>false</Privileged>
+  <Support>https://github.com/vicanso/pingap/issues</Support>
+  <Project>https://pingap.io</Project>
+  <Overview>High-performance reverse proxy and application gateway built on Cloudflare Pingora, featuring hot reload (--autoreload), a built-in Web Admin UI, automated Let's Encrypt HTTPS, and 30+ plugins.</Overview>
+  <Category>Network:Proxy Network:Web</Category>
+  <WebUI>http://[IP]:[PORT:3018]/</WebUI>
+  <TemplateURL>https://raw.githubusercontent.com/vicanso/pingap/main/packaging/nas/unraid-pingap.xml</TemplateURL>
+  <Icon>https://raw.githubusercontent.com/vicanso/pingap/main/icons/pingap-256.png</Icon>
+  <ExtraParams/>
+  <PostArgs>--autoreload</PostArgs>
+  <DateInstalled/>
+  <DonateText/>
+  <DonateLink/>
+  <Requires/>
+  <Config Name="HTTP Port" Target="80" Default="8080" Mode="tcp" Description="Container HTTP port. Avoid host port 80 on Unraid bridge networking unless you changed Unraid WebGUI's HTTP port or assigned a custom br0 IP." Display="always" Required="true" Mask="false"/>
+  <Config Name="HTTPS Port" Target="443" Default="8443" Mode="tcp" Description="Container HTTPS port. Avoid host port 443 on Unraid bridge networking unless you changed Unraid WebGUI's HTTPS port or assigned a custom br0 IP." Display="always" Required="true" Mask="false"/>
+  <Config Name="Admin UI Port" Target="3018" Default="3018" Mode="tcp" Description="Built-in Web Admin UI and REST API port." Display="always" Required="true" Mask="false"/>
+  <Config Name="AppData Storage" Target="/opt/pingap" Default="/mnt/user/appdata/pingap" Mode="rw" Description="Persistent host directory for Pingap configuration (/opt/pingap/conf), certificates, and cache." Display="always" Required="true" Mask="false"/>
+  <Config Name="PINGAP_CONF" Target="PINGAP_CONF" Default="/opt/pingap/conf" Mode="" Description="Configuration file, directory, or etcd URL." Display="always" Required="true" Mask="false"/>
+  <Config Name="PINGAP_ADMIN_ADDR" Target="PINGAP_ADMIN_ADDR" Default="0.0.0.0:3018" Mode="" Description="Admin UI listen address inside the container. Always set PINGAP_ADMIN_USER and PINGAP_ADMIN_PASSWORD when listening on 0.0.0.0." Display="always" Required="true" Mask="false"/>
+  <Config Name="PINGAP_ADMIN_USER" Target="PINGAP_ADMIN_USER" Default="pingap" Mode="" Description="Admin UI username." Display="always" Required="true" Mask="false"/>
+  <Config Name="PINGAP_ADMIN_PASSWORD" Target="PINGAP_ADMIN_PASSWORD" Default="" Mode="" Description="Admin UI password. Required before exposing the non-loopback Admin UI." Display="always" Required="true" Mask="true"/>
+  <Config Name="PINGAP_AUTORELOAD" Target="PINGAP_AUTORELOAD" Default="true" Mode="" Description="Apply configuration changes without restarting the container." Display="advanced" Required="false" Mask="false"/>
+</Container>

@@ -9,6 +9,7 @@
 - **通配符证书支持**：原生处理通配符证书（如 `*.example.com`），保护多个子域。
 - **同一域名的 RSA 和 ECDSA 双证书**：一个域名可以有两张证书，一张 RSA 密钥、一张 ECDSA 密钥。每次握手用客户端能验证的那一张签名，老客户端照常可用，其余客户端用更小、更省 CPU 的 ECDSA 签名。
 - **即时自签证书生成**：可作为本地 CA 动态生成自签证书。适合开发环境或为任意域名终止 TLS 的服务。同一时间最多缓存 2048 张签发的证书；超过之后仍会为握手签发证书，但不再缓存，所以客户端发来的域名不会让缓存无限增长。缓存同时按 CA 的名字和内容区分，同名的 CA 换了证书后会重新签发，不再沿用旧 CA 签出的证书；已过期的签发证书会重新签发，每日检查会清掉两天内到期的条目。
+- **本地开发根 CA**：`TlsCertificate::new_local_ca` 与 `local_ca` 模块可自动生成并持久化 10 年期 ECDSA P-256 本地根 CA（`rootCA.pem` / `rootCA-key.pem`，私钥 `0600` 权限），严格校验仅允许本地/内网域名与 IP（`local_only = true`），为 IP 目标签发 `SanType::IpAddress` 而不是 DNS 通配符，并在证书链中包含 `[leaf_pem, ca_pem]`。
 - **OCSP Stapling**：证书设置 `ocsp_stapling` 后，后台向 CA 的 OCSP 响应服务获取应答，握手时随证书一起发送，客户端不必再去向 CA 查询证书是否被吊销。
 - **证书有效期监控**：后台服务周期性检查即将过期的证书，可配置发送通知，避免意外中断。每张证书只检查一次，按配置名上报（日志附带其域名），不论它服务多少个域名。
 - **Let's Encrypt 链支持**：捆绑常见 Let's Encrypt 中间证书，确保 Let's Encrypt 签发证书的信任链完整。
@@ -122,6 +123,15 @@ ocsp_stapling = true
 
 OpenSSL 后端下，被 OpenSSL 拒绝的 `tls_cipher_list`、`tls_ciphersuites`、`tls_min_version`、`tls_max_version`（或 `tlsv1.1`/`tlsv1.2`/`tlsv1.3` 以外的版本名；大小写不敏感）在构建监听器时报错，服务器不会带着与配置不同的设置启动。
 
+### 本地开发根 CA（`local_ca`）
+
+面向本地 HTTPS 开发与家庭实验室局域网，`pingap-certificate` 提供了开箱即用的本地根 CA 模块（`local_ca.rs`）与 `TlsCertificate::new_local_ca(domains, dir)`：
+
+- **严格的本地/私网白名单**：`is_local_dev_host` 与 `validate_local_dev_domains` 仅允许回环地址（`127.0.0.0/8`、`::1`）、RFC 1918 私网地址（`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`）、CGNAT/Tailscale（`100.64.0.0/10`）、IPv6 唯一本地地址（`fc00::/7`）与链路本地地址（`169.254.0.0/16`、`fe80::/10`，含 `[::1]` 方括号格式），以及 `localhost` 与 `.localhost`、`.test`、`.local`、`.internal`、`.home.arpa`、`.lan` 后缀域名（可选前置 `*.` 通配符与末尾点）。所有公网域名与公网 IP 均被拒绝；设置了 `local_only = true` 的 CA 在 `get_self_signed_certificate` 中遇到非本地 SNI 会立即返回 `Error::Invalid`。
+- **持久化与文件权限**：`default_local_ca_dir` 依次读取 `PINGAP_LOCAL_CA_DIR`、`$HOME/.pingap/local-ca`，最后回退到 `.pingap/local-ca`。`ensure_local_ca` 以 `0700`（Unix）创建目录，复用已有且合法的 `rootCA.pem` / `rootCA-key.pem`，否则用 `rcgen` 生成 10 年期 ECDSA P-256 根 CA（`CN = "Pingap Local Development CA"`、`O = "Pingap Local Development"`、`BasicConstraints::Ca`、`KeyCertSign | CrlSign`），以 `0600` 写入 `rootCA-key.pem`、以 `0644` 写入 `rootCA.pem`。
+- **安全导出与跨平台信任指引**：`export_local_ca_cert` 仅导出公钥证书（绝不导出私钥）到目标文件或 `<dir>/pingap-local-root-ca.pem`；`local_ca_trust_instructions` 提供 macOS、Debian/Ubuntu、RHEL/Fedora、Windows、iOS 与 Android 的信任安装指令。
+- **IP / DNS SAN 与完整证书链**：`get_self_signed_certificate` 对 IP 字面量签发 `SanType::IpAddress`（而非错误的 DNS 通配符），对本地域名签发精确或通配 DNS SAN，并在 `LoadedCertificate` 中带上 `[leaf_pem, ca_pem]`（及上级中间证书）。
+
 ## 模块
 
 crate 按职责分为多个模块：
@@ -129,6 +139,7 @@ crate 按职责分为多个模块：
 - `lib.rs`：crate 入口。定义主 `Certificate` 数据结构与解析 PEM 证书/密钥的工具函数。
 - `client_auth.rs`：实现 `ClientAuthMode`、`ClientAuthPolicy`、`ListenerClientAuth`、`DynamicRustlsClientVerifier`（`tls-rustls`），以及监听器与按 SNI 双向 TLS 的策略解析与指纹计算。
 - `dynamic_certificate.rs`：动态证书管理与基于 SNI 选择的核心逻辑。定义 `GlobalCertificate` 并管理全局证书存储。
+- `local_ca.rs`：本地开发根 CA 生命周期管理（`ensure_local_ca`、`export_local_ca_cert`、`default_local_ca_dir`、`local_ca_trust_instructions`）及本地域名/IP 白名单校验（`is_local_dev_host`、`validate_local_dev_domains`）。
 - `tls_backend.rs`：`TLS_BACKEND`、`install_default_crypto_provider`、`validate_servers_tls_for_backend`、`validate_streams_tls_for_backend` 与 `validate_certificates_tls_for_backend`。
 - `tls_certificate.rs`：定义封装证书、私钥与元数据的 `TlsCertificate`，以及由 CA 签发新证书的逻辑。
 - `ocsp.rs`：OCSP stapling：构造查询请求、校验响应服务的应答，以及定期刷新应答的后台任务。

@@ -1,3 +1,6 @@
+import React from "react";
+import { LoaderCircle, Send } from "lucide-react";
+import { toast } from "sonner";
 import { LoadingPage } from "@/components/loading";
 import useConfigState from "@/states/config";
 import { ExForm, ExFormItem } from "@/components/ex-form";
@@ -8,11 +11,18 @@ import {
   newStringOptions,
   newBooleanOptions,
 } from "@/constants";
-import { newZodBytes, newZodDuration, newZodNumber } from "@/helpers/util";
+import request from "@/helpers/request";
+import {
+  formatError,
+  newZodBytes,
+  newZodDuration,
+  newZodNumber,
+} from "@/helpers/util";
 import useBasicState from "@/states/basic";
 import { useShallow } from "zustand/react/shallow";
 import History from "@/pages/History";
 import { PageShell } from "@/components/page-shell";
+import { Button } from "@/components/ui/button";
 
 export default function Basic() {
   const basicI18n = useI18n("basic");
@@ -25,10 +35,21 @@ export default function Basic() {
       state.version,
     ]),
   );
+  const [testingNotify, setTestingNotify] = React.useState(false);
+  const [patchState, setPatchState] = React.useState<{
+    version: string;
+    patch: Record<string, unknown>;
+  }>({ version, patch: {} });
+  const livePatch = React.useMemo(
+    () => (patchState.version === version ? patchState.patch : {}),
+    [patchState, version],
+  );
+
   if (!initialized) {
     return <LoadingPage />;
   }
   const basic = config.basic;
+  const currentBasic = { ...basic, ...livePatch };
 
   const sec = {
     core: basicI18n("sectionCore"),
@@ -42,6 +63,7 @@ export default function Basic() {
   // The categories of notifications there are.
   const webhookCategories = [
     "abnormal_exit",
+    "auto_ban",
     "backend_status",
     "lets_encrypt",
     "diff_config",
@@ -54,6 +76,36 @@ export default function Basic() {
     "service_discover_fail",
     "upstream_status",
   ].sort();
+
+  const handleSendTestNotification = async () => {
+    if (basicInfo.read_only || testingNotify) {
+      return;
+    }
+    const webhookUrl = String(currentBasic.webhook || "").trim();
+    if (!webhookUrl) {
+      toast.error(basicI18n("testNotifyEmpty"));
+      return;
+    }
+    setTestingNotify(true);
+    const toastId = toast.loading(basicI18n("testNotifySending"));
+    try {
+      await request.post("/notifications/test", {
+        webhook: webhookUrl,
+        webhook_type: currentBasic.webhook_type ?? undefined,
+        webhook_headers: currentBasic.webhook_headers,
+        webhook_secret: currentBasic.webhook_secret || undefined,
+        webhook_template: currentBasic.webhook_template || undefined,
+      });
+      toast.success(basicI18n("testNotifySuccess"), { id: toastId });
+    } catch (err) {
+      toast.error(basicI18n("testNotifyFail"), {
+        id: toastId,
+        description: formatError(err),
+      });
+    } finally {
+      setTestingNotify(false);
+    }
+  };
   const items: ExFormItem[] = [
     // ── Core ──────────────────────────────────────────────
     {
@@ -334,7 +386,7 @@ export default function Basic() {
       placeholder: basicI18n("workingDirectoryPlaceholder"),
       tips: basicI18n("workingDirectoryTips"),
       defaultValue: basic.working_directory,
-      span: 3,
+      span: 6,
       section: sec.process,
       category: ExFormItemCategory.TEXT,
     },
@@ -365,7 +417,22 @@ export default function Basic() {
       span: 3,
       section: sec.notify,
       category: ExFormItemCategory.SELECT,
-      options: newStringOptions(["normal", "wecom", "dingtalk", "ntfy"], true),
+      options: newStringOptions(
+        [
+          "normal",
+          "wecom",
+          "dingtalk",
+          "feishu",
+          "lark",
+          "telegram",
+          "bark",
+          "slack",
+          "discord",
+          "serverchan",
+          "ntfy",
+        ],
+        true,
+      ),
     },
     {
       name: "webhook_notifications",
@@ -604,6 +671,30 @@ export default function Basic() {
         items={items}
         schema={schema}
         defaultShow={defaultShow}
+        sectionActions={{
+          [sec.notify]: (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-7 cursor-pointer gap-1.5 text-xs"
+              disabled={basicInfo.read_only || testingNotify}
+              onClick={() => {
+                void handleSendTestNotification();
+              }}
+            >
+              {testingNotify ? (
+                <LoaderCircle className="size-3.5 animate-spin" />
+              ) : (
+                <Send className="size-3.5" />
+              )}
+              {basicI18n("sendTestNotification")}
+            </Button>
+          ),
+        }}
+        onValueChange={(nextPatch) => {
+          setPatchState({ version, patch: nextPatch });
+        }}
         // The form only carries the fields it shows, and the server replaces
         // the whole [basic] table with what it receives. Start from the loaded
         // config so settings the form has no field for survive a save.

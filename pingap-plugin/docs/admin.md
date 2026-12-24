@@ -24,6 +24,7 @@ the admin UI should live on an existing server behind a path prefix.
 | `max_age` | duration | `2d` | How long a signed token is good for, counted from the time it carries. |
 | `ip_fail_limit` | int | `10` | Failed attempts per IP before that IP is blocked for 5 minutes. |
 | `enable_mcp` | bool | `false` | Opt in to expose the stateless MCP Streamable HTTP endpoint at `<path>/api/mcp`. |
+| `totp_secret` | string | `""` | Optional Base32 RFC 6238 TOTP secret (6 digits, 30s period, `+-1` step skew) enabling 2FA for account logins (also read from `PINGAP_ADMIN_TOTP_SECRET`). |
 
 ## Via the command line
 
@@ -56,6 +57,7 @@ pingap -c /opt/pingap/conf \
 | `readonly_token` | An API token that may look. |
 | `max_age` | How long a login holds (default `2d`). |
 | `enable_mcp` | Enable the opt-in MCP endpoint (`true`/`1` enables, `false`/`0` disables; default `false`). |
+| `totp_secret` | Base32 TOTP secret enabling 2FA for password logins (prefer `PINGAP_ADMIN_TOTP_SECRET` in the environment). |
 
 They are the `readonly_authorizations`, `tokens` and `readonly_tokens` of the
 plugin, described below, and are checked the same way. `PINGAP_ADMIN_ADDR`
@@ -165,6 +167,19 @@ readonly_tokens = ["monitor:9c2b...7d"]
   the reload of the plugin and without touching the passwords. A token that
   is not known is a failed login like a wrong password, counted by
   `ip_fail_limit`.
+- **Two-factor authentication (TOTP):** When `totp_secret` or
+  `PINGAP_ADMIN_TOTP_SECRET` is configured (`totp_enabled: true` on `/api/basic`),
+  password logins must also supply either a valid signed `X-Pingap-Totp-Session`
+  header / `pingap_totp` cookie or a valid 6-digit `X-Pingap-Totp` header.
+  Verifying `X-Pingap-Totp` returns both `X-Pingap-Totp-Session` and
+  `Set-Cookie: pingap_totp=...; HttpOnly; SameSite=Strict; Path=/`; missing or
+  invalid verification responds `401` with `X-Pingap-Totp-Required: true` (wrong
+  non-empty codes count toward `ip_fail_limit`). API `Bearer` tokens remain
+  exempt for headless automation and MCP clients.
+- **Plaintext non-loopback HTTP warning:** When an admin server listens
+  without TLS on a non-loopback address (`0.0.0.0`, `::`, LAN/public IP,
+  excluding Unix sockets), Pingap logs a startup `warn` and exposes
+  `admin_insecure_http: true` on `/api/basic`.
 - **Every change leaves a line** in the application log, also one that was
   refused:
 
@@ -251,7 +266,16 @@ A request body is read up to 8 MiB; a larger one is answered `413`.
 | `POST` | `/configs/apply-plugin-preset` | Atomically create/reuse preset plugins, optionally save a reusable `plugin_preset` template in `storages`, and prepend/append plugins to target locations |
 | `DELETE` | `/configs/{category}/{name}` | Delete one entry (accepts optional `If-Match` / `If-None-Match: *`, returning `409 Conflict` on mismatch) |
 | `GET` | `/config-history/{category}/{name}` | Previous versions, when the storage backend supports history |
-| `GET` | `/basic` | Process info, enabled features (includes the TLS backend name `openssl` / `rustls`), supported plugins, upstream health, `mcp_enabled`, and `restart_unsupported`: why this process cannot be restarted from here (`container`, `foreground`, `platform`), empty where it can |
+| `GET` | `/basic` | Process info, enabled features (includes the TLS backend name `openssl` / `rustls`), supported plugins, upstream health, `mcp_enabled`, `totp_enabled`, `admin_insecure_http`, and `restart_unsupported`: why this process cannot be restarted from here (`container`, `foreground`, `platform`), empty where it can |
+| `GET` | `/portal` | Service portal cards for `portal_show = true` locations (pass `?include_all=1` to include all locations) with derived health status, backend counts, and 1h availability |
+| `POST` | `/notifications/test` | Send a live test webhook using optional payload overrides merged over stored `basic` webhook settings (read-write only; returns `200 {"ok": true}` or `400`/`502`) |
+| `GET` | `/debug/requests` | Query buffered live tail requests (`host`, `status`, `path_prefix`, `location`, `method`, `limit`, `sample_rate`, `lease_secs`) |
+| `GET` | `/debug/requests/stream` | Server-Sent Events (`text/event-stream`) live tail stream with subscriber cap enforcement (`429`), 15s keepalives, and filter params |
+| `GET` | `/bans` | List currently active automatic and manual IP bans |
+| `POST` | `/bans` | Manually ban an IP (`{ ip, duration_secs?, reason? }`, read-write only; triggers `auto_ban` webhook) |
+| `DELETE` | `/bans/{ip}` | Unban a URL-encoded IP address (read-write only) |
+| `GET` / `POST` | `/backup` | Export a full `pingap-backup-v1` bundle (`$ENV:`/`$FILE:` preserved, ACME `.toml` files, traffic snapshot), optionally passphrase-encrypted into `pingap-backup-encrypted-v1` (`POST` `{ passphrase? }`; read-write only — read-only receives `403`) |
+| `POST` | `/restore` | Validate, preview (`?dry_run=1`), or apply and hot-reload a backup bundle (`{ backup, passphrase? }`, read-write only; rejects invalid passphrases and unsafe ACME paths) |
 | `GET` | `/cache/status` | Active memory/disk cache backend status (capacity, disk size, phase hit/miss/stale/revalidated/expired/bypass counters, hit rate, meta-index size, and mounted `cache` plugins/locations) |
 | `POST` | `/cache/lookup` | Side-effect-free inspection of cached metadata (`headers`, status, freshness/TTL, `Cache-Tag`, body byte size, storage tier, and slice manifest) by URL or key (accepts optional `plugin`/`location` context; redacts sensitive headers for read-only accounts) |
 | `POST` | `/cache/purge` | Purge cached HTTP responses by `url` (exact, coding/Vary variants, slices, or `/*` prefix), `key`, `tag`, `namespace`, or `clear_all: true` (with optional `plugin`/`location` context) and broadcast cluster invalidation |
@@ -361,8 +385,8 @@ Configure a read-only (`readonly_tokens`) or read-write (`tokens`) Bearer API to
 
 ### Tools and resources
 
-- **Read-only tools (12, available to both read-only and read-write credentials):**
-  `get_basic`, `get_config` (accepts optional `name` for single-entry inspection with its `digest` and `include_digests: true` for category digests), `get_traffic` (accepts optional `window`: `'15m'`, `'1h'`, `'24h'`, or `'7d'`), `list_certificates`, `get_recent_events` (filters `all`, `5xx`, `slow`, `stream_error`, `dry_run`, or `reload_fail` across per-kind isolated 200-entry rings), `simulate_route_match`, `convert_config`, `list_snapshots`, `get_config_history`, `get_upstreams_status` (matches `GET /api/upstreams/status` with per-upstream healthy/total counts, per-backend health, circuit-breaker state, and sliding-window request/failure stats), `get_cache_status` (matches `GET /api/cache/status`), `lookup_cache` (matches `POST /api/cache/lookup` for side-effect-free metadata inspection).
+- **Read-only tools (14, available to both read-only and read-write credentials):**
+  `get_basic`, `get_config` (accepts optional `name` for single-entry inspection with its `digest` and `include_digests: true` for category digests), `get_traffic` (accepts optional `window`: `'15m'`, `'1h'`, `'24h'`, or `'7d'`), `list_certificates`, `get_recent_events` (filters `all`, `5xx`, `slow`, `stream_error`, `dry_run`, or `reload_fail` across per-kind isolated 200-entry rings), `get_recent_requests` (queries buffered live tail requests with `host`, `status`, `path_prefix`, `location`, `method`, `limit`), `list_banned_ips` (lists active IP bans from the in-memory store), `simulate_route_match`, `convert_config`, `list_snapshots`, `get_config_history`, `get_upstreams_status` (matches `GET /api/upstreams/status` with per-upstream healthy/total counts, per-backend health, circuit-breaker state, and sliding-window request/failure stats), `get_cache_status` (matches `GET /api/cache/status`), `lookup_cache` (matches `POST /api/cache/lookup` for side-effect-free metadata inspection).
 - **Write-scoped tools (9, read-write credentials only):**
   `preview_config_diff`, `upsert_config` (accepts optional `expected_digest`: digest hex/`ETag`, `""` create-only, or `"*"` existing-only; returns `{ saved, category, name, digest }` or structured conflict payload on mismatch), `delete_config` (accepts optional `expected_digest`), `quick_site`, `apply_plugin_preset`, `create_snapshot` (captures a manual persisted snapshot with optional `remark`), `restore_snapshot`, `purge_cache` (matches `POST /api/cache/purge` to purge by `url`, `key`, `tag`, `namespace`, or `clear_all` with optional `plugin`/`location` context and cluster broadcast), `clear_traffic` (matches `POST /api/traffic/clear` to wipe in-memory buckets and delete persisted snapshots).
 - **Resources & templates:**
@@ -374,7 +398,7 @@ Configure a read-only (`readonly_tokens`) or read-write (`tokens`) Bearer API to
 
 ### Read-only and safety guarantees
 
-- **Read-only filtering and masking:** When authenticated with `readonly_authorizations` or `readonly_tokens`, `tools/list` returns only the 12 read-only tools, all secret fields and resolved `$ENV:`/`$FILE:` values returned by `get_config`, `get_config_history`, `list_snapshots`, and `pingap://config/full` are masked as `crc32:` checksums, and any call to a write-scoped tool is refused and recorded with status `403` in the admin audit log.
+- **Read-only filtering and masking:** When authenticated with `readonly_authorizations` or `readonly_tokens`, `tools/list` returns only the 14 read-only tools, all secret fields and resolved `$ENV:`/`$FILE:` values returned by `get_config`, `get_config_history`, `list_snapshots`, and `pingap://config/full` are masked as `crc32:` checksums, and any call to a write-scoped tool is refused and recorded with status `403` in the admin audit log.
 - **`admin` plugins are protected:** MCP cannot create, modify, overwrite, target, or delete any plugin with `category = "admin"` across `upsert_config`, `delete_config`, `quick_site`, `apply_plugin_preset`, or `restore_snapshot` (snapshot restores require the set of `admin` plugins in the snapshot to match the stored configuration byte-for-byte). Refused attempts are audited with status `403`.
 - **Server restarts are not exposed:** No restart tool is registered or accepted via MCP (`restart_server` returns a JSON-RPC error). Changes requiring a listener or thread restart (`restart_required = true` from `preview_config_diff` / `dry_run: true`) must still be applied through the Web Admin UI or `POST /api/restart`.
 

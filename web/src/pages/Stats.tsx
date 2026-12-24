@@ -3,14 +3,21 @@ import { Link, useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
 import { useShallow } from "zustand/react/shallow";
 import {
+  Ban,
   BarChart3,
+  Bot,
+  Globe,
   HardDrive,
   Info,
+  Link2,
   LoaderCircle,
   Power,
   RefreshCw,
+  Route,
   Trash2,
+  Users,
 } from "lucide-react";
+import request from "@/helpers/request";
 import { DIAGNOSTICS, LOCATIONS, STREAMS, UPSTREAMS, goToLogin } from "@/routers";
 import { PageShell } from "@/components/page-shell";
 import { Sparkline, TimeChart } from "@/components/time-chart";
@@ -52,6 +59,7 @@ import {
   clearTrafficStats,
   fetchTrafficWindow,
   formatBytes,
+  type TopTrafficItem,
   type TrafficSnapshot,
   type TrafficWindow,
 } from "@/states/traffic";
@@ -132,6 +140,7 @@ export default function Stats() {
   const [toggling, setToggling] = React.useState(false);
   const [clearing, setClearing] = React.useState(false);
   const [clearDialogOpen, setClearDialogOpen] = React.useState(false);
+  const [banningIp, setBanningIp] = React.useState<string | null>(null);
 
   const setWindowParam = (win: TrafficWindow) => {
     setSearchParams(
@@ -263,6 +272,29 @@ export default function Stats() {
     }
   };
 
+  const handleBanIp = async (ip: string) => {
+    if (basicInfo.read_only || banningIp || !ip) {
+      return;
+    }
+    setBanningIp(ip);
+    const toastId = toast.loading(statsI18n("banPending", { ip }));
+    try {
+      await request.post("/bans", {
+        ip,
+        duration_secs: 900,
+        reason: "Banned from Stats Top-N",
+      });
+      toast.success(statsI18n("banSuccess", { ip }), { id: toastId });
+    } catch (err) {
+      toast.error(statsI18n("banFail", { ip }), {
+        id: toastId,
+        description: formatError(err),
+      });
+    } finally {
+      setBanningIp(null);
+    }
+  };
+
   const enabled =
     snapshot?.enabled ?? (config.basic?.traffic_enabled ?? true);
   const memoryBytes = snapshot?.memory_bytes ?? 0;
@@ -384,6 +416,212 @@ export default function Stats() {
         b.connections_total - a.connections_total ||
         a.name.localeCompare(b.name),
     );
+
+  const topClientIps: TopTrafficItem[] = snapshot?.top_client_ips ?? [];
+  const topPaths: TopTrafficItem[] = snapshot?.top_paths ?? [];
+  const topUaCategories: TopTrafficItem[] = snapshot?.top_ua_categories ?? [];
+  const topReferrers: TopTrafficItem[] = snapshot?.top_referers ?? []; // spellchecker:disable-line
+  const topCountries: TopTrafficItem[] = snapshot?.top_countries ?? [];
+  const botRequests = snapshot?.bot_requests ?? 0;
+  const botRatio = snapshot?.bot_ratio ?? 0;
+  const showTopN =
+    totalRequests > 0 ||
+    topClientIps.length > 0 ||
+    topPaths.length > 0 ||
+    topUaCategories.length > 0 ||
+    topReferrers.length > 0 ||
+    topCountries.length > 0;
+
+  const renderTopNCard = (opts: {
+    keyId: string;
+    title: string;
+    icon: React.ReactNode;
+    items: TopTrafficItem[];
+    headerExtra?: React.ReactNode;
+    monoKey?: boolean;
+    allowBan?: boolean;
+    fullSpan?: boolean;
+  }) => {
+    const canBan = Boolean(opts.allowBan && !basicInfo.read_only);
+    return (
+      <Card
+        key={opts.keyId}
+        className={cn(
+          "overflow-hidden border-border",
+          opts.fullSpan && "lg:col-span-2",
+        )}
+      >
+        <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 border-b bg-surface-subtle px-4 py-2.5 sm:px-5">
+          <CardTitle className="region-label flex items-center gap-2">
+            {opts.icon}
+            <span>{opts.title}</span>
+          </CardTitle>
+          {opts.headerExtra}
+        </CardHeader>
+        <CardContent className="p-0">
+          {opts.items.length === 0 ? (
+            <p className="px-5 py-6 text-center text-xs text-muted-foreground">
+              {statsI18n("noDimensionTraffic")}
+            </p>
+          ) : (
+            <>
+              <div className="divide-y divide-border-subtle sm:hidden">
+                {opts.items.map((item) => {
+                  const bannable =
+                    canBan &&
+                    Boolean(item.key) &&
+                    item.key !== "-" &&
+                    item.key !== "(unknown)";
+                  return (
+                    <div
+                      key={item.key}
+                      className="flex items-center justify-between gap-2 px-4 py-2.5"
+                    >
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div
+                          title={item.key}
+                          className={cn(
+                            "min-w-0 truncate text-xs font-medium text-foreground",
+                            opts.monoKey && "machine",
+                          )}
+                        >
+                          {item.key}
+                        </div>
+                        <div className="figure text-[11px] text-muted-foreground">
+                          {item.requests.toLocaleString()} req ·{" "}
+                          <span className={cn(item.errors > 0 && "text-down")}>
+                            {item.errors.toLocaleString()} err
+                          </span>{" "}
+                          · {formatBytes(item.bytes)}
+                        </div>
+                      </div>
+                      {bannable && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          disabled={Boolean(banningIp)}
+                          className="h-7 shrink-0 cursor-pointer gap-1 px-2 text-[11px]"
+                          onClick={() => void handleBanIp(item.key)}
+                        >
+                          {banningIp === item.key ? (
+                            <LoaderCircle className="size-3 animate-spin" />
+                          ) : (
+                            <Ban className="size-3" />
+                          )}
+                          {statsI18n("banIp")}
+                        </Button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+              <div className="hidden sm:block">
+                <Table className="table-fixed">
+                  <colgroup>
+                    <col className={canBan ? "w-[40%]" : "w-[50%]"} />
+                    <col className={canBan ? "w-[16%]" : "w-[18%]"} />
+                    <col className={canBan ? "w-[14%]" : "w-[16%]"} />
+                    <col className={canBan ? "w-[14%]" : "w-[16%]"} />
+                    {canBan && <col className="w-[16%]" />}
+                  </colgroup>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead className="pl-5">
+                        {statsI18n("colTopKey")}
+                      </TableHead>
+                      <TableHead className="text-right">
+                        {statsI18n("colRequests")}
+                      </TableHead>
+                      <TableHead className="text-right">
+                        {statsI18n("colErrors")}
+                      </TableHead>
+                      <TableHead
+                        className={cn("text-right", !canBan && "pr-5")}
+                      >
+                        {statsI18n("colTraffic")}
+                      </TableHead>
+                      {canBan && (
+                        <TableHead className="pr-5 text-right">
+                          {statsI18n("colAction")}
+                        </TableHead>
+                      )}
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {opts.items.map((item) => {
+                      const bannable =
+                        canBan &&
+                        Boolean(item.key) &&
+                        item.key !== "-" &&
+                        item.key !== "(unknown)";
+                      return (
+                        <TableRow key={item.key}>
+                          <TableCell
+                            title={item.key}
+                            className={cn(
+                              "truncate pl-5 text-xs font-medium",
+                              opts.monoKey && "machine",
+                            )}
+                          >
+                            {item.key}
+                          </TableCell>
+                          <TableCell className="figure text-right text-xs">
+                            {item.requests.toLocaleString()}
+                          </TableCell>
+                          <TableCell
+                            className={cn(
+                              "figure text-right text-xs",
+                              item.errors > 0
+                                ? "font-medium text-down"
+                                : "text-secondary-foreground",
+                            )}
+                          >
+                            {item.errors.toLocaleString()}
+                          </TableCell>
+                          <TableCell
+                            className={cn(
+                              "figure text-right text-xs text-secondary-foreground",
+                              !canBan && "pr-5",
+                            )}
+                          >
+                            {formatBytes(item.bytes)}
+                          </TableCell>
+                          {canBan && (
+                            <TableCell className="pr-5 text-right">
+                              {bannable ? (
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="outline"
+                                  disabled={Boolean(banningIp)}
+                                  className="h-7 cursor-pointer gap-1 px-2 text-[11px]"
+                                  onClick={() => void handleBanIp(item.key)}
+                                >
+                                  {banningIp === item.key ? (
+                                    <LoaderCircle className="size-3 animate-spin" />
+                                  ) : (
+                                    <Ban className="size-3" />
+                                  )}
+                                  {statsI18n("banIp")}
+                                </Button>
+                              ) : (
+                                "—"
+                              )}
+                            </TableCell>
+                          )}
+                        </TableRow>
+                      );
+                    })}
+                  </TableBody>
+                </Table>
+              </div>
+            </>
+          )}
+        </CardContent>
+      </Card>
+    );
+  };
 
   const persistenceTip = snapshot?.control_panel
     ? statsI18n("persistenceCpDisabled")
@@ -789,6 +1027,55 @@ export default function Stats() {
                 </CardContent>
               )}
             </Card>
+
+            {showTopN && (
+              <div className="grid gap-4 lg:grid-cols-2">
+                {renderTopNCard({
+                  keyId: "top-ips",
+                  title: statsI18n("topClientIps"),
+                  icon: <Users className="size-3.5 text-primary" />,
+                  items: topClientIps,
+                  monoKey: true,
+                  allowBan: true,
+                })}
+                {renderTopNCard({
+                  keyId: "top-paths",
+                  title: statsI18n("topPaths"),
+                  icon: <Route className="size-3.5 text-primary" />,
+                  items: topPaths,
+                  monoKey: true,
+                })}
+                {renderTopNCard({
+                  keyId: "top-ua",
+                  title: statsI18n("topUaCategories"),
+                  icon: <Bot className="size-3.5 text-primary" />,
+                  items: topUaCategories,
+                  headerExtra: (
+                    <Badge variant="secondary" className="figure text-[11px]">
+                      {statsI18n("botRatioBadge", {
+                        ratio: (botRatio * 100).toFixed(1),
+                        total: botRequests.toLocaleString(),
+                      })}
+                    </Badge>
+                  ),
+                })}
+                {renderTopNCard({
+                  keyId: "top-referrers",
+                  title: statsI18n("topReferrers"),
+                  icon: <Link2 className="size-3.5 text-primary" />,
+                  items: topReferrers,
+                  monoKey: true,
+                })}
+                {topCountries.length > 0 &&
+                  renderTopNCard({
+                    keyId: "top-countries",
+                    title: statsI18n("topCountries"),
+                    icon: <Globe className="size-3.5 text-primary" />,
+                    items: topCountries,
+                    fullSpan: true,
+                  })}
+              </div>
+            )}
 
             <Tabs
               value={activeTab}

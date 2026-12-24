@@ -30,6 +30,7 @@ const CATEGORY_TO_GROUP: Record<string, PluginGroupId> = {
   [PluginCategory.GEO_RESTRICTION]: "guard",
   [PluginCategory.URI_BLOCK]: "guard",
   [PluginCategory.BANDWIDTH_LIMIT]: "guard",
+  [PluginCategory.AUTO_BAN]: "guard",
 
   [PluginCategory.CACHE]: "traffic",
   [PluginCategory.REDIRECT]: "traffic",
@@ -53,6 +54,7 @@ const CATEGORY_TO_GROUP: Record<string, PluginGroupId> = {
 
   [PluginCategory.ADMIN]: "system",
   [PluginCategory.STATS]: "system",
+  [PluginCategory.STATUS_PAGE]: "system",
 };
 
 const GROUP_DEFS: { id: GroupFilter; labelKey: string }[] = [

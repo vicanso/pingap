@@ -183,39 +183,44 @@ sizes itself against where it runs instead of a fixed default.
 ## Recent traffic
 
 ```rust
-use pingap_performance::{record_traffic, traffic_snapshot};
+use pingap_performance::{
+    TrafficRequestMeta, TrafficWindow, record_traffic_request_with_meta,
+    traffic_snapshot_for,
+};
 
-record_traffic(&ctx); // once a request has ended
-let snapshot = traffic_snapshot();
+record_traffic_request_with_meta(
+    &ctx,
+    TrafficRequestMeta {
+        host: "app.example.com",
+        path: "/api/items?page=1",
+        client_ip: "203.0.113.10",
+        user_agent: "Mozilla/5.0 Chrome/120.0.0.0",
+        referer: "https://www.google.com/search?q=pingap",
+        country: Some("US"),
+        sent_bytes: 1024,
+    },
+    None,
+);
+let snapshot = traffic_snapshot_for(TrafficWindow::FifteenMinutes);
 ```
 
-What the requests of the last fifteen minutes came to, in memory and in every
-build, for the home page of the admin (`/api/traffic`): a deployment without
-Prometheus sees its traffic there. The proxy counts each request when it ends,
-except those the admin answers itself, whose polling would otherwise be all
-an idle process shows, and the requests the cache makes in the background to
-refresh what it serves stale.
+What the requests of the last `15m` (`10s × 90`), `1h` (`1m × 60`), `24h` (`10m × 144`), and `7d` (`1h × 168`) came to, in memory and in every build, for the admin dashboard (`/api/traffic`): a deployment without Prometheus sees its traffic there. The proxy counts each request when it ends, except those the admin answers itself, whose polling would otherwise be all an idle process shows, and the requests the cache makes in the background to refresh what it serves stale. `record_traffic` and `record_traffic_request` delegate to `record_traffic_request_with_meta`.
 
-The time is cut into buckets of ten seconds, ninety of them in a ring; a
-bucket is started anew when it comes round again. Each holds the requests,
-the class of the status the client was sent (2xx to 5xx), and their latency
-(not of an upgraded connection, a WebSocket, whose time is that of the tunnel):
-the sum, the maximum and a coarse histogram for a p95 that is an upper
-estimate (the bound of the part of the histogram it falls in), plus total
-`llm_prompt_tokens` and `llm_completion_tokens` when reported. For each
-upstream a request was sent on to, the same ring holds the requests, the
-errors (a 5xx answer, or none at all, a request that found no backend there
-included, but not a client that went away first), `llm_prompt_tokens` /
-`llm_completion_tokens`, and the wait for the response header, averaged over the
-requests that got one. A request that its
-upstream could not take and that went to the location's `fallback_upstream`
-is an error of its upstream as well. A request answered by a plugin
-or from the cache is no upstream's. An upstream with no request in the window
-is let go.
+Each bucket holds the requests, the class of the status the client was sent (2xx to 5xx), rx/tx bytes, and their latency (not of an upgraded connection, a WebSocket, whose time is that of the tunnel): the sum, the maximum and a coarse histogram for a p95 that is an upper estimate (the bound of the part of the histogram it falls in), plus total `llm_prompt_tokens` and `llm_completion_tokens` when reported. For each upstream a request was sent on to, the same ring holds the requests, the errors (a 5xx answer, or none at all, a request that found no backend there included, but not a client that went away first), `llm_prompt_tokens` / `llm_completion_tokens`, and the wait for the response header, averaged over the requests that got one. A request that its upstream could not take and that went to the location's `fallback_upstream` is an error of its upstream as well. A request answered by a plugin or from the cache is no upstream's. Matched hosts are capped at 64 active entries (overflow spills into `(other)`, unmatched requests go to `(unmatched)`), and idle entities are evicted after 7 days.
 
-A request is counted with a few atomic additions, without a lock. Counts that
-come in while a bucket is being started anew can be lost: the figures are for
-a look, not an account. They start at zero with the process.
+### Bounded Top-N heavy hitters
+
+Every time tier also keeps bounded Space-Saving Top-N summaries (capped at 64 tracked keys per dimension per bucket; snapshots return up to the top 10 sorted by `requests` descending, ties by `key` ascending), and includes their heap footprint in `traffic_memory_bytes()`:
+
+- `top_client_ips` — client IP addresses (`client_ip` when non-empty).
+- `top_paths` — request paths with query strings (`?.*`) stripped, empty paths normalized to `/`, and UTF-8 truncated to at most 256 bytes.
+- `top_ua_categories` — fast zero-regex ASCII case-insensitive classification into `Bot`, `Mobile`, `Browser`, `CLI`, or `Other`; paired with `bot_requests` and `bot_ratio` (`0.0` when total requests are zero).
+- `top_referers` — normalized host extracted from `Referer` (stripping scheme, credentials, port, and path), or `(direct)` when empty.
+- `top_countries` — country code/name when `country` is `Some(non_empty)`.
+
+Multi-window state (including all Top-N tiers) can be exported and restored via `TrafficPersistedState` (`export_traffic_persisted_state` / `import_traffic_persisted_state`), with `#[serde(default)]` on Top-N fields so legacy `.traffic.json` snapshots load cleanly, and wiped via `clear_traffic()`.
+
+A request is counted via 16 thread-local shards so concurrent traffic scales with low contention. Counts that come in while a bucket is being started anew or evicted under the 64-key cap are approximate: the figures are for visibility, not accounting. They start at zero with the process unless restored from a persisted snapshot.
 
 ## License
 

@@ -53,6 +53,8 @@ export function getPluginSteps(category: string) {
   pluginSupportSteps[PluginCategory.TOKEN_QUOTA] = [0, 1];
   pluginSupportSteps[PluginCategory.CREDENTIAL_POOL] = [0, 1];
   pluginSupportSteps[PluginCategory.LLM_ROUTER] = [0, 1];
+  pluginSupportSteps[PluginCategory.AUTO_BAN] = [0];
+  pluginSupportSteps[PluginCategory.STATUS_PAGE] = [0];
 
   const steps = pluginSupportSteps[category];
   if (steps) {
@@ -186,4 +188,6 @@ export enum PluginCategory {
   TOKEN_QUOTA = "token_quota",
   CREDENTIAL_POOL = "credential_pool",
   LLM_ROUTER = "llm_router",
+  AUTO_BAN = "auto_ban",
+  STATUS_PAGE = "status_page",
 }

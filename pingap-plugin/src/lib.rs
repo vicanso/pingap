@@ -529,6 +529,7 @@ impl DryRun {
 /// of a configuration, which says it once.
 pub fn unread_keys(conf: &PluginConf) -> Vec<String> {
     match get_str_conf(conf, "category").as_str() {
+        "auto_ban" => auto_ban::unread_keys(conf),
         "credential_pool" => credential_pool::unread_keys(conf),
         "limit" => limit::unread_keys(conf),
         "llm_router" => llm_router::unread_keys(conf),
@@ -801,6 +802,7 @@ pub(crate) fn is_json_post_request(session: &Session) -> bool {
 }
 
 mod accept_encoding;
+mod auto_ban;
 mod bandwidth_limit;
 mod basic_auth;
 mod cache;
@@ -847,6 +849,7 @@ pub use plugin::{PluginFactory, get_plugin_factory};
 /// before `main` or before the first use.
 fn register_builtin_plugins(factory: &plugin::PluginFactory) {
     accept_encoding::register(factory);
+    auto_ban::register(factory);
     bandwidth_limit::register(factory);
     basic_auth::register(factory);
     cache::register(factory);
@@ -898,6 +901,7 @@ mod tests {
     fn test_builtin_plugins_are_registered() {
         let mut expected = vec![
             "accept_encoding",
+            "auto_ban",
             "bandwidth_limit",
             "basic_auth",
             "cache",

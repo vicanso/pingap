@@ -1,16 +1,34 @@
 import React, { useMemo, useState } from "react";
-import { FolderOpen, Globe, LoaderCircle, Sparkles } from "lucide-react";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Container,
+  FolderOpen,
+  Globe,
+  Layers,
+  LoaderCircle,
+  Lock,
+  Play,
+  Radio,
+  Shield,
+  Sparkles,
+} from "lucide-react";
 import { useNavigate } from "react-router-dom";
 import { toast } from "sonner";
 import { useShallow } from "zustand/react/shallow";
 import { useI18n } from "@/i18n";
 import { DIAGNOSTICS } from "@/routers";
-import { normalizeUpstreamAddressInput } from "@/helpers/config-relations";
+import {
+  encodeBasicAuthCredential,
+  normalizeUpstreamAddressInput,
+} from "@/helpers/config-relations";
+import request from "@/helpers/request";
 import useConfigState, {
   type QuickSitePayload,
   type Server,
 } from "@/states/config";
 import { formatError } from "@/helpers/util";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -33,10 +51,37 @@ import {
 } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { Separator } from "@/components/ui/separator";
+import { cn } from "@/lib/utils";
+
+export type QuickSiteScenario =
+  "proxy" | "static" | "spa_api" | "auth_app" | "docker" | "ws_grpc" | "lan_only";
+
+interface MatchedRouteDetail {
+  name: string;
+  weight: number;
+  upstream: string;
+  fallback_upstream: string;
+  plugins: string[];
+  rewritten_uri?: string | null;
+}
+
+interface RouteMatchResponse {
+  server: string;
+  normalized_path: string;
+  matched: MatchedRouteDetail | null;
+}
+
+interface SavedVerificationState {
+  server: string;
+  location: string;
+  upstream: string;
+  host: string;
+  path: string;
+}
 
 function splitCommaList(value: string): string[] {
   return value
-    .split(",")
+    .split(/[\n,]+/)
     .map((item) => item.trim())
     .filter((item) => item.length > 0);
 }
@@ -87,7 +132,7 @@ interface QuickSiteWizardProps {
   size?: "default" | "sm";
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
-  defaultScenario?: "proxy" | "static";
+  defaultScenario?: QuickSiteScenario;
   hideTrigger?: boolean;
 }
 
@@ -122,9 +167,8 @@ export function QuickSiteWizard({
 
   const [submitting, setSubmitting] = useState(false);
   const [nameTouched, setNameTouched] = useState(false);
-  const [scenarioChoice, setScenarioChoice] = useState<
-    "proxy" | "static" | null
-  >(null);
+  const [scenarioChoice, setScenarioChoice] =
+    useState<QuickSiteScenario | null>(null);
   const scenario = scenarioChoice ?? defaultScenario;
 
   const [name, setName] = useState("");
@@ -134,6 +178,20 @@ export function QuickSiteWizard({
   const [dirPath, setDirPath] = useState("");
   const [spaFallback, setSpaFallback] = useState(true);
   const [autoIndex, setAutoIndex] = useState(false);
+  const [apiPath, setApiPath] = useState("/api/");
+  const [stripApiPrefix, setStripApiPrefix] = useState(false);
+  const [authType, setAuthType] = useState<"basic_auth" | "forward_auth">(
+    "basic_auth",
+  );
+  const [basicAuthAccounts, setBasicAuthAccounts] = useState("");
+  const [forwardAuthUrl, setForwardAuthUrl] = useState("");
+  const [realtimeMode, setRealtimeMode] = useState<"websocket" | "grpc_web">(
+    "websocket",
+  );
+  const [lanAllowIps, setLanAllowIps] = useState(
+    "127.0.0.1, ::1, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16",
+  );
+
   const [path, setPath] = useState("/");
   const [serverMode, setServerMode] = useState<"new" | "existing">("new");
   const [existingServer, setExistingServer] = useState("");
@@ -145,6 +203,15 @@ export function QuickSiteWizard({
   const [enableCompression, setEnableCompression] = useState(true);
   const [enableSecurityHeaders, setEnableSecurityHeaders] = useState(true);
 
+  // Post-save route verification state
+  const [savedInfo, setSavedInfo] = useState<SavedVerificationState | null>(
+    null,
+  );
+  const [verifyingRoute, setVerifyingRoute] = useState(false);
+  const [routeVerifyResult, setRouteVerifyResult] =
+    useState<RouteMatchResponse | null>(null);
+  const [routeVerifyError, setRouteVerifyError] = useState("");
+
   const resetForm = () => {
     setScenarioChoice(null);
     setNameTouched(false);
@@ -155,6 +222,15 @@ export function QuickSiteWizard({
     setDirPath("");
     setSpaFallback(true);
     setAutoIndex(false);
+    setApiPath("/api/");
+    setStripApiPrefix(false);
+    setAuthType("basic_auth");
+    setBasicAuthAccounts("");
+    setForwardAuthUrl("");
+    setRealtimeMode("websocket");
+    setLanAllowIps(
+      "127.0.0.1, ::1, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16",
+    );
     setPath("/");
     setServerMode("new");
     setExistingServer(existingServers[0] || "");
@@ -165,6 +241,10 @@ export function QuickSiteWizard({
     setEnableProxyHeaders(true);
     setEnableCompression(true);
     setEnableSecurityHeaders(true);
+    setSavedInfo(null);
+    setVerifyingRoute(false);
+    setRouteVerifyResult(null);
+    setRouteVerifyError("");
   };
 
   const handleOpenChange = (nextOpen: boolean) => {
@@ -191,11 +271,29 @@ export function QuickSiteWizard({
   const effectiveAddr =
     addr.trim() || (tlsMode === "none" ? "0.0.0.0:80" : "0.0.0.0:443");
 
+  const needsDirectory = scenario === "static" || scenario === "spa_api";
+  const needsUpstream = scenario !== "static";
+
   const previewItems = useMemo(() => {
-    const items: string[] =
-      scenario === "static"
-        ? [`Plugin: ${effectiveName}-static`, `Location: ${effectiveName}`]
-        : [`Upstream: ${effectiveName}`, `Location: ${effectiveName}`];
+    const items: string[] = [];
+    if (scenario === "static") {
+      items.push(`Plugin: ${effectiveName}-static`);
+      items.push(`Location: ${effectiveName}`);
+    } else if (scenario === "spa_api") {
+      items.push(`Plugin: ${effectiveName}-static`);
+      items.push(`Location: ${effectiveName} (SPA)`);
+      items.push(`Upstream: ${effectiveName}-api`);
+      items.push(`Location: ${effectiveName}-api`);
+    } else {
+      items.push(`Upstream: ${effectiveName}`);
+      items.push(`Location: ${effectiveName}`);
+    }
+    if (scenario === "auth_app") {
+      items.push(`Plugin: ${effectiveName}-auth (${authType})`);
+    }
+    if (scenario === "lan_only") {
+      items.push(`Plugin: ${effectiveName}-lan-allow (ip_restriction)`);
+    }
     if (tlsMode !== "none") {
       items.push(`Certificate: ${effectiveName}`);
     }
@@ -213,6 +311,7 @@ export function QuickSiteWizard({
     return items;
   }, [
     scenario,
+    authType,
     effectiveName,
     effectiveAddr,
     tlsMode,
@@ -222,6 +321,98 @@ export function QuickSiteWizard({
     existingServer,
     wizardI18n,
   ]);
+
+  const runRouteVerification = async (target: SavedVerificationState) => {
+    setVerifyingRoute(true);
+    setRouteVerifyError("");
+    setRouteVerifyResult(null);
+    try {
+      const res = await request.post<RouteMatchResponse>("/debug/route-match", {
+        server: target.server || undefined,
+        method: "GET",
+        host: target.host || undefined,
+        path: target.path || "/",
+      });
+      setRouteVerifyResult(res.data);
+    } catch (err) {
+      setRouteVerifyError(formatError(err));
+    } finally {
+      setVerifyingRoute(false);
+    }
+  };
+
+  const applyTlsAndServer = async (params: {
+    trimmedName: string;
+    domains: string[];
+    locationsToMount: string[];
+  }) => {
+    const hasTls = tlsMode !== "none";
+    if (tlsMode === "acme") {
+      await update("certificate", params.trimmedName, {
+        domains: params.domains.join(","),
+        acme: "lets_encrypt",
+      });
+    } else if (tlsMode === "custom") {
+      await update("certificate", params.trimmedName, {
+        ...(params.domains.length > 0
+          ? { domains: params.domains.join(",") }
+          : {}),
+        tls_cert: tlsCert.trim(),
+        tls_key: tlsKey.trim(),
+      });
+    }
+
+    let createdServer = params.trimmedName;
+    if (serverMode === "existing" && existingServer) {
+      createdServer = existingServer;
+      const existingSrv = (useConfigState.getState().data.servers?.[
+        existingServer
+      ] || {}) as Partial<Server>;
+      await update("server", existingServer, {
+        ...existingSrv,
+        locations: Array.from(
+          new Set([
+            ...(existingSrv.locations || []),
+            ...params.locationsToMount,
+          ]),
+        ),
+        ...(hasTls && existingSrv.global_certificates === undefined
+          ? { global_certificates: true }
+          : {}),
+      });
+    } else {
+      await update("server", params.trimmedName, {
+        addr: addr.trim() || (hasTls ? "0.0.0.0:443" : "0.0.0.0:80"),
+        access_log: "combined",
+        locations: params.locationsToMount,
+        ...(hasTls ? { global_certificates: true, enabled_h2: true } : {}),
+      });
+    }
+    return createdServer;
+  };
+
+  const createCommonPlugins = async (trimmedName: string) => {
+    const pluginNames: string[] = [];
+    if (enableCompression) {
+      const compressionName = `${trimmedName}-compression`;
+      await update("plugin", compressionName, {
+        category: "compression",
+        gzip_level: 6,
+        br_level: 6,
+        zstd_level: 3,
+      });
+      pluginNames.push(compressionName);
+    }
+    if (enableSecurityHeaders) {
+      const headersName = `${trimmedName}-security-headers`;
+      await update("plugin", headersName, {
+        category: "response_headers",
+        preset: "security",
+      });
+      pluginNames.push(headersName);
+    }
+    return pluginNames;
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -249,117 +440,57 @@ export function QuickSiteWizard({
     const firstDomain = domains[0] || "";
     const testPath = toDiagnosticsTestPath(path);
 
-    if (scenario === "static") {
-      const trimmedDirPath = dirPath.trim();
-      if (!trimmedDirPath) {
-        toast.error(wizardI18n("dirPathRequired"));
+    if (scenario === "proxy") {
+      const { items: upstreams, cleaned } =
+        normalizeUpstreamsList(upstreamsInput);
+      if (cleaned) {
+        setUpstreamsInput(upstreams.join(", "));
+        setCleanedUrls(true);
+      }
+      if (upstreams.length === 0) {
+        toast.error(wizardI18n("upstreamsRequired"));
         return;
       }
-      const hasCollision =
-        Boolean(config.locations?.[trimmedName]) ||
-        Boolean(config.plugins?.[`${trimmedName}-static`]) ||
-        (enableCompression &&
-          Boolean(config.plugins?.[`${trimmedName}-compression`])) ||
-        (enableSecurityHeaders &&
-          Boolean(config.plugins?.[`${trimmedName}-security-headers`])) ||
-        (tlsMode !== "none" && Boolean(config.certificates?.[trimmedName])) ||
-        ((serverMode !== "existing" || !existingServer) &&
-          Boolean(config.servers?.[trimmedName]));
-      if (hasCollision) {
-        toast.error(wizardI18n("nameExists", { name: trimmedName }));
-        return;
+
+      const payload: QuickSitePayload = {
+        name: trimmedName,
+        domains,
+        upstreams,
+        path: path.trim() || "/",
+        tls_mode: tlsMode,
+        enable_reverse_proxy_headers: enableProxyHeaders,
+        enable_compression: enableCompression,
+        enable_security_headers: enableSecurityHeaders,
+      };
+      if (serverMode === "existing" && existingServer) {
+        payload.existing_server = existingServer;
+      } else if (addr.trim()) {
+        payload.addr = addr.trim();
+      }
+      if (tlsMode === "custom") {
+        payload.tls_cert = tlsCert.trim();
+        payload.tls_key = tlsKey.trim();
       }
 
       setSubmitting(true);
       try {
-        const hasTls = tlsMode !== "none";
-        if (tlsMode === "acme") {
-          await update("certificate", trimmedName, {
-            domains: domains.join(","),
-            acme: "lets_encrypt",
-          });
-        } else if (tlsMode === "custom") {
-          await update("certificate", trimmedName, {
-            ...(domains.length > 0 ? { domains: domains.join(",") } : {}),
-            tls_cert: tlsCert.trim(),
-            tls_key: tlsKey.trim(),
-          });
-        }
-
-        const pluginNames: string[] = [];
-        if (enableCompression) {
-          const compressionName = `${trimmedName}-compression`;
-          await update("plugin", compressionName, {
-            category: "compression",
-            gzip_level: 6,
-            br_level: 6,
-            zstd_level: 3,
-          });
-          pluginNames.push(compressionName);
-        }
-        if (enableSecurityHeaders) {
-          const headersName = `${trimmedName}-security-headers`;
-          await update("plugin", headersName, {
-            category: "response_headers",
-            preset: "security",
-          });
-          pluginNames.push(headersName);
-        }
-
-        const staticPluginName = `${trimmedName}-static`;
-        await update("plugin", staticPluginName, {
-          category: "directory",
-          path: trimmedDirPath,
-          index: "/index.html",
-          autoindex: autoIndex,
-          ...(spaFallback ? { fallback: "index.html" } : {}),
-        });
-        pluginNames.push(staticPluginName);
-
-        await update("location", trimmedName, {
-          path: path.trim() || "/",
-          ...(domains.length > 0 ? { host: domains.join(",") } : {}),
-          plugins: pluginNames,
-        });
-
-        let createdServer = trimmedName;
-        if (serverMode === "existing" && existingServer) {
-          createdServer = existingServer;
-          const existingSrv = (useConfigState.getState().data.servers?.[
-            existingServer
-          ] || {}) as Partial<Server>;
-          await update("server", existingServer, {
-            ...existingSrv,
-            locations: Array.from(
-              new Set([...(existingSrv.locations || []), trimmedName]),
-            ),
-            ...(hasTls && existingSrv.global_certificates === undefined
-              ? { global_certificates: true }
-              : {}),
-          });
-        } else {
-          await update("server", trimmedName, {
-            addr: addr.trim() || (hasTls ? "0.0.0.0:443" : "0.0.0.0:80"),
-            access_log: "combined",
-            locations: [trimmedName],
-            ...(hasTls ? { global_certificates: true, enabled_h2: true } : {}),
-          });
-        }
-
-        const diagnosticsUrl = `${DIAGNOSTICS}?server=${encodeURIComponent(createdServer)}&path=${encodeURIComponent(testPath)}&host=${encodeURIComponent(firstDomain)}&autorun=1`;
+        const result = await createQuickSite(payload);
+        const target: SavedVerificationState = {
+          server: result.server,
+          location: result.location,
+          upstream: result.upstream,
+          host: firstDomain,
+          path: testPath,
+        };
+        setSavedInfo(target);
         toast.success(wizardI18n("createSuccessTitle"), {
           description: wizardI18n("createSuccessDescription", {
-            server: createdServer,
-            location: trimmedName,
-            upstream: staticPluginName,
+            server: result.server,
+            location: result.location,
+            upstream: result.upstream,
           }),
-          action: {
-            label: wizardI18n("testRoute"),
-            onClick: () => navigate(diagnosticsUrl),
-          },
         });
-        resetForm();
-        setOpen(false);
+        void runRouteVerification(target);
       } catch (err) {
         toast.error(wizardI18n("createFailTitle"), {
           description: formatError(err),
@@ -370,54 +501,263 @@ export function QuickSiteWizard({
       return;
     }
 
-    const { items: upstreams, cleaned } =
-      normalizeUpstreamsList(upstreamsInput);
-    if (cleaned) {
-      setUpstreamsInput(upstreams.join(", "));
-      setCleanedUrls(true);
-    }
-    if (upstreams.length === 0) {
-      toast.error(wizardI18n("upstreamsRequired"));
+    // Validate inputs for remaining scenarios before mutating any config.
+    const trimmedDirPath = dirPath.trim();
+    if (needsDirectory && !trimmedDirPath) {
+      toast.error(wizardI18n("dirPathRequired"));
       return;
     }
 
-    const payload: QuickSitePayload = {
-      name: trimmedName,
-      domains,
-      upstreams,
-      path: path.trim() || "/",
-      tls_mode: tlsMode,
-      enable_reverse_proxy_headers: enableProxyHeaders,
-      enable_compression: enableCompression,
-      enable_security_headers: enableSecurityHeaders,
-    };
-    if (serverMode === "existing" && existingServer) {
-      payload.existing_server = existingServer;
-    } else if (addr.trim()) {
-      payload.addr = addr.trim();
+    let upstreams: string[] = [];
+    if (needsUpstream) {
+      if (scenario === "docker") {
+        upstreams = splitCommaList(upstreamsInput);
+      } else {
+        const normalized = normalizeUpstreamsList(upstreamsInput);
+        if (normalized.cleaned) {
+          setUpstreamsInput(normalized.items.join(", "));
+          setCleanedUrls(true);
+        }
+        upstreams = normalized.items;
+      }
+      if (upstreams.length === 0) {
+        toast.error(wizardI18n("upstreamsRequired"));
+        return;
+      }
     }
-    if (tlsMode === "custom") {
-      payload.tls_cert = tlsCert.trim();
-      payload.tls_key = tlsKey.trim();
+
+    let encodedBasicAuths: string[] = [];
+    if (scenario === "auth_app") {
+      if (authType === "basic_auth") {
+        encodedBasicAuths = basicAuthAccounts
+          .split(/\n+/)
+          .map((line) => line.trim())
+          .filter((line) => line.length > 0)
+          .map((line) => {
+            if (line.includes(":")) {
+              return encodeBasicAuthCredential(line) || "";
+            }
+            return line;
+          })
+          .filter((line) => line.length > 0);
+        if (encodedBasicAuths.length === 0) {
+          toast.error(wizardI18n("authBasicRequired"));
+          return;
+        }
+      } else if (!forwardAuthUrl.trim()) {
+        toast.error(wizardI18n("authForwardUrlRequired"));
+        return;
+      }
+    }
+
+    let allowIps: string[] = [];
+    if (scenario === "lan_only") {
+      allowIps = splitCommaList(lanAllowIps);
+      if (allowIps.length === 0) {
+        toast.error(wizardI18n("lanAllowIpsRequired"));
+        return;
+      }
+    }
+
+    const checkCollisions = [
+      Boolean(config.locations?.[trimmedName]),
+      needsDirectory && Boolean(config.plugins?.[`${trimmedName}-static`]),
+      scenario === "spa_api" &&
+        (Boolean(config.locations?.[`${trimmedName}-api`]) ||
+          Boolean(config.upstreams?.[`${trimmedName}-api`])),
+      scenario !== "static" &&
+        scenario !== "spa_api" &&
+        Boolean(config.upstreams?.[trimmedName]),
+      scenario === "auth_app" &&
+        Boolean(config.plugins?.[`${trimmedName}-auth`]),
+      scenario === "lan_only" &&
+        Boolean(config.plugins?.[`${trimmedName}-lan-allow`]),
+      enableCompression &&
+        Boolean(config.plugins?.[`${trimmedName}-compression`]),
+      enableSecurityHeaders &&
+        Boolean(config.plugins?.[`${trimmedName}-security-headers`]),
+      tlsMode !== "none" && Boolean(config.certificates?.[trimmedName]),
+      (serverMode !== "existing" || !existingServer) &&
+        Boolean(config.servers?.[trimmedName]),
+    ].some(Boolean);
+
+    if (checkCollisions) {
+      toast.error(wizardI18n("nameExists", { name: trimmedName }));
+      return;
     }
 
     setSubmitting(true);
     try {
-      const result = await createQuickSite(payload);
-      const diagnosticsUrl = `${DIAGNOSTICS}?server=${encodeURIComponent(result.server)}&path=${encodeURIComponent(testPath)}&host=${encodeURIComponent(firstDomain)}&autorun=1`;
+      const commonPlugins = await createCommonPlugins(trimmedName);
+
+      if (scenario === "static") {
+        const staticPluginName = `${trimmedName}-static`;
+        await update("plugin", staticPluginName, {
+          category: "directory",
+          path: trimmedDirPath,
+          index: "/index.html",
+          autoindex: autoIndex,
+          ...(spaFallback ? { fallback: "index.html" } : {}),
+        });
+        await update("location", trimmedName, {
+          path: path.trim() || "/",
+          ...(domains.length > 0 ? { host: domains.join(",") } : {}),
+          plugins: [...commonPlugins, staticPluginName],
+        });
+        const createdServer = await applyTlsAndServer({
+          trimmedName,
+          domains,
+          locationsToMount: [trimmedName],
+        });
+        const target: SavedVerificationState = {
+          server: createdServer,
+          location: trimmedName,
+          upstream: staticPluginName,
+          host: firstDomain,
+          path: testPath,
+        };
+        setSavedInfo(target);
+        toast.success(wizardI18n("createSuccessTitle"), {
+          description: wizardI18n("createSuccessDescription", {
+            server: createdServer,
+            location: trimmedName,
+            upstream: staticPluginName,
+          }),
+        });
+        void runRouteVerification(target);
+        return;
+      }
+
+      if (scenario === "spa_api") {
+        const staticPluginName = `${trimmedName}-static`;
+        const apiName = `${trimmedName}-api`;
+        const effectiveApiPath = apiPath.trim() || "/api/";
+        await update("plugin", staticPluginName, {
+          category: "directory",
+          path: trimmedDirPath,
+          index: "/index.html",
+          autoindex: autoIndex,
+          ...(spaFallback ? { fallback: "index.html" } : {}),
+        });
+        await update("upstream", apiName, {
+          addrs: upstreams,
+        });
+        await update("location", apiName, {
+          path: effectiveApiPath,
+          ...(domains.length > 0 ? { host: domains.join(",") } : {}),
+          upstream: apiName,
+          enable_reverse_proxy_headers: enableProxyHeaders,
+          ...(stripApiPrefix
+            ? { rewrite: `^${effectiveApiPath.replace(/\/$/, "")}/(.*) /$1` }
+            : {}),
+          ...(commonPlugins.length > 0 ? { plugins: commonPlugins } : {}),
+        });
+        await update("location", trimmedName, {
+          path: path.trim() || "/",
+          ...(domains.length > 0 ? { host: domains.join(",") } : {}),
+          plugins: [...commonPlugins, staticPluginName],
+        });
+        const createdServer = await applyTlsAndServer({
+          trimmedName,
+          domains,
+          locationsToMount: [apiName, trimmedName],
+        });
+        const target: SavedVerificationState = {
+          server: createdServer,
+          location: trimmedName,
+          upstream: apiName,
+          host: firstDomain,
+          path: testPath,
+        };
+        setSavedInfo(target);
+        toast.success(wizardI18n("createSuccessTitle"), {
+          description: wizardI18n("createSuccessDescription", {
+            server: createdServer,
+            location: trimmedName,
+            upstream: apiName,
+          }),
+        });
+        void runRouteVerification(target);
+        return;
+      }
+
+      // Proxy-backed scenarios: auth_app, docker, ws_grpc, lan_only
+      const upstreamPayload: Record<string, unknown> = {
+        addrs: upstreams,
+      };
+      if (scenario === "docker") {
+        upstreamPayload.discovery = "docker";
+      } else if (scenario === "ws_grpc") {
+        if (realtimeMode === "websocket") {
+          upstreamPayload.h1_upgrade = "websocket";
+          upstreamPayload.read_timeout = "5m";
+          upstreamPayload.idle_timeout = "5m";
+        } else {
+          upstreamPayload.alpn = "h2";
+        }
+      }
+      await update("upstream", trimmedName, upstreamPayload);
+
+      const locationPlugins: string[] = [];
+      if (scenario === "auth_app") {
+        const authPluginName = `${trimmedName}-auth`;
+        if (authType === "basic_auth") {
+          await update("plugin", authPluginName, {
+            category: "basic_auth",
+            authorizations: encodedBasicAuths,
+            hide_credentials: true,
+          });
+        } else {
+          await update("plugin", authPluginName, {
+            category: "forward_auth",
+            url: forwardAuthUrl.trim(),
+          });
+        }
+        locationPlugins.push(authPluginName);
+      } else if (scenario === "lan_only") {
+        const lanPluginName = `${trimmedName}-lan-allow`;
+        await update("plugin", lanPluginName, {
+          category: "ip_restriction",
+          type: "allow",
+          ip_list: allowIps,
+        });
+        locationPlugins.push(lanPluginName);
+      }
+      locationPlugins.push(...commonPlugins);
+
+      await update("location", trimmedName, {
+        path: path.trim() || "/",
+        ...(domains.length > 0 ? { host: domains.join(",") } : {}),
+        upstream: trimmedName,
+        enable_reverse_proxy_headers: enableProxyHeaders,
+        ...(scenario === "ws_grpc" && realtimeMode === "grpc_web"
+          ? { grpc_web: true }
+          : {}),
+        ...(locationPlugins.length > 0 ? { plugins: locationPlugins } : {}),
+      });
+
+      const createdServer = await applyTlsAndServer({
+        trimmedName,
+        domains,
+        locationsToMount: [trimmedName],
+      });
+
+      const target: SavedVerificationState = {
+        server: createdServer,
+        location: trimmedName,
+        upstream: trimmedName,
+        host: firstDomain,
+        path: testPath,
+      };
+      setSavedInfo(target);
       toast.success(wizardI18n("createSuccessTitle"), {
         description: wizardI18n("createSuccessDescription", {
-          server: result.server,
-          location: result.location,
-          upstream: result.upstream,
+          server: createdServer,
+          location: trimmedName,
+          upstream: trimmedName,
         }),
-        action: {
-          label: wizardI18n("testRoute"),
-          onClick: () => navigate(diagnosticsUrl),
-        },
       });
-      resetForm();
-      setOpen(false);
+      void runRouteVerification(target);
     } catch (err) {
       toast.error(wizardI18n("createFailTitle"), {
         description: formatError(err),
@@ -426,6 +766,25 @@ export function QuickSiteWizard({
       setSubmitting(false);
     }
   };
+
+  const scenarioOptions: {
+    id: QuickSiteScenario;
+    label: string;
+    Icon: React.ComponentType<{ className?: string }>;
+  }[] = [
+    { id: "proxy", label: wizardI18n("scenarioProxy"), Icon: Globe },
+    { id: "static", label: wizardI18n("scenarioStatic"), Icon: FolderOpen },
+    { id: "spa_api", label: wizardI18n("scenarioSpaApi"), Icon: Layers },
+    { id: "auth_app", label: wizardI18n("scenarioAuthApp"), Icon: Lock },
+    { id: "docker", label: wizardI18n("scenarioDocker"), Icon: Container },
+    { id: "ws_grpc", label: wizardI18n("scenarioWsGrpc"), Icon: Radio },
+    { id: "lan_only", label: wizardI18n("scenarioLanOnly"), Icon: Shield },
+  ];
+
+  const routeVerifiedExact =
+    Boolean(savedInfo) &&
+    routeVerifyResult?.matched?.name === savedInfo?.location;
+  const routeVerifiedAny = Boolean(routeVerifyResult?.matched);
 
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
@@ -443,243 +802,491 @@ export function QuickSiteWizard({
           <DialogDescription>{wizardI18n("description")}</DialogDescription>
         </DialogHeader>
 
-        <form
-          onSubmit={handleSubmit}
-          className="flex min-h-0 flex-1 flex-col overflow-hidden"
-        >
-          <div className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain px-5 py-4 sm:px-6">
-            <div className="space-y-1.5">
-              <Label>{wizardI18n("scenarioLabel")}</Label>
-              <div className="grid grid-cols-2 gap-1 rounded-lg border border-border bg-muted/75 p-1 dark:bg-input-surface">
-                <button
-                  type="button"
-                  onClick={() => setScenarioChoice("proxy")}
-                  className={
-                    scenario === "proxy"
-                      ? "flex cursor-pointer items-center justify-center gap-1.5 rounded-md bg-card px-3 py-1.5 text-xs font-medium text-foreground shadow-2xs transition-[background-color,color,transform] duration-150 ease-out active:scale-[0.98] dark:bg-surface-subtle"
-                      : "flex cursor-pointer items-center justify-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium text-muted-foreground transition-[background-color,color,transform] duration-150 ease-out hover:text-foreground active:scale-[0.98]"
-                  }
-                >
-                  <Globe className="size-3.5" />
-                  <span>{wizardI18n("scenarioProxy")}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setScenarioChoice("static")}
-                  className={
-                    scenario === "static"
-                      ? "flex cursor-pointer items-center justify-center gap-1.5 rounded-md bg-card px-3 py-1.5 text-xs font-medium text-foreground shadow-2xs transition-[background-color,color,transform] duration-150 ease-out active:scale-[0.98] dark:bg-surface-subtle"
-                      : "flex cursor-pointer items-center justify-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium text-muted-foreground transition-[background-color,color,transform] duration-150 ease-out hover:text-foreground active:scale-[0.98]"
-                  }
-                >
-                  <FolderOpen className="size-3.5" />
-                  <span>{wizardI18n("scenarioStatic")}</span>
-                </button>
+        {savedInfo ? (
+          <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+            <div className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain px-5 py-5 sm:px-6">
+              <div className="flex items-start gap-3 rounded-lg border border-ok/35 bg-ok/10 p-4">
+                <CheckCircle2 className="mt-0.5 size-5 shrink-0 text-ok" />
+                <div className="min-w-0 flex-1 space-y-1">
+                  <p className="text-sm font-semibold text-foreground">
+                    {wizardI18n("createSuccessTitle")}
+                  </p>
+                  <p className="text-xs leading-relaxed break-words text-secondary-foreground">
+                    {wizardI18n("createSuccessDescription", {
+                      server: savedInfo.server,
+                      location: savedInfo.location,
+                      upstream: savedInfo.upstream,
+                    })}
+                  </p>
+                </div>
               </div>
-            </div>
 
-            <div className="grid gap-3 sm:grid-cols-2">
-              <div className="space-y-1.5">
-                <Label htmlFor="qs-domains">{wizardI18n("domainsLabel")}</Label>
-                <Input
-                  id="qs-domains"
-                  autoCapitalize="none"
-                  autoCorrect="off"
-                  spellCheck={false}
-                  className="machine"
-                  value={domainsInput}
-                  onChange={(e) => handleDomainsChange(e.target.value)}
-                  placeholder={wizardI18n("domainsPlaceholder")}
-                />
-              </div>
-              <div className="space-y-1.5">
-                <Label htmlFor="qs-name">{wizardI18n("nameLabel")}</Label>
-                <Input
-                  id="qs-name"
-                  autoCapitalize="none"
-                  autoCorrect="off"
-                  spellCheck={false}
-                  className="machine"
-                  value={name}
-                  onChange={(e) => {
-                    setNameTouched(true);
-                    setName(e.target.value);
-                  }}
-                  placeholder={wizardI18n("namePlaceholder")}
-                  required
-                />
-              </div>
-            </div>
-
-            {scenario === "proxy" ? (
-              <div className="grid gap-3 sm:grid-cols-3">
-                <div className="space-y-1.5 sm:col-span-2">
-                  <Label htmlFor="qs-upstreams">
-                    {wizardI18n("upstreamsLabel")}
-                  </Label>
-                  <Input
-                    id="qs-upstreams"
-                    autoCapitalize="none"
-                    autoCorrect="off"
-                    spellCheck={false}
-                    className="machine"
-                    value={upstreamsInput}
-                    onChange={(e) => {
-                      setUpstreamsInput(e.target.value);
-                      if (cleanedUrls) {
-                        setCleanedUrls(false);
-                      }
-                    }}
-                    onBlur={handleUpstreamsBlur}
-                    placeholder={wizardI18n("upstreamsPlaceholder")}
-                    required
-                  />
-                  {cleanedUrls && (
-                    <p className="text-[11.5px] text-primary">
-                      {wizardI18n("cleanedUrlsNotice")}
-                    </p>
+              <div className="space-y-3 rounded-lg border border-border bg-card p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="region-label">
+                    {wizardI18n("verifyTitle")}
+                  </span>
+                  {verifyingRoute ? (
+                    <Badge variant="outline" className="gap-1.5 text-xs">
+                      <LoaderCircle className="size-3 animate-spin" />
+                      {wizardI18n("verifyRunning")}
+                    </Badge>
+                  ) : routeVerifiedExact ? (
+                    <Badge className="gap-1 bg-ok text-white hover:bg-ok">
+                      <CheckCircle2 className="size-3" />
+                      {wizardI18n("verifyMatched")}
+                    </Badge>
+                  ) : routeVerifiedAny ? (
+                    <Badge
+                      variant="secondary"
+                      className="gap-1 border border-warn/35 bg-warn/15 text-warn"
+                    >
+                      <AlertTriangle className="size-3" />
+                      {wizardI18n("verifyDifferentRoute")}
+                    </Badge>
+                  ) : (
+                    <Badge
+                      variant="secondary"
+                      className="gap-1 border border-warn/35 bg-warn/15 text-warn"
+                    >
+                      <AlertTriangle className="size-3" />
+                      {wizardI18n("verifyPending")}
+                    </Badge>
                   )}
                 </div>
-                <div className="space-y-1.5">
-                  <Label htmlFor="qs-path">{wizardI18n("pathLabel")}</Label>
-                  <Input
-                    id="qs-path"
-                    autoCapitalize="none"
-                    autoCorrect="off"
-                    spellCheck={false}
-                    className="machine"
-                    value={path}
-                    onChange={(e) => setPath(e.target.value)}
-                    placeholder="/"
-                  />
+
+                {routeVerifyError ? (
+                  <p className="min-w-0 break-words text-xs text-down">
+                    {routeVerifyError}
+                  </p>
+                ) : routeVerifyResult ? (
+                  <div className="space-y-2 text-xs">
+                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+                      <span className="text-muted-foreground">
+                        {wizardI18n("verifyServer")}:{" "}
+                        <span className="machine font-medium text-foreground">
+                          {routeVerifyResult.server}
+                        </span>
+                      </span>
+                      <span className="text-muted-foreground">
+                        {wizardI18n("verifyPath")}:{" "}
+                        <span className="machine font-medium text-foreground">
+                          {routeVerifyResult.normalized_path}
+                        </span>
+                      </span>
+                    </div>
+                    {routeVerifyResult.matched ? (
+                      <div className="space-y-1.5 rounded border border-border bg-surface-subtle/50 p-2.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-muted-foreground">
+                            {wizardI18n("verifyLocation")}:
+                          </span>
+                          <span className="machine font-medium text-foreground">
+                            {routeVerifyResult.matched.name}
+                          </span>
+                          {routeVerifyResult.matched.upstream && (
+                            <>
+                              <span className="text-muted-foreground">→</span>
+                              <span className="machine font-medium text-primary">
+                                {routeVerifyResult.matched.upstream}
+                              </span>
+                            </>
+                          )}
+                        </div>
+                        {routeVerifyResult.matched.plugins.length > 0 && (
+                          <div className="flex flex-wrap gap-1">
+                            {routeVerifyResult.matched.plugins.map((p, idx) => (
+                              <Badge
+                                key={`${p}-${idx}`}
+                                variant="secondary"
+                                className="machine text-[11px] font-normal"
+                              >
+                                {idx + 1}. {p}
+                              </Badge>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <p className="text-muted-foreground">
+                        {wizardI18n("verifyNoMatchHint")}
+                      </p>
+                    )}
+                  </div>
+                ) : null}
+
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="h-7 cursor-pointer gap-1.5 text-xs"
+                    disabled={verifyingRoute}
+                    onClick={() => void runRouteVerification(savedInfo)}
+                  >
+                    <Play className="size-3" />
+                    {wizardI18n("verifyRetry")}
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    className="h-7 cursor-pointer gap-1.5 text-xs"
+                    onClick={() => {
+                      const diagnosticsUrl = `${DIAGNOSTICS}?server=${encodeURIComponent(savedInfo.server)}&path=${encodeURIComponent(savedInfo.path)}&host=${encodeURIComponent(savedInfo.host)}&autorun=1`;
+                      setOpen(false);
+                      navigate(diagnosticsUrl);
+                    }}
+                  >
+                    {wizardI18n("testRoute")}
+                  </Button>
                 </div>
               </div>
-            ) : (
-              <div className="grid gap-3 sm:grid-cols-3">
-                <div className="space-y-1.5 sm:col-span-2">
-                  <Label htmlFor="qs-dir-path">
-                    {wizardI18n("dirPathLabel")}
+            </div>
+
+            <DialogFooter className="shrink-0 border-t border-border bg-surface-subtle px-5 py-3.5 sm:px-6">
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => resetForm()}
+              >
+                {wizardI18n("createAnother")}
+              </Button>
+              <Button
+                type="button"
+                onClick={() => {
+                  resetForm();
+                  setOpen(false);
+                }}
+              >
+                {wizardI18n("done")}
+              </Button>
+            </DialogFooter>
+          </div>
+        ) : (
+          <form
+            onSubmit={handleSubmit}
+            className="flex min-h-0 flex-1 flex-col overflow-hidden"
+          >
+            <div className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain px-5 py-4 sm:px-6">
+              <div className="space-y-1.5">
+                <Label>{wizardI18n("scenarioLabel")}</Label>
+                <div className="grid grid-cols-2 gap-1.5 rounded-lg border border-border bg-muted/75 p-1.5 sm:grid-cols-3 dark:bg-input-surface">
+                  {scenarioOptions.map(({ id, label, Icon }) => {
+                    const active = scenario === id;
+                    return (
+                      <button
+                        key={id}
+                        type="button"
+                        onClick={() => setScenarioChoice(id)}
+                        className={cn(
+                          "flex min-w-0 cursor-pointer items-center gap-1.5 rounded-md px-2.5 py-1.5 text-left text-xs font-medium transition-[background-color,color,transform] duration-150 ease-out active:scale-[0.98]",
+                          active
+                            ? "bg-card text-foreground shadow-2xs dark:bg-surface-subtle"
+                            : "text-muted-foreground hover:text-foreground",
+                        )}
+                      >
+                        <Icon className="size-3.5 shrink-0" />
+                        <span className="min-w-0 truncate" title={label}>
+                          {label}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div className="space-y-1.5">
+                  <Label htmlFor="qs-domains">
+                    {wizardI18n("domainsLabel")}
                   </Label>
                   <Input
-                    id="qs-dir-path"
+                    id="qs-domains"
                     autoCapitalize="none"
                     autoCorrect="off"
                     spellCheck={false}
                     className="machine"
-                    value={dirPath}
-                    onChange={(e) => setDirPath(e.target.value)}
-                    placeholder={wizardI18n("dirPathPlaceholder")}
+                    value={domainsInput}
+                    onChange={(e) => handleDomainsChange(e.target.value)}
+                    placeholder={wizardI18n("domainsPlaceholder")}
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="qs-name">{wizardI18n("nameLabel")}</Label>
+                  <Input
+                    id="qs-name"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
+                    className="machine"
+                    value={name}
+                    onChange={(e) => {
+                      setNameTouched(true);
+                      setName(e.target.value);
+                    }}
+                    placeholder={wizardI18n("namePlaceholder")}
                     required
                   />
                 </div>
-                <div className="space-y-1.5">
-                  <Label htmlFor="qs-path">{wizardI18n("pathLabel")}</Label>
-                  <Input
-                    id="qs-path"
-                    autoCapitalize="none"
-                    autoCorrect="off"
-                    spellCheck={false}
-                    className="machine"
-                    value={path}
-                    onChange={(e) => setPath(e.target.value)}
-                    placeholder="/"
-                  />
-                </div>
-              </div>
-            )}
-
-            <div className="grid gap-3 sm:grid-cols-2">
-              <div className="space-y-1.5">
-                <Label>{wizardI18n("tlsModeLabel")}</Label>
-                <Select
-                  value={tlsMode}
-                  onValueChange={(v) =>
-                    setTlsMode(v as "none" | "acme" | "custom")
-                  }
-                >
-                  <SelectTrigger className="w-full">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="none">
-                      {wizardI18n("tlsModeNone")}
-                    </SelectItem>
-                    <SelectItem value="acme">
-                      {wizardI18n("tlsModeAcme")}
-                    </SelectItem>
-                    <SelectItem value="custom">
-                      {wizardI18n("tlsModeCustom")}
-                    </SelectItem>
-                  </SelectContent>
-                </Select>
               </div>
 
-              {existingServers.length > 0 ? (
-                <div className="space-y-1.5">
-                  <Label>{wizardI18n("serverTargetLabel")}</Label>
-                  <Select
-                    value={serverMode}
-                    onValueChange={(v) => {
-                      const next = v as "new" | "existing";
-                      setServerMode(next);
-                      if (next === "existing" && !existingServer) {
-                        setExistingServer(existingServers[0]);
-                      }
-                    }}
-                  >
-                    <SelectTrigger className="w-full">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="new">
-                        {wizardI18n("serverTargetNew")}
-                      </SelectItem>
-                      <SelectItem value="existing">
-                        {wizardI18n("serverTargetExisting")}
-                      </SelectItem>
-                    </SelectContent>
-                  </Select>
-                </div>
-              ) : (
-                <div className="space-y-1.5">
-                  <Label htmlFor="qs-addr">{wizardI18n("addrLabel")}</Label>
-                  <Input
-                    id="qs-addr"
-                    autoCapitalize="none"
-                    autoCorrect="off"
-                    spellCheck={false}
-                    className="machine"
-                    value={addr}
-                    onChange={(e) => setAddr(e.target.value)}
-                    placeholder={effectiveAddr}
-                  />
+              {needsDirectory && (
+                <div className="grid gap-3 sm:grid-cols-3">
+                  <div className="space-y-1.5 sm:col-span-2">
+                    <Label htmlFor="qs-dir-path">
+                      {wizardI18n("dirPathLabel")}
+                    </Label>
+                    <Input
+                      id="qs-dir-path"
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      spellCheck={false}
+                      className="machine"
+                      value={dirPath}
+                      onChange={(e) => setDirPath(e.target.value)}
+                      placeholder={wizardI18n("dirPathPlaceholder")}
+                      required
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label htmlFor="qs-path">{wizardI18n("pathLabel")}</Label>
+                    <Input
+                      id="qs-path"
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      spellCheck={false}
+                      className="machine"
+                      value={path}
+                      onChange={(e) => setPath(e.target.value)}
+                      placeholder="/"
+                    />
+                  </div>
                 </div>
               )}
-            </div>
 
-            {existingServers.length > 0 && (
-              <div className="space-y-1.5">
-                {serverMode === "existing" ? (
-                  <>
-                    <Label>{wizardI18n("existingServerLabel")}</Label>
+              {needsUpstream && (
+                <div className="grid gap-3 sm:grid-cols-3">
+                  <div className="space-y-1.5 sm:col-span-2">
+                    <Label htmlFor="qs-upstreams">
+                      {scenario === "docker"
+                        ? wizardI18n("dockerAddrsLabel")
+                        : scenario === "spa_api"
+                          ? wizardI18n("apiUpstreamsLabel")
+                          : wizardI18n("upstreamsLabel")}
+                    </Label>
+                    <Input
+                      id="qs-upstreams"
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      spellCheck={false}
+                      className="machine"
+                      value={upstreamsInput}
+                      onChange={(e) => {
+                        setUpstreamsInput(e.target.value);
+                        if (cleanedUrls) {
+                          setCleanedUrls(false);
+                        }
+                      }}
+                      onBlur={
+                        scenario === "docker" ? undefined : handleUpstreamsBlur
+                      }
+                      placeholder={
+                        scenario === "docker"
+                          ? wizardI18n("dockerAddrsPlaceholder")
+                          : wizardI18n("upstreamsPlaceholder")
+                      }
+                      required
+                    />
+                    {cleanedUrls && (
+                      <p className="text-[11.5px] text-primary">
+                        {wizardI18n("cleanedUrlsNotice")}
+                      </p>
+                    )}
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label htmlFor="qs-path">
+                      {scenario === "spa_api"
+                        ? wizardI18n("apiPathLabel")
+                        : wizardI18n("pathLabel")}
+                    </Label>
+                    <Input
+                      id="qs-path"
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      spellCheck={false}
+                      className="machine"
+                      value={scenario === "spa_api" ? apiPath : path}
+                      onChange={(e) => {
+                        if (scenario === "spa_api") {
+                          setApiPath(e.target.value);
+                        } else {
+                          setPath(e.target.value);
+                        }
+                      }}
+                      placeholder={scenario === "spa_api" ? "/api/" : "/"}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {scenario === "auth_app" && (
+                <div className="space-y-3 rounded-md border border-border bg-surface-subtle/50 p-3">
+                  <div className="space-y-1.5">
+                    <Label>{wizardI18n("authModeLabel")}</Label>
                     <Select
-                      value={existingServer}
-                      onValueChange={setExistingServer}
+                      value={authType}
+                      onValueChange={(v) =>
+                        setAuthType(v as "basic_auth" | "forward_auth")
+                      }
                     >
                       <SelectTrigger className="w-full">
                         <SelectValue />
                       </SelectTrigger>
                       <SelectContent>
-                        {existingServers.map((srv) => (
-                          <SelectItem key={srv} value={srv}>
-                            {srv} ({config.servers?.[srv]?.addr || ""})
-                          </SelectItem>
-                        ))}
+                        <SelectItem value="basic_auth">
+                          {wizardI18n("authModeBasic")}
+                        </SelectItem>
+                        <SelectItem value="forward_auth">
+                          {wizardI18n("authModeForward")}
+                        </SelectItem>
                       </SelectContent>
                     </Select>
-                  </>
+                  </div>
+                  {authType === "basic_auth" ? (
+                    <div className="space-y-1.5">
+                      <Label htmlFor="qs-basic-auth">
+                        {wizardI18n("authBasicLabel")}
+                      </Label>
+                      <Textarea
+                        id="qs-basic-auth"
+                        rows={2}
+                        autoCapitalize="none"
+                        autoCorrect="off"
+                        spellCheck={false}
+                        className="machine text-base sm:text-xs"
+                        value={basicAuthAccounts}
+                        onChange={(e) => setBasicAuthAccounts(e.target.value)}
+                        placeholder={"alice:s3cret\nbob:p4ssw0rd"}
+                      />
+                    </div>
+                  ) : (
+                    <div className="space-y-1.5">
+                      <Label htmlFor="qs-forward-auth">
+                        {wizardI18n("authForwardUrlLabel")}
+                      </Label>
+                      <Input
+                        id="qs-forward-auth"
+                        autoCapitalize="none"
+                        autoCorrect="off"
+                        spellCheck={false}
+                        className="machine"
+                        value={forwardAuthUrl}
+                        onChange={(e) => setForwardAuthUrl(e.target.value)}
+                        placeholder="http://127.0.0.1:4180/oauth2/auth"
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {scenario === "ws_grpc" && (
+                <div className="space-y-1.5 rounded-md border border-border bg-surface-subtle/50 p-3">
+                  <Label>{wizardI18n("wsGrpcModeLabel")}</Label>
+                  <Select
+                    value={realtimeMode}
+                    onValueChange={(v) =>
+                      setRealtimeMode(v as "websocket" | "grpc_web")
+                    }
+                  >
+                    <SelectTrigger className="w-full">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="websocket">
+                        {wizardI18n("wsModeOption")}
+                      </SelectItem>
+                      <SelectItem value="grpc_web">
+                        {wizardI18n("grpcWebModeOption")}
+                      </SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+              )}
+
+              {scenario === "lan_only" && (
+                <div className="space-y-1.5">
+                  <Label htmlFor="qs-lan-ips">
+                    {wizardI18n("lanAllowIpsLabel")}
+                  </Label>
+                  <Textarea
+                    id="qs-lan-ips"
+                    rows={2}
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
+                    className="machine text-base sm:text-xs"
+                    value={lanAllowIps}
+                    onChange={(e) => setLanAllowIps(e.target.value)}
+                    placeholder="127.0.0.1, ::1, 10.0.0.0/8, 192.168.0.0/16"
+                  />
+                </div>
+              )}
+
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div className="space-y-1.5">
+                  <Label>{wizardI18n("tlsModeLabel")}</Label>
+                  <Select
+                    value={tlsMode}
+                    onValueChange={(v) =>
+                      setTlsMode(v as "none" | "acme" | "custom")
+                    }
+                  >
+                    <SelectTrigger className="w-full">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="none">
+                        {wizardI18n("tlsModeNone")}
+                      </SelectItem>
+                      <SelectItem value="acme">
+                        {wizardI18n("tlsModeAcme")}
+                      </SelectItem>
+                      <SelectItem value="custom">
+                        {wizardI18n("tlsModeCustom")}
+                      </SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                {existingServers.length > 0 ? (
+                  <div className="space-y-1.5">
+                    <Label>{wizardI18n("serverTargetLabel")}</Label>
+                    <Select
+                      value={serverMode}
+                      onValueChange={(v) => {
+                        const next = v as "new" | "existing";
+                        setServerMode(next);
+                        if (next === "existing" && !existingServer) {
+                          setExistingServer(existingServers[0]);
+                        }
+                      }}
+                    >
+                      <SelectTrigger className="w-full">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="new">
+                          {wizardI18n("serverTargetNew")}
+                        </SelectItem>
+                        <SelectItem value="existing">
+                          {wizardI18n("serverTargetExisting")}
+                        </SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
                 ) : (
-                  <>
+                  <div className="space-y-1.5">
                     <Label htmlFor="qs-addr">{wizardI18n("addrLabel")}</Label>
                     <Input
                       id="qs-addr"
@@ -691,163 +1298,224 @@ export function QuickSiteWizard({
                       onChange={(e) => setAddr(e.target.value)}
                       placeholder={effectiveAddr}
                     />
-                  </>
+                  </div>
                 )}
               </div>
-            )}
 
-            {tlsMode === "custom" && (
-              <div className="grid gap-3 sm:grid-cols-2">
+              {existingServers.length > 0 && (
                 <div className="space-y-1.5">
-                  <Label htmlFor="qs-cert">{wizardI18n("tlsCertLabel")}</Label>
-                  <Textarea
-                    id="qs-cert"
-                    rows={3}
-                    autoCapitalize="none"
-                    autoCorrect="off"
-                    spellCheck={false}
-                    className="machine"
-                    value={tlsCert}
-                    onChange={(e) => setTlsCert(e.target.value)}
-                    placeholder={wizardI18n("tlsCertPlaceholder")}
-                  />
+                  {serverMode === "existing" ? (
+                    <>
+                      <Label>{wizardI18n("existingServerLabel")}</Label>
+                      <Select
+                        value={existingServer}
+                        onValueChange={setExistingServer}
+                      >
+                        <SelectTrigger className="w-full">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {existingServers.map((srv) => (
+                            <SelectItem key={srv} value={srv}>
+                              {srv} ({config.servers?.[srv]?.addr || ""})
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </>
+                  ) : (
+                    <>
+                      <Label htmlFor="qs-addr">{wizardI18n("addrLabel")}</Label>
+                      <Input
+                        id="qs-addr"
+                        autoCapitalize="none"
+                        autoCorrect="off"
+                        spellCheck={false}
+                        className="machine"
+                        value={addr}
+                        onChange={(e) => setAddr(e.target.value)}
+                        placeholder={effectiveAddr}
+                      />
+                    </>
+                  )}
                 </div>
-                <div className="space-y-1.5">
-                  <Label htmlFor="qs-key">{wizardI18n("tlsKeyLabel")}</Label>
-                  <Textarea
-                    id="qs-key"
-                    rows={3}
-                    autoCapitalize="none"
-                    autoCorrect="off"
-                    spellCheck={false}
-                    className="machine"
-                    value={tlsKey}
-                    onChange={(e) => setTlsKey(e.target.value)}
-                    placeholder={wizardI18n("tlsKeyPlaceholder")}
-                  />
+              )}
+
+              {tlsMode === "custom" && (
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <div className="space-y-1.5">
+                    <Label htmlFor="qs-cert">
+                      {wizardI18n("tlsCertLabel")}
+                    </Label>
+                    <Textarea
+                      id="qs-cert"
+                      rows={3}
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      spellCheck={false}
+                      className="machine"
+                      value={tlsCert}
+                      onChange={(e) => setTlsCert(e.target.value)}
+                      placeholder={wizardI18n("tlsCertPlaceholder")}
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label htmlFor="qs-key">{wizardI18n("tlsKeyLabel")}</Label>
+                    <Textarea
+                      id="qs-key"
+                      rows={3}
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      spellCheck={false}
+                      className="machine"
+                      value={tlsKey}
+                      onChange={(e) => setTlsKey(e.target.value)}
+                      placeholder={wizardI18n("tlsKeyPlaceholder")}
+                    />
+                  </div>
                 </div>
-              </div>
-            )}
+              )}
 
-            <Separator />
+              <Separator />
 
-            <div className="space-y-2.5">
-              {scenario === "proxy" ? (
+              <div className="space-y-2.5">
+                {needsUpstream && (
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <p className="text-sm font-medium">
+                        {wizardI18n("reverseProxyHeadersLabel")}
+                      </p>
+                      <p className="text-xs text-muted-foreground">
+                        {wizardI18n("reverseProxyHeadersHint")}
+                      </p>
+                    </div>
+                    <Switch
+                      className="shrink-0"
+                      checked={enableProxyHeaders}
+                      onCheckedChange={setEnableProxyHeaders}
+                    />
+                  </div>
+                )}
+
+                {scenario === "spa_api" && (
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <p className="text-sm font-medium">
+                        {wizardI18n("stripApiPrefixLabel")}
+                      </p>
+                      <p className="text-xs text-muted-foreground">
+                        {wizardI18n("stripApiPrefixHint")}
+                      </p>
+                    </div>
+                    <Switch
+                      className="shrink-0"
+                      checked={stripApiPrefix}
+                      onCheckedChange={setStripApiPrefix}
+                    />
+                  </div>
+                )}
+
+                {needsDirectory && (
+                  <>
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <p className="text-sm font-medium">
+                          {wizardI18n("spaFallbackLabel")}
+                        </p>
+                        <p className="text-xs text-muted-foreground">
+                          {wizardI18n("spaFallbackHint")}
+                        </p>
+                      </div>
+                      <Switch
+                        className="shrink-0"
+                        checked={spaFallback}
+                        onCheckedChange={setSpaFallback}
+                      />
+                    </div>
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <p className="text-sm font-medium">
+                          {wizardI18n("autoIndexLabel")}
+                        </p>
+                        <p className="text-xs text-muted-foreground">
+                          {wizardI18n("autoIndexHint")}
+                        </p>
+                      </div>
+                      <Switch
+                        className="shrink-0"
+                        checked={autoIndex}
+                        onCheckedChange={setAutoIndex}
+                      />
+                    </div>
+                  </>
+                )}
+
                 <div className="flex items-center justify-between gap-3">
                   <div className="min-w-0">
                     <p className="text-sm font-medium">
-                      {wizardI18n("reverseProxyHeadersLabel")}
+                      {wizardI18n("compressionLabel")}
                     </p>
                     <p className="text-xs text-muted-foreground">
-                      {wizardI18n("reverseProxyHeadersHint")}
+                      {wizardI18n("compressionHint")}
                     </p>
                   </div>
                   <Switch
                     className="shrink-0"
-                    checked={enableProxyHeaders}
-                    onCheckedChange={setEnableProxyHeaders}
+                    checked={enableCompression}
+                    onCheckedChange={setEnableCompression}
                   />
                 </div>
-              ) : (
-                <>
-                  <div className="flex items-center justify-between gap-3">
-                    <div className="min-w-0">
-                      <p className="text-sm font-medium">
-                        {wizardI18n("spaFallbackLabel")}
-                      </p>
-                      <p className="text-xs text-muted-foreground">
-                        {wizardI18n("spaFallbackHint")}
-                      </p>
-                    </div>
-                    <Switch
-                      className="shrink-0"
-                      checked={spaFallback}
-                      onCheckedChange={setSpaFallback}
-                    />
-                  </div>
-                  <div className="flex items-center justify-between gap-3">
-                    <div className="min-w-0">
-                      <p className="text-sm font-medium">
-                        {wizardI18n("autoIndexLabel")}
-                      </p>
-                      <p className="text-xs text-muted-foreground">
-                        {wizardI18n("autoIndexHint")}
-                      </p>
-                    </div>
-                    <Switch
-                      className="shrink-0"
-                      checked={autoIndex}
-                      onCheckedChange={setAutoIndex}
-                    />
-                  </div>
-                </>
-              )}
 
-              <div className="flex items-center justify-between gap-3">
-                <div className="min-w-0">
-                  <p className="text-sm font-medium">
-                    {wizardI18n("compressionLabel")}
-                  </p>
-                  <p className="text-xs text-muted-foreground">
-                    {wizardI18n("compressionHint")}
-                  </p>
+                <div className="flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <p className="text-sm font-medium">
+                      {wizardI18n("securityHeadersLabel")}
+                    </p>
+                    <p className="text-xs text-muted-foreground">
+                      {wizardI18n("securityHeadersHint")}
+                    </p>
+                  </div>
+                  <Switch
+                    className="shrink-0"
+                    checked={enableSecurityHeaders}
+                    onCheckedChange={setEnableSecurityHeaders}
+                  />
                 </div>
-                <Switch
-                  className="shrink-0"
-                  checked={enableCompression}
-                  onCheckedChange={setEnableCompression}
-                />
               </div>
 
-              <div className="flex items-center justify-between gap-3">
-                <div className="min-w-0">
-                  <p className="text-sm font-medium">
-                    {wizardI18n("securityHeadersLabel")}
-                  </p>
-                  <p className="text-xs text-muted-foreground">
-                    {wizardI18n("securityHeadersHint")}
-                  </p>
+              <div className="rounded-md border border-border bg-muted/40 px-3 py-2.5">
+                <p className="mb-1.5 text-xs font-medium text-muted-foreground">
+                  {wizardI18n("previewTitle")}
+                </p>
+                <div className="flex flex-wrap gap-1.5">
+                  {previewItems.map((item) => (
+                    <span
+                      key={item}
+                      className="machine max-w-full break-all rounded border border-border bg-card px-2 py-0.5 text-[11.5px] text-secondary-foreground"
+                    >
+                      {item}
+                    </span>
+                  ))}
                 </div>
-                <Switch
-                  className="shrink-0"
-                  checked={enableSecurityHeaders}
-                  onCheckedChange={setEnableSecurityHeaders}
-                />
               </div>
             </div>
 
-            <div className="rounded-md border border-border bg-muted/40 px-3 py-2.5">
-              <p className="mb-1.5 text-xs font-medium text-muted-foreground">
-                {wizardI18n("previewTitle")}
-              </p>
-              <div className="flex flex-wrap gap-1.5">
-                {previewItems.map((item) => (
-                  <span
-                    key={item}
-                    className="machine max-w-full break-all rounded border border-border bg-card px-2 py-0.5 text-[11.5px] text-secondary-foreground"
-                  >
-                    {item}
-                  </span>
-                ))}
-              </div>
-            </div>
-          </div>
-
-          <DialogFooter className="shrink-0 border-t border-border bg-surface-subtle px-5 py-3.5 sm:px-6">
-            <Button
-              type="button"
-              variant="outline"
-              onClick={() => handleOpenChange(false)}
-              disabled={submitting}
-            >
-              {commonI18n("cancel")}
-            </Button>
-            <Button type="submit" disabled={submitting}>
-              {submitting && <LoaderCircle className="size-4 animate-spin" />}
-              {wizardI18n("submit")}
-            </Button>
-          </DialogFooter>
-        </form>
+            <DialogFooter className="shrink-0 border-t border-border bg-surface-subtle px-5 py-3.5 sm:px-6">
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => handleOpenChange(false)}
+                disabled={submitting}
+              >
+                {commonI18n("cancel")}
+              </Button>
+              <Button type="submit" disabled={submitting}>
+                {submitting && <LoaderCircle className="size-4 animate-spin" />}
+                {wizardI18n("submit")}
+              </Button>
+            </DialogFooter>
+          </form>
+        )}
       </DialogContent>
     </Dialog>
   );

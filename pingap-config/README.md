@@ -28,10 +28,10 @@ pub struct PingapConfig {
 | `basic` | Process-wide settings: threads, user/group, pid file, logging, webhooks, Sentry, Pyroscope, trusted proxies |
 | `servers` | Listeners: address, TLS, HTTP/2, access log, metrics, which locations they serve |
 | `streams` | Layer 4 listeners: address, default or SNI-routed upstreams, local TLS/mTLS, PROXY protocol, access log |
-| `locations` | Routing rules: host/path matching, rewrite, headers, plugins, limits |
+| `locations` | Routing rules: host/path matching, rewrite, headers, plugins, limits, service portal metadata (`portal_show`, `portal_name`, `portal_description`, `portal_icon`, `portal_url`) |
 | `upstreams` | Backend pools: addresses, discovery, load balancing, health checks, timeouts, circuit breaking |
-| `plugins` | Plugin instances, keyed by name, with `category` selecting the implementation |
-| `certificates` | TLS certificates, including ACME settings |
+| `plugins` | Plugin instances, keyed by name, with `category` selecting the implementation (`PluginCategory`, including `auto_ban` and `status_page`) |
+| `certificates` | TLS certificates, including ACME settings and local development Root CA (`local_ca`) |
 | `storages` | Reusable configuration fragments referenced by `includes`; also where ACME keeps its challenge state |
 
 Every section implements `Validate`. `pingap -t` loads the configuration, runs
@@ -45,8 +45,7 @@ certificate is reported as well. The
 validators also check what entries name of each other: a location's upstream
 and plugins, a server's locations, and the upstream of a `traffic_splitting`
 plugin. An `access_log` that is neither a format with a placeholder, a preset,
-nor a file followed by one of the two is rejected. It only
-reads: the configuration is left exactly as it is on disk.
+nor a file followed by one of the two is rejected. `BasicConf` also validates webhook targets early (such as `ntfy` topic URLs and `telegram` Bot URLs requiring a `chat_id` query parameter), `CertificateConf` validates `local_ca` against local/private hosts only (disallowing ACME combinations), and `LocationConf` validates `portal_url` (`http://`, `https://`, or relative `/` paths).
 
 A key or a section pingap does not know is left out when the document is read.
 It is not an error, but it is reported: `--test`, a start and every reload of

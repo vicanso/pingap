@@ -198,18 +198,36 @@ pub fn build_config(params: &QuickStartParams) -> Result<PingapConfig> {
     } else if params.key.is_some() {
         return Err("--key should be used with --cert".into());
     } else if let Some(domains) = &domains {
-        // No certificate but a domain to prove ownership of: let's encrypt can
-        // issue one over http-01. The challenge listener on :80 is added by the
-        // caller, the same way it is for a configured acme certificate.
-        certificates.insert(
-            NAME.to_string(),
-            CertificateConf {
-                domains: Some(domains.clone()),
-                acme: Some(ACME_LETS_ENCRYPT.to_string()),
-                is_default: Some(true),
-                ..Default::default()
-            },
-        );
+        if pingap_certificate::validate_local_dev_domains(domains).is_ok() {
+            certificates.insert(
+                NAME.to_string(),
+                CertificateConf {
+                    domains: Some(domains.clone()),
+                    local_ca: Some(true),
+                    acme: None,
+                    is_default: Some(true),
+                    ..Default::default()
+                },
+            );
+            tracing::info!(
+                target: "pingap::quick_start",
+                domains = domains.as_str(),
+                "using local development CA for domains; export and trust the root CA with: pingap --local-ca-export ./pingap-local-ca.pem"
+            );
+        } else {
+            // No certificate but a domain to prove ownership of: let's encrypt can
+            // issue one over http-01. The challenge listener on :80 is added by the
+            // caller, the same way it is for a configured acme certificate.
+            certificates.insert(
+                NAME.to_string(),
+                CertificateConf {
+                    domains: Some(domains.clone()),
+                    acme: Some(ACME_LETS_ENCRYPT.to_string()),
+                    is_default: Some(true),
+                    ..Default::default()
+                },
+            );
+        }
     }
     let tls = !certificates.is_empty();
 
@@ -461,6 +479,7 @@ mod tests {
         // a domain and no certificate means let's encrypt over http-01
         let certificate = config.certificates.get(NAME).unwrap();
         assert_eq!(Some(ACME_LETS_ENCRYPT.to_string()), certificate.acme);
+        assert_eq!(None, certificate.local_ca);
         assert_eq!(
             Some("pingap.io,www.pingap.io".to_string()),
             certificate.domains
@@ -481,6 +500,32 @@ mod tests {
                 .unwrap()
                 .ends_with(".pingap/acme/pingap.io_www.pingap.io.toml")
         );
+    }
+
+    #[test]
+    fn test_build_config_with_local_dev_domains_uses_local_ca() {
+        let config = build_config(&QuickStartParams {
+            domains: Some("app.localhost, 127.0.0.1".to_string()),
+            upstreams: "127.0.0.1:3000".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let certificate = config.certificates.get(NAME).unwrap();
+        assert_eq!(Some(true), certificate.local_ca);
+        assert_eq!(None, certificate.acme);
+        assert_eq!(Some(true), certificate.is_default);
+        assert_eq!(
+            Some("app.localhost,127.0.0.1".to_string()),
+            certificate.domains
+        );
+
+        let server = config.servers.get(NAME).unwrap();
+        assert_eq!("0.0.0.0:443", server.addr);
+        assert_eq!(Some(true), server.global_certificates);
+        assert_eq!(None, acme_state_path(&config));
+
+        config.validate().unwrap();
     }
 
     #[test]

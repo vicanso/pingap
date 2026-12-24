@@ -48,7 +48,7 @@ Pingap 将 `pingap-proxy/src/server.rs` 中的 pingora 回调映射为五个 `Pl
 | `upstream_response` | 上游响应头到达时 | 改写上游头、响应体变换 |
 | `response` | 响应头即将发往下游时 | 添加响应头、正文替换 |
 
-代理只在 `Plugin::step()` 等于当前回调时调用 `handle_request`，默认是 `request`。这些插件读取 `step`，可以在 `request` 或 `proxy_upstream` 运行：`credential_pool`、`directory`、`limit`、`llm_router`、`mirror`、`mock`、`request_headers`、`request_id`、`stats`、`token_quota`。其他值是配置错误（`pingap -t` 报 `Invalid step(...)`）。不读取 `step` 的插件固定在它自己的步骤：`request`，以及 `accept_encoding`、`compression`、`image_optim` 的 `early_request`。
+代理只在 `Plugin::step()` 等于当前回调时调用 `handle_request`，默认是 `request`。这些插件读取 `step`，可以在 `request` 或 `proxy_upstream` 运行：`credential_pool`、`directory`、`limit`、`llm_router`、`mirror`、`mock`、`request_headers`、`request_id`、`stats`、`token_quota`（`auto_ban` 可运行在 `request` 或 `early_request`）。其他值是配置错误（`pingap -t` 报 `Invalid step(...)`）。不读取 `step` 的插件固定在它自己的步骤：`request`，以及 `accept_encoding`、`compression`、`image_optim` 的 `early_request`。
 
 请求步骤插件的返回值：
 
@@ -82,6 +82,7 @@ Pingap 将 `pingap-proxy/src/server.rs` 中的 pingora 回调映射为五个 `Pl
 | `ja4_restriction` | 按 TLS 连接的 JA4 指纹允许/拒绝 | [ja4_restriction](./ja4_restriction.md) |
 | `geo_restriction` | 按 GeoIP 国家允许/拒绝，内嵌数据或 `.mmdb` 文件；可把国家码传给上游（feature `geo`） | [geo_restriction](./geo_restriction.md) |
 | `uri_block` | 按路径、查询串的规则或请求方法拦截请求 | [uri_block](./uri_block.md) |
+| `auto_ban` | 自动封禁超出错误状态阈值或命中扫描器路径的客户端 IP | [auto_ban](./auto_ban.md) |
 | `maintenance` | 返回维护通知，白名单地址或带指定请求头的请求放行 | [maintenance](./maintenance.md) |
 
 ### 流量控制
@@ -120,9 +121,10 @@ Pingap 将 `pingap-proxy/src/server.rs` 中的 pingora 回调映射为五个 `Pl
 | `mock` | 返回固定响应，可选延迟，可只对一部分请求生效 | [mock](./mock.md) |
 | `request_id` | 生成或透传请求 ID | [request_id](./request_id.md) |
 | `stats` | JSON 进程与请求统计 | [stats](./stats.md) |
+| `status_page` | 对外状态页，展示站点健康状态与 1 小时可用率 | [status_page](./status_page.md) |
 | `admin` | Web 管理界面与配置 API | [admin](./admin.md) |
 
-`stats` 与 `admin` 位于 `pingap` 二进制（`src/plugin/`）而非本 crate，因为它们需要进程与配置管理器。`image_optim` 位于 `pingap-imageoptim`。它们都注册到同一工厂，配置方式完全一致。
+`stats`、`status_page` 与 `admin` 位于 `pingap` 二进制（`src/plugin/`）而非本 crate，因为它们需要进程与配置管理器。`image_optim` 位于 `pingap-imageoptim`。它们都注册到同一工厂，配置方式完全一致。
 
 本 crate 的插件在第一次调用 `get_plugin_factory()` 时就已在工厂里，`main` 之前不运行任何代码。其他地方的插件要在工厂创建它之前用 `get_plugin_factory().register(category, creator)` 加进去。category 是空的，或者已经登记过，就是错误，原来的构造函数保留。`pingap` 二进制在 `plugin_factory()`（`src/plugin/mod.rs`）里加入自己的插件和 `image_optim`（`pingap_imageoptim::register()`），二进制只通过这个函数使用工厂。
 

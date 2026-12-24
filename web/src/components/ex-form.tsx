@@ -228,6 +228,7 @@ interface ExFormProps {
   allowSave?: boolean;
   cols?: number;
   deleteBlockers?: EntityReference[];
+  sectionActions?: Record<string, React.ReactNode>;
   onSave?: FormContextValue["onSave"];
   onValueChange?: FormContextValue["onValueChange"];
   onRemove?: FormContextValue["onRemove"];
@@ -241,6 +242,7 @@ export function ExForm({
   onlyModified,
   allowSave = false,
   deleteBlockers,
+  sectionActions,
   onSave,
   onRemove,
   onValueChange,
@@ -1122,8 +1124,9 @@ export function ExForm({
               className="overflow-hidden rounded-lg border border-border bg-card"
             >
               {group.title && (
-                <div className="border-b border-border bg-surface-subtle px-5 py-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-surface-subtle px-5 py-3">
                   <h3 className="region-label">{group.title}</h3>
+                  {sectionActions?.[group.title]}
                 </div>
               )}
               <div

@@ -17,8 +17,8 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use parking_lot::{Mutex, MutexGuard};
 use pingap_core::{
     Notification, NotificationData, NotificationLevel, get_hostname,
-    get_identity, is_ntfy_notification, parse_notification_headers,
-    parse_notification_level, parse_notification_retries, parse_ntfy_url,
+    get_identity, parse_notification_headers, parse_notification_level,
+    parse_notification_retries, parse_ntfy_url,
 };
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde_json::{Map, Value};
@@ -27,6 +27,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::time::Instant;
 use tracing::{error, info, warn};
+
+mod channels;
+
+use channels::*;
+pub use channels::{KNOWN_NOTIFICATION_CATEGORIES, SUPPORTED_WEBHOOK_TYPES};
 
 pub static LOG_TARGET: &str = "pingap::webhook";
 
@@ -67,15 +72,17 @@ pub struct WebhookOptions {
     pub headers: Vec<(HeaderName, HeaderValue)>,
     /// What a post is signed with. For `dingtalk` it is the secret of a
     /// robot with signing on, and adds `timestamp` and `sign` to the
-    /// url. For a receiver of its own (any type but the two chats and
-    /// `ntfy`) the body is signed: `X-Pingap-Signature: sha256=<hex>`,
+    /// url. For `feishu` / `lark` it adds `timestamp` (Unix seconds) and
+    /// `sign` to the JSON payload. For a generic receiver (`normal` / other
+    /// custom types) the body is signed: `X-Pingap-Signature: sha256=<hex>`,
     /// the HMAC-SHA256 of the body under the secret.
     pub secret: Option<String>,
     /// The text of the message in place of the built-in one, with
     /// `{{name}}`, `{{level}}`, `{{title}}`, `{{hostname}}`, `{{ip}}`,
-    /// `{{category}}`, `{{message}}` and `{{count}}` in it. For the two
-    /// chats it is the markdown that is shown, for `ntfy` the text of
-    /// the message. For a receiver of its own it is the whole body, and
+    /// `{{category}}`, `{{message}}` and `{{count}}` in it. For chat and
+    /// push channels (`wecom`, `dingtalk`, `feishu`, `lark`, `telegram`,
+    /// `bark`, `slack`, `discord`, `serverchan`, `ntfy`) it replaces the
+    /// message text. For a generic receiver it is the whole JSON body, and
     /// what is put into it is escaped as the text of a JSON string.
     pub template: Option<String>,
     /// How many times a post that failed is tried again: one that was
@@ -203,6 +210,42 @@ impl WebhookNotificationSender {
                 pending: Mutex::new(None),
                 next_batch_id: AtomicU64::new(0),
             }),
+        }
+    }
+
+    /// Sends a single test notification immediately once, bypassing batching
+    /// and `notifications` / `min_level` filters, and returns the delivery
+    /// result.
+    pub async fn send_test_notification(
+        &self,
+        params: NotificationData,
+    ) -> Result<(), String> {
+        if self.inner.url.trim().is_empty() {
+            return Err("webhook url is empty".to_string());
+        }
+        info!(
+            target: LOG_TARGET,
+            notification = params.category,
+            title = params.title,
+            message = params.message,
+            "webhook test notification"
+        );
+        let kind = Kind::of(&self.inner.category);
+        let body = self.inner.build_body(kind, params, 1)?;
+        let client = reqwest::Client::new();
+        match self.inner.post_once(&client, kind, &body).await {
+            Outcome::Sent => {
+                info!(target: LOG_TARGET, "send test webhook success");
+                Ok(())
+            },
+            Outcome::Refused(reason) | Outcome::Failed(reason) => {
+                error!(
+                    target: LOG_TARGET,
+                    reason,
+                    "send test webhook fail"
+                );
+                Err(reason)
+            },
         }
     }
 
@@ -379,11 +422,12 @@ impl Inner {
         self.pending.lock()
     }
 
-    async fn post(self: &Arc<Self>, events: Vec<NotificationData>) {
-        let count = events.len();
-        let Some(params) = merge(events) else {
-            return;
-        };
+    fn build_body(
+        &self,
+        kind: Kind,
+        params: NotificationData,
+        count: usize,
+    ) -> Result<String, String> {
         // Who it is from: the name and the labels of the deployment, as
         // the configuration has them. It used to say `pingap` whatever
         // `basic.name` was.
@@ -400,27 +444,43 @@ impl Inner {
             message: params.message,
             count,
         };
-        let kind = Kind::of(&self.category);
-        // ntfy is told the topic in the body, and the configuration has
-        // it in the url. The validation of the configuration has taken
-        // the url, so this does not fail there; an embedder may hand
-        // over anything.
         let topic = match kind {
-            Kind::Ntfy => match parse_ntfy_url(&self.url) {
-                Ok(target) => target.topic,
-                Err(reason) => {
-                    error!(
-                        target: LOG_TARGET,
-                        count,
-                        reason,
-                        "send webhook fail"
-                    );
-                    return;
-                },
-            },
+            Kind::Ntfy => parse_ntfy_url(&self.url)?.topic,
             _ => String::new(),
         };
-        let body = message.body(kind, self.options.template.as_deref(), &topic);
+        let telegram = match kind {
+            Kind::Telegram => Some(parse_telegram_url(&self.url)?),
+            _ => None,
+        };
+        let target = ChannelTarget {
+            topic: &topic,
+            telegram: telegram.as_ref(),
+        };
+        Ok(message.body_with_target(
+            kind,
+            self.options.template.as_deref(),
+            &target,
+        ))
+    }
+
+    async fn post(self: &Arc<Self>, events: Vec<NotificationData>) {
+        let count = events.len();
+        let Some(params) = merge(events) else {
+            return;
+        };
+        let kind = Kind::of(&self.category);
+        let body = match self.build_body(kind, params, count) {
+            Ok(body) => body,
+            Err(reason) => {
+                error!(
+                    target: LOG_TARGET,
+                    count,
+                    reason,
+                    "send webhook fail"
+                );
+                return;
+            },
+        };
         let client = reqwest::Client::new();
         let Some(reason) = self.try_post(&client, kind, &body, count, 0).await
         else {
@@ -502,11 +562,17 @@ impl Inner {
     /// The url of one post: for a `dingtalk` robot that asks for signed
     /// posts, with the time and the signature of that time. For `ntfy`
     /// the server the topic is on: a message as JSON is taken there, and
-    /// not at the url of the topic.
+    /// not at the url of the topic. For `telegram` the base `/sendMessage`
+    /// url without query parameters.
     fn post_url(&self, kind: Kind, now_ms: u128) -> String {
         if kind == Kind::Ntfy {
             // Left to fail where it is sent, should it be no such url.
             return parse_ntfy_url(&self.url)
+                .map(|target| target.url)
+                .unwrap_or_else(|_| self.url.clone());
+        }
+        if kind == Kind::Telegram {
+            return parse_telegram_url(&self.url)
                 .map(|target| target.url)
                 .unwrap_or_else(|_| self.url.clone());
         }
@@ -534,23 +600,48 @@ impl Inner {
         }
     }
 
+    fn checked_post_url(
+        &self,
+        kind: Kind,
+        now_ms: u128,
+    ) -> Result<String, String> {
+        match kind {
+            Kind::Ntfy => parse_ntfy_url(&self.url).map(|target| target.url),
+            Kind::Telegram => {
+                parse_telegram_url(&self.url).map(|target| target.url)
+            },
+            _ => Ok(self.post_url(kind, now_ms)),
+        }
+    }
+
     async fn post_once(
         &self,
         client: &reqwest::Client,
         kind: Kind,
         body: &str,
     ) -> Outcome {
-        let now_ms = std::time::SystemTime::now()
+        let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis();
+            .unwrap_or_default();
+        let now_ms = now.as_millis();
+        let url = match self.checked_post_url(kind, now_ms) {
+            Ok(url) => url,
+            Err(reason) => return Outcome::Refused(reason),
+        };
+        let payload = if kind == Kind::Feishu
+            && let Some(secret) = self.options.secret.as_deref()
+        {
+            apply_feishu_signature(body, now.as_secs(), secret)
+        } else {
+            body.to_string()
+        };
         let mut headers = HeaderMap::new();
         headers
             .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         if kind == Kind::Other
             && let Some(secret) = &self.options.secret
         {
-            let signature = hmac_sha256::HMAC::mac(body, secret)
+            let signature = hmac_sha256::HMAC::mac(&payload, secret)
                 .iter()
                 .map(|byte| format!("{byte:02x}"))
                 .collect::<String>();
@@ -566,9 +657,9 @@ impl Inner {
             headers.insert(name.clone(), value.clone());
         }
         let result = client
-            .post(self.post_url(kind, now_ms))
+            .post(url)
             .headers(headers)
-            .body(body.to_string())
+            .body(payload)
             .timeout(Duration::from_secs(30))
             .send()
             .await;
@@ -579,112 +670,14 @@ impl Inner {
             Err(e) => return Outcome::Failed(e.without_url().to_string()),
         };
         let status = response.status();
-        if status.as_u16() >= 400 {
-            let mut reason = format!("status {status}");
-            // ntfy says what it did not like: a topic that is reserved,
-            // a token that is not taken, too many messages.
-            if kind == Kind::Ntfy
-                && let Some(error) =
-                    ntfy_error(&response.text().await.unwrap_or_default())
-            {
-                reason = format!("{reason}: {error}");
-            }
-            if status.is_server_error() || status.as_u16() == 429 {
-                return Outcome::Failed(reason);
-            }
-            return Outcome::Refused(reason);
-        }
-        if kind == Kind::Other {
+        if status.as_u16() < 400
+            && matches!(kind, Kind::Other | Kind::Slack | Kind::Discord)
+        {
             return Outcome::Sent;
         }
         let answer = response.text().await.unwrap_or_default();
-        // ntfy answers with the message it has made of the post. Anything
-        // else below `400` is not ntfy: the page of another server at
-        // that address, or the page ntfy has there itself, which is what
-        // a post gets that was redirected - the redirect is followed
-        // with a GET, and the message is lost on the way.
-        if kind == Kind::Ntfy {
-            if is_ntfy_message(&answer) {
-                return Outcome::Sent;
-            }
-            return Outcome::Refused(format!(
-                "status {status}, and the answer is not the one of ntfy to a message: the url is redirected, or is not one of an ntfy server"
-            ));
-        }
-        // The two chats answer `200` whatever they made of the post, and
-        // say in the body whether they took it: a key that is wrong, a
-        // signature that does not match, too many messages a minute. Read
-        // as sent, a webhook that had never delivered anything looked
-        // fine in the log.
-        match chat_error(&answer) {
-            Some(reason) => Outcome::Refused(reason),
-            None => Outcome::Sent,
-        }
+        inspect_response(kind, status, &answer)
     }
-}
-
-/// What a chat robot answered a post with, where that is an error:
-/// `{"errcode":300001,"errmsg":"..."}`. An answer that is none of that
-/// shape counts as sent, as it did.
-fn chat_error(answer: &str) -> Option<String> {
-    let value: Value = serde_json::from_str(answer).ok()?;
-    let code = value.get("errcode")?.as_i64()?;
-    if code == 0 {
-        return None;
-    }
-    let message = value
-        .get("errmsg")
-        .and_then(|message| message.as_str())
-        .unwrap_or_default();
-    Some(format!("errcode {code}: {message}"))
-}
-
-/// What ntfy answered a post it did not take with:
-/// `{"code":40301,"http":403,"error":"forbidden",...}`.
-fn ntfy_error(answer: &str) -> Option<String> {
-    let value: Value = serde_json::from_str(answer).ok()?;
-    let error = value.get("error")?.as_str()?;
-    (!error.is_empty()).then(|| error.to_string())
-}
-
-/// Whether `answer` is what ntfy answers a message it has taken with:
-/// the message, `{"id":"...","event":"message",...}`.
-fn is_ntfy_message(answer: &str) -> bool {
-    serde_json::from_str::<Value>(answer)
-        .ok()
-        .and_then(|value| Some(!value.get("id")?.as_str()?.is_empty()))
-        .unwrap_or_default()
-}
-
-/// What a message for ntfy may be long, in bytes. ntfy takes 4096: a
-/// longer one is made an attachment where the server keeps those, and is
-/// refused where it does not, and the difference of a configuration
-/// that was reloaded is easily longer.
-const NTFY_MESSAGE_LIMIT: usize = 4000;
-
-/// What the body of a post to ntfy may be long. ntfy reads twice the
-/// length of a message and refuses what is longer (`413`); a text of
-/// quotes and line feeds is twice as long once it is JSON.
-const NTFY_BODY_LIMIT: usize = 8000;
-
-/// A title of ntfy may be 1024 bytes long.
-const NTFY_TITLE_LIMIT: usize = 250;
-
-/// What the tags of a message for ntfy may add up to. ntfy takes 512
-/// bytes of them and refuses the message that has more.
-const NTFY_TAGS_LIMIT: usize = 500;
-
-/// `text` cut to `limit` bytes at most, between two characters, with
-/// what says that there was more.
-fn shortened(text: &str, limit: usize) -> String {
-    if text.len() <= limit {
-        return text.to_string();
-    }
-    let mut end = limit;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}…", &text[..end])
 }
 
 /// How long to wait before a post is tried for the `tried`th time more:
@@ -700,40 +693,6 @@ fn retry_delay(tried: u32) -> Duration {
 
 fn retry_delay_secs(tried: u32) -> u64 {
     (1u64 << tried.saturating_sub(1).min(16)).min(300)
-}
-
-/// How a post ended.
-#[derive(Debug, PartialEq)]
-enum Outcome {
-    Sent,
-    /// Not delivered, and trying again may do it.
-    Failed(String),
-    /// Not taken by the receiver, for what the post is.
-    Refused(String),
-}
-
-/// Whose format a webhook posts in.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Kind {
-    WeCom,
-    DingTalk,
-    /// A topic of ntfy (<https://ntfy.sh>, or a server of one's own).
-    Ntfy,
-    /// A receiver of the user's own, which gets the fields as JSON.
-    Other,
-}
-
-impl Kind {
-    fn of(webhook_type: &str) -> Self {
-        if is_ntfy_notification(webhook_type) {
-            return Kind::Ntfy;
-        }
-        match webhook_type.trim().to_lowercase().as_str() {
-            "wecom" => Kind::WeCom,
-            "dingtalk" => Kind::DingTalk,
-            _ => Kind::Other,
-        }
-    }
 }
 
 /// What is posted, as the parts a template is made of.
@@ -820,6 +779,81 @@ impl Message {
         text
     }
 
+    fn display_title(&self) -> String {
+        let title = if self.title.is_empty() {
+            &self.category
+        } else {
+            &self.title
+        };
+        // Ahead of it, the deployment it is about, where that has a name
+        // of its own: the title is all a phone shows of a message.
+        if self.name == pingap_core::DEFAULT_IDENTITY_NAME {
+            title.clone()
+        } else {
+            format!("{}: {title}", self.name)
+        }
+    }
+
+    fn plain_text(&self, template: Option<&str>) -> String {
+        if let Some(template) = template {
+            return self.render(template, |text| text.to_string());
+        }
+        let heading = if self.title.is_empty() {
+            format!("[{}] {} ({})", self.level, self.name, self.category)
+        } else {
+            format!(
+                "[{}] {}: {} ({})",
+                self.level, self.name, self.title, self.category
+            )
+        };
+        let mut lines = vec![heading, format!("hostname: {}", self.hostname)];
+        if !self.ip.is_empty() {
+            lines.push(format!("ip: {}", self.ip));
+        }
+        let labels = self.labels_text();
+        if !labels.is_empty() {
+            lines.push(format!("labels: {labels}"));
+        }
+        lines.push(format!("version: {}", self.version));
+        if !self.message.is_empty() {
+            lines.push(String::new());
+            lines.push(self.message.clone());
+        }
+        lines.join("\n")
+    }
+
+    fn push_body(&self, template: Option<&str>, markdown: bool) -> String {
+        if let Some(template) = template {
+            return self.render(template, |text| text.to_string());
+        }
+        let mut meta = vec![
+            format!("level: {}", self.level),
+            format!("category: {}", self.category),
+            format!("hostname: {}", self.hostname),
+        ];
+        if !self.ip.is_empty() {
+            meta.push(format!("ip: {}", self.ip));
+        }
+        let labels = self.labels_text();
+        if !labels.is_empty() {
+            meta.push(format!("labels: {labels}"));
+        }
+        meta.push(format!("version: {}", self.version));
+        let meta_text = if markdown {
+            meta.into_iter()
+                .map(|line| format!("- {line}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            meta.join("\n")
+        };
+        if self.message.is_empty() {
+            meta_text
+        } else {
+            format!("{}\n\n{meta_text}", self.message)
+        }
+    }
+
     /// The message as ntfy is given it, for `topic`.
     ///
     /// The level is the priority (default, high, the highest) and the
@@ -872,18 +906,7 @@ impl Message {
                 format!("{}\n\n{from}", shortened(&self.message, room))
             },
         };
-        let title = if self.title.is_empty() {
-            &self.category
-        } else {
-            &self.title
-        };
-        // Ahead of it, the deployment it is about, where that has a name
-        // of its own: the title is all a phone shows of a message.
-        let title = if self.name == pingap_core::DEFAULT_IDENTITY_NAME {
-            title.clone()
-        } else {
-            format!("{}: {title}", self.name)
-        };
+        let title = self.display_title();
         let tags = tags.into_iter().map(Value::String).collect();
         let mut data = Map::new();
         data.insert("topic".to_string(), Value::String(topic.to_string()));
@@ -912,7 +935,24 @@ impl Message {
 
     /// The body of the post for a webhook of `kind`. `topic` is the one
     /// of ntfy, and nothing to the others.
+    #[cfg(test)]
     fn body(&self, kind: Kind, template: Option<&str>, topic: &str) -> String {
+        self.body_with_target(
+            kind,
+            template,
+            &ChannelTarget {
+                topic,
+                telegram: None,
+            },
+        )
+    }
+
+    fn body_with_target(
+        &self,
+        kind: Kind,
+        template: Option<&str>,
+        target: &ChannelTarget<'_>,
+    ) -> String {
         // The markdown of a chat message: the template as it is filled
         // in, or the one that is built in.
         let markdown = || match template {
@@ -979,7 +1019,31 @@ impl Message {
                     Value::Object(markdown_data),
                 );
             },
-            Kind::Ntfy => data = self.ntfy(template, topic),
+            Kind::Feishu => data = feishu_payload(self.plain_text(template)),
+            Kind::Telegram => {
+                data = telegram_payload(
+                    target.telegram,
+                    self.plain_text(template),
+                );
+            },
+            Kind::Bark => {
+                data = bark_payload(
+                    self.display_title(),
+                    self.push_body(template, false),
+                    self.level,
+                );
+            },
+            Kind::Slack => data = slack_payload(self.plain_text(template)),
+            Kind::Discord => {
+                data = discord_payload(&self.plain_text(template));
+            },
+            Kind::ServerChan => {
+                data = serverchan_payload(
+                    self.display_title(),
+                    self.push_body(template, true),
+                );
+            },
+            Kind::Ntfy => data = self.ntfy(template, target.topic),
             Kind::Other => {
                 // The body is the template's to say, whole: what goes
                 // into it is escaped for the JSON string it stands in.
@@ -1760,7 +1824,8 @@ mod tests {
         assert_eq!(Kind::Ntfy, Kind::of("Ntfy"));
         assert_eq!(Kind::WeCom, Kind::of(" WeCom "));
         assert_eq!(Kind::DingTalk, Kind::of("DingTalk"));
-        assert_eq!(Kind::Other, Kind::of("slack"));
+        assert_eq!(Kind::Slack, Kind::of("slack"));
+        assert_eq!(Kind::Other, Kind::of("custom"));
 
         // The url of the endpoint is the one of a topic `hook`.
         let (url, mut posts) = spawn_scripted(vec![
@@ -2180,5 +2245,477 @@ mod tests {
         let body = next_body(&mut rx).await;
         assert_eq!("TraitDispatch", field(&body, "title"));
         assert_eq!("via Notification::notify", field(&body, "message"));
+    }
+
+    #[test]
+    fn test_supported_types_and_known_categories() {
+        assert_eq!(
+            &[
+                "normal",
+                "wecom",
+                "dingtalk",
+                "feishu",
+                "lark",
+                "telegram",
+                "bark",
+                "slack",
+                "discord",
+                "serverchan",
+                "ntfy",
+            ],
+            SUPPORTED_WEBHOOK_TYPES
+        );
+        for expected in [
+            "abnormal_exit",
+            "auto_ban",
+            "backend_status",
+            "diff_config",
+            "lets_encrypt",
+            "parse_certificate_fail",
+            "reload_config",
+            "reload_config_fail",
+            "restart",
+            "restart_fail",
+            "service_discover_fail",
+            "tls_validity",
+            "upstream_status",
+        ] {
+            assert_eq!(
+                true,
+                KNOWN_NOTIFICATION_CATEGORIES.contains(&expected),
+                "missing category: {expected}"
+            );
+        }
+
+        assert_eq!(Kind::Feishu, Kind::of("feishu"));
+        assert_eq!(Kind::Feishu, Kind::of(" Lark "));
+        assert_eq!(Kind::Telegram, Kind::of("Telegram"));
+        assert_eq!(Kind::Bark, Kind::of("bark"));
+        assert_eq!(Kind::Slack, Kind::of("SLACK"));
+        assert_eq!(Kind::Discord, Kind::of("discord"));
+        assert_eq!(Kind::ServerChan, Kind::of("ServerChan"));
+        assert_eq!(Kind::Other, Kind::of("normal"));
+        assert_eq!(Kind::Other, Kind::of(""));
+    }
+
+    #[tokio::test]
+    async fn test_feishu_and_lark_webhook() {
+        // spellchecker:off
+        assert_eq!(
+            "l1N0gAcBjdwBvGm1xMjOF0XSyaLRpR7tuO5dHfhAYc8=",
+            feishu_sign(1_599_360_473, "demo")
+        );
+        // spellchecker:on
+
+        let signed = apply_feishu_signature(
+            r#"{"msg_type":"text","content":{"text":"hello"}}"#,
+            1_599_360_473,
+            "demo",
+        );
+        let signed_val: Value = serde_json::from_str(&signed).expect("json");
+        assert_eq!("text", field(&signed_val, "msg_type"));
+        assert_eq!(
+            "hello",
+            signed_val["content"]["text"].as_str().unwrap_or_default()
+        );
+        assert_eq!("1599360473", field(&signed_val, "timestamp"));
+        // spellchecker:off
+        assert_eq!(
+            "l1N0gAcBjdwBvGm1xMjOF0XSyaLRpR7tuO5dHfhAYc8=",
+            field(&signed_val, "sign")
+        );
+        // spellchecker:on
+
+        let (url, mut posts) = spawn_scripted(vec![
+            (200, r#"{"code":0,"msg":"success"}"#),
+            (200, r#"{"code":19021,"msg":"sign match fail"}"#),
+        ])
+        .await;
+        let sender = WebhookNotificationSender::new(
+            url,
+            "lark".to_string(),
+            vec!["backend_status".to_string()],
+        )
+        .with_options(
+            options(None, &[], Some("feishu_secret"), None, None)
+                .expect("valid"),
+        )
+        .with_batch(Duration::ZERO, 1);
+
+        sender
+            .send_test_notification(event(
+                "backend_status",
+                NotificationLevel::Error,
+                "Upstream down",
+                "api-1 failed",
+            ))
+            .await
+            .expect("code 0 succeeds");
+
+        let (head, body) = posts.try_recv().expect("posted");
+        assert_eq!(false, head.to_lowercase().contains("x-pingap-signature"));
+        let val: Value = serde_json::from_str(&body).expect("json");
+        assert_eq!("text", field(&val, "msg_type"));
+        let text = val["content"]["text"].as_str().unwrap_or_default();
+        assert_eq!(true, text.contains("Upstream down"), "{text}");
+        assert_eq!(true, text.contains("api-1 failed"), "{text}");
+        let ts_str = field(&val, "timestamp");
+        let ts: u64 = ts_str.parse().expect("unix seconds");
+        assert_eq!(feishu_sign(ts, "feishu_secret"), field(&val, "sign"));
+
+        let err = sender
+            .send_test_notification(event(
+                "backend_status",
+                NotificationLevel::Info,
+                "T",
+                "m",
+            ))
+            .await
+            .expect_err("code != 0 refused");
+        assert_eq!("code 19021: sign match fail", err);
+    }
+
+    #[tokio::test]
+    async fn test_telegram_webhook() {
+        // spellchecker:off
+        let target = parse_telegram_url(
+            "https://api.telegram.org/bot123456:ABC-DEF/sendMessage?chat_id=-1001234567890&message_thread_id=42",
+        )
+        .expect("valid telegram url");
+        assert_eq!(
+            "https://api.telegram.org/bot123456:ABC-DEF/sendMessage",
+            target.url
+        );
+        // spellchecker:on
+        assert_eq!("-1001234567890", target.chat_id);
+        assert_eq!(Some(42), target.message_thread_id);
+
+        // Without message_thread_id
+        // spellchecker:off
+        let target_no_thread = parse_telegram_url(
+            "https://api.telegram.org/botTOKEN/sendMessage?chat_id=@ops_alerts",
+        )
+        .expect("valid");
+        assert_eq!(
+            "https://api.telegram.org/botTOKEN/sendMessage",
+            target_no_thread.url
+        );
+        // spellchecker:on
+        assert_eq!("@ops_alerts", target_no_thread.chat_id);
+        assert_eq!(None, target_no_thread.message_thread_id);
+
+        // Missing or empty chat_id returns clear error
+        // spellchecker:off
+        let missing = parse_telegram_url(
+            "https://api.telegram.org/botTOKEN/sendMessage?message_thread_id=1",
+        )
+        .expect_err("missing chat_id");
+        assert_eq!(true, missing.contains("chat_id"), "{missing}");
+        let empty = parse_telegram_url(
+            "https://api.telegram.org/botTOKEN/sendMessage?chat_id=  ",
+        )
+        .expect_err("empty chat_id");
+        assert_eq!(true, empty.contains("chat_id"), "{empty}");
+
+        let (base_url, mut posts) = spawn_scripted(vec![
+            (200, r#"{"ok":true,"result":{"message_id":10}}"#),
+            (
+                400,
+                r#"{"ok":false,"error_code":400,"description":"Bad Request: chat not found"}"#,
+            ),
+            (200, r#"{"ok":false,"description":"Forbidden: bot was blocked"}"#),
+        ])
+        .await;
+        let tg_url = base_url.replace(
+            "/hook?key=k1",
+            "/botTOKEN/sendMessage?chat_id=-10099&message_thread_id=7",
+        );
+        // spellchecker:on
+
+        let sender = WebhookNotificationSender::new(
+            tg_url,
+            "telegram".to_string(),
+            vec!["*".to_string()],
+        )
+        .with_batch(Duration::ZERO, 1);
+
+        sender
+            .send_test_notification(event(
+                "auto_ban",
+                NotificationLevel::Warn,
+                "Auto-ban triggered",
+                "banned 192.0.2.1",
+            ))
+            .await
+            .expect("ok: true succeeds");
+
+        let (head, body) = posts.try_recv().expect("posted");
+        let request_line = head.lines().next().unwrap_or_default();
+        // spellchecker:off
+        assert_eq!("POST /botTOKEN/sendMessage HTTP/1.1", request_line);
+        // spellchecker:on
+        assert_eq!(false, head.contains("chat_id="), "{head}");
+        assert_eq!(false, head.contains("message_thread_id="), "{head}");
+        let val: Value = serde_json::from_str(&body).expect("json");
+        assert_eq!("-10099", field(&val, "chat_id"));
+        assert_eq!(Some(7), val["message_thread_id"].as_i64());
+        let text = field(&val, "text");
+        assert_eq!(true, text.contains("Auto-ban triggered"), "{text}");
+        assert_eq!(true, text.contains("banned 192.0.2.1"), "{text}");
+
+        // HTTP 400 with ok=false -> Refused(description)
+        let err = sender
+            .send_test_notification(event(
+                "auto_ban",
+                NotificationLevel::Info,
+                "T",
+                "m",
+            ))
+            .await
+            .expect_err("ok=false refused");
+        assert_eq!("Bad Request: chat not found", err);
+        let _ = posts.try_recv().expect("second request received");
+
+        // HTTP 200 with ok=false -> Refused(description)
+        let err = sender
+            .send_test_notification(event(
+                "auto_ban",
+                NotificationLevel::Info,
+                "T",
+                "m",
+            ))
+            .await
+            .expect_err("ok=false refused");
+        assert_eq!("Forbidden: bot was blocked", err);
+        let _ = posts.try_recv().expect("third request received");
+
+        // Missing chat_id fails before posting anything
+        // spellchecker:off
+        let bad_url = base_url.replace("/hook?key=k1", "/botTOKEN/sendMessage");
+        // spellchecker:on
+        let bad_sender = WebhookNotificationSender::new(
+            bad_url,
+            "telegram".to_string(),
+            vec!["*".to_string()],
+        );
+        let err = bad_sender
+            .send_test_notification(event(
+                "auto_ban",
+                NotificationLevel::Info,
+                "T",
+                "m",
+            ))
+            .await
+            .expect_err("missing chat_id");
+        assert_eq!(true, err.contains("chat_id"), "{err}");
+        assert_eq!(true, posts.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn test_bark_slack_discord_and_serverchan() {
+        // Bark
+        let (url, mut posts) = spawn_scripted(vec![
+            (200, r#"{"code":200,"message":"success"}"#),
+            (
+                200,
+                r#"{"code":400,"message":"failed to get device token"}"#,
+            ),
+        ])
+        .await;
+        let bark = WebhookNotificationSender::new(
+            url,
+            "bark".to_string(),
+            vec!["*".to_string()],
+        );
+        bark.send_test_notification(event(
+            "tls_validity",
+            NotificationLevel::Error,
+            "Cert expiring",
+            "example.com expires in 2d",
+        ))
+        .await
+        .expect("bark 200 ok");
+        let (_, body) = posts.try_recv().expect("posted");
+        let val: Value = serde_json::from_str(&body).expect("json");
+        assert_eq!("Cert expiring", field(&val, "title"));
+        assert_eq!("pingap", field(&val, "group"));
+        assert_eq!("timeSensitive", field(&val, "level"));
+        assert_eq!(
+            true,
+            field(&val, "body").starts_with("example.com expires in 2d")
+        );
+
+        // Non-Error uses "active" level; code != 200 is refused
+        let err = bark
+            .send_test_notification(event(
+                "tls_validity",
+                NotificationLevel::Warn,
+                "Cert notice",
+                "m",
+            ))
+            .await
+            .expect_err("code != 200 refused");
+        assert_eq!("code 400: failed to get device token", err);
+        let (_, body) = posts.try_recv().expect("posted");
+        let val: Value = serde_json::from_str(&body).expect("json");
+        assert_eq!("active", field(&val, "level"));
+
+        // Slack
+        let (url, mut posts) = spawn_scripted(vec![(200, "ok")]).await;
+        let slack = WebhookNotificationSender::new(
+            url,
+            "slack".to_string(),
+            vec!["*".to_string()],
+        );
+        slack
+            .send_test_notification(event(
+                "restart",
+                NotificationLevel::Info,
+                "Restart",
+                "Restart now",
+            ))
+            .await
+            .expect("slack ok");
+        let (_, body) = posts.try_recv().expect("posted");
+        let val: Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(true, field(&val, "text").contains("Restart now"), "{body}");
+
+        // Discord: 2000-char UTF-8 safe truncation
+        assert_eq!("abc", truncate_chars("abc", 3));
+        assert_eq!("ab…", truncate_chars("abcd", 3));
+        assert_eq!("🎉🎉🎉", truncate_chars("🎉🎉🎉", 3));
+        assert_eq!("🎉🎉…", truncate_chars("🎉🎉🎉🎉", 3));
+        let exact_2000 = "中".repeat(2000);
+        assert_eq!(exact_2000, truncate_chars(&exact_2000, 2000));
+        let over_2000 = "🚀".repeat(2005);
+        let truncated = truncate_chars(&over_2000, 2000);
+        assert_eq!(2000, truncated.chars().count());
+        assert_eq!(true, truncated.ends_with('…'));
+
+        let (url, mut posts) = spawn_scripted(vec![(204, "")]).await;
+        let discord = WebhookNotificationSender::new(
+            url,
+            "discord".to_string(),
+            vec!["*".to_string()],
+        );
+        discord
+            .send_test_notification(event(
+                "diff_config",
+                NotificationLevel::Info,
+                "Config diff",
+                &"中".repeat(2500),
+            ))
+            .await
+            .expect("discord 204 ok");
+        let (_, body) = posts.try_recv().expect("posted");
+        let val: Value = serde_json::from_str(&body).expect("json");
+        let content = field(&val, "content");
+        assert_eq!(2000, content.chars().count());
+        assert_eq!(true, content.ends_with('…'));
+
+        // ServerChan
+        let (url, mut posts) = spawn_scripted(vec![
+            (200, r#"{"code":0,"message":""}"#),
+            (200, r#"{"code":40001,"message":"invalid sendkey"}"#),
+        ])
+        .await;
+        let sc = WebhookNotificationSender::new(
+            url,
+            "serverchan".to_string(),
+            vec!["*".to_string()],
+        );
+        sc.send_test_notification(event(
+            "upstream_status",
+            NotificationLevel::Error,
+            "Upstream unhealthy",
+            "api is down",
+        ))
+        .await
+        .expect("serverchan code 0 ok");
+        let (_, body) = posts.try_recv().expect("posted");
+        let val: Value = serde_json::from_str(&body).expect("json");
+        assert_eq!("Upstream unhealthy", field(&val, "title"));
+        assert_eq!(true, field(&val, "desp").contains("api is down"), "{body}");
+
+        let err = sc
+            .send_test_notification(event(
+                "upstream_status",
+                NotificationLevel::Info,
+                "T",
+                "m",
+            ))
+            .await
+            .expect_err("code != 0 refused");
+        // spellchecker:off
+        assert_eq!("code 40001: invalid sendkey", err);
+        // spellchecker:on
+    }
+
+    #[tokio::test]
+    async fn test_send_test_notification_filters_batching_and_errors() {
+        // Empty or whitespace URL returns exact error
+        let empty = WebhookNotificationSender::new(
+            "   ".to_string(),
+            "normal".to_string(),
+            vec!["*".to_string()],
+        );
+        let err = empty
+            .send_test_notification(event(
+                "backend_status",
+                NotificationLevel::Info,
+                "Test",
+                "msg",
+            ))
+            .await
+            .expect_err("empty url");
+        assert_eq!("webhook url is empty", err);
+
+        // Bypasses window batching, allow-list, and min_level; posts once
+        // without retries even on 500.
+        let (url, mut posts) =
+            spawn_scripted(vec![(200, ""), (500, "internal error")]).await;
+        let sender = WebhookNotificationSender::new(
+            url,
+            "normal".to_string(),
+            vec!["only_this_category".to_string()],
+        )
+        .with_options(
+            options(Some("error"), &[], None, None, Some(3)).expect("valid"),
+        )
+        .with_batch(Duration::from_secs(60), 10);
+
+        sender
+            .send_test_notification(event(
+                "unlisted_category",
+                NotificationLevel::Info,
+                "Test alert",
+                "hello from test",
+            ))
+            .await
+            .expect("bypasses filters and succeeds immediately");
+        let (_, body) = posts.try_recv().expect("posted immediately");
+        let val: Value = serde_json::from_str(&body).expect("json");
+        assert_eq!("unlisted_category", field(&val, "category"));
+        assert_eq!("Test alert", field(&val, "title"));
+        assert_eq!("hello from test", field(&val, "message"));
+
+        // Failure (500) returns Err immediately and does not retry
+        let err = sender
+            .send_test_notification(event(
+                "unlisted_category",
+                NotificationLevel::Info,
+                "Test alert",
+                "second",
+            ))
+            .await
+            .expect_err("500 maps to Err");
+        assert_eq!(true, err.contains("500"), "{err}");
+        assert_eq!(true, posts.try_recv().is_ok());
+        assert_eq!(
+            true,
+            tokio::time::timeout(Duration::from_millis(100), posts.recv())
+                .await
+                .is_err()
+        );
     }
 }

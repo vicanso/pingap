@@ -42,6 +42,7 @@ function pluginSidebar(prefix: string, labels: {
         { text: "ja4_restriction", link: `${prefix}/plugins/ja4_restriction` },
         { text: "geo_restriction", link: `${prefix}/plugins/geo_restriction` },
         { text: "uri_block", link: `${prefix}/plugins/uri_block` },
+        { text: "auto_ban", link: `${prefix}/plugins/auto_ban` },
       ],
     },
     {
@@ -83,6 +84,7 @@ function pluginSidebar(prefix: string, labels: {
         { text: "mock", link: `${prefix}/plugins/mock` },
         { text: "request_id", link: `${prefix}/plugins/request_id` },
         { text: "stats", link: `${prefix}/plugins/stats` },
+        { text: "status_page", link: `${prefix}/plugins/status_page` },
         { text: "admin", link: `${prefix}/plugins/admin` },
       ],
     },
@@ -120,12 +122,14 @@ function crateSidebar(prefix: string, indexLabel: string) {
 function guideSidebar(prefix: string, labels: {
   modules: string;
   acme: string;
+  tunneling: string;
   examples: string;
   upgrading: string;
 }) {
   return [
     { text: labels.modules, link: `${prefix}/guide/modules` },
     { text: labels.acme, link: `${prefix}/guide/acme-flow` },
+    { text: labels.tunneling, link: `${prefix}/guide/tunneling` },
     { text: labels.examples, link: `${prefix}/guide/examples` },
     { text: labels.upgrading, link: `${prefix}/guide/upgrading` },
   ];
@@ -204,6 +208,7 @@ export default withMermaid(
             "/guide/": guideSidebar("", {
               modules: "Architecture",
               acme: "ACME flow",
+              tunneling: "Homelab Tunneling",
               examples: "Examples",
               upgrading: "Upgrading",
             }),
@@ -256,6 +261,7 @@ export default withMermaid(
             "/zh/guide/": guideSidebar("/zh", {
               modules: "架构",
               acme: "ACME 流程",
+              tunneling: "内网穿透指南",
               examples: "示例",
               upgrading: "升级说明",
             }),

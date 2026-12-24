@@ -38,12 +38,14 @@ use std::collections::BTreeMap;
 const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 const SCHEMA_URI_PREFIX: &str = "pingap://schema/";
 
-const READ_TOOLS: [&str; 12] = [
+const READ_TOOLS: [&str; 14] = [
     "get_basic",
     "get_config",
     "get_traffic",
     "list_certificates",
     "get_recent_events",
+    "get_recent_requests",
+    "list_banned_ips",
     "simulate_route_match",
     "convert_config",
     "list_snapshots",
@@ -424,6 +426,33 @@ fn read_only_tool_definitions() -> Vec<Value> {
                 },
                 "additionalProperties": false
             }),
+            ro_idem.clone(),
+        ),
+        tool_def(
+            "get_recent_requests",
+            "Query recent sampled live requests from the in-memory live tail ring buffer.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "host": { "type": "string" },
+                    "status": { "type": "string" },
+                    "path_prefix": { "type": "string" },
+                    "location": { "type": "string" },
+                    "method": { "type": "string" },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": pingap_core::MAX_LIVE_REQUESTS
+                    }
+                },
+                "additionalProperties": false
+            }),
+            ro_idem.clone(),
+        ),
+        tool_def(
+            "list_banned_ips",
+            "List currently active automatic and manual IP bans in the in-memory auto-ban store.",
+            empty_object_schema(),
             ro_idem.clone(),
         ),
         tool_def(
@@ -936,6 +965,10 @@ async fn call_read_tool(
         },
         "list_certificates" => Ok(tool_ok_json(&certificates_json())),
         "get_recent_events" => tool_get_recent_events(&args, id),
+        "get_recent_requests" => tool_get_recent_requests(&args, id),
+        "list_banned_ips" => Ok(tool_ok_json(&json!({
+            "bans": pingap_core::list_active_bans()
+        }))),
         "simulate_route_match" => {
             tool_simulate_route_match(plugin, &args, id).await
         },
@@ -1112,6 +1145,60 @@ fn tool_get_recent_events(
             Ok(tool_error_text(response_error_message(&err_resp)))
         },
     }
+}
+
+fn parse_live_requests_limit(
+    args: &Map<String, Value>,
+    id: &Value,
+) -> std::result::Result<usize, JsonRpcFailure> {
+    match args.get("limit") {
+        None | Some(Value::Null) => Ok(100),
+        Some(Value::Number(num)) => {
+            let Some(val) = num.as_u64() else {
+                return Err(JsonRpcFailure::ok(
+                    id.clone(),
+                    -32602,
+                    "Invalid params: 'limit' must be a positive integer",
+                ));
+            };
+            Ok((val as usize).clamp(1, pingap_core::MAX_LIVE_REQUESTS))
+        },
+        Some(_) => Err(JsonRpcFailure::ok(
+            id.clone(),
+            -32602,
+            "Invalid params: 'limit' must be an integer",
+        )),
+    }
+}
+
+fn opt_trimmed_str(
+    args: &Map<String, Value>,
+    key: &str,
+    id: &Value,
+) -> std::result::Result<Option<String>, JsonRpcFailure> {
+    Ok(opt_str(args, key, id)?
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty()))
+}
+
+fn tool_get_recent_requests(
+    args: &Map<String, Value>,
+    id: &Value,
+) -> std::result::Result<Value, JsonRpcFailure> {
+    let filter = pingap_core::LiveRequestFilter {
+        host: opt_trimmed_str(args, "host", id)?,
+        status: opt_trimmed_str(args, "status", id)?,
+        path_prefix: opt_trimmed_str(args, "path_prefix", id)?,
+        location: opt_trimmed_str(args, "location", id)?,
+        method: opt_trimmed_str(args, "method", id)?,
+        limit: parse_live_requests_limit(args, id)?,
+    };
+    let requests = pingap_core::query_live_requests(&filter);
+    Ok(tool_ok_json(&json!({
+        "active": pingap_core::is_live_tail_active(),
+        "sample_rate": pingap_core::live_tail_sample_rate(),
+        "requests": requests,
+    })))
 }
 
 async fn tool_simulate_route_match(
@@ -3490,7 +3577,7 @@ ignore_query = ["fbclid"]
             .unwrap();
         mgr.set_current_config(cfg);
 
-        // Verify exact RO=12 and RW=20 tool counts and cache tool visibility.
+        // Verify RO and RW tool counts and cache tool visibility.
         let (ro_list_code, ro_list) = mcp_call(
             &admin,
             Some(ro),
@@ -3504,7 +3591,7 @@ ignore_query = ["fbclid"]
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(12, ro_names.len(), "{ro_names:?}");
+        assert_eq!(READ_TOOLS.len(), ro_names.len(), "{ro_names:?}");
         assert_eq!(true, ro_names.contains(&"get_cache_status"));
         assert_eq!(true, ro_names.contains(&"lookup_cache"));
         assert_eq!(false, ro_names.contains(&"purge_cache"));
@@ -3671,5 +3758,65 @@ ignore_query = ["fbclid"]
             &tool_call(&admin, rw, "clear_traffic", json!({})).await,
         );
         assert_eq!(true, rw_clear_traffic["cleared"]);
+    }
+
+    #[tokio::test]
+    async fn test_mcp_live_requests_and_bans_read_tools() {
+        let (_dir, _file, admin, _manager) = setup_admin(
+            SAMPLE_TOML,
+            &format!(
+                "enable_mcp = true\ntokens = [\"{}\"]\nreadonly_tokens = [\"{}\"]",
+                token_entry("rw", "tok-rw"),
+                token_entry("ro", "tok-ro"),
+            ),
+        );
+        let ro = "Bearer tok-ro";
+
+        pingap_core::touch_live_tail_lease(10);
+        pingap_core::record_live_request(pingap_core::LiveRequestEntry {
+            id: 0,
+            timestamp: 1_700_000_000_000,
+            server: "web".to_string(),
+            scheme: "https".to_string(),
+            host: "mcp-live.example".to_string(),
+            method: "GET".to_string(),
+            uri: "/v1/health?ok=1".to_string(),
+            path: "/v1/health".to_string(),
+            location: "l1".to_string(),
+            upstream: "u1".to_string(),
+            upstream_addr: "127.0.0.1:4000".to_string(),
+            client_ip: "198.51.100.10".to_string(),
+            status: 200,
+            latency_ms: 4,
+            upstream_latency_ms: Some(3),
+            req_bytes: 0,
+            resp_bytes: 128,
+            request_id: None,
+            proto: "HTTP/1.1".to_string(),
+            tls_version: None,
+        });
+
+        let live = parse_tool_json(
+            &tool_call(
+                &admin,
+                ro,
+                "get_recent_requests",
+                json!({ "host": "mcp-live.example", "limit": 5 }),
+            )
+            .await,
+        );
+        assert_eq!(true, live["active"]);
+        let reqs = live["requests"].as_array().unwrap();
+        assert_eq!(1, reqs.len());
+        assert_eq!("/v1/health", reqs[0]["path"]);
+
+        let ban_ip = "203.0.113.77";
+        pingap_core::ban_ip_manual(ban_ip, 60, "mcp ro check").unwrap();
+        let bans_json = parse_tool_json(
+            &tool_call(&admin, ro, "list_banned_ips", json!({})).await,
+        );
+        let bans = bans_json["bans"].as_array().unwrap();
+        assert_eq!(true, bans.iter().any(|b| b["ip"].as_str() == Some(ban_ip)));
+        assert_eq!(true, pingap_core::unban_ip(ban_ip));
     }
 }

@@ -162,6 +162,11 @@ export interface Location {
   match_headers?: string[];
   match_query?: string[];
   match_cookies?: string[];
+  portal_show?: boolean;
+  portal_name?: string;
+  portal_description?: string;
+  portal_icon?: string;
+  portal_url?: string;
 }
 
 export function getLocationWeight(location: Location) {
@@ -281,6 +286,7 @@ export interface Certificate {
   dns_provider?: string;
   dns_service_url?: string;
   is_ca?: boolean;
+  local_ca?: boolean;
   buffer_days?: number;
   acme_directory?: string;
   acme_ca?: string;

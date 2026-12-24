@@ -15,6 +15,10 @@
 use super::LoadedCertificate;
 use super::chain::get_lets_encrypt_chain_certificate;
 use super::client_auth::ClientAuthPolicy;
+use super::local_ca::{
+    default_local_ca_dir, ensure_local_ca, is_local_dev_host, parse_ip_literal,
+    validate_local_dev_domains,
+};
 use super::ocsp::Stapling;
 use super::self_signed::{
     SelfSignedCertificate, add_self_signed_certificate,
@@ -25,6 +29,7 @@ use super::{
 };
 use pingap_config::CertificateConf;
 use pingap_config::Hashable;
+use std::path::Path;
 use std::sync::Arc;
 use tracing::{info, warn};
 
@@ -51,6 +56,9 @@ pub struct TlsCertificate {
     pub hash_key: String,
     // Indicates if this certificate is a Certificate Authority
     pub is_ca: bool,
+    /// Restricts on-the-fly CA issuance to local development hosts and
+    /// private/loopback IPs (`is_local_dev_host`).
+    pub local_only: bool,
     // Buffer days for certificate renewal
     pub buffer_days: u16,
     // What to ask the OCSP responder of the certificate, where its
@@ -211,13 +219,33 @@ fn new_certificate_with_ca(
             }
         })?;
 
-    let mut params = rcgen::CertificateParams::new(vec![cn.to_string()])
-        .map_err(|e| Error::Invalid {
-            message: e.to_string(),
-            category: ERROR_CA.to_string(),
-        })?;
+    let mut params = rcgen::CertificateParams::default();
+    let (common_name, san) =
+        if let Some(ip) = parse_ip_literal(cn) {
+            (ip.to_string(), rcgen::SanType::IpAddress(ip))
+        } else {
+            let trimmed = cn.trim();
+            let stripped = trimmed
+                .strip_suffix('.')
+                .filter(|s| !s.is_empty())
+                .unwrap_or(trimmed);
+            if stripped.is_empty() {
+                return Err(Error::Invalid {
+                    message: "server name cannot be empty".to_string(),
+                    category: ERROR_CA.to_string(),
+                });
+            }
+            let dns = stripped.to_string().try_into().map_err(|e| {
+                Error::Invalid {
+                    message: format!("{e}"),
+                    category: ERROR_CA.to_string(),
+                }
+            })?;
+            (stripped.to_string(), rcgen::SanType::DnsName(dns))
+        };
+    params.subject_alt_names = vec![san];
     let mut dn = rcgen::DistinguishedName::new();
-    dn.push(rcgen::DnType::CommonName, cn.to_string());
+    dn.push(rcgen::DnType::CommonName, common_name);
     if let Some(organ) = ca_organization {
         dn.push(rcgen::DnType::OrganizationName, organ);
     }
@@ -228,6 +256,10 @@ fn new_certificate_with_ca(
     params.distinguished_name = dn;
     params.not_before = not_before;
     params.not_after = not_after;
+    params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+    params.extended_key_usages =
+        vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+    params.use_authority_key_identifier_extension = true;
 
     let cert_key = rcgen::KeyPair::generate().map_err(|e| Error::Invalid {
         message: e.to_string(),
@@ -242,9 +274,18 @@ fn new_certificate_with_ca(
                 category: ERROR_CA.to_string(),
             })?;
 
-    // The issued leaf travels with the CA's own chain.
-    let mut pems = Vec::with_capacity(1 + root_ca.chain_certificates.len());
+    // Include [leaf_pem, ca_pem] plus any upstream chain certificates on the
+    // CA entry so clients trusting the root CA receive the complete chain.
+    let mut pems = Vec::with_capacity(2 + root_ca.chain_certificates.len());
     pems.push(cert.pem().into_bytes());
+    if !info.pem.is_empty()
+        && !root_ca
+            .chain_certificates
+            .iter()
+            .any(|item| item == &info.pem)
+    {
+        pems.push(info.pem.clone());
+    }
     pems.extend(root_ca.chain_certificates.iter().cloned());
     let certificate = LoadedCertificate::from_pem(
         &pems,
@@ -255,6 +296,81 @@ fn new_certificate_with_ca(
 }
 
 impl TlsCertificate {
+    /// Constructs a local-development CA [`TlsCertificate`] backed by an
+    /// auto-generated ECDSA P-256 Root CA in `dir` (or [`default_local_ca_dir`]
+    /// when `dir` is `None`).
+    ///
+    /// Rejects non-local domains and public IPs via
+    /// [`validate_local_dev_domains`], and sets `is_ca = true` and
+    /// `local_only = true`.
+    pub fn new_local_ca(domains: &str, dir: Option<&Path>) -> Result<Self> {
+        validate_local_dev_domains(domains).map_err(|message| {
+            Error::Invalid {
+                category: ERROR_CA.to_string(),
+                message,
+            }
+        })?;
+        let ca_dir = match dir {
+            Some(path) => path.to_path_buf(),
+            None => default_local_ca_dir(),
+        };
+        let (cert_pem, key_pem) = ensure_local_ca(&ca_dir)?;
+        let (mut info, x509_certificates) = parse_leaf_chain_certificates(
+            &cert_pem, &key_pem,
+        )
+        .map_err(|e| Error::Invalid {
+            message: e.to_string(),
+            category: ERROR_CA.to_string(),
+        })?;
+        if x509_certificates.is_empty() {
+            return Err(Error::Invalid {
+                message: "local CA certificate is empty".to_string(),
+                category: ERROR_CA.to_string(),
+            });
+        }
+        let certificate =
+            LoadedCertificate::from_pem(&x509_certificates, &info.key)?;
+        let parsed_domains: Vec<String> = domains
+            .split(',')
+            .map(|entry| {
+                let trimmed = entry.trim();
+                let stripped = trimmed
+                    .strip_suffix('.')
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(trimmed);
+                stripped.to_ascii_lowercase()
+            })
+            .collect();
+        info.domains = parsed_domains.clone();
+
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(b"local-ca\0");
+        hasher.update(cert_pem.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(key_pem.as_bytes());
+        hasher.update(b"\0");
+        for domain in &parsed_domains {
+            hasher.update(domain.as_bytes());
+            hasher.update(b",");
+        }
+        let digest = hasher.finalize();
+        let mut hash_key = String::with_capacity(digest.len() * 2);
+        for byte in digest {
+            use std::fmt::Write;
+            let _ = write!(hash_key, "{byte:02x}");
+        }
+
+        Ok(TlsCertificate {
+            domains: parsed_domains,
+            certificate: Some(Arc::new(certificate)),
+            info: Some(info),
+            hash_key,
+            is_ca: true,
+            local_only: true,
+            ..Default::default()
+        })
+    }
     /// Returns the per-certificate client authentication override ID (`None` if
     /// unset/inheriting listener, `Some(0)` for `"none"`, or `Some(id)`).
     pub fn client_auth_override_id(&self) -> Option<u128> {
@@ -287,7 +403,16 @@ impl TlsCertificate {
         &self,
         server_name: &str,
     ) -> Result<Arc<SelfSignedCertificate>> {
-        // Format the common name (converts subdomain.example.com to *.example.com)
+        if self.local_only && !is_local_dev_host(server_name) {
+            return Err(Error::Invalid {
+                category: ERROR_CA.to_string(),
+                message: format!(
+                    "host {server_name:?} is not allowed for local_only CA"
+                ),
+            });
+        }
+        // Format the common name (converts subdomain.example.com to
+        // *.example.com, and keeps IP literals intact for IP SANs).
         let cn = Self::format_common_name(server_name);
         // The key has the CA's content in it, not only its name: a CA that
         // is replaced under the same name used to go on handing out what
@@ -326,19 +451,30 @@ impl TlsCertificate {
     }
 
     /// Formats a server name into a common name by converting subdomain patterns
-    /// For example, converts "subdomain.example.com" into "*.example.com"
-    ///
-    /// # Arguments
-    /// * `server_name` - The server name to format
-    ///
-    /// # Returns
-    /// The formatted common name as a String
+    /// For example, converts "subdomain.example.com" into "*.example.com".
+    /// IP literals (e.g., "127.0.0.1", "::1", "[::1]") are returned as
+    /// canonical IP strings rather than DNS wildcards.
     fn format_common_name(server_name: &str) -> String {
+        if let Some(ip) = parse_ip_literal(server_name) {
+            return ip.to_string();
+        }
+        let trimmed = server_name.trim();
+        let stripped = trimmed
+            .strip_suffix('.')
+            .filter(|s| !s.is_empty())
+            .unwrap_or(trimmed);
+        let lower;
+        let normalized = if stripped.bytes().any(|b| b.is_ascii_uppercase()) {
+            lower = stripped.to_ascii_lowercase();
+            lower.as_str()
+        } else {
+            stripped
+        };
         // Three labels or more (sub.example.com) become the wildcard of the
         // parent (*.example.com); the parent itself is kept as is.
-        match server_name.split_once('.') {
+        match normalized.split_once('.') {
             Some((_, parent)) if parent.contains('.') => format!("*.{parent}"),
-            _ => server_name.to_string(),
+            _ => normalized.to_string(),
         }
     }
 }
@@ -485,9 +621,259 @@ kknq2XUsBMCyIW1BqgLVEyeNxg==
             TlsCertificate::format_common_name("example.com")
         );
         assert_eq!("::1", TlsCertificate::format_common_name("::1"));
+        assert_eq!("::1", TlsCertificate::format_common_name("[::1]"));
+        assert_eq!(
+            "127.0.0.1",
+            TlsCertificate::format_common_name("127.0.0.1")
+        );
+        assert_eq!(
+            "192.168.1.5",
+            TlsCertificate::format_common_name("192.168.1.5")
+        );
+        assert_eq!("app.test", TlsCertificate::format_common_name("App.Test."));
         assert_eq!(
             "*.b.c.example.com",
             TlsCertificate::format_common_name("a.b.c.example.com")
         );
+    }
+
+    #[test]
+    fn test_local_ca_issuance_chain_and_public_sni_refusal() {
+        use crate::{export_local_ca_cert, parse_ip_addr};
+        use std::net::IpAddr;
+        use x509_parser::extensions::GeneralName;
+
+        let dir1 = tempfile::tempdir().unwrap();
+        let dir2 = tempfile::tempdir().unwrap();
+
+        // Rejects non-local or empty domains.
+        assert_eq!(
+            true,
+            TlsCertificate::new_local_ca("example.com", Some(dir1.path()))
+                .is_err()
+        );
+        assert_eq!(
+            true,
+            TlsCertificate::new_local_ca("", Some(dir1.path())).is_err()
+        );
+
+        let ca1 = TlsCertificate::new_local_ca(
+            "localhost,*.app.test,127.0.0.1,[::1]",
+            Some(dir1.path()),
+        )
+        .unwrap();
+        let ca2 = TlsCertificate::new_local_ca(
+            "localhost,*.app.test,127.0.0.1,[::1]",
+            Some(dir2.path()),
+        )
+        .unwrap();
+        assert_eq!(true, ca1.is_ca);
+        assert_eq!(true, ca1.local_only);
+        assert_ne!(ca1.hash_key, ca2.hash_key);
+
+        let ca1_der = ca1.certificate.as_ref().unwrap().leaf_der().unwrap();
+        let (_, ca1_x509) =
+            x509_parser::parse_x509_certificate(&ca1_der).unwrap();
+
+        // Hash key distinctiveness: two local CAs do not share cache entries.
+        let leaf_ca1 = ca1.get_self_signed_certificate("localhost").unwrap();
+        let leaf_ca2 = ca2.get_self_signed_certificate("localhost").unwrap();
+        assert_eq!(false, Arc::ptr_eq(&leaf_ca1, &leaf_ca2));
+
+        // Concrete DNS, wildcard DNS, IPv4 literal, IPv6 literal SANs
+        let concrete = ca1.get_self_signed_certificate("app.test").unwrap();
+        let wildcard = ca1.get_self_signed_certificate("api.app.test").unwrap();
+        let ipv4 = ca1.get_self_signed_certificate("127.0.0.1").unwrap();
+        let ipv6_bracketed = ca1.get_self_signed_certificate("[::1]").unwrap();
+        let ipv6_bare = ca1.get_self_signed_certificate("::1").unwrap();
+        assert_eq!(true, Arc::ptr_eq(&ipv6_bracketed, &ipv6_bare));
+
+        let parse_sans = |cert: &super::SelfSignedCertificate| {
+            let der = cert.certificate.leaf_der().unwrap();
+            let (_, x509) = x509_parser::parse_x509_certificate(&der).unwrap();
+            // Signature verifies under Root CA public key.
+            x509.verify_signature(Some(ca1_x509.public_key())).unwrap();
+            let eku = x509.extended_key_usage().unwrap().unwrap().value;
+            assert_eq!(true, eku.server_auth);
+            let mut dns = Vec::new();
+            let mut ips = Vec::new();
+            for item in &x509
+                .subject_alternative_name()
+                .unwrap()
+                .unwrap()
+                .value
+                .general_names
+            {
+                match item {
+                    GeneralName::DNSName(name) => dns.push((*name).to_string()),
+                    GeneralName::IPAddress(raw) => {
+                        ips.push(parse_ip_addr(raw).unwrap());
+                    },
+                    _ => {},
+                }
+            }
+            (dns, ips)
+        };
+
+        assert_eq!(
+            (vec!["app.test".to_string()], vec![]),
+            parse_sans(&concrete)
+        );
+        assert_eq!(
+            (vec!["*.app.test".to_string()], vec![]),
+            parse_sans(&wildcard)
+        );
+        assert_eq!(
+            (vec![], vec!["127.0.0.1".parse::<IpAddr>().unwrap()]),
+            parse_sans(&ipv4)
+        );
+        assert_eq!(
+            (vec![], vec!["::1".parse::<IpAddr>().unwrap()]),
+            parse_sans(&ipv6_bracketed)
+        );
+
+        // Public SNIs and bare "*" are immediately refused.
+        for forbidden in [
+            "example.com",
+            "pingap.io",
+            "localhost.com",
+            "8.8.8.8",
+            "2001:4860::1",
+            "*",
+            "",
+        ] {
+            let err = ca1.get_self_signed_certificate(forbidden).unwrap_err();
+            assert!(
+                matches!(err, super::Error::Invalid { .. }),
+                "expected Error::Invalid for {forbidden:?}, got {err:?}"
+            );
+        }
+
+        // Export only public cert and verify full [leaf, ca] chain in TLS.
+        let export_dir = tempfile::tempdir().unwrap();
+        let exported_ca_path =
+            export_local_ca_cert(dir1.path(), export_dir.path()).unwrap();
+        let exported_pem = std::fs::read_to_string(&exported_ca_path).unwrap();
+        assert!(!exported_pem.contains("PRIVATE KEY"));
+
+        #[cfg(feature = "tls-rustls")]
+        {
+            use pingora::tls::{ClientConfig, RootCertStore, TlsConnector};
+            use rustls_pki_types::pem::PemObject;
+            use rustls_pki_types::{CertificateDer, ServerName};
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            assert_eq!(2, wildcard.certificate.certified_key().cert.len());
+            assert_eq!(
+                ca1_der,
+                wildcard.certificate.certified_key().cert[1].as_ref()
+            );
+
+            let mut roots = RootCertStore::empty();
+            for cert in CertificateDer::pem_slice_iter(exported_pem.as_bytes())
+            {
+                roots.add(cert.unwrap()).unwrap();
+            }
+            let client_config = ClientConfig::builder_with_provider(
+                crate::default_crypto_provider(),
+            )
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+            let connector = TlsConnector::from(Arc::new(client_config));
+
+            let mut server_config =
+                pingora::tls::ServerConfig::builder_with_provider(
+                    crate::default_crypto_provider(),
+                )
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_cert_resolver(Arc::new(
+                    RustlsSingleCertResolver(
+                        wildcard.certificate.certified_key(),
+                    ),
+                ));
+            server_config.alpn_protocols = vec![b"http/1.1".to_vec()];
+            let acceptor =
+                pingora::tls::TlsAcceptor::from(Arc::new(server_config));
+
+            tokio_test::block_on(async {
+                let listener =
+                    tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let server = tokio::spawn(async move {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let mut tls = acceptor.accept(stream).await.unwrap();
+                    tls.write_all(b"ok").await.unwrap();
+                    tls.flush().await.unwrap();
+                });
+
+                let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+                let mut tls = connector
+                    .connect(ServerName::try_from("api.app.test").unwrap(), tcp)
+                    .await
+                    .unwrap();
+                let mut buf = [0u8; 2];
+                tls.read_exact(&mut buf).await.unwrap();
+                assert_eq!(b"ok", &buf);
+                server.await.unwrap();
+            });
+        }
+
+        #[cfg(feature = "openssl")]
+        {
+            use pingora::tls::ssl::{
+                Ssl, SslAcceptor, SslConnector, SslMethod, SslVerifyMode,
+            };
+            use pingora::tls::x509::X509;
+            use std::io::{Read, Write};
+            use std::net::{TcpListener, TcpStream};
+
+            let acceptor =
+                SslAcceptor::mozilla_intermediate_v5(SslMethod::tls())
+                    .unwrap()
+                    .build();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let leaf_loaded = wildcard.certificate.clone();
+
+            let server = std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let mut ssl = Ssl::new(acceptor.context()).unwrap();
+                leaf_loaded.apply(&mut ssl);
+                let mut tls = ssl.accept(stream).unwrap();
+                tls.write_all(b"ok").unwrap();
+                tls.flush().unwrap();
+            });
+
+            let mut builder = SslConnector::builder(SslMethod::tls()).unwrap();
+            builder.set_verify(SslVerifyMode::PEER);
+            let ca_x509 = X509::from_pem(exported_pem.as_bytes()).unwrap();
+            builder.cert_store_mut().add_cert(ca_x509).unwrap();
+            let tcp = TcpStream::connect(addr).unwrap();
+            let mut tls = builder.build().connect("api.app.test", tcp).unwrap();
+            let chain_len = tls.ssl().peer_cert_chain().unwrap().len();
+            assert_eq!(2, chain_len);
+            let mut buf = [0u8; 2];
+            tls.read_exact(&mut buf).unwrap();
+            assert_eq!(b"ok", &buf);
+            server.join().unwrap();
+        }
+    }
+
+    #[cfg(feature = "tls-rustls")]
+    #[derive(Debug)]
+    struct RustlsSingleCertResolver(Arc<pingora::tls::sign::CertifiedKey>);
+
+    #[cfg(feature = "tls-rustls")]
+    impl pingora::tls::ResolvesServerCert for RustlsSingleCertResolver {
+        fn resolve(
+            &self,
+            _client_hello: pingora::tls::ClientHello<'_>,
+        ) -> Option<Arc<pingora::tls::sign::CertifiedKey>> {
+            Some(self.0.clone())
+        }
     }
 }

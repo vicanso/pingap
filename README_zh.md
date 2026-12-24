@@ -8,10 +8,10 @@
 
 ## 特色
 
-- **管理后台内置在二进制里。** 每一项配置都有表单。保存前按 `pingap -t` 的标准校验，可以保留历史版本并恢复，支持只读账号和 API 令牌。首页能看到最近 15 分钟的流量曲线——请求速率、状态码、耗时、各上游——不需要 Prometheus；内置**诊断工具**支持路由匹配仿真与近期 5xx / `dry_run` 拦截 / 重载异常事件看板，并支持 Nginx / Caddyfile 导入转换预览（`--from-nginx` / `--from-caddy`）。
+- **管理后台内置在二进制里。** 每一项配置都有表单。保存前按 `pingap -t` 的标准校验，可以保留历史版本并恢复，支持只读账号、API 令牌及可选 RFC 6238 TOTP 双因素认证。首页内置多时间窗流量分析（15m/1h/24h/7d）与服务门户卡片（无需 Prometheus）；内置**诊断工具**支持实时请求流尾随（SSE）、自动/手动 IP 封禁管理、路由匹配仿真与近期事件看板，并支持口令加密的全量备份恢复及 Nginx / Caddyfile 导入转换预览（`--from-nginx` / `--from-caddy`）。
 - **变更不停机。** upstream、location、插件和证书在运行中的进程里直接替换（`--autoreload`），还可通过 `basic.docker_labels_enabled` 按容器 `pingap.*` 标签自动合成运行态路由。需要重新监听的变更通过交接监听套接字的重启来完成（`--autorestart`，Linux 上的守护进程）；新进程起不来时，旧进程继续服务。
-- **三十多个插件**，按 location 配置，按列出的顺序执行：认证（JWT、OIDC、Key、Basic、HMAC、forward auth）、访问控制（IP、Referer、User-Agent、路径屏蔽）、流量（限流、限速、缓存、流量镜像、流量切分）、内容（压缩、内容替换、重定向、静态文件、图片优化）、运维（维护模式、健康检查端点、错误页）。[全部插件](./pingap-plugin/README.md)
-- **证书自动管理。** Let's Encrypt 或其他 ACME CA，支持 HTTP-01 和 DNS-01（阿里云、Cloudflare、腾讯云、华为云），RSA 与 ECDSA 证书并存，OCSP stapling，面向客户端和面向上游的双向 TLS。
+- **三十多个插件**，按 location 配置，按列出的顺序执行：认证（JWT、OIDC、Key、Basic、HMAC、forward auth）、访问控制（IP、Referer、User-Agent、路径屏蔽、`auto_ban`）、流量（限流、限速、缓存、流量镜像、流量切分）、内容（压缩、内容替换、重定向、静态文件、图片优化）、运维（维护模式、健康检查端点、`status_page` 公开状态页、错误页）。[全部插件](./pingap-plugin/README.md)
+- **证书自动管理。** Let's Encrypt 或其他 ACME CA，支持 HTTP-01 和 DNS-01（阿里云、Cloudflare、腾讯云、华为云），内置本地开发 Root CA（`local_ca` 与 `--local-ca-export`）自动为 `.localhost` 与内网 IP 签发 HTTPS 证书，支持 RSA 与 ECDSA 证书并存、OCSP stapling、面向客户端和面向上游的双向 TLS。
 - **配置在生效前检查。** `-t` 会把启动时要构建的东西全部构建一遍，`--strict` 拒绝不认识的键，`--diff` 预览一次变更的影响。支持 TOML、HCL、KDL，存放在文件或 etcd 里，密钥可以取自环境变量或文件。
 - **便于观测。** Prometheus 指标（pull 和 push）、OpenTelemetry 链路追踪、三十多个字段的文本或 JSON 访问日志、客户端的 JA4 TLS 指纹。
 
@@ -74,14 +74,19 @@ curl -sSL https://raw.githubusercontent.com/vicanso/pingap/main/install.sh | sh
 ### 一条命令启动，不写配置文件
 
 ```bash
-# 证书向 Let's Encrypt 申请
+# 公网域名：自动向 Let's Encrypt 申请（HTTP-01，需 80 端口可达）
 pingap --domain=pingap.io --upstream=192.168.1.1:3000
+
+# 本地开发域名（.localhost、.local、内网/回环 IP）：
+# 自动启用本地 Root CA 签发 HTTPS 证书，无需 80 端口与 Let's Encrypt
+pingap --domain=app.localhost --upstream=127.0.0.1:3000
+pingap --local-ca-export ./pingap-local-ca.pem
 
 # 或使用自己的证书
 pingap --domain=pingap.io --upstream=192.168.1.1:3000 --cert=/etc/ssl/pingap.io
 ```
 
-- 不带 `--cert` 时通过 HTTP-01 申请证书：域名必须解析到本机，且 80 端口可从公网访问。证书保存在 `~/.pingap/acme/<domains>.toml`，下次启动时复用。申请有速率限制，请勿删除。
+- 不带 `--cert` 时：若 `--domain` 为本地域名（`.localhost`、`.test`、`.local`、`.internal`、`.lan` 或私网/回环 IP），Pingap 自动启用内置本地开发 Root CA（`local_ca = true`，无需监听 80 端口）；可运行 `pingap --local-ca-export ./pingap-local-ca.pem` 导出公钥根证书并查看各系统信任命令。公网域名则通过 HTTP-01 向 Let's Encrypt 申请证书（域名须解析到本机且 80 端口可达，状态保存在 `~/.pingap/acme/<domains>.toml`）。
 - `--cert` 可以是证书文件或它所在的目录（自动识别 `fullchain.pem` / `privkey.pem`、`cert.pem` / `key.pem`、`tls.crt` / `tls.key`，其他命名用 `--key` 指定）。`--upstream` 和 `--domain` 是逗号分隔的列表，`--addr` 指定监听地址。
 - 默认情况下配置在每次启动时于内存中重新生成，不能通过管理后台持久化修改。传入 `--save-conf <path>`（文件、目录或 `etcd://` 地址）可将生成的配置落盘并以该持久化存储运行，后续可直接用 `--conf` 启动。超过一个 server 的需求请使用 `--conf`，它不能和这些参数同时使用。
 

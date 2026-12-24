@@ -36,7 +36,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufReader, Read};
-use std::net::{IpAddr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
 use std::time::Duration;
 use std::{collections::HashMap, str::FromStr};
 use strum::EnumString;
@@ -114,6 +114,10 @@ pub enum PluginCategory {
     CredentialPool,
     /// Request-based LLM model routing and virtual model alias rewriting
     LlmRouter,
+    /// Automatic temporary IP banning on scanner paths and error thresholds
+    AutoBan,
+    /// Public site health and availability status page
+    StatusPage,
 }
 impl Serialize for PluginCategory {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
@@ -226,6 +230,10 @@ pub struct CertificateConf {
     pub is_default: Option<bool>,
     /// Whether this certificate is a Certificate Authority (CA)
     pub is_ca: Option<bool>,
+    /// Whether to automatically issue and manage a local development Root CA
+    /// certificate for localhost, reserved local suffixes, or private/loopback
+    /// IPs (cannot be combined with ACME)
+    pub local_ca: Option<bool>,
     /// ACME configuration for automated certificate management
     pub acme: Option<String>,
     /// Whether to use DNS challenge for ACME certificate management
@@ -332,7 +340,8 @@ impl CertificateConf {
     /// through ACME. What is stored for it is then written by that
     /// service, not only by whoever edits the configuration.
     pub fn is_acme(&self) -> bool {
-        self.acme.as_deref().is_some_and(|acme| !acme.is_empty())
+        !self.local_ca.unwrap_or_default()
+            && self.acme.as_deref().is_some_and(|acme| !acme.is_empty())
     }
 
     /// Whether this entry is ordered through ACME with the challenge that
@@ -503,12 +512,133 @@ impl Validate for CertificateConf {
             });
         }
 
+        self.validate_local_ca()?;
         self.validate_client_auth()?;
         self.validate_acme_server()
     }
 }
 
+const LOCAL_DEV_SUFFIXES: [&str; 6] = [
+    ".localhost",
+    ".test",
+    ".local",
+    ".internal",
+    ".home.arpa",
+    ".lan",
+];
+
+fn is_local_dev_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    let is_cgnat = a == 100 && (64..=127).contains(&b);
+    ip.is_loopback() || ip.is_private() || ip.is_link_local() || is_cgnat
+}
+
+fn is_local_dev_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_local_dev_ipv4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_local_dev_ipv4(v4);
+            }
+            v6.is_loopback()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+        },
+    }
+}
+
+fn is_valid_local_dns_label(label: &str) -> bool {
+    let bytes = label.as_bytes();
+    if bytes.is_empty() || bytes.len() > 63 {
+        return false;
+    }
+    if bytes[0] == b'-' || bytes[bytes.len() - 1] == b'-' {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+}
+
+fn is_local_dev_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let without_dot = trimmed.strip_suffix('.').unwrap_or(trimmed);
+    if without_dot.is_empty() {
+        return false;
+    }
+    let lower = without_dot.to_ascii_lowercase();
+    if let Some(inner) = lower
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+    {
+        return inner
+            .parse::<Ipv6Addr>()
+            .is_ok_and(|ip| is_local_dev_ip(IpAddr::V6(ip)));
+    }
+    if let Ok(ip) = lower.parse::<IpAddr>() {
+        return is_local_dev_ip(ip);
+    }
+    let dns = lower.strip_prefix("*.").unwrap_or(lower.as_str());
+    if dns.is_empty() || dns.len() > 253 || dns.starts_with('.') {
+        return false;
+    }
+    if !dns.split('.').all(is_valid_local_dns_label) {
+        return false;
+    }
+    dns == "localhost"
+        || LOCAL_DEV_SUFFIXES
+            .iter()
+            .any(|suffix| dns.ends_with(suffix))
+}
+
 impl CertificateConf {
+    fn validate_local_ca(&self) -> Result<()> {
+        if !self.local_ca.unwrap_or_default() {
+            return Ok(());
+        }
+        if self.acme.as_deref().is_some_and(|v| !v.trim().is_empty()) {
+            return Err(Error::Invalid {
+                message: "local_ca cannot be combined with acme".to_string(),
+            });
+        }
+        if self.dns_challenge.unwrap_or_default()
+            || self.tls_alpn_challenge.unwrap_or_default()
+        {
+            return Err(Error::Invalid {
+                message: "local_ca cannot be combined with dns_challenge or tls_alpn_challenge"
+                    .to_string(),
+            });
+        }
+        let raw = self.domains.as_deref().map(str::trim).unwrap_or_default();
+        if raw.is_empty() {
+            return Err(Error::Invalid {
+                message: "local_ca requires non-empty domains".to_string(),
+            });
+        }
+        if is_reference(raw) {
+            return Ok(());
+        }
+        for entry in raw.split(',') {
+            let host = entry.trim();
+            if host.is_empty() {
+                return Err(Error::Invalid {
+                    message: "local_ca domains cannot contain empty entries"
+                        .to_string(),
+                });
+            }
+            if !is_local_dev_host(host) {
+                return Err(Error::Invalid {
+                    message: format!(
+                        "local_ca host {host:?} is not allowed; only local/private IPs and localhost/.localhost/.test/.local/.internal/.home.arpa/.lan domains are permitted"
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
     fn validate_client_auth(&self) -> Result<()> {
         fn given(value: Option<&str>) -> Option<&str> {
             value.map(str::trim).filter(|value| !value.is_empty())
@@ -1564,6 +1694,23 @@ pub struct LocationConf {
 
     /// Optional description/notes about this location
     pub remark: Option<String>,
+
+    /// Whether to display this location as an application card in the service
+    /// portal (`/api/portal` and Web Admin home page)
+    pub portal_show: Option<bool>,
+
+    /// Display name for this location in the service portal
+    pub portal_name: Option<String>,
+
+    /// Short description for this location in the service portal
+    pub portal_description: Option<String>,
+
+    /// Icon identifier or URL for this location in the service portal
+    pub portal_icon: Option<String>,
+
+    /// Explicit destination URL (`http://`, `https://`, or relative `/...`)
+    /// opened from the service portal card
+    pub portal_url: Option<String>,
 }
 
 impl LocationConf {
@@ -1666,7 +1813,42 @@ impl LocationConf {
 
         self.validate_retry_status_codes()?;
         self.validate_match_methods()?;
+        self.validate_portal_url()?;
 
+        Ok(())
+    }
+
+    fn validate_portal_url(&self) -> Result<()> {
+        let Some(raw) = self.portal_url.as_deref() else {
+            return Ok(());
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || is_reference(trimmed) {
+            return Ok(());
+        }
+        if trimmed.starts_with('/') {
+            let valid = !trimmed.starts_with("//")
+                && !trimmed
+                    .chars()
+                    .any(|ch| ch.is_control() || ch.is_whitespace());
+            if valid {
+                return Ok(());
+            }
+            return Err(Error::Invalid {
+                message: "portal_url relative path must start with a single / and contain no whitespace"
+                    .to_string(),
+            });
+        }
+        let valid_url = Url::parse(trimmed).is_ok_and(|url| {
+            matches!(url.scheme(), "http" | "https")
+                && url.host_str().is_some_and(|host| !host.is_empty())
+        });
+        if !valid_url {
+            return Err(Error::Invalid {
+                message: "portal_url must be an http:// or https:// URL or a relative path starting with /"
+                    .to_string(),
+            });
+        }
         Ok(())
     }
 
@@ -3065,13 +3247,19 @@ impl Validate for BasicConf {
         pingap_core::parse_labels(&labels).map_err(invalid)?;
         // A topic of ntfy has a url of a shape of its own. One that is
         // still a reference is for another machine to read.
+        let webhook_type = self.webhook_type.as_deref().unwrap_or_default();
         let webhook = self.webhook.as_deref().unwrap_or_default();
-        if pingap_core::is_ntfy_notification(
-            self.webhook_type.as_deref().unwrap_or_default(),
-        ) && !webhook.trim().is_empty()
+        if pingap_core::is_ntfy_notification(webhook_type)
+            && !webhook.trim().is_empty()
             && !crate::reference::is_reference(webhook)
         {
             pingap_core::parse_ntfy_url(webhook).map_err(invalid)?;
+        }
+        if webhook_type.trim().eq_ignore_ascii_case("telegram")
+            && !webhook.trim().is_empty()
+            && !crate::reference::is_reference(webhook)
+        {
+            validate_telegram_webhook_url(webhook).map_err(invalid)?;
         }
         if let Some(value) = &self.traffic_file
             && value.contains('\0')
@@ -3083,6 +3271,36 @@ impl Validate for BasicConf {
 
         Ok(())
     }
+}
+
+fn validate_telegram_webhook_url(raw: &str) -> std::result::Result<(), String> {
+    let parsed = Url::parse(raw.trim())
+        .map_err(|_| "telegram webhook url is invalid".to_string())?;
+    if !["http", "https"].contains(&parsed.scheme())
+        || parsed.host_str().is_none_or(str::is_empty)
+    {
+        return Err("telegram webhook url must be http or https".to_string());
+    }
+    let mut has_chat_id = false;
+    for (key, value) in parsed.query_pairs() {
+        let trimmed = value.trim();
+        if key == "chat_id" && !trimmed.is_empty() {
+            has_chat_id = true;
+        } else if key == "message_thread_id"
+            && !trimmed.is_empty()
+            && trimmed.parse::<i64>().is_err()
+        {
+            return Err(
+                "telegram webhook message_thread_id must be an integer"
+                    .to_string(),
+            );
+        }
+    }
+    if !has_chat_id {
+        return Err("telegram webhook url is missing chat_id query parameter"
+            .to_string());
+    }
+    Ok(())
 }
 
 /// The keepalive timings go to the kernel in whole seconds, and it refuses
@@ -4670,6 +4888,8 @@ EHjKf0Dweb4ppL4ddgeAKU5V0qn76K2fFaE=
             (PluginCategory::TokenQuota, "token_quota"),
             (PluginCategory::CredentialPool, "credential_pool"),
             (PluginCategory::LlmRouter, "llm_router"),
+            (PluginCategory::AutoBan, "auto_ban"),
+            (PluginCategory::StatusPage, "status_page"),
         ] {
             let tmp = TmpPluginCategory {
                 category: category.clone(),
@@ -6669,9 +6889,39 @@ restart_ready_timeout = "2m"
             "webhook_type = \"ntfy\"\nwebhook = \"https://ntfy.sh/alerts\"",
             "webhook_type = \"ntfy\"\nwebhook = \"$ENV:NTFY_URL\"",
             "webhook_type = \"ntfy\"",
+            "webhook_type = \"telegram\"\nwebhook = \"https://api.telegram.org/botTOKEN/sendMessage?chat_id=-100123456\"",
+            "webhook_type = \"telegram\"\nwebhook = \"https://api.telegram.org/botTOKEN/sendMessage?chat_id=@ops&message_thread_id=42\"",
+            "webhook_type = \"telegram\"\nwebhook = \"$ENV:TELEGRAM_WEBHOOK\"",
+            "webhook_type = \"telegram\"",
             "webhook_type = \"normal\"\nwebhook = \"https://example.com\"",
         ] {
             assert_eq!(Ok(()), basic(conf), "{conf}");
+        }
+        for (conf, message) in [
+            (
+                "webhook_type = \"telegram\"\nwebhook = \"not-a-url\"",
+                "telegram webhook url is invalid",
+            ),
+            (
+                "webhook_type = \"telegram\"\nwebhook = \"ftp://api.telegram.org/bot/sendMessage?chat_id=1\"",
+                "telegram webhook url must be http or https",
+            ),
+            (
+                "webhook_type = \"telegram\"\nwebhook = \"https://api.telegram.org/botTOKEN/sendMessage\"",
+                "missing chat_id query parameter",
+            ),
+            (
+                "webhook_type = \"telegram\"\nwebhook = \"https://api.telegram.org/botTOKEN/sendMessage?chat_id=  \"",
+                "missing chat_id query parameter",
+            ),
+            (
+                "webhook_type = \"telegram\"\nwebhook = \"https://api.telegram.org/botTOKEN/sendMessage?chat_id=1&message_thread_id=abc\"",
+                "message_thread_id must be an integer",
+            ),
+        ] {
+            let error = basic(conf).unwrap_err();
+            assert_eq!(true, error.contains(message), "{conf}: {error}");
+            assert_eq!(false, error.contains("TOKEN"), "{conf}: {error}");
         }
     }
 
@@ -6928,8 +7178,166 @@ ai02RHnemmqJaNepfmCdyec=
         assert_eq!(true, result.is_ok());
 
         // spellchecker:off
-        assert_eq!("fe777f936b2b17eb", conf.hash_key());
+        assert_eq!("5dddaabf647be5b9", conf.hash_key());
         // spellchecker:on
+    }
+
+    #[test]
+    fn test_certificate_local_ca_validation() {
+        for domains in [
+            "localhost",
+            "app.localhost,*.app.test,svc.local,api.internal,nas.home.arpa,router.lan",
+            "127.0.0.1,::1,[::1],10.0.0.1,172.16.5.1,192.168.1.10,100.64.0.1,169.254.1.1,fd00::1,fe80::1",
+            "$ENV:LOCAL_DOMAINS",
+            "$FILE:/run/secrets/local_domains.txt",
+        ] {
+            let conf = CertificateConf {
+                local_ca: Some(true),
+                domains: Some(domains.to_string()),
+                ..Default::default()
+            };
+            assert_eq!(false, conf.is_acme(), "{domains}");
+            assert_eq!(false, conf.is_acme_http_challenge(), "{domains}");
+            assert_eq!(
+                Ok(()),
+                conf.validate().map_err(|e| e.to_string()),
+                "{domains}"
+            );
+        }
+
+        // `is_acme()` remains false even when invalid `acme` is set alongside `local_ca`.
+        let with_acme = CertificateConf {
+            local_ca: Some(true),
+            domains: Some("localhost".to_string()),
+            acme: Some("lets_encrypt".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(false, with_acme.is_acme());
+        assert!(
+            with_acme
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("local_ca cannot be combined with acme")
+        );
+
+        for (conf, expected) in [
+            (
+                CertificateConf {
+                    local_ca: Some(true),
+                    domains: Some("localhost".to_string()),
+                    dns_challenge: Some(true),
+                    ..Default::default()
+                },
+                "dns_challenge or tls_alpn_challenge",
+            ),
+            (
+                CertificateConf {
+                    local_ca: Some(true),
+                    domains: Some("localhost".to_string()),
+                    tls_alpn_challenge: Some(true),
+                    ..Default::default()
+                },
+                "dns_challenge or tls_alpn_challenge",
+            ),
+            (
+                CertificateConf {
+                    local_ca: Some(true),
+                    domains: None,
+                    ..Default::default()
+                },
+                "local_ca requires non-empty domains",
+            ),
+            (
+                CertificateConf {
+                    local_ca: Some(true),
+                    domains: Some("   ".to_string()),
+                    ..Default::default()
+                },
+                "local_ca requires non-empty domains",
+            ),
+            (
+                CertificateConf {
+                    local_ca: Some(true),
+                    domains: Some("localhost,,app.test".to_string()),
+                    ..Default::default()
+                },
+                "empty entries",
+            ),
+            (
+                CertificateConf {
+                    local_ca: Some(true),
+                    domains: Some("example.com".to_string()),
+                    ..Default::default()
+                },
+                "not allowed",
+            ),
+            (
+                CertificateConf {
+                    local_ca: Some(true),
+                    domains: Some("localhost,8.8.8.8".to_string()),
+                    ..Default::default()
+                },
+                "not allowed",
+            ),
+            (
+                CertificateConf {
+                    local_ca: Some(true),
+                    domains: Some("*.com".to_string()),
+                    ..Default::default()
+                },
+                "not allowed",
+            ),
+        ] {
+            let err = conf.validate().unwrap_err().to_string();
+            assert!(err.contains(expected), "expected {expected:?} in {err}");
+        }
+    }
+
+    #[test]
+    fn test_location_portal_validation() {
+        for url in [
+            "http://127.0.0.1:8080/ui",
+            "https://grafana.home.arpa/dashboards",
+            "/",
+            "/grafana?orgId=1",
+            "$ENV:PORTAL_URL",
+            "$FILE:/run/secrets/portal_url",
+            "   ",
+        ] {
+            let conf = LocationConf {
+                upstream: Some("u1".to_string()),
+                portal_show: Some(true),
+                portal_name: Some("Grafana".to_string()),
+                portal_description: Some("Metrics dashboard".to_string()),
+                portal_icon: Some("activity".to_string()),
+                portal_url: Some(url.to_string()),
+                ..Default::default()
+            };
+            assert_eq!(
+                Ok(()),
+                conf.validate().map_err(|e| e.to_string()),
+                "{url}"
+            );
+        }
+
+        for bad_url in [
+            "javascript:alert(1)",
+            "ftp://files.local/share",
+            "//evil.example.com/phish",
+            "http://",
+            "https://",
+            "app.local/ui",
+            "/has space",
+        ] {
+            let conf = LocationConf {
+                upstream: Some("u1".to_string()),
+                portal_url: Some(bad_url.to_string()),
+                ..Default::default()
+            };
+            let err = conf.validate().unwrap_err().to_string();
+            assert!(err.contains("portal_url"), "{bad_url}: {err}");
+        }
     }
 
     #[test]

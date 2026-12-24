@@ -101,6 +101,7 @@ pub fn is_upstream_status_error(e: &pingora::Error) -> bool {
 pub const ACCESS_LOG_PRESETS: [&str; 5] =
     ["combined", "common", "short", "tiny", "json"];
 
+mod auto_ban_store;
 mod cluster_quota;
 mod compression;
 mod credential_pool_metrics;
@@ -109,6 +110,7 @@ mod http_header;
 mod http_response;
 mod identity;
 pub mod ja4;
+mod live_requests;
 mod notification;
 mod plugin;
 mod proxy_protocol;
@@ -118,6 +120,7 @@ mod ttl_lru_limit;
 mod unix_addr;
 mod util;
 
+pub use auto_ban_store::*;
 pub use cluster_quota::*;
 pub use compression::{
     BrotliTail, ResponseCompression, ResponseCompressionBuilder,
@@ -129,6 +132,7 @@ pub use http_header::*;
 pub use http_response::*;
 pub use identity::*;
 pub use ja4::{Ja4Fingerprint, is_grease};
+pub use live_requests::*;
 pub use notification::*;
 pub use pingora_limits::inflight::{Guard, Inflight};
 pub use pingora_limits::rate::Rate;

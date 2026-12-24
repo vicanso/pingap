@@ -78,7 +78,8 @@ Pingap maps the pingora callbacks in `pingap-proxy/src/server.rs` onto five
 The proxy calls `handle_request` only when `Plugin::step()` is that callback.
 The default is `request`. These plugins read `step` and can run at `request`
 or `proxy_upstream`: `credential_pool`, `directory`, `limit`, `llm_router`, `mirror`,
-`mock`, `request_headers`, `request_id`, `stats` and `token_quota`. Any other
+`mock`, `request_headers`, `request_id`, `stats` and `token_quota` (`auto_ban`
+accepts `request` or `early_request`). Any other
 value is a
 configuration error (`Invalid step(...)` from `pingap -t`). A plugin that
 does not read `step` runs at the step it pins: `request`, or `early_request`
@@ -116,6 +117,7 @@ Each request-step plugin returns one of three results:
 | `ja4_restriction` | Allow/deny by the JA4 fingerprint of the TLS connection | [docs/ja4_restriction.md](docs/ja4_restriction.md) |
 | `geo_restriction` | Allow/deny by GeoIP country, embedded data or a `.mmdb` file; country header for the upstream (feature `geo`) | [docs/geo_restriction.md](docs/geo_restriction.md) |
 | `uri_block` | Block requests by path or query pattern, or by method | [docs/uri_block.md](docs/uri_block.md) |
+| `auto_ban` | Automatically ban IPs exceeding error response thresholds or hitting scanner paths | [docs/auto_ban.md](docs/auto_ban.md) |
 | `maintenance` | Answer with a maintenance notice, except for allowed addresses or a header | [docs/maintenance.md](docs/maintenance.md) |
 
 ### Traffic control
@@ -154,9 +156,10 @@ Each request-step plugin returns one of three results:
 | `mock` | Return a canned response, optionally delayed, for all or a share of the requests | [docs/mock.md](docs/mock.md) |
 | `request_id` | Generate or propagate a request id | [docs/request_id.md](docs/request_id.md) |
 | `stats` | JSON process and request statistics | [docs/stats.md](docs/stats.md) |
+| `status_page` | Public status page showing site health and 1-hour availability | [docs/status_page.md](docs/status_page.md) |
 | `admin` | Web admin UI and configuration API | [docs/admin.md](docs/admin.md) |
 
-`stats` and `admin` live in the `pingap` binary (`src/plugin/`) rather than in
+`stats`, `status_page`, and `admin` live in the `pingap` binary (`src/plugin/`) rather than in
 this crate, because they need access to the process and the configuration
 manager. `image_optim` lives in `pingap-imageoptim`. All of them register into
 the same factory and are configured exactly the same way.

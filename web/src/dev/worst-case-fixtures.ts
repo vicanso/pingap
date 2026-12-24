@@ -441,6 +441,49 @@ function buildWorstCaseDataset(): BreakUiDataset {
       upstreams: trafficUpstreams,
       streams: trafficStreams,
       cache_memory_evictions: 1_420_891,
+      top_client_ips: [
+        {
+          key: "2001:db8:85a3::8a2e:370:7334",
+          requests: 420_912,
+          errors: 4_120,
+          bytes: 892_140_220,
+        },
+        {
+          key: "203.0.113.42",
+          requests: 198_440,
+          errors: 120,
+          bytes: 312_910_000,
+        },
+      ],
+      top_paths: [
+        {
+          key: "/api/v2/customers/enterprise-onboarding/webhooks/deliveries",
+          requests: 312_880,
+          errors: 940,
+          bytes: 645_120_000,
+        },
+        { key: "/healthz", requests: 185_210, errors: 0, bytes: 18_521_000 },
+      ],
+      top_ua_categories: [
+        { key: "Browser", requests: 510_000, errors: 410, bytes: 980_000_000 },
+        { key: "Bot", requests: 142_300, errors: 1_820, bytes: 120_400_000 },
+        { key: "CLI", requests: 48_900, errors: 95, bytes: 32_100_000 },
+      ],
+      top_referers: [ // spellchecker:disable-line
+        {
+          key: "portal.very-long-enterprise-subdomain.eu-west-1.internal.example.com",
+          requests: 294_100,
+          errors: 210,
+          bytes: 510_000_000,
+        },
+        { key: "(direct)", requests: 210_500, errors: 80, bytes: 310_000_000 },
+      ],
+      top_countries: [
+        { key: "US", requests: 340_120, errors: 620, bytes: 620_000_000 },
+        { key: "DE", requests: 180_410, errors: 190, bytes: 310_000_000 },
+      ],
+      bot_requests: 142_300,
+      bot_ratio: 0.203,
     },
     originalToml: sampleToml,
     fullToml: `${sampleToml}\n\n# expanded defaults\n[basic]\nthreads = 16`,
