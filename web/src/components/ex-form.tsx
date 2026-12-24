@@ -59,6 +59,7 @@ import {
 import { InputSelect } from "./input_select";
 import { useIsMobile } from "@/hooks/use-mobile";
 import useBasicState from "@/states/basic";
+import useUiModeState, { resolveEffectiveUiMode } from "@/states/ui-mode";
 import {
   Tooltip,
   TooltipContent,
@@ -254,21 +255,36 @@ export function ExForm({
   // that do.
   const basicInfo = useBasicState((state) => state.data);
   const restartProcess = useBasicState((state) => state.restart);
+  const configData = useConfigState((state) => state.data);
+  const explicitUiMode = useUiModeState((state) => state.explicitMode);
+  const uiMode = resolveEffectiveUiMode(explicitUiMode, configData);
   const readOnly = basicInfo.read_only;
   // One column on phones so span-3/6 fields don't squeeze into unreadably
   // narrow halves of a still-six-column grid.
   const effectiveCols = isMobile ? 1 : cols;
   const maxCount = items.length;
-  let showCountDefaultValue = defaultShow;
   let showAllKey = "";
   if (category) {
     showAllKey = `${category}.showAll`;
   }
-  if (showAllKey && localStorage.getItem(showAllKey)) {
-    showCountDefaultValue = maxCount;
-  }
+  const computeInitialShowCount = (mode: "simple" | "pro") => {
+    if (mode === "pro") {
+      return maxCount;
+    }
+    if (showAllKey && localStorage.getItem(showAllKey)) {
+      return maxCount;
+    }
+    return defaultShow;
+  };
 
-  const [showCount, setShowCount] = React.useState(showCountDefaultValue);
+  const [prevUiMode, setPrevUiMode] = React.useState(uiMode);
+  const [showCount, setShowCount] = React.useState(() =>
+    computeInitialShowCount(uiMode),
+  );
+  if (uiMode !== prevUiMode) {
+    setPrevUiMode(uiMode);
+    setShowCount(computeInitialShowCount(uiMode));
+  }
   const [processing, setProcessing] = React.useState(false);
   const [previewing, setPreviewing] = React.useState(false);
   const [removeOpen, setRemoveOpen] = React.useState(false);
@@ -1070,7 +1086,10 @@ export function ExForm({
   let showButton: React.JSX.Element | null = null;
   if (defaultShow > 0 && defaultShow < maxCount) {
     const expanded = showCount > defaultShow;
-    const tips = expanded ? t("lessSettings") : t("moreSettings");
+    const hiddenCount = Math.max(0, maxCount - showCount);
+    const tips = expanded
+      ? t("lessSettings")
+      : t("showAdvancedSettings", { count: hiddenCount });
     showButton = (
       <Button
         type="button"

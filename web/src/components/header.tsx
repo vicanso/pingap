@@ -13,6 +13,8 @@ import {
   PowerOff,
   LogOut,
   Search,
+  Layers,
+  SlidersHorizontal,
 } from "lucide-react";
 import { goToConfig, goToLogin } from "@/routers";
 import { getLoginToken, removeLoginToken } from "@/states/token";
@@ -57,6 +59,8 @@ import {
 } from "@/components/ui/alert-dialog";
 import { SidebarTrigger } from "@/components/ui/sidebar";
 import useBasicState from "@/states/basic";
+import useConfigState from "@/states/config";
+import useUiModeState, { resolveEffectiveUiMode } from "@/states/ui-mode";
 import { useShallow } from "zustand/react/shallow";
 export function MainHeader({
   className,
@@ -91,6 +95,11 @@ export function MainHeader({
   const [restart, basicInfo, initialized] = useBasicState(
     useShallow((state) => [state.restart, state.data, state.initialized]),
   );
+  const configData = useConfigState((state) => state.data);
+  const [explicitUiMode, setUiMode] = useUiModeState(
+    useShallow((state) => [state.explicitMode, state.setMode]),
+  );
+  const uiMode = resolveEffectiveUiMode(explicitUiMode, configData);
 
   // Uptime is derived from a fixed start_time, so it only advances if something
   // re-renders. The dashboard polls /basic every 5s; every other page would
@@ -310,6 +319,35 @@ export function MainHeader({
               {theme == "light" && <Check className={iconClassName} />}
               {theme != "light" && <Sun className={iconClassName} />}
               <span>{t("themeLight")}</span>
+            </DropdownMenuItem>
+          </DropdownMenuGroup>
+          <DropdownMenuSeparator />
+          <DropdownMenuGroup>
+            <DropdownMenuItem
+              className="cursor-pointer"
+              onClick={() => setUiMode("simple")}
+            >
+              {uiMode === "simple" ? (
+                <Check className={iconClassName} />
+              ) : (
+                <Layers className={iconClassName} />
+              )}
+              <span>
+                {t("nav.uiModeLabel")}: {t("nav.uiModeSimple")}
+              </span>
+            </DropdownMenuItem>
+            <DropdownMenuItem
+              className="cursor-pointer"
+              onClick={() => setUiMode("pro")}
+            >
+              {uiMode === "pro" ? (
+                <Check className={iconClassName} />
+              ) : (
+                <SlidersHorizontal className={iconClassName} />
+              )}
+              <span>
+                {t("nav.uiModeLabel")}: {t("nav.uiModePro")}
+              </span>
             </DropdownMenuItem>
           </DropdownMenuGroup>
           {/* Language joins Settings on small screens to free the top bar. */}

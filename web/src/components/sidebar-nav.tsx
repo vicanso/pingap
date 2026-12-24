@@ -35,6 +35,10 @@ import {
 } from "@/routers.tsx";
 import useConfigState from "@/states/config";
 import useBasicState from "@/states/basic";
+import useUiModeState, {
+  isNavVisibleInMode,
+  resolveEffectiveUiMode,
+} from "@/states/ui-mode";
 import { useI18n } from "@/i18n";
 import { daysUntil } from "@/helpers/util";
 import { deriveSitesFromConfig } from "@/helpers/sites";
@@ -44,6 +48,7 @@ import { useShallow } from "zustand/react/shallow";
 import { useLocation } from "react-router-dom";
 import {
   SidebarContent,
+  SidebarFooter,
   SidebarGroup,
   SidebarGroupContent,
   SidebarMenu,
@@ -394,6 +399,10 @@ export function MainSidebar({
     ]),
   );
   const basicInfo = useBasicState((state) => state.data);
+  const [explicitUiMode, setUiMode] = useUiModeState(
+    useShallow((state) => [state.explicitMode, state.setMode]),
+  );
+  const uiMode = resolveEffectiveUiMode(explicitUiMode, config);
 
   // Read straight from the router instead of mirroring it into state via an
   // effect: it is derived, so the copy only added a render behind the URL.
@@ -720,13 +729,35 @@ export function MainSidebar({
     },
   ];
 
+  const visibleItems = items.filter((item) =>
+    isNavVisibleInMode(item.path, uiMode, config),
+  );
+  const hiddenProCount = items.length - visibleItems.length;
+
   const groups: { key: NavGroup; label: string }[] = [
     { key: "path", label: navI18n("groupPath") },
     { key: "policy", label: navI18n("groupPolicy") },
     { key: "system", label: navI18n("groupSystem") },
   ];
 
-  const matchCount = items.reduce(
+  const visibleGroups = groups
+    .map((group) => {
+      const groupItems = visibleItems.filter((item) => {
+        if (item.group !== group.key) {
+          return false;
+        }
+        if (!activeKeyword) {
+          return true;
+        }
+        const titleHit = item.title.toLowerCase().includes(activeKeyword);
+        const childHit = (item.children?.length ?? 0) > 0;
+        return titleHit || childHit;
+      });
+      return { ...group, items: groupItems };
+    })
+    .filter((group) => group.items.length > 0);
+
+  const matchCount = visibleItems.reduce(
     (total, item) => total + (item.children?.length ?? 0),
     0,
   );
@@ -771,7 +802,8 @@ export function MainSidebar({
   };
 
   return (
-    <SidebarContent className={className}>
+    <>
+      <SidebarContent className={className}>
       <SidebarGroup>
         {expanded ? (
           <div className="relative m-2 mt-0">
@@ -906,23 +938,7 @@ export function MainSidebar({
             {navI18n("searchEmpty")}
           </p>
         )}
-        {groups.map((group, groupIdx) => {
-          // While searching, drop parents with no matching children (and bare
-          // leaf items whose own title does not match) so the list stays tight.
-          const groupItems = items.filter((item) => {
-            if (item.group !== group.key) {
-              return false;
-            }
-            if (!activeKeyword) {
-              return true;
-            }
-            const titleHit = item.title.toLowerCase().includes(activeKeyword);
-            const childHit = (item.children?.length ?? 0) > 0;
-            return titleHit || childHit;
-          });
-          if (groupItems.length === 0) {
-            return null;
-          }
+        {visibleGroups.map((group, groupIdx) => {
           return (
             <SidebarGroupContent key={group.key}>
               {expanded ? (
@@ -940,7 +956,7 @@ export function MainSidebar({
                 )
               )}
               <SidebarMenu>
-                {groupItems.map((item) => {
+                {group.items.map((item) => {
                   const isActive =
                     item.variant === "default" ||
                     (item.path !== HOME && pathname.startsWith(item.path));
@@ -996,5 +1012,68 @@ export function MainSidebar({
         })}
       </SidebarGroup>
     </SidebarContent>
+    <SidebarFooter className="border-t border-sidebar-border/80 p-2">
+      {expanded ? (
+        <div className="space-y-1.5">
+          <div
+            className="grid grid-cols-2 gap-0.5 rounded-lg border border-sidebar-border bg-background/50 p-0.5 dark:bg-canvas/70"
+            role="group"
+            aria-label={navI18n("uiModeLabel")}
+          >
+            {(["simple", "pro"] as const).map((modeOption) => {
+              const active = uiMode === modeOption;
+              return (
+                <button
+                  key={modeOption}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => setUiMode(modeOption)}
+                  className={cn(
+                    "cursor-pointer rounded-md px-2 py-1 text-xs font-medium transition-[color,background-color,transform] duration-150 ease-out active:scale-[0.98]",
+                    active
+                      ? "bg-card text-foreground shadow-2xs dark:bg-surface-subtle"
+                      : "text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  {modeOption === "simple"
+                    ? navI18n("uiModeSimple")
+                    : navI18n("uiModePro")}
+                </button>
+              );
+            })}
+          </div>
+          {uiMode === "simple" && hiddenProCount > 0 && (
+            <p className="px-1 text-[11px] leading-snug text-muted-foreground">
+              {navI18n("uiModeSimpleHint", { count: hiddenProCount })}
+            </p>
+          )}
+        </div>
+      ) : (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <button
+              type="button"
+              onClick={() => setUiMode(uiMode === "simple" ? "pro" : "simple")}
+              aria-label={navI18n("uiModeToggleTooltip", {
+                mode:
+                  uiMode === "simple"
+                    ? navI18n("uiModePro")
+                    : navI18n("uiModeSimple"),
+              })}
+              className="mx-auto flex size-8 cursor-pointer items-center justify-center rounded-md border border-sidebar-border bg-card/70 text-[11px] font-semibold text-sidebar-foreground transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
+            >
+              {uiMode === "simple" ? "S" : "P"}
+            </button>
+          </TooltipTrigger>
+          <TooltipContent side="right" align="center" sideOffset={8}>
+            {navI18n("uiModeLabel")}:{" "}
+            {uiMode === "simple"
+              ? navI18n("uiModeSimple")
+              : navI18n("uiModePro")}
+          </TooltipContent>
+        </Tooltip>
+      )}
+    </SidebarFooter>
+  </>
   );
 }

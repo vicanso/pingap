@@ -1,10 +1,18 @@
 import * as React from "react";
-import { Check, Search, X } from "lucide-react";
+import { Check, ChevronDown, ChevronUp, Search, X } from "lucide-react";
 import { pascal } from "radash";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { ExFormOption, PluginCategory } from "@/constants";
 import { useI18n } from "@/i18n";
 import { cn } from "@/lib/utils";
+import useConfigState from "@/states/config";
+import useUiModeState, {
+  isSimplePluginCategory,
+  partitionPluginCategories,
+  resolveEffectiveUiMode,
+} from "@/states/ui-mode";
 
 type PluginGroupId = "auth" | "guard" | "traffic" | "content" | "system";
 type GroupFilter = "all" | PluginGroupId;
@@ -91,8 +99,13 @@ export function PluginCategoryPicker({
   onChange,
 }: PluginCategoryPickerProps) {
   const pluginI18n = useI18n("plugin");
+  const configData = useConfigState((state) => state.data);
+  const explicitUiMode = useUiModeState((state) => state.explicitMode);
+  const uiMode = resolveEffectiveUiMode(explicitUiMode, configData);
+
   const [query, setQuery] = React.useState("");
   const [group, setGroup] = React.useState<GroupFilter>("all");
+  const [showAllPro, setShowAllPro] = React.useState(false);
 
   const normalized = React.useMemo(() => {
     return options.map((opt) => {
@@ -104,28 +117,45 @@ export function PluginCategoryPicker({
         slug,
         displayName,
         group: itemGroup,
+        isSimple: isSimplePluginCategory(slug),
       };
     });
   }, [options]);
 
+  const partitioned = React.useMemo(
+    () =>
+      partitionPluginCategories(normalized, (item) => item.slug, uiMode, value),
+    [normalized, uiMode, value],
+  );
+
+  const searching = query.trim().length > 0;
+  // In Simple mode, keep common solo-dev plugins (+ active selection) first and
+  // tuck remaining pro plugins behind a 1-click toggle unless searching.
+  const visiblePool = React.useMemo(() => {
+    if (uiMode === "pro" || showAllPro || searching) {
+      return [...partitioned.primary, ...partitioned.proExtras];
+    }
+    return partitioned.primary;
+  }, [uiMode, showAllPro, searching, partitioned]);
+
   const groupCounts = React.useMemo(() => {
     const counts: Record<GroupFilter, number> = {
-      all: normalized.length,
+      all: visiblePool.length,
       auth: 0,
       guard: 0,
       traffic: 0,
       content: 0,
       system: 0,
     };
-    for (const item of normalized) {
+    for (const item of visiblePool) {
       counts[item.group] += 1;
     }
     return counts;
-  }, [normalized]);
+  }, [visiblePool]);
 
   const filtered = React.useMemo(() => {
     const q = query.trim().toLowerCase();
-    return normalized.filter((item) => {
+    return visiblePool.filter((item) => {
       if (group !== "all" && item.group !== group) {
         return false;
       }
@@ -137,7 +167,16 @@ export function PluginCategoryPicker({
         item.displayName.toLowerCase().includes(q)
       );
     });
-  }, [normalized, group, query]);
+  }, [visiblePool, group, query]);
+
+  const hiddenProCount = React.useMemo(() => {
+    if (uiMode === "pro" || showAllPro || searching) {
+      return 0;
+    }
+    return partitioned.proExtras.filter(
+      (item) => group === "all" || item.group === group,
+    ).length;
+  }, [uiMode, showAllPro, searching, partitioned.proExtras, group]);
 
   return (
     <div className="space-y-3">
@@ -221,14 +260,24 @@ export function PluginCategoryPicker({
                   disabled && "pointer-events-none opacity-60",
                 )}
               >
-                <span className="min-w-0">
-                  <span
-                    className={cn(
-                      "block truncate text-[13px] font-medium",
-                      selected ? "text-foreground" : "text-foreground/90",
+                <span className="min-w-0 flex-1">
+                  <span className="flex items-center gap-1.5">
+                    <span
+                      className={cn(
+                        "block truncate text-[13px] font-medium",
+                        selected ? "text-foreground" : "text-foreground/90",
+                      )}
+                    >
+                      {item.displayName}
+                    </span>
+                    {uiMode === "simple" && !item.isSimple && (
+                      <Badge
+                        variant="outline"
+                        className="shrink-0 px-1 py-0 text-[10px] font-normal text-muted-foreground"
+                      >
+                        {pluginI18n("proBadge")}
+                      </Badge>
                     )}
-                  >
-                    {item.displayName}
                   </span>
                   <span className="machine block truncate text-[11.5px] text-muted-foreground">
                     {item.slug}
@@ -249,6 +298,36 @@ export function PluginCategoryPicker({
           })}
         </div>
       )}
+
+      {uiMode === "simple" &&
+        !searching &&
+        partitioned.proExtras.length > 0 &&
+        (hiddenProCount > 0 || showAllPro) && (
+          <div className="flex items-center pt-0.5">
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              disabled={disabled}
+              className="h-7 cursor-pointer gap-1.5 px-2 text-xs text-muted-foreground hover:text-foreground"
+              onClick={() => setShowAllPro((prev) => !prev)}
+            >
+              {showAllPro ? (
+                <>
+                  <ChevronUp className="size-3.5" />
+                  <span>{pluginI18n("showSimplePluginsOnly")}</span>
+                </>
+              ) : (
+                <>
+                  <ChevronDown className="size-3.5" />
+                  <span>
+                    {pluginI18n("showAllProPlugins", { count: hiddenProCount })}
+                  </span>
+                </>
+              )}
+            </Button>
+          </div>
+        )}
     </div>
   );
 }

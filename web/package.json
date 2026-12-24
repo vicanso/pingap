@@ -8,7 +8,7 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "lint": "eslint .",
-    "test": "node --test src/helpers/*.test.ts",
+    "test": "node --test src/helpers/*.test.ts src/states/*.test.ts",
     "preview": "vite preview",
     "shadcn": "npx shadcn@latest add -o alert-dialog badge button card checkbox command dialog dropdown-menu form input label popover radio-group select separator sheet sidebar skeleton sonner switch tabs textarea tooltip item scroll-area"
   },
