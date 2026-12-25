@@ -977,10 +977,14 @@ impl Parser {
     ) -> BytesMut {
         let mut buf = BytesMut::with_capacity(self.capacity);
         // Only read each clock when a tag actually needs it.
-        let now_ms = self.needs_timestamp.then(|| {
-            (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000)
-                as i64
-        });
+        let now_ms = if self.needs_timestamp {
+            Some(
+                (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000)
+                    as i64,
+            )
+        } else {
+            None
+        };
         let latency = self.needs_latency.then(|| {
             ctx.timing.completed_elapsed.unwrap_or_else(|| {
                 Instant::now().saturating_duration_since(ctx.timing.created_at)
