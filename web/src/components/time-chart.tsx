@@ -64,20 +64,25 @@ function spansMultipleDays(times: number[]): boolean {
   );
 }
 
-function formatTickTime(epochSec: number, multiDay: boolean): string {
+function formatPointTime(
+  epochSec: number,
+  multiDay: boolean,
+  withSeconds = false,
+): string {
   const date = new Date(epochSec * 1000);
   const pad = (n: number) => n.toString().padStart(2, "0");
   const hm = `${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  const clock = withSeconds ? `${hm}:${pad(date.getSeconds())}` : hm;
   if (!multiDay) {
-    return hm;
+    return clock;
   }
-  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${hm}`;
+  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${clock}`;
 }
 
 /**
  * A line for each series over the same times, drawn in SVG: no chart
  * library for two charts. The legend shows the values of the point under
- * the pointer, and the 1m summary (or last point) otherwise.
+ * the pointer (or keyboard scrubber), and the 1m summary (or last point) otherwise.
  */
 export function TimeChart({
   title,
@@ -89,11 +94,19 @@ export function TimeChart({
   defaultTimeLabel,
 }: TimeChartProps) {
   const [hovered, setHovered] = React.useState<number | null>(null);
+  const [keyboardScrubbing, setKeyboardScrubbing] = React.useState(false);
   const count = times.length;
   const lastIndex = Math.max(0, count - 1);
   // Not held to a floor of 1: a tenth of a request a second is a line,
   // not a flat one at the bottom.
-  const rawMax = Math.max(0, ...series.flatMap((item) => item.values));
+  let rawMax = 0;
+  for (const item of series) {
+    for (const v of item.values) {
+      if (v > rawMax) {
+        rawMax = v;
+      }
+    }
+  }
   const scaleMax = niceMax(rawMax);
   const topPad = 6;
   const bottomPad = 2;
@@ -111,25 +124,78 @@ export function TimeChart({
       return;
     }
     const ratio = (event.clientX - rect.left) / rect.width;
+    setKeyboardScrubbing(false);
     setHovered(
       Math.min(count - 1, Math.max(0, Math.round(ratio * (count - 1)))),
     );
+  };
+
+  const clearScrub = () => {
+    setHovered(null);
+    setKeyboardScrubbing(false);
+  };
+
+  const onKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (count === 0) {
+      return;
+    }
+    if (event.key === "ArrowLeft") {
+      event.preventDefault();
+      setKeyboardScrubbing(true);
+      setHovered((prev) => (prev === null ? lastIndex : Math.max(0, prev - 1)));
+    } else if (event.key === "ArrowRight") {
+      event.preventDefault();
+      setKeyboardScrubbing(true);
+      setHovered((prev) => (prev === null ? 0 : Math.min(lastIndex, prev + 1)));
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      setKeyboardScrubbing(true);
+      setHovered(0);
+    } else if (event.key === "End") {
+      event.preventDefault();
+      setKeyboardScrubbing(true);
+      setHovered(lastIndex);
+    } else if (event.key === "Escape" && hovered !== null) {
+      event.preventDefault();
+      clearScrub();
+    }
   };
 
   const multiDay = spansMultipleDays(times);
   const time =
     hovered !== null
       ? times[hovered]
-        ? multiDay
-          ? formatTickTime(times[hovered], true)
-          : new Date(times[hovered] * 1000).toLocaleTimeString()
+        ? formatPointTime(times[hovered], multiDay, true)
         : ""
       : (defaultTimeLabel ??
         (times[lastIndex]
-          ? multiDay
-            ? formatTickTime(times[lastIndex], true)
-            : new Date(times[lastIndex] * 1000).toLocaleTimeString()
+          ? formatPointTime(times[lastIndex], multiDay, true)
           : ""));
+
+  const seriesSummaries = series.map((item) => {
+    if (item.values.length === 0) {
+      return item.label;
+    }
+    let minVal = item.values[0];
+    let maxVal = item.values[0];
+    for (let i = 1; i < item.values.length; i++) {
+      const val = item.values[i];
+      if (val < minVal) minVal = val;
+      if (val > maxVal) maxVal = val;
+    }
+    const latestVal = item.values[item.values.length - 1];
+    return `${item.label} min ${format(minVal)}, max ${format(maxVal)}, latest ${format(latestVal)}`;
+  });
+  const ariaSummary =
+    seriesSummaries.length > 0
+      ? `${title} — ${seriesSummaries.join("; ")}`
+      : title;
+  const activePointSummary =
+    keyboardScrubbing && hovered !== null && times[hovered]
+      ? `${formatPointTime(times[hovered], multiDay, true)}: ${series
+          .map((item) => `${item.label} ${format(item.values[hovered] ?? 0)}`)
+          .join(", ")}`
+      : "";
 
   const midLineY = y(scaleMax / 2);
 
@@ -163,17 +229,26 @@ export function TimeChart({
           {format(scaleMax)}
         </span>
         <div
-          className="relative"
+          tabIndex={0}
+          role="img"
+          aria-label={ariaSummary}
+          style={{ touchAction: "pan-y" }}
+          className="relative touch-pan-y rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
           onPointerMove={onMove}
-          onPointerLeave={() => setHovered(null)}
+          onPointerLeave={clearScrub}
+          onPointerCancel={clearScrub}
+          onBlur={clearScrub}
+          onKeyDown={onKeyDown}
         >
+          <span className="sr-only" aria-live="polite">
+            {activePointSummary}
+          </span>
           <svg
             viewBox={`0 0 ${WIDTH} ${height}`}
             preserveAspectRatio="none"
             className="block w-full"
             style={{ height }}
-            role="img"
-            aria-label={title}
+            aria-hidden="true"
           >
             <line
               x1={0}
@@ -225,16 +300,13 @@ export function TimeChart({
         </div>
         {count >= 2 && (
           <div className="figure mt-1 flex items-center justify-between text-[11px] leading-4 text-muted-foreground">
-            <span>{formatTickTime(times[0], multiDay)}</span>
+            <span>{formatPointTime(times[0], multiDay)}</span>
             {count >= 3 && (
               <span>
-                {formatTickTime(
-                  times[Math.floor((count - 1) / 2)],
-                  multiDay,
-                )}
+                {formatPointTime(times[Math.floor((count - 1) / 2)], multiDay)}
               </span>
             )}
-            <span>{formatTickTime(times[lastIndex], multiDay)}</span>
+            <span>{formatPointTime(times[lastIndex], multiDay)}</span>
           </div>
         )}
       </div>

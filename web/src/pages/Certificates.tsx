@@ -17,7 +17,13 @@ import {
   newStringOptions,
   newBooleanOptions,
 } from "@/constants";
-import { daysUntil, formatError, omitEmptyArrayString } from "@/helpers/util";
+import {
+  copyToClipboard,
+  daysUntil,
+  formatError,
+  omitEmptyArrayString,
+} from "@/helpers/util";
+import { findCertificateMatchedDomains } from "@/helpers/config-relations";
 import { cn } from "@/lib/utils";
 import { useSearchParams } from "react-router-dom";
 import { useShallow } from "zustand/react/shallow";
@@ -129,8 +135,12 @@ function LocalCaDownloadAction() {
               size="sm"
               className="cursor-pointer gap-1.5"
               onClick={async () => {
-                await navigator.clipboard.writeText(instructions).catch(() => undefined);
-                toast.success(rootI18n("header.copied"));
+                const ok = await copyToClipboard(instructions);
+                if (ok) {
+                  toast.success(rootI18n("header.copied"));
+                } else {
+                  toast.error(rootI18n("copyConfigFail"));
+                }
               }}
             >
               <ClipboardCopy className="size-3.5" />
@@ -151,6 +161,51 @@ function getCertificateConfig(
     return {} as Certificate;
   }
   return (certificates[name] || {}) as Certificate;
+}
+
+type CertSourceFilter = "all" | "acme" | "local_ca" | "custom";
+
+const CERT_COMMON_KEYS = new Set(["name", "domains", "is_default", "remark"]);
+const CERT_ACME_KEYS = new Set([
+  "acme",
+  "dns_challenge",
+  "tls_alpn_challenge",
+  "dns_provider",
+  "dns_service_url",
+  "is_ca",
+  "buffer_days",
+  "acme_directory",
+  "acme_ca",
+  "acme_eab_kid",
+  "acme_eab_hmac",
+  "acme_contact",
+  "acme_key_type",
+  "ocsp_stapling",
+]);
+const CERT_LOCAL_CA_KEYS = new Set(["local_ca", "is_ca", "buffer_days"]);
+const CERT_CUSTOM_KEYS = new Set([
+  "tls_cert",
+  "tls_key",
+  "is_ca",
+  "ocsp_stapling",
+]);
+const CERT_CLIENT_TLS_KEYS = new Set([
+  "tls_client_auth",
+  "tls_client_ca",
+  "tls_client_crl",
+]);
+
+function detectCertSourceFilter(cert: Certificate): CertSourceFilter {
+  if (cert.local_ca) {
+    return "local_ca";
+  }
+  if (cert.acme) {
+    return "acme";
+  }
+  if (cert.tls_cert || cert.tls_key) {
+    return "custom";
+  }
+  return "all";
 }
 
 function formatExpiry(notAfter: number) {
@@ -252,6 +307,10 @@ export default function Certificates() {
 
   const certFormKey = `${currentCertificate}-${version}`;
   const exFormRef = React.useRef<ExFormHandle | null>(null);
+  const [sourceFilterState, setSourceFilterState] = React.useState<{
+    formKey: string;
+    filter: CertSourceFilter;
+  } | null>(null);
   const [patchState, setPatchState] = React.useState<{
     formKey: string;
     patch: Record<string, unknown>;
@@ -385,13 +444,26 @@ export default function Certificates() {
   }
 
   const handleSelectCertificate = (name: string) => {
-    searchParams.set("name", name);
-    setSearchParams(searchParams);
+    const wasCreate = currentCertificate === newCertificate;
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        next.set("name", name);
+        return next;
+      },
+      wasCreate ? { replace: true } : undefined,
+    );
   };
 
   const backToList = () => {
-    searchParams.delete("name");
-    setSearchParams(searchParams);
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        next.delete("name");
+        return next;
+      },
+      { replace: true },
+    );
   };
 
   const certificateConfig = getCertificateConfig(
@@ -694,13 +766,58 @@ export default function Certificates() {
     });
   }
 
-  const defaultShow = sortIntoSections(
+  const allDefaultShow = sortIntoSections(
     items,
     [sec.basic, sec.pem, sec.clientTls],
-    [sec.basic],
+    [sec.basic, sec.pem],
   );
 
-  const schema = z.object({});
+  const initialSourceFilter =
+    currentCertificate === newCertificate
+      ? "all"
+      : detectCertSourceFilter(certificateConfig);
+  const sourceFilter =
+    sourceFilterState && sourceFilterState.formKey === certFormKey
+      ? sourceFilterState.filter
+      : initialSourceFilter;
+
+  const visibleItems =
+    sourceFilter === "all"
+      ? items
+      : items.filter((item) => {
+          if (
+            CERT_COMMON_KEYS.has(item.name) ||
+            CERT_CLIENT_TLS_KEYS.has(item.name)
+          ) {
+            return true;
+          }
+          if (sourceFilter === "acme") {
+            return CERT_ACME_KEYS.has(item.name);
+          }
+          if (sourceFilter === "local_ca") {
+            return CERT_LOCAL_CA_KEYS.has(item.name);
+          }
+          return CERT_CUSTOM_KEYS.has(item.name);
+        });
+
+  const defaultShow =
+    initialSourceFilter === "all" && sourceFilter === "all"
+      ? allDefaultShow
+      : 0;
+
+  const schema = z.object({
+    ...(currentCertificate === newCertificate
+      ? {
+          name: z
+            .string()
+            .trim()
+            .min(1, {
+              error: () =>
+                i18n("nameRequired", { defaultValue: "Name is required" }),
+            }),
+        }
+      : {}),
+  });
   const onRemove = async () => {
     return remove("certificate", currentCertificate).then(() => {
       backToList();
@@ -708,6 +825,10 @@ export default function Certificates() {
   };
 
   const info = infos[currentCertificate];
+  const matchedDomains =
+    currentCertificate !== newCertificate
+      ? findCertificateMatchedDomains(config, currentCertificate)
+      : [];
   const liveCert: Certificate = {
     ...certificateConfig,
     ...(livePatch as Partial<Certificate>),
@@ -812,6 +933,16 @@ export default function Certificates() {
               mono: true,
             },
             {
+              label: i18n("certMatchedDomains", {
+                defaultValue: "Matched Domains",
+              }),
+              value:
+                matchedDomains.length > 0
+                  ? matchedDomains.join(", ")
+                  : undefined,
+              mono: true,
+            },
+            {
               label: certificateI18n("sanDomains"),
               value: info?.domains?.length
                 ? info.domains.join(", ")
@@ -912,11 +1043,60 @@ export default function Certificates() {
           />
         </div>
       )}
+      <div className="mb-4 flex flex-wrap items-center gap-2">
+        <div
+          role="group"
+          className="inline-flex flex-wrap items-center gap-0.5 rounded-lg border border-border bg-muted/75 p-[3px] dark:bg-input-surface"
+        >
+          {(
+            [
+              [
+                "all",
+                i18n("certSourceFilterAll", { defaultValue: "All Fields" }),
+              ],
+              [
+                "acme",
+                i18n("certSourceFilterAcme", { defaultValue: "ACME Auto" }),
+              ],
+              [
+                "local_ca",
+                i18n("certSourceFilterLocalCa", {
+                  defaultValue: "Local Dev CA",
+                }),
+              ],
+              [
+                "custom",
+                i18n("certSourceFilterCustom", { defaultValue: "Custom PEM" }),
+              ],
+            ] as const
+          ).map(([value, label]) => {
+            const active = sourceFilter === value;
+            return (
+              <button
+                key={value}
+                type="button"
+                aria-pressed={active}
+                onClick={() =>
+                  setSourceFilterState({ formKey: certFormKey, filter: value })
+                }
+                className={cn(
+                  "cursor-pointer rounded-md px-2.5 py-1 text-xs font-medium transition-[color,background-color,box-shadow,transform] duration-150 ease-out active:scale-[0.98]",
+                  active
+                    ? "bg-card text-foreground shadow-2xs dark:bg-surface-subtle"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                {label}
+              </button>
+            );
+          })}
+        </div>
+      </div>
       <ExForm
         formRef={exFormRef}
         category="certificate"
         key={certFormKey}
-        items={items}
+        items={visibleItems}
         schema={schema}
         defaultShow={defaultShow}
         onValueChange={(nextPatch) => {
@@ -924,19 +1104,22 @@ export default function Certificates() {
         }}
         onRemove={currentCertificate === newCertificate ? undefined : onRemove}
         onSave={async (value) => {
-          let name = currentCertificate;
-          if (name === newCertificate) {
-            name = value["name"] as string;
-          }
+          const isCreate = currentCertificate === newCertificate;
+          const name = isCreate
+            ? String(value["name"] || "").trim()
+            : currentCertificate;
           // The form only carries the fields it shows, and the server replaces
           // the whole entry with what it receives. Start from the loaded entry
           // so fields the form has no item for survive a save. Merged before
           // empty values are dropped, so a field cleared in the form is still
           // removed.
-          const data = {
+          const data: Record<string, unknown> = {
             ...(config.certificates || {})[currentCertificate],
             ...value,
           };
+          if (isCreate) {
+            delete data.name;
+          }
           omitEmptyArrayString(data);
           await update("certificate", name, data);
           handleSelectCertificate(name);

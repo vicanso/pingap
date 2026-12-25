@@ -18,6 +18,7 @@ import useConfigState, {
 } from "@/states/config";
 import { ConfigConflictDialog } from "@/components/config-conflict-dialog";
 import { ExForm, ExFormItem } from "@/components/ex-form";
+import { sortIntoSections } from "@/components/ex-form-sections";
 import { z } from "zod";
 import { useI18n } from "@/i18n";
 import {
@@ -62,8 +63,8 @@ import { cn } from "@/lib/utils";
 export default function Basic() {
   const { t } = useTranslation();
   const basicI18n = useI18n("basic");
-  const [basicInfo, restartProcess] = useBasicState(
-    useShallow((state) => [state.data, state.restart]),
+  const [basicInfo, fetchBasicInfo, restartProcess] = useBasicState(
+    useShallow((state) => [state.data, state.fetch, state.restart]),
   );
   const [config, initialized, update, version, reloadLatest, runForceWrite] =
     useConfigState(
@@ -187,6 +188,7 @@ export default function Basic() {
       defaultValue: basic.threads,
       span: 3,
       section: sec.core,
+      restartRequired: true,
       category: ExFormItemCategory.NUMBER,
     },
     {
@@ -197,6 +199,7 @@ export default function Basic() {
       defaultValue: basic.max_blocking_threads,
       span: 3,
       section: sec.core,
+      restartRequired: true,
       category: ExFormItemCategory.NUMBER,
     },
     {
@@ -207,6 +210,7 @@ export default function Basic() {
       defaultValue: basic.work_stealing,
       span: 3,
       section: sec.core,
+      restartRequired: true,
       category: ExFormItemCategory.RADIOS,
       options: newBooleanOptions(true),
     },
@@ -270,6 +274,7 @@ export default function Basic() {
       defaultValue: basic.upstream_keepalive_pool_size,
       span: 6,
       section: sec.core,
+      restartRequired: true,
       category: ExFormItemCategory.NUMBER,
     },
     // ── Logging ───────────────────────────────────────────
@@ -310,6 +315,7 @@ export default function Basic() {
       defaultValue: basic.log_buffered_size,
       span: 6,
       section: sec.logging,
+      restartRequired: true,
       category: ExFormItemCategory.TEXT,
     },
     {
@@ -358,6 +364,7 @@ export default function Basic() {
       defaultValue: basic.grace_period,
       span: 3,
       section: sec.process,
+      restartRequired: true,
       category: ExFormItemCategory.TEXT,
     },
     {
@@ -368,6 +375,7 @@ export default function Basic() {
       defaultValue: basic.graceful_shutdown_timeout,
       span: 3,
       section: sec.process,
+      restartRequired: true,
       category: ExFormItemCategory.TEXT,
     },
     {
@@ -557,8 +565,9 @@ export default function Basic() {
       tips: basicI18n("webhookSecretTips"),
       defaultValue: basic.webhook_secret,
       span: 6,
+      notTrim: true,
       section: sec.notify,
-      category: ExFormItemCategory.TEXT,
+      category: ExFormItemCategory.PASSWORD,
     },
     {
       name: "webhook_headers",
@@ -737,9 +746,11 @@ export default function Basic() {
     category: ExFormItemCategory.TEXTAREA,
   });
 
-  // What is shown before "more settings": the first 13 items, which are
-  // the Core section and the first two of Logging.
-  const defaultShow = 13;
+  const defaultShow = sortIntoSections(
+    items,
+    [sec.core, sec.logging, sec.process, sec.notify, sec.advanced],
+    [sec.core, sec.logging],
+  );
 
   const schema = z.object({
     name: z.string().optional(),
@@ -774,8 +785,7 @@ export default function Basic() {
     auto_backup_max_count: newZodNumber()
       .optional()
       .refine(
-        (val) =>
-          !val || /^\$(?:ENV|FILE):.+/.test(val) || Number(val) >= 1,
+        (val) => !val || /^\$(?:ENV|FILE):.+/.test(val) || Number(val) >= 1,
         {
           error: () => basicI18n("autoBackupMaxCountMin"),
         },
@@ -884,9 +894,10 @@ export default function Basic() {
                     onClick: () => {
                       const toastId = toast.loading(t("restartPending"));
                       restartProcess()
-                        .then(() =>
-                          toast.success(t("restartSuccess"), { id: toastId }),
-                        )
+                        .then(async () => {
+                          await fetchBasicInfo().catch(() => undefined);
+                          toast.success(t("restartSuccess"), { id: toastId });
+                        })
                         .catch((err) =>
                           toast.error(t("restartFail"), {
                             id: toastId,
@@ -968,11 +979,7 @@ export default function Basic() {
                 </p>
                 <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
                   {presetMeta.map(({ id, title, desc, Icon, recommended }) => {
-                    const diffs = diffResourcePreset(
-                      basic,
-                      id,
-                      basicInfo.cpus,
-                    );
+                    const diffs = diffResourcePreset(basic, id, basicInfo.cpus);
                     const isActive = diffs.length === 0;
                     return (
                       <div

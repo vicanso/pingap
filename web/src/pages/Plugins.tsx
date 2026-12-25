@@ -2,7 +2,7 @@ import { Check, Database, LoaderCircle, PlugZap } from "lucide-react";
 import { toast } from "sonner";
 import { LoadingPage } from "@/components/loading";
 import useConfigState from "@/states/config";
-import { ExForm, ExFormItem } from "@/components/ex-form";
+import { ExForm, ExFormItem, type ExFormHandle } from "@/components/ex-form";
 import { z } from "zod";
 import { useI18n } from "@/i18n";
 import React from "react";
@@ -18,6 +18,7 @@ import { useShallow } from "zustand/react/shallow";
 import useBasicState from "@/states/basic";
 import {
   formatError,
+  newZodBytes,
   newZodDuration,
   omitEmptyArrayString,
 } from "@/helpers/util";
@@ -37,6 +38,16 @@ import { ConfigEntitySummary } from "@/components/config-entity-summary";
 import { sortIntoSections } from "@/components/ex-form-sections";
 import { PluginPresetDialog } from "@/components/plugin-preset-dialog";
 import { Button } from "@/components/ui/button";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import {
   Popover,
   PopoverContent,
@@ -82,6 +93,11 @@ export default function Plugins() {
     (pluginConfig.category as string) || "",
   );
   const [draftName, setDraftName] = React.useState("");
+  const [pendingCategory, setPendingCategory] = React.useState<string | null>(
+    null,
+  );
+  const exFormRef = React.useRef<ExFormHandle | null>(null);
+  const hasEditedOptionsRef = React.useRef(false);
   const [mountOpen, setMountOpen] = React.useState(false);
   const [mountingLoc, setMountingLoc] = React.useState<string | null>(null);
 
@@ -146,14 +162,32 @@ export default function Plugins() {
 
   const handleSelectPlugin = (name: string) => {
     const conf = getPluginConfig(name, config.plugins);
-    setCurrentCategory(conf.category as string);
-    searchParams.set("name", name);
-    setSearchParams(searchParams);
+    const wasCreate = currentPlugin === newPlugin;
+    hasEditedOptionsRef.current = false;
+    setPendingCategory(null);
+    setCurrentCategory((conf.category as string) || "");
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        next.set("name", name);
+        return next;
+      },
+      wasCreate ? { replace: true } : undefined,
+    );
   };
 
   const backToList = () => {
-    searchParams.delete("name");
-    setSearchParams(searchParams);
+    hasEditedOptionsRef.current = false;
+    setPendingCategory(null);
+    setDraftName("");
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        next.delete("name");
+        return next;
+      },
+      { replace: true },
+    );
   };
 
   const sec = {
@@ -247,10 +281,21 @@ export default function Plugins() {
   const defaultShow = sortIntoSections(
     items,
     [sec.basic, sec.options],
-    [sec.basic],
+    [sec.basic, sec.options],
   );
 
   const schema = z.object({
+    ...(currentPlugin === newPlugin
+      ? {
+          _name_: z
+            .string()
+            .trim()
+            .min(1, {
+              error: () =>
+                i18n("nameRequired", { defaultValue: "Name is required" }),
+            }),
+        }
+      : {}),
     step: z.string().optional(),
     timeout: newZodDuration().optional(),
     jwks_ttl: newZodDuration().optional(),
@@ -262,6 +307,20 @@ export default function Plugins() {
     ban_duration: newZodDuration().optional(),
     window: newZodDuration().optional(),
     refresh_interval: newZodDuration().optional(),
+    max_ttl: newZodDuration().optional(),
+    max_file_size: newZodBytes().optional(),
+    slice_size: newZodBytes().optional(),
+    interval: newZodDuration().optional(),
+    max_age: newZodDuration().optional(),
+    ttl: newZodDuration().optional(),
+    max_size: newZodBytes().optional(),
+    lock_age: newZodDuration().optional(),
+    lock_timeout: newZodDuration().optional(),
+    stale_while_revalidate: newZodDuration().optional(),
+    stale_if_error: newZodDuration().optional(),
+    ip_fail_window: newZodDuration().optional(),
+    cooldown: newZodDuration().optional(),
+    rate: newZodBytes().optional(),
   });
   let key = `${currentPlugin}-${version}`;
   if (currentPlugin == newPlugin) {
@@ -329,7 +388,9 @@ export default function Plugins() {
           <div className="flex flex-wrap items-center gap-2">
             {category === "cache" && (
               <Button type="button" variant="outline" size="sm" asChild>
-                <Link to={`${CACHE}?plugin=${encodeURIComponent(currentPlugin)}`}>
+                <Link
+                  to={`${CACHE}?plugin=${encodeURIComponent(currentPlugin)}`}
+                >
                   <Database className="size-3.5" />
                   {pluginI18n("manageCache")}
                 </Link>
@@ -447,6 +508,7 @@ export default function Plugins() {
         />
       )}
       <ExForm
+        formRef={exFormRef}
         category="plugin"
         key={key}
         items={items}
@@ -465,17 +527,30 @@ export default function Plugins() {
           ) {
             setDraftName(value["_name_"]);
           }
-          const category = value.category as string;
-          if (category && category !== currentCategory) {
-            setCurrentCategory(category);
+          hasEditedOptionsRef.current = Object.keys(value).some(
+            (k) => k !== "_name_" && k !== "category",
+          );
+          const nextCategory = value.category as string;
+          if (nextCategory && nextCategory !== currentCategory) {
+            if (
+              currentPlugin === newPlugin &&
+              currentCategory &&
+              hasEditedOptionsRef.current
+            ) {
+              exFormRef.current?.applyValues({ category: currentCategory });
+              setPendingCategory(nextCategory);
+            } else {
+              hasEditedOptionsRef.current = false;
+              setCurrentCategory(nextCategory);
+            }
           }
         }}
         onRemove={currentPlugin === newPlugin ? undefined : onRemove}
         onSave={async (value) => {
-          let name = currentPlugin;
-          if (name === newPlugin) {
-            name = value["_name_"] as string;
-          }
+          const isCreate = currentPlugin === newPlugin;
+          const name = isCreate
+            ? String(value["_name_"] || "").trim()
+            : currentPlugin;
           delete value["_name_"];
           const data = {
             ...pluginConfig,
@@ -483,13 +558,56 @@ export default function Plugins() {
           };
           omitEmptyArrayString(data);
           await update("plugin", name, data);
-          if (currentPlugin === newPlugin) {
+          hasEditedOptionsRef.current = false;
+          if (isCreate) {
             setDraftName("");
             setCurrentCategory("");
           }
           handleSelectPlugin(name);
         }}
       />
+
+      <AlertDialog
+        open={Boolean(pendingCategory)}
+        onOpenChange={(open) => {
+          if (!open) {
+            setPendingCategory(null);
+          }
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              {i18n("switchCategoryConfirmTitle", {
+                defaultValue: "Discard current plugin fields?",
+              })}
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              {i18n("switchCategoryConfirmDesc", {
+                defaultValue:
+                  "Switching the plugin category resets the current unsaved option fields.",
+              })}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel className="cursor-pointer">
+              {i18n("cancel")}
+            </AlertDialogCancel>
+            <AlertDialogAction
+              className="cursor-pointer"
+              onClick={() => {
+                if (pendingCategory) {
+                  hasEditedOptionsRef.current = false;
+                  setCurrentCategory(pendingCategory);
+                }
+                setPendingCategory(null);
+              }}
+            >
+              {i18n("confirm")}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </PageShell>
   );
 }

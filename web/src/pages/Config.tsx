@@ -5,7 +5,8 @@ import useConfigState, {
   type ConfigSnapshotItem,
   isConfigConflictError,
 } from "@/states/config";
-import { formatError } from "@/helpers/util";
+import { copyToClipboard, formatError } from "@/helpers/util";
+import HTTPError from "@/helpers/http-error";
 import { useAsync } from "react-async-hook";
 import { toast } from "sonner";
 import { useTranslation } from "react-i18next";
@@ -56,8 +57,18 @@ import { PageShell } from "@/components/page-shell";
 import { recordStoredLastBackupAt } from "@/helpers/onboarding";
 import { goToHome } from "@/routers";
 import React from "react";
-import { useSearchParams } from "react-router-dom";
+import { useBlocker, useSearchParams } from "react-router-dom";
 import useBasicState from "@/states/basic";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { ConfigConflictDialog } from "@/components/config-conflict-dialog";
 import { ConfigDiffDialog } from "@/components/config-diff-dialog";
 import { Loading } from "@/components/loading";
@@ -119,11 +130,15 @@ function isMaskedPassphrase(value?: string | null): boolean {
 function AutoBackupCard({
   basic,
   readOnly,
+  restorePassphrase,
   onConfigUpdated,
+  onRestored,
 }: {
   basic: Basic;
   readOnly: boolean;
+  restorePassphrase?: string;
   onConfigUpdated: () => Promise<void> | void;
+  onRestored?: () => Promise<void> | void;
 }) {
   const { t } = useTranslation();
   const [updateConfig, reloadLatest, runForceWrite] = useConfigState(
@@ -139,6 +154,19 @@ function AutoBackupCard({
   const [loadError, setLoadError] = React.useState<string | null>(null);
   const [runningNow, setRunningNow] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
+  const [downloadingFile, setDownloadingFile] = React.useState<string | null>(
+    null,
+  );
+  const [previewingRestoreFile, setPreviewingRestoreFile] = React.useState<
+    string | null
+  >(null);
+  const [restoringFile, setRestoringFile] = React.useState<string | null>(null);
+  const [autoRestoreState, setAutoRestoreState] = React.useState<{
+    file: string;
+    passphrase: string;
+    summary: BackupDryRunSummary | null;
+    error: string;
+  } | null>(null);
 
   const [intervalValue, setIntervalValue] = React.useState(() =>
     normalizeAutoBackupIntervalSelect(basic.auto_backup_interval),
@@ -348,6 +376,113 @@ function AutoBackupCard({
       });
     } finally {
       setConflictBusy(false);
+    }
+  };
+
+  const handleDownloadAutoBackup = async (fileName: string) => {
+    if (readOnly || downloadingFile) {
+      return;
+    }
+    setDownloadingFile(fileName);
+    try {
+      const res = await request.get<Blob>(
+        `/backup/auto/download?file=${encodeURIComponent(fileName)}`,
+        { responseType: "blob" },
+      );
+      const url = URL.createObjectURL(res.data);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = fileName;
+      document.body.appendChild(anchor);
+      anchor.click();
+      document.body.removeChild(anchor);
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      let description = formatError(err);
+      if (err instanceof HTTPError && err.data instanceof Blob) {
+        try {
+          const text = await err.data.text();
+          const parsed = JSON.parse(text) as { message?: string };
+          if (parsed?.message) {
+            description = parsed.message;
+          }
+        } catch {
+          // ignore blob decode failure
+        }
+      }
+      toast.error(t("configPage.backupExportFail"), { description });
+    } finally {
+      setDownloadingFile(null);
+    }
+  };
+
+  const runAutoRestoreDryRun = async (
+    fileName: string,
+    passphraseValue: string,
+  ) => {
+    if (readOnly || previewingRestoreFile || restoringFile) {
+      return;
+    }
+    setPreviewingRestoreFile(fileName);
+    try {
+      const res = await request.post<BackupDryRunSummary>(
+        "/backup/auto/restore?dry_run=1",
+        {
+          file: fileName,
+          passphrase: passphraseValue || undefined,
+        },
+      );
+      setAutoRestoreState({
+        file: fileName,
+        passphrase: passphraseValue,
+        summary: res.data,
+        error: "",
+      });
+    } catch (err) {
+      const msg = formatError(err);
+      if (
+        status?.encrypted ||
+        msg.toLowerCase().includes("passphrase") ||
+        msg.toLowerCase().includes("decrypt")
+      ) {
+        setAutoRestoreState({
+          file: fileName,
+          passphrase: passphraseValue,
+          summary: null,
+          error: msg,
+        });
+      } else {
+        toast.error(t("configPage.restorePreviewFail"), {
+          description: msg,
+        });
+      }
+    } finally {
+      setPreviewingRestoreFile(null);
+    }
+  };
+
+  const handleConfirmAutoRestore = async () => {
+    if (!autoRestoreState || readOnly || restoringFile) {
+      return;
+    }
+    setRestoringFile(autoRestoreState.file);
+    const toastId = toast.loading(t("configPage.restoring"));
+    try {
+      await request.post("/backup/auto/restore", {
+        file: autoRestoreState.file,
+        passphrase: autoRestoreState.passphrase || undefined,
+      });
+      await onRestored?.();
+      await handleRefresh();
+      setAutoRestoreState(null);
+      toast.success(t("configPage.restoreSuccess"), { id: toastId });
+    } catch (err) {
+      toast.error(t("configPage.restoreFail"), {
+        id: toastId,
+        description: formatError(err),
+      });
+    } finally {
+      setRestoringFile(null);
     }
   };
 
@@ -694,7 +829,14 @@ function AutoBackupCard({
               </div>
             ) : (
               <div className="overflow-hidden rounded-md border border-border">
-                <div className="grid grid-cols-[minmax(0,1fr)_auto_auto] gap-3 border-b border-border bg-surface-subtle px-3 py-2 text-[11px] font-medium text-muted-foreground">
+                <div
+                  className={cn(
+                    "hidden gap-3 border-b border-border bg-surface-subtle px-3 py-2 text-[11px] font-medium text-muted-foreground sm:grid",
+                    readOnly
+                      ? "grid-cols-[minmax(0,1fr)_auto_auto]"
+                      : "grid-cols-[minmax(0,1fr)_auto_auto_auto]",
+                  )}
+                >
                   <span>{t("configPage.autoBackupFileName")}</span>
                   <span className="text-right">
                     {t("configPage.autoBackupFileSize")}
@@ -702,33 +844,257 @@ function AutoBackupCard({
                   <span className="text-right">
                     {t("configPage.autoBackupFileModified")}
                   </span>
+                  {!readOnly && (
+                    <span className="text-right">
+                      {t("diagnostics.colActions")}
+                    </span>
+                  )}
                 </div>
                 <ul className="divide-y divide-border-subtle">
-                  {retainedFiles.map((file) => (
-                    <li
-                      key={file.name}
-                      className="grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-3 px-3 py-2 text-xs"
-                    >
-                      <span
-                        title={file.name}
-                        className="machine min-w-0 truncate font-medium text-foreground"
+                  {retainedFiles.map((file) => {
+                    const effectivePassphrase =
+                      (passphraseMode === "set" ? passphraseInput : "") ||
+                      restorePassphrase ||
+                      "";
+                    const isDownloading = downloadingFile === file.name;
+                    const isPreviewing = previewingRestoreFile === file.name;
+                    const isRestoring = restoringFile === file.name;
+                    return (
+                      <li
+                        key={file.name}
+                        className={cn(
+                          "flex flex-col gap-2 px-3 py-2.5 text-xs sm:grid sm:items-center sm:gap-3",
+                          readOnly
+                            ? "sm:grid-cols-[minmax(0,1fr)_auto_auto]"
+                            : "sm:grid-cols-[minmax(0,1fr)_auto_auto_auto]",
+                        )}
                       >
-                        {file.name}
-                      </span>
-                      <span className="figure text-right text-muted-foreground">
-                        {formatBackupBytes(file.size)}
-                      </span>
-                      <span className="figure text-right text-muted-foreground">
-                        {new Date(file.modified_at * 1000).toLocaleString()}
-                      </span>
-                    </li>
-                  ))}
+                        <span
+                          title={file.name}
+                          className="machine min-w-0 truncate font-medium text-foreground"
+                        >
+                          {file.name}
+                        </span>
+                        <div className="flex flex-wrap items-center justify-between gap-2 sm:contents">
+                          <span className="figure text-right text-muted-foreground">
+                            {formatBackupBytes(file.size)}
+                          </span>
+                          <span className="figure text-right text-muted-foreground">
+                            {new Date(file.modified_at * 1000).toLocaleString()}
+                          </span>
+                        </div>
+                        {!readOnly && (
+                          <div className="flex flex-wrap items-center justify-end gap-1.5">
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              disabled={Boolean(downloadingFile)}
+                              className="h-7 cursor-pointer gap-1 px-2 text-xs"
+                              onClick={() =>
+                                void handleDownloadAutoBackup(file.name)
+                              }
+                            >
+                              {isDownloading ? (
+                                <LoaderCircle className="size-3 animate-spin" />
+                              ) : (
+                                <Download className="size-3" />
+                              )}
+                              {t("autoBackupDownload", {
+                                defaultValue: "Download",
+                              })}
+                            </Button>
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              disabled={
+                                Boolean(previewingRestoreFile) ||
+                                Boolean(restoringFile)
+                              }
+                              className="h-7 cursor-pointer gap-1 px-2 text-xs"
+                              onClick={() =>
+                                void runAutoRestoreDryRun(
+                                  file.name,
+                                  effectivePassphrase,
+                                )
+                              }
+                            >
+                              {isPreviewing || isRestoring ? (
+                                <LoaderCircle className="size-3 animate-spin" />
+                              ) : (
+                                <RotateCcw className="size-3" />
+                              )}
+                              {t("autoBackupRestore", {
+                                defaultValue: "Restore",
+                              })}
+                            </Button>
+                          </div>
+                        )}
+                      </li>
+                    );
+                  })}
                 </ul>
               </div>
             )}
           </div>
         </CardContent>
       </Card>
+
+      <AlertDialog
+        open={Boolean(autoRestoreState)}
+        onOpenChange={(open) => {
+          if (!open && !restoringFile && !previewingRestoreFile) {
+            setAutoRestoreState(null);
+          }
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              {t("configPage.restoreConfirmButton")}
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              <span className="machine block break-all font-medium text-foreground">
+                {autoRestoreState?.file}
+              </span>
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          {autoRestoreState && (
+            <div className="space-y-3">
+              {(status?.encrypted || autoRestoreState.error) && (
+                <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
+                  <div className="min-w-0 flex-1 space-y-1.5">
+                    <Label
+                      htmlFor="auto-backup-restore-passphrase"
+                      className="text-xs font-medium text-muted-foreground"
+                    >
+                      {t("configPage.restorePassphraseLabel")}
+                    </Label>
+                    <Input
+                      id="auto-backup-restore-passphrase"
+                      type="password"
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      spellCheck={false}
+                      className="machine text-base sm:text-sm"
+                      value={autoRestoreState.passphrase}
+                      onChange={(e) =>
+                        setAutoRestoreState((prev) =>
+                          prev ? { ...prev, passphrase: e.target.value } : prev,
+                        )
+                      }
+                      placeholder={t("configPage.restorePassphrasePlaceholder")}
+                    />
+                  </div>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={Boolean(previewingRestoreFile)}
+                    className="cursor-pointer gap-1.5"
+                    onClick={() =>
+                      void runAutoRestoreDryRun(
+                        autoRestoreState.file,
+                        autoRestoreState.passphrase,
+                      )
+                    }
+                  >
+                    {previewingRestoreFile === autoRestoreState.file ? (
+                      <LoaderCircle className="size-3.5 animate-spin" />
+                    ) : (
+                      <GitCompare className="size-3.5" />
+                    )}
+                    {t("configPage.restorePreviewButton")}
+                  </Button>
+                </div>
+              )}
+              {autoRestoreState.error && (
+                <p className="text-xs break-words text-down">
+                  {autoRestoreState.error}
+                </p>
+              )}
+              {autoRestoreState.summary && (
+                <div className="grid grid-cols-2 gap-2.5 rounded-md border border-border bg-surface-subtle/50 p-3 text-xs sm:grid-cols-3">
+                  <div>
+                    <div className="text-muted-foreground">
+                      {t("configPage.restoreItemsAdded")}
+                    </div>
+                    <div className="figure font-medium text-ok">
+                      {autoRestoreState.summary.items_added.toLocaleString()}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-muted-foreground">
+                      {t("configPage.restoreItemsUpdated")}
+                    </div>
+                    <div className="figure font-medium text-warn">
+                      {autoRestoreState.summary.items_updated.toLocaleString()}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-muted-foreground">
+                      {t("configPage.restoreItemsRemoved")}
+                    </div>
+                    <div className="figure font-medium text-down">
+                      {(
+                        autoRestoreState.summary.items_removed ?? 0
+                      ).toLocaleString()}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-muted-foreground">
+                      {t("configPage.restoreItemsUnchanged")}
+                    </div>
+                    <div className="figure font-medium text-foreground">
+                      {autoRestoreState.summary.items_unchanged.toLocaleString()}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-muted-foreground">
+                      {t("configPage.restoreAcmeFiles")}
+                    </div>
+                    <div className="figure font-medium text-foreground">
+                      {autoRestoreState.summary.acme_files_count.toLocaleString()}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-muted-foreground">
+                      {t("configPage.restoreLocalCaFiles")}
+                    </div>
+                    <div className="figure font-medium text-foreground">
+                      {(
+                        autoRestoreState.summary.local_ca_files_count ?? 0
+                      ).toLocaleString()}
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+          <AlertDialogFooter>
+            <AlertDialogCancel
+              className="cursor-pointer"
+              disabled={Boolean(restoringFile)}
+            >
+              {t("cancel")}
+            </AlertDialogCancel>
+            <AlertDialogAction
+              className="cursor-pointer"
+              disabled={Boolean(restoringFile) || !autoRestoreState?.summary}
+              onClick={(e) => {
+                e.preventDefault();
+                void handleConfirmAutoRestore();
+              }}
+            >
+              {restoringFile && (
+                <LoaderCircle className="mr-1.5 size-3.5 animate-spin" />
+              )}
+              {t("configPage.restoreConfirmButton")}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
       <ConfigConflictDialog
         open={conflictOpen}
@@ -1037,16 +1403,13 @@ export default function Config() {
   }, []);
 
   const copyContent = async (value: string) => {
-    try {
-      await navigator.clipboard.writeText(value);
+    const ok = await copyToClipboard(value);
+    if (ok) {
       toast.success(t("copyConfigSuccess"));
-      return true;
-    } catch (err) {
-      toast.error(t("copyConfigFail"), {
-        description: formatError(err),
-      });
-      return false;
+    } else {
+      toast.error(t("copyConfigFail"));
     }
+    return ok;
   };
   const copyToml = () => copyContent(originalToml);
   const copyFullToml = () => copyContent(fullToml);
@@ -1125,6 +1488,26 @@ export default function Config() {
     }
   };
 
+  const importDirty =
+    !readOnly && (importText.trim().length > 0 || sourceText.trim().length > 0);
+  const leavingImportRef = React.useRef(false);
+
+  React.useEffect(() => {
+    if (!importDirty) {
+      return;
+    }
+    const confirmClose = (e: BeforeUnloadEvent) => e.preventDefault();
+    window.addEventListener("beforeunload", confirmClose);
+    return () => window.removeEventListener("beforeunload", confirmClose);
+  }, [importDirty]);
+
+  const blocker = useBlocker(
+    ({ currentLocation, nextLocation }) =>
+      importDirty &&
+      !leavingImportRef.current &&
+      currentLocation.pathname !== nextLocation.pathname,
+  );
+
   const handleConfirmImport = async () => {
     if (importing) {
       return;
@@ -1137,9 +1520,13 @@ export default function Config() {
       return;
     }
     setImporting(true);
+    leavingImportRef.current = true;
     try {
       await importToml(trimmed, effectiveImportFormat);
       setImportDiffOpen(false);
+      setImportText("");
+      setSourceText("");
+      setConvertWarnings([]);
       toast.success(t("importSuccess"), {
         description: t("importSuccessDescription"),
       });
@@ -1147,6 +1534,7 @@ export default function Config() {
       // describes what is running. Reload it and show the dashboard.
       goToHome();
     } catch (err) {
+      leavingImportRef.current = false;
       toast.error(t("importFail"), {
         description: formatError(err),
       });
@@ -1308,6 +1696,8 @@ export default function Config() {
         return t("configPage.snapshotSourceBeforePreset");
       case "before_restore":
         return t("configPage.snapshotSourceBeforeRestore");
+      case "before_batch":
+        return t("configPage.snapshotSourceBeforeBatch");
       default:
         return source;
     }
@@ -1910,263 +2300,273 @@ export default function Config() {
           </TabsContent>
           <TabsContent value="backup" className={panelClass}>
             <div className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain pr-0.5">
-              <div
-                ref={backupCardRef}
-                tabIndex={-1}
-                className="outline-none"
-              >
+              <div ref={backupCardRef} tabIndex={-1} className="outline-none">
                 <AutoBackupCard
                   key={configVersion}
                   basic={configData.basic}
                   readOnly={readOnly}
+                  restorePassphrase={restorePassphrase}
                   onConfigUpdated={() => fetchFullConfig()}
+                  onRestored={async () => {
+                    await fetchConfig();
+                    await fetchFullConfig();
+                    await loadSnapshots();
+                  }}
                 />
               </div>
 
               {!readOnly && (
                 <>
                   <Card className="border-border">
-                  <CardHeader className="border-b px-4 py-3 sm:px-5">
-                    <CardTitle className="region-label flex items-center gap-2">
-                      <Archive className="size-3.5 text-primary" />
-                      <span>{t("configPage.backupExportTitle")}</span>
-                    </CardTitle>
-                  </CardHeader>
-                  <CardContent className="space-y-3 p-4 sm:p-5">
-                    <p className="text-xs leading-relaxed text-muted-foreground">
-                      {t("configPage.backupExportDesc")}
-                    </p>
-                    <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
-                      <div className="min-w-0 flex-1 space-y-1.5">
-                        <Label
-                          htmlFor="backup-export-passphrase"
-                          className="text-xs font-medium text-muted-foreground"
-                        >
-                          {t("configPage.backupPassphraseLabel")}
-                        </Label>
-                        <Input
-                          id="backup-export-passphrase"
-                          type="password"
-                          autoCapitalize="none"
-                          autoCorrect="off"
-                          spellCheck={false}
-                          className="machine text-base sm:text-sm"
-                          value={backupPassphrase}
-                          onChange={(e) => setBackupPassphrase(e.target.value)}
-                          placeholder={t(
-                            "configPage.backupPassphrasePlaceholder",
-                          )}
-                        />
-                      </div>
-                      <Button
-                        type="button"
-                        disabled={exportingBackup}
-                        className="cursor-pointer gap-1.5"
-                        onClick={() => void handleExportFullBackup()}
-                      >
-                        {exportingBackup ? (
-                          <LoaderCircle className="size-4 animate-spin" />
-                        ) : (
-                          <Download className="size-4" />
-                        )}
-                        {t("configPage.backupExportButton")}
-                      </Button>
-                    </div>
-                  </CardContent>
-                </Card>
-
-                <Card className="border-border">
-                  <CardHeader className="border-b px-4 py-3 sm:px-5">
-                    <CardTitle className="region-label flex items-center gap-2">
-                      <Upload className="size-3.5 text-primary" />
-                      <span>{t("configPage.backupRestoreTitle")}</span>
-                    </CardTitle>
-                  </CardHeader>
-                  <CardContent className="space-y-4 p-4 sm:p-5">
-                    <p className="text-xs leading-relaxed text-muted-foreground">
-                      {t("configPage.backupRestoreDesc")}
-                    </p>
-
-                    <div className="flex flex-wrap items-center gap-2">
-                      <input
-                        ref={restoreFileInputRef}
-                        type="file"
-                        accept=".json,application/json"
-                        className="hidden"
-                        onChange={(e) => {
-                          void handlePickBackupFile(e);
-                        }}
-                      />
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        className="cursor-pointer gap-1.5"
-                        onClick={() => restoreFileInputRef.current?.click()}
-                      >
-                        <FileUp className="size-3.5" />
-                        {t("configPage.backupSelectFile")}
-                      </Button>
-                      {restoreFileName && (
-                        <span
-                          title={restoreFileName}
-                          className="machine min-w-0 truncate rounded border border-border bg-surface-subtle px-2.5 py-1 text-xs text-foreground"
-                        >
-                          {restoreFileName}
-                        </span>
-                      )}
-                    </div>
-
-                    <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
-                      <div className="min-w-0 flex-1 space-y-1.5">
-                        <Label
-                          htmlFor="backup-restore-passphrase"
-                          className="text-xs font-medium text-muted-foreground"
-                        >
-                          {t("configPage.restorePassphraseLabel")}
-                        </Label>
-                        <Input
-                          id="backup-restore-passphrase"
-                          type="password"
-                          autoCapitalize="none"
-                          autoCorrect="off"
-                          spellCheck={false}
-                          className="machine text-base sm:text-sm"
-                          value={restorePassphrase}
-                          onChange={(e) => setRestorePassphrase(e.target.value)}
-                          placeholder={t(
-                            "configPage.restorePassphrasePlaceholder",
-                          )}
-                        />
-                      </div>
-                      <Button
-                        type="button"
-                        variant="outline"
-                        disabled={!restorePayload || previewingRestore}
-                        className="cursor-pointer gap-1.5"
-                        onClick={() =>
-                          void runRestoreDryRun(
-                            restorePayload,
-                            restorePassphrase,
-                          )
-                        }
-                      >
-                        {previewingRestore ? (
-                          <LoaderCircle className="size-4 animate-spin" />
-                        ) : (
-                          <GitCompare className="size-4" />
-                        )}
-                        {t("configPage.restorePreviewButton")}
-                      </Button>
-                    </div>
-
-                    {restoreDiff && (
-                      <div className="space-y-3 rounded-lg border border-border bg-surface-subtle/50 p-4">
-                        <div className="flex items-center gap-2 text-sm font-medium text-foreground">
-                          <CheckCircle2 className="size-4 shrink-0 text-ok" />
-                          <span>{t("configPage.restoreDiffTitle")}</span>
-                        </div>
-                        <div className="grid grid-cols-2 gap-3 text-xs sm:grid-cols-3">
-                          <div>
-                            <div className="text-muted-foreground">
-                              {t("configPage.restoreItemsAdded")}
-                            </div>
-                            <div className="figure text-base font-medium text-ok">
-                              {restoreDiff.items_added.toLocaleString()}
-                            </div>
-                          </div>
-                          <div>
-                            <div className="text-muted-foreground">
-                              {t("configPage.restoreItemsUpdated")}
-                            </div>
-                            <div className="figure text-base font-medium text-warn">
-                              {restoreDiff.items_updated.toLocaleString()}
-                            </div>
-                          </div>
-                          <div>
-                            <div className="text-muted-foreground">
-                              {t("configPage.restoreItemsRemoved")}
-                            </div>
-                            <div className="figure text-base font-medium text-down">
-                              {(restoreDiff.items_removed ?? 0).toLocaleString()}
-                            </div>
-                          </div>
-                          <div>
-                            <div className="text-muted-foreground">
-                              {t("configPage.restoreItemsUnchanged")}
-                            </div>
-                            <div className="figure text-base font-medium text-foreground">
-                              {restoreDiff.items_unchanged.toLocaleString()}
-                            </div>
-                          </div>
-                          <div>
-                            <div className="text-muted-foreground">
-                              {t("configPage.restoreAcmeFiles")}
-                            </div>
-                            <div className="figure text-base font-medium text-foreground">
-                              {restoreDiff.acme_files_count.toLocaleString()}
-                            </div>
-                          </div>
-                          <div>
-                            <div className="text-muted-foreground">
-                              {t("configPage.restoreLocalCaFiles")}
-                            </div>
-                            <div className="figure text-base font-medium text-foreground">
-                              {(restoreDiff.local_ca_files_count ?? 0).toLocaleString()}
-                            </div>
-                          </div>
-                          <div>
-                            <div className="text-muted-foreground">
-                              {t("configPage.restoreTrafficSnapshot")}
-                            </div>
-                            <div className="text-sm font-medium text-foreground">
-                              {restoreDiff.has_traffic_snapshot
-                                ? t("home.yes")
-                                : t("home.no")}
-                            </div>
-                          </div>
-                          <div>
-                            <div className="text-muted-foreground">
-                              {t("configPage.restoreCategoriesChanged")}
-                            </div>
-                            <div className="figure text-sm font-medium text-foreground">
-                              {Array.isArray(restoreDiff.categories_changed)
-                                ? restoreDiff.categories_changed.length.toLocaleString()
-                                : Number(
-                                    restoreDiff.categories_changed ?? 0,
-                                  ).toLocaleString()}
-                            </div>
-                          </div>
-                        </div>
-                        {Array.isArray(restoreDiff.categories_changed) &&
-                          restoreDiff.categories_changed.length > 0 && (
-                            <div className="flex flex-wrap gap-1.5">
-                              {restoreDiff.categories_changed.map((cat) => (
-                                <Badge key={cat} variant="secondary">
-                                  {cat}
-                                </Badge>
-                              ))}
-                            </div>
-                          )}
-                        <div className="flex justify-end pt-1">
-                          <Button
-                            type="button"
-                            disabled={restoringBackup}
-                            className="cursor-pointer gap-1.5"
-                            onClick={() => void handleConfirmRestoreBackup()}
+                    <CardHeader className="border-b px-4 py-3 sm:px-5">
+                      <CardTitle className="region-label flex items-center gap-2">
+                        <Archive className="size-3.5 text-primary" />
+                        <span>{t("configPage.backupExportTitle")}</span>
+                      </CardTitle>
+                    </CardHeader>
+                    <CardContent className="space-y-3 p-4 sm:p-5">
+                      <p className="text-xs leading-relaxed text-muted-foreground">
+                        {t("configPage.backupExportDesc")}
+                      </p>
+                      <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
+                        <div className="min-w-0 flex-1 space-y-1.5">
+                          <Label
+                            htmlFor="backup-export-passphrase"
+                            className="text-xs font-medium text-muted-foreground"
                           >
-                            {restoringBackup ? (
-                              <LoaderCircle className="size-4 animate-spin" />
-                            ) : (
-                              <ShieldCheck className="size-4" />
+                            {t("configPage.backupPassphraseLabel")}
+                          </Label>
+                          <Input
+                            id="backup-export-passphrase"
+                            type="password"
+                            autoCapitalize="none"
+                            autoCorrect="off"
+                            spellCheck={false}
+                            className="machine text-base sm:text-sm"
+                            value={backupPassphrase}
+                            onChange={(e) =>
+                              setBackupPassphrase(e.target.value)
+                            }
+                            placeholder={t(
+                              "configPage.backupPassphrasePlaceholder",
                             )}
-                            {t("configPage.restoreConfirmButton")}
-                          </Button>
+                          />
                         </div>
+                        <Button
+                          type="button"
+                          disabled={exportingBackup}
+                          className="cursor-pointer gap-1.5"
+                          onClick={() => void handleExportFullBackup()}
+                        >
+                          {exportingBackup ? (
+                            <LoaderCircle className="size-4 animate-spin" />
+                          ) : (
+                            <Download className="size-4" />
+                          )}
+                          {t("configPage.backupExportButton")}
+                        </Button>
                       </div>
-                    )}
-                  </CardContent>
-                </Card>
+                    </CardContent>
+                  </Card>
+
+                  <Card className="border-border">
+                    <CardHeader className="border-b px-4 py-3 sm:px-5">
+                      <CardTitle className="region-label flex items-center gap-2">
+                        <Upload className="size-3.5 text-primary" />
+                        <span>{t("configPage.backupRestoreTitle")}</span>
+                      </CardTitle>
+                    </CardHeader>
+                    <CardContent className="space-y-4 p-4 sm:p-5">
+                      <p className="text-xs leading-relaxed text-muted-foreground">
+                        {t("configPage.backupRestoreDesc")}
+                      </p>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <input
+                          ref={restoreFileInputRef}
+                          type="file"
+                          accept=".json,application/json"
+                          className="hidden"
+                          onChange={(e) => {
+                            void handlePickBackupFile(e);
+                          }}
+                        />
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          className="cursor-pointer gap-1.5"
+                          onClick={() => restoreFileInputRef.current?.click()}
+                        >
+                          <FileUp className="size-3.5" />
+                          {t("configPage.backupSelectFile")}
+                        </Button>
+                        {restoreFileName && (
+                          <span
+                            title={restoreFileName}
+                            className="machine min-w-0 truncate rounded border border-border bg-surface-subtle px-2.5 py-1 text-xs text-foreground"
+                          >
+                            {restoreFileName}
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
+                        <div className="min-w-0 flex-1 space-y-1.5">
+                          <Label
+                            htmlFor="backup-restore-passphrase"
+                            className="text-xs font-medium text-muted-foreground"
+                          >
+                            {t("configPage.restorePassphraseLabel")}
+                          </Label>
+                          <Input
+                            id="backup-restore-passphrase"
+                            type="password"
+                            autoCapitalize="none"
+                            autoCorrect="off"
+                            spellCheck={false}
+                            className="machine text-base sm:text-sm"
+                            value={restorePassphrase}
+                            onChange={(e) =>
+                              setRestorePassphrase(e.target.value)
+                            }
+                            placeholder={t(
+                              "configPage.restorePassphrasePlaceholder",
+                            )}
+                          />
+                        </div>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          disabled={!restorePayload || previewingRestore}
+                          className="cursor-pointer gap-1.5"
+                          onClick={() =>
+                            void runRestoreDryRun(
+                              restorePayload,
+                              restorePassphrase,
+                            )
+                          }
+                        >
+                          {previewingRestore ? (
+                            <LoaderCircle className="size-4 animate-spin" />
+                          ) : (
+                            <GitCompare className="size-4" />
+                          )}
+                          {t("configPage.restorePreviewButton")}
+                        </Button>
+                      </div>
+
+                      {restoreDiff && (
+                        <div className="space-y-3 rounded-lg border border-border bg-surface-subtle/50 p-4">
+                          <div className="flex items-center gap-2 text-sm font-medium text-foreground">
+                            <CheckCircle2 className="size-4 shrink-0 text-ok" />
+                            <span>{t("configPage.restoreDiffTitle")}</span>
+                          </div>
+                          <div className="grid grid-cols-2 gap-3 text-xs sm:grid-cols-3">
+                            <div>
+                              <div className="text-muted-foreground">
+                                {t("configPage.restoreItemsAdded")}
+                              </div>
+                              <div className="figure text-base font-medium text-ok">
+                                {restoreDiff.items_added.toLocaleString()}
+                              </div>
+                            </div>
+                            <div>
+                              <div className="text-muted-foreground">
+                                {t("configPage.restoreItemsUpdated")}
+                              </div>
+                              <div className="figure text-base font-medium text-warn">
+                                {restoreDiff.items_updated.toLocaleString()}
+                              </div>
+                            </div>
+                            <div>
+                              <div className="text-muted-foreground">
+                                {t("configPage.restoreItemsRemoved")}
+                              </div>
+                              <div className="figure text-base font-medium text-down">
+                                {(
+                                  restoreDiff.items_removed ?? 0
+                                ).toLocaleString()}
+                              </div>
+                            </div>
+                            <div>
+                              <div className="text-muted-foreground">
+                                {t("configPage.restoreItemsUnchanged")}
+                              </div>
+                              <div className="figure text-base font-medium text-foreground">
+                                {restoreDiff.items_unchanged.toLocaleString()}
+                              </div>
+                            </div>
+                            <div>
+                              <div className="text-muted-foreground">
+                                {t("configPage.restoreAcmeFiles")}
+                              </div>
+                              <div className="figure text-base font-medium text-foreground">
+                                {restoreDiff.acme_files_count.toLocaleString()}
+                              </div>
+                            </div>
+                            <div>
+                              <div className="text-muted-foreground">
+                                {t("configPage.restoreLocalCaFiles")}
+                              </div>
+                              <div className="figure text-base font-medium text-foreground">
+                                {(
+                                  restoreDiff.local_ca_files_count ?? 0
+                                ).toLocaleString()}
+                              </div>
+                            </div>
+                            <div>
+                              <div className="text-muted-foreground">
+                                {t("configPage.restoreTrafficSnapshot")}
+                              </div>
+                              <div className="text-sm font-medium text-foreground">
+                                {restoreDiff.has_traffic_snapshot
+                                  ? t("home.yes")
+                                  : t("home.no")}
+                              </div>
+                            </div>
+                            <div>
+                              <div className="text-muted-foreground">
+                                {t("configPage.restoreCategoriesChanged")}
+                              </div>
+                              <div className="figure text-sm font-medium text-foreground">
+                                {Array.isArray(restoreDiff.categories_changed)
+                                  ? restoreDiff.categories_changed.length.toLocaleString()
+                                  : Number(
+                                      restoreDiff.categories_changed ?? 0,
+                                    ).toLocaleString()}
+                              </div>
+                            </div>
+                          </div>
+                          {Array.isArray(restoreDiff.categories_changed) &&
+                            restoreDiff.categories_changed.length > 0 && (
+                              <div className="flex flex-wrap gap-1.5">
+                                {restoreDiff.categories_changed.map((cat) => (
+                                  <Badge key={cat} variant="secondary">
+                                    {cat}
+                                  </Badge>
+                                ))}
+                              </div>
+                            )}
+                          <div className="flex justify-end pt-1">
+                            <Button
+                              type="button"
+                              disabled={restoringBackup}
+                              className="cursor-pointer gap-1.5"
+                              onClick={() => void handleConfirmRestoreBackup()}
+                            >
+                              {restoringBackup ? (
+                                <LoaderCircle className="size-4 animate-spin" />
+                              ) : (
+                                <ShieldCheck className="size-4" />
+                              )}
+                              {t("configPage.restoreConfirmButton")}
+                            </Button>
+                          </div>
+                        </div>
+                      )}
+                    </CardContent>
+                  </Card>
                 </>
               )}
             </div>
@@ -2199,6 +2599,38 @@ export default function Config() {
         applying={rollingBack}
         onConfirm={handleConfirmRollback}
       />
+
+      <AlertDialog
+        open={blocker.state === "blocked"}
+        onOpenChange={(open) => {
+          if (!open) {
+            blocker.reset?.();
+          }
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{t("unsavedTitle")}</AlertDialogTitle>
+            <AlertDialogDescription>
+              {t("unsavedDescription")}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel
+              className="cursor-pointer"
+              onClick={() => blocker.reset?.()}
+            >
+              {t("cancel")}
+            </AlertDialogCancel>
+            <AlertDialogAction
+              className="cursor-pointer"
+              onClick={() => blocker.proceed?.()}
+            >
+              {t("leave")}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </PageShell>
   );
 }

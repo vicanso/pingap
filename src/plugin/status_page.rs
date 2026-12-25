@@ -504,12 +504,25 @@ fn append_site_card_html(
     let _ = writeln!(out, "<article class=\"card\">");
     let _ = writeln!(out, "<div class=\"card-head\">");
     let _ = writeln!(out, "<div class=\"card-title\">");
-    if let Some(icon) = site.icon.as_deref().filter(|s| !s.is_empty()) {
-        let _ = writeln!(
-            out,
-            "<span class=\"icon\" aria-hidden=\"true\">{}</span>",
-            escape_html(icon)
-        );
+    if let Some(icon) = site
+        .icon
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if is_safe_href(icon) {
+            let _ = writeln!(
+                out,
+                "<img class=\"icon-img\" src=\"{}\" alt=\"\" aria-hidden=\"true\">",
+                escape_html(icon)
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "<span class=\"icon\" aria-hidden=\"true\">{}</span>",
+                escape_html(icon)
+            );
+        }
     }
     let name_html = escape_html(&site.name);
     if let Some(url) = site.url.as_deref().filter(|u| is_safe_href(u)) {
@@ -573,7 +586,7 @@ fn render_status_html(
     let _ = writeln!(out, "<title>{}</title>", escape_html(&payload.title));
     let _ = writeln!(
         out,
-        "<style>:root{{color-scheme:light dark;--bg:#f8fafc;--card:#ffffff;--fg:#0f172a;--muted:#475569;--border:#e2e8f0;--ok:#15803d;--ok-bg:#dcfce7;--warn:#b45309;--warn-bg:#fef3c7;--down:#b91c1c;--down-bg:#fee2e2;--neutral:#475569;--neutral-bg:#f1f5f9}}@media(prefers-color-scheme:dark){{:root{{--bg:#0b1220;--card:#111a2e;--fg:#e2e8f0;--muted:#94a3b8;--border:#23304d;--ok:#4ade80;--ok-bg:rgba(34,197,94,.16);--warn:#fbbf24;--warn-bg:rgba(245,158,11,.16);--down:#f87171;--down-bg:rgba(239,68,68,.16);--neutral:#cbd5e1;--neutral-bg:#1e293b}}}}*{{box-sizing:border-box}}body{{margin:0;background:var(--bg);color:var(--fg);font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;line-height:1.5}}.wrap{{max-width:960px;margin:0 auto;padding:32px 16px}}.header{{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;margin-bottom:24px;padding-bottom:16px;border-bottom:1px solid var(--border)}}h1{{margin:0;font-size:1.5rem}}.sub{{margin:4px 0 0;color:var(--muted);font-size:.95rem}}.grid{{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:14px}}.card{{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:16px}}.card-head{{display:flex;align-items:center;justify-content:space-between;gap:10px}}.card-title{{display:flex;align-items:center;gap:8px;min-width:0}}.name,.name-link{{font-weight:600;color:var(--fg);text-decoration:none;overflow-wrap:anywhere}}.name-link:hover{{text-decoration:underline}}.desc{{margin:8px 0 0;color:var(--muted);font-size:.9rem}}.meta{{display:flex;flex-wrap:wrap;gap:12px;margin-top:12px;font-size:.82rem;color:var(--muted)}}.badge{{display:inline-flex;align-items:center;padding:2px 10px;border-radius:999px;font-size:.78rem;font-weight:600;white-space:nowrap}}.ok{{color:var(--ok);background:var(--ok-bg)}}.warn{{color:var(--warn);background:var(--warn-bg)}}.down{{color:var(--down);background:var(--down-bg)}}.neutral{{color:var(--neutral);background:var(--neutral-bg)}}.empty{{padding:28px;text-align:center;color:var(--muted);background:var(--card);border:1px dashed var(--border);border-radius:10px}}</style></head><body><main class=\"wrap\">"
+        "<style>:root{{color-scheme:light dark;--bg:#f8fafc;--card:#ffffff;--fg:#0f172a;--muted:#475569;--border:#e2e8f0;--ok:#15803d;--ok-bg:#dcfce7;--warn:#b45309;--warn-bg:#fef3c7;--down:#b91c1c;--down-bg:#fee2e2;--neutral:#475569;--neutral-bg:#f1f5f9}}@media(prefers-color-scheme:dark){{:root{{--bg:#0b1220;--card:#111a2e;--fg:#e2e8f0;--muted:#94a3b8;--border:#23304d;--ok:#4ade80;--ok-bg:rgba(34,197,94,.16);--warn:#fbbf24;--warn-bg:rgba(245,158,11,.16);--down:#f87171;--down-bg:rgba(239,68,68,.16);--neutral:#cbd5e1;--neutral-bg:#1e293b}}}}*{{box-sizing:border-box}}body{{margin:0;background:var(--bg);color:var(--fg);font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;line-height:1.5}}.wrap{{max-width:960px;margin:0 auto;padding:32px 16px}}.header{{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;margin-bottom:24px;padding-bottom:16px;border-bottom:1px solid var(--border)}}h1{{margin:0;font-size:1.5rem}}.sub{{margin:4px 0 0;color:var(--muted);font-size:.95rem}}.grid{{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:14px}}.card{{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:16px}}.card-head{{display:flex;align-items:center;justify-content:space-between;gap:10px}}.card-title{{display:flex;align-items:center;gap:8px;min-width:0}}.icon-img{{width:20px;height:20px;border-radius:4px;object-fit:contain;flex-shrink:0}}.name,.name-link{{font-weight:600;color:var(--fg);text-decoration:none;overflow-wrap:anywhere}}.name-link:hover{{text-decoration:underline}}.desc{{margin:8px 0 0;color:var(--muted);font-size:.9rem}}.meta{{display:flex;flex-wrap:wrap;gap:12px;margin-top:12px;font-size:.82rem;color:var(--muted)}}.badge{{display:inline-flex;align-items:center;padding:2px 10px;border-radius:999px;font-size:.78rem;font-weight:600;white-space:nowrap}}.ok{{color:var(--ok);background:var(--ok-bg)}}.warn{{color:var(--warn);background:var(--warn-bg)}}.down{{color:var(--down);background:var(--down-bg)}}.neutral{{color:var(--neutral);background:var(--neutral-bg)}}.empty{{padding:28px;text-align:center;color:var(--muted);background:var(--card);border:1px dashed var(--border);border-radius:10px}}</style></head><body><main class=\"wrap\">"
     );
     let _ = writeln!(out, "<header class=\"header\"><div>");
     let _ = writeln!(out, "<h1>{}</h1>", escape_html(&payload.title));
@@ -1055,5 +1068,138 @@ includes = ["portal_frag"]
         assert_eq!(1, sites.len());
         assert_eq!("Env Site", sites[0].name);
         assert_eq!(Some("https://resolved.app.test".to_string()), sites[0].url);
+    }
+
+    #[test]
+    fn test_status_page_icon_rendering_and_xss_guard() {
+        let sites = vec![
+            PortalSite {
+                name: "ImgHTTPS".to_string(),
+                location: "img1".to_string(),
+                portal_name: None,
+                description: None,
+                portal_description: None,
+                icon: Some(
+                    "https://cdn.example.com/icon.png?a=1&b=2".to_string(),
+                ),
+                portal_icon: None,
+                url: None,
+                portal_url: None,
+                status: "healthy".to_string(),
+                health: "healthy".to_string(),
+                healthy_backends: 1,
+                total_backends: 1,
+                availability_1h: None,
+            },
+            PortalSite {
+                name: "ImgRel".to_string(),
+                location: "img2".to_string(),
+                portal_name: None,
+                description: None,
+                portal_description: None,
+                icon: Some("/assets/logo.svg".to_string()),
+                portal_icon: None,
+                url: None,
+                portal_url: None,
+                status: "healthy".to_string(),
+                health: "healthy".to_string(),
+                healthy_backends: 1,
+                total_backends: 1,
+                availability_1h: None,
+            },
+            PortalSite {
+                name: "Emoji".to_string(),
+                location: "emoji".to_string(),
+                portal_name: None,
+                description: None,
+                portal_description: None,
+                icon: Some("🚀".to_string()),
+                portal_icon: None,
+                url: None,
+                portal_url: None,
+                status: "static".to_string(),
+                health: "static".to_string(),
+                healthy_backends: 0,
+                total_backends: 0,
+                availability_1h: None,
+            },
+            PortalSite {
+                name: "UnsafeJs".to_string(),
+                location: "js".to_string(),
+                portal_name: None,
+                description: None,
+                portal_description: None,
+                icon: Some("javascript:alert(1)".to_string()),
+                portal_icon: None,
+                url: None,
+                portal_url: None,
+                status: "static".to_string(),
+                health: "static".to_string(),
+                healthy_backends: 0,
+                total_backends: 0,
+                availability_1h: None,
+            },
+            PortalSite {
+                name: "UnsafeProtoRel".to_string(),
+                location: "proto".to_string(),
+                portal_name: None,
+                description: None,
+                portal_description: None,
+                icon: Some("//evil.example.com/x.png".to_string()),
+                portal_icon: None,
+                url: None,
+                portal_url: None,
+                status: "static".to_string(),
+                health: "static".to_string(),
+                healthy_backends: 0,
+                total_backends: 0,
+                availability_1h: None,
+            },
+        ];
+
+        let plugin = StatusPage::new(
+            &toml::from_str::<PluginConf>(r#"category = "status_page""#)
+                .unwrap(),
+        )
+        .unwrap();
+        let html = String::from_utf8(
+            plugin.render_html_response(&sites).body.to_vec(),
+        )
+        .unwrap();
+
+        assert!(
+            html.contains(".icon-img{width:20px;height:20px;border-radius:4px;object-fit:contain;flex-shrink:0}"),
+            "{html}"
+        );
+        assert!(
+            html.contains(
+                r#"<img class="icon-img" src="https://cdn.example.com/icon.png?a=1&amp;b=2" alt="" aria-hidden="true">"#
+            ),
+            "{html}"
+        );
+        assert!(
+            html.contains(
+                r#"<img class="icon-img" src="/assets/logo.svg" alt="" aria-hidden="true">"#
+            ),
+            "{html}"
+        );
+        assert!(
+            html.contains(r#"<span class="icon" aria-hidden="true">🚀</span>"#),
+            "{html}"
+        );
+        assert!(
+            html.contains(
+                r#"<span class="icon" aria-hidden="true">javascript:alert(1)</span>"#
+            ),
+            "{html}"
+        );
+        assert!(
+            html.contains(
+                r#"<span class="icon" aria-hidden="true">//evil.example.com/x.png</span>"#
+            ),
+            "{html}"
+        );
+        assert!(!html.contains(r#"src="javascript:"#), "{html}");
+        assert!(!html.contains(r#"src="//evil.example.com"#), "{html}");
     }
 }

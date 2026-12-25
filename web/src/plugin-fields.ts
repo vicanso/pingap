@@ -5,6 +5,13 @@ import {
   PluginCategory,
 } from "@/constants";
 import type { ExFormItem } from "@/components/ex-form";
+import useConfigState from "@/states/config";
+
+function getUpstreamPresets(): { label: string; value: string }[] {
+  const names = Object.keys(useConfigState.getState().data.upstreams || {});
+  names.sort();
+  return names.map((name) => ({ label: name, value: name }));
+}
 
 /** Namespaced translator, i.e. the value of `useI18n("plugin")`. */
 type Translate = (key: string) => string;
@@ -91,7 +98,7 @@ export const PLUGIN_FIELDS: Partial<
       name: "ip_fail_limit",
       label: t("adminIpFailLimit"),
       placeholder: t("adminIpFailLimitPlaceholder"),
-      defaultValue: Number(conf.ip_fail_limit || 0),
+      defaultValue: conf.ip_fail_limit as number | undefined,
       span: 2,
       category: ExFormItemCategory.NUMBER,
     },
@@ -112,7 +119,7 @@ export const PLUGIN_FIELDS: Partial<
       tips: t("adminTotpSecretTips"),
       defaultValue: (conf.totp_secret || "") as string,
       span: 3,
-      category: ExFormItemCategory.TEXT,
+      category: ExFormItemCategory.PASSWORD,
     },
     {
       name: "authorizations",
@@ -841,7 +848,7 @@ export const PLUGIN_FIELDS: Partial<
       label: t("basicAuthIpFailLimit"),
       placeholder: t("basicAuthIpFailLimitPlaceholder"),
       tips: t("basicAuthIpFailLimitTips"),
-      defaultValue: Number(conf.ip_fail_limit || 0),
+      defaultValue: conf.ip_fail_limit as number | undefined,
       span: 3,
       category: ExFormItemCategory.NUMBER,
     },
@@ -927,7 +934,7 @@ export const PLUGIN_FIELDS: Partial<
       placeholder: t("jwtAuthSecretPlaceholder"),
       defaultValue: conf.secret as string,
       span: 6,
-      category: ExFormItemCategory.TEXT,
+      category: ExFormItemCategory.PASSWORD,
     },
     {
       name: "public_key",
@@ -1395,7 +1402,7 @@ export const PLUGIN_FIELDS: Partial<
       placeholder: t("csrfKeyPlaceholder"),
       defaultValue: conf.key as string,
       span: 3,
-      category: ExFormItemCategory.TEXT,
+      category: ExFormItemCategory.PASSWORD,
     },
     {
       name: "ttl",
@@ -1631,6 +1638,7 @@ export const PLUGIN_FIELDS: Partial<
       placeholder: t("healthUpstreamsPlaceholder"),
       tips: t("healthUpstreamsTips"),
       defaultValue: conf.upstreams as string[],
+      presets: getUpstreamPresets(),
       span: 6,
       category: ExFormItemCategory.TEXTS,
     },
@@ -2008,7 +2016,7 @@ export const PLUGIN_FIELDS: Partial<
       placeholder: t("oidcClientSecretPlaceholder"),
       defaultValue: conf.client_secret as string,
       span: 3,
-      category: ExFormItemCategory.TEXT,
+      category: ExFormItemCategory.PASSWORD,
     },
     {
       name: "cookie_secret",
@@ -2017,7 +2025,7 @@ export const PLUGIN_FIELDS: Partial<
       tips: t("oidcCookieSecretTips"),
       defaultValue: conf.cookie_secret as string,
       span: 3,
-      category: ExFormItemCategory.TEXT,
+      category: ExFormItemCategory.PASSWORD,
     },
     {
       name: "cookie_name",
@@ -2137,6 +2145,7 @@ export const PLUGIN_FIELDS: Partial<
       label: t("trafficSplittingUpstream"),
       placeholder: t("trafficSplittingUpstreamPlaceholder"),
       defaultValue: conf.upstream as string,
+      presets: getUpstreamPresets(),
       span: 3,
       category: ExFormItemCategory.TEXT,
     },
@@ -2414,6 +2423,7 @@ export const PLUGIN_FIELDS: Partial<
         : conf.upstreams
           ? [String(conf.upstreams)]
           : [],
+      presets: getUpstreamPresets(),
       span: 6,
       category: ExFormItemCategory.TEXTS,
     },
@@ -2444,6 +2454,7 @@ export const PLUGIN_FIELDS: Partial<
       placeholder: t("llmRouterDefaultUpstreamPlaceholder"),
       tips: t("llmRouterDefaultUpstreamTips"),
       defaultValue: (conf.default_upstream as string) || "",
+      presets: getUpstreamPresets(),
       span: 3,
       category: ExFormItemCategory.TEXT,
     },

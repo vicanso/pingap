@@ -7,7 +7,13 @@ interface UpstreamHealthyStatus {
   unhealthy_backends: string[];
 }
 
-interface Basic {
+export interface BuiltinPluginInfo {
+  name: string;
+  category: string;
+  step: string;
+}
+
+export interface BasicInfo {
   start_time: number;
   version: string;
   rustc_version: string;
@@ -31,6 +37,7 @@ interface Basic {
   tcp_count: number;
   tcp6_count: number;
   supported_plugins: string[];
+  builtin_plugins?: BuiltinPluginInfo[];
   support_history: boolean;
   // The account may look and not change: the page leaves out what it can
   // not do. The server refuses those requests whatever the page shows.
@@ -48,6 +55,50 @@ interface Basic {
   abnormal_exit?: AbnormalExit | null;
 }
 
+export type Basic = BasicInfo;
+
+const DEFAULT_BUILTIN_PROXY_PLUGINS: BuiltinPluginInfo[] = [
+  {
+    name: "pingap:compression",
+    category: "compression",
+    step: "early_request",
+  },
+  {
+    name: "pingap:compressionUpstream",
+    category: "compression",
+    step: "early_request",
+  },
+  {
+    name: "pingap:ping",
+    category: "ping",
+    step: "request",
+  },
+  {
+    name: "pingap:stats",
+    category: "stats",
+    step: "request",
+  },
+  {
+    name: "pingap:requestId",
+    category: "request_id",
+    step: "request",
+  },
+  {
+    name: "pingap:acceptEncodingAdjustment",
+    category: "accept_encoding",
+    step: "early_request",
+  },
+];
+
+export function getBuiltinProxyPlugins(
+  info?: Partial<BasicInfo>,
+): BuiltinPluginInfo[] {
+  if (info?.builtin_plugins && info.builtin_plugins.length > 0) {
+    return info.builtin_plugins;
+  }
+  return DEFAULT_BUILTIN_PROXY_PLUGINS;
+}
+
 interface AbnormalExit {
   pid: number;
   // When that process started, in seconds since the epoch.
@@ -57,9 +108,9 @@ interface AbnormalExit {
 }
 
 interface ConfigState {
-  data: Basic;
+  data: BasicInfo;
   initialized: boolean;
-  fetch: (totpCode?: string, interactive?: boolean) => Promise<Basic>;
+  fetch: (totpCode?: string, interactive?: boolean) => Promise<BasicInfo>;
   restart: () => Promise<void>;
 }
 
@@ -103,7 +154,7 @@ const useBasicState = create<ConfigState>()((set) => ({
     if (interactive) {
       headers["X-Pingap-Totp-Interactive"] = "true";
     }
-    const { data } = await request.get<Basic>(
+    const { data } = await request.get<BasicInfo>(
       "/basic",
       Object.keys(headers).length > 0 ? { headers } : undefined,
     );

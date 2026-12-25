@@ -2,6 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   encodeBasicAuthCredential,
+  findCertificateMatchedDomains,
+  findServerReferences,
   getDeleteBlockers,
   getLocationMountedServers,
   getPluginMountedLocations,
@@ -115,7 +117,13 @@ test("getUpstreamReferencingEntities covers locations, streams, llm_router, cred
   const mainRefs = getUpstreamReferencingEntities(cfg, "up_main");
   assert.deepEqual(
     mainRefs.map((r) => `${r.category}:${r.name}`),
-    ["location:api", "stream:tcp_gw", "plugin:p_health", "plugin:p_llm", "plugin:p_pool"],
+    [
+      "location:api",
+      "stream:tcp_gw",
+      "plugin:p_health",
+      "plugin:p_llm",
+      "plugin:p_pool",
+    ],
   );
 });
 
@@ -123,7 +131,9 @@ test("getStorageReferencingEntities and getDeleteBlockers", () => {
   const cfg = makeConfig();
   assert.deepEqual(getStorageReferencingEntities(cfg, ""), []);
   assert.deepEqual(
-    getStorageReferencingEntities(cfg, "shared").map((r) => `${r.category}:${r.name}`),
+    getStorageReferencingEntities(cfg, "shared").map(
+      (r) => `${r.category}:${r.name}`,
+    ),
     ["server:web_a", "stream:tcp_gw", "location:api", "upstream:up_main"],
   );
 
@@ -149,18 +159,45 @@ test("serverHasPort443WithoutTls", () => {
   assert.equal(serverHasPort443WithoutTls("0.0.0.0:8443", false, ""), false);
   assert.equal(serverHasPort443WithoutTls("unix:/tmp/x:443", false, ""), false);
   assert.equal(serverHasPort443WithoutTls(":443", true, ""), false);
-  assert.equal(serverHasPort443WithoutTls(":443", false, "/etc/cert.pem"), false);
+  assert.equal(
+    serverHasPort443WithoutTls(":443", false, "/etc/cert.pem"),
+    false,
+  );
 });
 
 test("upstreamHasHostnameWithStaticDiscovery handles IPv4, IPv6, unix, and DNS", () => {
-  assert.equal(upstreamHasHostnameWithStaticDiscovery(["127.0.0.1:8080 2"], "static"), false);
-  assert.equal(upstreamHasHostnameWithStaticDiscovery(["[::1]:8080"], undefined), false);
-  assert.equal(upstreamHasHostnameWithStaticDiscovery(["::1"], "static"), false);
-  assert.equal(upstreamHasHostnameWithStaticDiscovery(["localhost:8080"], "static"), false);
-  assert.equal(upstreamHasHostnameWithStaticDiscovery(["unix:/tmp/app.sock"], "static"), false);
-  assert.equal(upstreamHasHostnameWithStaticDiscovery(["api.internal:8080 5"], "static"), true);
-  assert.equal(upstreamHasHostnameWithStaticDiscovery(["api.internal:8080"], "dns"), false);
-  assert.equal(upstreamHasHostnameWithStaticDiscovery(["http://consul:8500"], "consul"), false);
+  assert.equal(
+    upstreamHasHostnameWithStaticDiscovery(["127.0.0.1:8080 2"], "static"),
+    false,
+  );
+  assert.equal(
+    upstreamHasHostnameWithStaticDiscovery(["[::1]:8080"], undefined),
+    false,
+  );
+  assert.equal(
+    upstreamHasHostnameWithStaticDiscovery(["::1"], "static"),
+    false,
+  );
+  assert.equal(
+    upstreamHasHostnameWithStaticDiscovery(["localhost:8080"], "static"),
+    false,
+  );
+  assert.equal(
+    upstreamHasHostnameWithStaticDiscovery(["unix:/tmp/app.sock"], "static"),
+    false,
+  );
+  assert.equal(
+    upstreamHasHostnameWithStaticDiscovery(["api.internal:8080 5"], "static"),
+    true,
+  );
+  assert.equal(
+    upstreamHasHostnameWithStaticDiscovery(["api.internal:8080"], "dns"),
+    false,
+  );
+  assert.equal(
+    upstreamHasHostnameWithStaticDiscovery(["http://consul:8500"], "consul"),
+    false,
+  );
 });
 
 test("normalizeUpstreamAddressInput strips schemes, paths, queries, and preserves weights", () => {
@@ -172,10 +209,13 @@ test("normalizeUpstreamAddressInput strips schemes, paths, queries, and preserve
     addr: "example.com:80",
     cleanedScheme: "http",
   });
-  assert.deepEqual(normalizeUpstreamAddressInput("https://api.example.com/v1 10"), {
-    addr: "api.example.com:443 10",
-    cleanedScheme: "https",
-  });
+  assert.deepEqual(
+    normalizeUpstreamAddressInput("https://api.example.com/v1 10"),
+    {
+      addr: "api.example.com:443 10",
+      cleanedScheme: "https",
+    },
+  );
   assert.deepEqual(normalizeUpstreamAddressInput("http://example.com?a=1"), {
     addr: "example.com:80",
     cleanedScheme: "http",
@@ -208,4 +248,65 @@ test("encodeBasicAuthCredential and getStorageLabel", () => {
   assert.equal(encodeBasicAuthCredential(":pass"), null);
   assert.equal(encodeBasicAuthCredential("user:"), null);
   assert.equal(getStorageLabel("my/store"), "/storages?name=my%2Fstore");
+});
+
+test("findServerReferences checks docker_labels_server and docker_labels_tls_server", () => {
+  const cfg = {
+    basic: {
+      docker_labels_server: "http_edge",
+      docker_labels_tls_server: "https_edge",
+    },
+  } as unknown as ConfigData;
+
+  assert.deepEqual(findServerReferences(cfg, ""), []);
+  assert.deepEqual(findServerReferences(cfg, "other"), []);
+  assert.deepEqual(findServerReferences(cfg, "http_edge"), [
+    { category: "basic", name: "docker_labels_server", to: "/basic" },
+  ]);
+  assert.deepEqual(findServerReferences(cfg, "https_edge"), [
+    { category: "basic", name: "docker_labels_tls_server", to: "/basic" },
+  ]);
+});
+
+test("findCertificateMatchedDomains matches exact, wildcard, and stream SNI domains", () => {
+  const cfg = {
+    basic: {},
+    locations: {
+      web: {
+        host: "App.Example.COM, www.app.example.com",
+        path: "/",
+        upstream: "u",
+      },
+      api: {
+        host: "api.example.com, ~^regex\\.example\\.com$",
+        path: "/api",
+        upstream: "u",
+      },
+      other: { host: "other.org", path: "/", upstream: "u" },
+    },
+    streams: {
+      tls_gw: {
+        addr: "0.0.0.0:9443",
+        sni_routes: { "grpc.example.com": "u", "deep.sub.example.com": "u" },
+      },
+    },
+    certificates: {
+      wild: { domains: "*.example.com" },
+      exact_sub: { domains: "www.app.example.com, other.org" },
+      empty: { is_default: true },
+    },
+  } as unknown as ConfigData;
+
+  assert.deepEqual(findCertificateMatchedDomains(cfg, ""), []);
+  assert.deepEqual(findCertificateMatchedDomains(cfg, "missing"), []);
+  assert.deepEqual(findCertificateMatchedDomains(cfg, "empty"), []);
+  assert.deepEqual(findCertificateMatchedDomains(cfg, "wild"), [
+    "api.example.com",
+    "app.example.com",
+    "grpc.example.com",
+  ]);
+  assert.deepEqual(findCertificateMatchedDomains(cfg, "exact_sub"), [
+    "other.org",
+    "www.app.example.com",
+  ]);
 });

@@ -14,6 +14,8 @@ interface KvInputsProps extends React.HTMLAttributes<HTMLDivElement> {
   valuePlaceholder?: string;
   className?: string;
   cols?: number[];
+  disabled?: boolean;
+  emitIncomplete?: boolean;
 }
 
 interface KvRow {
@@ -50,6 +52,8 @@ export const KvInputs = React.forwardRef<HTMLDivElement, KvInputsProps>(
       className,
       onValueChange,
       cols = [2, 2],
+      disabled = false,
+      emitIncomplete = false,
       ...props
     },
     ref,
@@ -85,7 +89,7 @@ export const KvInputs = React.forwardRef<HTMLDivElement, KvInputsProps>(
       rows.forEach((item) => {
         const k = item.key.trim();
         const v = item.value.trim();
-        if (k || v) {
+        if (emitIncomplete ? k || v : k && v) {
           values.push(`${k}${separator}${v}`.trim());
         }
       });
@@ -97,6 +101,9 @@ export const KvInputs = React.forwardRef<HTMLDivElement, KvInputsProps>(
       rawValue: string,
       isKey: boolean,
     ) => {
+      if (disabled) {
+        return;
+      }
       const next = inputs.map((row, idx) => {
         if (idx !== index) {
           return row;
@@ -108,6 +115,9 @@ export const KvInputs = React.forwardRef<HTMLDivElement, KvInputsProps>(
     };
 
     const addRow = (focusNew = true) => {
+      if (disabled) {
+        return;
+      }
       const id = random();
       if (focusNew) {
         pendingFocus.current = { id, field: "key" };
@@ -116,6 +126,9 @@ export const KvInputs = React.forwardRef<HTMLDivElement, KvInputsProps>(
     };
 
     const removeRow = (index: number, focusPrev = false) => {
+      if (disabled) {
+        return;
+      }
       if (inputs.length === 1) {
         const cleared = [{ ...inputs[0], key: "", value: "" }];
         setInputs(cleared);
@@ -133,84 +146,122 @@ export const KvInputs = React.forwardRef<HTMLDivElement, KvInputsProps>(
 
     const wideKey = (cols[0] ?? 2) > (cols[1] ?? 2);
     const trimmedSep = separator.trim();
+    const hasIncomplete = inputs.some((row) => {
+      const k = row.key.trim();
+      const v = row.value.trim();
+      return Boolean((k && !v) || (!k && v));
+    });
 
     return (
       <div className={cn("space-y-2", className)} ref={ref} {...props}>
-        {inputs.map((item, index) => (
-          <div key={item.id} className="flex items-center gap-2">
-            <div className={wideKey ? "min-w-0 flex-[3]" : "min-w-0 flex-1"}>
-              <Input
-                ref={(el) => {
-                  if (el) {
-                    keyRefs.current.set(item.id, el);
-                  } else {
-                    keyRefs.current.delete(item.id);
-                  }
-                }}
-                type="text"
-                className="machine"
-                placeholder={keyPlaceholder}
-                value={item.key}
-                onChange={(e) => updateKeyValue(index, e.target.value, true)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") {
-                    e.preventDefault();
-                    addRow(true);
-                  } else if (
-                    e.key === "Backspace" &&
-                    !item.key &&
-                    !item.value &&
-                    inputs.length > 1
-                  ) {
-                    e.preventDefault();
-                    removeRow(index, true);
-                  }
-                }}
-              />
+        {inputs.map((item, index) => {
+          const kTrim = item.key.trim();
+          const vTrim = item.value.trim();
+          const missingKey = !kTrim && Boolean(vTrim);
+          const missingVal = Boolean(kTrim) && !vTrim;
+          return (
+            <div key={item.id} className="flex items-center gap-2">
+              <div className={wideKey ? "min-w-0 flex-[3]" : "min-w-0 flex-1"}>
+                <Input
+                  ref={(el) => {
+                    if (el) {
+                      keyRefs.current.set(item.id, el);
+                    } else {
+                      keyRefs.current.delete(item.id);
+                    }
+                  }}
+                  type="text"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  disabled={disabled}
+                  className={cn("machine", missingKey && "border-warn/60")}
+                  placeholder={keyPlaceholder}
+                  value={item.key}
+                  onChange={(e) => updateKeyValue(index, e.target.value, true)}
+                  onKeyDown={(e) => {
+                    if (disabled) {
+                      return;
+                    }
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      addRow(true);
+                    } else if (
+                      e.key === "Backspace" &&
+                      !item.key &&
+                      !item.value &&
+                      inputs.length > 1
+                    ) {
+                      e.preventDefault();
+                      removeRow(index, true);
+                    }
+                  }}
+                />
+              </div>
+              {trimmedSep && (
+                <span className="machine shrink-0 text-xs text-muted-foreground select-none">
+                  {trimmedSep}
+                </span>
+              )}
+              <div className="min-w-0 flex-1">
+                <Input
+                  ref={(el) => {
+                    if (el) {
+                      valueRefs.current.set(item.id, el);
+                    } else {
+                      valueRefs.current.delete(item.id);
+                    }
+                  }}
+                  type="text"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  disabled={disabled}
+                  className={cn("machine", missingVal && "border-warn/60")}
+                  placeholder={valuePlaceholder}
+                  value={item.value}
+                  onChange={(e) => updateKeyValue(index, e.target.value, false)}
+                  onKeyDown={(e) => {
+                    if (disabled) {
+                      return;
+                    }
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      addRow(true);
+                    } else if (e.key === "Backspace" && !item.value) {
+                      e.preventDefault();
+                      keyRefs.current.get(item.id)?.focus();
+                    }
+                  }}
+                />
+              </div>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                disabled={disabled}
+                aria-label={t("formControls.removeItem")}
+                className="size-9 shrink-0 cursor-pointer text-muted-foreground hover:text-destructive"
+                onClick={() => removeRow(index)}
+              >
+                <X className="size-4" />
+              </Button>
             </div>
-            {trimmedSep && (
-              <span className="machine shrink-0 text-xs text-muted-foreground select-none">
-                {trimmedSep}
-              </span>
-            )}
-            <div className="min-w-0 flex-1">
-              <Input
-                ref={(el) => {
-                  if (el) {
-                    valueRefs.current.set(item.id, el);
-                  } else {
-                    valueRefs.current.delete(item.id);
-                  }
-                }}
-                type="text"
-                className="machine"
-                placeholder={valuePlaceholder}
-                value={item.value}
-                onChange={(e) => updateKeyValue(index, e.target.value, false)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") {
-                    e.preventDefault();
-                    addRow(true);
-                  }
-                }}
-              />
-            </div>
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              aria-label={t("formControls.removeItem")}
-              className="size-9 shrink-0 cursor-pointer text-muted-foreground hover:text-destructive"
-              onClick={() => removeRow(index)}
-            >
-              <X className="size-4" />
-            </Button>
-          </div>
-        ))}
+          );
+        })}
+        {!emitIncomplete && hasIncomplete && (
+          <p className="text-xs text-warn">
+            {t("kvIncompleteHint", {
+              defaultValue:
+                "Fill both key and value (incomplete rows are omitted)",
+            })}
+          </p>
+        )}
         <Button
           type="button"
           variant="outline"
           size="sm"
+          disabled={disabled}
           className="h-8 cursor-pointer gap-1.5 text-xs"
           onClick={() => addRow(true)}
         >

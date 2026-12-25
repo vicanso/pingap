@@ -331,6 +331,13 @@ pub(super) struct ErrorResponse {
 }
 
 #[derive(Serialize, Deserialize)]
+struct BuiltinPluginInfo {
+    name: String,
+    category: String,
+    step: String,
+}
+
+#[derive(Serialize, Deserialize)]
 struct BasicInfo {
     start_time: u64,
     version: String,
@@ -355,6 +362,7 @@ struct BasicInfo {
     tcp_count: usize,
     tcp6_count: usize,
     supported_plugins: Vec<String>,
+    builtin_plugins: Vec<BuiltinPluginInfo>,
     upstream_healthy_status: HashMap<String, UpstreamHealthyStatus>,
     support_history: bool,
     /// Whether who is asking may look and not change: for the page, which
@@ -1919,6 +1927,171 @@ impl AdminServe {
         .await
     }
 
+    pub(super) async fn batch_config_from_bytes(
+        &self,
+        buf: &[u8],
+        dry_run: bool,
+    ) -> pingora::Result<HttpResponse> {
+        let req: BatchConfigRequest = serde_json::from_slice(buf)
+            .map_err(|e| pingap_core::new_internal_error(400, e))?;
+        let deletes = parse_batch_deletes(&req.deletes)?;
+        let upserts = parse_batch_upserts(&req.upserts)?;
+
+        if let Some(resp) = check_request_admin_plugin_guard(&upserts, &deletes)
+        {
+            return Ok(resp);
+        }
+
+        let stored = self.manager.load_all().await.map_err(|e| {
+            error!(target: LOG_TARGET, error = e.to_string(), "load config fail");
+            pingap_core::new_internal_error(400, e)
+        })?;
+
+        if let Some(resp) =
+            check_stored_admin_plugin_guard(&stored, &upserts, &deletes)
+        {
+            return Ok(resp);
+        }
+
+        if let Some(conflict) =
+            check_batch_conditions(&stored, &deletes, &upserts)
+        {
+            return Ok(conflict);
+        }
+
+        let mut candidate = stored.clone();
+        for delete in &deletes {
+            candidate.delete(&delete.category, &delete.effective_name);
+        }
+        for upsert in &upserts {
+            let stored_entry = toml_config_entry(
+                &stored,
+                &upsert.category,
+                &upsert.effective_name,
+            );
+            let value = prepare_batch_upsert_value(
+                &upsert.category,
+                stored_entry,
+                upsert.config.clone(),
+            )?;
+            overlay_toml_entry(
+                &mut candidate,
+                &upsert.category,
+                &upsert.effective_name,
+                value,
+            );
+        }
+
+        let diff_resp = self
+            .validate_and_diff_batch(stored.clone(), candidate.clone())
+            .await?;
+
+        if dry_run {
+            return HttpResponse::try_from_json(&diff_resp);
+        }
+
+        if !deletes.is_empty() || !upserts.is_empty() {
+            self.manager.save_all(&candidate).await.map_err(|e| {
+                error!(target: LOG_TARGET, error = e.to_string(), "batch save config fail");
+                pingap_core::new_internal_error(400, e)
+            })?;
+            let snapshot_remark = req
+                .remark
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("batch");
+            self.record_snapshot_from_toml(
+                &stored,
+                "before_batch",
+                snapshot_remark,
+                true,
+            )
+            .await;
+            crate::validate::apply_stored_trusted_proxies(&self.manager).await;
+            crate::process::apply_stored_traffic_config(&self.manager).await;
+        }
+
+        HttpResponse::try_from_json(&diff_resp)
+    }
+
+    async fn validate_and_diff_batch(
+        &self,
+        stored_toml: PingapTomlConfig,
+        candidate_toml: PingapTomlConfig,
+    ) -> pingora::Result<ConfigDiffResponse> {
+        struct DiffPreview {
+            updated_categories: Vec<String>,
+            diff: Vec<String>,
+            left_for_restart: Vec<String>,
+        }
+        let fallback_current = self.manager.get_current_config();
+        let has_running = self.manager.current_config_hash().is_some();
+        let mut preview = tokio::task::spawn_blocking(
+            move || -> std::result::Result<DiffPreview, String> {
+                pingap_cache::dry_run(|| {
+                    crate::validate::check_change(
+                        &stored_toml,
+                        &candidate_toml,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    let candidate = toml_to_running_config(&candidate_toml)?;
+                    let current =
+                        if stored_toml_is_empty(&stored_toml) && has_running {
+                            fallback_current.as_ref().clone()
+                        } else {
+                            toml_to_running_config(&stored_toml)
+                                .or_else(|_| {
+                                    stored_toml
+                                        .to_pingap_config(true)
+                                        .map_err(|e| e.to_string())
+                                })
+                                .unwrap_or_else(|_| {
+                                    fallback_current.as_ref().clone()
+                                })
+                        };
+                    let (updated_categories, diff) = current.diff(&candidate);
+                    let left_for_restart =
+                        crate::process::preview_left_for_restart(
+                            &current, &candidate,
+                        );
+                    Ok(DiffPreview {
+                        updated_categories,
+                        diff,
+                        left_for_restart,
+                    })
+                })
+            },
+        )
+        .await
+        .map_err(|e| pingap_core::new_internal_error(400, e))?
+        .map_err(|e| pingap_core::new_internal_error(400, e))?;
+
+        let restart_required = !preview.left_for_restart.is_empty();
+        preview.updated_categories.sort();
+        let restart_unsupported = no_restart()
+            .map(|obstacle| obstacle.code().to_string())
+            .unwrap_or_default();
+
+        Ok(ConfigDiffResponse {
+            valid: true,
+            updated_categories: preview.updated_categories,
+            diff: preview.diff,
+            restart_required,
+            left_for_restart: preview.left_for_restart,
+            restart_unsupported,
+        })
+    }
+
+    async fn batch_config(
+        &self,
+        session: &mut Session,
+    ) -> pingora::Result<HttpResponse> {
+        let dry_run = is_dry_run_query(session.req_header().uri.query());
+        let buf = get_request_body(session).await?;
+        self.batch_config_from_bytes(&buf, dry_run).await
+    }
+
     pub(super) async fn create_quick_site_from_bytes(
         &self,
         buf: &[u8],
@@ -2082,6 +2255,7 @@ impl AdminServe {
             tcp_count: info.tcp_count,
             tcp6_count: info.tcp6_count,
             supported_plugins: super::plugin_factory().supported_plugins(),
+            builtin_plugins: builtin_plugin_infos(),
             upstream_healthy_status: new_upstream_provider().healthy_status(),
             support_history: self.manager.support_history(),
             read_only,
@@ -2861,6 +3035,528 @@ struct ConfigDiffResponse {
     restart_unsupported: String,
 }
 
+fn builtin_plugin_infos() -> Vec<BuiltinPluginInfo> {
+    static BUILTIN_INFOS: LazyLock<Vec<(String, String, String)>> =
+        LazyLock::new(|| {
+            let factory = super::plugin_factory();
+            super::get_builtin_proxy_plugins()
+                .into_iter()
+                .map(|(name, conf)| {
+                    let category = super::get_str_conf(&conf, "category");
+                    let step = factory
+                        .create(&conf)
+                        .map(|plugin| plugin.step())
+                        .unwrap_or_else(|_| {
+                            super::get_step_conf(&conf, PluginStep::Request)
+                        })
+                        .to_string();
+                    (name, category, step)
+                })
+                .collect()
+        });
+    BUILTIN_INFOS
+        .iter()
+        .map(|(name, category, step)| BuiltinPluginInfo {
+            name: name.clone(),
+            category: category.clone(),
+            step: step.clone(),
+        })
+        .collect()
+}
+
+fn deserialize_null_default<'de, D, T>(
+    deserializer: D,
+) -> std::result::Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::deserialize(deserializer)?;
+    Ok(opt.unwrap_or_default())
+}
+
+#[derive(Debug, Deserialize)]
+struct BatchUpsertEntry {
+    category: String,
+    #[serde(default)]
+    name: String,
+    config: serde_json::Value,
+    expected_digest: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BatchDeleteEntry {
+    category: String,
+    #[serde(default)]
+    name: String,
+    expected_digest: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BatchConfigRequest {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    upserts: Vec<BatchUpsertEntry>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    deletes: Vec<BatchDeleteEntry>,
+    remark: Option<String>,
+}
+
+struct ParsedBatchDelete {
+    category: Category,
+    effective_name: String,
+    condition: Option<pingap_config::EntryCondition>,
+}
+
+struct ParsedBatchUpsert {
+    category: Category,
+    effective_name: String,
+    config: serde_json::Value,
+    condition: Option<pingap_config::EntryCondition>,
+}
+
+fn parse_batch_entry_meta(
+    category_raw: &str,
+    name_raw: &str,
+    expected_digest: Option<&str>,
+) -> pingora::Result<(Category, String, Option<pingap_config::EntryCondition>)>
+{
+    let category = Category::from_str(category_raw.trim())
+        .map_err(|e| pingap_core::new_internal_error(400, e))?;
+    let trimmed = name_raw.trim();
+    if category != Category::Basic && trimmed.is_empty() {
+        return Err(pingap_core::new_internal_error(
+            400,
+            "name is empty".to_string(),
+        ));
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains('\0')
+    {
+        return Err(pingap_core::new_internal_error(
+            400,
+            format!("invalid config name: {trimmed:?}"),
+        ));
+    }
+    let effective_name = if category == Category::Basic {
+        String::new()
+    } else {
+        trimmed.to_string()
+    };
+    let condition = match expected_digest {
+        Some(raw) => Some(
+            pingap_config::EntryCondition::from_expected_digest(raw)
+                .map_err(|e| pingap_core::new_internal_error(400, e))?,
+        ),
+        None => None,
+    };
+    Ok((category, effective_name, condition))
+}
+
+fn parse_batch_deletes(
+    items: &[BatchDeleteEntry],
+) -> pingora::Result<Vec<ParsedBatchDelete>> {
+    let mut parsed = Vec::with_capacity(items.len());
+    for item in items {
+        let (category, effective_name, condition) = parse_batch_entry_meta(
+            &item.category,
+            &item.name,
+            item.expected_digest.as_deref(),
+        )?;
+        parsed.push(ParsedBatchDelete {
+            category,
+            effective_name,
+            condition,
+        });
+    }
+    Ok(parsed)
+}
+
+fn parse_batch_upserts(
+    items: &[BatchUpsertEntry],
+) -> pingora::Result<Vec<ParsedBatchUpsert>> {
+    let mut parsed = Vec::with_capacity(items.len());
+    for item in items {
+        let (category, effective_name, condition) = parse_batch_entry_meta(
+            &item.category,
+            &item.name,
+            item.expected_digest.as_deref(),
+        )?;
+        if !item.config.is_object() {
+            return Err(pingap_core::new_internal_error(
+                400,
+                "config must be a JSON object".to_string(),
+            ));
+        }
+        parsed.push(ParsedBatchUpsert {
+            category,
+            effective_name,
+            config: item.config.clone(),
+            condition,
+        });
+    }
+    Ok(parsed)
+}
+
+fn is_admin_plugin_json_entry(name: &str, config: &serde_json::Value) -> bool {
+    name == super::ADMIN_SERVER_PLUGIN
+        || config
+            .get("category")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|c| c.trim().eq_ignore_ascii_case("admin"))
+}
+
+fn is_stored_admin_plugin(stored: &PingapTomlConfig, name: &str) -> bool {
+    name == super::ADMIN_SERVER_PLUGIN
+        || stored
+            .plugins
+            .as_ref()
+            .and_then(|map| map.get(name))
+            .and_then(|val| val.get("category"))
+            .and_then(toml::Value::as_str)
+            .is_some_and(|c| c.trim().eq_ignore_ascii_case("admin"))
+}
+
+fn forbidden_admin_plugin_response() -> HttpResponse {
+    HttpResponse::try_from_json_status(
+        &ErrorResponse {
+            message: "Forbidden: admin plugins cannot be created, modified, or deleted".to_string(),
+        },
+        StatusCode::FORBIDDEN,
+    )
+    .unwrap_or_else(|_| HttpResponse::unknown_error("Json serde fail"))
+}
+
+fn check_request_admin_plugin_guard(
+    upserts: &[ParsedBatchUpsert],
+    deletes: &[ParsedBatchDelete],
+) -> Option<HttpResponse> {
+    let touches_admin = upserts.iter().any(|u| {
+        u.category == Category::Plugin
+            && is_admin_plugin_json_entry(&u.effective_name, &u.config)
+    }) || deletes.iter().any(|d| {
+        d.category == Category::Plugin
+            && d.effective_name == super::ADMIN_SERVER_PLUGIN
+    });
+    touches_admin.then(forbidden_admin_plugin_response)
+}
+
+fn check_stored_admin_plugin_guard(
+    stored: &PingapTomlConfig,
+    upserts: &[ParsedBatchUpsert],
+    deletes: &[ParsedBatchDelete],
+) -> Option<HttpResponse> {
+    let touches_admin = upserts.iter().any(|u| {
+        u.category == Category::Plugin
+            && is_stored_admin_plugin(stored, &u.effective_name)
+    }) || deletes.iter().any(|d| {
+        d.category == Category::Plugin
+            && is_stored_admin_plugin(stored, &d.effective_name)
+    });
+    touches_admin.then(forbidden_admin_plugin_response)
+}
+
+fn check_batch_conditions(
+    stored: &PingapTomlConfig,
+    deletes: &[ParsedBatchDelete],
+    upserts: &[ParsedBatchUpsert],
+) -> Option<HttpResponse> {
+    for delete in deletes {
+        if let Some(cond) = &delete.condition
+            && let Err(pingap_config::Error::Conflict { detail }) =
+                pingap_config::check_entry_condition(
+                    stored,
+                    &delete.category,
+                    &delete.effective_name,
+                    cond,
+                )
+        {
+            return Some(conflict_http_response(&detail));
+        }
+    }
+    for upsert in upserts {
+        if let Some(cond) = &upsert.condition
+            && let Err(pingap_config::Error::Conflict { detail }) =
+                pingap_config::check_entry_condition(
+                    stored,
+                    &upsert.category,
+                    &upsert.effective_name,
+                    cond,
+                )
+        {
+            return Some(conflict_http_response(&detail));
+        }
+    }
+    None
+}
+
+fn is_masked_crc32_match(cand: &str, stored: &str, masked: &str) -> bool {
+    cand.contains("crc32:")
+        && cand != stored
+        && masked != stored
+        && (cand == masked
+            || (cand.starts_with("crc32:")
+                && cand.eq_ignore_ascii_case(masked)))
+}
+
+fn find_matching_table_index(
+    candidate: &toml::Value,
+    stored_arr: &[toml::Value],
+    fallback_idx: usize,
+) -> Option<usize> {
+    if let Some(tbl) = candidate.as_table() {
+        for key in ["app_id", "name"] {
+            if let Some(val) = tbl.get(key).and_then(toml::Value::as_str)
+                && let Some(pos) = stored_arr.iter().position(|item| {
+                    item.get(key).and_then(toml::Value::as_str) == Some(val)
+                })
+            {
+                return Some(pos);
+            }
+        }
+    }
+    (fallback_idx < stored_arr.len()).then_some(fallback_idx)
+}
+
+fn unmask_storage_value_field(cand_s: &mut String, st_s: &str, mk_s: &str) {
+    if is_masked_crc32_match(cand_s, st_s, mk_s) {
+        *cand_s = st_s.to_string();
+        return;
+    }
+    if !cand_s.contains("crc32:") {
+        return;
+    }
+    let (Ok(cand_sub), Ok(st_sub)) = (
+        toml::from_str::<toml::Table>(cand_s),
+        toml::from_str::<toml::Table>(st_s),
+    ) else {
+        return;
+    };
+    let mk_sub = toml::Value::Table(pingap_config::mask_secrets(&st_sub));
+    let mut cand_sub_val = toml::Value::Table(cand_sub.clone());
+    unmask_toml_value(
+        &Category::Plugin,
+        &toml::Value::Table(st_sub),
+        &mk_sub,
+        &mut cand_sub_val,
+    );
+    if let toml::Value::Table(updated) = cand_sub_val
+        && updated != cand_sub
+        && let Ok(serialized) = toml::to_string(&updated)
+    {
+        *cand_s = serialized;
+    }
+}
+
+fn unmask_toml_array(
+    category: &Category,
+    st_arr: &[toml::Value],
+    mk_arr: &[toml::Value],
+    cand_arr: &mut [toml::Value],
+) {
+    for (idx, cand_item) in cand_arr.iter_mut().enumerate() {
+        if let toml::Value::String(cand_s) = cand_item {
+            if !cand_s.contains("crc32:") {
+                continue;
+            }
+            if let (
+                Some(toml::Value::String(st_s)),
+                Some(toml::Value::String(mk_s)),
+            ) = (st_arr.get(idx), mk_arr.get(idx))
+                && is_masked_crc32_match(cand_s, st_s, mk_s)
+            {
+                *cand_s = st_s.clone();
+                continue;
+            }
+            if let Some(st_s) =
+                st_arr.iter().zip(mk_arr.iter()).find_map(|(st, mk)| {
+                    match (st, mk) {
+                        (
+                            toml::Value::String(st_s),
+                            toml::Value::String(mk_s),
+                        ) if is_masked_crc32_match(cand_s, st_s, mk_s) => {
+                            Some(st_s)
+                        },
+                        _ => None,
+                    }
+                })
+            {
+                *cand_s = st_s.clone();
+            }
+        } else if cand_item.is_table() {
+            let matched_idx = find_matching_table_index(cand_item, st_arr, idx);
+            if let (Some(st_item), Some(mk_item)) = (
+                matched_idx.and_then(|i| st_arr.get(i)),
+                matched_idx.and_then(|i| mk_arr.get(i)),
+            ) {
+                unmask_toml_value(category, st_item, mk_item, cand_item);
+            }
+        }
+    }
+}
+
+fn toml_config_entry<'a>(
+    stored: &'a PingapTomlConfig,
+    category: &Category,
+    name: &str,
+) -> Option<&'a toml::Value> {
+    let section = match category {
+        Category::Basic => return stored.basic.as_ref(),
+        Category::Server => &stored.servers,
+        Category::Stream => &stored.streams,
+        Category::Location => &stored.locations,
+        Category::Upstream => &stored.upstreams,
+        Category::Plugin => &stored.plugins,
+        Category::Certificate => &stored.certificates,
+        Category::Storage => &stored.storages,
+    };
+    section.as_ref()?.get(name)
+}
+
+fn unmask_toml_value(
+    category: &Category,
+    stored: &toml::Value,
+    masked: &toml::Value,
+    candidate: &mut toml::Value,
+) {
+    match (candidate, stored, masked) {
+        (
+            toml::Value::Table(cand_tbl),
+            toml::Value::Table(st_tbl),
+            toml::Value::Table(mk_tbl),
+        ) => {
+            for (key, cand_val) in cand_tbl.iter_mut() {
+                let (Some(st_val), Some(mk_val)) =
+                    (st_tbl.get(key), mk_tbl.get(key))
+                else {
+                    continue;
+                };
+                if *category == Category::Storage
+                    && key == "value"
+                    && let (
+                        toml::Value::String(cand_s),
+                        toml::Value::String(st_s),
+                        toml::Value::String(mk_s),
+                    ) = (&mut *cand_val, st_val, mk_val)
+                {
+                    unmask_storage_value_field(cand_s, st_s, mk_s);
+                    continue;
+                }
+                unmask_toml_value(category, st_val, mk_val, cand_val);
+            }
+        },
+        (
+            toml::Value::Array(cand_arr),
+            toml::Value::Array(st_arr),
+            toml::Value::Array(mk_arr),
+        ) => unmask_toml_array(category, st_arr, mk_arr, cand_arr),
+        (
+            toml::Value::String(cand_s),
+            toml::Value::String(st_s),
+            toml::Value::String(mk_s),
+        ) if is_masked_crc32_match(cand_s, st_s, mk_s) => {
+            *cand_s = st_s.clone();
+        },
+        _ => {},
+    }
+}
+
+fn unmask_crc32_secrets(
+    category: &Category,
+    stored_entry: Option<&toml::Value>,
+    candidate: &mut toml::Value,
+) {
+    let Some(stored_val) = stored_entry else {
+        return;
+    };
+    let masked_val = pingap_config::mask_category_toml_value(
+        category.clone(),
+        stored_val,
+        &HashSet::new(),
+    );
+    unmask_toml_value(category, stored_val, &masked_val, candidate);
+}
+
+fn strip_json_object_nulls(value: serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => {
+            let filtered = map
+                .into_iter()
+                .filter(|(_, v)| !v.is_null())
+                .map(|(k, v)| (k, strip_json_object_nulls(v)))
+                .collect();
+            serde_json::Value::Object(filtered)
+        },
+        serde_json::Value::Array(items) => serde_json::Value::Array(
+            items.into_iter().map(strip_json_object_nulls).collect(),
+        ),
+        other => other,
+    }
+}
+
+fn prepare_typed_upsert<T>(
+    category: &Category,
+    stored_entry: Option<&toml::Value>,
+    config: serde_json::Value,
+) -> pingora::Result<toml::Value>
+where
+    T: DeserializeOwned + Serialize + Validate,
+{
+    let conf: T = serde_json::from_value(config)
+        .map_err(|e| pingap_core::new_internal_error(400, e))?;
+    let mut value = toml::Value::try_from(&conf)
+        .map_err(|e| pingap_core::new_internal_error(400, e))?;
+    unmask_crc32_secrets(category, stored_entry, &mut value);
+    let unmasked: T = value
+        .clone()
+        .try_into()
+        .map_err(|e| pingap_core::new_internal_error(400, e))?;
+    if *category == Category::Storage
+        || !pingap_config::entry_has_reference(&unmasked)
+    {
+        unmasked
+            .validate()
+            .map_err(|e| pingap_core::new_internal_error(400, e))?;
+    }
+    toml::Value::try_from(&unmasked)
+        .map_err(|e| pingap_core::new_internal_error(400, e))
+}
+
+fn prepare_batch_upsert_value(
+    category: &Category,
+    stored_entry: Option<&toml::Value>,
+    config: serde_json::Value,
+) -> pingora::Result<toml::Value> {
+    match category {
+        Category::Upstream => {
+            prepare_typed_upsert::<UpstreamConf>(category, stored_entry, config)
+        },
+        Category::Location => {
+            prepare_typed_upsert::<LocationConf>(category, stored_entry, config)
+        },
+        Category::Server => {
+            prepare_typed_upsert::<ServerConf>(category, stored_entry, config)
+        },
+        Category::Stream => {
+            prepare_typed_upsert::<StreamConf>(category, stored_entry, config)
+        },
+        Category::Plugin => prepare_typed_upsert::<PluginConf>(
+            category,
+            stored_entry,
+            strip_json_object_nulls(config),
+        ),
+        Category::Certificate => prepare_typed_upsert::<CertificateConf>(
+            category,
+            stored_entry,
+            config,
+        ),
+        Category::Storage => {
+            prepare_typed_upsert::<StorageConf>(category, stored_entry, config)
+        },
+        Category::Basic => {
+            prepare_typed_upsert::<BasicConf>(category, stored_entry, config)
+        },
+    }
+}
+
 pub(super) fn query_param<'a>(
     query: Option<&'a str>,
     key: &str,
@@ -3239,6 +3935,8 @@ pub(super) async fn handle_request_admin(
                     plugin.import_config(session, false).await
                 } else if category == "diff" {
                     plugin.import_config(session, true).await
+                } else if category == "batch" && params.len() == 3 {
+                    plugin.batch_config(session).await
                 } else if category == "quick-site" {
                     plugin.create_quick_site(session).await
                 } else if category == "apply-plugin-preset" {
@@ -3420,6 +4118,20 @@ pub(super) async fn handle_request_admin(
     } else if path == "/backup/auto/run" && method == Method::POST {
         super::admin_backup::handle_auto_backup_run_request(&plugin.manager)
             .await
+    } else if path == "/backup/auto/download" && method == Method::GET {
+        super::admin_backup::handle_auto_backup_download_request(
+            session,
+            &plugin.manager,
+            identity.read_only,
+        )
+        .await
+    } else if path == "/backup/auto/restore" && method == Method::POST {
+        super::admin_backup::handle_auto_backup_restore_request(
+            session,
+            plugin,
+            identity.read_only,
+        )
+        .await?
     } else if path == "/restore" && method == Method::POST {
         super::admin_backup::handle_restore_request(session, plugin).await?
     } else if path == "/convert-config" && method == Method::POST {
@@ -4549,7 +5261,9 @@ async fn convert_config_response(
 /// configuration, all of it (an import), or the process (a restart).
 /// `/aes` is a `POST` that only computes.
 fn is_write_request(method: &Method, route: &str) -> bool {
-    if *method == Method::GET && route == "/backup" {
+    if *method == Method::GET
+        && matches!(route, "/backup" | "/backup/auto/download")
+    {
         return true;
     }
     !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
@@ -4562,6 +5276,7 @@ fn is_write_request(method: &Method, route: &str) -> bool {
             || route.starts_with("/bans/")
             || route == "/backup"
             || route == "/backup/auto/run"
+            || route == "/backup/auto/restore"
             || route == "/restore")
 }
 
@@ -10712,5 +11427,489 @@ readonly_tokens = ["ro:{}"]
         )
         .await;
         assert_eq!(200, rw_http.status.as_u16());
+    }
+
+    #[tokio::test]
+    async fn test_basic_info_includes_builtin_plugins() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pingap.toml");
+        std::fs::write(&file, "[basic]\nname = \"builtin-check\"\n").unwrap();
+        try_init_config_manager(&file.to_string_lossy()).unwrap();
+        let manager = Arc::new(
+            pingap_config::new_file_config_manager(file.to_str().unwrap())
+                .unwrap(),
+        );
+        let conf = toml::from_str::<PluginConf>(
+            "category = \"admin\"\npath = \"/\"\n",
+        )
+        .unwrap();
+        let mut admin = AdminServe::try_from(&conf).unwrap();
+        admin.manager = manager;
+
+        let resp =
+            call_with_headers(&admin, "GET", "/api/basic", &[], "").await;
+        assert_eq!(200, resp.status.as_u16());
+        let basic: super::BasicInfo =
+            serde_json::from_slice(&resp.body).unwrap();
+        let by_name: std::collections::HashMap<String, (String, String)> =
+            basic
+                .builtin_plugins
+                .into_iter()
+                .map(|item| (item.name, (item.category, item.step)))
+                .collect();
+        assert_eq!(
+            Some(&("compression".to_string(), "early_request".to_string())),
+            by_name.get("pingap:compression")
+        );
+        assert_eq!(
+            Some(&("compression".to_string(), "early_request".to_string())),
+            by_name.get("pingap:compressionUpstream")
+        );
+        assert_eq!(
+            Some(&("ping".to_string(), "request".to_string())),
+            by_name.get("pingap:ping")
+        );
+        assert_eq!(
+            Some(&("stats".to_string(), "request".to_string())),
+            by_name.get("pingap:stats")
+        );
+        assert_eq!(
+            Some(&("request_id".to_string(), "request".to_string())),
+            by_name.get("pingap:requestId")
+        );
+        assert_eq!(
+            Some(&("accept_encoding".to_string(), "early_request".to_string())),
+            by_name.get("pingap:acceptEncodingAdjustment")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_configs_batch_atomic_conflict_dry_run_and_crc32_preservation()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pingap.toml");
+        let initial_toml = r#"[basic]
+name = "batch-gw"
+webhook = "https://hook.test/send?key=wh-url-secret"
+webhook_secret = "wh-secret-original"
+
+[upstreams.old_up]
+addrs = ["127.0.0.1:5000"]
+
+[locations.api_loc]
+upstream = "old_up"
+path = "/api"
+
+[plugins.jwt_auth]
+category = "jwt"
+secret = "jwt-secret-original"
+header = "Authorization"
+
+[plugins.console_admin]
+category = "admin"
+path = "/console"
+
+[storages.frag]
+category = "config"
+value = "read_timeout = \"7s\"\nsecret = \"frag-secret-original\""
+secret = "storage-secret-original"
+"#;
+        std::fs::write(&file, initial_toml).unwrap();
+        let rw_tok = "rw-batch-tok";
+        let ro_tok = "ro-batch-tok";
+        let rw_hash = Sha256::digest(rw_tok.as_bytes()).encode_hex::<String>();
+        let ro_hash = Sha256::digest(ro_tok.as_bytes()).encode_hex::<String>();
+        let (admin, manager) = new_admin_on(
+            &file,
+            &format!(
+                "tokens = [\"rw:{rw_hash}\"]\nreadonly_tokens = [\"ro:{ro_hash}\"]"
+            ),
+        );
+        let rw_auth = format!("Bearer {rw_tok}");
+        let ro_auth = format!("Bearer {ro_tok}");
+
+        // 1. Read-only account/token receives 403 on batch (and ?dry_run=1).
+        for path in ["/api/configs/batch", "/api/configs/batch?dry_run=1"] {
+            let resp = call_with_headers(
+                &admin,
+                "POST",
+                path,
+                &[("Authorization", &ro_auth)],
+                &json!({
+                    "upserts": [{
+                        "category": "upstream",
+                        "name": "u_ro",
+                        "config": { "addrs": ["127.0.0.1:6000"] }
+                    }]
+                })
+                .to_string(),
+            )
+            .await;
+            assert_eq!(403, resp.status.as_u16(), "{path}");
+        }
+
+        // 2. Category/name/admin-plugin guards.
+        let bad_cat = call_with_headers(
+            &admin,
+            "POST",
+            "/api/configs/batch",
+            &[("Authorization", &rw_auth)],
+            &json!({
+                "upserts": [{
+                    "category": "unknown_cat",
+                    "name": "x",
+                    "config": {}
+                }]
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(400, bad_cat.status.as_u16());
+
+        let empty_name = call_with_headers(
+            &admin,
+            "POST",
+            "/api/configs/batch",
+            &[("Authorization", &rw_auth)],
+            &json!({
+                "upserts": [{
+                    "category": "upstream",
+                    "name": "",
+                    "config": { "addrs": ["127.0.0.1:6000"] }
+                }]
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(400, empty_name.status.as_u16());
+
+        for admin_payload in [
+            json!({
+                "upserts": [{
+                    "category": "plugin",
+                    "name": "new_admin",
+                    "config": { "category": "admin", "path": "/a" }
+                }]
+            }),
+            json!({
+                "upserts": [{
+                    "category": "plugin",
+                    "name": "console_admin",
+                    "config": { "category": "mock", "path": "/m" }
+                }]
+            }),
+            json!({
+                "deletes": [{
+                    "category": "plugin",
+                    "name": "console_admin"
+                }]
+            }),
+        ] {
+            let forbidden = call_with_headers(
+                &admin,
+                "POST",
+                "/api/configs/batch",
+                &[("Authorization", &rw_auth)],
+                &admin_payload.to_string(),
+            )
+            .await;
+            assert_eq!(403, forbidden.status.as_u16(), "{admin_payload}");
+        }
+
+        // 3. Fetch digests & masked secrets via RO GET /api/configs.
+        let configs_ro_resp = call_with_headers(
+            &admin,
+            "GET",
+            "/api/configs",
+            &[("Authorization", &ro_auth)],
+            "",
+        )
+        .await;
+        assert_eq!(200, configs_ro_resp.status.as_u16());
+        let ro_json: serde_json::Value =
+            serde_json::from_slice(&configs_ro_resp.body).unwrap();
+
+        let configs_rw_resp = call_with_headers(
+            &admin,
+            "GET",
+            "/api/configs",
+            &[("Authorization", &rw_auth)],
+            "",
+        )
+        .await;
+        let rw_json: serde_json::Value =
+            serde_json::from_slice(&configs_rw_resp.body).unwrap();
+        let old_up_digest = rw_json["digests"]["upstreams"]["old_up"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let api_loc_digest = rw_json["digests"]["locations"]["api_loc"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let jwt_digest = rw_json["digests"]["plugins"]["jwt_auth"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // 4. expected_digest 409 conflicts: wrong digest, "*" on absent, "" on existing.
+        for (req_body, expected_cat, expected_name) in [
+            (
+                json!({
+                    "upserts": [{
+                        "category": "location",
+                        "name": "api_loc",
+                        "config": { "upstream": "old_up", "path": "/v2" },
+                        "expected_digest": "deadbeef"
+                    }]
+                }),
+                "location",
+                "api_loc",
+            ),
+            (
+                json!({
+                    "upserts": [{
+                        "category": "location",
+                        "name": "api_loc",
+                        "config": { "upstream": "old_up", "path": "/v2" },
+                        "expected_digest": ""
+                    }]
+                }),
+                "location",
+                "api_loc",
+            ),
+            (
+                json!({
+                    "upserts": [{
+                        "category": "upstream",
+                        "name": "missing_up",
+                        "config": { "addrs": ["127.0.0.1:7000"] },
+                        "expected_digest": "*"
+                    }]
+                }),
+                "upstream",
+                "missing_up",
+            ),
+            (
+                json!({
+                    "deletes": [{
+                        "category": "upstream",
+                        "name": "old_up",
+                        "expected_digest": "deadbeef"
+                    }]
+                }),
+                "upstream",
+                "old_up",
+            ),
+        ] {
+            let conflict = call_with_headers(
+                &admin,
+                "POST",
+                "/api/configs/batch",
+                &[("Authorization", &rw_auth)],
+                &req_body.to_string(),
+            )
+            .await;
+            assert_eq!(409, conflict.status.as_u16(), "{req_body}");
+            let c_json: serde_json::Value =
+                serde_json::from_slice(&conflict.body).unwrap();
+            assert_eq!("conflict", c_json["code"]);
+            assert_eq!(expected_cat, c_json["category"]);
+            assert_eq!(expected_name, c_json["name"]);
+        }
+
+        // 5. Validation failure leaves storage completely unchanged (atomic rollback).
+        let before_invalid = std::fs::read_to_string(&file).unwrap();
+        let invalid_batch = call_with_headers(
+            &admin,
+            "POST",
+            "/api/configs/batch",
+            &[("Authorization", &rw_auth)],
+            &json!({
+                "upserts": [
+                    {
+                        "category": "upstream",
+                        "name": "good_up",
+                        "config": { "addrs": ["127.0.0.1:7100"] }
+                    },
+                    {
+                        "category": "location",
+                        "name": "broken_loc",
+                        "config": { "upstream": "non_existent_up", "path": "/broken" }
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(400, invalid_batch.status.as_u16());
+        assert_eq!(before_invalid, std::fs::read_to_string(&file).unwrap());
+
+        // 6. ?dry_run=1 validates, masks secrets, computes diff & restart_required without saving.
+        let masked_jwt_secret =
+            ro_json["plugins"]["jwt_auth"]["secret"].as_str().unwrap();
+        assert!(masked_jwt_secret.starts_with("crc32:"));
+        let masked_wh_secret =
+            ro_json["basic"]["webhook_secret"].as_str().unwrap();
+        assert!(masked_wh_secret.starts_with("crc32:"));
+        let masked_wh_url = ro_json["basic"]["webhook"].as_str().unwrap();
+        assert!(masked_wh_url.contains("crc32:"));
+        let masked_storage_sec =
+            ro_json["storages"]["frag"]["secret"].as_str().unwrap();
+        assert!(masked_storage_sec.starts_with("crc32:"));
+
+        let batch_payload = json!({
+            "remark": "swap-upstream-and-update-secrets",
+            "deletes": [
+                {
+                    "category": "upstream",
+                    "name": "old_up",
+                    "expected_digest": old_up_digest
+                }
+            ],
+            "upserts": [
+                {
+                    "category": "upstream",
+                    "name": "new_up",
+                    "config": { "addrs": ["127.0.0.1:5050"] },
+                    "expected_digest": ""
+                },
+                {
+                    "category": "location",
+                    "name": "api_loc",
+                    "config": { "upstream": "new_up", "path": "/api/v2" },
+                    "expected_digest": api_loc_digest
+                },
+                {
+                    "category": "plugin",
+                    "name": "jwt_auth",
+                    "config": {
+                        "category": "jwt",
+                        "secret": masked_jwt_secret,
+                        "header": "X-Auth-Token"
+                    },
+                    "expected_digest": jwt_digest
+                },
+                {
+                    "category": "basic",
+                    "name": "",
+                    "config": {
+                        "name": "batch-gw-v2",
+                        "webhook": masked_wh_url,
+                        "webhook_secret": masked_wh_secret
+                    }
+                },
+                {
+                    "category": "storage",
+                    "name": "frag",
+                    "config": {
+                        "category": "config",
+                        "value": ro_json["storages"]["frag"]["value"],
+                        "secret": masked_storage_sec
+                    }
+                },
+                {
+                    "category": "server",
+                    "name": "web",
+                    "config": {
+                        "addr": "127.0.0.1:18090",
+                        "locations": ["api_loc"]
+                    }
+                }
+            ]
+        });
+
+        let dry_resp = call_with_headers(
+            &admin,
+            "POST",
+            "/api/configs/batch?dry_run=1",
+            &[("Authorization", &rw_auth)],
+            &batch_payload.to_string(),
+        )
+        .await;
+        assert_eq!(200, dry_resp.status.as_u16());
+        let dry_body = String::from_utf8_lossy(&dry_resp.body);
+        assert!(!dry_body.contains("jwt-secret-original"));
+        assert!(!dry_body.contains("wh-secret-original"));
+        let dry_json: serde_json::Value =
+            serde_json::from_slice(&dry_resp.body).unwrap();
+        assert_eq!(true, dry_json["valid"]);
+        assert_eq!(true, dry_json["restart_required"]);
+        assert!(
+            dry_json["updated_categories"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c == "server")
+        );
+        assert_eq!(before_invalid, std::fs::read_to_string(&file).unwrap());
+        assert!(admin.list_config_snapshots(false).await.is_empty());
+
+        // 7. Atomic commit applies deletes + upserts, preserves crc32: secrets, records 1 before_batch snapshot.
+        let commit_resp = call_with_headers(
+            &admin,
+            "POST",
+            "/api/configs/batch",
+            &[("Authorization", &rw_auth)],
+            &batch_payload.to_string(),
+        )
+        .await;
+        assert_eq!(200, commit_resp.status.as_u16());
+        let commit_json: serde_json::Value =
+            serde_json::from_slice(&commit_resp.body).unwrap();
+        assert_eq!(true, commit_json["valid"]);
+        assert_eq!(true, commit_json["restart_required"]);
+
+        let stored_after = manager.load_all().await.unwrap();
+        assert!(
+            !stored_after
+                .upstreams
+                .as_ref()
+                .unwrap()
+                .contains_key("old_up")
+        );
+        assert!(
+            stored_after
+                .upstreams
+                .as_ref()
+                .unwrap()
+                .contains_key("new_up")
+        );
+        let running_after = stored_after.to_pingap_config(false).unwrap();
+        assert_eq!("batch-gw-v2", running_after.basic.name.as_deref().unwrap());
+        assert_eq!(
+            Some("wh-secret-original"),
+            running_after.basic.webhook_secret.as_deref()
+        );
+        assert_eq!(
+            Some("https://hook.test/send?key=wh-url-secret"),
+            running_after.basic.webhook.as_deref()
+        );
+        assert_eq!(
+            "jwt-secret-original",
+            running_after.plugins["jwt_auth"]["secret"]
+                .as_str()
+                .unwrap()
+        );
+        assert_eq!(
+            "X-Auth-Token",
+            running_after.plugins["jwt_auth"]["header"]
+                .as_str()
+                .unwrap()
+        );
+        assert_eq!(
+            Some("storage-secret-original"),
+            running_after.storages["frag"].secret.as_deref()
+        );
+        assert!(
+            running_after.storages["frag"]
+                .value
+                .contains("frag-secret-original")
+        );
+
+        let snapshots = admin.list_config_snapshots(false).await;
+        assert_eq!(1, snapshots.len());
+        assert_eq!("before_batch", snapshots[0].source);
+        assert_eq!("swap-upstream-and-update-secrets", snapshots[0].remark);
     }
 }

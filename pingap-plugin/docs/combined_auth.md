@@ -1,7 +1,7 @@
 # combined_auth
 
 Signed-request authentication for machine-to-machine APIs. A caller identifies
-itself with an `app_id`, proves it holds the shared secret with an HMAC-style
+itself with an `app_id`, proves it holds the shared secret with a SHA-256
 digest, and the timestamp in the signature bounds how long a captured request
 stays replayable. An optional IP allow-list can be attached per application.
 

@@ -44,7 +44,7 @@ struct AuthParam {
     // Example: ["127.0.0.1", "192.168.1.0/24"]
     ip_rules: Option<pingap_util::IpRules>,
 
-    // Secret key used for HMAC authentication
+    // Secret key used for SHA-256 digest authentication
     // Special value "*" bypasses all authentication (super user mode)
     secret: String,
 
@@ -185,12 +185,13 @@ impl CombinedAuth {
     /// 1. Validates app_id from query parameters
     /// 2. Checks IP restrictions (if configured)
     /// 3. Validates timestamp to prevent replay attacks
-    /// 4. Verifies HMAC digest for request authenticity
+    /// 4. Verifies SHA-256 digest for request authenticity
     ///
     /// # Query Parameters Required
     /// * `app_id` - Application identifier
     /// * `ts` - Unix timestamp
-    /// * `digest` - SHA-256 HMAC of `secret:timestamp`
+    /// * `digest` - Hex-encoded SHA-256 digest `hex(SHA256(secret:timestamp))`
+    ///   (plain SHA-256 digest, not RFC 2104 HMAC)
     #[inline]
     fn validate(&self, session: &Session, ctx: &mut Ctx) -> Result<()> {
         let category = CATEGORY;
@@ -257,9 +258,9 @@ impl CombinedAuth {
             });
         }
 
-        // Step 6: HMAC Authentication
-        // Requires a hex-encoded SHA-256 HMAC digest as query parameter: ?digest=abc123...
-        // digest = hex(SHA256(secret:timestamp))
+        // Step 6: SHA-256 digest authentication
+        // Requires a hex-encoded SHA-256 digest as query parameter: ?digest=abc123...
+        // Uses plain SHA-256 digest: hex(SHA256(secret:timestamp)), not RFC 2104 HMAC.
         let digest = get_query_value(req_header, "digest").unwrap_or_default();
         if digest.is_empty() {
             return Err(Error::Invalid {

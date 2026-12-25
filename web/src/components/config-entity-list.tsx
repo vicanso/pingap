@@ -1,5 +1,13 @@
 import { Link, useNavigate } from "react-router-dom";
-import { ChevronRight, Plus, Search, X } from "lucide-react";
+import {
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
+  ChevronRight,
+  Plus,
+  Search,
+  X,
+} from "lucide-react";
 
 function matchesKeyword(value: unknown, keyword: string): boolean {
   if (value === null || value === undefined) {
@@ -34,6 +42,7 @@ import { PageShell } from "@/components/page-shell";
 import { cn } from "@/lib/utils";
 import { useMemo, useState, type ReactNode } from "react";
 import { useI18n } from "@/i18n";
+import { useIsMobile } from "@/hooks/use-mobile";
 import useBasicState from "@/states/basic";
 
 export interface ConfigEntityColumn<T> {
@@ -41,10 +50,11 @@ export interface ConfigEntityColumn<T> {
   key: string;
   label: string;
   className?: string;
+  sortValue?: (name: string) => number | string;
   render: (value: T, name: string) => ReactNode;
 }
 
-interface ConfigEntityListProps<T> {
+export interface ConfigEntityListProps<T> {
   title: string;
   /** Already-formatted count line, e.g. "3 servers configured". */
   summary: string;
@@ -59,6 +69,8 @@ interface ConfigEntityListProps<T> {
   values: Record<string, T>;
   columns: ConfigEntityColumn<T>[];
   extraActions?: ReactNode;
+  defaultSortKey?: string;
+  defaultSortDir?: "asc" | "desc";
 }
 
 /** Value cell content with a muted em dash for anything empty, so columns stay aligned. */
@@ -85,12 +97,23 @@ export function ConfigEntityList<T>({
   values,
   columns,
   extraActions,
+  defaultSortKey,
+  defaultSortDir,
 }: ConfigEntityListProps<T>) {
   const navigate = useNavigate();
   const i18n = useI18n();
+  const isMobile = useIsMobile();
   // Nothing to create with an account that may only look.
   const readOnly = useBasicState((state) => state.data.read_only);
   const [filter, setFilter] = useState("");
+  const [sortState, setSortState] = useState<{
+    key: string | null;
+    dir: "asc" | "desc";
+  }>(() => ({
+    key: defaultSortKey ?? null,
+    dir: defaultSortDir ?? "asc",
+  }));
+
   const keyword = filter.trim().toLowerCase();
   const filteredNames = useMemo(() => {
     if (!keyword) {
@@ -102,6 +125,61 @@ export function ConfigEntityList<T>({
         matchesKeyword(values[name], keyword),
     );
   }, [names, values, keyword]);
+
+  const sortedNames = useMemo(() => {
+    const activeKey = sortState.key;
+    if (!activeKey) {
+      return filteredNames;
+    }
+    const factor = sortState.dir === "desc" ? -1 : 1;
+    if (activeKey === "__name__") {
+      return [...filteredNames].sort((a, b) => a.localeCompare(b) * factor);
+    }
+    const col = columns.find((c) => c.key === activeKey);
+    if (!col?.sortValue) {
+      return filteredNames;
+    }
+    const getSortVal = col.sortValue;
+    return [...filteredNames].sort((a, b) => {
+      const va = getSortVal(a);
+      const vb = getSortVal(b);
+      let cmp: number;
+      if (typeof va === "number" && typeof vb === "number") {
+        const na = Number.isFinite(va) ? va : -Infinity;
+        const nb = Number.isFinite(vb) ? vb : -Infinity;
+        cmp = na - nb;
+      } else {
+        cmp = String(va).localeCompare(String(vb));
+      }
+      if (cmp === 0) {
+        return a.localeCompare(b);
+      }
+      return cmp * factor;
+    });
+  }, [filteredNames, sortState, columns]);
+
+  const toggleSort = (key: string) => {
+    setSortState((prev) => {
+      if (prev.key === key) {
+        return { key, dir: prev.dir === "asc" ? "desc" : "asc" };
+      }
+      return {
+        key,
+        dir: key === defaultSortKey ? (defaultSortDir ?? "asc") : "asc",
+      };
+    });
+  };
+
+  const renderSortIcon = (key: string) => {
+    if (sortState.key !== key) {
+      return <ArrowUpDown className="size-3.5 opacity-45" />;
+    }
+    return sortState.dir === "asc" ? (
+      <ArrowUp className="size-3.5 text-foreground" />
+    ) : (
+      <ArrowDown className="size-3.5 text-foreground" />
+    );
+  };
 
   const entityUrl = (name: string) =>
     `${basePath}?name=${encodeURIComponent(name)}`;
@@ -184,97 +262,150 @@ export function ConfigEntityList<T>({
             </div>
           ) : (
             <div className="overflow-hidden rounded-lg border border-border bg-card">
-              <div className="divide-y divide-border sm:hidden">
-                {filteredNames.map((name) => (
-                  <div
-                    key={name}
-                    className="cursor-pointer px-4 py-3 transition-colors hover:bg-accent/60"
-                    onClick={() => navigate(entityUrl(name))}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <Link
-                        to={entityUrl(name)}
-                        title={name}
-                        onClick={(e) => e.stopPropagation()}
-                        className="min-w-0 flex-1 truncate font-medium text-card-foreground outline-none hover:text-primary hover:underline focus-visible:underline"
-                      >
-                        {name}
-                      </Link>
-                      <ChevronRight className="size-4 shrink-0 text-muted-foreground/75" />
-                    </div>
-                    {columns.length > 0 && (
-                      <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] text-muted-foreground">
-                        {columns.map((column) => (
-                          <div
-                            key={column.key}
-                            className="flex max-w-full min-w-0 items-center gap-1"
-                          >
-                            <span className="shrink-0">{column.label}:</span>
-                            <div className="machine min-w-0 truncate text-secondary-foreground">
-                              {column.render(values[name], name)}
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                ))}
-              </div>
-              <div className="hidden overflow-x-auto sm:block">
-                <Table>
-                  <TableHeader>
-                    <TableRow className="hover:bg-transparent">
-                      <TableHead>{nameLabel}</TableHead>
-                      {columns.map((column) => (
-                        <TableHead
-                          key={column.key}
-                          className={column.className}
+              {isMobile ? (
+                <div className="divide-y divide-border">
+                  {sortedNames.map((name) => (
+                    <div
+                      key={name}
+                      className="cursor-pointer px-4 py-3 transition-colors hover:bg-accent/60"
+                      onClick={() => {
+                        if (window.getSelection()?.toString()) {
+                          return;
+                        }
+                        navigate(entityUrl(name));
+                      }}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <Link
+                          to={entityUrl(name)}
+                          title={name}
+                          onClick={(e) => e.stopPropagation()}
+                          className="min-w-0 flex-1 truncate font-medium text-card-foreground outline-none hover:text-primary hover:underline focus-visible:underline"
                         >
-                          {column.label}
+                          {name}
+                        </Link>
+                        <ChevronRight className="size-4 shrink-0 text-muted-foreground/75" />
+                      </div>
+                      {columns.length > 0 && (
+                        <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] text-muted-foreground">
+                          {columns.map((column) => (
+                            <div
+                              key={column.key}
+                              className="flex max-w-full min-w-0 items-center gap-1"
+                            >
+                              <span className="shrink-0">{column.label}:</span>
+                              <div className="machine min-w-0 truncate text-secondary-foreground">
+                                {column.render(values[name], name)}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <Table>
+                    <TableHeader>
+                      <TableRow className="hover:bg-transparent">
+                        <TableHead
+                          aria-sort={
+                            sortState.key === "__name__"
+                              ? sortState.dir === "asc"
+                                ? "ascending"
+                                : "descending"
+                              : "none"
+                          }
+                        >
+                          <button
+                            type="button"
+                            onClick={() => toggleSort("__name__")}
+                            className="inline-flex cursor-pointer items-center gap-1 font-medium text-muted-foreground transition-colors hover:text-foreground"
+                          >
+                            <span>{nameLabel}</span>
+                            {renderSortIcon("__name__")}
+                          </button>
                         </TableHead>
-                      ))}
-                      <TableHead className="w-8" />
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {filteredNames.map((name) => (
-                      <TableRow
-                        key={name}
-                        className="group cursor-pointer transition-colors hover:bg-accent/60"
-                        onClick={() => navigate(entityUrl(name))}
-                      >
-                        <TableCell className="max-w-[180px] py-3 font-medium sm:max-w-[260px]">
-                          {/* Link (not just the row handler) so the row is keyboard reachable. */}
-                          <Link
-                            to={entityUrl(name)}
-                            title={name}
-                            className="block truncate outline-none hover:text-primary hover:underline focus-visible:underline"
-                            onClick={(e) => e.stopPropagation()}
-                          >
-                            {name}
-                          </Link>
-                        </TableCell>
-                        {columns.map((column) => (
-                          <TableCell
-                            key={column.key}
-                            className={cn(
-                              // Machine track: every cell but the name holds a
-                              // value pingap reported or a value from the config.
-                              "machine max-w-[320px] truncate py-3 text-[13px] text-secondary-foreground",
-                              column.className,
-                            )}
-                          >
-                            {column.render(values[name], name)}
-                          </TableCell>
-                        ))}
-                        <TableCell className="w-8 py-3 pr-3 text-right">
-                          <ChevronRight className="inline size-4 text-muted-foreground/75 transition-colors group-hover:text-foreground" />
-                        </TableCell>
+                        {columns.map((column) =>
+                          column.sortValue ? (
+                            <TableHead
+                              key={column.key}
+                              className={column.className}
+                              aria-sort={
+                                sortState.key === column.key
+                                  ? sortState.dir === "asc"
+                                    ? "ascending"
+                                    : "descending"
+                                  : "none"
+                              }
+                            >
+                              <button
+                                type="button"
+                                onClick={() => toggleSort(column.key)}
+                                className="inline-flex cursor-pointer items-center gap-1 font-medium text-muted-foreground transition-colors hover:text-foreground"
+                              >
+                                <span>{column.label}</span>
+                                {renderSortIcon(column.key)}
+                              </button>
+                            </TableHead>
+                          ) : (
+                            <TableHead
+                              key={column.key}
+                              className={column.className}
+                            >
+                              {column.label}
+                            </TableHead>
+                          ),
+                        )}
+                        <TableHead className="w-8" />
                       </TableRow>
-                    ))}
-                  </TableBody>
-                </Table>
-              </div>
+                    </TableHeader>
+                    <TableBody>
+                      {sortedNames.map((name) => (
+                        <TableRow
+                          key={name}
+                          className="group cursor-pointer transition-colors hover:bg-accent/60"
+                          onClick={() => {
+                            if (window.getSelection()?.toString()) {
+                              return;
+                            }
+                            navigate(entityUrl(name));
+                          }}
+                        >
+                          <TableCell className="max-w-[180px] py-3 font-medium sm:max-w-[260px]">
+                            {/* Link (not just the row handler) so the row is keyboard reachable. */}
+                            <Link
+                              to={entityUrl(name)}
+                              title={name}
+                              className="block truncate outline-none hover:text-primary hover:underline focus-visible:underline"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              {name}
+                            </Link>
+                          </TableCell>
+                          {columns.map((column) => (
+                            <TableCell
+                              key={column.key}
+                              className={cn(
+                                // Machine track: every cell but the name holds a
+                                // value pingap reported or a value from the config.
+                                "machine max-w-[320px] truncate py-3 text-[13px] text-secondary-foreground",
+                                column.className,
+                              )}
+                            >
+                              {column.render(values[name], name)}
+                            </TableCell>
+                          ))}
+                          <TableCell className="w-8 py-3 pr-3 text-right">
+                            <ChevronRight className="inline size-4 text-muted-foreground/75 transition-colors group-hover:text-foreground" />
+                          </TableCell>
+                        </TableRow>
+                      ))}
+                    </TableBody>
+                  </Table>
+                </div>
+              )}
             </div>
           )}
         </div>

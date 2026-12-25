@@ -19,6 +19,8 @@ import {
   XCircle,
 } from "lucide-react";
 import { PageShell } from "@/components/page-shell";
+import { Loading } from "@/components/loading";
+import { useIsMobile } from "@/hooks/use-mobile";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -43,7 +45,7 @@ import {
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import request from "@/helpers/request";
-import { formatError } from "@/helpers/util";
+import { copyToClipboard, formatError } from "@/helpers/util";
 import { useI18n } from "@/i18n";
 import { cn } from "@/lib/utils";
 import useBasicState from "@/states/basic";
@@ -203,8 +205,11 @@ function formatLiveTime(ms: number): string {
   });
 }
 
-function formatRemainingSec(expiresAtSec: number): string {
-  const rem = Math.max(0, Math.round(expiresAtSec - Date.now() / 1000));
+function formatRemainingSec(
+  expiresAtSec: number,
+  nowSec = Math.floor(Date.now() / 1000),
+): string {
+  const rem = Math.max(0, Math.round(expiresAtSec - nowSec));
   if (rem < 60) {
     return `${rem}s`;
   }
@@ -327,6 +332,7 @@ function buildCurlCommand(entry: LiveRequestEntry): string {
 
 export default function Diagnostics() {
   const diagI18n = useI18n("diagnostics");
+  const isMobile = useIsMobile();
   const [searchParams, setSearchParams] = useSearchParams();
   const [config] = useConfigState(useShallow((state) => [state.data]));
   const [basicInfo] = useBasicState(useShallow((state) => [state.data]));
@@ -576,7 +582,20 @@ export default function Diagnostics() {
         const initial = Array.isArray(snapshotRes.data?.requests)
           ? snapshotRes.data.requests
           : [];
-        setLiveRequests(initial.slice(0, 500));
+        setLiveRequests((prev) => {
+          const byId = new Map<number, LiveRequestEntry>();
+          for (const item of initial) {
+            byId.set(item.id, item);
+          }
+          for (const item of prev) {
+            if (!byId.has(item.id)) {
+              byId.set(item.id, item);
+            }
+          }
+          return Array.from(byId.values())
+            .sort((a, b) => b.id - a.id)
+            .slice(0, 500);
+        });
       } catch (err) {
         if (
           !mounted ||
@@ -610,6 +629,14 @@ export default function Diagnostics() {
         });
         if (response.status === 401) {
           removeLoginToken();
+          const hash = window.location.hash || "";
+          if (hash.startsWith("#/") && !hash.startsWith("#/login")) {
+            try {
+              window.sessionStorage.setItem("pingap:returnTo", hash);
+            } catch {
+              // ignore storage error
+            }
+          }
           goToLogin();
           return;
         }
@@ -735,13 +762,11 @@ export default function Diagnostics() {
   };
 
   const handleCopyCurl = async (entry: LiveRequestEntry) => {
-    try {
-      await navigator.clipboard.writeText(buildCurlCommand(entry));
+    const ok = await copyToClipboard(buildCurlCommand(entry));
+    if (ok) {
       toast.success(diagI18n("curlCopied"));
-    } catch (err) {
-      toast.error(diagI18n("curlCopyFail"), {
-        description: formatError(err),
-      });
+    } else {
+      toast.error(diagI18n("curlCopyFail"));
     }
   };
 
@@ -749,6 +774,7 @@ export default function Diagnostics() {
   const [kindFilter, setKindFilter] = React.useState<EventKindFilter>("all");
   const [autoRefresh, setAutoRefresh] = React.useState(false);
   const [loadingEvents, setLoadingEvents] = React.useState(false);
+  const [eventsLoaded, setEventsLoaded] = React.useState(false);
   const [events, setEvents] = React.useState<RecentEventItem[]>([]);
 
   const fetchEvents = React.useCallback(async () => {
@@ -769,6 +795,7 @@ export default function Diagnostics() {
         description: formatError(err),
       });
     } finally {
+      setEventsLoaded(true);
       setLoadingEvents(false);
     }
   }, [kindFilter, diagI18n]);
@@ -778,25 +805,39 @@ export default function Diagnostics() {
       return;
     }
     let active = true;
-    request
-      .get<{ events: RecentEventItem[] }>("/debug/events", {
-        params: {
-          kind: kindFilter === "all" ? "" : kindFilter,
-          limit: 200,
-        },
-      })
-      .then((res) => {
+    const loadInitial = async () => {
+      await Promise.resolve();
+      if (!active) {
+        return;
+      }
+      setLoadingEvents(true);
+      try {
+        const res = await request.get<{ events: RecentEventItem[] }>(
+          "/debug/events",
+          {
+            params: {
+              kind: kindFilter === "all" ? "" : kindFilter,
+              limit: 200,
+            },
+          },
+        );
         if (active) {
           setEvents(res.data.events || []);
         }
-      })
-      .catch((err) => {
+      } catch (err) {
         if (active) {
           toast.error(diagI18n("eventsFetchFail"), {
             description: formatError(err),
           });
         }
-      });
+      } finally {
+        if (active) {
+          setEventsLoaded(true);
+          setLoadingEvents(false);
+        }
+      }
+    };
+    void loadInitial();
     return () => {
       active = false;
     };
@@ -815,11 +856,25 @@ export default function Diagnostics() {
   // Banned IPs state
   const [bans, setBans] = React.useState<BanEntry[]>([]);
   const [loadingBans, setLoadingBans] = React.useState(false);
+  const [bansLoaded, setBansLoaded] = React.useState(false);
   const [banIp, setBanIp] = React.useState("");
   const [banDurationSecs, setBanDurationSecs] = React.useState("900");
   const [banReason, setBanReason] = React.useState("");
   const [banning, setBanning] = React.useState(false);
   const [unbanningIp, setUnbanningIp] = React.useState<string | null>(null);
+  const [nowSec, setNowSec] = React.useState(() =>
+    Math.floor(Date.now() / 1000),
+  );
+
+  React.useEffect(() => {
+    if (activeTab !== "bans" || bans.length === 0) {
+      return;
+    }
+    const id = window.setInterval(() => {
+      setNowSec(Math.floor(Date.now() / 1000));
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [activeTab, bans.length]);
 
   const fetchBans = React.useCallback(async () => {
     setLoadingBans(true);
@@ -831,6 +886,7 @@ export default function Diagnostics() {
         description: formatError(err),
       });
     } finally {
+      setBansLoaded(true);
       setLoadingBans(false);
     }
   }, [diagI18n]);
@@ -840,20 +896,31 @@ export default function Diagnostics() {
       return;
     }
     let active = true;
-    request
-      .get<{ bans?: BanEntry[] }>("/bans")
-      .then((res) => {
+    const loadInitial = async () => {
+      await Promise.resolve();
+      if (!active) {
+        return;
+      }
+      setLoadingBans(true);
+      try {
+        const res = await request.get<{ bans?: BanEntry[] }>("/bans");
         if (active) {
           setBans(Array.isArray(res.data?.bans) ? res.data.bans : []);
         }
-      })
-      .catch((err) => {
+      } catch (err) {
         if (active) {
           toast.error(diagI18n("bansFetchFail"), {
             description: formatError(err),
           });
         }
-      });
+      } finally {
+        if (active) {
+          setBansLoaded(true);
+          setLoadingBans(false);
+        }
+      }
+    };
+    void loadInitial();
     return () => {
       active = false;
     };
@@ -1200,163 +1267,158 @@ export default function Diagnostics() {
                     <p className="px-4 py-6 text-center text-sm text-muted-foreground">
                       {diagI18n("noCandidates")}
                     </p>
-                  ) : (
-                    <>
-                      <div className="divide-y divide-border md:hidden">
-                        {simResult.candidates.map((item) => (
-                          <div key={item.name} className="space-y-2 px-4 py-3">
-                            <div className="flex items-start justify-between gap-2">
-                              <Link
-                                to={`${LOCATIONS}?name=${encodeURIComponent(item.name)}`}
-                                title={item.name}
-                                className="machine min-w-0 flex-1 truncate text-xs font-medium text-primary hover:underline"
-                              >
-                                {item.name}
-                              </Link>
-                              <Badge
-                                variant={item.matched ? "default" : "outline"}
-                                className="shrink-0"
-                              >
-                                {item.reason}
-                              </Badge>
-                            </div>
-                            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
-                              <span className="figure">
-                                {diagI18n("colWeight")}:{" "}
-                                <span className="font-medium text-foreground">
-                                  {item.weight}
-                                </span>
+                  ) : isMobile ? (
+                    <div className="divide-y divide-border">
+                      {simResult.candidates.map((item) => (
+                        <div key={item.name} className="space-y-2 px-4 py-3">
+                          <div className="flex items-start justify-between gap-2">
+                            <Link
+                              to={`${LOCATIONS}?name=${encodeURIComponent(item.name)}`}
+                              title={item.name}
+                              className="machine min-w-0 flex-1 truncate text-xs font-medium text-primary hover:underline"
+                            >
+                              {item.name}
+                            </Link>
+                            <Badge
+                              variant={item.matched ? "default" : "outline"}
+                              className="shrink-0"
+                            >
+                              {item.reason}
+                            </Badge>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+                            <span className="figure">
+                              {diagI18n("colWeight")}:{" "}
+                              <span className="font-medium text-foreground">
+                                {item.weight}
                               </span>
-                              <span
-                                className="min-w-0 truncate"
+                            </span>
+                            <span
+                              className="min-w-0 truncate"
+                              title={item.upstream || undefined}
+                            >
+                              {diagI18n("colUpstream")}:{" "}
+                              {item.upstream ? (
+                                <Link
+                                  to={`${UPSTREAMS}?name=${encodeURIComponent(item.upstream)}`}
+                                  className="machine text-primary hover:underline"
+                                  title={item.upstream}
+                                >
+                                  {item.upstream}
+                                </Link>
+                              ) : (
+                                "—"
+                              )}
+                            </span>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2 text-xs">
+                            <Badge
+                              variant={
+                                item.host_path_matched ? "secondary" : "outline"
+                              }
+                            >
+                              {diagI18n("colHostPath")}{" "}
+                              {item.host_path_matched ? "✓" : "✕"}
+                            </Badge>
+                            <Badge
+                              variant={
+                                item.conditions_matched
+                                  ? "secondary"
+                                  : "outline"
+                              }
+                            >
+                              {diagI18n("colConditions")}{" "}
+                              {item.conditions_matched ? "✓" : "✕"}
+                            </Badge>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="overflow-x-auto">
+                      <Table>
+                        <TableHeader>
+                          <TableRow>
+                            <TableHead className="pl-5">
+                              {diagI18n("colLocation")}
+                            </TableHead>
+                            <TableHead className="figure text-right">
+                              {diagI18n("colWeight")}
+                            </TableHead>
+                            <TableHead>{diagI18n("colUpstream")}</TableHead>
+                            <TableHead>{diagI18n("colHostPath")}</TableHead>
+                            <TableHead>{diagI18n("colConditions")}</TableHead>
+                            <TableHead className="pr-5">
+                              {diagI18n("colReason")}
+                            </TableHead>
+                          </TableRow>
+                        </TableHeader>
+                        <TableBody>
+                          {simResult.candidates.map((item) => (
+                            <TableRow key={item.name}>
+                              <TableCell
+                                className="machine max-w-[220px] truncate pl-5 font-medium"
+                                title={item.name}
+                              >
+                                <Link
+                                  to={`${LOCATIONS}?name=${encodeURIComponent(item.name)}`}
+                                  className="text-primary hover:underline"
+                                >
+                                  {item.name}
+                                </Link>
+                              </TableCell>
+                              <TableCell className="figure text-right font-mono">
+                                {item.weight}
+                              </TableCell>
+                              <TableCell
+                                className="machine max-w-[220px] truncate text-xs"
                                 title={item.upstream || undefined}
                               >
-                                {diagI18n("colUpstream")}:{" "}
                                 {item.upstream ? (
                                   <Link
                                     to={`${UPSTREAMS}?name=${encodeURIComponent(item.upstream)}`}
-                                    className="machine text-primary hover:underline"
-                                    title={item.upstream}
+                                    className="text-primary hover:underline"
                                   >
                                     {item.upstream}
                                   </Link>
                                 ) : (
                                   "—"
                                 )}
-                              </span>
-                            </div>
-                            <div className="flex flex-wrap items-center gap-2 text-xs">
-                              <Badge
-                                variant={
-                                  item.host_path_matched
-                                    ? "secondary"
-                                    : "outline"
-                                }
-                              >
-                                {diagI18n("colHostPath")}{" "}
-                                {item.host_path_matched ? "✓" : "✕"}
-                              </Badge>
-                              <Badge
-                                variant={
-                                  item.conditions_matched
-                                    ? "secondary"
-                                    : "outline"
-                                }
-                              >
-                                {diagI18n("colConditions")}{" "}
-                                {item.conditions_matched ? "✓" : "✕"}
-                              </Badge>
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-                      <div className="hidden overflow-x-auto md:block">
-                        <Table>
-                          <TableHeader>
-                            <TableRow>
-                              <TableHead className="pl-5">
-                                {diagI18n("colLocation")}
-                              </TableHead>
-                              <TableHead className="figure text-right">
-                                {diagI18n("colWeight")}
-                              </TableHead>
-                              <TableHead>{diagI18n("colUpstream")}</TableHead>
-                              <TableHead>{diagI18n("colHostPath")}</TableHead>
-                              <TableHead>{diagI18n("colConditions")}</TableHead>
-                              <TableHead className="pr-5">
-                                {diagI18n("colReason")}
-                              </TableHead>
+                              </TableCell>
+                              <TableCell>
+                                <Badge
+                                  variant={
+                                    item.host_path_matched
+                                      ? "secondary"
+                                      : "outline"
+                                  }
+                                >
+                                  {item.host_path_matched ? "✓" : "✕"}
+                                </Badge>
+                              </TableCell>
+                              <TableCell>
+                                <Badge
+                                  variant={
+                                    item.conditions_matched
+                                      ? "secondary"
+                                      : "outline"
+                                  }
+                                >
+                                  {item.conditions_matched ? "✓" : "✕"}
+                                </Badge>
+                              </TableCell>
+                              <TableCell className="pr-5">
+                                <Badge
+                                  variant={item.matched ? "default" : "outline"}
+                                >
+                                  {item.reason}
+                                </Badge>
+                              </TableCell>
                             </TableRow>
-                          </TableHeader>
-                          <TableBody>
-                            {simResult.candidates.map((item) => (
-                              <TableRow key={item.name}>
-                                <TableCell
-                                  className="machine max-w-[220px] truncate pl-5 font-medium"
-                                  title={item.name}
-                                >
-                                  <Link
-                                    to={`${LOCATIONS}?name=${encodeURIComponent(item.name)}`}
-                                    className="text-primary hover:underline"
-                                  >
-                                    {item.name}
-                                  </Link>
-                                </TableCell>
-                                <TableCell className="figure text-right font-mono">
-                                  {item.weight}
-                                </TableCell>
-                                <TableCell
-                                  className="machine max-w-[220px] truncate text-xs"
-                                  title={item.upstream || undefined}
-                                >
-                                  {item.upstream ? (
-                                    <Link
-                                      to={`${UPSTREAMS}?name=${encodeURIComponent(item.upstream)}`}
-                                      className="text-primary hover:underline"
-                                    >
-                                      {item.upstream}
-                                    </Link>
-                                  ) : (
-                                    "—"
-                                  )}
-                                </TableCell>
-                                <TableCell>
-                                  <Badge
-                                    variant={
-                                      item.host_path_matched
-                                        ? "secondary"
-                                        : "outline"
-                                    }
-                                  >
-                                    {item.host_path_matched ? "✓" : "✕"}
-                                  </Badge>
-                                </TableCell>
-                                <TableCell>
-                                  <Badge
-                                    variant={
-                                      item.conditions_matched
-                                        ? "secondary"
-                                        : "outline"
-                                    }
-                                  >
-                                    {item.conditions_matched ? "✓" : "✕"}
-                                  </Badge>
-                                </TableCell>
-                                <TableCell className="pr-5">
-                                  <Badge
-                                    variant={
-                                      item.matched ? "default" : "outline"
-                                    }
-                                  >
-                                    {item.reason}
-                                  </Badge>
-                                </TableCell>
-                              </TableRow>
-                            ))}
-                          </TableBody>
-                        </Table>
-                      </div>
-                    </>
+                          ))}
+                        </TableBody>
+                      </Table>
+                    </div>
                   )}
                 </CardContent>
               </Card>
@@ -1534,231 +1596,226 @@ export default function Diagnostics() {
                 <div className="px-4 py-8 text-center text-sm text-muted-foreground">
                   {diagI18n("liveEmpty")}
                 </div>
-              ) : (
-                <>
-                  <div className="divide-y divide-border md:hidden">
-                    {filteredLiveRequests.map((entry) => (
-                      <div
-                        key={entry.id}
-                        className="space-y-2 px-4 py-3 text-xs"
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="flex min-w-0 items-center gap-1.5">
-                            <span
-                              className={cn(
-                                "figure inline-flex shrink-0 items-center rounded-full border px-2 py-0.5 text-[11px] font-medium",
-                                statusBadgeClass(entry.status),
-                              )}
-                            >
-                              {entry.status}
-                            </span>
-                            <Badge
-                              variant="outline"
-                              className="machine shrink-0 text-[11px]"
-                            >
-                              {entry.method}
-                            </Badge>
-                            <span
-                              title={entry.host || undefined}
-                              className="machine min-w-0 truncate font-medium text-foreground"
-                            >
-                              {entry.host || "—"}
-                            </span>
-                          </div>
-                          <span className="figure shrink-0 font-mono text-[11px] text-muted-foreground">
-                            {formatLiveTime(entry.timestamp)}
+              ) : isMobile ? (
+                <div className="divide-y divide-border">
+                  {filteredLiveRequests.map((entry) => (
+                    <div key={entry.id} className="space-y-2 px-4 py-3 text-xs">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          <span
+                            className={cn(
+                              "figure inline-flex shrink-0 items-center rounded-full border px-2 py-0.5 text-[11px] font-medium",
+                              statusBadgeClass(entry.status),
+                            )}
+                          >
+                            {entry.status}
                           </span>
-                        </div>
-                        <div
-                          title={entry.uri || entry.path}
-                          className="machine min-w-0 truncate text-secondary-foreground"
-                        >
-                          {entry.uri || entry.path || "/"}
-                        </div>
-                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
-                          <span className="figure">
-                            {entry.latency_ms} ms
-                            {entry.upstream_latency_ms != null
-                              ? ` (up ${entry.upstream_latency_ms} ms)`
-                              : ""}
-                          </span>
-                          <span className="figure">
-                            {formatBytes(entry.resp_bytes)}
-                          </span>
-                          {entry.client_ip && (
-                            <span
-                              title={entry.client_ip}
-                              className="machine min-w-0 truncate"
-                            >
-                              {entry.client_ip}
-                            </span>
-                          )}
-                          {entry.location && (
-                            <Link
-                              to={`${LOCATIONS}?name=${encodeURIComponent(entry.location)}`}
-                              title={entry.location}
-                              className="machine min-w-0 truncate text-primary hover:underline"
-                            >
-                              {entry.location}
-                            </Link>
-                          )}
-                        </div>
-                        <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                          <Button
-                            type="button"
-                            size="sm"
+                          <Badge
                             variant="outline"
-                            className="h-7 cursor-pointer gap-1 px-2 text-[11px]"
-                            onClick={() => handleSimulateFromLive(entry)}
+                            className="machine shrink-0 text-[11px]"
                           >
-                            <Play className="size-3" />
-                            {diagI18n("liveSimulateRoute")}
-                          </Button>
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="ghost"
-                            className="h-7 cursor-pointer gap-1 px-2 text-[11px]"
-                            onClick={() => void handleCopyCurl(entry)}
+                            {entry.method}
+                          </Badge>
+                          <span
+                            title={entry.host || undefined}
+                            className="machine min-w-0 truncate font-medium text-foreground"
                           >
-                            <ClipboardCopy className="size-3" />
-                            {diagI18n("liveCopyCurl")}
-                          </Button>
+                            {entry.host || "—"}
+                          </span>
                         </div>
+                        <span className="figure shrink-0 font-mono text-[11px] text-muted-foreground">
+                          {formatLiveTime(entry.timestamp)}
+                        </span>
                       </div>
-                    ))}
-                  </div>
-
-                  <div className="hidden overflow-x-auto md:block">
-                    <Table>
-                      <TableHeader>
-                        <TableRow>
-                          <TableHead className="pl-5">
-                            {diagI18n("colTime")}
-                          </TableHead>
-                          <TableHead>{diagI18n("colStatus")}</TableHead>
-                          <TableHead>{diagI18n("colRequest")}</TableHead>
-                          <TableHead>{diagI18n("colLocation")}</TableHead>
-                          <TableHead>{diagI18n("colUpstream")}</TableHead>
-                          <TableHead className="figure text-right">
-                            {diagI18n("colLatency")}
-                          </TableHead>
-                          <TableHead>{diagI18n("colClientIp")}</TableHead>
-                          <TableHead className="pr-5 text-right">
-                            {diagI18n("colActions")}
-                          </TableHead>
-                        </TableRow>
-                      </TableHeader>
-                      <TableBody>
-                        {filteredLiveRequests.map((entry) => {
-                          const reqSummary = `${entry.method} ${entry.host ? `${entry.host}` : ""}${entry.uri || entry.path || "/"}`;
-                          return (
-                            <TableRow key={entry.id}>
-                              <TableCell className="figure pl-5 font-mono text-xs whitespace-nowrap text-muted-foreground">
-                                {formatLiveTime(entry.timestamp)}
-                              </TableCell>
-                              <TableCell>
-                                <span
-                                  className={cn(
-                                    "figure inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium",
-                                    statusBadgeClass(entry.status),
-                                  )}
+                      <div
+                        title={entry.uri || entry.path}
+                        className="machine min-w-0 truncate text-secondary-foreground"
+                      >
+                        {entry.uri || entry.path || "/"}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
+                        <span className="figure">
+                          {entry.latency_ms} ms
+                          {entry.upstream_latency_ms != null
+                            ? ` (up ${entry.upstream_latency_ms} ms)`
+                            : ""}
+                        </span>
+                        <span className="figure">
+                          {formatBytes(entry.resp_bytes)}
+                        </span>
+                        {entry.client_ip && (
+                          <span
+                            title={entry.client_ip}
+                            className="machine min-w-0 truncate"
+                          >
+                            {entry.client_ip}
+                          </span>
+                        )}
+                        {entry.location && (
+                          <Link
+                            to={`${LOCATIONS}?name=${encodeURIComponent(entry.location)}`}
+                            title={entry.location}
+                            className="machine min-w-0 truncate text-primary hover:underline"
+                          >
+                            {entry.location}
+                          </Link>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          className="h-7 cursor-pointer gap-1 px-2 text-[11px]"
+                          onClick={() => handleSimulateFromLive(entry)}
+                        >
+                          <Play className="size-3" />
+                          {diagI18n("liveSimulateRoute")}
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          className="h-7 cursor-pointer gap-1 px-2 text-[11px]"
+                          onClick={() => void handleCopyCurl(entry)}
+                        >
+                          <ClipboardCopy className="size-3" />
+                          {diagI18n("liveCopyCurl")}
+                        </Button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <Table>
+                    <TableHeader>
+                      <TableRow>
+                        <TableHead className="pl-5">
+                          {diagI18n("colTime")}
+                        </TableHead>
+                        <TableHead>{diagI18n("colStatus")}</TableHead>
+                        <TableHead>{diagI18n("colRequest")}</TableHead>
+                        <TableHead>{diagI18n("colLocation")}</TableHead>
+                        <TableHead>{diagI18n("colUpstream")}</TableHead>
+                        <TableHead className="figure text-right">
+                          {diagI18n("colLatency")}
+                        </TableHead>
+                        <TableHead>{diagI18n("colClientIp")}</TableHead>
+                        <TableHead className="pr-5 text-right">
+                          {diagI18n("colActions")}
+                        </TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {filteredLiveRequests.map((entry) => {
+                        const reqSummary = `${entry.method} ${entry.host ? `${entry.host}` : ""}${entry.uri || entry.path || "/"}`;
+                        return (
+                          <TableRow key={entry.id}>
+                            <TableCell className="figure pl-5 font-mono text-xs whitespace-nowrap text-muted-foreground">
+                              {formatLiveTime(entry.timestamp)}
+                            </TableCell>
+                            <TableCell>
+                              <span
+                                className={cn(
+                                  "figure inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium",
+                                  statusBadgeClass(entry.status),
+                                )}
+                              >
+                                {entry.status}
+                              </span>
+                            </TableCell>
+                            <TableCell className="max-w-[280px]">
+                              <div className="flex min-w-0 items-center gap-1.5">
+                                <Badge
+                                  variant="outline"
+                                  className="machine shrink-0 text-[10.5px]"
                                 >
-                                  {entry.status}
+                                  {entry.method}
+                                </Badge>
+                                <span
+                                  title={reqSummary}
+                                  className="machine min-w-0 flex-1 truncate text-xs"
+                                >
+                                  {entry.host ? `${entry.host}` : ""}
+                                  {entry.uri || entry.path || "/"}
                                 </span>
-                              </TableCell>
-                              <TableCell className="max-w-[280px]">
-                                <div className="flex min-w-0 items-center gap-1.5">
-                                  <Badge
-                                    variant="outline"
-                                    className="machine shrink-0 text-[10.5px]"
-                                  >
-                                    {entry.method}
-                                  </Badge>
-                                  <span
-                                    title={reqSummary}
-                                    className="machine min-w-0 flex-1 truncate text-xs"
-                                  >
-                                    {entry.host ? `${entry.host}` : ""}
-                                    {entry.uri || entry.path || "/"}
-                                  </span>
-                                </div>
-                              </TableCell>
-                              <TableCell
-                                className="machine max-w-[140px] truncate text-xs"
-                                title={entry.location || undefined}
-                              >
-                                {entry.location ? (
-                                  <Link
-                                    to={`${LOCATIONS}?name=${encodeURIComponent(entry.location)}`}
-                                    className="text-primary hover:underline"
-                                  >
-                                    {entry.location}
-                                  </Link>
-                                ) : (
-                                  "—"
-                                )}
-                              </TableCell>
-                              <TableCell
-                                className="machine max-w-[160px] truncate text-xs"
-                                title={
-                                  entry.upstream_addr ||
-                                  entry.upstream ||
-                                  undefined
-                                }
-                              >
-                                {entry.upstream ? (
-                                  <Link
-                                    to={`${UPSTREAMS}?name=${encodeURIComponent(entry.upstream)}`}
-                                    className="text-primary hover:underline"
-                                  >
-                                    {entry.upstream}
-                                  </Link>
-                                ) : (
-                                  "—"
-                                )}
-                              </TableCell>
-                              <TableCell className="figure text-right font-mono text-xs whitespace-nowrap">
-                                {entry.latency_ms} ms
-                              </TableCell>
-                              <TableCell
-                                className="machine max-w-[130px] truncate text-xs"
-                                title={entry.client_ip || undefined}
-                              >
-                                {entry.client_ip || "—"}
-                              </TableCell>
-                              <TableCell className="pr-5 text-right whitespace-nowrap">
-                                <div className="inline-flex items-center gap-1">
-                                  <Button
-                                    type="button"
-                                    size="sm"
-                                    variant="outline"
-                                    className="h-7 cursor-pointer gap-1 px-2 text-[11px]"
-                                    onClick={() => handleSimulateFromLive(entry)}
-                                  >
-                                    <Play className="size-3" />
-                                    {diagI18n("liveSimulateRoute")}
-                                  </Button>
-                                  <Button
-                                    type="button"
-                                    size="sm"
-                                    variant="ghost"
-                                    className="h-7 cursor-pointer gap-1 px-2 text-[11px]"
-                                    title={buildCurlCommand(entry)}
-                                    onClick={() => void handleCopyCurl(entry)}
-                                  >
-                                    <ClipboardCopy className="size-3" />
-                                    cURL
-                                  </Button>
-                                </div>
-                              </TableCell>
-                            </TableRow>
-                          );
-                        })}
-                      </TableBody>
-                    </Table>
-                  </div>
-                </>
+                              </div>
+                            </TableCell>
+                            <TableCell
+                              className="machine max-w-[140px] truncate text-xs"
+                              title={entry.location || undefined}
+                            >
+                              {entry.location ? (
+                                <Link
+                                  to={`${LOCATIONS}?name=${encodeURIComponent(entry.location)}`}
+                                  className="text-primary hover:underline"
+                                >
+                                  {entry.location}
+                                </Link>
+                              ) : (
+                                "—"
+                              )}
+                            </TableCell>
+                            <TableCell
+                              className="machine max-w-[160px] truncate text-xs"
+                              title={
+                                entry.upstream_addr ||
+                                entry.upstream ||
+                                undefined
+                              }
+                            >
+                              {entry.upstream ? (
+                                <Link
+                                  to={`${UPSTREAMS}?name=${encodeURIComponent(entry.upstream)}`}
+                                  className="text-primary hover:underline"
+                                >
+                                  {entry.upstream}
+                                </Link>
+                              ) : (
+                                "—"
+                              )}
+                            </TableCell>
+                            <TableCell className="figure text-right font-mono text-xs whitespace-nowrap">
+                              {entry.latency_ms} ms
+                            </TableCell>
+                            <TableCell
+                              className="machine max-w-[130px] truncate text-xs"
+                              title={entry.client_ip || undefined}
+                            >
+                              {entry.client_ip || "—"}
+                            </TableCell>
+                            <TableCell className="pr-5 text-right whitespace-nowrap">
+                              <div className="inline-flex items-center gap-1">
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="outline"
+                                  className="h-7 cursor-pointer gap-1 px-2 text-[11px]"
+                                  onClick={() => handleSimulateFromLive(entry)}
+                                >
+                                  <Play className="size-3" />
+                                  {diagI18n("liveSimulateRoute")}
+                                </Button>
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="ghost"
+                                  className="h-7 cursor-pointer gap-1 px-2 text-[11px]"
+                                  title={buildCurlCommand(entry)}
+                                  onClick={() => void handleCopyCurl(entry)}
+                                >
+                                  <ClipboardCopy className="size-3" />
+                                  cURL
+                                </Button>
+                              </div>
+                            </TableCell>
+                          </TableRow>
+                        );
+                      })}
+                    </TableBody>
+                  </Table>
+                </div>
               )}
             </CardContent>
           </Card>
@@ -1834,132 +1891,133 @@ export default function Diagnostics() {
               </div>
             </CardHeader>
             <CardContent className="p-0">
-              {events.length === 0 ? (
+              {!eventsLoaded || (loadingEvents && events.length === 0) ? (
+                <Loading className="p-5" />
+              ) : events.length === 0 ? (
                 <div className="py-8 text-center text-sm text-muted-foreground">
                   {diagI18n("noEvents")}
                 </div>
+              ) : isMobile ? (
+                <div className="divide-y divide-border">
+                  {events.map((ev) => {
+                    const target = [ev.server, ev.location, ev.category]
+                      .filter(Boolean)
+                      .join(" / ");
+                    const requestText = [ev.method, ev.host, ev.uri]
+                      .filter(Boolean)
+                      .join(" ");
+                    return (
+                      <div
+                        key={ev.id}
+                        className="space-y-1.5 px-4 py-3 text-xs"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <Badge variant={eventBadgeVariant(ev.kind)}>
+                              {ev.kind}
+                            </Badge>
+                            {ev.status != null && (
+                              <span className="figure font-mono font-medium">
+                                {ev.status}
+                              </span>
+                            )}
+                          </div>
+                          <span className="figure font-mono text-[11px] text-muted-foreground">
+                            {formatEventTime(ev.ts)}
+                          </span>
+                        </div>
+                        {target && (
+                          <div className="font-mono break-all text-secondary-foreground">
+                            {target}
+                          </div>
+                        )}
+                        {(requestText || ev.client_ip) && (
+                          <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-[11px] text-muted-foreground">
+                            {requestText && (
+                              <span className="min-w-0 break-all">
+                                {requestText}
+                              </span>
+                            )}
+                            {ev.client_ip && (
+                              <span className="shrink-0">{ev.client_ip}</span>
+                            )}
+                          </div>
+                        )}
+                        <p className="break-words text-foreground">
+                          {ev.message || "—"}
+                        </p>
+                      </div>
+                    );
+                  })}
+                </div>
               ) : (
-                <>
-                  <div className="divide-y divide-border md:hidden">
-                    {events.map((ev) => {
-                      const target = [ev.server, ev.location, ev.category]
-                        .filter(Boolean)
-                        .join(" / ");
-                      const requestText = [ev.method, ev.host, ev.uri]
-                        .filter(Boolean)
-                        .join(" ");
-                      return (
-                        <div
-                          key={ev.id}
-                          className="space-y-1.5 px-4 py-3 text-xs"
-                        >
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <div className="flex items-center gap-2">
+                <div className="overflow-x-auto">
+                  <Table>
+                    <TableHeader>
+                      <TableRow>
+                        <TableHead className="pl-5">
+                          {diagI18n("colTime")}
+                        </TableHead>
+                        <TableHead>{diagI18n("colKind")}</TableHead>
+                        <TableHead className="figure text-right">
+                          {diagI18n("colStatus")}
+                        </TableHead>
+                        <TableHead>{diagI18n("colTarget")}</TableHead>
+                        <TableHead>{diagI18n("colRequest")}</TableHead>
+                        <TableHead>{diagI18n("colClientIp")}</TableHead>
+                        <TableHead className="pr-5">
+                          {diagI18n("colMessage")}
+                        </TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {events.map((ev) => {
+                        const target = [ev.server, ev.location, ev.category]
+                          .filter(Boolean)
+                          .join(" / ");
+                        const requestText = [ev.method, ev.host, ev.uri]
+                          .filter(Boolean)
+                          .join(" ");
+                        return (
+                          <TableRow key={ev.id}>
+                            <TableCell className="pl-5 whitespace-nowrap font-mono text-xs text-muted-foreground">
+                              {formatEventTime(ev.ts)}
+                            </TableCell>
+                            <TableCell>
                               <Badge variant={eventBadgeVariant(ev.kind)}>
                                 {ev.kind}
                               </Badge>
-                              {ev.status != null && (
-                                <span className="figure font-mono font-medium">
-                                  {ev.status}
-                                </span>
-                              )}
-                            </div>
-                            <span className="figure font-mono text-[11px] text-muted-foreground">
-                              {formatEventTime(ev.ts)}
-                            </span>
-                          </div>
-                          {target && (
-                            <div className="font-mono break-all text-secondary-foreground">
-                              {target}
-                            </div>
-                          )}
-                          {(requestText || ev.client_ip) && (
-                            <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-[11px] text-muted-foreground">
-                              {requestText && (
-                                <span className="min-w-0 break-all">
-                                  {requestText}
-                                </span>
-                              )}
-                              {ev.client_ip && (
-                                <span className="shrink-0">{ev.client_ip}</span>
-                              )}
-                            </div>
-                          )}
-                          <p className="break-words text-foreground">
-                            {ev.message || "—"}
-                          </p>
-                        </div>
-                      );
-                    })}
-                  </div>
-                  <div className="hidden overflow-x-auto md:block">
-                    <Table>
-                      <TableHeader>
-                        <TableRow>
-                          <TableHead className="pl-5">
-                            {diagI18n("colTime")}
-                          </TableHead>
-                          <TableHead>{diagI18n("colKind")}</TableHead>
-                          <TableHead className="figure text-right">
-                            {diagI18n("colStatus")}
-                          </TableHead>
-                          <TableHead>{diagI18n("colTarget")}</TableHead>
-                          <TableHead>{diagI18n("colRequest")}</TableHead>
-                          <TableHead>{diagI18n("colClientIp")}</TableHead>
-                          <TableHead className="pr-5">
-                            {diagI18n("colMessage")}
-                          </TableHead>
-                        </TableRow>
-                      </TableHeader>
-                      <TableBody>
-                        {events.map((ev) => {
-                          const target = [ev.server, ev.location, ev.category]
-                            .filter(Boolean)
-                            .join(" / ");
-                          const requestText = [ev.method, ev.host, ev.uri]
-                            .filter(Boolean)
-                            .join(" ");
-                          return (
-                            <TableRow key={ev.id}>
-                              <TableCell className="pl-5 whitespace-nowrap font-mono text-xs text-muted-foreground">
-                                {formatEventTime(ev.ts)}
-                              </TableCell>
-                              <TableCell>
-                                <Badge variant={eventBadgeVariant(ev.kind)}>
-                                  {ev.kind}
-                                </Badge>
-                              </TableCell>
-                              <TableCell className="figure text-right font-mono text-xs">
-                                {ev.status ?? "—"}
-                              </TableCell>
-                              <TableCell
-                                className="max-w-[220px] truncate font-mono text-xs"
-                                title={target || undefined}
-                              >
-                                {target || "—"}
-                              </TableCell>
-                              <TableCell
-                                className="max-w-[200px] truncate font-mono text-xs"
-                                title={requestText || undefined}
-                              >
-                                {requestText || "—"}
-                              </TableCell>
-                              <TableCell
-                                className="max-w-[140px] truncate font-mono text-xs"
-                                title={ev.client_ip || undefined}
-                              >
-                                {ev.client_ip || "—"}
-                              </TableCell>
-                              <TableCell className="min-w-[240px] max-w-[460px] pr-5 whitespace-normal break-words text-xs">
-                                {ev.message || "—"}
-                              </TableCell>
-                            </TableRow>
-                          );
-                        })}
-                      </TableBody>
-                    </Table>
-                  </div>
-                </>
+                            </TableCell>
+                            <TableCell className="figure text-right font-mono text-xs">
+                              {ev.status ?? "—"}
+                            </TableCell>
+                            <TableCell
+                              className="max-w-[220px] truncate font-mono text-xs"
+                              title={target || undefined}
+                            >
+                              {target || "—"}
+                            </TableCell>
+                            <TableCell
+                              className="max-w-[200px] truncate font-mono text-xs"
+                              title={requestText || undefined}
+                            >
+                              {requestText || "—"}
+                            </TableCell>
+                            <TableCell
+                              className="max-w-[140px] truncate font-mono text-xs"
+                              title={ev.client_ip || undefined}
+                            >
+                              {ev.client_ip || "—"}
+                            </TableCell>
+                            <TableCell className="min-w-[240px] max-w-[460px] pr-5 whitespace-normal break-words text-xs">
+                              {ev.message || "—"}
+                            </TableCell>
+                          </TableRow>
+                        );
+                      })}
+                    </TableBody>
+                  </Table>
+                </div>
               )}
             </CardContent>
           </Card>
@@ -2091,142 +2149,138 @@ export default function Diagnostics() {
               </Button>
             </CardHeader>
             <CardContent className="p-0">
-              {bans.length === 0 ? (
+              {!bansLoaded || (loadingBans && bans.length === 0) ? (
+                <Loading className="p-5" />
+              ) : bans.length === 0 ? (
                 <p className="px-4 py-8 text-center text-sm text-muted-foreground">
                   {diagI18n("bansEmpty")}
                 </p>
-              ) : (
-                <>
-                  <div className="divide-y divide-border md:hidden">
-                    {bans.map((entry) => (
-                      <div
-                        key={entry.ip}
-                        className="space-y-2 px-4 py-3 text-xs"
+              ) : isMobile ? (
+                <div className="divide-y divide-border">
+                  {bans.map((entry) => (
+                    <div key={entry.ip} className="space-y-2 px-4 py-3 text-xs">
+                      <div className="flex items-center justify-between gap-2">
+                        <span
+                          title={entry.ip}
+                          className="machine min-w-0 flex-1 truncate font-medium text-foreground"
+                        >
+                          {entry.ip}
+                        </span>
+                        <Badge variant="outline" className="shrink-0">
+                          {entry.source || "—"}
+                        </Badge>
+                      </div>
+                      <p
+                        title={entry.reason || undefined}
+                        className="min-w-0 break-words text-secondary-foreground"
                       >
-                        <div className="flex items-center justify-between gap-2">
-                          <span
+                        {entry.reason || "—"}
+                      </p>
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
+                        <span className="figure">
+                          {diagI18n("banExpiresIn")}:{" "}
+                          {formatRemainingSec(entry.expires_at, nowSec)} ·{" "}
+                          {diagI18n("banHits")}: {entry.hits.toLocaleString()}
+                        </span>
+                        {!basicInfo.read_only && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            disabled={Boolean(unbanningIp)}
+                            className="h-7 cursor-pointer gap-1 px-2 text-[11px]"
+                            onClick={() => void handleUnban(entry.ip)}
+                          >
+                            {unbanningIp === entry.ip ? (
+                              <LoaderCircle className="size-3 animate-spin" />
+                            ) : (
+                              <ShieldCheck className="size-3" />
+                            )}
+                            {diagI18n("unban")}
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <Table>
+                    <TableHeader>
+                      <TableRow>
+                        <TableHead className="pl-5">
+                          {diagI18n("colClientIp")}
+                        </TableHead>
+                        <TableHead>{diagI18n("banSource")}</TableHead>
+                        <TableHead>{diagI18n("banReasonLabel")}</TableHead>
+                        <TableHead className="figure text-right">
+                          {diagI18n("banHits")}
+                        </TableHead>
+                        <TableHead>{diagI18n("banBannedAt")}</TableHead>
+                        <TableHead>{diagI18n("banExpiresAt")}</TableHead>
+                        {!basicInfo.read_only && (
+                          <TableHead className="pr-5 text-right">
+                            {diagI18n("colActions")}
+                          </TableHead>
+                        )}
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {bans.map((entry) => (
+                        <TableRow key={entry.ip}>
+                          <TableCell
+                            className="machine max-w-[180px] truncate pl-5 font-medium"
                             title={entry.ip}
-                            className="machine min-w-0 flex-1 truncate font-medium text-foreground"
                           >
                             {entry.ip}
-                          </span>
-                          <Badge variant="outline" className="shrink-0">
-                            {entry.source || "—"}
-                          </Badge>
-                        </div>
-                        <p
-                          title={entry.reason || undefined}
-                          className="min-w-0 break-words text-secondary-foreground"
-                        >
-                          {entry.reason || "—"}
-                        </p>
-                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
-                          <span className="figure">
-                            {diagI18n("banExpiresIn")}:{" "}
-                            {formatRemainingSec(entry.expires_at)} ·{" "}
-                            {diagI18n("banHits")}:{" "}
+                          </TableCell>
+                          <TableCell>
+                            <Badge variant="outline">
+                              {entry.source || "—"}
+                            </Badge>
+                          </TableCell>
+                          <TableCell
+                            className="max-w-[260px] truncate text-xs"
+                            title={entry.reason || undefined}
+                          >
+                            {entry.reason || "—"}
+                          </TableCell>
+                          <TableCell className="figure text-right font-mono text-xs">
                             {entry.hits.toLocaleString()}
-                          </span>
+                          </TableCell>
+                          <TableCell className="figure font-mono text-xs whitespace-nowrap text-muted-foreground">
+                            {formatEventTime(entry.banned_at)}
+                          </TableCell>
+                          <TableCell
+                            className="figure font-mono text-xs whitespace-nowrap"
+                            title={formatEventTime(entry.expires_at)}
+                          >
+                            {formatRemainingSec(entry.expires_at, nowSec)}
+                          </TableCell>
                           {!basicInfo.read_only && (
-                            <Button
-                              type="button"
-                              size="sm"
-                              variant="outline"
-                              disabled={Boolean(unbanningIp)}
-                              className="h-7 cursor-pointer gap-1 px-2 text-[11px]"
-                              onClick={() => void handleUnban(entry.ip)}
-                            >
-                              {unbanningIp === entry.ip ? (
-                                <LoaderCircle className="size-3 animate-spin" />
-                              ) : (
-                                <ShieldCheck className="size-3" />
-                              )}
-                              {diagI18n("unban")}
-                            </Button>
-                          )}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-
-                  <div className="hidden overflow-x-auto md:block">
-                    <Table>
-                      <TableHeader>
-                        <TableRow>
-                          <TableHead className="pl-5">
-                            {diagI18n("colClientIp")}
-                          </TableHead>
-                          <TableHead>{diagI18n("banSource")}</TableHead>
-                          <TableHead>{diagI18n("banReasonLabel")}</TableHead>
-                          <TableHead className="figure text-right">
-                            {diagI18n("banHits")}
-                          </TableHead>
-                          <TableHead>{diagI18n("banBannedAt")}</TableHead>
-                          <TableHead>{diagI18n("banExpiresAt")}</TableHead>
-                          {!basicInfo.read_only && (
-                            <TableHead className="pr-5 text-right">
-                              {diagI18n("colActions")}
-                            </TableHead>
+                            <TableCell className="pr-5 text-right whitespace-nowrap">
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="outline"
+                                disabled={Boolean(unbanningIp)}
+                                className="h-7 cursor-pointer gap-1 px-2.5 text-xs"
+                                onClick={() => void handleUnban(entry.ip)}
+                              >
+                                {unbanningIp === entry.ip ? (
+                                  <LoaderCircle className="size-3 animate-spin" />
+                                ) : (
+                                  <ShieldCheck className="size-3" />
+                                )}
+                                {diagI18n("unban")}
+                              </Button>
+                            </TableCell>
                           )}
                         </TableRow>
-                      </TableHeader>
-                      <TableBody>
-                        {bans.map((entry) => (
-                          <TableRow key={entry.ip}>
-                            <TableCell
-                              className="machine max-w-[180px] truncate pl-5 font-medium"
-                              title={entry.ip}
-                            >
-                              {entry.ip}
-                            </TableCell>
-                            <TableCell>
-                              <Badge variant="outline">
-                                {entry.source || "—"}
-                              </Badge>
-                            </TableCell>
-                            <TableCell
-                              className="max-w-[260px] truncate text-xs"
-                              title={entry.reason || undefined}
-                            >
-                              {entry.reason || "—"}
-                            </TableCell>
-                            <TableCell className="figure text-right font-mono text-xs">
-                              {entry.hits.toLocaleString()}
-                            </TableCell>
-                            <TableCell className="figure font-mono text-xs whitespace-nowrap text-muted-foreground">
-                              {formatEventTime(entry.banned_at)}
-                            </TableCell>
-                            <TableCell
-                              className="figure font-mono text-xs whitespace-nowrap"
-                              title={formatEventTime(entry.expires_at)}
-                            >
-                              {formatRemainingSec(entry.expires_at)}
-                            </TableCell>
-                            {!basicInfo.read_only && (
-                              <TableCell className="pr-5 text-right whitespace-nowrap">
-                                <Button
-                                  type="button"
-                                  size="sm"
-                                  variant="outline"
-                                  disabled={Boolean(unbanningIp)}
-                                  className="h-7 cursor-pointer gap-1 px-2.5 text-xs"
-                                  onClick={() => void handleUnban(entry.ip)}
-                                >
-                                  {unbanningIp === entry.ip ? (
-                                    <LoaderCircle className="size-3 animate-spin" />
-                                  ) : (
-                                    <ShieldCheck className="size-3" />
-                                  )}
-                                  {diagI18n("unban")}
-                                </Button>
-                              </TableCell>
-                            )}
-                          </TableRow>
-                        ))}
-                      </TableBody>
-                    </Table>
-                  </div>
-                </>
+                      ))}
+                    </TableBody>
+                  </Table>
+                </div>
               )}
             </CardContent>
           </Card>

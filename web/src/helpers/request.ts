@@ -1,4 +1,5 @@
 import axios, { AxiosRequestConfig, AxiosResponse } from "axios";
+import i18n from "@/i18n";
 import HTTPError from "./http-error";
 
 import {
@@ -88,32 +89,20 @@ function addRequestStats(
   // httpRequests.add(data);
 }
 
-// 设置接口最少要x ms才完成，能让客户看到loading
-const minUse = 300;
 const timeoutErrorCodes = ["ECONNABORTED", "ECONNREFUSED", "ECONNRESET"];
 request.interceptors.response.use(
-  async (res) => {
+  (res) => {
     addRequestStats(res.config, res, undefined);
     const totpSession = readHeaderValue(res.headers, "x-pingap-totp-session");
     if (totpSession) {
       saveTotpSession(totpSession);
-    }
-    // 根据请求开始时间计算耗时，并判断是否需要延时响应
-    if (res.config.method != "get" && res.config.headers) {
-      const value = res.config.headers[requestedAt];
-      if (value) {
-        const use = Date.now() - Number(value);
-        if (use >= 0 && use < minUse) {
-          await new Promise((resolve) => setTimeout(resolve, minUse - use));
-        }
-      }
     }
     return res;
   },
   (err) => {
     const { response } = err;
 
-    const he = new HTTPError("Unknown error");
+    const he = new HTTPError(i18n.t("unknownError"));
     // Axios network failures have no response — guard before reading status.
     he.status = response?.status ?? 0;
     if (response) {
@@ -130,12 +119,19 @@ request.interceptors.response.use(
       // Hash router: avoid a hard reload, and don't bounce if already on login.
       const hash = window.location.hash || "";
       if (!hash.includes("/login")) {
+        if (hash.startsWith("#/") && !hash.startsWith("#/login")) {
+          try {
+            window.sessionStorage.setItem("pingap:returnTo", hash);
+          } catch {
+            // Ignore storage errors (e.g., restricted browser contexts).
+          }
+        }
         window.location.hash = "#/login";
       }
     }
     if (timeoutErrorCodes.includes(err.code)) {
       he.category = "timeout";
-      he.message = "Request timeout";
+      he.message = i18n.t("requestTimeout");
     } else if (response) {
       he.data = response.data;
       if (response.data && typeof response.data === "object") {
@@ -150,7 +146,7 @@ request.interceptors.response.use(
       } else {
         he.exception = true;
         he.category = "exception";
-        he.message = response.data || "Unknown error";
+        he.message = response.data || i18n.t("unknownError");
       }
     }
     addRequestStats(response?.config, response, he);

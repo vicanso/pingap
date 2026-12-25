@@ -118,16 +118,16 @@
    * window's right and bottom edges. Depth is that one tone step; nothing
    * at rest has a shadow.
    *
-   * Colour goes on data, not on chrome: the one hue (a teal, --chart-1) is
-   * on the charts and on the focus ring, the one primary action is
-   * near-black, and health keeps its own green, amber and red.
+   * Colour goes on data, not on chrome: the one hue (a teal, --primary /
+   * --chart-1) marks the primary action, charts, and focus ring, while
+   * health keeps its own green, amber and red.
    */
   :root {
     --background: 212 26% 94%;
     --canvas: 210 25% 98%;
     --card: 0 0% 100%;
     --surface-subtle: 210 24% 96.5%;
-    --input-surface: 0 0% 100%;
+    --input-surface: 210 25% 97.6%;
     --foreground: 220 26% 10%;
     --card-foreground: 220 26% 10%;
     --popover: 0 0% 100%;
@@ -144,10 +144,10 @@
     --destructive-foreground: 0 0% 100%;
     --border: 214 20% 85%;
     --border-subtle: 214 20% 90%;
-    --input: 214 18% 76%;
+    --input: 214 20% 62%;
     --ring: 193 82% 31%;
-    --ok: 152 65% 32%;
-    --warn: 34 88% 36%;
+    --ok: 152 68% 27%;
+    --warn: 32 92% 28%;
     --down: 356 72% 46%;
     --chart-1: 193 82% 34%;
     --chart-2: 214 70% 48%;
@@ -189,15 +189,15 @@
     --destructive-foreground: 0 0% 100%;
     --border: 217 19% 21%;
     --border-subtle: 218 19% 17%;
-    --input: 217 20% 25%;
+    --input: 217 22% 32%;
     --ring: 191 84% 54%;
     --ok: 152 62% 52%;
     --warn: 38 90% 60%;
     --down: 352 80% 66%;
     --chart-1: 191 84% 54%;
     --chart-2: 213 78% 64%;
-    --chart-3: 38 90% 60%;
-    --chart-4: 38 90% 60%;
+    --chart-3: 43 92% 62%;
+    --chart-4: 22 90% 62%;
     --chart-5: 352 80% 66%;
     --sidebar-background: 222 26% 5.5%;
     --sidebar-foreground: 215 16% 72%;

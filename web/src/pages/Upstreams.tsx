@@ -3,7 +3,8 @@ import { Activity, Info, TriangleAlert } from "lucide-react";
 import { LoadingPage } from "@/components/loading";
 import { useI18n } from "@/i18n";
 import useConfigState, { Upstream } from "@/states/config";
-import { ExForm, ExFormItem } from "@/components/ex-form";
+import { toast } from "sonner";
+import { ExForm, ExFormItem, type ExFormHandle } from "@/components/ex-form";
 import { sortIntoSections } from "@/components/ex-form-sections";
 import { z } from "zod";
 import {
@@ -26,6 +27,7 @@ import { Link, useSearchParams } from "react-router-dom";
 import { useShallow } from "zustand/react/shallow";
 import History from "@/pages/History";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import {
   Table,
@@ -93,6 +95,35 @@ function hasPort443(addrs?: string[]): boolean {
   });
 }
 
+function deriveSniFromUpstream(addrs?: string[], host?: string): string {
+  for (const entry of addrs || []) {
+    const rawToken = entry.trim().split(/\s+/)[0] || "";
+    const token = rawToken.replace(/^https?:\/\//i, "").split("/")[0] || "";
+    if (!token || token.startsWith("unix:") || token.startsWith("[")) {
+      continue;
+    }
+    const firstColon = token.indexOf(":");
+    const lastColon = token.lastIndexOf(":");
+    let hostname = token;
+    if (firstColon !== -1 && firstColon === lastColon) {
+      hostname = token.slice(0, lastColon);
+    } else if (
+      firstColon !== -1 &&
+      firstColon !== lastColon &&
+      /^[0-9a-fA-F:]+$/.test(token)
+    ) {
+      continue;
+    }
+    if (hostname && !/^\d{1,3}(?:\.\d{1,3}){3}$/.test(hostname)) {
+      return hostname;
+    }
+  }
+  if (host?.trim()) {
+    return host.trim();
+  }
+  return "$host";
+}
+
 export default function Upstreams() {
   const upstreamI18n = useI18n("upstream");
   const i18n = useI18n();
@@ -124,6 +155,7 @@ export default function Upstreams() {
   upstreams.sort();
   // No `name` in the url means the category overview, `*` means the create form.
   const currentUpstream = searchParams.get("name") || "";
+  const exFormRef = React.useRef<ExFormHandle | null>(null);
   const patchScope = `${currentUpstream}-${version}`;
   const [liveState, setLiveState] = React.useState<{
     scope: string;
@@ -329,13 +361,26 @@ export default function Upstreams() {
   }
 
   const handleSelectUpstream = (name: string) => {
-    searchParams.set("name", name);
-    setSearchParams(searchParams);
+    const wasCreate = currentUpstream === newUpstream;
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        next.set("name", name);
+        return next;
+      },
+      wasCreate ? { replace: true } : undefined,
+    );
   };
 
   const backToList = () => {
-    searchParams.delete("name");
-    setSearchParams(searchParams);
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        next.delete("name");
+        return next;
+      },
+      { replace: true },
+    );
   };
 
   const upstreamConfig = getUpstreamConfig(currentUpstream, config.upstreams);
@@ -946,6 +991,17 @@ export default function Upstreams() {
   );
 
   const schema = z.object({
+    ...(currentUpstream === newUpstream
+      ? {
+          name: z
+            .string()
+            .trim()
+            .min(1, {
+              error: () =>
+                i18n("nameRequired", { defaultValue: "Name is required" }),
+            }),
+        }
+      : {}),
     addrs: z.array(z.string()),
     update_frequency: newZodDuration().optional(),
     slow_start: newZodDuration().optional(),
@@ -972,6 +1028,9 @@ export default function Upstreams() {
   const liveAddrs = (
     "addrs" in livePatch ? livePatch.addrs : upstreamConfig.addrs
   ) as string[] | undefined;
+  const liveHost = (
+    "host" in livePatch ? livePatch.host : upstreamConfig.host
+  ) as string | undefined;
   const liveSni = ("sni" in livePatch ? livePatch.sni : upstreamConfig.sni) as
     string | undefined;
   const liveDiscovery = (
@@ -1118,7 +1177,10 @@ export default function Upstreams() {
                   <>
                     <div className="divide-y divide-border-subtle sm:hidden">
                       {live.backends.map((backend) => (
-                        <div key={backend.addr} className="space-y-1.5 px-4 py-3">
+                        <div
+                          key={backend.addr}
+                          className="space-y-1.5 px-4 py-3"
+                        >
                           <div className="flex items-center justify-between gap-2">
                             <span
                               className="machine min-w-0 flex-1 truncate font-medium"
@@ -1188,8 +1250,12 @@ export default function Upstreams() {
                             <TableHead className="pl-5">
                               {upstreamI18n("backendAddr")}
                             </TableHead>
-                            <TableHead>{upstreamI18n("healthyStatus")}</TableHead>
-                            <TableHead>{upstreamI18n("circuitState")}</TableHead>
+                            <TableHead>
+                              {upstreamI18n("healthyStatus")}
+                            </TableHead>
+                            <TableHead>
+                              {upstreamI18n("circuitState")}
+                            </TableHead>
                             <TableHead className="text-right">RPS</TableHead>
                             <TableHead className="text-right">
                               {upstreamI18n("failureRate")}
@@ -1306,13 +1372,33 @@ export default function Upstreams() {
       {showPort443SniWarning && (
         <div
           role="alert"
-          className="mb-4 flex items-start gap-2.5 rounded-lg border border-warn/35 bg-warn/[0.08] px-4 py-3 text-xs text-foreground"
+          className="mb-4 flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-warn/35 bg-warn/[0.08] px-4 py-3 text-xs text-foreground"
         >
-          <TriangleAlert className="mt-0.5 size-4 shrink-0 text-warn" />
-          <span>{upstreamI18n("sniPort443Warning")}</span>
+          <div className="flex min-w-0 flex-1 items-start gap-2.5">
+            <TriangleAlert className="mt-0.5 size-4 shrink-0 text-warn" />
+            <span>{upstreamI18n("sniPort443Warning")}</span>
+          </div>
+          {!basicInfo.read_only && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-7 shrink-0 cursor-pointer border-warn/40 bg-card px-2.5 text-[11.5px] hover:bg-accent"
+              onClick={() => {
+                const derivedHost = deriveSniFromUpstream(liveAddrs, liveHost);
+                exFormRef.current?.applyValues({ sni: derivedHost });
+                toast.success(`${upstreamI18n("sni")}: ${derivedHost}`);
+              }}
+            >
+              {i18n("upstreamQuickSetSni", {
+                defaultValue: "Expand TLS & fill SNI",
+              })}
+            </Button>
+          )}
         </div>
       )}
       <ExForm
+        formRef={exFormRef}
         category="upstream"
         key={`${currentUpstream}-${version}`}
         items={items}
@@ -1322,19 +1408,22 @@ export default function Upstreams() {
         onValueChange={(patch) => setLiveState({ scope: patchScope, patch })}
         onRemove={currentUpstream === newUpstream ? undefined : onRemove}
         onSave={async (value) => {
-          let name = currentUpstream;
-          if (name === newUpstream) {
-            name = value["name"] as string;
-          }
+          const isCreate = currentUpstream === newUpstream;
+          const name = isCreate
+            ? String(value["name"] || "").trim()
+            : currentUpstream;
           // The form only carries the fields it shows, and the server replaces
           // the whole entry with what it receives. Start from the loaded entry
           // so fields the form has no item for survive a save. Merged before
           // empty values are dropped, so a field cleared in the form is still
           // removed.
-          const data = {
+          const data: Record<string, unknown> = {
             ...(config.upstreams || {})[currentUpstream],
             ...value,
           };
+          if (isCreate) {
+            delete data.name;
+          }
           omitEmptyArrayString(data);
           await update("upstream", name, data);
           handleSelectUpstream(name);

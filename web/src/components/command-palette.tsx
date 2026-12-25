@@ -34,6 +34,10 @@ import {
 import { cn } from "@/lib/utils";
 import useConfigState from "@/states/config";
 import useBasicState from "@/states/basic";
+import useUiModeState, {
+  isNavVisibleInMode,
+  resolveEffectiveUiMode,
+} from "@/states/ui-mode";
 import { useI18n } from "@/i18n";
 import { deriveSitesFromConfig } from "@/helpers/sites";
 import {
@@ -81,6 +85,8 @@ export function CommandPalette({
     useShallow((state) => [state.data, state.certificateInfos]),
   );
   const basicInfo = useBasicState((state) => state.data);
+  const explicitUiMode = useUiModeState((state) => state.explicitMode);
+  const uiMode = resolveEffectiveUiMode(explicitUiMode, config);
 
   React.useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -199,7 +205,7 @@ export function CommandPalette({
         "dry_run",
       ],
     },
-  ];
+  ].filter((page) => isNavVisibleInMode(page.to, uiMode, config));
 
   const entities: {
     id: string;
@@ -211,129 +217,134 @@ export function CommandPalette({
     icon: React.ComponentType<{ className?: string }>;
   }[] = [];
 
-  deriveSitesFromConfig(
-    config,
-    certificateInfos,
-    basicInfo.upstream_healthy_status,
-  ).forEach((site) => {
-    const tone =
-      site.healthTone === "down"
-        ? "down"
-        : site.healthTone === "degraded"
-          ? "warn"
-          : undefined;
-    const ports = site.servers.map((s) => s.addr).filter(Boolean).join(", ");
-    const target = site.upstreams.map((u) => u.name).join(", ");
-    entities.push({
-      id: `site:${site.id}`,
-      name: site.isCatchAll ? site.id : site.domains.join(", "),
-      category: navI18n("sites"),
-      detail: [ports, target].filter(Boolean).join(" → "),
-      tone,
-      to: `${SITES}?name=${encodeURIComponent(site.id)}`,
-      icon: Globe,
-    });
-  });
-
-  Object.entries(config.servers || {})
-    .sort(([a], [b]) => a.localeCompare(b))
-    .forEach(([name, server]) => {
-      entities.push({
-        id: `server:${name}`,
-        name,
-        category: navI18n("server"),
-        detail: server.addr,
-        to: `${SERVERS}?name=${encodeURIComponent(name)}`,
-        icon: Server,
-      });
-    });
-
-  Object.entries(config.streams || {})
-    .sort(([a], [b]) => a.localeCompare(b))
-    .forEach(([name, stream]) => {
-      entities.push({
-        id: `stream:${name}`,
-        name,
-        category: navI18n("stream"),
-        detail: stream.addr,
-        to: `${STREAMS}?name=${encodeURIComponent(name)}`,
-        icon: Network,
-      });
-    });
-
-  Object.entries(config.locations || {})
-    .sort(([a], [b]) => a.localeCompare(b))
-    .forEach(([name, loc]) => {
-      entities.push({
-        id: `location:${name}`,
-        name,
-        category: navI18n("location"),
-        detail: [loc.host, loc.path || "/"].filter(Boolean).join(" "),
-        to: `${LOCATIONS}?name=${encodeURIComponent(name)}`,
-        icon: Webhook,
-      });
-    });
-
-  Object.entries(config.upstreams || {})
-    .sort(([a], [b]) => a.localeCompare(b))
-    .forEach(([name, upstream]) => {
-      const status = basicInfo.upstream_healthy_status?.[name];
-      const tone = status
-        ? status.healthy === 0
+  if (open) {
+    deriveSitesFromConfig(
+      config,
+      certificateInfos,
+      basicInfo.upstream_healthy_status,
+    ).forEach((site) => {
+      const tone =
+        site.healthTone === "down"
           ? "down"
-          : status.healthy < status.total
+          : site.healthTone === "degraded"
             ? "warn"
-            : undefined
-        : undefined;
+            : undefined;
+      const ports = site.servers
+        .map((s) => s.addr)
+        .filter(Boolean)
+        .join(", ");
+      const target = site.upstreams.map((u) => u.name).join(", ");
       entities.push({
-        id: `upstream:${name}`,
-        name,
-        category: navI18n("upstream"),
-        detail: (upstream.addrs || []).map((a) => a.split(" ")[0]).join(", "),
+        id: `site:${site.id}`,
+        name: site.isCatchAll ? site.id : site.domains.join(", "),
+        category: navI18n("sites"),
+        detail: [ports, target].filter(Boolean).join(" → "),
         tone,
-        to: `${UPSTREAMS}?name=${encodeURIComponent(name)}`,
-        icon: TrendingUpDown,
+        to: `${SITES}?name=${encodeURIComponent(site.id)}`,
+        icon: Globe,
       });
     });
 
-  Object.entries(config.plugins || {})
-    .sort(([a], [b]) => a.localeCompare(b))
-    .forEach(([name, plugin]) => {
-      entities.push({
-        id: `plugin:${name}`,
-        name,
-        category: navI18n("plugin"),
-        detail: (plugin.category as string) || "",
-        to: `${PLUGINS}?name=${encodeURIComponent(name)}`,
-        icon: PlugZap,
+    Object.entries(config.servers || {})
+      .sort(([a], [b]) => a.localeCompare(b))
+      .forEach(([name, server]) => {
+        entities.push({
+          id: `server:${name}`,
+          name,
+          category: navI18n("server"),
+          detail: server.addr,
+          to: `${SERVERS}?name=${encodeURIComponent(name)}`,
+          icon: Server,
+        });
       });
-    });
 
-  Object.entries(config.certificates || {})
-    .sort(([a], [b]) => a.localeCompare(b))
-    .forEach(([name, cert]) => {
-      entities.push({
-        id: `certificate:${name}`,
-        name,
-        category: navI18n("certificate"),
-        detail: cert.domains,
-        to: `${CERTIFICATES}?name=${encodeURIComponent(name)}`,
-        icon: ShieldCheck,
+    Object.entries(config.streams || {})
+      .sort(([a], [b]) => a.localeCompare(b))
+      .forEach(([name, stream]) => {
+        entities.push({
+          id: `stream:${name}`,
+          name,
+          category: navI18n("stream"),
+          detail: stream.addr,
+          to: `${STREAMS}?name=${encodeURIComponent(name)}`,
+          icon: Network,
+        });
       });
-    });
 
-  Object.entries(config.storages || {})
-    .sort(([a], [b]) => a.localeCompare(b))
-    .forEach(([name, storage]) => {
-      entities.push({
-        id: `storage:${name}`,
-        name,
-        category: navI18n("storage"),
-        detail: storage.category,
-        to: `${STORAGES}?name=${encodeURIComponent(name)}`,
-        icon: Container,
+    Object.entries(config.locations || {})
+      .sort(([a], [b]) => a.localeCompare(b))
+      .forEach(([name, loc]) => {
+        entities.push({
+          id: `location:${name}`,
+          name,
+          category: navI18n("location"),
+          detail: [loc.host, loc.path || "/"].filter(Boolean).join(" "),
+          to: `${LOCATIONS}?name=${encodeURIComponent(name)}`,
+          icon: Webhook,
+        });
       });
-    });
+
+    Object.entries(config.upstreams || {})
+      .sort(([a], [b]) => a.localeCompare(b))
+      .forEach(([name, upstream]) => {
+        const status = basicInfo.upstream_healthy_status?.[name];
+        const tone = status
+          ? status.healthy === 0
+            ? "down"
+            : status.healthy < status.total
+              ? "warn"
+              : undefined
+          : undefined;
+        entities.push({
+          id: `upstream:${name}`,
+          name,
+          category: navI18n("upstream"),
+          detail: (upstream.addrs || []).map((a) => a.split(" ")[0]).join(", "),
+          tone,
+          to: `${UPSTREAMS}?name=${encodeURIComponent(name)}`,
+          icon: TrendingUpDown,
+        });
+      });
+
+    Object.entries(config.plugins || {})
+      .sort(([a], [b]) => a.localeCompare(b))
+      .forEach(([name, plugin]) => {
+        entities.push({
+          id: `plugin:${name}`,
+          name,
+          category: navI18n("plugin"),
+          detail: (plugin.category as string) || "",
+          to: `${PLUGINS}?name=${encodeURIComponent(name)}`,
+          icon: PlugZap,
+        });
+      });
+
+    Object.entries(config.certificates || {})
+      .sort(([a], [b]) => a.localeCompare(b))
+      .forEach(([name, cert]) => {
+        entities.push({
+          id: `certificate:${name}`,
+          name,
+          category: navI18n("certificate"),
+          detail: cert.domains,
+          to: `${CERTIFICATES}?name=${encodeURIComponent(name)}`,
+          icon: ShieldCheck,
+        });
+      });
+
+    Object.entries(config.storages || {})
+      .sort(([a], [b]) => a.localeCompare(b))
+      .forEach(([name, storage]) => {
+        entities.push({
+          id: `storage:${name}`,
+          name,
+          category: navI18n("storage"),
+          detail: storage.category,
+          to: `${STORAGES}?name=${encodeURIComponent(name)}`,
+          icon: Container,
+        });
+      });
+  }
 
   const creates = basicInfo.read_only
     ? []
@@ -341,67 +352,137 @@ export function CommandPalette({
         ...(onOpenQuickSite
           ? [
               {
+                route: SITES,
                 label: homeI18n("quickStartProxyTitle"),
                 onSelect: () => {
                   onOpenChange(false);
                   onOpenQuickSite("proxy");
                 },
                 icon: Sparkles,
-                keywords: ["quick", "site", "proxy", "wizard", "new"],
+                keywords: [
+                  "quick",
+                  "site",
+                  "proxy",
+                  "wizard",
+                  "new",
+                  "新建",
+                  "添加",
+                  "创建",
+                ],
               },
               {
+                route: SITES,
                 label: homeI18n("quickStartStaticTitle"),
                 onSelect: () => {
                   onOpenChange(false);
                   onOpenQuickSite("static");
                 },
                 icon: FolderOpen,
-                keywords: ["quick", "static", "spa", "directory", "new"],
+                keywords: [
+                  "quick",
+                  "static",
+                  "spa",
+                  "directory",
+                  "new",
+                  "新建",
+                  "添加",
+                  "创建",
+                ],
               },
             ]
           : []),
         {
+          route: CONFIG,
           label: homeI18n("quickStartImportTitle"),
           to: `${CONFIG}?tab=import&format=nginx`,
           icon: FileUp,
-          keywords: ["import", "migrate", "nginx", "caddy", "toml"],
+          keywords: [
+            "import",
+            "migrate",
+            "nginx",
+            "caddy",
+            "toml",
+            "导入",
+            "新建",
+          ],
         },
         {
+          route: SERVERS,
           label: serverI18n("add"),
           to: `${SERVERS}?name=*`,
-          keywords: ["new", "add", "create", "server"],
+          keywords: ["new", "add", "create", "server", "新建", "添加", "创建"],
         },
         {
+          route: STREAMS,
           label: streamI18n("add"),
           to: `${STREAMS}?name=*`,
-          keywords: ["new", "add", "create", "stream", "tcp", "sni"],
+          keywords: [
+            "new",
+            "add",
+            "create",
+            "stream",
+            "tcp",
+            "sni",
+            "新建",
+            "添加",
+            "创建",
+          ],
         },
         {
+          route: LOCATIONS,
           label: locationI18n("add"),
           to: `${LOCATIONS}?name=*`,
-          keywords: ["new", "add", "create", "location"],
+          keywords: [
+            "new",
+            "add",
+            "create",
+            "location",
+            "新建",
+            "添加",
+            "创建",
+          ],
         },
         {
+          route: UPSTREAMS,
           label: upstreamI18n("add"),
           to: `${UPSTREAMS}?name=*`,
-          keywords: ["new", "add", "create", "upstream"],
+          keywords: [
+            "new",
+            "add",
+            "create",
+            "upstream",
+            "新建",
+            "添加",
+            "创建",
+          ],
         },
         {
+          route: PLUGINS,
           label: pluginI18n("add"),
           to: `${PLUGINS}?name=*`,
-          keywords: ["new", "add", "create", "plugin"],
+          keywords: ["new", "add", "create", "plugin", "新建", "添加", "创建"],
         },
         {
+          route: CERTIFICATES,
           label: certificateI18n("add"),
           to: `${CERTIFICATES}?name=*`,
-          keywords: ["new", "add", "create", "certificate"],
+          keywords: [
+            "new",
+            "add",
+            "create",
+            "certificate",
+            "新建",
+            "添加",
+            "创建",
+          ],
         },
         {
+          route: STORAGES,
           label: storageI18n("add"),
           to: `${STORAGES}?name=*`,
-          keywords: ["new", "add", "create", "storage"],
+          keywords: ["new", "add", "create", "storage", "新建", "添加", "创建"],
         },
-      ];
+      ].filter((item) => isNavVisibleInMode(item.route, uiMode, config));
 
   return (
     <CommandDialog

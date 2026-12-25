@@ -1,10 +1,9 @@
 import { z } from "zod";
-import sha256hash from "crypto-js/sha256";
-import hex from "crypto-js/enc-hex";
+import CryptoJS from "crypto-js";
 import { isString } from "radash";
-import i18n from "@/i18n";
+import i18n from "../i18n/index.ts";
 
-import HTTPError from "./http-error";
+import HTTPError from "./http-error.ts";
 export function isError(err: Error | HTTPError | unknown, category: string) {
   if (err instanceof HTTPError) {
     return err.category === category;
@@ -41,7 +40,7 @@ const DURATION_UNIT_SECONDS: Record<string, number> = {
   ns: 1e-9,
   usec: 1e-6,
   us: 1e-6,
-  "µs": 1e-6,
+  µs: 1e-6,
   millis: 1e-3,
   msec: 1e-3,
   ms: 1e-3,
@@ -192,7 +191,65 @@ export function daysUntil(at: number) {
   return Math.floor((at - Date.now() / 1000) / 86400);
 }
 
+/** Copies `text` to the clipboard using Clipboard API with a textarea fallback for non-HTTPS origins. */
+export async function copyToClipboard(text: string): Promise<boolean> {
+  try {
+    if (
+      typeof navigator !== "undefined" &&
+      navigator.clipboard &&
+      typeof navigator.clipboard.writeText === "function"
+    ) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fall through to execCommand fallback when Clipboard API is unavailable or blocked.
+  }
+  if (typeof document === "undefined" || !document.body) {
+    return false;
+  }
+  const textarea = document.createElement("textarea");
+  textarea.value = text;
+  textarea.setAttribute("readonly", "");
+  textarea.style.position = "fixed";
+  textarea.style.top = "0";
+  textarea.style.left = "-9999px";
+  textarea.style.opacity = "0";
+  document.body.appendChild(textarea);
+  try {
+    textarea.focus({ preventScroll: true });
+    textarea.select();
+    textarea.setSelectionRange(0, text.length);
+    return Boolean(document.execCommand("copy"));
+  } catch {
+    return false;
+  } finally {
+    document.body.removeChild(textarea);
+  }
+}
+
+/** Encodes a UTF-8 string as Base64 safely across ASCII, CJK, and emoji. */
+export function encodeBase64Utf8(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  const chunks: string[] = [];
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    chunks.push(String.fromCharCode(...bytes.subarray(i, i + chunkSize)));
+  }
+  return btoa(chunks.join(""));
+}
+
+/** Decodes a Base64-encoded UTF-8 string. Throws on invalid Base64. */
+export function decodeBase64Utf8(encoded: string): string {
+  const binary = atob(encoded);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return new TextDecoder().decode(bytes);
+}
+
 export async function sha256(message: string) {
-  const hashDigest = sha256hash(message);
-  return hex.stringify(hashDigest);
+  const hashDigest = CryptoJS.SHA256(message);
+  return CryptoJS.enc.Hex.stringify(hashDigest);
 }

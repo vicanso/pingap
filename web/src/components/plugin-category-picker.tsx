@@ -1,4 +1,5 @@
 import * as React from "react";
+import { useTranslation } from "react-i18next";
 import { Check, ChevronDown, ChevronUp, Search, X } from "lucide-react";
 import { pascal } from "radash";
 import { Badge } from "@/components/ui/badge";
@@ -98,6 +99,7 @@ export function PluginCategoryPicker({
   disabled,
   onChange,
 }: PluginCategoryPickerProps) {
+  const { t } = useTranslation();
   const pluginI18n = useI18n("plugin");
   const configData = useConfigState((state) => state.data);
   const explicitUiMode = useUiModeState((state) => state.explicitMode);
@@ -200,8 +202,8 @@ export function PluginCategoryPicker({
               type="button"
               disabled={disabled}
               onClick={() => setQuery("")}
-              aria-label="Clear filter"
-              className="absolute right-2 top-1/2 -translate-y-1/2 rounded-sm p-0.5 text-muted-foreground hover:text-foreground"
+              aria-label={t("clearSearch", { defaultValue: "Clear search" })}
+              className="absolute right-2 top-1/2 -translate-y-1/2 cursor-pointer rounded-sm p-0.5 text-muted-foreground hover:text-foreground"
             >
               <X className="size-3.5" />
             </button>
@@ -273,7 +275,7 @@ export function PluginCategoryPicker({
                     {uiMode === "simple" && !item.isSimple && (
                       <Badge
                         variant="outline"
-                        className="shrink-0 px-1 py-0 text-[10px] font-normal text-muted-foreground"
+                        className="shrink-0 px-1 py-0 text-[11px] font-normal text-muted-foreground"
                       >
                         {pluginI18n("proBadge")}
                       </Badge>

@@ -30,7 +30,13 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import { formatError } from "@/helpers/util";
+import {
+  copyToClipboard,
+  decodeBase64Utf8,
+  encodeBase64Utf8,
+  formatError,
+  formatUptime,
+} from "@/helpers/util";
 import i18n from "@/i18n";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -46,7 +52,6 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import request from "@/helpers/request";
-import { formatUptime } from "@/helpers/util";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -92,8 +97,13 @@ export function MainHeader({
   const [base64Data, setBase64Data] = React.useState("");
   const [restartDialogOpen, setRestartDialogOpen] = React.useState(false);
 
-  const [restart, basicInfo, initialized] = useBasicState(
-    useShallow((state) => [state.restart, state.data, state.initialized]),
+  const [restart, fetchBasicInfo, basicInfo, initialized] = useBasicState(
+    useShallow((state) => [
+      state.restart,
+      state.fetch,
+      state.data,
+      state.initialized,
+    ]),
   );
   const configData = useConfigState((state) => state.data);
   const [explicitUiMode, setUiMode] = useUiModeState(
@@ -129,7 +139,12 @@ export function MainHeader({
       });
       if (key == `${secret}-${value}`) {
         setAesResult(data.value);
-        await navigator.clipboard.writeText(data.value);
+        const copied = await copyToClipboard(data.value);
+        if (copied) {
+          toast.success(t("header.copied"));
+        } else {
+          toast.error(t("copyConfigFail"));
+        }
       }
     } catch (err) {
       toast.error(t("aesFail"), {
@@ -148,6 +163,7 @@ export function MainHeader({
     const toastId = toast.loading(t("restartPending"));
     try {
       await restart();
+      await fetchBasicInfo().catch(() => undefined);
       toast.success(t("restartSuccess"), { id: toastId });
     } catch (err) {
       toast.error(t("restartFail"), {
@@ -239,15 +255,21 @@ export function MainHeader({
   );
 
   const computeBase64 = (mode: "encode" | "decode", raw: string) => {
-    const trimmed = raw.trim();
-    if (!trimmed) {
+    if (!raw) {
       setBase64Data("");
       return;
     }
     try {
-      setBase64Data(
-        mode === "encode" ? window.btoa(trimmed) : window.atob(trimmed),
-      );
+      if (mode === "encode") {
+        setBase64Data(encodeBase64Utf8(raw));
+      } else {
+        const trimmed = raw.trim();
+        if (!trimmed) {
+          setBase64Data("");
+          return;
+        }
+        setBase64Data(decodeBase64Utf8(trimmed));
+      }
     } catch {
       // Half-typed or non-base64 input is the normal case here,
       // not a fault: just show nothing until it decodes.
@@ -259,13 +281,11 @@ export function MainHeader({
     if (!value) {
       return;
     }
-    try {
-      await navigator.clipboard.writeText(value);
+    const ok = await copyToClipboard(value);
+    if (ok) {
       toast.success(t("header.copied"));
-    } catch (err) {
-      toast.error(t("copyConfigFail"), {
-        description: formatError(err),
-      });
+    } else {
+      toast.error(t("copyConfigFail"));
     }
   };
 
@@ -385,6 +405,11 @@ export function MainHeader({
                 className="cursor-pointer"
                 onClick={async () => {
                   await request.post("/logout").catch(() => undefined);
+                  try {
+                    window.sessionStorage.removeItem("pingap:returnTo");
+                  } catch {
+                    // Ignore storage errors in private browsing.
+                  }
                   removeLoginToken();
                   goToLogin();
                 }}
@@ -494,7 +519,7 @@ export function MainHeader({
               className="machine"
               value={aesData.data}
               onChange={(e) => {
-                const data = e.target.value.trim();
+                const data = e.target.value;
                 setAesData((prev) => ({ ...prev, data }));
               }}
             />

@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import { LOCATIONS, PLUGINS } from "@/routers";
 import { PageShell } from "@/components/page-shell";
+import { Loading } from "@/components/loading";
 import { HoldDeleteButton } from "@/components/hold-delete-button";
 import {
   AlertDialog,
@@ -263,7 +264,8 @@ export default function Cache() {
   const [status, setStatus] = React.useState<CacheStatusResponse | null>(null);
   const [loadingStatus, setLoadingStatus] = React.useState(false);
   const [autoRefresh, setAutoRefresh] = React.useState(false);
-  const [activeTab, setActiveTab] = React.useState<"probe" | "purge">("probe");
+  const tabParam = searchParams.get("tab");
+  const activeTab: "probe" | "purge" = tabParam === "purge" ? "purge" : "probe";
 
   // Shared context & probe state
   const [probePlugin, setProbePlugin] = React.useState<string>(MANUAL_SENTINEL);
@@ -304,7 +306,22 @@ export default function Cache() {
     label: string;
   } | null>(null);
 
-  const initialPluginParamRef = React.useRef(pluginParam);
+  const setActiveTab = React.useCallback(
+    (nextTab: "probe" | "purge") => {
+      if (nextTab === "probe") {
+        setProbeTimestampSec(currentEpochSec());
+      }
+      setSearchParams(
+        (prev) => {
+          const next = new URLSearchParams(prev);
+          next.set("tab", nextTab);
+          return next;
+        },
+        { replace: true },
+      );
+    },
+    [setSearchParams],
+  );
 
   const fetchStatus = React.useCallback(async () => {
     setLoadingStatus(true);
@@ -322,47 +339,80 @@ export default function Cache() {
 
   React.useEffect(() => {
     let active = true;
-    request
-      .get<CacheStatusResponse>("/cache/status")
-      .then((res) => {
-        if (!active) {
-          return;
+    const loadInitial = async () => {
+      await Promise.resolve();
+      if (!active) {
+        return;
+      }
+      setLoadingStatus(true);
+      try {
+        const res = await request.get<CacheStatusResponse>("/cache/status");
+        if (active) {
+          setStatus(res.data);
         }
-        setStatus(res.data);
-        const initialPlugin = initialPluginParamRef.current;
-        if (initialPlugin) {
-          initialPluginParamRef.current = "";
-          const found = res.data.plugins.find((p) => p.name === initialPlugin);
-          if (found) {
-            setProbePlugin(found.name);
-            setProbeBackend(found.backend_id);
-            setProbeNamespace(found.namespace || "");
-            setPurgePlugin(found.name);
-            setPurgeBackend(found.backend_id);
-            setPurgeNamespace(found.namespace || "");
-          }
-          setSearchParams(
-            (prev) => {
-              const next = new URLSearchParams(prev);
-              next.delete("plugin");
-              return next;
-            },
-            { replace: true },
-          );
+      } catch (err) {
+        if (active) {
+          toast.error(cacheI18n("fetchStatusFail"), {
+            description: formatError(err),
+          });
         }
-      })
-      .catch((err) => {
-        if (!active) {
-          return;
+      } finally {
+        if (active) {
+          setLoadingStatus(false);
         }
-        toast.error(cacheI18n("fetchStatusFail"), {
-          description: formatError(err),
-        });
-      });
+      }
+    };
+    void loadInitial();
     return () => {
       active = false;
     };
-  }, [cacheI18n, setSearchParams]);
+  }, [cacheI18n]);
+
+  React.useEffect(() => {
+    if (!status || !pluginParam) {
+      return;
+    }
+    let active = true;
+    const found = status.plugins.find((p) => p.name === pluginParam);
+    void Promise.resolve().then(() => {
+      if (!active) {
+        return;
+      }
+      if (found) {
+        setProbePlugin(found.name);
+        setProbeBackend(found.backend_id);
+        setProbeNamespace(found.namespace || "");
+        setPurgePlugin(found.name);
+        setPurgeBackend(found.backend_id);
+        setPurgeNamespace(found.namespace || "");
+      }
+      setSearchParams(
+        (prev) => {
+          const next = new URLSearchParams(prev);
+          next.delete("plugin");
+          return next;
+        },
+        { replace: true },
+      );
+    });
+    return () => {
+      active = false;
+    };
+  }, [status, pluginParam, setSearchParams]);
+
+  React.useEffect(() => {
+    if (
+      activeTab !== "probe" ||
+      !probeResult ||
+      probeResult.entries.length === 0
+    ) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      setProbeTimestampSec(currentEpochSec());
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [activeTab, probeResult]);
 
   React.useEffect(() => {
     if (!autoRefresh) {
@@ -701,7 +751,9 @@ export default function Cache() {
               )}
             </CardHeader>
             <CardContent className="p-0">
-              {!status || status.backends.length === 0 ? (
+              {loadingStatus && !status ? (
+                <Loading className="p-5" />
+              ) : !status || status.backends.length === 0 ? (
                 <p className="px-5 py-8 text-center text-sm text-muted-foreground">
                   {cacheI18n("noActiveBackends")}
                 </p>
@@ -758,7 +810,10 @@ export default function Cache() {
                                   </span>
                                 </div>
                                 <div className="mt-1 flex flex-wrap gap-1">
-                                  <Badge variant="outline" className="text-[10px]">
+                                  <Badge
+                                    variant="outline"
+                                    className="text-[10px]"
+                                  >
                                     {isMem
                                       ? `${cacheI18n("memoryBackend")}${backend.runtime.mode ? ` · ${backend.runtime.mode}` : ""}`
                                       : cacheI18n("fileBackend")}
@@ -1292,8 +1347,7 @@ export default function Cache() {
                     ) : (
                       <p className="font-medium text-foreground">
                         {cacheI18n("probeHitsCount", {
-                          total:
-                            probeResult.entries.length.toLocaleString(),
+                          total: probeResult.entries.length.toLocaleString(),
                         })}
                       </p>
                     )}

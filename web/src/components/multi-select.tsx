@@ -46,6 +46,7 @@ export const MultiSelect = React.forwardRef<
       placeholder = "Select options",
       maxCount = 3,
       modalPopover = false,
+      disabled = false,
       className,
       ...props
     },
@@ -59,6 +60,9 @@ export const MultiSelect = React.forwardRef<
     const handleInputKeyDown = (
       event: React.KeyboardEvent<HTMLInputElement>,
     ) => {
+      if (disabled) {
+        return;
+      }
       if (event.key === "Enter") {
         setIsPopoverOpen(true);
       } else if (event.key === "Backspace" && !event.currentTarget.value) {
@@ -70,6 +74,9 @@ export const MultiSelect = React.forwardRef<
     };
 
     const toggleOption = (option: string) => {
+      if (disabled) {
+        return;
+      }
       const newSelectedValues = selectedValues.includes(option)
         ? selectedValues.filter((value) => value !== option)
         : [...selectedValues, option];
@@ -78,17 +85,26 @@ export const MultiSelect = React.forwardRef<
     };
 
     const handleClear = () => {
+      if (disabled) {
+        return;
+      }
       setSelectedValues([]);
       onValueChange([]);
     };
 
     const clearExtraOptions = () => {
+      if (disabled) {
+        return;
+      }
       const newSelectedValues = selectedValues.slice(0, maxCount);
       setSelectedValues(newSelectedValues);
       onValueChange(newSelectedValues);
     };
 
     const toggleAll = () => {
+      if (disabled) {
+        return;
+      }
       if (selectedValues.length === options.length) {
         handleClear();
       } else {
@@ -98,105 +114,116 @@ export const MultiSelect = React.forwardRef<
       }
     };
 
+    const selectedSummary =
+      selectedValues.length > 0
+        ? selectedValues
+            .map((v) => options.find((o) => o.value === v)?.label || v)
+            .join(", ")
+        : placeholder;
+
     return (
       <Popover
-        open={isPopoverOpen}
-        onOpenChange={setIsPopoverOpen}
+        open={disabled ? false : isPopoverOpen}
+        onOpenChange={(next) => {
+          if (!disabled) {
+            setIsPopoverOpen(next);
+          }
+        }}
         modal={modalPopover}
       >
-        <PopoverTrigger asChild>
-          <button
-            ref={ref}
-            type="button"
-            {...props}
-            onClick={() => setIsPopoverOpen((prev) => !prev)}
-            className={cn(
-              "flex min-h-9 h-auto w-full cursor-pointer items-center justify-between rounded-md border border-input bg-input-surface px-2.5 py-1 text-left text-sm font-normal shadow-none transition-[color,border-color,box-shadow,transform] duration-150 ease-out outline-none active:scale-[0.99]",
-              "hover:bg-input-surface hover:border-foreground/30 focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/35",
-              className,
-            )}
-          >
-            {selectedValues.length > 0 ? (
-              <div className="flex w-full items-center justify-between gap-2">
-                <div className="flex flex-wrap items-center gap-1">
-                  {selectedValues.slice(0, maxCount).map((value) => {
-                    const option = options.find((o) => o.value === value);
-                    const IconComponent = option?.icon;
-                    return (
-                      <span
-                        key={value}
-                        className="inline-flex items-center gap-1 rounded border border-border/80 bg-secondary px-1.5 py-0.5 text-xs font-normal text-secondary-foreground"
-                      >
-                        {IconComponent && (
-                          <IconComponent className="size-3 shrink-0" />
-                        )}
-                        <span className="max-w-[180px] truncate">
-                          {option?.label || value}
-                        </span>
-                        <span
-                          role="button"
-                          tabIndex={-1}
-                          aria-label={t("formControls.removeItem")}
-                          className="cursor-pointer rounded-sm text-muted-foreground hover:text-foreground"
-                          onClick={(event) => {
-                            event.stopPropagation();
-                            toggleOption(value);
-                          }}
-                        >
-                          <X className="size-3" />
-                        </span>
+        <div
+          className={cn(
+            "relative flex min-h-9 h-auto w-full items-center justify-between rounded-md border border-input bg-input-surface px-2.5 py-1 text-left text-sm font-normal shadow-none transition-[color,border-color,box-shadow] duration-150 ease-out",
+            !disabled && "hover:border-foreground/30",
+            "focus-within:border-ring focus-within:bg-card focus-within:ring-[3px] focus-within:ring-ring/35",
+            disabled && "cursor-not-allowed opacity-50",
+            className,
+          )}
+        >
+          <PopoverTrigger asChild>
+            <button
+              ref={ref}
+              type="button"
+              disabled={disabled}
+              {...props}
+              aria-expanded={disabled ? false : isPopoverOpen}
+              className="absolute inset-0 cursor-pointer rounded-[inherit] outline-none disabled:cursor-not-allowed"
+            >
+              <span className="sr-only">{selectedSummary}</span>
+            </button>
+          </PopoverTrigger>
+          {selectedValues.length > 0 ? (
+            <div className="pointer-events-none relative z-10 flex w-full items-center justify-between gap-2">
+              <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1">
+                {selectedValues.slice(0, maxCount).map((value) => {
+                  const option = options.find((o) => o.value === value);
+                  const IconComponent = option?.icon;
+                  const optionLabel = option?.label || value;
+                  return (
+                    <span
+                      key={value}
+                      className="pointer-events-auto inline-flex items-center gap-1 rounded border border-border/80 bg-secondary py-0.5 pl-1.5 pr-0.5 text-xs font-normal text-secondary-foreground"
+                    >
+                      {IconComponent && (
+                        <IconComponent className="size-3 shrink-0" />
+                      )}
+                      <span className="max-w-[180px] truncate">
+                        {optionLabel}
                       </span>
-                    );
-                  })}
-                  {selectedValues.length > maxCount && (
-                    <span className="inline-flex items-center gap-1 rounded border border-border bg-muted px-1.5 py-0.5 text-xs font-medium text-muted-foreground">
-                      <span className="figure">
-                        {t("multiSelect.moreCount", {
-                          count: selectedValues.length - maxCount,
-                        })}
-                      </span>
-                      <span
-                        role="button"
-                        tabIndex={-1}
-                        aria-label={t("multiSelect.clear")}
-                        className="cursor-pointer rounded-sm hover:text-foreground"
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          clearExtraOptions();
-                        }}
+                      <button
+                        type="button"
+                        disabled={disabled}
+                        aria-label={`${t("formControls.removeItem")} ${optionLabel}`}
+                        className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-sm text-muted-foreground hover:bg-accent hover:text-foreground disabled:pointer-events-none"
+                        onClick={() => toggleOption(value)}
                       >
                         <X className="size-3" />
-                      </span>
+                      </button>
                     </span>
-                  )}
-                </div>
-                <div className="flex shrink-0 items-center gap-1.5">
-                  <span
-                    role="button"
-                    tabIndex={-1}
-                    aria-label={t("multiSelect.clear")}
-                    className="cursor-pointer rounded p-0.5 text-muted-foreground hover:text-foreground"
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      handleClear();
-                    }}
-                  >
-                    <XIcon className="size-3.5" />
+                  );
+                })}
+                {selectedValues.length > maxCount && (
+                  <span className="pointer-events-auto inline-flex items-center gap-1 rounded border border-border bg-muted py-0.5 pl-1.5 pr-0.5 text-xs font-medium text-muted-foreground">
+                    <span className="figure">
+                      {t("multiSelect.moreCount", {
+                        count: selectedValues.length - maxCount,
+                      })}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={disabled}
+                      aria-label={t("multiSelect.clear")}
+                      className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-sm hover:bg-accent hover:text-foreground disabled:pointer-events-none"
+                      onClick={clearExtraOptions}
+                    >
+                      <X className="size-3" />
+                    </button>
                   </span>
-                  <Separator orientation="vertical" className="h-4" />
-                  <ChevronDown className="size-4 text-muted-foreground" />
-                </div>
+                )}
               </div>
-            ) : (
-              <div className="flex w-full items-center justify-between gap-2">
-                <span className="truncate px-0.5 text-sm text-muted-foreground">
-                  {placeholder}
-                </span>
-                <ChevronDown className="size-4 shrink-0 text-muted-foreground" />
+              <div className="flex shrink-0 items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={disabled}
+                  aria-label={t("multiSelect.clear")}
+                  className="pointer-events-auto inline-flex size-6 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground disabled:pointer-events-none"
+                  onClick={handleClear}
+                >
+                  <XIcon className="size-3.5" />
+                </button>
+                <Separator orientation="vertical" className="h-4" />
+                <ChevronDown className="size-4 text-muted-foreground" />
               </div>
-            )}
-          </button>
-        </PopoverTrigger>
+            </div>
+          ) : (
+            <div className="pointer-events-none relative z-10 flex w-full items-center justify-between gap-2">
+              <span className="truncate px-0.5 text-sm text-muted-foreground">
+                {placeholder}
+              </span>
+              <ChevronDown className="size-4 shrink-0 text-muted-foreground" />
+            </div>
+          )}
+        </div>
         <PopoverContent
           className="w-[var(--radix-popover-trigger-width)] min-w-[220px] p-0"
           align="start"

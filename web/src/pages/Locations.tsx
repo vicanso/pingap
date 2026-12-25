@@ -5,7 +5,7 @@ import { toast } from "sonner";
 import { LoadingPage } from "@/components/loading";
 import { useI18n } from "@/i18n";
 import useConfigState, { getLocationWeight, Location } from "@/states/config";
-import useBasicState from "@/states/basic";
+import useBasicState, { getBuiltinProxyPlugins } from "@/states/basic";
 import { ExForm, ExFormItem } from "@/components/ex-form";
 import { sortIntoSections } from "@/components/ex-form-sections";
 import { z } from "zod";
@@ -44,22 +44,80 @@ function getLocationConfig(name: string, locations?: Record<string, Location>) {
   return (locations[name] || {}) as Location;
 }
 
+function samplePathFromLocation(rawPath?: string): string {
+  const trimmed = (rawPath || "").trim();
+  if (!trimmed) {
+    return "/";
+  }
+  if (trimmed.startsWith("=")) {
+    return trimmed.slice(1).trim() || "/";
+  }
+  if (!trimmed.startsWith("~")) {
+    return trimmed;
+  }
+  let expr = trimmed.replace(/^~\*?/, "").trim();
+  expr = expr.replace(/^\(\?[a-zA-Z-]+\)/, "");
+  expr = expr.replace(/^\^/, "").replace(/\$$/, "");
+  expr = expr.replace(/\\([./_-])/g, "$1");
+  expr = expr
+    .replace(/\\d(?:\+|\*|\{\d+(?:,\d*)?\})?/g, "1")
+    .replace(/\\w(?:\+|\*|\{\d+(?:,\d*)?\})?/g, "a");
+  expr = expr.replace(
+    /\[([^\]]+)\](?:[+*?]|\{\d+(?:,\d*)?\})?/g,
+    (_match, cls: string) => {
+      if (cls.includes("0-9")) {
+        return "1";
+      }
+      if (cls.includes("a-z") || cls.includes("A-Z")) {
+        return "a";
+      }
+      const first = cls.replace(/^\^/, "")[0];
+      return first && first !== "\\" ? first : "a";
+    },
+  );
+  expr = expr.replace(
+    /\((?:\?:)?([^()]+)\)(?:[+*?]|\{\d+(?:,\d*)?\})?/g,
+    (_match, inner: string) => {
+      const firstAlt = inner.split("|")[0] || "";
+      return firstAlt.replace(/[.*+?]/g, "");
+    },
+  );
+  expr = expr
+    .replace(/\.\*/g, "sample")
+    .replace(/\.\+/g, "sample")
+    .replace(/\{[\d,]+\}/g, "")
+    .replace(/[*+?()^$|\\]/g, "");
+  expr = (expr.split("|")[0] || "").trim();
+  if (!expr) {
+    return "/";
+  }
+  return expr.startsWith("/") ? expr : `/${expr}`;
+}
+
 export default function Locations() {
   const locationI18n = useI18n("location");
   const i18n = useI18n();
   const [searchParams, setSearchParams] = useSearchParams();
 
-  const [config, initialized, update, remove, getIncludeOptions, version] =
-    useConfigState(
-      useShallow((state) => [
-        state.data,
-        state.initialized,
-        state.update,
-        state.remove,
-        state.getIncludeOptions,
-        state.version,
-      ]),
-    );
+  const [
+    config,
+    initialized,
+    update,
+    batchUpdate,
+    remove,
+    getIncludeOptions,
+    version,
+  ] = useConfigState(
+    useShallow((state) => [
+      state.data,
+      state.initialized,
+      state.update,
+      state.batchUpdate,
+      state.remove,
+      state.getIncludeOptions,
+      state.version,
+    ]),
+  );
 
   const [basicInfo, basicInitialized] = useBasicState(
     useShallow((state) => [state.data, state.initialized]),
@@ -108,6 +166,8 @@ export default function Locations() {
         newValue={newLocation}
         names={locations}
         values={values}
+        defaultSortKey="weight"
+        defaultSortDir="desc"
         extraActions={
           <div className="flex flex-wrap items-center gap-2">
             <QuickSiteWizard variant="outline" size="default" />
@@ -155,6 +215,10 @@ export default function Locations() {
             key: "weight",
             label: locationI18n("weight"),
             className: "figure text-right",
+            sortValue: (name) => {
+              const loc = values[name];
+              return loc ? getLocationWeight(loc) : 0;
+            },
             render: (value) => (
               <EntityText
                 value={value ? getLocationWeight(value) : undefined}
@@ -180,13 +244,26 @@ export default function Locations() {
   const upstreams = Object.keys(config.upstreams || {});
 
   const handleSelectLocation = (name: string) => {
-    searchParams.set("name", name);
-    setSearchParams(searchParams);
+    const wasCreate = currentLocation === newLocation;
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        next.set("name", name);
+        return next;
+      },
+      wasCreate ? { replace: true } : undefined,
+    );
   };
 
   const backToList = () => {
-    searchParams.delete("name");
-    setSearchParams(searchParams);
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        next.delete("name");
+        return next;
+      },
+      { replace: true },
+    );
   };
 
   const currentPlugins = config.plugins || {};
@@ -195,23 +272,29 @@ export default function Locations() {
     .map((name) => {
       const item = currentPlugins[name];
       const cat = (item.category as string) || "";
+      const step =
+        typeof item.step === "string" && item.step
+          ? item.step
+          : getPrimaryPluginStepLabel(cat);
       return {
         label: `${name} (${cat})`,
         option: name,
         value: name,
-        badge: getPrimaryPluginStepLabel(cat),
+        badge: step,
       };
     });
 
-  plugins.push(
-    ...newStringOptions(
-      [...(basicInfo.supported_plugins || [])].sort(),
-      false,
-    ).map((opt) => ({
-      ...opt,
-      badge: "request",
-    })),
-  );
+  for (const builtin of getBuiltinProxyPlugins(basicInfo)) {
+    if (currentPlugins[builtin.name]) {
+      continue;
+    }
+    plugins.push({
+      label: `${builtin.name} (${builtin.category})`,
+      option: builtin.name,
+      value: builtin.name,
+      badge: builtin.step || getPrimaryPluginStepLabel(builtin.category),
+    });
+  }
 
   const locationConfig = getLocationConfig(currentLocation, config.locations);
 
@@ -556,6 +639,17 @@ export default function Locations() {
   );
 
   const schema = z.object({
+    ...(currentLocation === newLocation
+      ? {
+          name: z
+            .string()
+            .trim()
+            .min(1, {
+              error: () =>
+                i18n("nameRequired", { defaultValue: "Name is required" }),
+            }),
+        }
+      : {}),
     client_max_body_size: newZodBytes().optional(),
     max_retry_window: newZodDuration().optional(),
     retry_status_codes: z.string().optional(),
@@ -575,12 +669,7 @@ export default function Locations() {
       : [];
   const attachServers =
     attachServersChoice ?? (serverNames.length === 1 ? [serverNames[0]] : []);
-  const rawLocPath = locationConfig.path || "/";
-  const samplePath = rawLocPath.startsWith("=")
-    ? rawLocPath.slice(1).trim() || "/"
-    : rawLocPath.startsWith("~")
-      ? "/"
-      : rawLocPath;
+  const samplePath = samplePathFromLocation(locationConfig.path);
   const firstHost = (locationConfig.host || "").split(",")[0]?.trim() || "";
   const testRouteUrl = `${DIAGNOSTICS}?server=${encodeURIComponent(mountedServers[0] || serverNames[0] || "")}&path=${encodeURIComponent(samplePath)}&host=${encodeURIComponent(firstHost)}&autorun=1`;
   const deleteBlockers =
@@ -784,31 +873,56 @@ export default function Locations() {
         onRemove={currentLocation === newLocation ? undefined : onRemove}
         onSave={async (value) => {
           const isCreate = currentLocation === newLocation;
-          const name = isCreate ? (value["name"] as string) : currentLocation;
+          const name = isCreate
+            ? String(value["name"] || "").trim()
+            : currentLocation;
           // The form only carries the fields it shows, and the server replaces
           // the whole entry with what it receives. Start from the loaded entry
           // so fields the form has no item for survive a save. Merged before
           // empty values are dropped, so a field cleared in the form is still
           // removed.
-          const data = {
+          const data: Record<string, unknown> = {
             ...(config.locations || {})[currentLocation],
             ...value,
           };
+          if (isCreate) {
+            delete data.name;
+          }
           omitEmptyArrayString(data);
-          await update("location", name, data);
           if (isCreate && attachServers.length > 0) {
-            for (const srvName of attachServers) {
-              const srvConf = useConfigState.getState().data.servers?.[srvName];
-              if (srvConf) {
-                await update("server", srvName, {
-                  ...srvConf,
-                  locations: Array.from(
-                    new Set([...(srvConf.locations || []), name]),
-                  ),
-                });
-              }
-            }
+            const upserts = [
+              {
+                category: "location",
+                name,
+                config: data,
+              },
+              ...attachServers.flatMap((srvName) => {
+                const srvConf =
+                  useConfigState.getState().data.servers?.[srvName];
+                if (!srvConf) {
+                  return [];
+                }
+                return [
+                  {
+                    category: "server",
+                    name: srvName,
+                    config: {
+                      ...srvConf,
+                      locations: Array.from(
+                        new Set([...(srvConf.locations || []), name]),
+                      ),
+                    },
+                  },
+                ];
+              }),
+            ];
+            await batchUpdate({
+              upserts,
+              remark: `create location ${name}`,
+            });
             setAttachServersChoice(null);
+          } else {
+            await update("location", name, data);
           }
           handleSelectLocation(name);
         }}

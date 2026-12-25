@@ -395,15 +395,17 @@ else = 1
     }
 
     /// Guardrails for `web/` codified in `DESIGN.md`: pinch-zoom stays open,
-    /// no `transition-all`, no unencoded `?name=${...}` interpolations, no
-    /// `<AlertDialog` nested inside `<DropdownMenu`, non-zero vertical padding
-    /// on `CardHeader`/`CardContent`, floating overlays use `bg-card` rather
-    /// than `bg-background`, and dev stress fixtures never leak outside
-    /// `import.meta.env.DEV` in `Root.tsx`.
+    /// no `transition-all`, no unencoded `?name=${...}` / `&name=${...}` /
+    /// `server` / `plugin` / `host` / `path` query interpolations, no
+    /// `<AlertDialog` or `<Dialog` nested inside `<DropdownMenu`, non-zero
+    /// vertical padding on `CardHeader`/`CardContent`, floating overlays use
+    /// `bg-card` rather than `bg-background`, and dev stress fixtures never
+    /// leak outside `import.meta.env.DEV` in `Root.tsx`.
     #[test]
     fn test_web_admin_design_guardrails() {
-        /// Flags `<AlertDialog` rendered while inside an open `<DropdownMenu`
-        /// root block so Radix menu popups cannot stay mounted above modals.
+        /// Flags `<AlertDialog` or `<Dialog` rendered while inside an open
+        /// `<DropdownMenu` root block so Radix menu popups cannot stay mounted
+        /// above modals.
         fn check_dropdown_alert_nesting(
             rel: &str,
             content: &str,
@@ -412,6 +414,13 @@ else = 1
             if !rel.ends_with(".tsx") {
                 return;
             }
+            let is_tag_root = |after: &str| {
+                after.is_empty()
+                    || after
+                        .chars()
+                        .next()
+                        .is_some_and(|ch| ch == '>' || ch.is_ascii_whitespace())
+            };
             let mut dropdown_depth = 0usize;
             for (idx, line) in content.lines().enumerate() {
                 if line.trim_start().starts_with("//") {
@@ -422,25 +431,80 @@ else = 1
                 while let Some(pos) = cursor.find('<') {
                     cursor = &cursor[pos + 1..];
                     if let Some(after) = cursor.strip_prefix("DropdownMenu") {
-                        let is_root = after.is_empty()
-                            || after.chars().next().is_some_and(|ch| {
-                                ch == '>' || ch.is_ascii_whitespace()
-                            });
-                        if is_root {
+                        if is_tag_root(after) {
                             dropdown_depth += 1;
                         }
                     } else if cursor.starts_with("/DropdownMenu>") {
                         dropdown_depth = dropdown_depth.saturating_sub(1);
-                    } else if dropdown_depth > 0
-                        && cursor.starts_with("AlertDialog")
-                    {
-                        violations.push(format!(
-                            "web/src/{rel}:{line_no}: `<AlertDialog` must not be nested inside `<DropdownMenu>`"
-                        ));
+                    } else if dropdown_depth > 0 {
+                        if cursor.starts_with("AlertDialog") {
+                            violations.push(format!(
+                                "web/src/{rel}:{line_no}: `<AlertDialog` must not be nested inside `<DropdownMenu>`"
+                            ));
+                        } else if let Some(after) =
+                            cursor.strip_prefix("Dialog")
+                            && is_tag_root(after)
+                        {
+                            violations.push(format!(
+                                "web/src/{rel}:{line_no}: `<Dialog` must not be nested inside `<DropdownMenu>`"
+                            ));
+                        }
                     }
                 }
             }
         }
+
+        fn check_unencoded_query_interpolations(
+            rel: &str,
+            line_no: usize,
+            line: &str,
+            violations: &mut Vec<String>,
+        ) {
+            for pattern in [
+                "?name=${",
+                "&name=${",
+                "?server=${",
+                "&server=${",
+                "?plugin=${",
+                "&plugin=${",
+                "?host=${",
+                "&host=${",
+                "?path=${",
+                "&path=${",
+            ] {
+                let mut rest = line;
+                while let Some(pos) = rest.find(pattern) {
+                    let after = &rest[pos + pattern.len()..];
+                    if !after.starts_with("encodeURIComponent(") {
+                        violations.push(format!(
+                            "web/src/{rel}:{line_no}: unencoded `{pattern}...}}`"
+                        ));
+                    }
+                    rest = after;
+                }
+            }
+        }
+
+        let mut helper_violations = vec![];
+        check_dropdown_alert_nesting(
+            "Sample.tsx",
+            "<DropdownMenu>\n<Dialog open={x}>\n<DialogTitle>t</DialogTitle>\n</Dialog>\n</DropdownMenu>\n<DropdownMenu>\n<DialogTitle>ok</DialogTitle>\n</DropdownMenu>",
+            &mut helper_violations,
+        );
+        assert_eq!(1, helper_violations.len(), "{helper_violations:?}");
+        assert_eq!(
+            true,
+            helper_violations[0].contains("`<Dialog`"),
+            "{helper_violations:?}"
+        );
+        let mut query_violations = vec![];
+        check_unencoded_query_interpolations(
+            "Sample.tsx",
+            1,
+            "fetch(`/api?server=${id}&host=${encodeURIComponent(h)}&path=${p}`)",
+            &mut query_violations,
+        );
+        assert_eq!(2, query_violations.len(), "{query_violations:?}");
 
         let web_dir =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../web");
@@ -504,16 +568,12 @@ else = 1
                         "web/src/{rel}:{line_no}: `transition-all` banned by DESIGN.md"
                     ));
                 }
-                let mut rest = line;
-                while let Some(pos) = rest.find("?name=${") {
-                    let after = &rest[pos + "?name=${".len()..];
-                    if !after.starts_with("encodeURIComponent(") {
-                        violations.push(format!(
-                            "web/src/{rel}:{line_no}: unencoded `?name=${{...}}`"
-                        ));
-                    }
-                    rest = after;
-                }
+                check_unencoded_query_interpolations(
+                    &rel,
+                    line_no,
+                    line,
+                    &mut violations,
+                );
                 if (line.contains("@/dev/") || line.contains("../dev/"))
                     && !rel.starts_with("dev/")
                     && rel != "pages/Root.tsx"

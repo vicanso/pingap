@@ -1,5 +1,6 @@
 import * as React from "react";
 import { LoaderCircle, Trash2 } from "lucide-react";
+import { useTranslation } from "react-i18next";
 import { cn } from "@/lib/utils";
 
 interface HoldDeleteButtonProps {
@@ -15,6 +16,8 @@ interface HoldDeleteButtonProps {
 /**
  * Asymmetric hold-to-confirm button: holding fills slowly (`linear` so progress
  * stays honest), while releasing early snaps back fast (`200ms var(--ease-out)`).
+ * Also supports double-press on Enter/Space or double AT activation so keyboard
+ * and switch-access users can confirm without holding for 1.2s.
  */
 export function HoldDeleteButton({
   label,
@@ -25,10 +28,13 @@ export function HoldDeleteButton({
   onConfirm,
   className,
 }: HoldDeleteButtonProps) {
+  const { t } = useTranslation();
   const [holding, setHolding] = React.useState(false);
   const [reducedMotion, setReducedMotion] = React.useState(false);
   const timerRef = React.useRef<number | null>(null);
   const triggeredRef = React.useRef(false);
+  const lastKeyTapRef = React.useRef<number>(0);
+  const lastAtClickRef = React.useRef<number>(0);
 
   React.useEffect(() => {
     const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
@@ -53,6 +59,17 @@ export function HoldDeleteButton({
       }
     };
   }, []);
+
+  const confirmNow = React.useCallback(() => {
+    if (disabled || loading) {
+      return;
+    }
+    cancelHold();
+    triggeredRef.current = true;
+    lastKeyTapRef.current = 0;
+    lastAtClickRef.current = 0;
+    void onConfirm();
+  }, [disabled, loading, cancelHold, onConfirm]);
 
   const startHold = React.useCallback(() => {
     if (disabled || loading || timerRef.current !== null) {
@@ -88,7 +105,8 @@ export function HoldDeleteButton({
     <button
       type="button"
       disabled={disabled || loading}
-      aria-pressed={holding}
+      aria-description={t("holdToRemoveTips")}
+      onContextMenu={(e) => e.preventDefault()}
       onPointerDown={(e) => {
         if (e.button !== 0 || disabled || loading) {
           return;
@@ -106,17 +124,41 @@ export function HoldDeleteButton({
       onKeyDown={(e) => {
         if (e.key === "Enter" || e.key === " ") {
           e.preventDefault();
-          if (!e.repeat) {
-            startHold();
+          if (e.repeat) {
+            return;
           }
+          const now = Date.now();
+          if (now - lastKeyTapRef.current <= 650) {
+            confirmNow();
+            return;
+          }
+          startHold();
         }
       }}
       onKeyUp={(e) => {
         if (e.key === "Enter" || e.key === " ") {
+          if (!triggeredRef.current && timerRef.current !== null) {
+            lastKeyTapRef.current = Date.now();
+          }
           cancelHold();
         }
       }}
-      onBlur={() => cancelHold()}
+      onClick={(e) => {
+        if (e.detail !== 0 || disabled || loading || triggeredRef.current) {
+          return;
+        }
+        const now = Date.now();
+        if (now - lastAtClickRef.current <= 800) {
+          confirmNow();
+        } else {
+          lastAtClickRef.current = now;
+        }
+      }}
+      onBlur={() => {
+        lastKeyTapRef.current = 0;
+        lastAtClickRef.current = 0;
+        cancelHold();
+      }}
       className={cn(
         "relative inline-flex h-9 w-full cursor-pointer items-center justify-center gap-1.5 overflow-hidden rounded-md border border-destructive/40 bg-card px-3 text-xs font-medium text-destructive select-none",
         "transition-[transform,border-color,background-color] duration-150 ease-out hover:border-destructive/60 hover:bg-destructive/5 active:scale-[0.98]",
@@ -135,7 +177,7 @@ export function HoldDeleteButton({
       <span
         aria-hidden="true"
         style={overlayStyle}
-        className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center gap-1.5 rounded-[inherit] bg-destructive px-3 font-medium text-white"
+        className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center gap-1.5 rounded-[inherit] bg-red-700 px-3 font-medium text-white"
       >
         {loading ? (
           <LoaderCircle className="size-3.5 animate-spin" />

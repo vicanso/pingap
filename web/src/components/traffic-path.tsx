@@ -38,53 +38,53 @@ function HealthStrip({ health }: { health: PathHealth }) {
   }
   const pct = (health.up / health.total) * 100;
   const label = `${health.up}/${health.total}`;
-  const ratioBar = (
-    <div
+  const renderTicks = (extraClassName?: string) => (
+    <span
       title={label}
-      className="h-2.5 w-16 shrink-0 overflow-hidden rounded-[2px] bg-down/40"
+      aria-hidden="true"
+      className={cn("flex h-2.5 shrink-0 items-end gap-[3px]", extraClassName)}
     >
-      <div className="h-full bg-ok" style={{ width: `${pct}%` }} />
-    </div>
-  );
-  if (health.total > MAX_TICKS) {
-    return ratioBar;
-  }
-  const ticksRow = (
-    <div title={label} className="flex h-2.5 shrink-0 items-stretch gap-[3px]">
       {health.ticks.map((up, index) => (
         <span
           key={index}
-          className={cn("w-[5px] rounded-[1px]", up ? "bg-ok" : "bg-down")}
+          className={cn(
+            "w-[5px] rounded-[1px]",
+            up ? "h-2.5 bg-ok" : "h-1.5 border border-down bg-transparent",
+          )}
         />
       ))}
-    </div>
+    </span>
   );
-  // >12 ticks (>96px) crowds a 2-column phone cell at 320px; collapse to the
-  // ratio bar below `sm` and restore per-backend ticks on wider viewports.
-  if (health.total > 12) {
-    return (
-      <>
-        <div
+
+  return (
+    <span className="inline-flex shrink-0 items-center">
+      <span className="sr-only">{label}</span>
+      {health.total > MAX_TICKS ? (
+        <span
           title={label}
-          className="h-2.5 w-14 shrink-0 overflow-hidden rounded-[2px] bg-down/40 sm:hidden"
+          aria-hidden="true"
+          className="block h-2.5 w-16 shrink-0 overflow-hidden rounded-[2px] border border-down/50 bg-transparent"
         >
-          <div className="h-full bg-ok" style={{ width: `${pct}%` }} />
-        </div>
-        <div
-          title={label}
-          className="hidden h-2.5 shrink-0 items-stretch gap-[3px] sm:flex"
-        >
-          {health.ticks.map((up, index) => (
-            <span
-              key={index}
-              className={cn("w-[5px] rounded-[1px]", up ? "bg-ok" : "bg-down")}
-            />
-          ))}
-        </div>
-      </>
-    );
-  }
-  return ticksRow;
+          <span className="block h-full bg-ok" style={{ width: `${pct}%` }} />
+        </span>
+      ) : health.total > 12 ? (
+        // >12 ticks (>96px) crowds a 2-column phone cell at 320px; collapse to the
+        // ratio bar below `sm` and restore per-backend ticks on wider viewports.
+        <>
+          <span
+            title={label}
+            aria-hidden="true"
+            className="block h-2.5 w-14 shrink-0 overflow-hidden rounded-[2px] border border-down/50 bg-transparent sm:hidden"
+          >
+            <span className="block h-full bg-ok" style={{ width: `${pct}%` }} />
+          </span>
+          {renderTicks("hidden sm:flex")}
+        </>
+      ) : (
+        renderTicks()
+      )}
+    </span>
+  );
 }
 
 function Stage({ stage, health }: { stage: PathStage; health?: PathHealth }) {

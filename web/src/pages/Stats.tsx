@@ -18,9 +18,18 @@ import {
   Users,
 } from "lucide-react";
 import request from "@/helpers/request";
-import { DIAGNOSTICS, LOCATIONS, STREAMS, UPSTREAMS, goToLogin } from "@/routers";
+import {
+  DIAGNOSTICS,
+  LOCATIONS,
+  STREAMS,
+  UPSTREAMS,
+  goToLogin,
+} from "@/routers";
 import { PageShell } from "@/components/page-shell";
+import { Loading } from "@/components/loading";
+import { ConfigConflictDialog } from "@/components/config-conflict-dialog";
 import { Sparkline, TimeChart } from "@/components/time-chart";
+import { useIsMobile } from "@/hooks/use-mobile";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -54,7 +63,10 @@ import { formatError } from "@/helpers/util";
 import { useI18n } from "@/i18n";
 import { cn } from "@/lib/utils";
 import useBasicState from "@/states/basic";
-import useConfigState from "@/states/config";
+import useConfigState, {
+  isConfigConflictError,
+  type ConfigConflictDetail,
+} from "@/states/config";
 import {
   clearTrafficStats,
   fetchTrafficWindow,
@@ -117,7 +129,11 @@ const formatShare = (part: number, whole: number) =>
 const formatBytesPerSec = (value: number) => `${formatBytes(value)}/s`;
 
 const formatTokenRate = (value: number) =>
-  value === 0 ? "0" : value < 10 ? value.toFixed(1) : Math.round(value).toLocaleString();
+  value === 0
+    ? "0"
+    : value < 10
+      ? value.toFixed(1)
+      : Math.round(value).toLocaleString();
 
 function isSpecialHostOrLocation(name: string): boolean {
   return name === "(unmatched)" || name === "(other)";
@@ -126,21 +142,34 @@ function isSpecialHostOrLocation(name: string): boolean {
 export default function Stats() {
   const statsI18n = useI18n("stats");
   const i18n = useI18n();
+  const isMobile = useIsMobile();
   const [searchParams, setSearchParams] = useSearchParams();
   const activeWindow = parseWindowParam(searchParams.get("window"));
   const activeTab = parseTabParam(searchParams.get("tab"));
 
-  const [config, update] = useConfigState(
-    useShallow((state) => [state.data, state.update]),
+  const [config, update, reloadLatest, runForceWrite] = useConfigState(
+    useShallow((state) => [
+      state.data,
+      state.update,
+      state.reloadLatest,
+      state.runForceWrite,
+    ]),
   );
   const basicInfo = useBasicState((state) => state.data);
 
   const [snapshot, setSnapshot] = React.useState<TrafficSnapshot | null>(null);
+  const [initialLoaded, setInitialLoaded] = React.useState(false);
   const [refreshing, setRefreshing] = React.useState(false);
   const [toggling, setToggling] = React.useState(false);
   const [clearing, setClearing] = React.useState(false);
   const [clearDialogOpen, setClearDialogOpen] = React.useState(false);
   const [banningIp, setBanningIp] = React.useState<string | null>(null);
+  const [conflictState, setConflictState] = React.useState<{
+    detail: ConfigConflictDetail;
+    localPayload: Record<string, unknown>;
+    nextEnabled: boolean;
+  } | null>(null);
+  const [conflictBusy, setConflictBusy] = React.useState(false);
 
   const setWindowParam = (win: TrafficWindow) => {
     setSearchParams(
@@ -219,6 +248,11 @@ export default function Stats() {
         toast.error(statsI18n("fetchFail"), {
           description: formatError(err),
         });
+      })
+      .finally(() => {
+        if (active) {
+          setInitialLoaded(true);
+        }
       });
 
     const intervalMs = activeWindow === "15m" ? 10_000 : 30_000;
@@ -237,17 +271,26 @@ export default function Stats() {
   }, [activeWindow, statsI18n]);
 
   const handleToggleEnabled = async (nextEnabled: boolean) => {
+    const payload: Record<string, unknown> = {
+      ...config.basic,
+      traffic_enabled: nextEnabled,
+    };
     setToggling(true);
     try {
-      await update("pingap", "basic", {
-        ...config.basic,
-        traffic_enabled: nextEnabled,
-      });
+      await update("pingap", "basic", payload);
       await refreshNow(activeWindow);
       toast.success(
         nextEnabled ? statsI18n("enableSuccess") : statsI18n("disableSuccess"),
       );
     } catch (err) {
+      if (isConfigConflictError(err)) {
+        setConflictState({
+          detail: err.data,
+          localPayload: payload,
+          nextEnabled,
+        });
+        return;
+      }
       toast.error(statsI18n("toggleFail"), {
         description: formatError(err),
       });
@@ -284,7 +327,27 @@ export default function Stats() {
         duration_secs: 900,
         reason: "Banned from Stats Top-N",
       });
-      toast.success(statsI18n("banSuccess", { ip }), { id: toastId });
+      toast.success(statsI18n("banSuccess", { ip }), {
+        id: toastId,
+        action: {
+          label: i18n("unbanAction", { defaultValue: "Undo (Unban)" }),
+          onClick: () => {
+            void request
+              .delete(`/bans/${encodeURIComponent(ip)}`)
+              .then(() => {
+                toast.success(
+                  i18n("diagnostics.unbanSuccess", {
+                    ip,
+                    defaultValue: `Unbanned ${ip}`,
+                  }),
+                );
+              })
+              .catch((err) => {
+                toast.error(formatError(err));
+              });
+          },
+        },
+      });
     } catch (err) {
       toast.error(statsI18n("banFail", { ip }), {
         id: toastId,
@@ -295,8 +358,7 @@ export default function Stats() {
     }
   };
 
-  const enabled =
-    snapshot?.enabled ?? (config.basic?.traffic_enabled ?? true);
+  const enabled = snapshot?.enabled ?? config.basic?.traffic_enabled ?? true;
   const memoryBytes = snapshot?.memory_bytes ?? 0;
   const interval = Math.max(1, snapshot?.interval ?? 10);
   const times = snapshot?.time ?? [];
@@ -310,7 +372,10 @@ export default function Stats() {
   const totalRx = sum(snapshot?.rx_bytes);
   const totalTx = sum(snapshot?.tx_bytes);
   const totalTimed = sum(snapshot?.latency_count);
-  const avgLatency = weightedAvg(snapshot?.latency_avg, snapshot?.latency_count);
+  const avgLatency = weightedAvg(
+    snapshot?.latency_avg,
+    snapshot?.latency_count,
+  );
   const maxLatency = Math.max(0, ...(snapshot?.latency_max ?? [0]));
   const p95Latency = Math.max(0, ...(snapshot?.latency_p95 ?? [0]));
   const totalPromptTokens = sum(snapshot?.llm_prompt_tokens);
@@ -321,7 +386,9 @@ export default function Stats() {
   // Chart trim: omit the trailing in-progress 10s bucket on 15m so rates do
   // not dip artificially at the right edge; longer windows retain all buckets.
   const chartEnd =
-    activeWindow === "15m" && times.length > 2 ? times.length - 1 : times.length;
+    activeWindow === "15m" && times.length > 2
+      ? times.length - 1
+      : times.length;
   const sliceChart = (values?: number[]) => (values ?? []).slice(0, chartEnd);
   const chartTimes = sliceChart(times);
   const chartPerSecond = (values?: number[]) =>
@@ -463,9 +530,89 @@ export default function Stats() {
             <p className="px-5 py-6 text-center text-xs text-muted-foreground">
               {statsI18n("noDimensionTraffic")}
             </p>
+          ) : isMobile ? (
+            <div className="divide-y divide-border-subtle">
+              {opts.items.map((item) => {
+                const bannable =
+                  canBan &&
+                  Boolean(item.key) &&
+                  item.key !== "-" &&
+                  item.key !== "(unknown)";
+                return (
+                  <div
+                    key={item.key}
+                    className="flex items-center justify-between gap-2 px-4 py-2.5"
+                  >
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <div
+                        title={item.key}
+                        className={cn(
+                          "min-w-0 truncate text-xs font-medium text-foreground",
+                          opts.monoKey && "machine",
+                        )}
+                      >
+                        {item.key}
+                      </div>
+                      <div className="figure text-[11px] text-muted-foreground">
+                        {item.requests.toLocaleString()} req ·{" "}
+                        <span className={cn(item.errors > 0 && "text-down")}>
+                          {item.errors.toLocaleString()} err
+                        </span>{" "}
+                        · {formatBytes(item.bytes)}
+                      </div>
+                    </div>
+                    {bannable && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={Boolean(banningIp)}
+                        className="h-7 shrink-0 cursor-pointer gap-1 px-2 text-[11px]"
+                        onClick={() => void handleBanIp(item.key)}
+                      >
+                        {banningIp === item.key ? (
+                          <LoaderCircle className="size-3 animate-spin" />
+                        ) : (
+                          <Ban className="size-3" />
+                        )}
+                        {statsI18n("banIp")}
+                      </Button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
           ) : (
-            <>
-              <div className="divide-y divide-border-subtle sm:hidden">
+            <Table className="table-fixed">
+              <colgroup>
+                <col className={canBan ? "w-[40%]" : "w-[50%]"} />
+                <col className={canBan ? "w-[16%]" : "w-[18%]"} />
+                <col className={canBan ? "w-[14%]" : "w-[16%]"} />
+                <col className={canBan ? "w-[14%]" : "w-[16%]"} />
+                {canBan && <col className="w-[16%]" />}
+              </colgroup>
+              <TableHeader>
+                <TableRow>
+                  <TableHead className="pl-5">
+                    {statsI18n("colTopKey")}
+                  </TableHead>
+                  <TableHead className="text-right">
+                    {statsI18n("colRequests")}
+                  </TableHead>
+                  <TableHead className="text-right">
+                    {statsI18n("colErrors")}
+                  </TableHead>
+                  <TableHead className={cn("text-right", !canBan && "pr-5")}>
+                    {statsI18n("colTraffic")}
+                  </TableHead>
+                  {canBan && (
+                    <TableHead className="pr-5 text-right">
+                      {statsI18n("colAction")}
+                    </TableHead>
+                  )}
+                </TableRow>
+              </TableHeader>
+              <TableBody>
                 {opts.items.map((item) => {
                   const bannable =
                     canBan &&
@@ -473,150 +620,65 @@ export default function Stats() {
                     item.key !== "-" &&
                     item.key !== "(unknown)";
                   return (
-                    <div
-                      key={item.key}
-                      className="flex items-center justify-between gap-2 px-4 py-2.5"
-                    >
-                      <div className="min-w-0 flex-1 space-y-0.5">
-                        <div
-                          title={item.key}
-                          className={cn(
-                            "min-w-0 truncate text-xs font-medium text-foreground",
-                            opts.monoKey && "machine",
-                          )}
-                        >
-                          {item.key}
-                        </div>
-                        <div className="figure text-[11px] text-muted-foreground">
-                          {item.requests.toLocaleString()} req ·{" "}
-                          <span className={cn(item.errors > 0 && "text-down")}>
-                            {item.errors.toLocaleString()} err
-                          </span>{" "}
-                          · {formatBytes(item.bytes)}
-                        </div>
-                      </div>
-                      {bannable && (
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="outline"
-                          disabled={Boolean(banningIp)}
-                          className="h-7 shrink-0 cursor-pointer gap-1 px-2 text-[11px]"
-                          onClick={() => void handleBanIp(item.key)}
-                        >
-                          {banningIp === item.key ? (
-                            <LoaderCircle className="size-3 animate-spin" />
-                          ) : (
-                            <Ban className="size-3" />
-                          )}
-                          {statsI18n("banIp")}
-                        </Button>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-              <div className="hidden sm:block">
-                <Table className="table-fixed">
-                  <colgroup>
-                    <col className={canBan ? "w-[40%]" : "w-[50%]"} />
-                    <col className={canBan ? "w-[16%]" : "w-[18%]"} />
-                    <col className={canBan ? "w-[14%]" : "w-[16%]"} />
-                    <col className={canBan ? "w-[14%]" : "w-[16%]"} />
-                    {canBan && <col className="w-[16%]" />}
-                  </colgroup>
-                  <TableHeader>
-                    <TableRow>
-                      <TableHead className="pl-5">
-                        {statsI18n("colTopKey")}
-                      </TableHead>
-                      <TableHead className="text-right">
-                        {statsI18n("colRequests")}
-                      </TableHead>
-                      <TableHead className="text-right">
-                        {statsI18n("colErrors")}
-                      </TableHead>
-                      <TableHead
-                        className={cn("text-right", !canBan && "pr-5")}
+                    <TableRow key={item.key}>
+                      <TableCell
+                        title={item.key}
+                        className={cn(
+                          "truncate pl-5 text-xs font-medium",
+                          opts.monoKey && "machine",
+                        )}
                       >
-                        {statsI18n("colTraffic")}
-                      </TableHead>
+                        {item.key}
+                      </TableCell>
+                      <TableCell className="figure text-right text-xs">
+                        {item.requests.toLocaleString()}
+                      </TableCell>
+                      <TableCell
+                        className={cn(
+                          "figure text-right text-xs",
+                          item.errors > 0
+                            ? "font-medium text-down"
+                            : "text-secondary-foreground",
+                        )}
+                      >
+                        {item.errors.toLocaleString()}
+                      </TableCell>
+                      <TableCell
+                        className={cn(
+                          "figure text-right text-xs text-secondary-foreground",
+                          !canBan && "pr-5",
+                        )}
+                      >
+                        {formatBytes(item.bytes)}
+                      </TableCell>
                       {canBan && (
-                        <TableHead className="pr-5 text-right">
-                          {statsI18n("colAction")}
-                        </TableHead>
+                        <TableCell className="pr-5 text-right">
+                          {bannable ? (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              disabled={Boolean(banningIp)}
+                              className="h-7 cursor-pointer gap-1 px-2 text-[11px]"
+                              onClick={() => void handleBanIp(item.key)}
+                            >
+                              {banningIp === item.key ? (
+                                <LoaderCircle className="size-3 animate-spin" />
+                              ) : (
+                                <Ban className="size-3" />
+                              )}
+                              {statsI18n("banIp")}
+                            </Button>
+                          ) : (
+                            "—"
+                          )}
+                        </TableCell>
                       )}
                     </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {opts.items.map((item) => {
-                      const bannable =
-                        canBan &&
-                        Boolean(item.key) &&
-                        item.key !== "-" &&
-                        item.key !== "(unknown)";
-                      return (
-                        <TableRow key={item.key}>
-                          <TableCell
-                            title={item.key}
-                            className={cn(
-                              "truncate pl-5 text-xs font-medium",
-                              opts.monoKey && "machine",
-                            )}
-                          >
-                            {item.key}
-                          </TableCell>
-                          <TableCell className="figure text-right text-xs">
-                            {item.requests.toLocaleString()}
-                          </TableCell>
-                          <TableCell
-                            className={cn(
-                              "figure text-right text-xs",
-                              item.errors > 0
-                                ? "font-medium text-down"
-                                : "text-secondary-foreground",
-                            )}
-                          >
-                            {item.errors.toLocaleString()}
-                          </TableCell>
-                          <TableCell
-                            className={cn(
-                              "figure text-right text-xs text-secondary-foreground",
-                              !canBan && "pr-5",
-                            )}
-                          >
-                            {formatBytes(item.bytes)}
-                          </TableCell>
-                          {canBan && (
-                            <TableCell className="pr-5 text-right">
-                              {bannable ? (
-                                <Button
-                                  type="button"
-                                  size="sm"
-                                  variant="outline"
-                                  disabled={Boolean(banningIp)}
-                                  className="h-7 cursor-pointer gap-1 px-2 text-[11px]"
-                                  onClick={() => void handleBanIp(item.key)}
-                                >
-                                  {banningIp === item.key ? (
-                                    <LoaderCircle className="size-3 animate-spin" />
-                                  ) : (
-                                    <Ban className="size-3" />
-                                  )}
-                                  {statsI18n("banIp")}
-                                </Button>
-                              ) : (
-                                "—"
-                              )}
-                            </TableCell>
-                          )}
-                        </TableRow>
-                      );
-                    })}
-                  </TableBody>
-                </Table>
-              </div>
-            </>
+                  );
+                })}
+              </TableBody>
+            </Table>
           )}
         </CardContent>
       </Card>
@@ -718,7 +780,9 @@ export default function Stats() {
                   htmlFor="stats-collection-enabled"
                   className="cursor-pointer text-xs font-normal text-secondary-foreground"
                 >
-                  {enabled ? statsI18n("enabledState") : statsI18n("disabledState")}
+                  {enabled
+                    ? statsI18n("enabledState")
+                    : statsI18n("disabledState")}
                 </Label>
               </div>
 
@@ -755,7 +819,9 @@ export default function Stats() {
           </Card>
         )}
 
-        {!enabled ? (
+        {!initialLoaded ? (
+          <Loading className="py-4" />
+        ) : !enabled ? (
           <Card className="border-border">
             <CardContent className="flex flex-col items-start justify-between gap-4 p-6 sm:flex-row sm:items-center">
               <div className="min-w-0 space-y-1">
@@ -1104,10 +1170,167 @@ export default function Stats() {
                       <p className="px-5 py-8 text-center text-sm text-muted-foreground">
                         {statsI18n("noDimensionTraffic")}
                       </p>
+                    ) : isMobile ? (
+                      <div className="divide-y divide-border-subtle">
+                        {hostRows.map((row) => (
+                          <div key={row.name} className="space-y-1 px-4 py-3">
+                            <div className="flex items-center justify-between gap-2">
+                              {isSpecialHostOrLocation(row.name) ? (
+                                <Badge variant="secondary" className="machine">
+                                  {row.name}
+                                </Badge>
+                              ) : (
+                                <Link
+                                  to={`${DIAGNOSTICS}?host=${encodeURIComponent(row.name)}`}
+                                  title={row.name}
+                                  className="machine min-w-0 flex-1 truncate font-medium text-card-foreground hover:text-primary hover:underline"
+                                >
+                                  {row.name}
+                                </Link>
+                              )}
+                              <span className="figure shrink-0 text-xs font-medium">
+                                {row.requests.toLocaleString()} (
+                                {formatShare(row.requests, totalRequests)})
+                              </span>
+                            </div>
+                            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+                              <span className="figure">
+                                {formatRate(row.rps)}/s ·{" "}
+                                {formatBytes(row.totalBytes)} ·{" "}
+                                {row.timed ? formatMs(row.avg) : "—"}
+                              </span>
+                              <Sparkline
+                                values={row.trend}
+                                width={64}
+                                height={18}
+                                className="text-chart-1"
+                              />
+                            </div>
+                          </div>
+                        ))}
+                      </div>
                     ) : (
-                      <>
-                        <div className="divide-y divide-border-subtle sm:hidden">
-                          {hostRows.map((row) => (
+                      <div className="overflow-x-auto">
+                        <Table className="table-fixed">
+                          <colgroup>
+                            <col className="w-[28%]" />
+                            <col className="w-[14%]" />
+                            <col className="w-[10%]" />
+                            <col className="w-[14%]" />
+                            <col className="w-[8%]" />
+                            <col className="w-[8%]" />
+                            <col className="w-[8%]" />
+                            <col className="w-[10%]" />
+                          </colgroup>
+                          <TableHeader>
+                            <TableRow>
+                              <TableHead className="pl-5">
+                                {statsI18n("colHost")}
+                              </TableHead>
+                              <TableHead className="text-right">
+                                {statsI18n("colRequests")}
+                              </TableHead>
+                              <TableHead className="text-right">
+                                {statsI18n("colRps")}
+                              </TableHead>
+                              <TableHead className="text-right">
+                                {statsI18n("colTraffic")}
+                              </TableHead>
+                              <TableHead className="text-right">4xx</TableHead>
+                              <TableHead className="text-right">5xx</TableHead>
+                              <TableHead className="text-right">
+                                {statsI18n("colAvgLatency")}
+                              </TableHead>
+                              <TableHead className="pr-5 text-right">
+                                {statsI18n("colTrend")}
+                              </TableHead>
+                            </TableRow>
+                          </TableHeader>
+                          <TableBody>
+                            {hostRows.map((row) => (
+                              <TableRow key={row.name}>
+                                <TableCell className="pl-5">
+                                  {isSpecialHostOrLocation(row.name) ? (
+                                    <Badge
+                                      variant="secondary"
+                                      className="machine"
+                                    >
+                                      {row.name}
+                                    </Badge>
+                                  ) : (
+                                    <Link
+                                      to={`${DIAGNOSTICS}?host=${encodeURIComponent(row.name)}`}
+                                      title={row.name}
+                                      className="machine block truncate font-medium text-card-foreground hover:text-primary hover:underline"
+                                    >
+                                      {row.name}
+                                    </Link>
+                                  )}
+                                </TableCell>
+                                <TableCell className="figure text-right">
+                                  {row.requests.toLocaleString()}{" "}
+                                  <span className="text-xs text-muted-foreground">
+                                    ({formatShare(row.requests, totalRequests)})
+                                  </span>
+                                </TableCell>
+                                <TableCell className="figure text-right text-secondary-foreground">
+                                  {formatRate(row.rps)}
+                                </TableCell>
+                                <TableCell
+                                  className="figure text-right text-secondary-foreground"
+                                  title={`Tx ${formatBytes(row.tx)} / Rx ${formatBytes(row.rx)}`}
+                                >
+                                  {formatBytes(row.totalBytes)}
+                                </TableCell>
+                                <TableCell
+                                  className={cn(
+                                    "figure text-right text-secondary-foreground",
+                                    row.s4xx > 0 && "text-warn",
+                                  )}
+                                >
+                                  {formatShare(row.s4xx, row.requests)}
+                                </TableCell>
+                                <TableCell
+                                  className={cn(
+                                    "figure text-right text-secondary-foreground",
+                                    row.s5xx > 0 && "font-medium text-down",
+                                  )}
+                                >
+                                  {formatShare(row.s5xx, row.requests)}
+                                </TableCell>
+                                <TableCell className="figure text-right text-secondary-foreground">
+                                  {row.timed ? formatMs(row.avg) : "—"}
+                                </TableCell>
+                                <TableCell className="pr-5">
+                                  <Sparkline
+                                    values={row.trend}
+                                    className="ml-auto text-chart-1"
+                                  />
+                                </TableCell>
+                              </TableRow>
+                            ))}
+                          </TableBody>
+                        </Table>
+                      </div>
+                    )}
+                  </CardContent>
+                </Card>
+              </TabsContent>
+
+              <TabsContent value="locations">
+                <Card className="overflow-hidden border-border">
+                  <CardContent className="p-0">
+                    {locationRows.length === 0 ? (
+                      <p className="px-5 py-8 text-center text-sm text-muted-foreground">
+                        {statsI18n("noDimensionTraffic")}
+                      </p>
+                    ) : isMobile ? (
+                      <div className="divide-y divide-border-subtle">
+                        {locationRows.map((row) => {
+                          const hasConfig = Boolean(
+                            config.locations?.[row.name],
+                          );
+                          return (
                             <div key={row.name} className="space-y-1 px-4 py-3">
                               <div className="flex items-center justify-between gap-2">
                                 {isSpecialHostOrLocation(row.name) ? (
@@ -1117,14 +1340,21 @@ export default function Stats() {
                                   >
                                     {row.name}
                                   </Badge>
-                                ) : (
+                                ) : hasConfig ? (
                                   <Link
-                                    to={`${DIAGNOSTICS}?host=${encodeURIComponent(row.name)}`}
+                                    to={`${LOCATIONS}?name=${encodeURIComponent(row.name)}`}
                                     title={row.name}
-                                    className="machine min-w-0 flex-1 truncate font-medium text-card-foreground hover:text-primary hover:underline"
+                                    className="min-w-0 flex-1 truncate font-medium text-card-foreground hover:text-primary hover:underline"
                                   >
                                     {row.name}
                                   </Link>
+                                ) : (
+                                  <span
+                                    title={row.name}
+                                    className="machine min-w-0 flex-1 truncate font-medium text-card-foreground"
+                                  >
+                                    {row.name}
+                                  </span>
                                 )}
                                 <span className="figure shrink-0 text-xs font-medium">
                                   {row.requests.toLocaleString()} (
@@ -1145,46 +1375,52 @@ export default function Stats() {
                                 />
                               </div>
                             </div>
-                          ))}
-                        </div>
-                        <div className="hidden overflow-x-auto sm:block">
-                          <Table className="table-fixed">
-                            <colgroup>
-                              <col className="w-[28%]" />
-                              <col className="w-[14%]" />
-                              <col className="w-[10%]" />
-                              <col className="w-[14%]" />
-                              <col className="w-[8%]" />
-                              <col className="w-[8%]" />
-                              <col className="w-[8%]" />
-                              <col className="w-[10%]" />
-                            </colgroup>
-                            <TableHeader>
-                              <TableRow>
-                                <TableHead className="pl-5">
-                                  {statsI18n("colHost")}
-                                </TableHead>
-                                <TableHead className="text-right">
-                                  {statsI18n("colRequests")}
-                                </TableHead>
-                                <TableHead className="text-right">
-                                  {statsI18n("colRps")}
-                                </TableHead>
-                                <TableHead className="text-right">
-                                  {statsI18n("colTraffic")}
-                                </TableHead>
-                                <TableHead className="text-right">4xx</TableHead>
-                                <TableHead className="text-right">5xx</TableHead>
-                                <TableHead className="text-right">
-                                  {statsI18n("colAvgLatency")}
-                                </TableHead>
-                                <TableHead className="pr-5 text-right">
-                                  {statsI18n("colTrend")}
-                                </TableHead>
-                              </TableRow>
-                            </TableHeader>
-                            <TableBody>
-                              {hostRows.map((row) => (
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <div className="overflow-x-auto">
+                        <Table className="table-fixed">
+                          <colgroup>
+                            <col className="w-[28%]" />
+                            <col className="w-[14%]" />
+                            <col className="w-[10%]" />
+                            <col className="w-[14%]" />
+                            <col className="w-[8%]" />
+                            <col className="w-[8%]" />
+                            <col className="w-[8%]" />
+                            <col className="w-[10%]" />
+                          </colgroup>
+                          <TableHeader>
+                            <TableRow>
+                              <TableHead className="pl-5">
+                                {statsI18n("colLocation")}
+                              </TableHead>
+                              <TableHead className="text-right">
+                                {statsI18n("colRequests")}
+                              </TableHead>
+                              <TableHead className="text-right">
+                                {statsI18n("colRps")}
+                              </TableHead>
+                              <TableHead className="text-right">
+                                {statsI18n("colTraffic")}
+                              </TableHead>
+                              <TableHead className="text-right">4xx</TableHead>
+                              <TableHead className="text-right">5xx</TableHead>
+                              <TableHead className="text-right">
+                                {statsI18n("colAvgLatency")}
+                              </TableHead>
+                              <TableHead className="pr-5 text-right">
+                                {statsI18n("colTrend")}
+                              </TableHead>
+                            </TableRow>
+                          </TableHeader>
+                          <TableBody>
+                            {locationRows.map((row) => {
+                              const hasConfig = Boolean(
+                                config.locations?.[row.name],
+                              );
+                              return (
                                 <TableRow key={row.name}>
                                   <TableCell className="pl-5">
                                     {isSpecialHostOrLocation(row.name) ? (
@@ -1194,20 +1430,29 @@ export default function Stats() {
                                       >
                                         {row.name}
                                       </Badge>
-                                    ) : (
+                                    ) : hasConfig ? (
                                       <Link
-                                        to={`${DIAGNOSTICS}?host=${encodeURIComponent(row.name)}`}
+                                        to={`${LOCATIONS}?name=${encodeURIComponent(row.name)}`}
                                         title={row.name}
-                                        className="machine block truncate font-medium text-card-foreground hover:text-primary hover:underline"
+                                        className="block truncate font-medium text-card-foreground hover:text-primary hover:underline"
                                       >
                                         {row.name}
                                       </Link>
+                                    ) : (
+                                      <span
+                                        title={row.name}
+                                        className="machine block truncate font-medium text-card-foreground"
+                                      >
+                                        {row.name}
+                                      </span>
                                     )}
                                   </TableCell>
                                   <TableCell className="figure text-right">
                                     {row.requests.toLocaleString()}{" "}
                                     <span className="text-xs text-muted-foreground">
-                                      ({formatShare(row.requests, totalRequests)})
+                                      (
+                                      {formatShare(row.requests, totalRequests)}
+                                      )
                                     </span>
                                   </TableCell>
                                   <TableCell className="figure text-right text-secondary-foreground">
@@ -1245,196 +1490,11 @@ export default function Stats() {
                                     />
                                   </TableCell>
                                 </TableRow>
-                              ))}
-                            </TableBody>
-                          </Table>
-                        </div>
-                      </>
-                    )}
-                  </CardContent>
-                </Card>
-              </TabsContent>
-
-              <TabsContent value="locations">
-                <Card className="overflow-hidden border-border">
-                  <CardContent className="p-0">
-                    {locationRows.length === 0 ? (
-                      <p className="px-5 py-8 text-center text-sm text-muted-foreground">
-                        {statsI18n("noDimensionTraffic")}
-                      </p>
-                    ) : (
-                      <>
-                        <div className="divide-y divide-border-subtle sm:hidden">
-                          {locationRows.map((row) => {
-                            const hasConfig = Boolean(
-                              config.locations?.[row.name],
-                            );
-                            return (
-                              <div
-                                key={row.name}
-                                className="space-y-1 px-4 py-3"
-                              >
-                                <div className="flex items-center justify-between gap-2">
-                                  {isSpecialHostOrLocation(row.name) ? (
-                                    <Badge
-                                      variant="secondary"
-                                      className="machine"
-                                    >
-                                      {row.name}
-                                    </Badge>
-                                  ) : hasConfig ? (
-                                    <Link
-                                      to={`${LOCATIONS}?name=${encodeURIComponent(row.name)}`}
-                                      title={row.name}
-                                      className="min-w-0 flex-1 truncate font-medium text-card-foreground hover:text-primary hover:underline"
-                                    >
-                                      {row.name}
-                                    </Link>
-                                  ) : (
-                                    <span
-                                      title={row.name}
-                                      className="machine min-w-0 flex-1 truncate font-medium text-card-foreground"
-                                    >
-                                      {row.name}
-                                    </span>
-                                  )}
-                                  <span className="figure shrink-0 text-xs font-medium">
-                                    {row.requests.toLocaleString()} (
-                                    {formatShare(row.requests, totalRequests)})
-                                  </span>
-                                </div>
-                                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
-                                  <span className="figure">
-                                    {formatRate(row.rps)}/s ·{" "}
-                                    {formatBytes(row.totalBytes)} ·{" "}
-                                    {row.timed ? formatMs(row.avg) : "—"}
-                                  </span>
-                                  <Sparkline
-                                    values={row.trend}
-                                    width={64}
-                                    height={18}
-                                    className="text-chart-1"
-                                  />
-                                </div>
-                              </div>
-                            );
-                          })}
-                        </div>
-                        <div className="hidden overflow-x-auto sm:block">
-                          <Table className="table-fixed">
-                            <colgroup>
-                              <col className="w-[28%]" />
-                              <col className="w-[14%]" />
-                              <col className="w-[10%]" />
-                              <col className="w-[14%]" />
-                              <col className="w-[8%]" />
-                              <col className="w-[8%]" />
-                              <col className="w-[8%]" />
-                              <col className="w-[10%]" />
-                            </colgroup>
-                            <TableHeader>
-                              <TableRow>
-                                <TableHead className="pl-5">
-                                  {statsI18n("colLocation")}
-                                </TableHead>
-                                <TableHead className="text-right">
-                                  {statsI18n("colRequests")}
-                                </TableHead>
-                                <TableHead className="text-right">
-                                  {statsI18n("colRps")}
-                                </TableHead>
-                                <TableHead className="text-right">
-                                  {statsI18n("colTraffic")}
-                                </TableHead>
-                                <TableHead className="text-right">4xx</TableHead>
-                                <TableHead className="text-right">5xx</TableHead>
-                                <TableHead className="text-right">
-                                  {statsI18n("colAvgLatency")}
-                                </TableHead>
-                                <TableHead className="pr-5 text-right">
-                                  {statsI18n("colTrend")}
-                                </TableHead>
-                              </TableRow>
-                            </TableHeader>
-                            <TableBody>
-                              {locationRows.map((row) => {
-                                const hasConfig = Boolean(
-                                  config.locations?.[row.name],
-                                );
-                                return (
-                                  <TableRow key={row.name}>
-                                    <TableCell className="pl-5">
-                                      {isSpecialHostOrLocation(row.name) ? (
-                                        <Badge
-                                          variant="secondary"
-                                          className="machine"
-                                        >
-                                          {row.name}
-                                        </Badge>
-                                      ) : hasConfig ? (
-                                        <Link
-                                          to={`${LOCATIONS}?name=${encodeURIComponent(row.name)}`}
-                                          title={row.name}
-                                          className="block truncate font-medium text-card-foreground hover:text-primary hover:underline"
-                                        >
-                                          {row.name}
-                                        </Link>
-                                      ) : (
-                                        <span
-                                          title={row.name}
-                                          className="machine block truncate font-medium text-card-foreground"
-                                        >
-                                          {row.name}
-                                        </span>
-                                      )}
-                                    </TableCell>
-                                    <TableCell className="figure text-right">
-                                      {row.requests.toLocaleString()}{" "}
-                                      <span className="text-xs text-muted-foreground">
-                                        ({formatShare(row.requests, totalRequests)})
-                                      </span>
-                                    </TableCell>
-                                    <TableCell className="figure text-right text-secondary-foreground">
-                                      {formatRate(row.rps)}
-                                    </TableCell>
-                                    <TableCell
-                                      className="figure text-right text-secondary-foreground"
-                                      title={`Tx ${formatBytes(row.tx)} / Rx ${formatBytes(row.rx)}`}
-                                    >
-                                      {formatBytes(row.totalBytes)}
-                                    </TableCell>
-                                    <TableCell
-                                      className={cn(
-                                        "figure text-right text-secondary-foreground",
-                                        row.s4xx > 0 && "text-warn",
-                                      )}
-                                    >
-                                      {formatShare(row.s4xx, row.requests)}
-                                    </TableCell>
-                                    <TableCell
-                                      className={cn(
-                                        "figure text-right text-secondary-foreground",
-                                        row.s5xx > 0 && "font-medium text-down",
-                                      )}
-                                    >
-                                      {formatShare(row.s5xx, row.requests)}
-                                    </TableCell>
-                                    <TableCell className="figure text-right text-secondary-foreground">
-                                      {row.timed ? formatMs(row.avg) : "—"}
-                                    </TableCell>
-                                    <TableCell className="pr-5">
-                                      <Sparkline
-                                        values={row.trend}
-                                        className="ml-auto text-chart-1"
-                                      />
-                                    </TableCell>
-                                  </TableRow>
-                                );
-                              })}
-                            </TableBody>
-                          </Table>
-                        </div>
-                      </>
+                              );
+                            })}
+                          </TableBody>
+                        </Table>
+                      </div>
                     )}
                   </CardContent>
                 </Card>
@@ -1447,174 +1507,170 @@ export default function Stats() {
                       <p className="px-5 py-8 text-center text-sm text-muted-foreground">
                         {statsI18n("noDimensionTraffic")}
                       </p>
-                    ) : (
-                      <>
-                        <div className="divide-y divide-border-subtle sm:hidden">
-                          {upstreamRows.map((row) => {
-                            const hasConfig = Boolean(
-                              config.upstreams?.[row.name],
-                            );
-                            return (
-                              <div
-                                key={row.name}
-                                className="space-y-1 px-4 py-3"
-                              >
-                                <div className="flex items-center justify-between gap-2">
-                                  {hasConfig ? (
-                                    <Link
-                                      to={`${UPSTREAMS}?name=${encodeURIComponent(row.name)}`}
-                                      title={row.name}
-                                      className="min-w-0 flex-1 truncate font-medium text-card-foreground hover:text-primary hover:underline"
-                                    >
-                                      {row.name}
-                                    </Link>
-                                  ) : (
-                                    <span
-                                      title={row.name}
-                                      className="machine min-w-0 flex-1 truncate font-medium text-card-foreground"
-                                    >
-                                      {row.name}
-                                    </span>
-                                  )}
-                                  <span className="figure shrink-0 text-xs font-medium">
-                                    {row.requests.toLocaleString()}
+                    ) : isMobile ? (
+                      <div className="divide-y divide-border-subtle">
+                        {upstreamRows.map((row) => {
+                          const hasConfig = Boolean(
+                            config.upstreams?.[row.name],
+                          );
+                          return (
+                            <div key={row.name} className="space-y-1 px-4 py-3">
+                              <div className="flex items-center justify-between gap-2">
+                                {hasConfig ? (
+                                  <Link
+                                    to={`${UPSTREAMS}?name=${encodeURIComponent(row.name)}`}
+                                    title={row.name}
+                                    className="min-w-0 flex-1 truncate font-medium text-card-foreground hover:text-primary hover:underline"
+                                  >
+                                    {row.name}
+                                  </Link>
+                                ) : (
+                                  <span
+                                    title={row.name}
+                                    className="machine min-w-0 flex-1 truncate font-medium text-card-foreground"
+                                  >
+                                    {row.name}
                                   </span>
-                                </div>
-                                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
-                                  <span className="figure">
-                                    {formatRate(row.rps)}/s ·{" "}
-                                    <span
-                                      className={cn(
-                                        row.errors > 0 && "font-medium text-down",
-                                      )}
-                                    >
-                                      {formatShare(row.errors, row.requests)}
-                                    </span>{" "}
-                                    · {row.timed ? formatMs(row.avg) : "—"}
-                                  </span>
-                                  <Sparkline
-                                    values={row.trend}
-                                    width={64}
-                                    height={18}
-                                    className="text-chart-1"
-                                  />
-                                </div>
-                              </div>
-                            );
-                          })}
-                        </div>
-                        <div className="hidden overflow-x-auto sm:block">
-                          <Table className="table-fixed">
-                            <colgroup>
-                              <col className="w-[26%]" />
-                              <col className="w-[12%]" />
-                              <col className="w-[10%]" />
-                              <col className="w-[10%]" />
-                              <col className="w-[14%]" />
-                              <col className="w-[16%]" />
-                              {hasLlm && <col className="w-[12%]" />}
-                              <col className="w-[12%]" />
-                            </colgroup>
-                            <TableHeader>
-                              <TableRow>
-                                <TableHead className="pl-5">
-                                  {statsI18n("colUpstream")}
-                                </TableHead>
-                                <TableHead className="text-right">
-                                  {statsI18n("colRequests")}
-                                </TableHead>
-                                <TableHead className="text-right">
-                                  {statsI18n("colRps")}
-                                </TableHead>
-                                <TableHead className="text-right">
-                                  {statsI18n("colErrors")}
-                                </TableHead>
-                                <TableHead className="text-right">
-                                  {statsI18n("colTraffic")}
-                                </TableHead>
-                                <TableHead className="text-right">
-                                  {statsI18n("colWait")}
-                                </TableHead>
-                                {hasLlm && (
-                                  <TableHead className="text-right">
-                                    {statsI18n("colTokens")}
-                                  </TableHead>
                                 )}
-                                <TableHead className="pr-5 text-right">
-                                  {statsI18n("colTrend")}
+                                <span className="figure shrink-0 text-xs font-medium">
+                                  {row.requests.toLocaleString()}
+                                </span>
+                              </div>
+                              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+                                <span className="figure">
+                                  {formatRate(row.rps)}/s ·{" "}
+                                  <span
+                                    className={cn(
+                                      row.errors > 0 && "font-medium text-down",
+                                    )}
+                                  >
+                                    {formatShare(row.errors, row.requests)}
+                                  </span>{" "}
+                                  · {row.timed ? formatMs(row.avg) : "—"}
+                                </span>
+                                <Sparkline
+                                  values={row.trend}
+                                  width={64}
+                                  height={18}
+                                  className="text-chart-1"
+                                />
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <div className="overflow-x-auto">
+                        <Table className="table-fixed">
+                          <colgroup>
+                            <col className="w-[26%]" />
+                            <col className="w-[12%]" />
+                            <col className="w-[10%]" />
+                            <col className="w-[10%]" />
+                            <col className="w-[14%]" />
+                            <col className="w-[16%]" />
+                            {hasLlm && <col className="w-[12%]" />}
+                            <col className="w-[12%]" />
+                          </colgroup>
+                          <TableHeader>
+                            <TableRow>
+                              <TableHead className="pl-5">
+                                {statsI18n("colUpstream")}
+                              </TableHead>
+                              <TableHead className="text-right">
+                                {statsI18n("colRequests")}
+                              </TableHead>
+                              <TableHead className="text-right">
+                                {statsI18n("colRps")}
+                              </TableHead>
+                              <TableHead className="text-right">
+                                {statsI18n("colErrors")}
+                              </TableHead>
+                              <TableHead className="text-right">
+                                {statsI18n("colTraffic")}
+                              </TableHead>
+                              <TableHead className="text-right">
+                                {statsI18n("colWait")}
+                              </TableHead>
+                              {hasLlm && (
+                                <TableHead className="text-right">
+                                  {statsI18n("colTokens")}
                                 </TableHead>
-                              </TableRow>
-                            </TableHeader>
-                            <TableBody>
-                              {upstreamRows.map((row) => {
-                                const hasConfig = Boolean(
-                                  config.upstreams?.[row.name],
-                                );
-                                return (
-                                  <TableRow key={row.name}>
-                                    <TableCell className="pl-5">
-                                      {hasConfig ? (
-                                        <Link
-                                          to={`${UPSTREAMS}?name=${encodeURIComponent(row.name)}`}
-                                          title={row.name}
-                                          className="block truncate font-medium text-card-foreground hover:text-primary hover:underline"
-                                        >
-                                          {row.name}
-                                        </Link>
-                                      ) : (
-                                        <span
-                                          title={row.name}
-                                          className="machine block truncate font-medium text-card-foreground"
-                                        >
-                                          {row.name}
-                                        </span>
-                                      )}
-                                    </TableCell>
-                                    <TableCell className="figure text-right">
-                                      {row.requests.toLocaleString()}
-                                    </TableCell>
+                              )}
+                              <TableHead className="pr-5 text-right">
+                                {statsI18n("colTrend")}
+                              </TableHead>
+                            </TableRow>
+                          </TableHeader>
+                          <TableBody>
+                            {upstreamRows.map((row) => {
+                              const hasConfig = Boolean(
+                                config.upstreams?.[row.name],
+                              );
+                              return (
+                                <TableRow key={row.name}>
+                                  <TableCell className="pl-5">
+                                    {hasConfig ? (
+                                      <Link
+                                        to={`${UPSTREAMS}?name=${encodeURIComponent(row.name)}`}
+                                        title={row.name}
+                                        className="block truncate font-medium text-card-foreground hover:text-primary hover:underline"
+                                      >
+                                        {row.name}
+                                      </Link>
+                                    ) : (
+                                      <span
+                                        title={row.name}
+                                        className="machine block truncate font-medium text-card-foreground"
+                                      >
+                                        {row.name}
+                                      </span>
+                                    )}
+                                  </TableCell>
+                                  <TableCell className="figure text-right">
+                                    {row.requests.toLocaleString()}
+                                  </TableCell>
+                                  <TableCell className="figure text-right text-secondary-foreground">
+                                    {formatRate(row.rps)}
+                                  </TableCell>
+                                  <TableCell
+                                    className={cn(
+                                      "figure text-right text-secondary-foreground",
+                                      row.errors > 0 && "font-medium text-down",
+                                    )}
+                                  >
+                                    {formatShare(row.errors, row.requests)}
+                                  </TableCell>
+                                  <TableCell
+                                    className="figure text-right text-secondary-foreground"
+                                    title={`Tx ${formatBytes(row.tx)} / Rx ${formatBytes(row.rx)}`}
+                                  >
+                                    {formatBytes(row.totalBytes)}
+                                  </TableCell>
+                                  <TableCell className="figure text-right text-secondary-foreground">
+                                    {row.timed
+                                      ? `${formatMs(row.avg)} / ${formatMs(row.max)}`
+                                      : "—"}
+                                  </TableCell>
+                                  {hasLlm && (
                                     <TableCell className="figure text-right text-secondary-foreground">
-                                      {formatRate(row.rps)}
-                                    </TableCell>
-                                    <TableCell
-                                      className={cn(
-                                        "figure text-right text-secondary-foreground",
-                                        row.errors > 0 && "font-medium text-down",
-                                      )}
-                                    >
-                                      {formatShare(row.errors, row.requests)}
-                                    </TableCell>
-                                    <TableCell
-                                      className="figure text-right text-secondary-foreground"
-                                      title={`Tx ${formatBytes(row.tx)} / Rx ${formatBytes(row.rx)}`}
-                                    >
-                                      {formatBytes(row.totalBytes)}
-                                    </TableCell>
-                                    <TableCell className="figure text-right text-secondary-foreground">
-                                      {row.timed
-                                        ? `${formatMs(row.avg)} / ${formatMs(row.max)}`
+                                      {row.tokens > 0
+                                        ? row.tokens.toLocaleString()
                                         : "—"}
                                     </TableCell>
-                                    {hasLlm && (
-                                      <TableCell className="figure text-right text-secondary-foreground">
-                                        {row.tokens > 0
-                                          ? row.tokens.toLocaleString()
-                                          : "—"}
-                                      </TableCell>
-                                    )}
-                                    <TableCell className="pr-5">
-                                      <Sparkline
-                                        values={row.trend}
-                                        className="ml-auto text-chart-1"
-                                      />
-                                    </TableCell>
-                                  </TableRow>
-                                );
-                              })}
-                            </TableBody>
-                          </Table>
-                        </div>
-                      </>
+                                  )}
+                                  <TableCell className="pr-5">
+                                    <Sparkline
+                                      values={row.trend}
+                                      className="ml-auto text-chart-1"
+                                    />
+                                  </TableCell>
+                                </TableRow>
+                              );
+                            })}
+                          </TableBody>
+                        </Table>
+                      </div>
                     )}
                   </CardContent>
                 </Card>
@@ -1627,98 +1683,97 @@ export default function Stats() {
                       <p className="px-5 py-8 text-center text-sm text-muted-foreground">
                         {statsI18n("noStreams")}
                       </p>
-                    ) : (
-                      <>
-                        <div className="divide-y divide-border-subtle sm:hidden">
-                          {streamRows.map((stream) => (
-                            <div
-                              key={stream.name}
-                              className="space-y-1 px-4 py-3"
-                            >
-                              <div className="flex items-center justify-between gap-2">
-                                <Link
-                                  to={`${STREAMS}?name=${encodeURIComponent(stream.name)}`}
-                                  title={stream.name}
-                                  className="machine min-w-0 flex-1 truncate font-medium text-card-foreground hover:text-primary hover:underline"
-                                >
-                                  {stream.name}
-                                </Link>
-                                <span className="figure shrink-0 text-xs font-medium">
-                                  {stream.active_connections.toLocaleString()}{" "}
-                                  {statsI18n("streamActive")}
-                                </span>
-                              </div>
-                              <div className="figure flex flex-wrap justify-between gap-2 text-xs text-muted-foreground">
-                                <span>
-                                  {statsI18n("streamTotal")}:{" "}
-                                  {stream.connections_total.toLocaleString()}
-                                </span>
-                                <span>
-                                  Rx {formatBytes(stream.rx_bytes)} · Tx{" "}
-                                  {formatBytes(stream.tx_bytes)}
-                                </span>
-                              </div>
+                    ) : isMobile ? (
+                      <div className="divide-y divide-border-subtle">
+                        {streamRows.map((stream) => (
+                          <div
+                            key={stream.name}
+                            className="space-y-1 px-4 py-3"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <Link
+                                to={`${STREAMS}?name=${encodeURIComponent(stream.name)}`}
+                                title={stream.name}
+                                className="machine min-w-0 flex-1 truncate font-medium text-card-foreground hover:text-primary hover:underline"
+                              >
+                                {stream.name}
+                              </Link>
+                              <span className="figure shrink-0 text-xs font-medium">
+                                {stream.active_connections.toLocaleString()}{" "}
+                                {statsI18n("streamActive")}
+                              </span>
                             </div>
-                          ))}
-                        </div>
-                        <div className="hidden overflow-x-auto sm:block">
-                          <Table className="table-fixed">
-                            <colgroup>
-                              <col className="w-[36%]" />
-                              <col className="w-[16%]" />
-                              <col className="w-[16%]" />
-                              <col className="w-[16%]" />
-                              <col className="w-[16%]" />
-                            </colgroup>
-                            <TableHeader>
-                              <TableRow>
-                                <TableHead className="pl-5">
-                                  {statsI18n("colStream")}
-                                </TableHead>
-                                <TableHead className="text-right">
-                                  {statsI18n("streamActive")}
-                                </TableHead>
-                                <TableHead className="text-right">
-                                  {statsI18n("streamTotal")}
-                                </TableHead>
-                                <TableHead className="text-right">
-                                  {statsI18n("seriesRx")}
-                                </TableHead>
-                                <TableHead className="pr-5 text-right">
-                                  {statsI18n("seriesTx")}
-                                </TableHead>
+                            <div className="figure flex flex-wrap justify-between gap-2 text-xs text-muted-foreground">
+                              <span>
+                                {statsI18n("streamTotal")}:{" "}
+                                {stream.connections_total.toLocaleString()}
+                              </span>
+                              <span>
+                                Rx {formatBytes(stream.rx_bytes)} · Tx{" "}
+                                {formatBytes(stream.tx_bytes)}
+                              </span>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <div className="overflow-x-auto">
+                        <Table className="table-fixed">
+                          <colgroup>
+                            <col className="w-[36%]" />
+                            <col className="w-[16%]" />
+                            <col className="w-[16%]" />
+                            <col className="w-[16%]" />
+                            <col className="w-[16%]" />
+                          </colgroup>
+                          <TableHeader>
+                            <TableRow>
+                              <TableHead className="pl-5">
+                                {statsI18n("colStream")}
+                              </TableHead>
+                              <TableHead className="text-right">
+                                {statsI18n("streamActive")}
+                              </TableHead>
+                              <TableHead className="text-right">
+                                {statsI18n("streamTotal")}
+                              </TableHead>
+                              <TableHead className="text-right">
+                                {statsI18n("seriesRx")}
+                              </TableHead>
+                              <TableHead className="pr-5 text-right">
+                                {statsI18n("seriesTx")}
+                              </TableHead>
+                            </TableRow>
+                          </TableHeader>
+                          <TableBody>
+                            {streamRows.map((stream) => (
+                              <TableRow key={stream.name}>
+                                <TableCell className="pl-5">
+                                  <Link
+                                    to={`${STREAMS}?name=${encodeURIComponent(stream.name)}`}
+                                    title={stream.name}
+                                    className="machine block truncate font-medium text-card-foreground hover:text-primary hover:underline"
+                                  >
+                                    {stream.name}
+                                  </Link>
+                                </TableCell>
+                                <TableCell className="figure text-right text-secondary-foreground">
+                                  {stream.active_connections.toLocaleString()}
+                                </TableCell>
+                                <TableCell className="figure text-right text-secondary-foreground">
+                                  {stream.connections_total.toLocaleString()}
+                                </TableCell>
+                                <TableCell className="figure text-right text-secondary-foreground">
+                                  {formatBytes(stream.rx_bytes)}
+                                </TableCell>
+                                <TableCell className="figure pr-5 text-right text-secondary-foreground">
+                                  {formatBytes(stream.tx_bytes)}
+                                </TableCell>
                               </TableRow>
-                            </TableHeader>
-                            <TableBody>
-                              {streamRows.map((stream) => (
-                                <TableRow key={stream.name}>
-                                  <TableCell className="pl-5">
-                                    <Link
-                                      to={`${STREAMS}?name=${encodeURIComponent(stream.name)}`}
-                                      title={stream.name}
-                                      className="machine block truncate font-medium text-card-foreground hover:text-primary hover:underline"
-                                    >
-                                      {stream.name}
-                                    </Link>
-                                  </TableCell>
-                                  <TableCell className="figure text-right text-secondary-foreground">
-                                    {stream.active_connections.toLocaleString()}
-                                  </TableCell>
-                                  <TableCell className="figure text-right text-secondary-foreground">
-                                    {stream.connections_total.toLocaleString()}
-                                  </TableCell>
-                                  <TableCell className="figure text-right text-secondary-foreground">
-                                    {formatBytes(stream.rx_bytes)}
-                                  </TableCell>
-                                  <TableCell className="figure pr-5 text-right text-secondary-foreground">
-                                    {formatBytes(stream.tx_bytes)}
-                                  </TableCell>
-                                </TableRow>
-                              ))}
-                            </TableBody>
-                          </Table>
-                        </div>
-                      </>
+                            ))}
+                          </TableBody>
+                        </Table>
+                      </div>
                     )}
                   </CardContent>
                 </Card>
@@ -1731,7 +1786,9 @@ export default function Stats() {
       <AlertDialog open={clearDialogOpen} onOpenChange={setClearDialogOpen}>
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>{statsI18n("clearConfirmTitle")}</AlertDialogTitle>
+            <AlertDialogTitle>
+              {statsI18n("clearConfirmTitle")}
+            </AlertDialogTitle>
             <AlertDialogDescription>
               {statsI18n("clearConfirmDesc")}
             </AlertDialogDescription>
@@ -1752,6 +1809,56 @@ export default function Stats() {
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
+      <ConfigConflictDialog
+        open={Boolean(conflictState)}
+        onOpenChange={(open) => {
+          if (!open && !conflictBusy) {
+            setConflictState(null);
+          }
+        }}
+        conflict={conflictState?.detail || null}
+        action="save"
+        pendingPayload={conflictState?.localPayload}
+        busy={conflictBusy}
+        onReload={async () => {
+          setConflictBusy(true);
+          try {
+            await reloadLatest();
+            await refreshNow(activeWindow);
+            setConflictState(null);
+            toast.success(i18n("conflictDialog.reloadedToast"));
+          } catch (err) {
+            toast.error(i18n("fetchFail"), {
+              description: formatError(err),
+            });
+          } finally {
+            setConflictBusy(false);
+          }
+        }}
+        onForce={async () => {
+          if (!conflictState) {
+            return;
+          }
+          setConflictBusy(true);
+          try {
+            await runForceWrite(() =>
+              update("pingap", "basic", conflictState.localPayload),
+            );
+            await refreshNow(activeWindow);
+            const enabledToast = conflictState.nextEnabled
+              ? statsI18n("enableSuccess")
+              : statsI18n("disableSuccess");
+            setConflictState(null);
+            toast.success(enabledToast);
+          } catch (err) {
+            toast.error(statsI18n("toggleFail"), {
+              description: formatError(err),
+            });
+          } finally {
+            setConflictBusy(false);
+          }
+        }}
+      />
     </PageShell>
   );
 }

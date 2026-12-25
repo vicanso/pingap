@@ -38,6 +38,7 @@ import React from "react";
 import { useShallow } from "zustand/react/shallow";
 import { PageShell } from "@/components/page-shell";
 import { getLoginToken } from "@/states/token";
+import useUiModeState, { resolveEffectiveUiMode } from "@/states/ui-mode";
 import { goToLogin } from "@/routers";
 import { daysUntil, formatUptime } from "@/helpers/util";
 import {
@@ -116,7 +117,7 @@ function isSafePortalUrl(raw: string): boolean {
   return (
     trimmed.startsWith("https://") ||
     trimmed.startsWith("http://") ||
-    trimmed.startsWith("/")
+    (trimmed.startsWith("/") && !trimmed.startsWith("//"))
   );
 }
 
@@ -151,6 +152,8 @@ export default function Home() {
   const [basicInfo, fetchBasicInfo] = useBasicState(
     useShallow((state) => [state.data, state.fetch]),
   );
+  const explicitUiMode = useUiModeState((state) => state.explicitMode);
+  const uiMode = resolveEffectiveUiMode(explicitUiMode, config);
   const [portalSites, setPortalSites] = React.useState<PortalSite[]>([]);
   const [onboardingDismissed, setOnboardingDismissed] = React.useState(() =>
     readOnboardingDismissed(),
@@ -235,12 +238,13 @@ export default function Home() {
   // page froze the moment it opened. Refresh while the dashboard is on screen —
   // scoped to this component, so no other page pays for it — and skip ticks for
   // a hidden tab, where nobody is reading the numbers.
-  // Also skip when there is no login token: unauthenticated polls only spam
-  // the admin log with "missing authorization header".
+  // Allow polling when admin auth is disabled or when a login token exists.
   React.useEffect(() => {
     let stopped = false;
+    const canPoll =
+      !(basicInfo.admin_auth_enabled ?? true) || Boolean(getLoginToken());
     const refresh = () => {
-      if (stopped || document.hidden || !getLoginToken()) {
+      if (stopped || document.hidden || !canPoll) {
         return;
       }
       fetchBasicInfo().catch((err: { status?: number }) => {
@@ -257,7 +261,7 @@ export default function Home() {
       clearInterval(timer);
       document.removeEventListener("visibilitychange", refresh);
     };
-  }, [fetchBasicInfo]);
+  }, [fetchBasicInfo, basicInfo.admin_auth_enabled]);
 
   useAsync(async () => {
     try {
@@ -628,7 +632,7 @@ export default function Home() {
       unit: homeI18n("serverUnit"),
       summary: serverSummary,
     },
-    ...(streamSummary.length > 0
+    ...(uiMode === "pro" || streamSummary.length > 0
       ? [
           {
             title: homeI18n("stream"),
@@ -667,13 +671,17 @@ export default function Home() {
       unit: homeI18n("certificateUnit"),
       summary: certificateSummary,
     },
-    {
-      title: homeI18n("storage"),
-      path: STORAGES,
-      count: storageSummary.length,
-      unit: homeI18n("storageUnit"),
-      summary: storageSummary,
-    },
+    ...(uiMode === "pro" || storageSummary.length > 0
+      ? [
+          {
+            title: homeI18n("storage"),
+            path: STORAGES,
+            count: storageSummary.length,
+            unit: homeI18n("storageUnit"),
+            summary: storageSummary,
+          },
+        ]
+      : []),
   ];
 
   const shortGitHash =
@@ -816,7 +824,9 @@ export default function Home() {
       title={homeI18n("dashboard")}
       description={config.basic?.name || undefined}
       actions={
-        (buildTags.length > 0 || !basicInfo.read_only || onboardingDismissed) && (
+        (buildTags.length > 0 ||
+          !basicInfo.read_only ||
+          onboardingDismissed) && (
           <div className="flex flex-wrap items-center gap-2">
             {onboardingDismissed && (
               <Button
@@ -1230,7 +1240,7 @@ export default function Home() {
               const isIconUrl =
                 rawIcon.startsWith("https://") ||
                 rawIcon.startsWith("http://") ||
-                rawIcon.startsWith("/");
+                (rawIcon.startsWith("/") && !rawIcon.startsWith("//"));
               const locName = site.location || site.name;
 
               return (
@@ -1300,14 +1310,15 @@ export default function Home() {
                     ) : (
                       <span>{homeI18n("portalStaticMode")}</span>
                     )}
-                    {typeof availRaw === "number" && Number.isFinite(availRaw) && (
-                      <span className="figure">
-                        {homeI18n("portalAvailability")}:{" "}
-                        <span className="font-medium text-foreground">
-                          {availRaw.toFixed(1)}%
+                    {typeof availRaw === "number" &&
+                      Number.isFinite(availRaw) && (
+                        <span className="figure">
+                          {homeI18n("portalAvailability")}:{" "}
+                          <span className="font-medium text-foreground">
+                            {availRaw.toFixed(1)}%
+                          </span>
                         </span>
-                      </span>
-                    )}
+                      )}
                   </div>
 
                   {safeUrl && (

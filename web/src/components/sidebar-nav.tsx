@@ -40,6 +40,7 @@ import useUiModeState, {
   resolveEffectiveUiMode,
 } from "@/states/ui-mode";
 import { useI18n } from "@/i18n";
+import { useTranslation } from "react-i18next";
 import { daysUntil } from "@/helpers/util";
 import { deriveSitesFromConfig } from "@/helpers/sites";
 import { Input } from "@/components/ui/input";
@@ -373,6 +374,7 @@ export function MainSidebar({
   sidebarOpen: boolean;
   onOpenCommandPalette?: () => void;
 }) {
+  const { t, i18n } = useTranslation();
   const navI18n = useI18n("nav");
   // The mobile sheet is always full width, so the icon-rail rendering driven by
   // the desktop collapse toggle would strand tiny icon squares at its left edge.
@@ -804,276 +806,286 @@ export function MainSidebar({
   return (
     <>
       <SidebarContent className={className}>
-      <SidebarGroup>
-        {expanded ? (
-          <div className="relative m-2 mt-0">
-            <Input
-              type="text"
-              autoCapitalize="none"
-              autoCorrect="off"
-              spellCheck={false}
-              enterKeyHint="search"
-              placeholder={navI18n("searchPlaceholder")}
-              className={cn(
-                "h-9 border-border bg-card/60 pl-8 focus-visible:bg-card",
-                isMobile ? "pr-8" : "pr-12",
-              )}
-              value={keyword}
-              onChange={(e) => {
-                setKeyword(e.target.value);
-              }}
-            />
-            <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 select-none text-muted-foreground opacity-70" />
-            {keyword ? (
-              <button
-                type="button"
-                aria-label={navI18n("searchPlaceholder")}
-                className="absolute right-2 top-1/2 -translate-y-1/2 cursor-pointer rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
-                onClick={() => setKeyword("")}
-              >
-                <X className="size-3.5" />
-              </button>
-            ) : (
-              !isMobile &&
-              onOpenCommandPalette && (
+        <SidebarGroup>
+          {expanded ? (
+            <div className="relative m-2 mt-0">
+              <Input
+                type="text"
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
+                enterKeyHint="search"
+                placeholder={navI18n("searchPlaceholder")}
+                className={cn(
+                  "h-9 border-border bg-card/60 pl-8 focus-visible:bg-card",
+                  isMobile ? "pr-8" : "pr-12",
+                )}
+                value={keyword}
+                onChange={(e) => {
+                  setKeyword(e.target.value);
+                }}
+              />
+              <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 select-none text-muted-foreground opacity-70" />
+              {keyword ? (
                 <button
                   type="button"
-                  onClick={onOpenCommandPalette}
-                  className="machine absolute right-2 top-1/2 -translate-y-1/2 cursor-pointer rounded border border-border bg-background/80 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground hover:text-foreground"
+                  aria-label={t("clearSearch", {
+                    defaultValue: "Clear search",
+                  })}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 cursor-pointer rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
+                  onClick={() => setKeyword("")}
                 >
-                  ⌘K
+                  <X className="size-3.5" />
                 </button>
-              )
+              ) : (
+                !isMobile &&
+                onOpenCommandPalette && (
+                  <button
+                    type="button"
+                    onClick={onOpenCommandPalette}
+                    className="machine absolute right-2 top-1/2 -translate-y-1/2 cursor-pointer rounded border border-border bg-background/80 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground hover:text-foreground"
+                  >
+                    ⌘K
+                  </button>
+                )
+              )}
+            </div>
+          ) : (
+            onOpenCommandPalette && (
+              <div className="mb-1 flex justify-center">
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <button
+                      type="button"
+                      aria-label={navI18n("searchPlaceholder")}
+                      onClick={onOpenCommandPalette}
+                      className="flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-md text-sidebar-foreground transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring outline-none"
+                    >
+                      <Search className="size-4" />
+                    </button>
+                  </TooltipTrigger>
+                  <TooltipContent side="right" align="center" sideOffset={8}>
+                    {navI18n("searchPlaceholder")} (⌘K)
+                  </TooltipContent>
+                </Tooltip>
+              </div>
+            )
+          )}
+          {!activeKeyword && (
+            <SidebarGroupContent className="mb-2">
+              <SidebarMenu>
+                <SidebarMenuItem>
+                  {expanded ? (
+                    <SidebarMenuButton
+                      className="h-9 gap-2.5 px-3"
+                      isActive={pathname === HOME}
+                      asChild
+                    >
+                      <Link
+                        to={HOME}
+                        onClick={closeMobileNav}
+                        aria-current={pathname === HOME ? "page" : undefined}
+                      >
+                        <LayoutDashboard />
+                        <span>{navI18n("home")}</span>
+                      </Link>
+                    </SidebarMenuButton>
+                  ) : (
+                    <CollapsedNavFlyout
+                      item={{
+                        title: navI18n("home"),
+                        icon: LayoutDashboard,
+                        path: HOME,
+                        variant: pathname === HOME ? "default" : "ghost",
+                        group: "path",
+                      }}
+                      isActive={pathname === HOME}
+                      currentName={currentName}
+                    />
+                  )}
+                </SidebarMenuItem>
+                <SidebarMenuItem>
+                  {expanded ? (
+                    <SidebarMenuButton
+                      className="h-9 gap-2.5 px-3"
+                      isActive={pathname === STATS}
+                      asChild
+                    >
+                      <Link
+                        to={STATS}
+                        onClick={closeMobileNav}
+                        aria-current={pathname === STATS ? "page" : undefined}
+                      >
+                        <BarChart3 />
+                        <span>{navI18n("stats")}</span>
+                      </Link>
+                    </SidebarMenuButton>
+                  ) : (
+                    <CollapsedNavFlyout
+                      item={{
+                        title: navI18n("stats"),
+                        icon: BarChart3,
+                        path: STATS,
+                        variant: pathname === STATS ? "default" : "ghost",
+                        group: "path",
+                      }}
+                      isActive={pathname === STATS}
+                      currentName={currentName}
+                    />
+                  )}
+                </SidebarMenuItem>
+              </SidebarMenu>
+            </SidebarGroupContent>
+          )}
+          {expanded && activeKeyword && matchCount === 0 && (
+            <p className="mx-2 mb-2 text-xs text-muted-foreground">
+              {navI18n("searchEmpty")}
+            </p>
+          )}
+          {visibleGroups.map((group, groupIdx) => {
+            return (
+              <SidebarGroupContent key={group.key}>
+                {expanded ? (
+                  <p
+                    className={cn(
+                      "px-3 pb-1.5 text-[11.5px] font-semibold tracking-[0.04em] text-muted-foreground",
+                      groupIdx > 0 && "pt-4",
+                    )}
+                  >
+                    {group.label}
+                  </p>
+                ) : (
+                  groupIdx > 0 && (
+                    <div className="mx-auto my-2 h-px w-5 bg-sidebar-border" />
+                  )
+                )}
+                <SidebarMenu>
+                  {group.items.map((item) => {
+                    const isActive =
+                      item.variant === "default" ||
+                      (item.path !== HOME && pathname.startsWith(item.path));
+                    return (
+                      <SidebarMenuItem key={item.title}>
+                        {expanded ? (
+                          <>
+                            <SidebarMenuButton
+                              className="h-9 gap-2.5 px-3"
+                              isActive={isActive}
+                              asChild
+                            >
+                              <Link
+                                to={item.path}
+                                onClick={closeMobileNav}
+                                aria-current={isActive ? "page" : undefined}
+                              >
+                                {item.icon && <item.icon />}
+                                <span>
+                                  <HighlightMatch
+                                    text={item.title}
+                                    keyword={activeKeyword}
+                                  />
+                                </span>
+                                {item.label && (
+                                  <span
+                                    className={cn(
+                                      "figure ml-auto inline-flex h-5 min-w-5 shrink-0 items-center justify-center rounded-full px-1.5 text-[11.5px] font-medium",
+                                      badgeToneClasses(item.badgeTone),
+                                    )}
+                                    title={item.badgeTitle}
+                                  >
+                                    {item.label}
+                                  </span>
+                                )}
+                              </Link>
+                            </SidebarMenuButton>
+                            {renderMenuSub(item.children)}
+                          </>
+                        ) : (
+                          <CollapsedNavFlyout
+                            item={item}
+                            isActive={isActive}
+                            currentName={currentName}
+                          />
+                        )}
+                      </SidebarMenuItem>
+                    );
+                  })}
+                </SidebarMenu>
+              </SidebarGroupContent>
+            );
+          })}
+        </SidebarGroup>
+      </SidebarContent>
+      <SidebarFooter className="border-t border-sidebar-border/80 p-2">
+        {expanded ? (
+          <div className="space-y-1.5">
+            <div
+              className="grid grid-cols-2 gap-0.5 rounded-lg border border-sidebar-border bg-background/50 p-0.5 dark:bg-canvas/70"
+              role="group"
+              aria-label={navI18n("uiModeLabel")}
+            >
+              {(["simple", "pro"] as const).map((modeOption) => {
+                const active = uiMode === modeOption;
+                return (
+                  <button
+                    key={modeOption}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => setUiMode(modeOption)}
+                    className={cn(
+                      "cursor-pointer rounded-md px-2 py-1 text-xs font-medium transition-[color,background-color,transform] duration-150 ease-out active:scale-[0.98]",
+                      active
+                        ? "bg-card text-foreground shadow-2xs dark:bg-surface-subtle"
+                        : "text-muted-foreground hover:text-foreground",
+                    )}
+                  >
+                    {modeOption === "simple"
+                      ? navI18n("uiModeSimple")
+                      : navI18n("uiModePro")}
+                  </button>
+                );
+              })}
+            </div>
+            {uiMode === "simple" && hiddenProCount > 0 && (
+              <p className="px-1 text-[11px] leading-snug text-muted-foreground">
+                {navI18n("uiModeSimpleHint", { count: hiddenProCount })}
+              </p>
             )}
           </div>
         ) : (
-          onOpenCommandPalette && (
-            <div className="mb-1 flex justify-center">
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <button
-                    type="button"
-                    aria-label={navI18n("searchPlaceholder")}
-                    onClick={onOpenCommandPalette}
-                    className="flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-md text-sidebar-foreground transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring outline-none"
-                  >
-                    <Search className="size-4" />
-                  </button>
-                </TooltipTrigger>
-                <TooltipContent side="right" align="center" sideOffset={8}>
-                  {navI18n("searchPlaceholder")} (⌘K)
-                </TooltipContent>
-              </Tooltip>
-            </div>
-          )
-        )}
-        {!activeKeyword && (
-          <SidebarGroupContent className="mb-2">
-            <SidebarMenu>
-              <SidebarMenuItem>
-                {expanded ? (
-                  <SidebarMenuButton
-                    className="h-9 gap-2.5 px-3"
-                    isActive={pathname === HOME}
-                    asChild
-                  >
-                    <Link
-                      to={HOME}
-                      onClick={closeMobileNav}
-                      aria-current={pathname === HOME ? "page" : undefined}
-                    >
-                      <LayoutDashboard />
-                      <span>{navI18n("home")}</span>
-                    </Link>
-                  </SidebarMenuButton>
-                ) : (
-                  <CollapsedNavFlyout
-                    item={{
-                      title: navI18n("home"),
-                      icon: LayoutDashboard,
-                      path: HOME,
-                      variant: pathname === HOME ? "default" : "ghost",
-                      group: "path",
-                    }}
-                    isActive={pathname === HOME}
-                    currentName={currentName}
-                  />
-                )}
-              </SidebarMenuItem>
-              <SidebarMenuItem>
-                {expanded ? (
-                  <SidebarMenuButton
-                    className="h-9 gap-2.5 px-3"
-                    isActive={pathname === STATS}
-                    asChild
-                  >
-                    <Link
-                      to={STATS}
-                      onClick={closeMobileNav}
-                      aria-current={pathname === STATS ? "page" : undefined}
-                    >
-                      <BarChart3 />
-                      <span>{navI18n("stats")}</span>
-                    </Link>
-                  </SidebarMenuButton>
-                ) : (
-                  <CollapsedNavFlyout
-                    item={{
-                      title: navI18n("stats"),
-                      icon: BarChart3,
-                      path: STATS,
-                      variant: pathname === STATS ? "default" : "ghost",
-                      group: "path",
-                    }}
-                    isActive={pathname === STATS}
-                    currentName={currentName}
-                  />
-                )}
-              </SidebarMenuItem>
-            </SidebarMenu>
-          </SidebarGroupContent>
-        )}
-        {expanded && activeKeyword && matchCount === 0 && (
-          <p className="mx-2 mb-2 text-xs text-muted-foreground">
-            {navI18n("searchEmpty")}
-          </p>
-        )}
-        {visibleGroups.map((group, groupIdx) => {
-          return (
-            <SidebarGroupContent key={group.key}>
-              {expanded ? (
-                <p
-                  className={cn(
-                    "px-3 pb-1.5 text-[11px] font-semibold uppercase tracking-[0.06em] text-muted-foreground/85",
-                    groupIdx > 0 && "pt-4",
-                  )}
-                >
-                  {group.label}
-                </p>
-              ) : (
-                groupIdx > 0 && (
-                  <div className="mx-auto my-2 h-px w-5 bg-sidebar-border" />
-                )
-              )}
-              <SidebarMenu>
-                {group.items.map((item) => {
-                  const isActive =
-                    item.variant === "default" ||
-                    (item.path !== HOME && pathname.startsWith(item.path));
-                  return (
-                    <SidebarMenuItem key={item.title}>
-                      {expanded ? (
-                        <>
-                          <SidebarMenuButton
-                            className="h-9 gap-2.5 px-3"
-                            isActive={isActive}
-                            asChild
-                          >
-                            <Link
-                              to={item.path}
-                              onClick={closeMobileNav}
-                              aria-current={isActive ? "page" : undefined}
-                            >
-                              {item.icon && <item.icon />}
-                              <span>
-                                <HighlightMatch
-                                  text={item.title}
-                                  keyword={activeKeyword}
-                                />
-                              </span>
-                              {item.label && (
-                                <span
-                                  className={cn(
-                                    "figure ml-auto inline-flex h-5 min-w-5 shrink-0 items-center justify-center rounded-full px-1.5 text-[11.5px] font-medium",
-                                    badgeToneClasses(item.badgeTone),
-                                  )}
-                                  title={item.badgeTitle}
-                                >
-                                  {item.label}
-                                </span>
-                              )}
-                            </Link>
-                          </SidebarMenuButton>
-                          {renderMenuSub(item.children)}
-                        </>
-                      ) : (
-                        <CollapsedNavFlyout
-                          item={item}
-                          isActive={isActive}
-                          currentName={currentName}
-                        />
-                      )}
-                    </SidebarMenuItem>
-                  );
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <button
+                type="button"
+                onClick={() =>
+                  setUiMode(uiMode === "simple" ? "pro" : "simple")
+                }
+                aria-label={navI18n("uiModeToggleTooltip", {
+                  mode:
+                    uiMode === "simple"
+                      ? navI18n("uiModePro")
+                      : navI18n("uiModeSimple"),
                 })}
-              </SidebarMenu>
-            </SidebarGroupContent>
-          );
-        })}
-      </SidebarGroup>
-    </SidebarContent>
-    <SidebarFooter className="border-t border-sidebar-border/80 p-2">
-      {expanded ? (
-        <div className="space-y-1.5">
-          <div
-            className="grid grid-cols-2 gap-0.5 rounded-lg border border-sidebar-border bg-background/50 p-0.5 dark:bg-canvas/70"
-            role="group"
-            aria-label={navI18n("uiModeLabel")}
-          >
-            {(["simple", "pro"] as const).map((modeOption) => {
-              const active = uiMode === modeOption;
-              return (
-                <button
-                  key={modeOption}
-                  type="button"
-                  aria-pressed={active}
-                  onClick={() => setUiMode(modeOption)}
-                  className={cn(
-                    "cursor-pointer rounded-md px-2 py-1 text-xs font-medium transition-[color,background-color,transform] duration-150 ease-out active:scale-[0.98]",
-                    active
-                      ? "bg-card text-foreground shadow-2xs dark:bg-surface-subtle"
-                      : "text-muted-foreground hover:text-foreground",
-                  )}
-                >
-                  {modeOption === "simple"
-                    ? navI18n("uiModeSimple")
-                    : navI18n("uiModePro")}
-                </button>
-              );
-            })}
-          </div>
-          {uiMode === "simple" && hiddenProCount > 0 && (
-            <p className="px-1 text-[11px] leading-snug text-muted-foreground">
-              {navI18n("uiModeSimpleHint", { count: hiddenProCount })}
-            </p>
-          )}
-        </div>
-      ) : (
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <button
-              type="button"
-              onClick={() => setUiMode(uiMode === "simple" ? "pro" : "simple")}
-              aria-label={navI18n("uiModeToggleTooltip", {
-                mode:
-                  uiMode === "simple"
-                    ? navI18n("uiModePro")
-                    : navI18n("uiModeSimple"),
-              })}
-              className="mx-auto flex size-8 cursor-pointer items-center justify-center rounded-md border border-sidebar-border bg-card/70 text-[11px] font-semibold text-sidebar-foreground transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
-            >
-              {uiMode === "simple" ? "S" : "P"}
-            </button>
-          </TooltipTrigger>
-          <TooltipContent side="right" align="center" sideOffset={8}>
-            {navI18n("uiModeLabel")}:{" "}
-            {uiMode === "simple"
-              ? navI18n("uiModeSimple")
-              : navI18n("uiModePro")}
-          </TooltipContent>
-        </Tooltip>
-      )}
-    </SidebarFooter>
-  </>
+                className="mx-auto flex size-8 cursor-pointer items-center justify-center rounded-md border border-sidebar-border bg-card/70 text-[11px] font-semibold text-sidebar-foreground transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
+              >
+                {i18n.language.startsWith("zh")
+                  ? uiMode === "simple"
+                    ? "简"
+                    : "专"
+                  : uiMode === "simple"
+                    ? "S"
+                    : "P"}
+              </button>
+            </TooltipTrigger>
+            <TooltipContent side="right" align="center" sideOffset={8}>
+              {navI18n("uiModeLabel")}:{" "}
+              {uiMode === "simple"
+                ? navI18n("uiModeSimple")
+                : navI18n("uiModePro")}
+            </TooltipContent>
+          </Tooltip>
+        )}
+      </SidebarFooter>
+    </>
   );
 }

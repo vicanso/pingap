@@ -26,6 +26,7 @@ interface InputSelectProps extends React.HTMLAttributes<HTMLDivElement> {
   inputPlaceholder: string;
   onValueChange: (values: string) => void;
   options: ExFormOption[] | undefined;
+  disabled?: boolean;
 }
 
 export const InputSelect = React.forwardRef<HTMLDivElement, InputSelectProps>(
@@ -39,6 +40,7 @@ export const InputSelect = React.forwardRef<HTMLDivElement, InputSelectProps>(
       inputPlaceholder,
       name,
       className,
+      disabled = false,
       ...props
     },
     ref,
@@ -80,9 +82,16 @@ export const InputSelect = React.forwardRef<HTMLDivElement, InputSelectProps>(
           {isInputMode ? (
             <Input
               type="text"
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
+              disabled={disabled}
               className="machine"
               value={currentValue}
               onChange={(e) => {
+                if (disabled) {
+                  return;
+                }
                 const next = e.target.value;
                 setCurrentValue(next);
                 onValueChange(next);
@@ -91,8 +100,12 @@ export const InputSelect = React.forwardRef<HTMLDivElement, InputSelectProps>(
             />
           ) : (
             <Select
+              disabled={disabled}
               value={currentValue}
               onValueChange={(option) => {
+                if (disabled) {
+                  return;
+                }
                 const next = option === "none" ? "" : option;
                 setCurrentValue(next);
                 onValueChange(next);
@@ -117,9 +130,14 @@ export const InputSelect = React.forwardRef<HTMLDivElement, InputSelectProps>(
               type="button"
               variant={isInputMode ? "secondary" : "outline"}
               size="icon"
+              disabled={disabled}
               aria-label={toggleLabel}
               className="size-9 shrink-0 cursor-pointer"
-              onClick={() => setIsInputMode((prev) => !prev)}
+              onClick={() => {
+                if (!disabled) {
+                  setIsInputMode((prev) => !prev);
+                }
+              }}
             >
               {isInputMode ? (
                 <List className="size-4" />

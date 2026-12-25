@@ -13,20 +13,16 @@ import {
   triggerPemDownload,
 } from "@/helpers/local-ca";
 import { fetchLocalCaCertificate } from "@/helpers/local-ca-api";
-import { formatError } from "@/helpers/util";
+import { copyToClipboard, formatError } from "@/helpers/util";
 import { Button } from "@/components/ui/button";
 
-export function LocalCaTrustCard({
-  previewUrl,
-}: {
-  previewUrl?: string;
-}) {
+export function LocalCaTrustCard({ previewUrl }: { previewUrl?: string }) {
   const certificateI18n = useI18n("certificate");
   const rootI18n = useI18n();
   const [downloading, setDownloading] = React.useState(false);
 
   const trustCommands = React.useMemo(
-    () => buildLocalCaTrustCommands("rootCA.pem"),
+    () => buildLocalCaTrustCommands("pingap-local-root-ca.pem"),
     [],
   );
 
@@ -48,7 +44,7 @@ export function LocalCaTrustCard({
     setDownloading(true);
     try {
       const data = await fetchLocalCaCertificate();
-      triggerPemDownload(data.pem, "rootCA.pem");
+      triggerPemDownload(data.pem, "pingap-local-root-ca.pem");
       toast.success(certificateI18n("localCaTrustDownloaded"));
     } catch (err) {
       toast.error(certificateI18n("localCaDownloadFail"), {
@@ -60,8 +56,12 @@ export function LocalCaTrustCard({
   };
 
   const handleCopy = async (text: string) => {
-    await navigator.clipboard.writeText(text).catch(() => undefined);
-    toast.success(rootI18n("header.copied"));
+    const ok = await copyToClipboard(text);
+    if (ok) {
+      toast.success(rootI18n("header.copied"));
+    } else {
+      toast.error(rootI18n("copyConfigFail"));
+    }
   };
 
   return (

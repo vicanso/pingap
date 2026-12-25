@@ -284,10 +284,9 @@ impl Plugin for ForwardAuth {
             // These headers are the auth service's word to the upstream,
             // and only its word: one it did not return is removed. Left in
             // place, a client's own `X-User-Id: admin` reached the upstream
-            // as if the auth service had vouched for it.
-            for name in &self.add_headers {
-                req_header.remove_header(name);
-            }
+            // as if the auth service had vouched for it (including `_`/`-`
+            // folded forms such as `X_User_Id`).
+            crate::jwt::strip_claim_headers(req_header, &self.add_headers);
             for (name, value) in to_add {
                 let _ = req_header.insert_header(name, value);
             }
@@ -564,6 +563,46 @@ mod tests {
         // `Connection: X-User-Id` must not be what decides that for the
         // word of the auth service.
         assert_eq!("keep-alive", headers.get("Connection").unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_forward_auth_strips_underscore_folded_client_headers() {
+        let (addr, _) =
+            spawn_auth_server("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await;
+        let plugin = ForwardAuth::try_from(
+            &toml::from_str::<PluginConf>(&format!(
+                "category = \"forward_auth\"\nauth_url = \"http://{addr}/verify\"\nadd_headers = [\"X-User-Id\"]\n"
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let input = [
+            "GET /admin HTTP/1.1",
+            "Host: example.com",
+            "X_User_Id: spoofed",
+            "X-Keep-Me: ok",
+            "\r\n",
+        ]
+        .join("\r\n");
+        let mock_io = Builder::new().read(input.as_bytes()).build();
+        let mut session = Session::new_h1(Box::new(mock_io));
+        session.read_request().await.unwrap();
+
+        let result = plugin
+            .handle_request(
+                PluginStep::Request,
+                &mut session,
+                &mut Ctx::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(true, result == RequestPluginResult::Continue);
+
+        let headers = &session.req_header().headers;
+        assert_eq!(None, headers.get("X_User_Id"));
+        assert_eq!(None, headers.get("X-User-Id"));
+        assert_eq!("ok", headers.get("X-Keep-Me").unwrap());
     }
 
     /// Anything but 2xx is relayed: status, headers and body, minus the

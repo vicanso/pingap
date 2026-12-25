@@ -211,13 +211,26 @@ export default function Streams() {
   }
 
   const handleSelectStream = (name: string) => {
-    searchParams.set("name", name);
-    setSearchParams(searchParams);
+    const wasCreate = currentStream === newStream;
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        next.set("name", name);
+        return next;
+      },
+      wasCreate ? { replace: true } : undefined,
+    );
   };
 
   const backToList = () => {
-    searchParams.delete("name");
-    setSearchParams(searchParams);
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        next.delete("name");
+        return next;
+      },
+      { replace: true },
+    );
   };
 
   const sec = {
@@ -244,6 +257,7 @@ export default function Streams() {
       tips: streamI18n("addrTips"),
       defaultValue: streamConfig.addr,
       span: 4,
+      restartRequired: true,
       category: ExFormItemCategory.TEXT,
     },
     {
@@ -287,6 +301,7 @@ export default function Streams() {
       tips: streamI18n("sniRoutesTips"),
       defaultValue: sniRouteEntries,
       separator: "=",
+      emitIncomplete: true,
       span: 6,
       category: ExFormItemCategory.KV_LIST,
     },
@@ -505,6 +520,7 @@ export default function Streams() {
       tips: streamI18n("threadsTips"),
       defaultValue: streamConfig.threads,
       span: 2,
+      restartRequired: true,
       category: ExFormItemCategory.NUMBER,
     },
     {
@@ -514,6 +530,7 @@ export default function Streams() {
       placeholder: "",
       defaultValue: streamConfig.reuse_port,
       span: 2,
+      restartRequired: true,
       category: ExFormItemCategory.RADIOS,
       options: newBooleanOptions(false),
     },
@@ -524,6 +541,7 @@ export default function Streams() {
       placeholder: streamI18n("tcpFastOpenPlaceholder"),
       defaultValue: streamConfig.tcp_fastopen,
       span: 2,
+      restartRequired: true,
       category: ExFormItemCategory.NUMBER,
     },
     {
@@ -592,7 +610,40 @@ export default function Streams() {
   );
 
   const schema = z.object({
+    ...(currentStream === newStream
+      ? {
+          name: z
+            .string()
+            .trim()
+            .min(1, {
+              error: () =>
+                i18n("nameRequired", { defaultValue: "Name is required" }),
+            }),
+        }
+      : {}),
     addr: z.string().min(1),
+    sni_routes: z
+      .array(z.string())
+      .refine(
+        (rows) =>
+          rows.every((row) => {
+            const idx = row.indexOf("=");
+            if (idx <= 0) {
+              return false;
+            }
+            const host = row.slice(0, idx).trim();
+            const upstream = row.slice(idx + 1).trim();
+            return host.length > 0 && upstream.length > 0;
+          }),
+        {
+          error: () =>
+            i18n("kvIncompleteHint", {
+              defaultValue:
+                "Fill both key and value (incomplete rows are omitted)",
+            }),
+        },
+      )
+      .optional(),
     connect_timeout: newZodDuration().optional(),
     idle_timeout: newZodDuration().optional(),
     sni_read_timeout: newZodDuration().optional(),
@@ -699,14 +750,17 @@ export default function Streams() {
         defaultShow={defaultShow}
         onRemove={currentStream === newStream ? undefined : onRemove}
         onSave={async (value) => {
-          let name = currentStream;
-          if (name === newStream) {
-            name = value["name"] as string;
-          }
+          const isCreate = currentStream === newStream;
+          const name = isCreate
+            ? String(value["name"] || "").trim()
+            : currentStream;
           const data: Record<string, unknown> = {
             ...(config.streams || {})[currentStream],
             ...value,
           };
+          if (isCreate) {
+            delete data.name;
+          }
           if (Array.isArray(data.sni_routes)) {
             const parsed = parseSniRoutesList(data.sni_routes as string[]);
             data.sni_routes = Object.keys(parsed).length > 0 ? parsed : null;

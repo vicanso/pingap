@@ -3,8 +3,8 @@ import type { TOptions } from "i18next";
 import { initReactI18next, useTranslation } from "react-i18next";
 import LanguageDetector from "i18next-browser-languagedetector";
 
-import zh from "./zh";
-import en from "./en";
+import zh from "./zh.ts";
+import en from "./en.ts";
 
 // Both languages have the same keys: a text that is added to one and not
 // to the other does not type-check, so `tsc -b` (and with it the build)
@@ -24,6 +24,12 @@ export function useI18n(namespace?: string) {
     options ? t(key, options) : t(key);
 }
 
+function syncDocumentLang(lng?: string) {
+  if (typeof document !== "undefined") {
+    document.documentElement.lang = lng?.startsWith("zh") ? "zh-CN" : "en";
+  }
+}
+
 i18n
   .use(LanguageDetector)
   .use(initReactI18next)
@@ -41,5 +47,10 @@ i18n
       },
     },
   });
+
+syncDocumentLang(i18n.resolvedLanguage ?? i18n.language);
+i18n.on("languageChanged", (lng) => {
+  syncDocumentLang(lng);
+});
 
 export default i18n;

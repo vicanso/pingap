@@ -86,13 +86,26 @@ export default function Storages() {
   }
 
   const handleSelectStorage = (name: string) => {
-    searchParams.set("name", name);
-    setSearchParams(searchParams);
+    const wasCreate = currentStorage === newStorage;
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        next.set("name", name);
+        return next;
+      },
+      wasCreate ? { replace: true } : undefined,
+    );
   };
 
   const backToList = () => {
-    searchParams.delete("name");
-    setSearchParams(searchParams);
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        next.delete("name");
+        return next;
+      },
+      { replace: true },
+    );
   };
 
   const storageConfig = getStorageConfig(currentStorage, config.storages);
@@ -102,7 +115,7 @@ export default function Storages() {
       name: "category",
       label: storageI18n("category"),
       placeholder: storageI18n("categoryPlaceholder"),
-      defaultValue: storageConfig.category,
+      defaultValue: storageConfig.category || "config",
       category: ExFormItemCategory.SELECT,
       span: 2,
       options: newStringOptions(["config", "secret", "plugin_preset"], true),
@@ -112,7 +125,8 @@ export default function Storages() {
       label: storageI18n("secret"),
       placeholder: storageI18n("secretPlaceholder"),
       defaultValue: storageConfig.secret,
-      category: ExFormItemCategory.TEXT,
+      category: ExFormItemCategory.PASSWORD,
+      notTrim: true,
       span: 2,
     },
     {
@@ -154,9 +168,51 @@ export default function Storages() {
     });
   }
 
-  const schema = z.object({
-    category: z.string(),
-  });
+  const schema = z
+    .object({
+      ...(currentStorage === newStorage
+        ? {
+            name: z
+              .string()
+              .trim()
+              .min(1, {
+                error: () =>
+                  i18n("nameRequired", { defaultValue: "Name is required" }),
+              }),
+          }
+        : {}),
+      category: z.enum(["config", "secret", "plugin_preset"]),
+      value: z.string().optional(),
+    })
+    .superRefine((val, ctx) => {
+      if (val.category === "plugin_preset") {
+        const raw = (val.value || "").trim();
+        if (!raw) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["value"],
+            message: "JSON object required for plugin_preset",
+          });
+          return;
+        }
+        try {
+          const parsed = JSON.parse(raw);
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            ctx.addIssue({
+              code: "custom",
+              path: ["value"],
+              message: "Invalid JSON object for plugin_preset",
+            });
+          }
+        } catch {
+          ctx.addIssue({
+            code: "custom",
+            path: ["value"],
+            message: "Invalid JSON syntax",
+          });
+        }
+      }
+    });
 
   const onRemove = async () => {
     return remove("storage", currentStorage).then(() => {
@@ -240,14 +296,20 @@ export default function Storages() {
         deleteBlockers={deleteBlockers}
         onRemove={currentStorage === newStorage ? undefined : onRemove}
         onSave={async (value) => {
-          let name = currentStorage;
-          if (name === newStorage) {
-            name = value["name"] as string;
-          }
+          const isCreate = currentStorage === newStorage;
+          const name = isCreate
+            ? String(value["name"] || "").trim()
+            : currentStorage;
           // The form only carries the fields it shows, and the server replaces
           // the whole entry with what it receives. Start from the loaded entry
           // so fields the form has no item for survive a save.
-          const data = { ...(config.storages || {})[currentStorage], ...value };
+          const data: Record<string, unknown> = {
+            ...(config.storages || {})[currentStorage],
+            ...value,
+          };
+          if (isCreate) {
+            delete data.name;
+          }
           await update("storage", name, data);
           handleSelectStorage(name);
         }}

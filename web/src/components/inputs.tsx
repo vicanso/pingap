@@ -14,6 +14,7 @@ interface InputsProps extends React.HTMLAttributes<HTMLDivElement> {
   placeholder?: string;
   className?: string;
   credentialHelper?: boolean;
+  disabled?: boolean;
 }
 
 function buildRows(defaultValue: string[]) {
@@ -34,6 +35,7 @@ export const Inputs = React.forwardRef<HTMLDivElement, InputsProps>(
       placeholder,
       className,
       credentialHelper = false,
+      disabled = false,
       onValueChange,
       ...props
     },
@@ -69,6 +71,9 @@ export const Inputs = React.forwardRef<HTMLDivElement, InputsProps>(
     };
 
     const updateValue = (index: number, value: string) => {
+      if (disabled) {
+        return;
+      }
       const next = inputs.map((row, idx) =>
         idx === index ? { ...row, value } : row,
       );
@@ -77,6 +82,9 @@ export const Inputs = React.forwardRef<HTMLDivElement, InputsProps>(
     };
 
     const addRow = (focusNew = true) => {
+      if (disabled) {
+        return;
+      }
       const id = random();
       if (focusNew) {
         pendingFocusId.current = id;
@@ -85,6 +93,9 @@ export const Inputs = React.forwardRef<HTMLDivElement, InputsProps>(
     };
 
     const removeRow = (index: number, focusPrev = false) => {
+      if (disabled) {
+        return;
+      }
       if (inputs.length === 1) {
         const cleared = [{ ...inputs[0], value: "" }];
         setInputs(cleared);
@@ -104,6 +115,9 @@ export const Inputs = React.forwardRef<HTMLDivElement, InputsProps>(
       index: number,
       e: React.ClipboardEvent<HTMLInputElement>,
     ) => {
+      if (disabled) {
+        return;
+      }
       const text = e.clipboardData.getData("text");
       if (!/[\n,]/.test(text)) {
         return;
@@ -130,6 +144,9 @@ export const Inputs = React.forwardRef<HTMLDivElement, InputsProps>(
     };
 
     const handleEncodeCredential = () => {
+      if (disabled) {
+        return;
+      }
       const encoded = encodeBasicAuthCredential(credentialDraft);
       if (!encoded) {
         toast.error(t("formControls.credentialInvalid"));
@@ -160,12 +177,19 @@ export const Inputs = React.forwardRef<HTMLDivElement, InputsProps>(
                 }
               }}
               type="text"
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
+              disabled={disabled}
               value={item.value}
               placeholder={placeholder}
               className="machine flex-1"
               onChange={(e) => updateValue(index, e.target.value)}
               onPaste={(e) => handlePasteAt(index, e)}
               onKeyDown={(e) => {
+                if (disabled) {
+                  return;
+                }
                 if (e.key === "Enter") {
                   e.preventDefault();
                   addRow(true);
@@ -183,6 +207,7 @@ export const Inputs = React.forwardRef<HTMLDivElement, InputsProps>(
               type="button"
               variant="ghost"
               size="icon"
+              disabled={disabled}
               aria-label={t("formControls.removeItem")}
               className="size-9 shrink-0 cursor-pointer text-muted-foreground hover:text-destructive"
               onClick={() => removeRow(index)}
@@ -195,6 +220,7 @@ export const Inputs = React.forwardRef<HTMLDivElement, InputsProps>(
           type="button"
           variant="outline"
           size="sm"
+          disabled={disabled}
           className="h-8 cursor-pointer gap-1.5 text-xs"
           onClick={() => addRow(true)}
         >
@@ -209,11 +235,15 @@ export const Inputs = React.forwardRef<HTMLDivElement, InputsProps>(
               autoCapitalize="none"
               autoCorrect="off"
               spellCheck={false}
+              disabled={disabled}
               value={credentialDraft}
               onChange={(e) => setCredentialDraft(e.target.value)}
               placeholder={t("formControls.credentialPlaceholder")}
               className="machine h-8 min-w-[180px] flex-1 bg-card text-base sm:text-xs"
               onKeyDown={(e) => {
+                if (disabled) {
+                  return;
+                }
                 if (e.key === "Enter") {
                   e.preventDefault();
                   e.stopPropagation();
@@ -225,6 +255,7 @@ export const Inputs = React.forwardRef<HTMLDivElement, InputsProps>(
               type="button"
               variant="secondary"
               size="sm"
+              disabled={disabled}
               className="h-8 shrink-0 cursor-pointer text-xs"
               onClick={handleEncodeCredential}
             >

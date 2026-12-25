@@ -1,4 +1,5 @@
 import {
+  BASIC,
   LOCATIONS,
   PLUGINS,
   SERVERS,
@@ -12,7 +13,13 @@ type ConfigData = ReturnType<typeof useConfigState.getState>["data"];
 
 export interface EntityReference {
   category:
-    "server" | "stream" | "location" | "upstream" | "plugin" | "storage";
+    | "server"
+    | "stream"
+    | "location"
+    | "upstream"
+    | "plugin"
+    | "storage"
+    | "basic";
   name: string;
   to: string;
 }
@@ -125,9 +132,7 @@ export function getUpstreamReferencingEntities(
         }));
     const matchCredentialPool =
       cat === "credential_pool" &&
-      asStringList(plugin?.upstreams).some(
-        (up) => up.trim() === upstreamName,
-      );
+      asStringList(plugin?.upstreams).some((up) => up.trim() === upstreamName);
     if (
       matchTrafficSplit ||
       matchMirror ||
@@ -327,4 +332,107 @@ export function encodeBasicAuthCredential(raw: string): string | null {
 /** Summarizes storages/entities that include a given storage name in `includes`. */
 export function getStorageLabel(name: string): string {
   return `${STORAGES}?name=${encodeURIComponent(name)}`;
+}
+
+/** References to `serverName` from basic config fields such as `docker_labels_server`. */
+export function findServerReferences(
+  config: ConfigData,
+  serverName: string,
+): EntityReference[] {
+  if (!serverName) {
+    return [];
+  }
+  const refs: EntityReference[] = [];
+  if (config.basic?.docker_labels_server === serverName) {
+    refs.push({
+      category: "basic",
+      name: "docker_labels_server",
+      to: BASIC,
+    });
+  }
+  if (config.basic?.docker_labels_tls_server === serverName) {
+    refs.push({
+      category: "basic",
+      name: "docker_labels_tls_server",
+      to: BASIC,
+    });
+  }
+  return refs;
+}
+
+function matchCertificateDomainPattern(
+  certPattern: string,
+  domain: string,
+): boolean {
+  const pattern = certPattern.trim().toLowerCase();
+  const target = domain.trim().toLowerCase();
+  if (!pattern || !target || target.startsWith("~")) {
+    return false;
+  }
+  if (pattern === target) {
+    return true;
+  }
+  if (pattern.startsWith("*.")) {
+    const suffix = pattern.slice(1);
+    if (target.length > suffix.length && target.endsWith(suffix)) {
+      const label = target.slice(0, target.length - suffix.length);
+      return label.length > 0 && !label.includes(".");
+    }
+  }
+  return false;
+}
+
+/**
+ * Sorted configured site/route domains (from locations' `host` and stream SNI
+ * routes) matched by certificate `certName`'s `domains` patterns.
+ */
+export function findCertificateMatchedDomains(
+  config: ConfigData,
+  certName: string,
+): string[] {
+  if (!certName) {
+    return [];
+  }
+  const cert = config.certificates?.[certName];
+  if (!cert?.domains) {
+    return [];
+  }
+  const patterns = cert.domains
+    .split(/[\n,]+/)
+    .map((item) => item.trim().toLowerCase())
+    .filter((item) => item.length > 0 && !item.startsWith("~"));
+  if (patterns.length === 0) {
+    return [];
+  }
+
+  const candidateDomains = new Set<string>();
+  for (const loc of Object.values(config.locations || {})) {
+    if (!loc?.host) {
+      continue;
+    }
+    for (const host of loc.host.split(/[\n,]+/)) {
+      const trimmed = host.trim();
+      if (trimmed && !trimmed.startsWith("~")) {
+        candidateDomains.add(trimmed.toLowerCase());
+      }
+    }
+  }
+  for (const stream of Object.values(config.streams || {})) {
+    for (const sniHost of Object.keys(stream?.sni_routes || {})) {
+      const trimmed = sniHost.trim();
+      if (trimmed && !trimmed.startsWith("~")) {
+        candidateDomains.add(trimmed.toLowerCase());
+      }
+    }
+  }
+
+  const matched: string[] = [];
+  for (const domain of candidateDomains) {
+    if (
+      patterns.some((pattern) => matchCertificateDomainPattern(pattern, domain))
+    ) {
+      matched.push(domain);
+    }
+  }
+  return matched.sort();
 }

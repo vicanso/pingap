@@ -15,9 +15,12 @@ export function sortIntoSections(
   order: string[],
   defaultSections: string[],
 ): number {
-  items.sort(
-    (a, b) => order.indexOf(a.section ?? "") - order.indexOf(b.section ?? ""),
-  );
-  return items.filter((item) => defaultSections.includes(item.section ?? ""))
+  const rank = (section: string | undefined) => {
+    const idx = order.indexOf(section ?? "");
+    return idx === -1 ? order.length : idx;
+  };
+  const sorted = [...items].sort((a, b) => rank(a.section) - rank(b.section));
+  items.splice(0, items.length, ...sorted);
+  return sorted.filter((item) => defaultSections.includes(item.section ?? ""))
     .length;
 }

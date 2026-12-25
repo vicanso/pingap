@@ -366,10 +366,10 @@ static WEB_HTML: &str = r###"<!doctype html>
                 <th class="name">File Name</th>
                 <th class="size">Size</th>
                 <th class="lastModified">Last Modified</th>
-            </thread>
+            </thead>
             <tbody>
                 {{CONTENT}}
-            </tobdy>
+            </tbody>
         </table>
     </body>
 </html>
@@ -1483,6 +1483,10 @@ mod tests {
         assert_eq!(true, html.contains("href=\"./%3Ca%3E.txt\""), "{html}");
         assert_eq!(false, html.contains("<a>.txt"), "{html}");
         assert_eq!(false, html.contains(".hidden"), "{html}");
+        assert_eq!(true, html.contains("</thead>"), "{html}");
+        assert_eq!(true, html.contains("</tbody>"), "{html}");
+        assert_eq!(false, html.contains("</thread>"), "{html}");
+        assert_eq!(false, html.contains("</tobdy>"), "{html}");
     }
 
     #[test]

@@ -203,9 +203,9 @@ function serverHasTls(server?: Server): boolean {
   }
   return Boolean(
     server.global_certificates ||
-      server.tls_cert?.trim() ||
-      server.lets_encrypt?.trim() ||
-      server.certificate_file?.trim(),
+    server.tls_cert?.trim() ||
+    server.lets_encrypt?.trim() ||
+    server.certificate_file?.trim(),
   );
 }
 
@@ -269,8 +269,7 @@ function evaluateCertificateValidity(
 ): boolean {
   if (typeof certInfo?.not_after === "number") {
     const notBeforeOk =
-      typeof certInfo.not_before !== "number" ||
-      certInfo.not_before <= nowSec;
+      typeof certInfo.not_before !== "number" || certInfo.not_before <= nowSec;
     return certInfo.not_after > nowSec && notBeforeOk;
   }
   if (mode === "acme" || mode === "local_ca") {
@@ -339,7 +338,12 @@ export function matchSiteCertificate(
     const mode = classifyCertificateMode(certConfig, certInfo);
     const notAfter =
       typeof certInfo?.not_after === "number" ? certInfo.not_after : undefined;
-    const valid = evaluateCertificateValidity(mode, certConfig, certInfo, nowSec);
+    const valid = evaluateCertificateValidity(
+      mode,
+      certConfig,
+      certInfo,
+      nowSec,
+    );
     const isDefault = Boolean(certConfig?.is_default);
 
     if (isCatchAll) {
@@ -561,9 +565,7 @@ export function deriveSitesFromConfig(
       upstreams.push({
         name: loc.upstream,
         addrs: up?.addrs ? [...up.addrs] : [],
-        ...(status
-          ? { healthy: status.healthy, total: status.total }
-          : {}),
+        ...(status ? { healthy: status.healthy, total: status.total } : {}),
       });
     }
     upstreams.sort((a, b) => a.name.localeCompare(b.name));
@@ -789,7 +791,11 @@ export function computeSiteDeletePlan(
         return matched?.name === certName;
       },
     );
-    if (!usedByRemainingSite && !usedAsDefaultCert && !usedByUnmountedLocation) {
+    if (
+      !usedByRemainingSite &&
+      !usedAsDefaultCert &&
+      !usedByUnmountedLocation
+    ) {
       certificatesToDelete.push(certName);
     }
   }
@@ -1030,7 +1036,9 @@ function allocateUniquePluginName(
   }
   let idx = 2;
   while (pluginsMap[`${baseName}-${idx}`]) {
-    if (isPluginMatchingFeature(pluginsMap[`${baseName}-${idx}`], expectedFeature)) {
+    if (
+      isPluginMatchingFeature(pluginsMap[`${baseName}-${idx}`], expectedFeature)
+    ) {
       return { name: `${baseName}-${idx}`, existsCompatible: true };
     }
     idx += 1;
@@ -1186,10 +1194,23 @@ export function buildSiteEditOperations(
     }
   }
 
-  // 2. Create any needed common plugins for the target location.
+  // 2. Create/remove common plugins for the target location.
+  const pluginsToRemove: string[] = [];
   if (targetLoc) {
     const currentPlugins = [...(targetLoc.plugins || [])];
     let nextPlugins = [...currentPlugins];
+    const autoPluginNames = new Set([
+      `${targetLocName}-compression`,
+      `${targetLocName}-security-headers`,
+      `${targetLocName}-auto-ban`,
+    ]);
+
+    const isReferencedByOtherLocation = (pluginName: string) =>
+      Object.entries(config.locations || {}).some(
+        ([locName, locConf]) =>
+          locName !== targetLocName &&
+          (locConf?.plugins || []).includes(pluginName),
+      );
 
     const ensureFeature = (
       feature: "compression" | "security_headers" | "auto_ban",
@@ -1216,9 +1237,22 @@ export function buildSiteEditOperations(
         }
         nextPlugins.push(allocated.name);
       } else if (!enabled && currentlyEnabled) {
+        const removedFromLoc = nextPlugins.filter((p) =>
+          isPluginMatchingFeature(pluginsMap[p], feature),
+        );
         nextPlugins = nextPlugins.filter(
           (p) => !isPluginMatchingFeature(pluginsMap[p], feature),
         );
+        for (const pluginName of removedFromLoc) {
+          if (
+            autoPluginNames.has(pluginName) &&
+            pluginsMap[pluginName] &&
+            !isReferencedByOtherLocation(pluginName) &&
+            !pluginsToRemove.includes(pluginName)
+          ) {
+            pluginsToRemove.push(pluginName);
+          }
+        }
       }
     };
 
@@ -1302,6 +1336,14 @@ export function buildSiteEditOperations(
         });
       }
     }
+
+    for (const pluginName of pluginsToRemove) {
+      ops.push({
+        action: "remove",
+        category: "plugin",
+        name: pluginName,
+      });
+    }
   }
 
   // 3. Certificate and server TLS updates.
@@ -1363,7 +1405,55 @@ export function buildSiteEditOperations(
       }
     }
 
-    if (input.tlsMode !== "existing") {
+    if (input.tlsMode === "existing") {
+      const existingCertName = input.existingCertName?.trim() || "";
+      const existingCert = existingCertName
+        ? certificatesMap[existingCertName]
+        : undefined;
+      if (existingCert) {
+        if (domains.length === 0) {
+          if (!existingCert.is_default) {
+            ops.push({
+              action: "update",
+              category: "certificate",
+              name: existingCertName,
+              data: {
+                ...existingCert,
+                is_default: true,
+              },
+            });
+          }
+        } else {
+          const certDomains = collectCertificateDomains(
+            existingCert,
+            certificateInfos[existingCertName],
+          );
+          const missingDomains = domains.filter(
+            (domain) =>
+              !certDomains.some(
+                (pattern) => matchCertPattern(pattern, domain) > 0,
+              ),
+          );
+          if (missingDomains.length > 0) {
+            const configuredDomains = splitDomainList(
+              existingCert.domains || "",
+            );
+            const mergedDomains = Array.from(
+              new Set([...configuredDomains, ...missingDomains]),
+            );
+            ops.push({
+              action: "update",
+              category: "certificate",
+              name: existingCertName,
+              data: {
+                ...existingCert,
+                domains: mergedDomains.join(","),
+              },
+            });
+          }
+        }
+      }
+    } else {
       const matchedName = site.certificate?.name;
       const canReuseMatched =
         Boolean(matchedName && certificatesMap[matchedName]) &&

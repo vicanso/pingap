@@ -1,3 +1,4 @@
+import * as React from "react";
 import { AlertTriangle, LoaderCircle, RefreshCw } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import type { ConfigConflictDetail } from "@/states/config";
@@ -52,6 +53,11 @@ export function ConfigConflictDialog({
   onForce,
 }: ConfigConflictDialogProps) {
   const { t } = useTranslation();
+  const [activeAction, setActiveAction] = React.useState<
+    "reload" | "force" | null
+  >(null);
+  const reloadSpinning = busy && activeAction === "reload";
+  const forceSpinning = busy && activeAction === "force";
 
   const target = conflict
     ? conflict.category === "basic"
@@ -70,7 +76,7 @@ export function ConfigConflictDialog({
         }
       }}
     >
-      <DialogContent className="flex max-h-[85vh] flex-col gap-4 sm:max-w-3xl">
+      <DialogContent className="flex max-h-[85dvh] flex-col gap-4 sm:max-w-3xl">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             <AlertTriangle className="size-4 text-warn" />
@@ -111,7 +117,7 @@ export function ConfigConflictDialog({
                   {t("conflictDialog.latestStored")}
                 </div>
                 {latestText ? (
-                  <pre className="machine min-h-[100px] max-h-[40vh] overflow-auto overscroll-contain rounded-md border border-border bg-muted/30 p-3 text-[11px] leading-relaxed whitespace-pre-wrap">
+                  <pre className="machine min-h-[100px] max-h-[40vh] overflow-auto overscroll-contain rounded-md border border-border bg-muted/30 p-3 text-[11px] leading-relaxed break-all whitespace-pre-wrap">
                     {latestText}
                   </pre>
                 ) : (
@@ -126,7 +132,7 @@ export function ConfigConflictDialog({
                   <div className="text-xs font-medium text-muted-foreground">
                     {t("conflictDialog.yourChanges")}
                   </div>
-                  <pre className="machine min-h-[100px] max-h-[40vh] overflow-auto overscroll-contain rounded-md border border-border bg-muted/30 p-3 text-[11px] leading-relaxed whitespace-pre-wrap">
+                  <pre className="machine min-h-[100px] max-h-[40vh] overflow-auto overscroll-contain rounded-md border border-border bg-muted/30 p-3 text-[11px] leading-relaxed break-all whitespace-pre-wrap">
                     {pendingText}
                   </pre>
                 </div>
@@ -150,11 +156,16 @@ export function ConfigConflictDialog({
             variant="outline"
             className="cursor-pointer"
             disabled={busy}
-            onClick={() => {
-              void onReload();
+            onClick={async () => {
+              setActiveAction("reload");
+              try {
+                await onReload();
+              } finally {
+                setActiveAction(null);
+              }
             }}
           >
-            {busy ? (
+            {reloadSpinning ? (
               <LoaderCircle className="mr-2 size-4 animate-spin" />
             ) : (
               <RefreshCw className="mr-2 size-4" />
@@ -166,11 +177,18 @@ export function ConfigConflictDialog({
             variant="destructive"
             className="cursor-pointer"
             disabled={busy || !conflict}
-            onClick={() => {
-              void onForce();
+            onClick={async () => {
+              setActiveAction("force");
+              try {
+                await onForce();
+              } finally {
+                setActiveAction(null);
+              }
             }}
           >
-            {busy && <LoaderCircle className="mr-2 size-4 animate-spin" />}
+            {forceSpinning && (
+              <LoaderCircle className="mr-2 size-4 animate-spin" />
+            )}
             {action === "remove"
               ? t("conflictDialog.forceRemove")
               : t("conflictDialog.forceOverwrite")}

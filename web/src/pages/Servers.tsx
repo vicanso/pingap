@@ -20,7 +20,10 @@ import {
   newZodDuration,
   omitEmptyArrayString,
 } from "@/helpers/util";
-import { serverHasPort443WithoutTls } from "@/helpers/config-relations";
+import {
+  findServerReferences,
+  serverHasPort443WithoutTls,
+} from "@/helpers/config-relations";
 import { Link, useSearchParams } from "react-router-dom";
 import { useShallow } from "zustand/react/shallow";
 import History from "@/pages/History";
@@ -134,13 +137,26 @@ export default function Servers() {
   );
 
   const handleSelectServer = (name: string) => {
-    searchParams.set("name", name);
-    setSearchParams(searchParams);
+    const wasCreate = currentServer === newServer;
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        next.set("name", name);
+        return next;
+      },
+      wasCreate ? { replace: true } : undefined,
+    );
   };
 
   const backToList = () => {
-    searchParams.delete("name");
-    setSearchParams(searchParams);
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        next.delete("name");
+        return next;
+      },
+      { replace: true },
+    );
   };
 
   const serverConfig = getServerConfig(currentServer, config.servers);
@@ -153,6 +169,7 @@ export default function Servers() {
       tips: serverI18n("addrTips"),
       defaultValue: serverConfig.addr,
       span: 3,
+      restartRequired: true,
       category: ExFormItemCategory.TEXT,
       presets: [
         { label: "0.0.0.0:80", value: "0.0.0.0:80" },
@@ -179,6 +196,7 @@ export default function Servers() {
       tips: serverI18n("threadsTips"),
       defaultValue: serverConfig.threads,
       span: 3,
+      restartRequired: true,
       category: ExFormItemCategory.NUMBER,
     },
     {
@@ -382,6 +400,7 @@ export default function Servers() {
       placeholder: "",
       defaultValue: serverConfig.reuse_port,
       span: 3,
+      restartRequired: true,
       category: ExFormItemCategory.RADIOS,
       options: newBooleanOptions(false),
     },
@@ -510,6 +529,7 @@ export default function Servers() {
       placeholder: serverI18n("tcpFastOpenPlaceholder"),
       defaultValue: serverConfig.tcp_fastopen,
       span: 3,
+      restartRequired: true,
       category: ExFormItemCategory.NUMBER,
     },
     {
@@ -600,7 +620,21 @@ export default function Servers() {
   );
 
   const schema = z.object({
+    ...(currentServer === newServer
+      ? {
+          name: z
+            .string()
+            .trim()
+            .min(1, {
+              error: () =>
+                i18n("nameRequired", { defaultValue: "Name is required" }),
+            }),
+        }
+      : {}),
     addr: z.string().min(1),
+    downstream_read_timeout: newZodDuration().optional(),
+    downstream_write_timeout: newZodDuration().optional(),
+    tcp_user_timeout: newZodDuration().optional(),
     tcp_idle: newZodDuration().optional(),
     tcp_interval: newZodDuration().optional(),
     h2_idle_timeout: newZodDuration().optional(),
@@ -610,6 +644,11 @@ export default function Servers() {
     h2_initial_window_size: newZodBytes().optional(),
     h2_initial_connection_window_size: newZodBytes().optional(),
   });
+
+  const deleteBlockers =
+    currentServer !== newServer
+      ? findServerReferences(config, currentServer)
+      : [];
 
   const onRemove = async () => {
     return remove("server", currentServer).then(() => {
@@ -707,24 +746,28 @@ export default function Servers() {
         items={items}
         schema={schema}
         defaultShow={defaultShow}
+        deleteBlockers={deleteBlockers}
         onValueChange={(patch) => {
           setLiveState({ scope: patchScope, patch });
         }}
         onRemove={currentServer === newServer ? undefined : onRemove}
         onSave={async (value) => {
-          let name = currentServer;
-          if (name === newServer) {
-            name = value["name"] as string;
-          }
+          const isCreate = currentServer === newServer;
+          const name = isCreate
+            ? String(value["name"] || "").trim()
+            : currentServer;
           // The form only carries the fields it shows, and the server replaces
           // the whole entry with what it receives. Start from the loaded entry
           // so fields the form has no item for survive a save. Merged before
           // empty values are dropped, so a field cleared in the form is still
           // removed.
-          const data = {
+          const data: Record<string, unknown> = {
             ...(config.servers || {})[currentServer],
             ...value,
           };
+          if (isCreate) {
+            delete data.name;
+          }
           omitEmptyArrayString(data);
           await update("server", name, data);
           handleSelectServer(name);

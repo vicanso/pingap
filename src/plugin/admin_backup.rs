@@ -599,11 +599,15 @@ struct PreparedRestore {
 
 fn prepare_restore_sync(
     body: &[u8],
+    passphrase_override: Option<&str>,
     stored_toml: &PingapTomlConfig,
     dry_run: bool,
 ) -> Result<PreparedRestore, String> {
-    let (backup_val, passphrase) = parse_restore_bundle_from_bytes(body)?;
-    let bundle = decode_backup_value(backup_val, passphrase.as_deref())?;
+    let (backup_val, parsed_passphrase) =
+        parse_restore_bundle_from_bytes(body)?;
+    let effective_passphrase =
+        passphrase_override.or(parsed_passphrase.as_deref());
+    let bundle = decode_backup_value(backup_val, effective_passphrase)?;
     let acme_decoded = decode_and_validate_acme_files(&bundle.acme_files)?;
     let local_ca_decoded =
         decode_and_validate_local_ca_files(&bundle.local_ca_files)?;
@@ -691,10 +695,37 @@ pub(super) async fn restore_backup_from_bytes(
     body: &[u8],
     dry_run: bool,
 ) -> Result<BackupDryRunSummary, String> {
+    restore_backup_from_bytes_with_passphrase(
+        manager,
+        acme_dir,
+        local_ca_dir,
+        plugin,
+        body,
+        None,
+        dry_run,
+    )
+    .await
+}
+
+async fn restore_backup_from_bytes_with_passphrase(
+    manager: &std::sync::Arc<ConfigManager>,
+    acme_dir: &Path,
+    local_ca_dir: &Path,
+    plugin: Option<&super::admin::AdminServe>,
+    body: &[u8],
+    passphrase_override: Option<&str>,
+    dry_run: bool,
+) -> Result<BackupDryRunSummary, String> {
     let stored_toml = manager.load_all().await.unwrap_or_default();
     let body_owned = body.to_vec();
+    let passphrase_owned = passphrase_override.map(str::to_string);
     let prepared = tokio::task::spawn_blocking(move || {
-        prepare_restore_sync(&body_owned, &stored_toml, dry_run)
+        prepare_restore_sync(
+            &body_owned,
+            passphrase_owned.as_deref(),
+            &stored_toml,
+            dry_run,
+        )
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -1412,6 +1443,205 @@ pub(super) async fn handle_auto_backup_run_request(
     }
 }
 
+#[derive(Deserialize)]
+struct AutoBackupRestoreRequest {
+    file: String,
+    passphrase: Option<String>,
+}
+
+fn validate_auto_backup_target_name(name: &str) -> Result<&str, String> {
+    if name.is_empty()
+        || name.contains(['/', '\\', '\0'])
+        || !is_safe_single_filename(name)
+        || parse_auto_backup_filename(name).is_none()
+    {
+        return Err(format!("invalid auto backup filename: {name:?}"));
+    }
+    Ok(name)
+}
+
+async fn resolve_configured_auto_backup_dir(
+    manager: &ConfigManager,
+) -> PathBuf {
+    let basic =
+        match load_auto_backup_basic_conf(manager, MissingReference::Refuse)
+            .await
+        {
+            Ok(cfg) => cfg,
+            Err(_) => {
+                load_auto_backup_basic_conf(manager, MissingReference::Keep)
+                    .await
+                    .unwrap_or_else(|_| {
+                        manager.get_current_config().basic.clone()
+                    })
+            },
+        };
+    resolve_auto_backup_dir(basic.auto_backup_dir.as_deref())
+}
+
+fn read_auto_backup_file_sync(
+    dir: &Path,
+    name: &str,
+) -> Result<Vec<u8>, (StatusCode, String)> {
+    match validate_auto_backup_dir(dir) {
+        Ok(true) => {},
+        Ok(false) => {
+            return Err((
+                StatusCode::NOT_FOUND,
+                format!("auto backup file not found: {name}"),
+            ));
+        },
+        Err(err) => return Err((StatusCode::BAD_REQUEST, err)),
+    }
+    let path = dir.join(name);
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err((
+                StatusCode::NOT_FOUND,
+                format!("auto backup file not found: {name}"),
+            ));
+        },
+        Err(err) => {
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!(
+                    "failed reading auto backup metadata {}: {err}",
+                    path.display()
+                ),
+            ));
+        },
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "refusing to read symlink or non-regular auto backup file: {name}"
+            ),
+        ));
+    }
+    std::fs::read(&path).map_err(|err| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!(
+                "failed reading auto backup file {}: {err}",
+                path.display()
+            ),
+        )
+    })
+}
+
+async fn read_validated_auto_backup_file(
+    manager: &ConfigManager,
+    name: &str,
+) -> Result<Vec<u8>, (StatusCode, String)> {
+    validate_auto_backup_target_name(name)
+        .map_err(|err| (StatusCode::BAD_REQUEST, err))?;
+    let dir = resolve_configured_auto_backup_dir(manager).await;
+    let name_owned = name.to_string();
+    tokio::task::spawn_blocking(move || {
+        read_auto_backup_file_sync(&dir, &name_owned)
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+}
+
+/// `GET /api/backup/auto/download?file=<name>` handler.
+pub(super) async fn handle_auto_backup_download_request(
+    session: &Session,
+    manager: &ConfigManager,
+    read_only: bool,
+) -> HttpResponse {
+    if read_only {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "Forbidden, this account is read-only",
+        );
+    }
+    let Some(file_param) =
+        super::admin::query_param(session.req_header().uri.query(), "file")
+    else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "missing file query parameter",
+        );
+    };
+    let name = file_param.as_ref();
+    let bytes = match read_validated_auto_backup_file(manager, name).await {
+        Ok(bytes) => bytes,
+        Err((status, message)) => return json_error(status, message),
+    };
+    let mut headers = vec![(
+        http::header::CONTENT_TYPE,
+        http::HeaderValue::from_static("application/json"),
+    )];
+    if let Ok(disposition) =
+        http::HeaderValue::from_str(&format!("attachment; filename=\"{name}\""))
+    {
+        headers.push((http::header::CONTENT_DISPOSITION, disposition));
+    }
+    HttpResponse {
+        status: StatusCode::OK,
+        body: bytes::Bytes::from(bytes),
+        headers: Some(headers),
+        ..Default::default()
+    }
+}
+
+/// `POST /api/backup/auto/restore[?dry_run=1]` handler.
+pub(super) async fn handle_auto_backup_restore_request(
+    session: &mut Session,
+    plugin: &super::admin::AdminServe,
+    read_only: bool,
+) -> pingora::Result<HttpResponse> {
+    if read_only {
+        return Ok(json_error(
+            StatusCode::FORBIDDEN,
+            "Forbidden, this account is read-only",
+        ));
+    }
+    let dry_run = is_dry_run_query(session.req_header().uri.query());
+    let body = get_request_body(session).await?;
+    let req: AutoBackupRestoreRequest = match serde_json::from_slice(&body) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            return Ok(json_error(StatusCode::BAD_REQUEST, err.to_string()));
+        },
+    };
+    let file_bytes =
+        match read_validated_auto_backup_file(&plugin.manager, &req.file).await
+        {
+            Ok(bytes) => bytes,
+            Err((status, message)) => return Ok(json_error(status, message)),
+        };
+    let acme_dir = resolve_acme_dir();
+    let local_ca_dir = default_local_ca_dir();
+    match restore_backup_from_bytes_with_passphrase(
+        &plugin.manager,
+        &acme_dir,
+        &local_ca_dir,
+        Some(plugin),
+        &file_bytes,
+        req.passphrase.as_deref(),
+        dry_run,
+    )
+    .await
+    {
+        Ok(summary) => Ok(HttpResponse::try_from_json(&summary)
+            .unwrap_or_else(|e| {
+                json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+            })),
+        Err(err) => {
+            error!(
+                target: LOG_TARGET,
+                error = err,
+                "restore auto backup fail"
+            );
+            Ok(json_error(StatusCode::BAD_REQUEST, err))
+        },
+    }
+}
+
 /// `POST /api/restore` handler.
 pub(super) async fn handle_restore_request(
     session: &mut Session,
@@ -1527,6 +1757,7 @@ addrs = ["127.0.0.1:4099"]
         )
         .await;
         let _ = &mut dst_manager;
+        let _ = crate::config_manager::try_init_memory_config_manager("", None);
         let admin_conf = toml::from_str::<pingap_config::PluginConf>(
             r#"category = "admin"
 path = "/""#,
@@ -2203,5 +2434,287 @@ readonly_tokens = ["ro:{ro_hash}"]
             serde_json::from_slice(&after_resp.body).unwrap();
         assert_eq!(1, after_json.files.len());
         assert_eq!(Some(created), after_json.last_backup_file);
+    }
+
+    #[tokio::test]
+    async fn test_http_auto_backup_download_and_restore_contract() {
+        let _sim_lock = crate::plugin::admin::ROUTE_SIM_TEST_LOCK.lock().await;
+        let backup_dir = tempfile::tempdir().unwrap();
+        let rw_tok = "rw-auto-dl-tok";
+        let ro_tok = "ro-auto-dl-tok";
+        let rw_hash = hex::encode(Sha256::digest(rw_tok.as_bytes()));
+        let ro_hash = hex::encode(Sha256::digest(ro_tok.as_bytes()));
+
+        let src_toml = format!(
+            r#"
+[basic]
+name = "auto-dl-src"
+auto_backup_interval = "12h"
+auto_backup_dir = "{}"
+auto_backup_passphrase = "dl-secret-passphrase"
+
+[upstreams.src_up]
+addrs = ["127.0.0.1:4200"]
+
+[locations.src_loc]
+path = "/src"
+upstream = "src_up"
+"#,
+            backup_dir.path().display()
+        );
+        let (_src_dir, src_manager) = setup_manager(&src_toml).await;
+        let src_acme = tempfile::tempdir().unwrap();
+        let src_ca = tempfile::tempdir().unwrap();
+        let (status, ran) = run_auto_backup_with_dirs(
+            &src_manager,
+            src_acme.path(),
+            src_ca.path(),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(true, ran);
+        let created_file = status.last_backup_file.unwrap();
+        let expected_bytes =
+            std::fs::read(backup_dir.path().join(&created_file)).unwrap();
+
+        // Also plant a plain JSON auto-backup and a symlink file inside backup_dir.
+        let plain_name = "pingap-backup-1700000001.json";
+        let plain_bundle = serde_json::json!({
+            "format": BACKUP_FORMAT_V1,
+            "version": "0.18.0",
+            "created_at": 1_700_000_001u64,
+            "config": "[basic]\nname = \"plain-restored\"\n\n[upstreams.p1]\naddrs = [\"127.0.0.1:4300\"]\n",
+            "acme_files": {},
+            "local_ca_files": {},
+            "traffic_snapshot": null
+        });
+        std::fs::write(
+            backup_dir.path().join(plain_name),
+            serde_json::to_vec(&plain_bundle).unwrap(),
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        {
+            let target_outside = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(target_outside.path(), b"outside").unwrap();
+            std::os::unix::fs::symlink(
+                target_outside.path(),
+                backup_dir.path().join("pingap-backup-1700000002.json"),
+            )
+            .unwrap();
+        }
+
+        let dst_toml = format!(
+            r#"
+[basic]
+name = "auto-dl-dst"
+auto_backup_dir = "{}"
+
+[upstreams.old_up]
+addrs = ["127.0.0.1:4999"]
+"#,
+            backup_dir.path().display()
+        );
+        let (_dst_dir, dst_manager) = setup_manager(&dst_toml).await;
+        let _ = crate::config_manager::try_init_memory_config_manager("", None);
+        let admin_conf = toml::from_str::<pingap_config::PluginConf>(&format!(
+            r#"
+category = "admin"
+path = "/"
+tokens = ["rw:{rw_hash}"]
+readonly_tokens = ["ro:{ro_hash}"]
+"#
+        ))
+        .unwrap();
+        let mut admin =
+            crate::plugin::admin::AdminServe::try_from(&admin_conf).unwrap();
+        admin.manager = dst_manager.clone();
+
+        let ro_auth = format!("Bearer {ro_tok}");
+        let rw_auth = format!("Bearer {rw_tok}");
+
+        // 1. RO is forbidden from download and restore.
+        let ro_dl = crate::plugin::admin::tests::call_with_headers(
+            &admin,
+            "GET",
+            &format!("/api/backup/auto/download?file={created_file}"),
+            &[("Authorization", &ro_auth)],
+            "",
+        )
+        .await;
+        assert_eq!(403, ro_dl.status.as_u16());
+
+        let ro_restore = crate::plugin::admin::tests::call_with_headers(
+            &admin,
+            "POST",
+            "/api/backup/auto/restore",
+            &[("Authorization", &ro_auth)],
+            &serde_json::json!({ "file": plain_name }).to_string(),
+        )
+        .await;
+        assert_eq!(403, ro_restore.status.as_u16());
+
+        // 2. Invalid filenames, path traversal, and missing files are rejected.
+        for bad in [
+            "../escape.json",
+            "sub/pingap-backup-100.json",
+            "a\\b.json",
+            "notes.txt",
+            "pingap-backup-abc.json",
+        ] {
+            let encoded = urlencoding::encode(bad);
+            let bad_dl = crate::plugin::admin::tests::call_with_headers(
+                &admin,
+                "GET",
+                &format!("/api/backup/auto/download?file={encoded}"),
+                &[("Authorization", &rw_auth)],
+                "",
+            )
+            .await;
+            assert_eq!(400, bad_dl.status.as_u16(), "{bad}");
+
+            let bad_res = crate::plugin::admin::tests::call_with_headers(
+                &admin,
+                "POST",
+                "/api/backup/auto/restore",
+                &[("Authorization", &rw_auth)],
+                &serde_json::json!({ "file": bad }).to_string(),
+            )
+            .await;
+            assert_eq!(400, bad_res.status.as_u16(), "{bad}");
+        }
+
+        let missing_dl = crate::plugin::admin::tests::call_with_headers(
+            &admin,
+            "GET",
+            "/api/backup/auto/download?file=pingap-backup-9999999999.json",
+            &[("Authorization", &rw_auth)],
+            "",
+        )
+        .await;
+        assert_eq!(404, missing_dl.status.as_u16());
+
+        #[cfg(unix)]
+        {
+            let sym_dl = crate::plugin::admin::tests::call_with_headers(
+                &admin,
+                "GET",
+                "/api/backup/auto/download?file=pingap-backup-1700000002.json",
+                &[("Authorization", &rw_auth)],
+                "",
+            )
+            .await;
+            assert_eq!(400, sym_dl.status.as_u16());
+
+            let sym_res = crate::plugin::admin::tests::call_with_headers(
+                &admin,
+                "POST",
+                "/api/backup/auto/restore",
+                &[("Authorization", &rw_auth)],
+                &serde_json::json!({ "file": "pingap-backup-1700000002.json" })
+                    .to_string(),
+            )
+            .await;
+            assert_eq!(400, sym_res.status.as_u16());
+        }
+
+        // 3. Valid download returns raw bytes with attachment Content-Disposition.
+        let ok_dl = crate::plugin::admin::tests::call_with_headers(
+            &admin,
+            "GET",
+            &format!("/api/backup/auto/download?file={created_file}"),
+            &[("Authorization", &rw_auth)],
+            "",
+        )
+        .await;
+        assert_eq!(200, ok_dl.status.as_u16());
+        assert_eq!(expected_bytes, ok_dl.body.to_vec());
+        let hdrs = ok_dl.headers.unwrap_or_default();
+        let content_type = hdrs
+            .iter()
+            .find(|(k, _)| *k == http::header::CONTENT_TYPE)
+            .and_then(|(_, v)| v.to_str().ok());
+        assert_eq!(Some("application/json"), content_type);
+        let disposition = hdrs
+            .iter()
+            .find(|(k, _)| *k == http::header::CONTENT_DISPOSITION)
+            .and_then(|(_, v)| v.to_str().ok());
+        assert_eq!(
+            Some(format!("attachment; filename=\"{created_file}\"").as_str()),
+            disposition
+        );
+
+        // 4. Dry-run auto restore previews encrypted backup with passphrase without saving.
+        let wrong_pass = crate::plugin::admin::tests::call_with_headers(
+            &admin,
+            "POST",
+            "/api/backup/auto/restore?dry_run=1",
+            &[("Authorization", &rw_auth)],
+            &serde_json::json!({
+                "file": created_file,
+                "passphrase": "wrong-passphrase"
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(400, wrong_pass.status.as_u16());
+
+        let dry_resp = crate::plugin::admin::tests::call_with_headers(
+            &admin,
+            "POST",
+            "/api/backup/auto/restore?dry_run=1",
+            &[("Authorization", &rw_auth)],
+            &serde_json::json!({
+                "file": created_file,
+                "passphrase": "dl-secret-passphrase"
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(200, dry_resp.status.as_u16());
+        let dry_summary: BackupDryRunSummary =
+            serde_json::from_slice(&dry_resp.body).unwrap();
+        assert_eq!(true, dry_summary.dry_run);
+        assert_eq!(false, dry_summary.applied);
+        assert_eq!(2, dry_summary.items_added);
+        assert_eq!(1, dry_summary.items_updated);
+        assert_eq!(1, dry_summary.items_removed);
+        assert!(
+            dst_manager
+                .load_all_raw()
+                .await
+                .unwrap()
+                .contains("auto-dl-dst")
+        );
+
+        // 5. Non-dry-run auto restore applies config and records pre-restore snapshot.
+        let apply_resp = crate::plugin::admin::tests::call_with_headers(
+            &admin,
+            "POST",
+            "/api/backup/auto/restore",
+            &[("Authorization", &rw_auth)],
+            &serde_json::json!({
+                "file": created_file,
+                "passphrase": "dl-secret-passphrase"
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(200, apply_resp.status.as_u16());
+        let apply_summary: BackupDryRunSummary =
+            serde_json::from_slice(&apply_resp.body).unwrap();
+        assert_eq!(false, apply_summary.dry_run);
+        assert_eq!(true, apply_summary.applied);
+        let raw_after = dst_manager.load_all_raw().await.unwrap();
+        assert!(raw_after.contains("auto-dl-src"), "{raw_after}");
+        assert!(raw_after.contains("src_up"), "{raw_after}");
+        assert!(!raw_after.contains("old_up"), "{raw_after}");
+        let snapshots = admin.list_config_snapshots(false).await;
+        assert!(
+            snapshots.iter().any(|s| s.source == "before_restore"),
+            "{snapshots:?}"
+        );
     }
 }

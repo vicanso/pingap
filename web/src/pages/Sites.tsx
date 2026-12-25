@@ -9,6 +9,7 @@ import {
   FileUp,
   FolderOpen,
   Globe,
+  Layers,
   LoaderCircle,
   Lock,
   Pencil,
@@ -36,6 +37,16 @@ import {
   CardFooter,
   CardHeader,
 } from "@/components/ui/card";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import {
   Dialog,
   DialogContent,
@@ -68,11 +79,9 @@ import {
   type DockerContainersResponse,
 } from "@/helpers/docker";
 import {
-  applySiteEditOperations,
   buildSiteEditOperations,
   computeSiteDeletePlan,
   deriveSitesFromConfig,
-  executeSiteDeletePlan,
   getUnmountedLocationNames,
   inspectSiteEditDefaults,
   normalizeUpstreamAddressesList,
@@ -80,12 +89,15 @@ import {
   suggestSiteTestRouteParams,
   type ConfigData,
   type DerivedSite,
+  type SiteConfigWriteOperation,
   type SiteDeletePlan,
   type SiteHealthTone,
   type SiteTlsMode,
 } from "@/helpers/sites";
 import useConfigState, {
   isConfigConflictError,
+  type BatchDeleteOp,
+  type BatchUpsertOp,
   type CertificateInfo,
   type ConfigConflictDetail,
 } from "@/states/config";
@@ -204,23 +216,23 @@ function EditSiteDialogContent({
   site,
   config,
   certificateInfos,
-  onClose,
+  dirtyRef,
+  onRequestClose,
+  onSavedClose,
   onConflict,
 }: {
   site: DerivedSite;
   config: ConfigData;
   certificateInfos: Record<string, CertificateInfo>;
-  onClose: () => void;
+  dirtyRef: React.MutableRefObject<boolean>;
+  onRequestClose: () => void;
+  onSavedClose: () => void;
   onConflict: (state: ConflictPromptState) => void;
 }) {
   const sitesI18n = useI18n("sites");
   const commonI18n = useI18n();
-  const [update, remove, getCertificateInfos] = useConfigState(
-    useShallow((state) => [
-      state.update,
-      state.remove,
-      state.getCertificateInfos,
-    ]),
+  const [batchUpdate, getCertificateInfos] = useConfigState(
+    useShallow((state) => [state.batchUpdate, state.getCertificateInfos]),
   );
 
   const initialDefaults = React.useMemo(
@@ -264,6 +276,31 @@ function EditSiteDialogContent({
     () => Object.keys(config.certificates || {}).sort(),
     [config.certificates],
   );
+
+  const baselineDefaults = React.useMemo(
+    () => inspectSiteEditDefaults(config, site, targetLocation),
+    [config, site, targetLocation],
+  );
+  const baselineDomains = baselineDefaults.domains.join(", ");
+  const baselineUpstreams = baselineDefaults.upstreamAddrs.join(", ");
+  const baselineExistingCert =
+    baselineDefaults.existingCertName || existingCertNames[0] || "";
+  const isDirty =
+    domainsInput.trim() !== baselineDomains.trim() ||
+    path.trim() !== baselineDefaults.path.trim() ||
+    upstreamAddrsInput.trim() !== baselineUpstreams.trim() ||
+    tlsMode !== baselineDefaults.tlsMode ||
+    (tlsMode === "existing" && existingCertName !== baselineExistingCert) ||
+    (tlsMode === "custom" &&
+      (tlsCert.trim() !== baselineDefaults.tlsCert.trim() ||
+        tlsKey.trim() !== baselineDefaults.tlsKey.trim())) ||
+    enableCompression !== baselineDefaults.enableCompression ||
+    enableSecurityHeaders !== baselineDefaults.enableSecurityHeaders ||
+    enableAutoBan !== baselineDefaults.enableAutoBan;
+
+  React.useEffect(() => {
+    dirtyRef.current = isDirty;
+  }, [dirtyRef, isDirty]);
 
   const activeLocMeta =
     site.locations.find((l) => l.name === targetLocation) || site.locations[0];
@@ -350,16 +387,36 @@ function EditSiteDialogContent({
 
     if (ops.length === 0) {
       toast.info(sitesI18n("editNoChanges"));
-      onClose();
+      onSavedClose();
       return;
     }
 
+    const upserts: BatchUpsertOp[] = ops
+      .filter(
+        (
+          op,
+        ): op is SiteConfigWriteOperation & {
+          data: Record<string, unknown>;
+        } => op.action === "update" && Boolean(op.data),
+      )
+      .map((op) => ({
+        category: op.category,
+        name: op.name,
+        config: op.data,
+      }));
+    const deletes: BatchDeleteOp[] = ops
+      .filter((op) => op.action === "remove")
+      .map((op) => ({
+        category: op.category,
+        name: op.name,
+      }));
+
     const runSave = async () => {
-      await applySiteEditOperations(
-        ops,
-        { update, remove },
-        () => useConfigState.getState().data,
-      );
+      await batchUpdate({
+        upserts,
+        deletes,
+        remark: `edit site ${site.id}`,
+      });
       await getCertificateInfos().catch(() => undefined);
     };
 
@@ -367,7 +424,7 @@ function EditSiteDialogContent({
     try {
       await runSave();
       toast.success(sitesI18n("editSuccess"));
-      onClose();
+      onSavedClose();
     } catch (err) {
       if (isConfigConflictError(err)) {
         const failedOp = ops.find(
@@ -382,7 +439,7 @@ function EditSiteDialogContent({
           retry: async () => {
             await runSave();
             toast.success(sitesI18n("editSuccess"));
-            onClose();
+            onSavedClose();
           },
         });
       } else {
@@ -687,7 +744,7 @@ function EditSiteDialogContent({
         <Button
           type="button"
           variant="outline"
-          onClick={onClose}
+          onClick={onRequestClose}
           disabled={saving}
         >
           {commonI18n("cancel")}
@@ -751,9 +808,7 @@ function DeleteSiteDialogContent({
 }) {
   const sitesI18n = useI18n("sites");
   const commonI18n = useI18n();
-  const [update, remove] = useConfigState(
-    useShallow((state) => [state.update, state.remove]),
-  );
+  const batchUpdate = useConfigState((state) => state.batchUpdate);
   const [deleting, setDeleting] = React.useState(false);
 
   const plan: SiteDeletePlan = React.useMemo(
@@ -772,12 +827,48 @@ function DeleteSiteDialogContent({
     ? site.id
     : site.domains.join(", ") || site.id;
 
-  const runDelete = async () => {
-    await executeSiteDeletePlan(
-      plan,
-      { update, remove },
-      () => useConfigState.getState().data,
+  const upserts: BatchUpsertOp[] = [];
+  for (const srvUpdate of plan.serversToUpdate) {
+    const currentSrv = config.servers?.[srvUpdate.name];
+    if (!currentSrv) {
+      continue;
+    }
+    const removeSet = new Set(srvUpdate.removedLocations);
+    const nextLocations = (currentSrv.locations || []).filter(
+      (loc) => !removeSet.has(loc),
     );
+    if (nextLocations.length === (currentSrv.locations || []).length) {
+      continue;
+    }
+    upserts.push({
+      category: "server",
+      name: srvUpdate.name,
+      config: {
+        ...currentSrv,
+        locations: nextLocations,
+      },
+    });
+  }
+  const deletes: BatchDeleteOp[] = [
+    ...plan.serversToDelete.map((name) => ({ category: "server", name })),
+    ...plan.locationsToDelete.map((name) => ({ category: "location", name })),
+    ...plan.pluginsToDelete.map((name) => ({ category: "plugin", name })),
+    ...plan.upstreamsToDelete.map((name) => ({ category: "upstream", name })),
+    ...plan.certificatesToDelete.map((name) => ({
+      category: "certificate",
+      name,
+    })),
+  ];
+
+  const runDelete = async () => {
+    if (upserts.length === 0 && deletes.length === 0) {
+      return;
+    }
+    await batchUpdate({
+      upserts,
+      deletes,
+      remark: `delete site ${site.id}`,
+    });
   };
 
   const handleConfirmDelete = async () => {
@@ -934,12 +1025,14 @@ function SiteCard({
   config,
   readOnly,
   onEdit,
+  onPresets,
   onDelete,
 }: {
   site: DerivedSite;
   config: ConfigData;
   readOnly: boolean;
   onEdit: (site: DerivedSite) => void;
+  onPresets: (site: DerivedSite) => void;
   onDelete: (site: DerivedSite) => void;
 }) {
   const sitesI18n = useI18n("sites");
@@ -1332,12 +1425,16 @@ function SiteCard({
                 <Pencil className="size-3.5" />
                 {sitesI18n("actionEdit")}
               </Button>
-              <PluginPresetDialog
-                defaultLocations={site.locations.map((l) => l.name)}
+              <Button
+                type="button"
                 variant="outline"
                 size="sm"
-                triggerLabel={sitesI18n("actionPresets")}
-              />
+                className="cursor-pointer gap-1.5"
+                onClick={() => onPresets(site)}
+              >
+                <Layers className="size-3.5" />
+                {sitesI18n("actionPresets")}
+              </Button>
             </>
           )}
           <Button
@@ -1373,6 +1470,7 @@ function SiteCard({
 
 export default function Sites() {
   const sitesI18n = useI18n("sites");
+  const commonI18n = useI18n();
   const [searchParams, setSearchParams] = useSearchParams();
   const [
     config,
@@ -1408,6 +1506,11 @@ export default function Sites() {
   const [filterMode, setFilterMode] = React.useState<SiteFilterMode>("all");
   const [editingSiteId, setEditingSiteId] = React.useState<string | null>(null);
   const [editSeq, setEditSeq] = React.useState(0);
+  const editDirtyRef = React.useRef(false);
+  const [discardEditOpen, setDiscardEditOpen] = React.useState(false);
+  const [presetTargetSiteId, setPresetTargetSiteId] = React.useState<
+    string | null
+  >(null);
   const [deletingSiteId, setDeletingSiteId] = React.useState<string | null>(
     null,
   );
@@ -1500,6 +1603,9 @@ export default function Sites() {
   const editingSite = editingSiteId
     ? sites.find((s) => s.id === editingSiteId) || null
     : null;
+  const presetTargetSite = presetTargetSiteId
+    ? sites.find((s) => s.id === presetTargetSiteId) || null
+    : null;
   const deletingSite = deletingSiteId
     ? sites.find((s) => s.id === deletingSiteId) || null
     : null;
@@ -1526,29 +1632,31 @@ export default function Sites() {
       title={sitesI18n("title")}
       description={sitesI18n("summary", { count: sites.length })}
       actions={
-        <div className="flex flex-wrap items-center gap-2">
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            className="cursor-pointer gap-1.5"
-            onClick={handleOpenDockerDialog}
-          >
-            <Container className="size-3.5" />
-            {sitesI18n("discoverDockerBtn")}
-          </Button>
-          {!basicInfo.read_only && sites.length > 0 && (
-            <>
-              <Button variant="outline" size="sm" asChild>
-                <Link to={`${CONFIG}?tab=import&format=nginx`}>
-                  <FileUp className="size-3.5" />
-                  {sitesI18n("importCta")}
-                </Link>
-              </Button>
-              <QuickSiteWizard size="sm" />
-            </>
-          )}
-        </div>
+        !basicInfo.read_only ? (
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="cursor-pointer gap-1.5"
+              onClick={handleOpenDockerDialog}
+            >
+              <Container className="size-3.5" />
+              {sitesI18n("discoverDockerBtn")}
+            </Button>
+            {sites.length > 0 && (
+              <>
+                <Button variant="outline" size="sm" asChild>
+                  <Link to={`${CONFIG}?tab=import&format=nginx`}>
+                    <FileUp className="size-3.5" />
+                    {sitesI18n("importCta")}
+                  </Link>
+                </Button>
+                <QuickSiteWizard size="sm" />
+              </>
+            )}
+          </div>
+        ) : undefined
       }
     >
       {unmountedLocations.length > 0 && (
@@ -1585,18 +1693,18 @@ export default function Sites() {
                     {sitesI18n("importCta")}
                   </Link>
                 </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="cursor-pointer gap-1.5"
+                  onClick={handleOpenDockerDialog}
+                >
+                  <Container className="size-3.5" />
+                  {sitesI18n("discoverDockerBtn")}
+                </Button>
               </>
             )}
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              className="cursor-pointer gap-1.5"
-              onClick={handleOpenDockerDialog}
-            >
-              <Container className="size-3.5" />
-              {sitesI18n("discoverDockerBtn")}
-            </Button>
           </div>
         </div>
       ) : (
@@ -1691,9 +1799,11 @@ export default function Sites() {
                   config={config}
                   readOnly={basicInfo.read_only}
                   onEdit={(target) => {
+                    editDirtyRef.current = false;
                     setEditingSiteId(target.id);
                     setEditSeq((n) => n + 1);
                   }}
+                  onPresets={(target) => setPresetTargetSiteId(target.id)}
                   onDelete={(target) => setDeletingSiteId(target.id)}
                 />
               ))}
@@ -1706,7 +1816,11 @@ export default function Sites() {
         open={Boolean(editingSite)}
         onOpenChange={(open) => {
           if (!open) {
-            setEditingSiteId(null);
+            if (editDirtyRef.current) {
+              setDiscardEditOpen(true);
+            } else {
+              setEditingSiteId(null);
+            }
           }
         }}
       >
@@ -1717,12 +1831,69 @@ export default function Sites() {
               site={editingSite}
               config={config}
               certificateInfos={certificateInfos}
-              onClose={() => setEditingSiteId(null)}
+              dirtyRef={editDirtyRef}
+              onRequestClose={() => {
+                if (editDirtyRef.current) {
+                  setDiscardEditOpen(true);
+                } else {
+                  setEditingSiteId(null);
+                }
+              }}
+              onSavedClose={() => {
+                editDirtyRef.current = false;
+                setDiscardEditOpen(false);
+                setEditingSiteId(null);
+              }}
               onConflict={(nextConflict) => setConflictState(nextConflict)}
             />
           )}
         </DialogContent>
       </Dialog>
+
+      <AlertDialog open={discardEditOpen} onOpenChange={setDiscardEditOpen}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              {commonI18n("discardChangesTitle", {
+                defaultValue: "Discard unsaved changes?",
+              })}
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              {commonI18n("discardChangesDesc", {
+                defaultValue: "Closing now will discard your unsaved edits.",
+              })}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel className="cursor-pointer">
+              {commonI18n("cancel")}
+            </AlertDialogCancel>
+            <AlertDialogAction
+              className="cursor-pointer"
+              onClick={() => {
+                editDirtyRef.current = false;
+                setDiscardEditOpen(false);
+                setEditingSiteId(null);
+              }}
+            >
+              {commonI18n("confirm")}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <PluginPresetDialog
+        hideTrigger
+        open={Boolean(presetTargetSite)}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen) {
+            setPresetTargetSiteId(null);
+          }
+        }}
+        defaultLocations={
+          presetTargetSite ? presetTargetSite.locations.map((l) => l.name) : []
+        }
+      />
 
       <Dialog
         open={Boolean(deletingSite)}

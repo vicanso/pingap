@@ -80,7 +80,7 @@ export function ConfigDiffDialog({
         }
       }}
     >
-      <DialogContent className="flex max-h-[85vh] flex-col gap-4 sm:max-w-3xl">
+      <DialogContent className="flex max-h-[85dvh] flex-col gap-4 sm:max-w-3xl">
         <DialogHeader>
           <DialogTitle>{title || t("diffDialog.title")}</DialogTitle>
           <DialogDescription>
@@ -157,7 +157,7 @@ export function ConfigDiffDialog({
                 {t("diffDialog.noDiff")}
               </div>
             ) : (
-              <pre className="machine min-h-[64px] max-h-[42vh] overflow-auto overscroll-contain rounded-md border border-border bg-muted/30 p-3 text-xs leading-relaxed whitespace-pre-wrap">
+              <pre className="machine min-h-[64px] max-h-[42vh] overflow-auto overscroll-contain rounded-md border border-border bg-muted/30 p-3 text-xs leading-relaxed break-all whitespace-pre-wrap">
                 {diffLines.map((line, idx) =>
                   line === "" ? (
                     <div key={idx} className="h-2" />

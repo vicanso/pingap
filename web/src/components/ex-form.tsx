@@ -128,13 +128,96 @@ export interface ExFormItem {
   presets?: { label: string; value: string }[];
   /** Show an inline user:password -> Base64 encoder helper on TEXTS inputs. */
   credentialHelper?: boolean;
+  /** Show a subtle badge indicating changes to this field require a restart. */
+  restartRequired?: boolean;
+  /** Forward half-filled KV_LIST rows instead of omitting them so Zod can validate. */
+  emitIncomplete?: boolean;
   defaultValue: string[] | string | number | boolean | null | undefined;
 }
 
-function FieldLabel({ label, tips }: { label: string; tips?: string }) {
+function isUnsetValue(value: unknown): boolean {
+  return value === undefined || value === null || value === "";
+}
+
+function isFieldEqual(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) {
+    return true;
+  }
+  if (isUnsetValue(a) && isUnsetValue(b)) {
+    return true;
+  }
+  if (
+    (a == null && Array.isArray(b) && b.length === 0) ||
+    (b == null && Array.isArray(a) && a.length === 0)
+  ) {
+    return true;
+  }
+  if (Array.isArray(a) && Array.isArray(b)) {
+    if (a.length !== b.length) {
+      return false;
+    }
+    for (let i = 0; i < a.length; i += 1) {
+      if (!isFieldEqual(a[i], b[i])) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (
+    a !== null &&
+    b !== null &&
+    typeof a === "object" &&
+    typeof b === "object" &&
+    !Array.isArray(a) &&
+    !Array.isArray(b)
+  ) {
+    const objA = a as Record<string, unknown>;
+    const objB = b as Record<string, unknown>;
+    const keys = new Set([...Object.keys(objA), ...Object.keys(objB)]);
+    for (const k of keys) {
+      if (!isFieldEqual(objA[k], objB[k])) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
+function toFormFieldValue(
+  category: ExFormItemCategory | undefined,
+  value: unknown,
+): unknown {
+  if (value == null) {
+    switch (category) {
+      case ExFormItemCategory.NUMBER:
+      case ExFormItemCategory.TEXTAREA:
+      case ExFormItemCategory.PASSWORD:
+      case ExFormItemCategory.TEXT:
+        return "";
+      default:
+        return value;
+    }
+  }
+  if (category === ExFormItemCategory.NUMBER) {
+    return String(value);
+  }
+  return value;
+}
+
+function FieldLabel({
+  label,
+  tips,
+  restartRequired,
+}: {
+  label: string;
+  tips?: string;
+  restartRequired?: boolean;
+}) {
+  const { t } = useTranslation();
   const [pinnedOpen, setPinnedOpen] = React.useState(false);
 
-  if (!tips) {
+  if (!tips && !restartRequired) {
     return <FormLabel>{label}</FormLabel>;
   }
   // Keep the help control outside <FormLabel> so it is not folded into the
@@ -142,37 +225,44 @@ function FieldLabel({ label, tips }: { label: string; tips?: string }) {
   // mobile/touch users can read guidance while typing.
   return (
     <div>
-      <div className="flex items-center gap-1.5">
+      <div className="flex flex-wrap items-center gap-1.5">
         <FormLabel className="!mt-0">{label}</FormLabel>
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <button
-              type="button"
-              aria-expanded={pinnedOpen}
-              className={cn(
-                "inline-flex size-4 shrink-0 cursor-help items-center justify-center rounded-sm outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring",
-                pinnedOpen
-                  ? "text-primary"
-                  : "text-muted-foreground hover:text-foreground",
-              )}
-              aria-label="Help"
-              onClick={(e) => {
-                e.preventDefault();
-                setPinnedOpen((prev) => !prev);
-              }}
+        {restartRequired && (
+          <span className="inline-flex items-center rounded border border-warn/35 bg-warn/12 px-1.5 py-0.5 text-[10.5px] leading-none font-medium text-warn">
+            {t("restartRequiredBadge", { defaultValue: "Restart required" })}
+          </span>
+        )}
+        {tips && (
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <button
+                type="button"
+                aria-expanded={pinnedOpen}
+                className={cn(
+                  "inline-flex size-4 shrink-0 cursor-help items-center justify-center rounded-sm outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring",
+                  pinnedOpen
+                    ? "text-primary"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+                aria-label={t("helpLabel", { defaultValue: "Help" })}
+                onClick={(e) => {
+                  e.preventDefault();
+                  setPinnedOpen((prev) => !prev);
+                }}
+              >
+                <CircleHelp className="size-3.5" strokeWidth={1.8} />
+              </button>
+            </TooltipTrigger>
+            <TooltipContent
+              side="top"
+              className="max-w-xs border border-border bg-popover text-xs leading-relaxed text-popover-foreground shadow-md"
             >
-              <CircleHelp className="size-3.5" strokeWidth={1.8} />
-            </button>
-          </TooltipTrigger>
-          <TooltipContent
-            side="top"
-            className="max-w-xs border border-border bg-popover text-xs leading-relaxed text-popover-foreground shadow-md"
-          >
-            {tips}
-          </TooltipContent>
-        </Tooltip>
+              {tips}
+            </TooltipContent>
+          </Tooltip>
+        )}
       </div>
-      {pinnedOpen && (
+      {tips && pinnedOpen && (
         <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
           {tips}
         </p>
@@ -187,13 +277,15 @@ function PresetChips({
   onPick,
 }: {
   presets: { label: string; value: string }[];
-  currentValue?: string;
+  currentValue?: string | string[];
   onPick: (value: string) => void;
 }) {
   return (
     <div className="flex flex-wrap items-center gap-1.5 pt-1">
       {presets.map((preset) => {
-        const active = currentValue === preset.value;
+        const active = Array.isArray(currentValue)
+          ? currentValue.includes(preset.value)
+          : currentValue === preset.value;
         return (
           <button
             key={`${preset.label}-${preset.value}`}
@@ -314,32 +406,21 @@ export function ExForm({
     {} as Record<string, unknown>,
   );
   const updatedValuesRef = React.useRef<Record<string, unknown>>({});
+  const formElRef = React.useRef<HTMLFormElement>(null);
   const [updatedCount, setUpdatedCount] = React.useState(0);
   const [resetNonce, setResetNonce] = React.useState(0);
+  const [overrideDefaults, setOverrideDefaults] = React.useState<
+    Record<string, unknown>
+  >({});
+  const [presetAppliedValues, setPresetAppliedValues] = React.useState<
+    Record<string, { nonce: number; value: string[] }>
+  >({});
   const defaultValues: Record<string, unknown> = {};
   const originalValues: Record<string, unknown> = {};
   items.forEach((item) => {
-    let { defaultValue } = item;
+    const { defaultValue } = item;
     originalValues[item.name] = defaultValue;
-    if (defaultValue == null) {
-      switch (item.category) {
-        case ExFormItemCategory.NUMBER:
-        case ExFormItemCategory.TEXTAREA:
-        case ExFormItemCategory.PASSWORD:
-        case ExFormItemCategory.TEXT: {
-          defaultValue = "";
-          break;
-        }
-      }
-    } else {
-      switch (item.category) {
-        case ExFormItemCategory.NUMBER: {
-          defaultValue = defaultValue.toString();
-          break;
-        }
-      }
-    }
-    defaultValues[item.name] = defaultValue;
+    defaultValues[item.name] = toFormFieldValue(item.category, defaultValue);
   });
   const setUpdated = (key: string, value: unknown) => {
     if (readOnly) {
@@ -349,7 +430,7 @@ export function ExForm({
     // keeping sibling state setters and `onValueChange` outside any state
     // updater (React 19 forbids cross-component updates during render).
     const nextValues = { ...updatedValuesRef.current };
-    if (Object.is(originalValues[key], value)) {
+    if (isFieldEqual(originalValues[key], value)) {
       delete nextValues[key];
     } else {
       nextValues[key] = value;
@@ -368,12 +449,24 @@ export function ExForm({
       if (readOnly) {
         return;
       }
+      const appliedKeys = Object.keys(values);
+      if (
+        defaultShow > 0 &&
+        showCount < maxCount &&
+        appliedKeys.some((key) => {
+          const idx = items.findIndex((item) => item.name === key);
+          return idx >= showCount;
+        })
+      ) {
+        setShowCount(maxCount);
+      }
       const nextValues = { ...updatedValuesRef.current };
       for (const [key, value] of Object.entries(values)) {
-        form.setValue(key, value, {
+        const item = items.find((i) => i.name === key);
+        form.setValue(key, toFormFieldValue(item?.category, value), {
           shouldValidate: form.formState.isSubmitted,
         });
-        if (Object.is(originalValues[key], value)) {
+        if (isFieldEqual(originalValues[key], value)) {
           delete nextValues[key];
         } else {
           nextValues[key] = value;
@@ -382,6 +475,9 @@ export function ExForm({
       updatedValuesRef.current = nextValues;
       setUpdatedValues(nextValues);
       setUpdatedCount(Object.keys(nextValues).length);
+      setOverrideDefaults({ ...nextValues });
+      setPresetAppliedValues({});
+      setResetNonce((prev) => prev + 1);
       onValueChange?.(nextValues);
     },
   }));
@@ -523,6 +619,25 @@ export function ExForm({
       setShowCount(maxCount);
     }
     toast.error(t("validation.checkFields"));
+    const firstKey =
+      items.find((item) => errorKeys.includes(item.name))?.name ?? errorKeys[0];
+    if (firstKey) {
+      window.requestAnimationFrame(() => {
+        const container = formElRef.current;
+        const wrapper = container?.querySelector<HTMLElement>(
+          `[data-field-name="${CSS.escape(firstKey)}"]`,
+        );
+        const focusable = wrapper?.querySelector<HTMLElement>(
+          'input:not([disabled]), textarea:not([disabled]), select:not([disabled]), button:not([disabled]), [role="combobox"]:not([disabled]), [role="radio"]:not([disabled])',
+        );
+        if (focusable) {
+          focusable.focus();
+          focusable.scrollIntoView({ block: "nearest" });
+        } else {
+          form.setFocus(firstKey);
+        }
+      });
+    }
   }
 
   const shortcutSubmitRef = React.useRef<() => void>(() => {});
@@ -633,6 +748,10 @@ export function ExForm({
       updatedValuesRef.current = {};
       setUpdatedValues({});
       setUpdatedCount(0);
+      setOverrideDefaults({});
+      setPresetAppliedValues({});
+      form.reset(defaultValues);
+      setResetNonce((prev) => prev + 1);
       await reloadLatest();
       setConflictOpen(false);
       setConflictState(null);
@@ -716,8 +835,15 @@ export function ExForm({
     if (item.span) {
       fieldClass = `col-span-${isMobile ? 1 : item.span}`;
     }
+    const fieldReadOnly = Boolean(readOnly || item.readOnly);
+    const effectiveDefaultValue = Object.prototype.hasOwnProperty.call(
+      overrideDefaults,
+      item.name,
+    )
+      ? overrideDefaults[item.name]
+      : item.defaultValue;
     const field = (
-      <div key={item.name} className={fieldClass}>
+      <div key={item.name} data-field-name={item.name} className={fieldClass}>
         <FormField
           name={item.name}
           control={form.control}
@@ -726,28 +852,40 @@ export function ExForm({
               case ExFormItemCategory.PLUGIN_CATEGORY: {
                 const selectedValue =
                   (field.value as string | undefined) ??
-                  (item.defaultValue as string) ??
+                  (effectiveDefaultValue as string) ??
                   "";
                 return (
                   <FormItem>
-                    <FieldLabel label={item.label} tips={item.tips} />
+                    <FieldLabel
+                      label={item.label}
+                      tips={item.tips}
+                      restartRequired={item.restartRequired}
+                    />
                     <FormControl>
                       <PluginCategoryPicker
                         options={item.options || []}
-                        disabled={item.readOnly || false}
+                        disabled={fieldReadOnly}
                         value={selectedValue}
                         onChange={(value) => {
-                          form.setValue(item.name, value);
+                          if (fieldReadOnly) {
+                            return;
+                          }
+                          form.setValue(item.name, value, {
+                            shouldValidate: form.formState.isSubmitted,
+                          });
                           setUpdated(item.name, value);
                         }}
                       />
                     </FormControl>
+                    <FormMessage />
                   </FormItem>
                 );
               }
               case ExFormItemCategory.RADIOS: {
                 const rawValue =
-                  field.value !== undefined ? field.value : item.defaultValue;
+                  field.value !== undefined
+                    ? field.value
+                    : effectiveDefaultValue;
                 const selectedOption =
                   getOption(
                     rawValue as string | number | boolean | null | undefined,
@@ -766,7 +904,7 @@ export function ExForm({
                           checked
                             ? "border-primary/60 bg-primary/[0.06] font-medium text-foreground"
                             : "border-border bg-card text-muted-foreground hover:border-foreground/25 hover:text-foreground",
-                          item.readOnly && "pointer-events-none opacity-60",
+                          fieldReadOnly && "pointer-events-none opacity-60",
                         )}
                       >
                         <RadioGroupItem value={opt.option} id={id} />
@@ -777,21 +915,31 @@ export function ExForm({
                 );
                 return (
                   <FormItem>
-                    <FieldLabel label={item.label} tips={item.tips} />
+                    <FieldLabel
+                      label={item.label}
+                      tips={item.tips}
+                      restartRequired={item.restartRequired}
+                    />
                     <FormControl>
                       <RadioGroup
-                        disabled={item.readOnly || false}
+                        disabled={fieldReadOnly}
                         value={selectedOption}
                         className="flex flex-wrap items-center gap-2 pt-1.5"
                         onValueChange={(option) => {
+                          if (fieldReadOnly) {
+                            return;
+                          }
                           const value = getOptionValue(option, item.options);
-                          form.setValue(item.name, value);
+                          form.setValue(item.name, value, {
+                            shouldValidate: form.formState.isSubmitted,
+                          });
                           setUpdated(item.name, value);
                         }}
                       >
                         {radios}
                       </RadioGroup>
                     </FormControl>
+                    <FormMessage />
                   </FormItem>
                 );
               }
@@ -805,12 +953,20 @@ export function ExForm({
 
                 return (
                   <FormItem>
-                    <FieldLabel label={item.label} tips={item.tips} />
+                    <FieldLabel
+                      label={item.label}
+                      tips={item.tips}
+                      restartRequired={item.restartRequired}
+                    />
                     <FormControl>
                       <MultiSelect
-                        defaultValue={(item.defaultValue || []) as string[]}
+                        disabled={fieldReadOnly}
+                        defaultValue={(effectiveDefaultValue || []) as string[]}
                         options={options || []}
                         onValueChange={(values) => {
+                          if (fieldReadOnly) {
+                            return;
+                          }
                           form.setValue(item.name, values, {
                             shouldValidate: form.formState.isSubmitted,
                           });
@@ -825,7 +981,9 @@ export function ExForm({
               }
               case ExFormItemCategory.SELECT: {
                 const rawValue =
-                  field.value !== undefined ? field.value : item.defaultValue;
+                  field.value !== undefined
+                    ? field.value
+                    : effectiveDefaultValue;
                 const selectedOption =
                   getOption(
                     rawValue as string | number | boolean | null | undefined,
@@ -843,23 +1001,32 @@ export function ExForm({
                 });
                 return (
                   <FormItem>
-                    <FieldLabel label={item.label} tips={item.tips} />
-                    <FormControl>
-                      <Select
-                        disabled={item.readOnly || false}
-                        value={selectedOption}
-                        onValueChange={(option) => {
-                          const value = getOptionValue(option, item.options);
-                          form.setValue(item.name, value);
-                          setUpdated(item.name, value);
-                        }}
-                      >
+                    <FieldLabel
+                      label={item.label}
+                      tips={item.tips}
+                      restartRequired={item.restartRequired}
+                    />
+                    <Select
+                      disabled={fieldReadOnly}
+                      value={selectedOption}
+                      onValueChange={(option) => {
+                        if (fieldReadOnly) {
+                          return;
+                        }
+                        const value = getOptionValue(option, item.options);
+                        form.setValue(item.name, value, {
+                          shouldValidate: form.formState.isSubmitted,
+                        });
+                        setUpdated(item.name, value);
+                      }}
+                    >
+                      <FormControl>
                         <SelectTrigger className="w-full">
                           <SelectValue placeholder={item.placeholder} />
                         </SelectTrigger>
-                        <SelectContent>{options}</SelectContent>
-                      </Select>
-                    </FormControl>
+                      </FormControl>
+                      <SelectContent>{options}</SelectContent>
+                    </Select>
                     <FormMessage />
                   </FormItem>
                 );
@@ -868,15 +1035,23 @@ export function ExForm({
                 const placeholders = item.placeholder.split(" : ");
                 return (
                   <FormItem>
-                    <FieldLabel label={item.label} tips={item.tips} />
+                    <FieldLabel
+                      label={item.label}
+                      tips={item.tips}
+                      restartRequired={item.restartRequired}
+                    />
                     <FormControl>
                       <InputSelect
-                        defaultValue={item.defaultValue as string}
+                        disabled={fieldReadOnly}
+                        defaultValue={effectiveDefaultValue as string}
                         value={(field.value as string) ?? ""}
                         name={item.name}
                         selectPlaceholder={placeholders[0]}
                         inputPlaceholder={placeholders[1]}
                         onValueChange={(option) => {
+                          if (fieldReadOnly) {
+                            return;
+                          }
                           form.setValue(item.name, option, {
                             shouldValidate: form.formState.isSubmitted,
                           });
@@ -885,7 +1060,7 @@ export function ExForm({
                         options={item.options}
                       />
                     </FormControl>
-                    {!readOnly && !item.readOnly && item.presets?.length ? (
+                    {!fieldReadOnly && item.presets?.length ? (
                       <PresetChips
                         presets={item.presets}
                         currentValue={(field.value as string) ?? ""}
@@ -904,14 +1079,25 @@ export function ExForm({
               case ExFormItemCategory.TEXTAREA: {
                 return (
                   <FormItem>
-                    <FieldLabel label={item.label} tips={item.tips} />
+                    <FieldLabel
+                      label={item.label}
+                      tips={item.tips}
+                      restartRequired={item.restartRequired}
+                    />
                     <FormControl>
                       <Textarea
                         placeholder={item.placeholder}
                         rows={item.rows}
-                        readOnly={item.readOnly}
-                        defaultValue={(item.defaultValue as string) || ""}
+                        readOnly={fieldReadOnly}
+                        disabled={fieldReadOnly}
+                        autoCapitalize="none"
+                        autoCorrect="off"
+                        spellCheck={false}
+                        defaultValue={(effectiveDefaultValue as string) || ""}
                         onChange={(e) => {
+                          if (fieldReadOnly) {
+                            return;
+                          }
                           let value: string | null = e.target.value;
                           if (!item.notTrim) {
                             value = value.trim();
@@ -924,6 +1110,9 @@ export function ExForm({
                           });
                           setUpdated(item.name, value);
                         }}
+                        onBlur={field.onBlur}
+                        name={field.name}
+                        ref={field.ref}
                       />
                     </FormControl>
                     <FormMessage />
@@ -933,21 +1122,34 @@ export function ExForm({
               case ExFormItemCategory.NUMBER: {
                 return (
                   <FormItem>
-                    <FieldLabel label={item.label} tips={item.tips} />
+                    <FieldLabel
+                      label={item.label}
+                      tips={item.tips}
+                      restartRequired={item.restartRequired}
+                    />
                     <FormControl>
                       <Input
                         placeholder={item.placeholder}
-                        readOnly={item.readOnly}
-                        type="number"
-                        step={item.step}
-                        value={field.value as string}
+                        readOnly={fieldReadOnly}
+                        disabled={fieldReadOnly}
+                        type="text"
+                        inputMode="numeric"
+                        autoCapitalize="none"
+                        autoCorrect="off"
+                        spellCheck={false}
+                        value={(field.value as string) ?? ""}
                         onChange={(e) => {
+                          if (fieldReadOnly) {
+                            return;
+                          }
                           field.onChange(e);
-                          const value = e.target.value || "";
-                          if (!value) {
+                          const trimmed = e.target.value.trim();
+                          if (!trimmed) {
                             setUpdated(item.name, null);
+                          } else if (/^-?\d+(?:\.\d+)?$/.test(trimmed)) {
+                            setUpdated(item.name, Number(trimmed));
                           } else {
-                            setUpdated(item.name, Number(value));
+                            setUpdated(item.name, trimmed);
                           }
                         }}
                         onBlur={field.onBlur}
@@ -963,17 +1165,28 @@ export function ExForm({
                 const placeholders = item.placeholder.split(" : ");
                 return (
                   <FormItem>
-                    <FieldLabel label={item.label} tips={item.tips} />
+                    <FieldLabel
+                      label={item.label}
+                      tips={item.tips}
+                      restartRequired={item.restartRequired}
+                    />
                     <FormControl>
                       <KvInputs
+                        disabled={fieldReadOnly}
+                        emitIncomplete={item.emitIncomplete}
                         cols={item.cols}
                         separator={item.separator}
-                        defaultValue={(item.defaultValue || []) as string[]}
+                        defaultValue={(effectiveDefaultValue || []) as string[]}
                         keyPlaceholder={placeholders[0]}
                         valuePlaceholder={placeholders[1]}
                         onValueChange={(values) => {
+                          if (fieldReadOnly) {
+                            return;
+                          }
                           setUpdated(item.name, values);
-                          form.setValue(item.name, values);
+                          form.setValue(item.name, values, {
+                            shouldValidate: form.formState.isSubmitted,
+                          });
                         }}
                       />
                     </FormControl>
@@ -982,15 +1195,33 @@ export function ExForm({
                 );
               }
               case ExFormItemCategory.TEXTS: {
+                const presetState = presetAppliedValues[item.name];
+                const currentList = (
+                  (field.value as string[] | undefined) ??
+                  (effectiveDefaultValue as string[] | undefined) ??
+                  []
+                ).filter(Boolean);
                 return (
                   <FormItem>
-                    <FieldLabel label={item.label} tips={item.tips} />
+                    <FieldLabel
+                      label={item.label}
+                      tips={item.tips}
+                      restartRequired={item.restartRequired}
+                    />
                     <FormControl>
                       <Inputs
-                        defaultValue={(item.defaultValue || []) as string[]}
+                        key={presetState?.nonce ?? 0}
+                        disabled={fieldReadOnly}
+                        defaultValue={
+                          presetState?.value ??
+                          ((effectiveDefaultValue || []) as string[])
+                        }
                         placeholder={item.placeholder}
                         credentialHelper={item.credentialHelper}
                         onValueChange={(values) => {
+                          if (fieldReadOnly) {
+                            return;
+                          }
                           form.setValue(item.name, values, {
                             shouldValidate: form.formState.isSubmitted,
                           });
@@ -998,26 +1229,56 @@ export function ExForm({
                         }}
                       />
                     </FormControl>
+                    {!fieldReadOnly && item.presets?.length ? (
+                      <PresetChips
+                        presets={item.presets}
+                        currentValue={currentList}
+                        onPick={(val) => {
+                          const nextList = currentList.includes(val)
+                            ? currentList.filter((entry) => entry !== val)
+                            : [...currentList, val];
+                          form.setValue(item.name, nextList, {
+                            shouldValidate: form.formState.isSubmitted,
+                          });
+                          setUpdated(item.name, nextList);
+                          setPresetAppliedValues((prev) => ({
+                            ...prev,
+                            [item.name]: {
+                              nonce: (prev[item.name]?.nonce ?? 0) + 1,
+                              value: nextList,
+                            },
+                          }));
+                        }}
+                      />
+                    ) : null}
                     <FormMessage />
                   </FormItem>
                 );
               }
               case ExFormItemCategory.SORT_CHECKBOXS: {
-                const options = item.options?.map((item) => {
+                const options = item.options?.map((opt) => {
                   return {
-                    label: item.label,
-                    value: item.value as string,
-                    badge: item.badge,
+                    label: opt.label,
+                    value: opt.value as string,
+                    badge: opt.badge,
                   };
                 });
                 return (
                   <FormItem>
-                    <FieldLabel label={item.label} tips={item.tips} />
+                    <FieldLabel
+                      label={item.label}
+                      tips={item.tips}
+                      restartRequired={item.restartRequired}
+                    />
                     <FormControl>
                       <SortCheckboxs
+                        disabled={fieldReadOnly}
                         options={options || []}
-                        defaultValue={(item.defaultValue || []) as string[]}
+                        defaultValue={(effectiveDefaultValue || []) as string[]}
                         onValueChange={(values) => {
+                          if (fieldReadOnly) {
+                            return;
+                          }
                           form.setValue(item.name, values, {
                             shouldValidate: form.formState.isSubmitted,
                           });
@@ -1031,14 +1292,18 @@ export function ExForm({
               }
               case ExFormItemCategory.LABEL: {
                 const text =
-                  item.defaultValue !== undefined &&
-                  item.defaultValue !== null &&
-                  item.defaultValue !== ""
-                    ? String(item.defaultValue)
+                  effectiveDefaultValue !== undefined &&
+                  effectiveDefaultValue !== null &&
+                  effectiveDefaultValue !== ""
+                    ? String(effectiveDefaultValue)
                     : "—";
                 return (
                   <FormItem>
-                    <FieldLabel label={item.label} tips={item.tips} />
+                    <FieldLabel
+                      label={item.label}
+                      tips={item.tips}
+                      restartRequired={item.restartRequired}
+                    />
                     <div className="machine flex min-h-9 min-w-0 items-center rounded-md border border-border bg-muted/40 px-3 py-1.5 text-[13px] break-all text-foreground">
                       {text}
                     </div>
@@ -1048,11 +1313,19 @@ export function ExForm({
               case ExFormItemCategory.COMBINED_AUTHS: {
                 return (
                   <FormItem>
-                    <FieldLabel label={item.label} tips={item.tips} />
+                    <FieldLabel
+                      label={item.label}
+                      tips={item.tips}
+                      restartRequired={item.restartRequired}
+                    />
                     <FormControl>
                       <CombinedAuths
-                        defaultValue={item.defaultValue as []}
+                        disabled={fieldReadOnly}
+                        defaultValue={effectiveDefaultValue as []}
                         onValueChange={(value) => {
+                          if (fieldReadOnly) {
+                            return;
+                          }
                           form.setValue(item.name, value, {
                             shouldValidate: form.formState.isSubmitted,
                           });
@@ -1067,14 +1340,25 @@ export function ExForm({
               default: {
                 return (
                   <FormItem>
-                    <FieldLabel label={item.label} tips={item.tips} />
+                    <FieldLabel
+                      label={item.label}
+                      tips={item.tips}
+                      restartRequired={item.restartRequired}
+                    />
                     <FormControl>
                       <Input
                         type={item.category}
+                        autoCapitalize="none"
+                        autoCorrect="off"
+                        spellCheck={false}
                         placeholder={item.placeholder}
-                        readOnly={item.readOnly}
-                        value={field.value as string}
+                        readOnly={fieldReadOnly}
+                        disabled={fieldReadOnly}
+                        value={(field.value as string) ?? ""}
                         onChange={(e) => {
+                          if (fieldReadOnly) {
+                            return;
+                          }
                           field.onChange(e);
                           let value = e.target.value || "";
                           if (!item.notTrim) {
@@ -1087,7 +1371,7 @@ export function ExForm({
                         ref={field.ref}
                       />
                     </FormControl>
-                    {!readOnly && !item.readOnly && item.presets?.length ? (
+                    {!fieldReadOnly && item.presets?.length ? (
                       <PresetChips
                         presets={item.presets}
                         currentValue={(field.value as string) ?? ""}
@@ -1152,6 +1436,7 @@ export function ExForm({
       {/* 因为col-span是动态生成，因此先引入，否则tailwind并未编译该类 */}
       <span className="col-span-1 col-span-2 col-span-3 col-span-4 col-span-5 col-span-6 col-span-full" />
       <form
+        ref={formElRef}
         // Built inside the handler, not during render: onSubmit now touches a
         // ref, and calling handleSubmit() while rendering would read it there.
         onSubmit={(e) => form.handleSubmit(() => onSubmit(), onInvalid)(e)}
@@ -1215,6 +1500,8 @@ export function ExForm({
                 className="h-8 cursor-pointer px-2.5 text-xs has-[>svg]:px-2.5 sm:h-9 sm:px-4 sm:text-sm sm:has-[>svg]:px-3"
                 disabled={processing || previewing}
                 onClick={() => {
+                  setOverrideDefaults({});
+                  setPresetAppliedValues({});
                   form.reset(defaultValues);
                   updatedValuesRef.current = {};
                   setUpdatedValues({});

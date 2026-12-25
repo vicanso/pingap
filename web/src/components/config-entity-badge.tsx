@@ -1,3 +1,4 @@
+import { useTranslation } from "react-i18next";
 import { Badge } from "@/components/ui/badge";
 
 interface EntityBadgeProps {
@@ -8,13 +9,15 @@ interface EntityBadgeProps {
 
 /** Marks which entity a config form is editing, or that it is creating one. */
 export function EntityBadge({ name, isNew }: EntityBadgeProps) {
+  const { t } = useTranslation();
+
   if (isNew) {
     return (
       <Badge
         variant="outline"
         className="machine rounded-full border-primary/30 bg-primary/10 px-2 py-0 text-[11px] font-medium text-primary"
       >
-        new
+        {t("newBadge", { defaultValue: "new" })}
       </Badge>
     );
   }

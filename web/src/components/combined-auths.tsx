@@ -27,6 +27,7 @@ interface CombinedAuthsProps extends Omit<
   defaultValue?: CombinedAuth[];
   onValueChange: (values: CombinedAuth[]) => void;
   className?: string;
+  disabled?: boolean;
 }
 
 function buildAuthRows(defaultValue: CombinedAuth[]): CombinedAuthRow[] {
@@ -54,160 +55,255 @@ function buildAuthRows(defaultValue: CombinedAuth[]): CombinedAuthRow[] {
 export const CombinedAuths = React.forwardRef<
   HTMLDivElement,
   CombinedAuthsProps
->(({ defaultValue = [], className, onValueChange, ...props }, ref) => {
-  const { t } = useTranslation();
-  const pluginI18n = useI18n("plugin");
-  const [inputs, setInputs] = React.useState(() => buildAuthRows(defaultValue));
+>(
+  (
+    { defaultValue = [], className, onValueChange, disabled = false, ...props },
+    ref,
+  ) => {
+    const { t } = useTranslation();
+    const pluginI18n = useI18n("plugin");
+    const [inputs, setInputs] = React.useState(() =>
+      buildAuthRows(defaultValue),
+    );
 
-  const commit = (next: CombinedAuthRow[]) => {
-    setInputs(next);
-    const out: CombinedAuth[] = [];
-    next.forEach((item) => {
-      if (!item.app_id || !item.secret) {
+    const commit = (next: CombinedAuthRow[]) => {
+      if (disabled) {
         return;
       }
-      out.push({
-        app_id: item.app_id,
-        ip_list: item.ip_list,
-        secret: item.secret,
-        deviation: item.deviation,
+      setInputs(next);
+      const out: CombinedAuth[] = [];
+      next.forEach((item) => {
+        if (!item.app_id || !item.secret) {
+          return;
+        }
+        out.push({
+          app_id: item.app_id,
+          ip_list: item.ip_list,
+          secret: item.secret,
+          deviation: item.deviation,
+        });
       });
-    });
-    onValueChange(out);
-  };
+      onValueChange(out);
+    };
 
-  const updateRow = (
-    index: number,
-    patch: Partial<Omit<CombinedAuthRow, "id">>,
-  ) => {
-    const next = inputs.map((row, idx) =>
-      idx === index ? { ...row, ...patch } : row,
-    );
-    commit(next);
-  };
+    const updateRow = (
+      index: number,
+      patch: Partial<Omit<CombinedAuthRow, "id">>,
+    ) => {
+      if (disabled) {
+        return;
+      }
+      const next = inputs.map((row, idx) =>
+        idx === index ? { ...row, ...patch } : row,
+      );
+      commit(next);
+    };
 
-  const addRow = () => {
-    setInputs((prev) => [
-      ...prev,
-      {
-        id: random(),
-        app_id: "",
-        ip_list: [],
-        ipText: "",
-        secret: "",
-        deviation: 10,
-      },
-    ]);
-  };
+    const addRow = () => {
+      if (disabled) {
+        return;
+      }
+      setInputs((prev) => [
+        ...prev,
+        {
+          id: random(),
+          app_id: "",
+          ip_list: [],
+          ipText: "",
+          secret: "",
+          deviation: 10,
+        },
+      ]);
+    };
 
-  const removeRow = (index: number) => {
-    const next = inputs.filter((_, idx) => idx !== index);
-    commit(next);
-  };
+    const removeRow = (index: number) => {
+      if (disabled) {
+        return;
+      }
+      if (inputs.length === 1) {
+        const cleared: CombinedAuthRow[] = [
+          {
+            id: inputs[0].id,
+            app_id: "",
+            ip_list: [],
+            ipText: "",
+            secret: "",
+            deviation: 10,
+          },
+        ];
+        commit(cleared);
+        return;
+      }
+      const next = inputs.filter((_, idx) => idx !== index);
+      commit(next);
+    };
 
-  return (
-    <div className={cn("space-y-3", className)} ref={ref} {...props}>
-      {inputs.map((item, index) => (
-        <div
-          key={item.id}
-          className="rounded-lg border border-border bg-surface-subtle/40 p-4"
+    return (
+      <div className={cn("space-y-3", className)} ref={ref} {...props}>
+        {inputs.map((item, index) => {
+          const hasAnyInput = Boolean(
+            item.app_id ||
+            item.secret ||
+            item.ipText ||
+            item.deviation !== 10 ||
+            inputs.length > 1,
+          );
+          const isIncomplete = hasAnyInput && (!item.app_id || !item.secret);
+          return (
+            <div
+              key={item.id}
+              className={cn(
+                "rounded-lg border border-border bg-surface-subtle/40 p-4",
+                isIncomplete && "border-warn/50",
+              )}
+            >
+              <div className="mb-3 flex items-center justify-between gap-2">
+                <span className="figure text-xs font-medium text-muted-foreground">
+                  {pluginI18n("combinedAuthAuthParameters")} #{index + 1}
+                </span>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  disabled={disabled}
+                  aria-label={t("formControls.removeItem")}
+                  className="size-7 cursor-pointer text-muted-foreground hover:text-destructive"
+                  onClick={() => removeRow(index)}
+                >
+                  <Trash2 className="size-3.5" />
+                </Button>
+              </div>
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div className="space-y-1">
+                  <Label
+                    htmlFor={`${item.id}-app-id`}
+                    className="text-xs text-muted-foreground"
+                  >
+                    {t("combinedAuthAppId", { defaultValue: "App ID" })}
+                  </Label>
+                  <Input
+                    id={`${item.id}-app-id`}
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
+                    disabled={disabled}
+                    className="machine"
+                    value={item.app_id}
+                    placeholder={pluginI18n("combinedAuthAuthAppIdPlaceholder")}
+                    onChange={(e) =>
+                      updateRow(index, { app_id: e.target.value.trim() })
+                    }
+                  />
+                </div>
+                <div className="space-y-1">
+                  <Label
+                    htmlFor={`${item.id}-secret`}
+                    className="text-xs text-muted-foreground"
+                  >
+                    {t("combinedAuthSecret", { defaultValue: "Secret" })}
+                  </Label>
+                  <Input
+                    id={`${item.id}-secret`}
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
+                    disabled={disabled}
+                    className="machine"
+                    value={item.secret}
+                    placeholder={pluginI18n(
+                      "combinedAuthAuthSecretPlaceholder",
+                    )}
+                    onChange={(e) =>
+                      updateRow(index, { secret: e.target.value.trim() })
+                    }
+                  />
+                </div>
+                <div className="space-y-1">
+                  <Label
+                    htmlFor={`${item.id}-ip-list`}
+                    className="text-xs text-muted-foreground"
+                  >
+                    {t("combinedAuthIpList", {
+                      defaultValue: "IP Allowlist (comma-separated)",
+                    })}
+                  </Label>
+                  <Input
+                    id={`${item.id}-ip-list`}
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
+                    disabled={disabled}
+                    className="machine"
+                    value={item.ipText}
+                    placeholder={pluginI18n(
+                      "combinedAuthAuthIpListPlaceholder",
+                    )}
+                    onChange={(e) => {
+                      const ipText = e.target.value;
+                      const ipList = ipText
+                        .split(",")
+                        .map((s) => s.trim())
+                        .filter(Boolean);
+                      updateRow(index, { ipText, ip_list: ipList });
+                    }}
+                  />
+                </div>
+                <div className="space-y-1">
+                  <Label
+                    htmlFor={`${item.id}-deviation`}
+                    className="text-xs text-muted-foreground"
+                  >
+                    {t("combinedAuthDeviation", {
+                      defaultValue: "Clock Skew Deviation (s)",
+                    })}
+                  </Label>
+                  <Input
+                    id={`${item.id}-deviation`}
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
+                    disabled={disabled}
+                    className="machine"
+                    type="number"
+                    value={
+                      Number.isFinite(item.deviation) ? item.deviation : ""
+                    }
+                    placeholder={pluginI18n(
+                      "combinedAuthAuthDeviationPlaceholder",
+                    )}
+                    onChange={(e) =>
+                      updateRow(index, {
+                        deviation: Number(e.target.value.trim() || 0),
+                      })
+                    }
+                  />
+                </div>
+              </div>
+              {isIncomplete && (
+                <p className="mt-2.5 text-xs text-warn">
+                  {t("combinedAuthIncomplete", {
+                    defaultValue:
+                      "Both App ID and Secret are required for this entry to be saved.",
+                  })}
+                </p>
+              )}
+            </div>
+          );
+        })}
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          disabled={disabled}
+          className="h-8 cursor-pointer gap-1.5 text-xs"
+          onClick={addRow}
         >
-          <div className="mb-3 flex items-center justify-between gap-2">
-            <span className="figure text-xs font-medium text-muted-foreground">
-              {pluginI18n("combinedAuthAuthParameters")} #{index + 1}
-            </span>
-            {inputs.length > 1 && (
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon"
-                aria-label={t("formControls.removeItem")}
-                className="size-7 cursor-pointer text-muted-foreground hover:text-destructive"
-                onClick={() => removeRow(index)}
-              >
-                <Trash2 className="size-3.5" />
-              </Button>
-            )}
-          </div>
-          <div className="grid gap-3 sm:grid-cols-2">
-            <div className="space-y-1">
-              <Label className="text-xs text-muted-foreground">App ID</Label>
-              <Input
-                autoCapitalize="none"
-                autoCorrect="off"
-                spellCheck={false}
-                className="machine"
-                value={item.app_id}
-                placeholder={pluginI18n("combinedAuthAuthAppIdPlaceholder")}
-                onChange={(e) =>
-                  updateRow(index, { app_id: e.target.value.trim() })
-                }
-              />
-            </div>
-            <div className="space-y-1">
-              <Label className="text-xs text-muted-foreground">Secret</Label>
-              <Input
-                autoCapitalize="none"
-                autoCorrect="off"
-                spellCheck={false}
-                className="machine"
-                value={item.secret}
-                placeholder={pluginI18n("combinedAuthAuthSecretPlaceholder")}
-                onChange={(e) =>
-                  updateRow(index, { secret: e.target.value.trim() })
-                }
-              />
-            </div>
-            <div className="space-y-1">
-              <Label className="text-xs text-muted-foreground">IP List</Label>
-              <Input
-                autoCapitalize="none"
-                autoCorrect="off"
-                spellCheck={false}
-                className="machine"
-                value={item.ipText}
-                placeholder={pluginI18n("combinedAuthAuthIpListPlaceholder")}
-                onChange={(e) => {
-                  const ipText = e.target.value;
-                  const ipList = ipText
-                    .split(",")
-                    .map((s) => s.trim())
-                    .filter(Boolean);
-                  updateRow(index, { ipText, ip_list: ipList });
-                }}
-              />
-            </div>
-            <div className="space-y-1">
-              <Label className="text-xs text-muted-foreground">
-                Deviation (s)
-              </Label>
-              <Input
-                className="machine"
-                type="number"
-                value={Number.isFinite(item.deviation) ? item.deviation : ""}
-                placeholder={pluginI18n("combinedAuthAuthDeviationPlaceholder")}
-                onChange={(e) =>
-                  updateRow(index, {
-                    deviation: Number(e.target.value.trim() || 0),
-                  })
-                }
-              />
-            </div>
-          </div>
-        </div>
-      ))}
-      <Button
-        type="button"
-        variant="outline"
-        size="sm"
-        className="h-8 cursor-pointer gap-1.5 text-xs"
-        onClick={addRow}
-      >
-        <Plus className="size-3.5" />
-        {pluginI18n("combinedAuthAuthAdd")}
-      </Button>
-    </div>
-  );
-});
+          <Plus className="size-3.5" />
+          {pluginI18n("combinedAuthAuthAdd")}
+        </Button>
+      </div>
+    );
+  },
+);
 
 CombinedAuths.displayName = "CombinedAuths";

@@ -11,6 +11,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
 import React from "react";
+import { useNavigate, useSearchParams } from "react-router-dom";
 import { saveLoginToken } from "@/states/token";
 import useBasicState from "@/states/basic";
 import { goToHome } from "@/routers";
@@ -32,10 +33,23 @@ import {
   Sun,
 } from "lucide-react";
 
+function resolveSafeReturnPath(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (/^#\/(?!\/|login(?:[/?#]|$))/.test(trimmed)) {
+    return trimmed.slice(1);
+  }
+  if (/^\/(?!\/|login(?:[/?#]|$))/.test(trimmed)) {
+    return trimmed;
+  }
+  return null;
+}
+
 export default function Login() {
   const loginI18n = useI18n("login");
   const { t, i18n } = useTranslation();
   const { theme, setTheme } = useTheme();
+  const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
 
   const [account, setAccount] = React.useState("");
   const [password, setPassword] = React.useState("");
@@ -54,10 +68,30 @@ export default function Login() {
     if (loading) return;
     setLoading(true);
     try {
-      await saveLoginToken(account, password);
-      await fetchBasicInfo(showTotp && totp ? totp : undefined, true);
+      const trimmedAccount = account.trim();
+      const trimmedTotp = totp.trim();
+      await saveLoginToken(trimmedAccount, password);
+      await fetchBasicInfo(
+        showTotp && trimmedTotp ? trimmedTotp : undefined,
+        true,
+      );
       await fetchConfig();
-      goToHome();
+      let rawReturn = "";
+      try {
+        rawReturn =
+          searchParams.get("redirect") ||
+          window.sessionStorage.getItem("pingap:returnTo") ||
+          "";
+        window.sessionStorage.removeItem("pingap:returnTo");
+      } catch {
+        rawReturn = searchParams.get("redirect") || "";
+      }
+      const returnPath = resolveSafeReturnPath(rawReturn);
+      if (returnPath) {
+        navigate(returnPath, { replace: true });
+      } else {
+        goToHome();
+      }
     } catch (err) {
       if (err instanceof HTTPError && err.status === 401 && err.totpRequired) {
         setTotpRequired(true);
@@ -183,8 +217,9 @@ export default function Login() {
                   enterKeyHint="next"
                   autoComplete="username"
                   className="h-10"
+                  value={account}
                   onChange={(e) => {
-                    setAccount(e.target.value.trim());
+                    setAccount(e.target.value);
                   }}
                 />
               </div>
@@ -200,8 +235,9 @@ export default function Login() {
                     enterKeyHint={showTotp ? "next" : "go"}
                     autoComplete="current-password"
                     className="h-10 pr-9"
+                    value={password}
                     onChange={(e) => {
-                      setPassword(e.target.value.trim());
+                      setPassword(e.target.value);
                     }}
                   />
                   <button
@@ -260,7 +296,7 @@ export default function Login() {
                 className="h-10 w-full cursor-pointer"
                 disabled={
                   loading ||
-                  !account ||
+                  !account.trim() ||
                   !password ||
                   (showTotp && totp.trim().length < 6)
                 }

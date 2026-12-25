@@ -169,7 +169,9 @@ test("deriveSitesFromConfig groups multi-server domains, excludes unmounted, and
   assert.deepEqual(getUnmountedLocationNames(cfg), ["unmounted_loc"]);
 
   // Multi-server domain grouping merges :80 and :443 and sorts locations by weight desc.
-  const appSite = sites.find((s) => s.id === "app.example.com,www.app.example.com")!;
+  const appSite = sites.find(
+    (s) => s.id === "app.example.com,www.app.example.com",
+  )!;
   assert.equal(appSite.isCatchAll, false);
   assert.deepEqual(appSite.domains, ["app.example.com", "www.app.example.com"]);
   assert.deepEqual(appSite.servers, [
@@ -311,7 +313,9 @@ test("computeSiteDeletePlan preserves shared servers, upstreams, plugins, and wi
   //      In sample config, shared_sec is ONLY on app_root and app_api (both deleted!) -> deleted!
   //    - app_up -> deleted; shared_up -> preserved (used by tcp_stream and unmounted_loc!)
   //    - app_exact -> deleted (exclusive)
-  const appSite = sites.find((s) => s.id === "app.example.com,www.app.example.com")!;
+  const appSite = sites.find(
+    (s) => s.id === "app.example.com,www.app.example.com",
+  )!;
   const appPlan = computeSiteDeletePlan(cfg, appSite);
 
   assert.deepEqual(
@@ -517,6 +521,7 @@ test("buildSiteEditOperations normalizes upstream addrs, enables global_certific
     "update:plugin:web-security-headers",
     "update:plugin:web-auto-ban",
     "update:location:web",
+    "remove:plugin:web-compression",
     "update:server:https_srv",
     "update:certificate:web.test",
   ]);
@@ -596,7 +601,11 @@ test("normalizeUpstreamAddressesList and suggestSiteTestRouteParams", () => {
     basic: {},
     servers: {
       http: { addr: "0.0.0.0:80", locations: ["wild"] },
-      https: { addr: "0.0.0.0:443", global_certificates: true, locations: ["wild"] },
+      https: {
+        addr: "0.0.0.0:443",
+        global_certificates: true,
+        locations: ["wild"],
+      },
     },
     locations: {
       wild: { host: "*.example.com", path: "= /health", upstream: "up" },
@@ -765,7 +774,8 @@ test("computeSiteDeletePlan and buildSiteEditOperations preserve shared custom c
   assert.deepEqual(plan.certificatesToDelete, []);
   assert.ok(
     plan.preserved.some(
-      (item) => item.category === "certificate" && item.name === "shared_custom_pem",
+      (item) =>
+        item.category === "certificate" && item.name === "shared_custom_pem",
     ),
   );
 
@@ -850,4 +860,150 @@ test("executeSiteDeletePlan is idempotent when retrying after partial deletion",
     "remove:upstream:solo_up",
     "remove:certificate:solo_custom",
   ]);
+});
+
+test("buildSiteEditOperations binds existing certificate to uncovered domains or domainless sites and enables global_certificates", () => {
+  const cfg = {
+    basic: {},
+    servers: {
+      edge_http: {
+        addr: "0.0.0.0:443",
+        locations: ["app"],
+      },
+    },
+    locations: {
+      app: {
+        host: "app.example.com,api.example.com",
+        path: "/",
+        upstream: "up",
+      },
+    },
+    upstreams: {
+      up: { addrs: ["127.0.0.1:8080"] },
+    },
+    certificates: {
+      other_cert: { domains: "api.example.com", acme: "lets_encrypt" },
+      catchall_cert: { tls_cert: "CERT", tls_key: "KEY" },
+    },
+  } as unknown as ConfigData;
+
+  const [site] = deriveSitesFromConfig(cfg, {}, {}, NOW_SEC);
+
+  const ops = buildSiteEditOperations(cfg, site, {
+    domains: ["app.example.com", "api.example.com"],
+    targetLocation: "app",
+    path: "/",
+    upstreamAddrs: ["127.0.0.1:8080"],
+    tlsMode: "existing",
+    existingCertName: "other_cert",
+    enableCompression: false,
+    enableSecurityHeaders: false,
+    enableAutoBan: false,
+  });
+
+  assert.deepEqual(
+    ops.map((o) => `${o.action}:${o.category}:${o.name}`),
+    ["update:server:edge_http", "update:certificate:other_cert"],
+  );
+  assert.equal(ops[0].data?.global_certificates, true);
+  assert.equal(ops[1].data?.domains, "api.example.com,app.example.com");
+
+  // Domainless site selecting an existing cert without is_default sets is_default = true.
+  const domainlessCfg = {
+    basic: {},
+    servers: {
+      catchall_srv: { addr: "0.0.0.0:443", locations: ["root"] },
+    },
+    locations: {
+      root: { path: "/", upstream: "up" },
+    },
+    upstreams: {
+      up: { addrs: ["127.0.0.1:8080"] },
+    },
+    certificates: {
+      catchall_cert: { tls_cert: "CERT", tls_key: "KEY" },
+    },
+  } as unknown as ConfigData;
+  const [catchallSite] = deriveSitesFromConfig(domainlessCfg, {}, {}, NOW_SEC);
+  const catchallOps = buildSiteEditOperations(domainlessCfg, catchallSite, {
+    domains: [],
+    targetLocation: "root",
+    path: "/",
+    upstreamAddrs: ["127.0.0.1:8080"],
+    tlsMode: "existing",
+    existingCertName: "catchall_cert",
+    enableCompression: false,
+    enableSecurityHeaders: false,
+    enableAutoBan: false,
+  });
+  assert.deepEqual(
+    catchallOps.map((o) => `${o.action}:${o.category}:${o.name}`),
+    ["update:server:catchall_srv", "update:certificate:catchall_cert"],
+  );
+  assert.equal(catchallOps[1].data?.is_default, true);
+});
+
+test("buildSiteEditOperations removes unreferenced auto-named plugins when toggled off while keeping shared or custom plugins", () => {
+  const cfg = {
+    basic: {},
+    servers: {
+      srv: { addr: "0.0.0.0:80", locations: ["app", "other"] },
+    },
+    locations: {
+      app: {
+        host: "app.example.com",
+        path: "/",
+        upstream: "up",
+        plugins: [
+          "app-compression",
+          "app-security-headers",
+          "app-auto-ban",
+          "custom-headers",
+        ],
+      },
+      other: {
+        host: "other.example.com",
+        path: "/",
+        upstream: "up",
+        plugins: ["app-security-headers"],
+      },
+    },
+    upstreams: { up: { addrs: ["127.0.0.1:8080"] } },
+    plugins: {
+      "app-compression": { category: "compression", gzip_level: 6 },
+      "app-security-headers": {
+        category: "response_headers",
+        preset: "security",
+      },
+      "app-auto-ban": { category: "auto_ban", ban_duration: "15m" },
+      "custom-headers": { category: "response_headers", preset: "security" },
+    },
+  } as unknown as ConfigData;
+
+  const sites = deriveSitesFromConfig(cfg, {}, {}, NOW_SEC);
+  const appSite = sites.find((s) => s.id === "app.example.com")!;
+
+  const ops = buildSiteEditOperations(cfg, appSite, {
+    domains: ["app.example.com"],
+    targetLocation: "app",
+    path: "/",
+    upstreamAddrs: ["127.0.0.1:8080"],
+    tlsMode: "none",
+    enableCompression: false,
+    enableSecurityHeaders: false,
+    enableAutoBan: false,
+  });
+
+  // Unmounts all matching feature plugins from `app`, removes unreferenced auto-named
+  // `app-compression` and `app-auto-ban`, keeps `app-security-headers` (still used by `other`)
+  // and `custom-headers` (not auto-named).
+  assert.deepEqual(
+    ops.map((o) => `${o.action}:${o.category}:${o.name}`),
+    [
+      "update:location:app",
+      "remove:plugin:app-compression",
+      "remove:plugin:app-auto-ban",
+    ],
+  );
+  assert.equal(ops[0].data?.plugins, undefined);
 });
