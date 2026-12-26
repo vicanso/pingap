@@ -24,23 +24,22 @@ use fancy_regex::Regex;
 use http::header::{CACHE_CONTROL, PRAGMA};
 use http::{HeaderName, HeaderValue, Method, StatusCode};
 use pingap_cache::{
-    CachePurgeEntry, CachePurgeEvent, HttpCache, broadcast_purge,
+    CachePurgeEvent, HttpCache, ResourcePurgeSpec, broadcast_purge,
     new_cache_backend, parse_cache_tag_headers,
 };
 use pingap_config::{PluginCategory, PluginConf};
 use pingap_core::{
-    CacheInfo, CacheQueryRule, CacheSliceConfig, CacheUseStale, Ctx,
-    HttpResponse, Plugin, PluginStep, RequestPluginResult,
-    ensure_verified_client_ip, get_cache_key, get_request_host, normalize_path,
-    push_cache_key_host,
+    CacheInfo, CacheQueryRule, CacheResourceKeyspace, CacheSliceConfig,
+    CacheTargetUri, CacheUseStale, Ctx, HttpResponse, Plugin, PluginStep,
+    RequestPluginResult, VariantSpec, ensure_verified_client_ip,
+    get_request_host, normalize_cache_host, normalize_path,
 };
 use pingap_util::{IpRules, parse_duration};
+use pingora::cache::CacheOptionOverrides;
 use pingora::cache::eviction::EvictionManager;
 use pingora::cache::eviction::lru::Manager;
-use pingora::cache::key::CacheHashKey;
 use pingora::cache::lock::{CacheKeyLock, CacheLock};
 use pingora::cache::predictor::{CacheablePredictor, Predictor};
-use pingora::cache::{CacheKey, CacheOptionOverrides};
 use pingora::http::RequestHeader;
 use pingora::proxy::Session;
 use std::borrow::Cow;
@@ -426,22 +425,6 @@ fn parse_min_uses(value: &PluginConf) -> Result<Option<u16>> {
         invalid_cache_conf("min_uses must be an integer between 1 and 1000")
     })?;
     Ok(Some(min_uses))
-}
-
-fn format_key_host(header: &RequestHeader) -> Cow<'_, str> {
-    let raw = get_request_host(header).unwrap_or_default();
-    let is_plain = raw.bytes().all(|byte| {
-        matches!(
-            byte,
-            b'a'..=b'z' | b'0'..=b'9' | b'.' | b'-' | b'_' | b':' | b'[' | b']'
-        )
-    });
-    if is_plain {
-        return Cow::Borrowed(raw);
-    }
-    let mut normalized = String::with_capacity(raw.len());
-    push_cache_key_host(&mut normalized, raw);
-    Cow::Owned(normalized)
 }
 
 fn parse_slice_and_max_file_size(
@@ -883,8 +866,8 @@ impl Cache {
         path: &str,
     ) -> pingora::Result<HttpResponse> {
         let prefix = &path[..path.len() - 1];
-        let host = format_key_host(req_header);
-        let host_and_prefix = format!("{host}{prefix}");
+        let host_and_prefix =
+            CacheTargetUri::from_request_prefix(req_header, prefix);
         let ns = self.namespace.as_deref().unwrap_or("");
         let purged = self
             .http_cache
@@ -900,75 +883,30 @@ impl Cache {
         Ok(purge_count_response(count))
     }
 
-    async fn purge_exact_slices(
-        &self,
-        ctx: &Ctx,
-        req_header: &RequestHeader,
-        purged_entries: &mut Vec<CachePurgeEntry>,
-    ) -> pingora::Result<()> {
-        let base_get_key = get_cache_key(ctx, Method::GET.as_ref(), req_header);
-        let ns = base_get_key.user_tag();
-        let base_primary = base_get_key.primary_key_str().unwrap_or_default();
-        let base_rest = base_primary.strip_prefix(ns).unwrap_or(base_primary);
-        let slice_purged = self
-            .http_cache
-            .purge_slices_for_base(ns, base_primary, |slot| {
-                CacheKey::new(format!("{ns}{slot}:{base_rest}"), ns).combined()
-            })
-            .await?;
-        if self.cluster_purge {
-            for entry in slice_purged {
-                if !purged_entries.contains(&entry) {
-                    purged_entries.push(entry);
-                }
-            }
-        }
-        Ok(())
-    }
-
     async fn handle_exact_purge(
         &self,
         session: &Session,
         ctx: &mut Ctx,
     ) -> pingora::Result<HttpResponse> {
-        // Cached GET and HEAD responses are separate entries (the method
-        // is part of the key); purge both so a HEAD variant cannot keep
-        // answering for a url that was just purged.
-        //
-        // And one entry for each coding or image format another plugin
-        // makes a part of the key. This request names the url and no
-        // coding: with its own key alone it removed the entry no
-        // browser asks for, and the compressed ones went on being
-        // served.
-        let mut purged_entries = Vec::new();
-        for keys in ctx.cache_key_alternatives() {
-            if let Some(cache_info) = ctx.cache.as_mut() {
-                cache_info.keys = Some(keys);
-            }
-            for method in [Method::GET, Method::HEAD] {
-                let key =
-                    get_cache_key(ctx, method.as_ref(), session.req_header());
-                let combined = key.combined();
-                let namespace = key.user_tag();
-                self.http_cache.remove(&combined, namespace).await?;
-                if self.cluster_purge {
-                    purged_entries.push(CachePurgeEntry {
-                        key: combined,
-                        namespace: namespace.to_string(),
-                    });
-                }
-            }
-            self.purge_exact_slices(
-                ctx,
-                session.req_header(),
-                &mut purged_entries,
-            )
-            .await?;
+        // Cached GET/HEAD representations, negotiated coding/format variants,
+        // `slice=meta`, and all worker-local `Cache Slice` segments belong to
+        // one `Cache Keyspace`; let `HttpCache::purge_resource` and cluster
+        // peers cascade-invalidate all of them within the request's scope.
+        if let Some(cache) = ctx.cache.as_mut() {
+            cache.settle_key_query(session.req_header());
         }
-        if self.cluster_purge && !purged_entries.is_empty() {
-            broadcast_purge(CachePurgeEvent::entries(
+        let Some(keyspace) =
+            CacheResourceKeyspace::from_ctx(ctx, session.req_header())
+        else {
+            return Ok(HttpResponse::no_content());
+        };
+        let spec =
+            ResourcePurgeSpec::scoped(keyspace, VariantSpec::from_ctx(ctx));
+        self.http_cache.purge_resource(&spec).await?;
+        if self.cluster_purge {
+            broadcast_purge(CachePurgeEvent::resource(
                 self.http_cache.directory.clone(),
-                purged_entries,
+                spec,
             ));
         }
         Ok(HttpResponse::no_content())
@@ -1034,10 +972,12 @@ impl Cache {
         if let (Some(min_uses), Some(tracker)) =
             (self.min_uses, &self.min_uses_tracker)
         {
-            let host = format_key_host(req_header);
+            let host = normalize_cache_host(
+                get_request_host(req_header).unwrap_or_default(),
+            );
             let raw_query = req_header.uri.query().unwrap_or_default();
             let settled_query = match &self.query_rule {
-                Some(rule) => Cow::Owned(rule.key_query(raw_query)),
+                Some(rule) => rule.settle_cow(raw_query),
                 None => Cow::Borrowed(raw_query),
             };
             let count = tracker.increment(
@@ -1213,7 +1153,7 @@ impl Plugin for Cache {
             // the same key), and none for a request with none of them.
             // What they hold is read when the key is made, like the
             // query: a plugin after this one has set its header by then,
-            // see `CacheInfo::header_key_components`.
+            // see `extract_header_key_slots`.
             cache_info.key_headers.clone_from(&self.headers);
             if !is_purge {
                 cache_info.observer = Some(self.http_cache);
@@ -1292,7 +1232,9 @@ register_plugin!("cache", Cache);
 mod tests {
     use super::*;
     use pingap_config::PluginConf;
-    use pingap_core::{Ctx, PluginStep};
+    use pingap_core::{Ctx, PluginStep, SliceSlot, get_cache_key};
+    use pingora::cache::Storage;
+    use pingora::cache::key::CacheHashKey;
     use pingora::http::RequestHeader;
     use pingora::proxy::Session;
     use pretty_assertions::assert_eq;
@@ -2302,12 +2244,11 @@ purge_ip_list = ["127.0.0.1"]
         assert_eq!(2, events.len());
         assert_eq!(cache.http_cache.directory, events[0].directory);
         match &events[0].action {
-            CachePurgeAction::Entries { entries } => {
-                assert_eq!(2, entries.len());
-                assert!(entries.iter().all(|e| e.namespace == "cluster-ns"));
-                assert_ne!(entries[0].key, entries[1].key);
+            CachePurgeAction::Resource { spec } => {
+                assert_eq!("cluster-ns", spec.keyspace.namespace());
+                assert_eq!("/assets/app.js", spec.keyspace.target().as_str());
             },
-            other => panic!("expected Entries, got {other:?}"),
+            other => panic!("expected Resource, got {other:?}"),
         }
         assert_eq!(
             CachePurgeAction::Namespace {
@@ -2856,9 +2797,9 @@ lock = "{lock_secs}s"
     async fn test_bypass_range_and_slice_size_options_and_purge() {
         use pingap_cache::{
             CachePurgeAction, CachePurgeBroadcaster, CachePurgeEvent,
-            SLICE_META_SLOT, format_slice_slot, set_purge_broadcaster,
+            apply_purge_event, set_purge_broadcaster,
         };
-        use pingora::cache::{CacheKey, CacheMeta, Storage};
+        use pingora::cache::CacheMeta;
         use std::time::SystemTime;
 
         let _mem_guard = MEMORY_BACKEND_TEST_LOCK.read().await;
@@ -2992,9 +2933,18 @@ lock = "{lock_secs}s"
 
         let span = pingora::cache::trace::Span::inactive().handle();
         let now = SystemTime::now();
-        let seed = async |slot: &str, idx: u32| {
-            let primary = format!("s-ns{slot}:GET:a.com/big.bin");
-            let key = CacheKey::new(&*primary, "s-ns");
+        let ks = CacheResourceKeyspace::from_parts(
+            Some("s-ns"),
+            "a.com",
+            "/big.bin",
+            None,
+            None,
+            vec![],
+            vec![],
+        );
+        let seed = async |cache: &Cache, idx: u32| {
+            let slot = SliceSlot::aligned_segment(100, idx).unwrap();
+            let key = ks.slice_key(slot);
             let meta = CacheMeta::new(
                 now + Duration::from_secs(60),
                 now,
@@ -3002,7 +2952,7 @@ lock = "{lock_secs}s"
                 0,
                 pingora::http::ResponseHeader::build(206, None).unwrap(),
             );
-            let mut miss = file_sliced
+            let mut miss = cache
                 .http_cache
                 .get_miss_handler(&key, &meta, &span)
                 .await
@@ -3011,25 +2961,24 @@ lock = "{lock_secs}s"
                 .await
                 .unwrap();
             miss.finish().await.unwrap();
-            let manifest_primary =
-                format!("s-ns{SLICE_META_SLOT}:GET:a.com/big.bin");
-            let manifest_key =
-                CacheKey::new(&*manifest_primary, "s-ns").combined();
-            file_sliced
+            cache
                 .http_cache
-                .record_slice_cached(
-                    &manifest_key,
-                    "s-ns",
-                    &manifest_primary,
-                    100,
-                    idx,
-                )
+                .record_slice_cached(&ks, 100, idx)
                 .await
                 .unwrap();
             key
         };
-        let k0 = seed(&format_slice_slot(0, 99), 0).await;
-        let k1 = seed(&format_slice_slot(100, 199), 1).await;
+        let k0 = seed(&file_sliced, 0).await;
+        let k1 = seed(&file_sliced, 1).await;
+
+        let peer_dir = tempfile::TempDir::new().unwrap();
+        let peer_sliced = parse(&format!(
+            "directory = \"{}\"\nnamespace = \"s-ns\"\nslice_size = \"100b\"",
+            peer_dir.path().to_string_lossy()
+        ))
+        .unwrap();
+        let k2_peer = seed(&peer_sliced, 2).await;
+
         let resp =
             purge_with_headers(&file_sliced, "/big.bin", "Host: a.com\r\n")
                 .await;
@@ -3051,21 +3000,35 @@ lock = "{lock_secs}s"
                 .is_none()
         );
 
-        let events = recorder.events.lock().unwrap();
-        assert_eq!(1, events.len());
-        assert!(matches!(
-            &events[0].action,
-            CachePurgeAction::Entries { entries } if entries.len() >= 5
-        ));
+        let peer_event = {
+            let events = recorder.events.lock().unwrap();
+            assert_eq!(1, events.len());
+            assert!(matches!(
+                &events[0].action,
+                CachePurgeAction::Resource { .. }
+            ));
+            let mut ev = events[0].clone();
+            ev.directory = peer_sliced.http_cache.directory.clone();
+            ev
+        };
+        assert_eq!(2, apply_purge_event(&peer_event).await.unwrap());
+        assert!(
+            peer_sliced
+                .http_cache
+                .lookup(&k2_peer, &span)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
     async fn test_slice_prefix_tag_and_cold_disk_purges() {
         use pingap_cache::{
             CachePurgeAction, CachePurgeBroadcaster, CachePurgeEvent,
-            SLICE_META_SLOT, format_slice_slot, set_purge_broadcaster,
+            set_purge_broadcaster,
         };
-        use pingora::cache::{CacheKey, CacheMeta, Storage};
+        use pingora::cache::{CacheMeta, Storage};
         use std::time::SystemTime;
 
         let _lock = BROADCASTER_TEST_LOCK.lock().await;
@@ -3104,11 +3067,17 @@ lock = "{lock_secs}s"
                                 path: &str,
                                 idx: u32,
                                 tag: Option<&str>| {
-            let start = u64::from(idx) * 100;
-            let end = start + 99;
-            let slot = format_slice_slot(start, end);
-            let primary = format!("{ns}{slot}:GET:{host}{path}");
-            let key = CacheKey::new(&*primary, ns);
+            let ks = CacheResourceKeyspace::from_parts(
+                Some(ns),
+                host,
+                path,
+                None,
+                None,
+                vec![],
+                vec![],
+            );
+            let slot = SliceSlot::aligned_segment(100, idx).unwrap();
+            let key = ks.slice_key(slot);
             let mut resp =
                 pingora::http::ResponseHeader::build(206, None).unwrap();
             if let Some(tag) = tag {
@@ -3125,20 +3094,12 @@ lock = "{lock_secs}s"
                 .await
                 .unwrap();
             miss.finish().await.unwrap();
-            let manifest_primary =
-                format!("{ns}{SLICE_META_SLOT}:GET:{host}{path}");
-            let manifest_key = CacheKey::new(&*manifest_primary, ns).combined();
             cache
                 .http_cache
-                .record_slice_cached(
-                    &manifest_key,
-                    ns,
-                    &manifest_primary,
-                    100,
-                    idx,
-                )
+                .record_slice_cached(&ks, 100, idx)
                 .await
                 .unwrap();
+            let manifest_key = ks.slice_key(SliceSlot::Manifest).combined();
             (key, manifest_key)
         };
 

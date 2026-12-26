@@ -165,7 +165,7 @@ pub fn merge_cookie_headers(header: &mut RequestHeader) {
 /// Drops the `:port` suffix of a `Host` value. An IPv6 literal keeps its
 /// brackets, and the colons inside them are not a port separator:
 /// `[::1]:8080` is `[::1]`, the same form `Uri::host` reports.
-fn strip_port(host: &str) -> &str {
+pub(crate) fn strip_port(host: &str) -> &str {
     if host.starts_with('[') {
         return match host.find(']') {
             Some(end) => &host[..=end],

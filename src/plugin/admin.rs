@@ -6874,8 +6874,7 @@ secret = "jwt-broken-secret"
         }
     }
 
-    static CACHE_PURGE_TEST_LOCK: tokio::sync::Mutex<()> =
-        tokio::sync::Mutex::const_new(());
+    use super::super::admin_cache::CACHE_PURGE_TEST_LOCK;
 
     #[tokio::test]
     async fn test_persistent_file_snapshots_and_day2_cache_purge_and_upstreams_status()
@@ -7521,33 +7520,25 @@ header = "Authorization"
             serde_json::from_str::<serde_json::Value>(&b_key).unwrap()["removed"]
         );
 
-        // 2. Exact `url` purges both whole entry and slice entries via `purge_slices_for_base`.
+        // 2. Exact `url` purges both whole entry and slice entries via `purge_resource`.
         let k_slice_base =
             put_item(file_cache, "/video.mp4?part=a", "ns_s", None).await;
-        let base_primary = k_slice_base.primary_key_str().unwrap_or_default();
-        let base_rest =
-            base_primary.strip_prefix("ns_s").unwrap_or(base_primary);
-        let manifest_primary =
-            format!("ns_s{}:{base_rest}", pingap_cache::SLICE_META_SLOT);
-        let manifest_key =
-            pingora::cache::CacheKey::new(manifest_primary.as_str(), "ns_s")
-                .combined();
+        let slice_ks = pingap_core::CacheResourceKeyspace::from_parts(
+            Some("ns_s"),
+            "slice.example",
+            "/video.mp4",
+            Some("part=a"),
+            None,
+            vec![],
+            vec![],
+        );
         file_cache
-            .record_slice_cached(
-                &manifest_key,
-                "ns_s",
-                &manifest_primary,
-                100,
-                0,
-            )
+            .record_slice_cached(&slice_ks, 100, 0)
             .await
             .unwrap();
-        let slot0 = pingap_cache::format_slice_slot(0, 99);
-        let slice0_key = pingora::cache::CacheKey::new(
-            format!("ns_s{slot0}:{base_rest}"),
-            "ns_s",
-        )
-        .combined();
+        let slice0_key = slice_ks
+            .slice_key(pingap_core::SliceSlot::Segment { start: 0, end: 99 })
+            .combined();
         let slice0_obj = pingap_cache::CacheObject {
             meta: (Bytes::new(), Bytes::new()),
             body: Bytes::from(vec![b's'; 100]),
@@ -7557,6 +7548,7 @@ header = "Authorization"
             .put(&slice0_key, b"ns_s", slice0_obj)
             .await
             .unwrap();
+        assert_eq!(true, !k_slice_base.combined().is_empty());
 
         let (c_slice, b_slice) = send_purge(
             &admin,
@@ -7629,10 +7621,10 @@ header = "Authorization"
         )
         .await;
         assert_eq!(200, c_q, "{b_q}");
-        // FileCache exact URL purge unlinks GET + HEAD candidates (`removed == 2`)
+        // FileCache exact URL purge removes only the stored GET entry (`removed == 1`)
         // without treating `*` inside `?q=*` as a wildcard prefix.
         assert_eq!(
-            2,
+            1,
             serde_json::from_str::<serde_json::Value>(&b_q).unwrap()["removed"]
         );
         assert_eq!(
@@ -7948,16 +7940,17 @@ ignore_query = ["utm_source"]
         seed_entry(k_base.clone()).await;
         seed_entry(k_gzip.clone()).await;
 
-        let manifest_primary = "webnsslice=meta:GET:cache.example/item?id=1";
-        let manifest_key = CacheKey::new(manifest_primary, "webns").combined();
+        let item_ks = pingap_core::CacheResourceKeyspace::from_parts(
+            Some("webns"),
+            "cache.example",
+            "/item",
+            Some("id=1"),
+            None,
+            vec![],
+            vec![],
+        );
         file_cache
-            .record_slice_cached(
-                &manifest_key,
-                "webns",
-                manifest_primary,
-                4096,
-                0,
-            )
+            .record_slice_cached(&item_ks, 4096, 0)
             .await
             .unwrap();
 

@@ -46,6 +46,10 @@ _Avoid_: Retry scratchpad, proxy callback flags
 
 ### Quotas & Caching
 
+**Cache Keyspace**:
+The complete family of cache addresses belonging to one logical HTTP resource within a namespace—spanning its negotiated content-coding and media-type representations across methods as well as its `Cache Slice` manifest and byte-range segments—addressed and invalidated as a unit while isolating distinct header-keyed scopes.
+_Avoid_: Raw primary string, ad-hoc key prefix
+
 **Cluster Quota Sync**:
 Cross-instance rate-limit accounting where every request is judged immediately against node-local counters and usage deltas are reconciled across peers in the background, degrading to standalone enforcement when peers are unreachable.
 _Avoid_: Global synchronous quota, distributed lock limit, central rate limit

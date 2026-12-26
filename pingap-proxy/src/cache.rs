@@ -17,11 +17,13 @@
 //! These are free functions (they never touched `Server`'s state).
 
 use http::StatusCode;
-use pingap_core::{CacheUseStale, Ctx};
+use pingap_core::{CacheInfo, CacheUseStale, Ctx};
 use pingora::cache::cache_control::{
     CacheControl, DirectiveKey, DirectiveValue, InterpretCacheControl,
 };
-use pingora::cache::filters::calculate_serve_stale_durations;
+use pingora::cache::filters::{
+    calculate_serve_stale_durations, resp_cacheable,
+};
 use pingora::cache::{
     CacheMeta, CacheMetaDefaults, NoCacheReason, RespCacheable,
 };
@@ -257,6 +259,146 @@ pub(crate) fn cacheable_for(
         stale_if_error,
         header,
     ))
+}
+
+/// Whether an origin response's `Vary` names `*`, checked without building
+/// the lowercased name list.
+pub(crate) fn has_vary_star(headers: &http::HeaderMap) -> bool {
+    headers
+        .get_all(http::header::VARY)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|name| name.trim() == "*")
+}
+
+/// Mode under which [`evaluate_response_cacheability`] judges an upstream response.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResponseCacheMode {
+    /// Standard whole-body HTTP response.
+    FullResponse,
+    /// Aligned `Cache Slice` subrequest expecting a valid identity-encoded `206`
+    /// segment at `[expected_start .. expected_start + slice_size - 1]`.
+    SliceSegment {
+        expected_start: u64,
+        slice_size: usize,
+    },
+}
+
+fn check_uncacheable_gates(
+    req_has_authorization: bool,
+    resp: &ResponseHeader,
+    cache_info: Option<&CacheInfo>,
+    cc: Option<&CacheControl>,
+) -> Option<NoCacheReason> {
+    if cache_info.is_some_and(|c| c.min_uses_blocked) {
+        return Some(NoCacheReason::Deferred);
+    }
+    // RFC 9111 §4.1: `Vary: *` never matches a later request.
+    if has_vary_star(&resp.headers) {
+        return Some(NoCacheReason::Custom("vary *"));
+    }
+    // Never share `Set-Cookie` responses unless upstream-mode headers stripped it.
+    if resp.headers.contains_key(http::header::SET_COOKIE) {
+        return Some(NoCacheReason::Custom("set-cookie"));
+    }
+    // RFC 9111 §3.5: authorized responses stay private unless marked shareable
+    // BEFORE `max_ttl` injects a synthetic `s-maxage`.
+    if req_has_authorization
+        && !cc.is_some_and(|c| c.allow_caching_authorized_req())
+    {
+        return Some(NoCacheReason::Custom("authorization"));
+    }
+    None
+}
+
+/// Evaluates unified RFC 9111, `Cache` plugin TTL rules, and `Cache Slice` `206`
+/// validator admission without requiring a `Session` or `Server`.
+#[must_use]
+pub(crate) fn evaluate_response_cacheability(
+    mode: ResponseCacheMode,
+    req_has_authorization: bool,
+    resp: &ResponseHeader,
+    cache_info: Option<&CacheInfo>,
+) -> RespCacheable {
+    if let ResponseCacheMode::SliceSegment {
+        expected_start,
+        slice_size,
+    } = mode
+        && crate::slice::SliceValidator::from_slice_response(
+            resp,
+            expected_start,
+            slice_size,
+        )
+        .is_none()
+    {
+        return RespCacheable::Uncacheable(NoCacheReason::OriginNotCache);
+    }
+
+    let mut cc = CacheControl::from_resp_headers(resp);
+    if let Some(reason) = check_uncacheable_gates(
+        req_has_authorization,
+        resp,
+        cache_info,
+        cc.as_ref(),
+    ) {
+        return RespCacheable::Uncacheable(reason);
+    }
+
+    let (
+        check_cache_control,
+        max_ttl,
+        stale_while_revalidate,
+        stale_if_error,
+        default_ttl,
+        status_ttl,
+    ) = cache_info.map_or((false, None, None, None, None, None), |c| {
+        (
+            c.check_cache_control,
+            c.max_ttl,
+            c.stale_while_revalidate,
+            c.stale_if_error,
+            c.default_ttl,
+            c.status_ttl.as_deref().map(Vec::as_slice),
+        )
+    });
+    let defaults = meta_defaults(stale_while_revalidate, stale_if_error);
+
+    if let Some(c) = &mut cc {
+        if let Err(reason) = process_cache_control(c, max_ttl) {
+            return RespCacheable::Uncacheable(reason);
+        }
+    } else if check_cache_control {
+        return RespCacheable::Uncacheable(NoCacheReason::OriginNotCache);
+    }
+
+    if (default_ttl.is_some() || status_ttl.is_some())
+        && !names_a_lifetime(cc.as_ref(), resp)
+    {
+        let ttl = match mode {
+            ResponseCacheMode::FullResponse => own_lifetime(
+                resp.status,
+                default_ttl,
+                status_ttl,
+                default_fresh_duration,
+            ),
+            ResponseCacheMode::SliceSegment { .. } => slice_own_lifetime(
+                resp.status,
+                default_ttl,
+                status_ttl,
+                default_fresh_duration,
+            ),
+        };
+        return limit_freshness(
+            cacheable_for(cc.as_ref(), resp, ttl, &defaults),
+            max_ttl,
+        );
+    }
+
+    limit_freshness(
+        resp_cacheable(cc.as_ref(), resp.clone(), false, &defaults),
+        max_ttl,
+    )
 }
 
 /// Adds the `x-cache-status` / `x-cache-lookup` / `x-cache-lock` headers (and,
@@ -760,5 +902,113 @@ mod tests {
         );
         assert_eq!(None, none_recorded);
         assert_eq!(true, resp.headers.get("x-cache-lock").is_none());
+    }
+
+    #[test]
+    fn test_evaluate_response_cacheability_full_and_slice_without_server() {
+        use super::{
+            ResponseCacheMode, evaluate_response_cacheability, has_vary_star,
+        };
+        use pingap_core::CacheInfo;
+        use std::sync::Arc;
+
+        let make_resp = |status: u16, headers: &[(&str, &str)]| {
+            let mut r = ResponseHeader::build_no_case(status, None).unwrap();
+            for (k, v) in headers {
+                r.append_header(k.to_string(), *v).unwrap();
+            }
+            r
+        };
+
+        assert!(has_vary_star(
+            &make_resp(200, &[("Vary", "Accept-Encoding, *")]).headers
+        ));
+        assert!(!has_vary_star(
+            &make_resp(200, &[("Vary", "Accept-Encoding")]).headers
+        ));
+
+        // Authorized request with private max-age=3600 + max_ttl=60 stays uncacheable.
+        let info_capped = CacheInfo {
+            max_ttl: Some(Duration::from_secs(60)),
+            ..Default::default()
+        };
+        let auth_resp = make_resp(200, &[("Cache-Control", "max-age=3600")]);
+        assert!(
+            !evaluate_response_cacheability(
+                ResponseCacheMode::FullResponse,
+                true,
+                &auth_resp,
+                Some(&info_capped),
+            )
+            .is_cacheable()
+        );
+
+        // Public overrides authorization restriction.
+        let pub_resp =
+            make_resp(200, &[("Cache-Control", "public, max-age=60")]);
+        assert!(
+            evaluate_response_cacheability(
+                ResponseCacheMode::FullResponse,
+                true,
+                &pub_resp,
+                Some(&info_capped),
+            )
+            .is_cacheable()
+        );
+
+        // Slice mode rejects invalid/compressed 206 and inherits status_ttl 200->206.
+        let info_slice = CacheInfo {
+            status_ttl: Some(Arc::new(vec![(200, Duration::from_secs(45))])),
+            ..Default::default()
+        };
+        let compressed_206 = make_resp(
+            206,
+            &[
+                ("Content-Range", "bytes 0-3/10"),
+                ("Content-Encoding", "gzip"),
+                ("ETag", "\"v1\""),
+            ],
+        );
+        assert!(
+            !evaluate_response_cacheability(
+                ResponseCacheMode::SliceSegment {
+                    expected_start: 0,
+                    slice_size: 4,
+                },
+                false,
+                &compressed_206,
+                Some(&info_slice),
+            )
+            .is_cacheable()
+        );
+
+        let valid_206 = make_resp(
+            206,
+            &[
+                ("Content-Range", "bytes 0-3/10"),
+                ("Content-Length", "4"),
+                ("ETag", "\"v1\""),
+            ],
+        );
+        let res = evaluate_response_cacheability(
+            ResponseCacheMode::SliceSegment {
+                expected_start: 0,
+                slice_size: 4,
+            },
+            false,
+            &valid_206,
+            Some(&info_slice),
+        );
+        let RespCacheable::Cacheable(meta) = res else {
+            panic!("valid 206 slice should be cacheable via status_ttl 200");
+        };
+        let remaining = meta
+            .fresh_until()
+            .duration_since(SystemTime::now())
+            .unwrap();
+        assert!(
+            remaining > Duration::from_secs(40)
+                && remaining <= Duration::from_secs(45)
+        );
     }
 }

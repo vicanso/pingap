@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use super::LOG_TARGET;
-use super::purge::CachePurgeEntry;
+use super::purge::{CachePurgeEntry, HeaderMatchScope, ResourcePurgeSpec};
 use super::{Error, PAGE_SIZE, Result};
 use crate::get_file_backends;
 use ahash::{AHashMap, AHashSet, RandomState};
@@ -21,7 +21,10 @@ use async_trait::async_trait;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use parking_lot::RwLock;
 use pingap_core::Error as ServiceError;
-use pingap_core::{BackgroundTask, CachePhaseObserver};
+use pingap_core::{
+    BackgroundTask, CachePhaseObserver, CacheResourceKeyspace, CacheSlot,
+    PrimaryKeyOffsets, SliceSlot, VariantSpec,
+};
 use pingora::cache::key::CacheHashKey;
 use pingora::cache::storage::MissFinishType;
 use pingora::cache::storage::{HandleHit, HandleMiss};
@@ -270,6 +273,18 @@ pub struct InspectedCacheEntry {
 pub struct InspectedSliceGroup {
     pub slice_size: u64,
     pub cached_indices: Vec<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct InspectedSliceManifest {
+    pub manifest_key: String,
+    pub groups: Vec<InspectedSliceGroup>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct InspectedResource {
+    pub entries: Vec<InspectedCacheEntry>,
+    pub slice_manifest: Option<InspectedSliceManifest>,
 }
 
 /// Receives streamed cache miss body chunks directly into storage without
@@ -553,77 +568,10 @@ fn parse_cache_tags(meta: &CacheMeta) -> Vec<String> {
     parse_cache_tag_headers(meta.headers().get_all("cache-tag"))
 }
 
-fn is_method_token(seg: &str) -> bool {
-    !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_uppercase())
-}
-
-fn is_host_prefix_without_nested_method(tail: &str) -> bool {
-    let before_slash = tail.split('/').next().unwrap_or(tail);
-    let mut in_brackets = false;
-    for byte in before_slash.bytes() {
-        match byte {
-            b'[' => in_brackets = true,
-            b']' => in_brackets = false,
-            b':' if !in_brackets => return false,
-            _ => {},
-        }
-    }
-    true
-}
-
-/// Cache key slot prefix identifying the per-resource slice manifest entry.
-pub const SLICE_META_SLOT: &str = "slice=meta";
-
-const SLICE_SLOT_PREFIX: &str = "slice=";
 const SLICE_MANIFEST_MAGIC: &[u8; 5] = b"PSLM\x01";
 const SLICE_MANIFEST_MAX_GROUPS: usize = 4;
 const SLICE_MANIFEST_MAX_INDICES: usize = 65_536;
 const MANIFEST_LOCK_SHARDS: usize = 32;
-
-/// Formats the key component placed at index 0 of a cached byte-range slice.
-#[inline]
-pub fn format_slice_slot(start: u64, end: u64) -> String {
-    format!("{SLICE_SLOT_PREFIX}{start}-{end}")
-}
-
-fn is_slice_token(token: &str) -> bool {
-    if token == "meta" {
-        return true;
-    }
-    let Some((start, end)) = token.split_once('-') else {
-        return false;
-    };
-    !start.is_empty()
-        && !end.is_empty()
-        && start.bytes().all(|b| b.is_ascii_digit())
-        && end.bytes().all(|b| b.is_ascii_digit())
-}
-
-/// Returns whether `entry_primary` in `entry_namespace` is a cached byte-range
-/// slice or slice manifest belonging to `base_primary` in `target_namespace`.
-pub fn is_slice_of_base(
-    entry_namespace: &str,
-    entry_primary: &str,
-    target_namespace: &str,
-    base_primary: &str,
-) -> bool {
-    if entry_namespace != target_namespace || base_primary.is_empty() {
-        return false;
-    }
-    let Some(base_rest) = base_primary.strip_prefix(target_namespace) else {
-        return false;
-    };
-    let Some(entry_rest) = entry_primary.strip_prefix(target_namespace) else {
-        return false;
-    };
-    let Some(after_prefix) = entry_rest.strip_prefix(SLICE_SLOT_PREFIX) else {
-        return false;
-    };
-    let Some((token, tail)) = after_prefix.split_once(':') else {
-        return false;
-    };
-    is_slice_token(token) && tail == base_rest
-}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct SliceManifestGroup {
@@ -697,23 +645,25 @@ impl SliceManifest {
         Some(Self { groups })
     }
 
-    fn into_candidates<F>(
+    fn into_candidates(
         self,
         namespace: &str,
-        key_for_slot: &F,
+        base_rest: &str,
         candidates: &mut Vec<CachePurgeEntry>,
-    ) where
-        F: Fn(&str) -> String,
-    {
+    ) {
         for group in self.groups {
             for idx in group.indices {
-                let start = u64::from(idx).saturating_mul(group.slice_size);
-                let end = start.saturating_add(group.slice_size - 1);
-                let slot = format_slice_slot(start, end);
-                candidates.push(CachePurgeEntry {
-                    key: key_for_slot(&slot),
-                    namespace: namespace.to_string(),
-                });
+                if let Some(slot) =
+                    SliceSlot::aligned_segment(group.slice_size, idx)
+                {
+                    let key = CacheResourceKeyspace::slice_key_from_base_rest(
+                        namespace, base_rest, slot,
+                    );
+                    candidates.push(CachePurgeEntry {
+                        key: key.combined(),
+                        namespace: namespace.to_string(),
+                    });
+                }
             }
         }
     }
@@ -753,61 +703,11 @@ impl SliceManifest {
     }
 }
 
-fn matches_prefix(
-    entry_namespace: &str,
-    entry_primary: &str,
-    target_namespace: &str,
-    host_and_prefix: &str,
-) -> bool {
-    if entry_namespace != target_namespace || host_and_prefix.is_empty() {
-        return false;
-    }
-    let rest = entry_primary
-        .strip_prefix(target_namespace)
-        .unwrap_or(entry_primary);
-    let mut cursor = rest;
-    while let Some((seg, tail)) = cursor.split_once(':') {
-        if is_method_token(seg) && is_host_prefix_without_nested_method(tail) {
-            return tail.starts_with(host_and_prefix);
-        }
-        cursor = tail;
-    }
-    false
-}
-
-fn matches_exact_target(
-    entry_namespace: &str,
-    entry_primary: &str,
-    target_namespace: &str,
-    method_filter: Option<&str>,
-    host_and_path_query: &str,
-) -> bool {
-    if entry_namespace != target_namespace || host_and_path_query.is_empty() {
-        return false;
-    }
-    let rest = entry_primary
-        .strip_prefix(target_namespace)
-        .unwrap_or(entry_primary);
-    let mut cursor = rest;
-    while let Some((seg, tail)) = cursor.split_once(':') {
-        if let Some(token) = seg.strip_prefix(SLICE_SLOT_PREFIX)
-            && is_slice_token(token)
-        {
-            return false;
-        }
-        if is_method_token(seg) && is_host_prefix_without_nested_method(tail) {
-            return method_filter.is_none_or(|m| seg == m)
-                && tail == host_and_path_query;
-        }
-        cursor = tail;
-    }
-    false
-}
-
 #[derive(Clone, Debug)]
 struct MetaIndexEntry {
     namespace: String,
     primary: String,
+    offsets: PrimaryKeyOffsets,
     combined_key: String,
     tags: Vec<String>,
     seq: u64,
@@ -861,6 +761,7 @@ impl MetaIndexShardInner {
         {
             if !primary.is_empty() {
                 existing.primary = primary.to_string();
+                existing.offsets = PrimaryKeyOffsets::parse(namespace, primary);
             }
             existing.tags = tags;
             existing.seq = seq;
@@ -875,6 +776,7 @@ impl MetaIndexShardInner {
             .push(MetaIndexEntry {
                 namespace: namespace.to_string(),
                 primary: primary.to_string(),
+                offsets: PrimaryKeyOffsets::parse(namespace, primary),
                 combined_key: combined_key.to_string(),
                 tags,
                 seq,
@@ -988,7 +890,7 @@ impl CacheMetaIndex {
             let guard = shard.inner.read();
             for list in guard.entries.values() {
                 for entry in list {
-                    if matches_prefix(
+                    if entry.offsets.matches_prefix(
                         &entry.namespace,
                         &entry.primary,
                         namespace,
@@ -1075,7 +977,7 @@ impl CacheMetaIndex {
             let guard = shard.inner.read();
             for list in guard.entries.values() {
                 for entry in list {
-                    if matches_exact_target(
+                    if entry.offsets.matches_exact_representation(
                         &entry.namespace,
                         &entry.primary,
                         namespace,
@@ -1103,7 +1005,7 @@ impl CacheMetaIndex {
             let guard = shard.inner.read();
             for list in guard.entries.values() {
                 for entry in list {
-                    if is_slice_of_base(
+                    if entry.offsets.is_slice_of_base(
                         &entry.namespace,
                         &entry.primary,
                         namespace,
@@ -1113,6 +1015,33 @@ impl CacheMetaIndex {
                             key: entry.combined_key.clone(),
                             namespace: entry.namespace.clone(),
                         });
+                    }
+                }
+            }
+        }
+        matches
+    }
+
+    pub(crate) fn find_slice_manifests_by_target(
+        &self,
+        namespace: &str,
+        target: &str,
+    ) -> Vec<(String, String)> {
+        let mut matches = Vec::new();
+        for shard in &self.shards {
+            let guard = shard.inner.read();
+            for list in guard.entries.values() {
+                for entry in list {
+                    if entry.namespace == namespace
+                        && entry.offsets.is_slice_manifest()
+                        && entry.offsets.target(&entry.primary) == Some(target)
+                        && let Some(base_rest) =
+                            entry.offsets.slice_base_rest(&entry.primary)
+                    {
+                        matches.push((
+                            entry.combined_key.clone(),
+                            base_rest.to_string(),
+                        ));
                     }
                 }
             }
@@ -1291,7 +1220,7 @@ impl HttpCache {
         }))
     }
 
-    pub async fn inspect_slice_manifest(
+    async fn inspect_slice_manifest_raw(
         &self,
         manifest_key: &str,
         namespace: &str,
@@ -1312,6 +1241,70 @@ impl HttpCache {
                 cached_indices: group.indices,
             })
             .collect())
+    }
+
+    /// Inspects any persisted `slice=meta` manifest belonging to `keyspace`.
+    pub async fn inspect_slice_manifest(
+        &self,
+        keyspace: &CacheResourceKeyspace,
+    ) -> Result<Vec<InspectedSliceGroup>> {
+        let manifest_key = keyspace.slice_key(SliceSlot::Manifest).combined();
+        self.inspect_slice_manifest_raw(&manifest_key, keyspace.namespace())
+            .await
+    }
+
+    /// Inspects all matching cached representations (`method` expanded across
+    /// `variants` plus worker-local `meta_index` exact matches) and any
+    /// persisted `slice=meta` manifest for `keyspace`.
+    pub async fn inspect_resource(
+        &self,
+        keyspace: &CacheResourceKeyspace,
+        method: &str,
+        variants: &VariantSpec,
+    ) -> Result<InspectedResource> {
+        let ns = keyspace.namespace();
+        let mut seen = AHashSet::new();
+        let mut candidates = Vec::new();
+        for prefix_keys in variants.expand_prefixes() {
+            let key = keyspace.key_for(CacheSlot::Representation {
+                method,
+                prefix_keys: &prefix_keys,
+            });
+            let combined = key.combined();
+            if seen.insert(combined.clone()) {
+                let hint =
+                    key.primary_key_str().unwrap_or_default().to_string();
+                candidates.push((combined, hint));
+            }
+        }
+        for (combined, primary) in self.find_exact_variants(
+            ns,
+            Some(method),
+            keyspace.target().as_str(),
+        ) {
+            if seen.insert(combined.clone()) {
+                candidates.push((combined, primary));
+            }
+        }
+        let mut entries = Vec::new();
+        for (key, hint) in candidates {
+            if let Some(entry) =
+                self.inspect_entry(&key, ns, Some(&hint)).await?
+            {
+                entries.push(entry);
+            }
+        }
+        let manifest_key = keyspace.slice_key(SliceSlot::Manifest).combined();
+        let groups = self.inspect_slice_manifest_raw(&manifest_key, ns).await?;
+        let slice_manifest =
+            (!groups.is_empty()).then_some(InspectedSliceManifest {
+                manifest_key,
+                groups,
+            });
+        Ok(InspectedResource {
+            entries,
+            slice_manifest,
+        })
     }
 
     pub async fn clear_all(&self) -> Result<usize> {
@@ -1414,22 +1407,25 @@ impl HttpCache {
         self.purge_candidates(candidates).await
     }
 
-    /// Records a newly cached slice index in the resource's persisted slice
-    /// manifest (`slice=meta`) and indexes the manifest key for prefix purge.
+    /// Records a newly cached slice index in `keyspace`'s persisted slice
+    /// manifest (`slice=meta`) and indexes the manifest key for prefix and
+    /// resource purges.
     pub async fn record_slice_cached(
         &self,
-        manifest_key: &str,
-        namespace: &str,
-        manifest_primary: &str,
+        keyspace: &CacheResourceKeyspace,
         slice_size: u64,
         slice_index: u32,
     ) -> Result<()> {
         if slice_size == 0 {
             return Ok(());
         }
-        let _guard = self.manifest_lock(manifest_key).lock().await;
-        let existing =
-            self.cache.get(manifest_key, namespace.as_bytes()).await?;
+        let ns = keyspace.namespace();
+        let manifest_ck = keyspace.slice_key(SliceSlot::Manifest);
+        let manifest_key = manifest_ck.combined();
+        let manifest_primary =
+            manifest_ck.primary_key_str().unwrap_or_default();
+        let _guard = self.manifest_lock(&manifest_key).lock().await;
+        let existing = self.cache.get(&manifest_key, ns.as_bytes()).await?;
         let mut manifest = existing
             .as_ref()
             .and_then(|obj| SliceManifest::decode(obj.body.clone()))
@@ -1438,8 +1434,8 @@ impl HttpCache {
         if changed || existing.is_none() {
             self.cache
                 .put(
-                    manifest_key,
-                    namespace.as_bytes(),
+                    &manifest_key,
+                    ns.as_bytes(),
                     CacheObject {
                         meta: (Bytes::new(), Bytes::new()),
                         body: manifest.encode(),
@@ -1447,48 +1443,159 @@ impl HttpCache {
                 )
                 .await?;
         }
-        self.meta_index.upsert(
-            namespace,
-            manifest_primary,
-            manifest_key,
-            Vec::new(),
-        );
+        self.meta_index
+            .upsert(ns, manifest_primary, &manifest_key, Vec::new());
         Ok(())
     }
 
-    /// Purges all cached slices and the persisted manifest belonging to
-    /// `base_primary` in `namespace`, checking both the in-memory metadata
-    /// index and any persisted `slice=meta` manifest (for cold-disk restarts).
-    pub async fn purge_slices_for_base<F>(
+    /// Removes a single [`SliceSlot`] belonging to `keyspace`.
+    pub async fn remove_slice_slot(
+        &self,
+        keyspace: &CacheResourceKeyspace,
+        slot: SliceSlot,
+    ) -> Result<bool> {
+        let key = keyspace.slice_key(slot);
+        self.remove_existing(&key.combined(), key.user_tag()).await
+    }
+
+    async fn purge_existing_candidates(
+        &self,
+        candidates: Vec<CachePurgeEntry>,
+        seen: &mut AHashSet<(String, String)>,
+    ) -> Result<Vec<CachePurgeEntry>> {
+        let mut purged = Vec::new();
+        for entry in candidates {
+            if !seen.insert((entry.namespace.clone(), entry.key.clone())) {
+                continue;
+            }
+            if self.remove_existing(&entry.key, &entry.namespace).await? {
+                purged.push(entry);
+            }
+        }
+        Ok(purged)
+    }
+
+    async fn purge_manifest_group(
         &self,
         namespace: &str,
+        manifest_key: &str,
         base_primary: &str,
-        key_for_slot: F,
-    ) -> Result<Vec<CachePurgeEntry>>
-    where
-        F: Fn(&str) -> String,
-    {
-        let manifest_key = key_for_slot(SLICE_META_SLOT);
+        base_rest: &str,
+        seen: &mut AHashSet<(String, String)>,
+    ) -> Result<Vec<CachePurgeEntry>> {
         let mut candidates =
             self.meta_index.find_slices_by_base(namespace, base_primary);
-        let manifest_guard = self.manifest_lock(&manifest_key).lock().await;
+        let _guard = self.manifest_lock(manifest_key).lock().await;
         if let Some(obj) =
-            self.cache.get(&manifest_key, namespace.as_bytes()).await?
+            self.cache.get(manifest_key, namespace.as_bytes()).await?
         {
             candidates.push(CachePurgeEntry {
-                key: manifest_key.clone(),
+                key: manifest_key.to_string(),
                 namespace: namespace.to_string(),
             });
             if let Some(manifest) = SliceManifest::decode(obj.body) {
-                manifest.into_candidates(
-                    namespace,
-                    &key_for_slot,
-                    &mut candidates,
+                manifest.into_candidates(namespace, base_rest, &mut candidates);
+            }
+        }
+        self.purge_existing_candidates(candidates, seen).await
+    }
+
+    /// Purges `slice=meta` and all cached slice segments belonging to `keyspace`,
+    /// checking both the in-memory metadata index and the persisted manifest.
+    pub async fn purge_slices(
+        &self,
+        keyspace: &CacheResourceKeyspace,
+    ) -> Result<Vec<CachePurgeEntry>> {
+        let ns = keyspace.namespace();
+        let manifest_key = keyspace.slice_key(SliceSlot::Manifest).combined();
+        let base_get = keyspace.plain_representation_key("GET");
+        let base_primary = base_get.primary_key_str().unwrap_or_default();
+        let base_rest = base_primary.strip_prefix(ns).unwrap_or(base_primary);
+        let mut seen = AHashSet::new();
+        self.purge_manifest_group(
+            ns,
+            &manifest_key,
+            base_primary,
+            base_rest,
+            &mut seen,
+        )
+        .await
+    }
+
+    /// Executes full worker-local cascade invalidation for `spec` (`GET`/`HEAD`
+    /// expanded across `spec.variants`, worker-local `meta_index` exact matches
+    /// when `spec.scope == AllIndexedVariants`, `slice=meta`, and all cached
+    /// `Cache Slice` segments).
+    pub async fn purge_resource(
+        &self,
+        spec: &ResourcePurgeSpec,
+    ) -> Result<Vec<CachePurgeEntry>> {
+        let ns = spec.keyspace.namespace();
+        let target = spec.keyspace.target().as_str();
+        let mut candidates = Vec::new();
+        for prefix_keys in spec.variants.expand_prefixes() {
+            for method in ["GET", "HEAD"] {
+                let key = spec.keyspace.key_for(CacheSlot::Representation {
+                    method,
+                    prefix_keys: &prefix_keys,
+                });
+                candidates.push(CachePurgeEntry {
+                    key: key.combined(),
+                    namespace: ns.to_string(),
+                });
+            }
+        }
+        if spec.scope == HeaderMatchScope::AllIndexedVariants {
+            for (combined, _) in
+                self.meta_index.find_by_exact_target(ns, None, target)
+            {
+                candidates.push(CachePurgeEntry {
+                    key: combined,
+                    namespace: ns.to_string(),
+                });
+            }
+        }
+        let mut seen = AHashSet::with_capacity(candidates.len());
+        let mut purged = self
+            .purge_existing_candidates(candidates, &mut seen)
+            .await?;
+
+        let primary_manifest =
+            spec.keyspace.slice_key(SliceSlot::Manifest).combined();
+        let base_get = spec.keyspace.plain_representation_key("GET");
+        let base_primary = base_get.primary_key_str().unwrap_or_default();
+        let base_rest = base_primary.strip_prefix(ns).unwrap_or(base_primary);
+        purged.extend(
+            self.purge_manifest_group(
+                ns,
+                &primary_manifest,
+                base_primary,
+                base_rest,
+                &mut seen,
+            )
+            .await?,
+        );
+
+        if spec.scope == HeaderMatchScope::AllIndexedVariants {
+            for (extra_manifest, extra_rest) in
+                self.meta_index.find_slice_manifests_by_target(ns, target)
+            {
+                if extra_manifest == primary_manifest {
+                    continue;
+                }
+                let extra_base = format!("{ns}{extra_rest}");
+                purged.extend(
+                    self.purge_manifest_group(
+                        ns,
+                        &extra_manifest,
+                        &extra_base,
+                        &extra_rest,
+                        &mut seen,
+                    )
+                    .await?,
                 );
             }
         }
-        let purged = self.purge_candidates(candidates).await?;
-        drop(manifest_guard);
         Ok(purged)
     }
 }
@@ -2940,44 +3047,6 @@ mod tests {
 
     #[test]
     fn test_cache_meta_index_prefix_and_bounded_eviction() {
-        assert!(matches_prefix(
-            "ns",
-            "nsGET:a.com/blog/post",
-            "ns",
-            "a.com/blog/"
-        ));
-        assert!(matches_prefix(
-            "ns",
-            "nsgzip:HEAD:a.com/blog/post?x=1",
-            "ns",
-            "a.com/blog/"
-        ));
-        assert!(matches_prefix(
-            "ns",
-            "nsUS:GET:[::1]/blog/post",
-            "ns",
-            "[::1]/blog/"
-        ));
-        // Host isolation and query false-match guards.
-        assert!(!matches_prefix(
-            "ns",
-            "nsGET:sub.a.com/blog/post",
-            "ns",
-            "a.com/blog/"
-        ));
-        assert!(!matches_prefix(
-            "ns",
-            "nsGET:a.com/other?next=GET:a.com/blog/post",
-            "ns",
-            "a.com/blog/"
-        ));
-        assert!(!matches_prefix(
-            "ns2",
-            "ns2GET:a.com/blog/post",
-            "ns",
-            "a.com/blog/"
-        ));
-
         let index = CacheMetaIndex::with_shard_cap(4);
         // Pick keys that land on the same shard to verify half-eviction deterministically.
         let shard0_keys: Vec<String> = (0..1000)
@@ -3003,6 +3072,20 @@ mod tests {
         assert!(index.contains("ns", &shard0_keys[2]));
         assert!(index.contains("ns", &shard0_keys[3]));
         assert!(index.contains("ns", &shard0_keys[4]));
+
+        // Verify PrimaryKeyOffsets stored in index drive prefix & slice-manifest queries.
+        index.upsert("ns", "nsUS:GET:[::1]/blog/post", "k-ipv6", Vec::new());
+        index.upsert("ns", "nsGET:sub.a.com/blog/post", "k-sub", Vec::new());
+        index.upsert(
+            "ns",
+            "nsGET:a.com/other?next=GET:a.com/blog/post",
+            "k-adv",
+            Vec::new(),
+        );
+        let ipv6_hits = index.find_by_prefix("ns", "[::1]/blog/");
+        assert_eq!(1, ipv6_hits.len());
+        assert_eq!("k-ipv6", ipv6_hits[0].key);
+        assert!(index.find_by_prefix("ns", "a.com/blog/").is_empty());
     }
 
     #[tokio::test]
@@ -3147,38 +3230,6 @@ mod tests {
 
     #[test]
     fn test_slice_helpers_and_manifest_roundtrip() {
-        assert_eq!("slice=0-1023", format_slice_slot(0, 1023));
-        assert!(is_slice_of_base(
-            "ns",
-            "nsslice=0-99:GET:a.com/file.bin",
-            "ns",
-            "nsGET:a.com/file.bin",
-        ));
-        assert!(is_slice_of_base(
-            "ns",
-            "nsslice=meta:custom:GET:a.com/file.bin",
-            "ns",
-            "nscustom:GET:a.com/file.bin",
-        ));
-        assert!(!is_slice_of_base(
-            "other",
-            "nsslice=0-99:GET:a.com/file.bin",
-            "ns",
-            "nsGET:a.com/file.bin",
-        ));
-        assert!(!is_slice_of_base(
-            "ns",
-            "nsslice=bogus:GET:a.com/file.bin",
-            "ns",
-            "nsGET:a.com/file.bin",
-        ));
-        assert!(!is_slice_of_base(
-            "ns",
-            "nsslice=0-99:GET:a.com/other.bin",
-            "ns",
-            "nsGET:a.com/file.bin",
-        ));
-
         let mut manifest = SliceManifest::default();
         assert!(manifest.insert(1024, 2));
         assert!(manifest.insert(1024, 0));
@@ -3199,15 +3250,11 @@ mod tests {
         let span = pingora::cache::trace::Span::inactive().handle();
         let now = SystemTime::now();
         let seed_slice = async |http_cache: &'static HttpCache,
-                                base_primary: &str,
-                                ns: &str,
-                                start: u64,
-                                end: u64,
+                                ks: &CacheResourceKeyspace,
+                                idx: u32,
                                 slice_size: u64| {
-            let slot = format_slice_slot(start, end);
-            let rest = base_primary.strip_prefix(ns).unwrap();
-            let slice_primary = format!("{ns}{slot}:{rest}");
-            let key = CacheKey::new(slice_primary.as_str(), ns);
+            let slot = SliceSlot::aligned_segment(slice_size, idx).unwrap();
+            let key = ks.slice_key(slot);
             let resp = pingora::http::ResponseHeader::build(206, None).unwrap();
             let meta =
                 CacheMeta::new(now + Duration::from_secs(60), now, 0, 0, resp);
@@ -3219,45 +3266,40 @@ mod tests {
                 .await
                 .unwrap();
             miss.finish().await.unwrap();
-            let manifest_primary = format!("{ns}{SLICE_META_SLOT}:{rest}");
-            let manifest_key =
-                CacheKey::new(manifest_primary.as_str(), ns).combined();
-            let idx = (start / slice_size) as u32;
             http_cache
-                .record_slice_cached(
-                    &manifest_key,
-                    ns,
-                    &manifest_primary,
-                    slice_size,
-                    idx,
-                )
+                .record_slice_cached(ks, slice_size, idx)
                 .await
                 .unwrap();
             key
-        };
-
-        let key_for_slot = |ns: &str, base_primary: &str| {
-            let rest = base_primary.strip_prefix(ns).unwrap().to_string();
-            let ns = ns.to_string();
-            move |slot: &str| {
-                CacheKey::new(format!("{ns}{slot}:{rest}"), &ns).combined()
-            }
         };
 
         // Memory cache: prefix purge + linked exact purge remove slices & manifest.
         let mem_storage = Arc::new(TinyUfoCache::new(CacheMode::Normal, 200));
         let mem_cache: &'static HttpCache =
             Box::leak(Box::new(HttpCache::new(None, mem_storage, 4096 * 200)));
-        let base_a = "nsGET:a.com/assets/big.bin";
-        let base_b = "nsGET:a.com/assets/other.bin";
-        let s0 = seed_slice(mem_cache, base_a, "ns", 0, 99, 100).await;
-        let s1 = seed_slice(mem_cache, base_a, "ns", 100, 199, 100).await;
-        let sb = seed_slice(mem_cache, base_b, "ns", 0, 99, 100).await;
+        let ks_a = CacheResourceKeyspace::from_parts(
+            Some("ns"),
+            "a.com",
+            "/assets/big.bin",
+            None,
+            None,
+            vec![],
+            vec![],
+        );
+        let ks_b = CacheResourceKeyspace::from_parts(
+            Some("ns"),
+            "a.com",
+            "/assets/other.bin",
+            None,
+            None,
+            vec![],
+            vec![],
+        );
+        let s0 = seed_slice(mem_cache, &ks_a, 0, 100).await;
+        let s1 = seed_slice(mem_cache, &ks_a, 1, 100).await;
+        let sb = seed_slice(mem_cache, &ks_b, 0, 100).await;
 
-        let purged = mem_cache
-            .purge_slices_for_base("ns", base_a, key_for_slot("ns", base_a))
-            .await
-            .unwrap();
+        let purged = mem_cache.purge_slices(&ks_a).await.unwrap();
         assert_eq!(3, purged.len());
         assert!(mem_cache.lookup(&s0, &span).await.unwrap().is_none());
         assert!(mem_cache.lookup(&s1, &span).await.unwrap().is_none());
@@ -3270,24 +3312,26 @@ mod tests {
         let disk_cache_1: &'static HttpCache = Box::leak(Box::new(
             HttpCache::new(Some(dir_str.clone()), disk_storage_1, 0),
         ));
-        let ds0 = seed_slice(disk_cache_1, base_a, "ns", 0, 99, 100).await;
-        let ds1 = seed_slice(disk_cache_1, base_a, "ns", 100, 199, 100).await;
+        let ds0 = seed_slice(disk_cache_1, &ks_a, 0, 100).await;
+        let ds1 = seed_slice(disk_cache_1, &ks_a, 1, 100).await;
 
         let disk_storage_2 = Arc::new(FileCache::new(&dir_str).unwrap());
         let disk_cache_2: &'static HttpCache = Box::leak(Box::new(
             HttpCache::new(Some(dir_str), disk_storage_2, 0),
         ));
-        // Fresh instance has empty meta_index, yet purge_slices_for_base clears both slices.
+        let base_a = ks_a
+            .plain_representation_key("GET")
+            .primary_key_str()
+            .unwrap()
+            .to_string();
+        // Fresh instance has empty meta_index, yet purge_slices clears both slices.
         assert!(
             disk_cache_2
                 .meta_index
-                .find_slices_by_base("ns", base_a)
+                .find_slices_by_base("ns", &base_a)
                 .is_empty()
         );
-        let cold_purged = disk_cache_2
-            .purge_slices_for_base("ns", base_a, key_for_slot("ns", base_a))
-            .await
-            .unwrap();
+        let cold_purged = disk_cache_2.purge_slices(&ks_a).await.unwrap();
         assert_eq!(3, cold_purged.len());
         assert!(disk_cache_2.lookup(&ds0, &span).await.unwrap().is_none());
         assert!(disk_cache_2.lookup(&ds1, &span).await.unwrap().is_none());
@@ -3298,56 +3342,6 @@ mod tests {
         let mut tags = Vec::new();
         push_cache_tag_tokens(" alpha , beta\t\nalpha  , , gamma ", &mut tags);
         assert_eq!(vec!["alpha", "beta", "gamma"], tags);
-
-        assert_eq!(
-            false,
-            is_slice_of_base(
-                "ns",
-                "nsGET:a.com/f",
-                "other",
-                "otherGET:a.com/f",
-            )
-        );
-        assert_eq!(false, is_slice_of_base("ns", "nsGET:a.com/f", "ns", ""));
-        assert_eq!(
-            false,
-            is_slice_of_base("ns", "nsGET:a.com/f", "ns", "otherGET:a.com/f")
-        );
-        assert_eq!(
-            false,
-            is_slice_of_base("ns", "nsGET:a.com/f", "ns", "nsGET:a.com/f")
-        );
-        assert_eq!(
-            false,
-            is_slice_of_base("ns", "nsslice=meta", "ns", "nsGET:a.com/f",)
-        );
-        assert_eq!(
-            false,
-            is_slice_of_base(
-                "ns",
-                "nsslice=bad:GET:a.com/f",
-                "ns",
-                "nsGET:a.com/f",
-            )
-        );
-        assert_eq!(
-            true,
-            is_slice_of_base(
-                "ns",
-                "nsslice=meta:GET:a.com/f",
-                "ns",
-                "nsGET:a.com/f",
-            )
-        );
-        assert_eq!(
-            true,
-            is_slice_of_base(
-                "ns",
-                "nsslice=0-99:GET:a.com/f",
-                "ns",
-                "nsGET:a.com/f",
-            )
-        );
 
         let not_a_hit = 42u32;
         assert_eq!(false, is_hit_read_to_the_end(&not_a_hit));
@@ -3451,14 +3445,21 @@ mod tests {
         miss.finish().await.unwrap();
 
         assert_eq!(true, http_cache.meta_index_len() >= 1);
-        let manifest_primary = "nsslice=meta:GET:a.com/asset.json";
-        let manifest_key = CacheKey::new(manifest_primary, "ns").combined();
+        let asset_ks = CacheResourceKeyspace::from_parts(
+            Some("ns"),
+            "a.com",
+            "/asset.json",
+            None,
+            None,
+            vec![],
+            vec![],
+        );
         http_cache
-            .record_slice_cached(&manifest_key, "ns", manifest_primary, 1024, 0)
+            .record_slice_cached(&asset_ks, 1024, 0)
             .await
             .unwrap();
         http_cache
-            .record_slice_cached(&manifest_key, "ns", manifest_primary, 1024, 2)
+            .record_slice_cached(&asset_ks, 1024, 2)
             .await
             .unwrap();
 
@@ -3486,13 +3487,22 @@ mod tests {
         assert_eq!("fresh", inspected.freshness);
         assert_eq!(Some(primary.to_string()), inspected.primary);
 
-        let slices = http_cache
-            .inspect_slice_manifest(&manifest_key, "ns")
-            .await
-            .unwrap();
+        let slices =
+            http_cache.inspect_slice_manifest(&asset_ks).await.unwrap();
         assert_eq!(1, slices.len());
         assert_eq!(1024, slices[0].slice_size);
         assert_eq!(vec![0, 2], slices[0].cached_indices);
+
+        let inspected_res = http_cache
+            .inspect_resource(&asset_ks, "GET", &VariantSpec::plain_only())
+            .await
+            .unwrap();
+        assert_eq!(1, inspected_res.entries.len());
+        assert_eq!(
+            vec![0, 2],
+            inspected_res.slice_manifest.as_ref().unwrap().groups[0]
+                .cached_indices
+        );
 
         assert_eq!(
             true,
@@ -3514,7 +3524,7 @@ mod tests {
         assert_eq!(
             true,
             http_cache
-                .inspect_slice_manifest(&manifest_key, "ns")
+                .inspect_slice_manifest(&asset_ks)
                 .await
                 .unwrap()
                 .is_empty()

@@ -14,8 +14,65 @@
 
 use super::{Result, find_file_backend, get_memory_backend};
 use parking_lot::RwLock;
+use pingap_core::{CacheResourceKeyspace, VariantSpec};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+
+/// Controls whether a [`ResourcePurgeSpec`] limits invalidation to the
+/// resolved header-keyed scope or sweeps every worker-local indexed variant of
+/// `keyspace.target()`.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum HeaderMatchScope {
+    /// Purge only the resolved `fixed_keys` + `header_keys` scope on `keyspace`
+    /// (used by HTTP `PURGE`, isolating distinct header-keyed tenants).
+    ScopedKeyspace,
+    /// Also purge every worker-local `meta_index` variant and `slice=meta`
+    /// manifest matching `keyspace.target()` (used by Admin UI and `--cp` URL purges).
+    #[default]
+    AllIndexedVariants,
+}
+
+/// Declarative resource-level cascade invalidation payload executed locally
+/// on each worker's [`crate::HttpCache`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourcePurgeSpec {
+    pub keyspace: CacheResourceKeyspace,
+    #[serde(default)]
+    pub variants: VariantSpec,
+    #[serde(default)]
+    pub scope: HeaderMatchScope,
+}
+
+impl ResourcePurgeSpec {
+    /// Builds a scoped invalidation spec for HTTP `PURGE` requests.
+    #[must_use]
+    pub fn scoped(
+        keyspace: CacheResourceKeyspace,
+        variants: VariantSpec,
+    ) -> Self {
+        Self {
+            keyspace,
+            variants,
+            scope: HeaderMatchScope::ScopedKeyspace,
+        }
+    }
+
+    /// Builds a full-scope invalidation spec for Admin UI and `--cp` URL purges.
+    #[must_use]
+    pub fn all_variants(
+        keyspace: CacheResourceKeyspace,
+        variants: VariantSpec,
+    ) -> Self {
+        Self {
+            keyspace,
+            variants,
+            scope: HeaderMatchScope::AllIndexedVariants,
+        }
+    }
+}
 
 /// One cached entry slot (the combined hash key and optional namespace tag) to
 /// invalidate across the cluster.
@@ -33,6 +90,10 @@ pub struct CachePurgeEntry {
 pub enum CachePurgeAction {
     Entries {
         entries: Vec<CachePurgeEntry>,
+    },
+    Resource {
+        #[serde(flatten)]
+        spec: ResourcePurgeSpec,
     },
     Namespace {
         namespace: String,
@@ -74,6 +135,20 @@ impl CachePurgeEvent {
             origin: String::new(),
             directory,
             action: CachePurgeAction::Entries { entries },
+        }
+    }
+
+    /// Builds a cluster/control-panel purge event cascading locally across
+    /// all representations and `Cache Slice` entries matching `spec`.
+    #[must_use]
+    pub fn resource(
+        directory: Option<String>,
+        spec: ResourcePurgeSpec,
+    ) -> Self {
+        Self {
+            origin: String::new(),
+            directory,
+            action: CachePurgeAction::Resource { spec },
         }
     }
 
@@ -180,6 +255,9 @@ pub async fn apply_purge_event(event: &CachePurgeEvent) -> Result<usize> {
                 }
             }
             Ok(removed)
+        },
+        CachePurgeAction::Resource { spec } => {
+            Ok(backend.purge_resource(spec).await?.len())
         },
         CachePurgeAction::Namespace { namespace } => {
             let stats = backend.purge_namespace(namespace).await?;
@@ -487,6 +565,164 @@ mod tests {
             backend
                 .cache
                 .get(&k4.combined(), b"pns")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_apply_purge_event_resource_cascade_and_scope() {
+        use pingap_core::{
+            CacheImageFormat, CacheResourceKeyspace, PrefixSegmentSpec,
+            SliceSlot, VariantAxis, VariantSpec,
+        };
+        use pingora::cache::key::CacheHashKey;
+        use pingora::cache::{CacheMeta, Storage};
+        use pingora::http::ResponseHeader;
+        use std::time::{Duration, SystemTime};
+
+        let _guard = crate::MEMORY_BACKEND_TEST_LOCK.lock().await;
+        let dir = TempDir::new().unwrap();
+        let dir_str = dir.path().to_string_lossy().to_string();
+        let worker_b = new_cache_backend(&dir_str).unwrap();
+
+        let seed_obj = |key: pingora::cache::CacheKey| async move {
+            let meta = CacheMeta::new(
+                SystemTime::now() + Duration::from_secs(60),
+                SystemTime::now(),
+                0,
+                0,
+                ResponseHeader::build(200, None).unwrap(),
+            );
+            let span = pingora::cache::trace::Span::inactive().handle();
+            let mut miss =
+                Storage::get_miss_handler(worker_b, &key, &meta, &span)
+                    .await
+                    .unwrap();
+            miss.write_body(Bytes::from_static(b"data"), true)
+                .await
+                .unwrap();
+            miss.finish().await.unwrap();
+        };
+
+        let ks_a = CacheResourceKeyspace::from_parts(
+            Some("rns"),
+            "cdn.example",
+            "/hero.png",
+            Some("v=1"),
+            None,
+            vec![],
+            vec!["tenant-a".to_string()],
+        );
+        let ks_b = CacheResourceKeyspace::from_parts(
+            Some("rns"),
+            "cdn.example",
+            "/hero.png",
+            Some("v=1"),
+            None,
+            vec![],
+            vec!["tenant-b".to_string()],
+        );
+        let k_png_a = ks_a.key_for(pingap_core::CacheSlot::Representation {
+            method: "GET",
+            prefix_keys: &[CacheImageFormat::Png.mime_str().to_string()],
+        });
+        let k_base_b = ks_b.plain_representation_key("GET");
+        seed_obj(k_png_a.clone()).await;
+        seed_obj(k_base_b.clone()).await;
+
+        let slice_0_a =
+            ks_a.slice_key(SliceSlot::Segment { start: 0, end: 99 });
+        let slice_1_b = ks_b.slice_key(SliceSlot::Segment {
+            start: 100,
+            end: 199,
+        });
+        seed_obj(slice_0_a.clone()).await;
+        seed_obj(slice_1_b.clone()).await;
+        worker_b.record_slice_cached(&ks_a, 100, 0).await.unwrap();
+        worker_b.record_slice_cached(&ks_b, 100, 1).await.unwrap();
+
+        // 1. ScopedKeyspace event for tenant-a removes tenant-a's PNG variant + slice 0,
+        // leaving tenant-b intact.
+        let scoped_ev = CachePurgeEvent::resource(
+            worker_b.directory.clone(),
+            ResourcePurgeSpec::scoped(
+                ks_a.clone(),
+                VariantSpec::pipeline(vec![PrefixSegmentSpec::Axis(
+                    VariantAxis::ImageFormats(vec![CacheImageFormat::Png]),
+                )]),
+            ),
+        );
+        let json = serde_json::to_string(&scoped_ev).unwrap();
+        let decoded: CachePurgeEvent = serde_json::from_str(&json).unwrap();
+        let removed_scoped = apply_purge_event(&decoded).await.unwrap();
+        assert_eq!(3, removed_scoped);
+        assert!(
+            worker_b
+                .cache
+                .get(&k_png_a.combined(), b"rns")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            worker_b
+                .cache
+                .get(&slice_0_a.combined(), b"rns")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            worker_b
+                .cache
+                .get(&k_base_b.combined(), b"rns")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            worker_b
+                .cache
+                .get(&slice_1_b.combined(), b"rns")
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        // 2. Control-panel (`AllIndexedVariants`) event without header values sweeps tenant-b's
+        // header-keyed variant + header-keyed slice=meta manifest + segment 1 on worker B.
+        let ks_unscoped = CacheResourceKeyspace::from_parts(
+            Some("rns"),
+            "cdn.example:8443",
+            "/hero.png",
+            Some("v=1"),
+            None,
+            vec![],
+            vec![],
+        );
+        let cp_ev = CachePurgeEvent::resource(
+            worker_b.directory.clone(),
+            ResourcePurgeSpec::all_variants(
+                ks_unscoped,
+                VariantSpec::BuiltinMatrix,
+            ),
+        );
+        let cp_removed = apply_purge_event(&cp_ev).await.unwrap();
+        assert_eq!(3, cp_removed);
+        assert!(
+            worker_b
+                .cache
+                .get(&k_base_b.combined(), b"rns")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            worker_b
+                .cache
+                .get(&slice_1_b.combined(), b"rns")
                 .await
                 .unwrap()
                 .is_none()

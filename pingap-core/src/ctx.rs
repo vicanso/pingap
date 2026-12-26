@@ -13,8 +13,7 @@
 // limitations under the License.
 
 use crate::{
-    Ja4Fingerprint, Plugin, PluginChainFlags, ProxyProtocolTlvs,
-    get_request_host, now_ms,
+    Ja4Fingerprint, Plugin, PluginChainFlags, ProxyProtocolTlvs, now_ms,
 };
 use ahash::AHashMap;
 use bytes::{Bytes, BytesMut};
@@ -27,9 +26,9 @@ use opentelemetry::{
     propagation::TextMapCompositePropagator,
     trace::{Span, SpanKind, Status, TraceContextExt, Tracer},
 };
+use pingora::cache::Storage;
 use pingora::cache::eviction::EvictionManager;
 use pingora::cache::lock::CacheKeyLock;
-use pingora::cache::{CacheKey, Storage};
 use pingora::http::RequestHeader;
 use pingora::protocols::Digest;
 use pingora::protocols::TimingDigest;
@@ -889,35 +888,6 @@ pub enum CacheQueryRule {
     Allow(Vec<String>),
 }
 
-impl CacheQueryRule {
-    /// The query string a cache key is made of: the parameters the rule
-    /// keeps, in the order of their names.
-    ///
-    /// `?b=2&a=1` and `?a=1&b=2` are the same page and were two entries,
-    /// and a tracking parameter (`utm_source`, `fbclid`) made one entry
-    /// per visitor. Parameters of the same name keep the order they came
-    /// in, which is theirs to mean something. Names are compared as they
-    /// are written, not decoded.
-    pub fn key_query(&self, query: &str) -> String {
-        fn name(pair: &str) -> &str {
-            pair.split('=').next().unwrap_or(pair)
-        }
-        let mut pairs: Vec<&str> = query
-            .split('&')
-            .filter(|pair| !pair.is_empty())
-            .filter(|pair| {
-                let name = name(pair);
-                match self {
-                    Self::Ignore(names) => !names.iter().any(|n| n == name),
-                    Self::Allow(names) => names.iter().any(|n| n == name),
-                }
-            })
-            .collect();
-        pairs.sort_by(|a, b| name(a).cmp(name(b)));
-        pairs.join("&")
-    }
-}
-
 /// Bitflags controlling when stale cached responses may be served (Nginx
 /// `proxy_cache_use_stale` semantics).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1130,41 +1100,14 @@ pub struct CacheInfo {
     /// When set, the proxy fetches and stitches fixed-size aligned byte-range
     /// slices instead of caching a single whole-body entry.
     pub slice: Option<CacheSliceConfig>,
+    /// Optional slice slot addressing an internal byte-range slice subrequest.
+    pub slice_slot: Option<crate::SliceSlot>,
     /// The number of cache read operations performed.
     pub reading_count: Option<u32>,
     /// The number of cache write operations performed.
     pub writing_count: Option<u32>,
     /// Optional observer notified of the request's terminal cache phase.
     pub observer: Option<&'static dyn CachePhaseObserver>,
-}
-
-/// The value of a header as one component of the cache key. The
-/// components are joined with `:`, so one inside a value is written
-/// `%3A` (and `%` as `%25`): `Origin: https://a.com` with nothing after it
-/// and `Origin: https` followed by `//a.com:` were one key, and whoever
-/// sent the second chose the response the first was given.
-pub fn cache_key_slot(value: &str) -> String {
-    if !value.contains([':', '%']) {
-        return value.to_string();
-    }
-    value.replace('%', "%25").replace(':', "%3A")
-}
-
-/// What `header` has under `name`, as a component of the cache key: every
-/// line of it, as the upstream gets them. Read from the first line alone,
-/// a second one a client or a plugin had added was sent on and not in the
-/// key.
-fn header_key_slot(header: &RequestHeader, name: &str) -> String {
-    let mut values = header.headers.get_all(name).iter();
-    let Some(first) = values.next() else {
-        return String::new();
-    };
-    let mut value = String::from_utf8_lossy(first.as_bytes()).into_owned();
-    for more in values {
-        value.push_str(", ");
-        value.push_str(&String::from_utf8_lossy(more.as_bytes()));
-    }
-    cache_key_slot(&value)
 }
 
 impl CacheInfo {
@@ -1194,36 +1137,6 @@ impl CacheInfo {
         base
     }
 
-    /// The components the key has for the headers it is made of
-    /// (`headers` of the cache plugin): one for each name, kept for a
-    /// header the request does not have, and none at all for a request
-    /// that has none of them.
-    ///
-    /// The values are those of `header`, the request as it is when the
-    /// key is made: after every request plugin has run, as the query of
-    /// the key is, and so what the upstream is asked with. A plugin that
-    /// is listed after the cache has set its header by then: `jwt`
-    /// passing a claim on (`claims_to_headers`), `request_headers`. Read
-    /// when the cache plugin ran, such a header was not in the key at
-    /// all - or it was what the client itself had sent under that name -
-    /// and the page of one user was the next one's.
-    ///
-    /// A key that is made of another request, a purge, has the values of
-    /// that one: it names the variant by sending the headers itself.
-    fn header_key_components(&self, header: &RequestHeader) -> Vec<String> {
-        let Some(names) = &self.key_headers else {
-            return vec![];
-        };
-        let mut slots: Vec<String> = names
-            .iter()
-            .map(|name| header_key_slot(header, name))
-            .collect();
-        if slots.iter().all(|slot| slot.is_empty()) {
-            slots.clear();
-        }
-        slots
-    }
-
     /// Makes the query the cache key is made of, from the request as it
     /// is now. Called when the key is made, which is after the request
     /// plugins have run: one that takes a parameter out of the query
@@ -1233,8 +1146,10 @@ impl CacheInfo {
     /// then asked with what was meant to be hidden from it.
     pub fn settle_key_query(&mut self, header: &RequestHeader) {
         if let Some(rule) = &self.query_rule {
-            self.key_query =
-                Some(rule.key_query(header.uri.query().unwrap_or_default()));
+            self.key_query = Some(
+                rule.settle_cow(header.uri.query().unwrap_or_default())
+                    .into_owned(),
+            );
         }
     }
 
@@ -2738,52 +2653,7 @@ impl Ctx {
     /// has no variants, or when there would be too many lists to go
     /// through.
     pub fn cache_key_alternatives(&self) -> Vec<Vec<String>> {
-        /// More than any sensible set of plugins gives: the codings times
-        /// the selections of four image formats is 64.
-        const MAX_ALTERNATIVES: usize = 1024;
-        let Some(cache_info) = &self.cache else {
-            return vec![vec![]];
-        };
-        let keys = cache_info.keys.as_deref().unwrap_or_default();
-        let variants = cache_info.key_variants.as_deref().unwrap_or_default();
-        let count = variants.iter().try_fold(1usize, |count, variant| {
-            count.checked_mul(variant.alternatives.len().max(1))
-        });
-        if variants.is_empty() {
-            return vec![keys.to_vec()];
-        }
-        if count.is_none_or(|n| n > MAX_ALTERNATIVES) {
-            // Said, since whoever asked goes on with less than all of them.
-            tracing::warn!(
-                target: "pingap::core",
-                variants = variants.len(),
-                "too many cache key alternatives, only the key of this request is used"
-            );
-            return vec![keys.to_vec()];
-        }
-        let mut lists = vec![Vec::with_capacity(keys.len())];
-        let mut cursor = 0;
-        for variant in variants {
-            // What other plugins put in between is the same in all of them.
-            let fixed = keys.get(cursor..variant.at).unwrap_or_default();
-            lists = lists
-                .into_iter()
-                .flat_map(|list: Vec<String>| {
-                    variant.alternatives.iter().map(move |alternative| {
-                        let mut list = list.clone();
-                        list.extend_from_slice(fixed);
-                        list.extend_from_slice(alternative);
-                        list
-                    })
-                })
-                .collect();
-            cursor = variant.at + variant.len;
-        }
-        let rest = keys.get(cursor..).unwrap_or_default();
-        for list in lists.iter_mut() {
-            list.extend_from_slice(rest);
-        }
-        lists
+        crate::VariantSpec::from_ctx(self).expand_prefixes()
     }
 
     /// Updates the upstream timing from the digest.
@@ -2829,118 +2699,6 @@ impl Ctx {
     }
 }
 
-/// Writes the host part of a cache key.
-///
-/// In lower case: a host name is case-insensitive, and one spelling keeps
-/// `Example.com` from caching beside `example.com`. Anything that is not a
-/// host name character is written as `%XX`. A `Host` header is whatever the
-/// client sent, and written as it came `a.com/static` followed by the path
-/// `/app.js` made the key of `a.com` and `/static/app.js`: one request
-/// could store its response under the key of another url.
-pub fn push_cache_key_host(key: &mut String, host: &str) {
-    for byte in host.bytes() {
-        match byte {
-            b'a'..=b'z'
-            | b'0'..=b'9'
-            | b'.'
-            | b'-'
-            | b'_'
-            | b':'
-            | b'['
-            | b']' => key.push(byte as char),
-            b'A'..=b'Z' => key.push(byte.to_ascii_lowercase() as char),
-            _ => {
-                let _ = write!(key, "%{byte:02X}");
-            },
-        }
-    }
-}
-
-/// Generates the cache key of a request.
-///
-/// The primary is, in this order: the namespace, the custom keys (each
-/// followed by `:`), the method, `:`, the host in lower case without its
-/// port, then the path and the query. `user_tag` is the namespace.
-///
-/// The host is part of the key whatever the protocol. It used to come from
-/// the request uri alone, which carries it in HTTP/2 but not in HTTP/1.1:
-/// two domains behind one cache plugin answered with each other's pages
-/// over HTTP/1.1, and a `PURGE` sent over one protocol missed what the other
-/// had stored. Scheme and port are left out on purpose, so a `PURGE` sent
-/// to an internal plain-http listener with the right `Host` clears what the
-/// public https listener cached.
-///
-/// # Arguments
-/// * `ctx` - The Ctx context containing cache configuration.
-/// * `method` - The HTTP method as a string.
-/// * `header` - The request the key is for: its host, path and query.
-pub fn get_cache_key(
-    ctx: &Ctx,
-    method: &str,
-    header: &RequestHeader,
-) -> CacheKey {
-    let Some(cache_info) = &ctx.cache else {
-        // Return an empty key if cache is not configured for this context.
-        return CacheKey::new("", "");
-    };
-    let namespace = cache_info.namespace.as_ref().map_or("", |v| v);
-    // As it was sent, see `get_request_host`.
-    let host = get_request_host(header).unwrap_or_default();
-    let path = header.uri.path();
-    // By the rule of the plugin where it has one: the query that was
-    // settled when the key of the request was made, or, for a key that is
-    // made of another request (a purge), the rule applied to that one.
-    let made;
-    let query = match (&cache_info.key_query, &cache_info.query_rule) {
-        (Some(query), _) => (!query.is_empty()).then_some(query.as_str()),
-        (None, Some(rule)) => {
-            made = rule.key_query(header.uri.query().unwrap_or_default());
-            (!made.is_empty()).then_some(made.as_str())
-        },
-        (None, None) => header.uri.query(),
-    };
-    // pingora's CacheKey used to take the namespace as its own argument and
-    // hashed `namespace ++ primary` as one unframed byte string. That argument
-    // is gone, so the namespace is written straight in front of the primary
-    // here. The storage layer still partitions by namespace, so it also
-    // travels in `user_tag`, which is carried alongside the key but never
-    // hashed.
-    let header_keys = cache_info.header_key_components(header);
-    let keys_len = cache_info
-        .keys
-        .iter()
-        .flatten()
-        .chain(&header_keys)
-        .map(|s| s.len() + 1)
-        .sum::<usize>();
-    let mut key_buf = String::with_capacity(
-        namespace.len()
-            + keys_len
-            + method.len()
-            + 1
-            + host.len()
-            + path.len()
-            + query.map_or(0, |query| query.len() + 1),
-    );
-    key_buf.push_str(namespace);
-    // Custom key components first, each followed by ':'.
-    for k in cache_info.keys.iter().flatten().chain(&header_keys) {
-        key_buf.push_str(k);
-        key_buf.push(':');
-    }
-    // Then "METHOD:host/path?query".
-    key_buf.push_str(method);
-    key_buf.push(':');
-    push_cache_key_host(&mut key_buf, host);
-    key_buf.push_str(path);
-    if let Some(query) = query {
-        key_buf.push('?');
-        key_buf.push_str(query);
-    }
-
-    CacheKey::new(key_buf, namespace)
-}
-
 /// Maximum request body size Pingora `0.9.1` buffers for retries (`64 KiB`).
 pub const MAX_BUFFERED_REQUEST_BODY: usize = 64 * 1024;
 
@@ -2981,6 +2739,7 @@ pub async fn read_buffered_request_body(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::get_cache_key;
     use http::Uri;
     use pingora::cache::key::CacheHashKey;
     use pingora::protocols::tls::SslDigest;

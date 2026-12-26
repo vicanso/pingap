@@ -454,13 +454,14 @@ pub fn new_cache_backend(directory: &str) -> Result<&'static HttpCache> {
 
 pub use http_cache::{
     CacheObject, CachePhaseCounts, CacheStorageRuntimeInfo, HttpCache,
-    InspectedCacheEntry, InspectedSliceGroup, SLICE_META_SLOT,
-    format_slice_slot, is_hit_read_to_the_end, is_slice_of_base,
-    new_storage_clear_service, parse_cache_tag_headers, push_cache_tag_tokens,
+    InspectedCacheEntry, InspectedResource, InspectedSliceGroup,
+    InspectedSliceManifest, is_hit_read_to_the_end, new_storage_clear_service,
+    parse_cache_tag_headers, push_cache_tag_tokens,
 };
 pub use purge::{
     CachePurgeAction, CachePurgeBroadcaster, CachePurgeEntry, CachePurgeEvent,
-    apply_purge_event, broadcast_purge, set_purge_broadcaster,
+    HeaderMatchScope, ResourcePurgeSpec, apply_purge_event, broadcast_purge,
+    set_purge_broadcaster,
 };
 pub use tiny::memory_cache_evictions;
 

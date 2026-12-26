@@ -49,7 +49,7 @@ use pingap_core::{
     AttemptPeerRequest, CompressionStat, Ctx, PeerLookup, PluginChainFlags,
     PluginStep, RequestPluginResult, ResponseBodyPluginResult,
     ResponsePluginResult, UpstreamPeerResolver, UpstreamStatusOutcome,
-    downstream_will_reuse, get_cache_key, is_interim_response,
+    downstream_will_reuse, is_interim_response,
 };
 use pingap_core::{HTTP_HEADER_NAME_X_REQUEST_ID, get_digest_detail_for};
 use pingap_location::{Location, LocationProvider, ServerLocationRoute};
@@ -66,8 +66,6 @@ use pingap_performance::{accept_request, end_request};
 use pingap_upstream::{PeerAttempt, UpstreamProvider};
 use pingap_util::IpRules;
 use pingora::apps::HttpServerOptions;
-use pingora::cache::cache_control::{CacheControl, InterpretCacheControl};
-use pingora::cache::filters::resp_cacheable;
 use pingora::cache::key::{CacheHashKey, HashBinary};
 use pingora::cache::storage::HitHandler;
 use pingora::cache::{
@@ -844,17 +842,6 @@ impl ListenerParams {
         }
         Ok(())
     }
-}
-
-/// Whether an origin response's `Vary` names `*`, checked without building
-/// the lowercased name list.
-pub(crate) fn has_vary_star(headers: &http::HeaderMap) -> bool {
-    headers
-        .get_all(http::header::VARY)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(','))
-        .any(|name| name.trim() == "*")
 }
 
 /// The header names an origin response lists in `Vary`, trimmed and
@@ -3071,16 +3058,10 @@ impl ProxyHttp for Server {
         defer!(debug!(target: LOG_TARGET, "<-- cache key callback"););
         // Every request plugin has run by now: the query the key is made
         // of is the one of the request as they left it, and the upstream
-        // is asked with the same.
-        if let Some(cache) = ctx.cache.as_mut() {
-            cache.settle_key_query(session.req_header());
-        }
-        let method = if crate::slice::is_slice_subrequest(session) {
-            "GET"
-        } else {
-            session.req_header().method.as_ref()
-        };
-        let key = get_cache_key(ctx, method, session.req_header());
+        // is asked with the same. `settle_and_build_cache_key` selects the
+        // plain-`GET` slice key when `ctx.cache.slice_slot` is set.
+        let method = session.req_header().method.as_str();
+        let key = ctx.settle_and_build_cache_key(method, session.req_header());
         debug!(
             target: LOG_TARGET,
             primary = key.primary_key_str(),
@@ -3139,121 +3120,22 @@ impl ProxyHttp for Server {
     ) -> pingora::Result<RespCacheable> {
         debug!(target: LOG_TARGET, "--> response cache filter");
         defer!(debug!(target: LOG_TARGET, "<-- response cache filter"););
-
-        if let Some(spec) = crate::slice::slice_spec(session) {
-            return crate::slice::evaluate_slice_response_cacheability(
-                spec, session, resp, ctx,
-            );
-        }
-
-        if ctx.cache.as_ref().is_some_and(|c| c.min_uses_blocked) {
-            return Ok(RespCacheable::Uncacheable(NoCacheReason::Deferred));
-        }
-
-        // RFC 9111 §4.1: `Vary: *` never matches a later request, so the
-        // response cannot be reused; pingora does not check this itself.
-        if has_vary_star(&resp.headers) {
-            return Ok(RespCacheable::Uncacheable(NoCacheReason::Custom(
-                "vary *",
-            )));
-        }
-        // A cookie is set for the client that asked. Stored, the same
-        // cookie - a session id, say - would go to everyone served from
-        // the cache. To cache such a response, remove the header first
-        // with a `response_headers` plugin in `upstream` mode.
-        if resp.headers.contains_key(http::header::SET_COOKIE) {
-            return Ok(RespCacheable::Uncacheable(NoCacheReason::Custom(
-                "set-cookie",
-            )));
-        }
-
-        let (
-            check_cache_control,
-            max_ttl,
-            stale_while_revalidate,
-            stale_if_error,
-        ) = ctx.cache.as_ref().map_or((false, None, None, None), |c| {
-            (
-                c.check_cache_control,
-                c.max_ttl,
-                c.stale_while_revalidate,
-                c.stale_if_error,
-            )
-        });
-        let defaults =
-            crate::cache::meta_defaults(stale_while_revalidate, stale_if_error);
-        // The lifetimes the plugin gives a response that names none.
-        let own_ttl = ctx.cache.as_ref().and_then(|c| {
-            (c.default_ttl.is_some() || c.status_ttl.is_some())
-                .then(|| (c.default_ttl, c.status_ttl.clone()))
-        });
-
-        let mut cc = CacheControl::from_resp_headers(resp);
-
-        // RFC 9111 §3.5: the response to a request with credentials is the
-        // requester's own unless the origin marks it as shareable (`public`,
-        // `s-maxage` or `must-revalidate`). Checked here, on what the
-        // origin sent: the `max_ttl` cap below adds an `s-maxage` of its
-        // own, which must not count as that permission.
-        //
-        // By the request as it is now, which is as the upstream gets it:
-        // a plugin that authenticates it and takes the header off
-        // (`hide_credentials`) leaves a request the upstream can not tell
-        // from anybody's, and its response is stored like any other. The
-        // documentation of the `cache` plugin says so.
-        if session
+        let mode = match crate::slice::slice_spec(session) {
+            Some(spec) => crate::cache::ResponseCacheMode::SliceSegment {
+                expected_start: spec.slice_start,
+                slice_size: spec.slice_cfg.slice_size,
+            },
+            None => crate::cache::ResponseCacheMode::FullResponse,
+        };
+        let req_has_authorization = session
             .req_header()
             .headers
-            .contains_key(http::header::AUTHORIZATION)
-            && !cc
-                .as_ref()
-                .is_some_and(|c| c.allow_caching_authorized_req())
-        {
-            return Ok(RespCacheable::Uncacheable(NoCacheReason::Custom(
-                "authorization",
-            )));
-        }
-
-        if let Some(c) = &mut cc {
-            // delegate all complex validation and modification logic to the helper function
-            if let Err(reason) = crate::cache::process_cache_control(c, max_ttl)
-            {
-                return Ok(RespCacheable::Uncacheable(reason));
-            }
-        } else if check_cache_control {
-            // if Cache-Control header is required but it doesn't exist or parsing fails
-            return Ok(RespCacheable::Uncacheable(
-                NoCacheReason::OriginNotCache,
-            ));
-        }
-
-        // A response whose origin names no lifetime gets the plugin's:
-        // `status_ttl` for its status, `default_ttl` for the statuses
-        // that are kept by default. Only then: what the origin says
-        // about its own response comes first, as it does for the one
-        // second there is without these.
-        if let Some((default_ttl, status_ttl)) = own_ttl
-            && !crate::cache::names_a_lifetime(cc.as_ref(), resp)
-        {
-            return Ok(crate::cache::limit_freshness(
-                crate::cache::cacheable_for(
-                    cc.as_ref(),
-                    resp,
-                    crate::cache::own_lifetime(
-                        resp.status,
-                        default_ttl,
-                        status_ttl.as_deref().map(Vec::as_slice),
-                        crate::cache::default_fresh_duration,
-                    ),
-                    &defaults,
-                ),
-                max_ttl,
-            ));
-        }
-
-        Ok(crate::cache::limit_freshness(
-            resp_cacheable(cc.as_ref(), resp.clone(), false, &defaults),
-            max_ttl,
+            .contains_key(http::header::AUTHORIZATION);
+        Ok(crate::cache::evaluate_response_cacheability(
+            mode,
+            req_has_authorization,
+            resp,
+            ctx.cache.as_deref(),
         ))
     }
 

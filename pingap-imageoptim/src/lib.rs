@@ -340,20 +340,11 @@ pub struct ImageOptim {
 }
 
 /// Every selection of `mimes`, the empty one first, each in sorted order.
-fn selections(mimes: &[String]) -> Vec<Vec<String>> {
-    let mut sorted = mimes.to_vec();
-    sorted.sort();
-    sorted.dedup();
-    (0..1usize << sorted.len())
-        .map(|picked| {
-            sorted
-                .iter()
-                .enumerate()
-                .filter(|(index, _)| picked & (1 << index) != 0)
-                .map(|(_, mime)| mime.clone())
-                .collect()
-        })
-        .collect()
+fn build_image_key_alternatives(output_types: &[String]) -> Vec<Vec<String>> {
+    let formats = pingap_core::CacheImageFormat::parse_list(
+        output_types.iter().map(String::as_str),
+    );
+    pingap_core::VariantAxis::ImageFormats(formats).expand()
 }
 
 fn parse_max_concurrent(value: &PluginConf) -> Result<usize> {
@@ -433,9 +424,11 @@ impl TryFrom<&PluginConf> for ImageOptim {
                 "jpeg".to_string(),
                 "png".to_string(),
             ]),
-            output_types,
-            key_alternatives: Arc::new(selections(&output_mimes)),
             output_mimes,
+            key_alternatives: Arc::new(build_image_key_alternatives(
+                &output_types,
+            )),
+            output_types,
             png_quality,
             jpeg_quality,
             avif_quality,

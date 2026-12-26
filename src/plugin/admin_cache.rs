@@ -12,17 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{get_bool_conf, get_str_conf, get_str_slice_conf};
-use http::{Method, header};
+use super::{get_bool_conf, get_int_conf, get_str_conf, get_str_slice_conf};
 use pingap_cache::{
     CachePhaseCounts, CachePurgeEntry, CachePurgeEvent,
     CacheStorageRuntimeInfo, HttpCache, InspectedCacheEntry,
-    InspectedSliceGroup,
+    InspectedSliceGroup, ResourcePurgeSpec,
 };
 use pingap_config::{ConfigManager, PingapConfig, PluginConf};
-use pingap_core::{CacheInfo, CacheQueryRule, Ctx, get_cache_key};
+use pingap_core::{
+    CacheCoding, CacheImageFormat, CacheQueryRule, CacheResourceKeyspace,
+    CacheTargetUri, PrefixSegmentSpec, VariantAxis, VariantSpec,
+};
 use pingora::cache::key::CacheHashKey;
-use pingora::http::RequestHeader;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -148,6 +149,7 @@ struct ResolvedCacheContext {
     namespace: Option<String>,
     key_headers: Option<Arc<Vec<String>>>,
     query_rule: Option<Arc<CacheQueryRule>>,
+    variants: VariantSpec,
 }
 
 enum CachePurgeSelector {
@@ -348,6 +350,68 @@ fn query_rule_from_conf(conf: &PluginConf) -> Option<Arc<CacheQueryRule>> {
     (!allow.is_empty()).then(|| Arc::new(CacheQueryRule::Allow(allow)))
 }
 
+fn location_variant_pipeline(
+    config: &PingapConfig,
+    location_name: &str,
+) -> Option<Vec<PrefixSegmentSpec>> {
+    let loc = config.locations.get(location_name)?;
+    let mut segments = Vec::new();
+    for plugin_name in loc.plugins.iter().flatten() {
+        let Some(conf) = config.plugins.get(plugin_name) else {
+            continue;
+        };
+        match get_str_conf(conf, "category").as_str() {
+            "compression" if get_str_conf(conf, "mode") == "upstream" => {
+                let codings = CacheCoding::from_levels(
+                    get_int_conf(conf, "zstd_level").clamp(0, 22) as u32,
+                    get_int_conf(conf, "br_level").clamp(0, 11) as u32,
+                    get_int_conf(conf, "gzip_level").clamp(0, 9) as u32,
+                );
+                if !codings.is_empty() {
+                    segments.push(PrefixSegmentSpec::Axis(
+                        VariantAxis::Coding(codings),
+                    ));
+                }
+            },
+            "image_optim" => {
+                let raw_types = get_str_conf(conf, "output_types");
+                let formats =
+                    CacheImageFormat::parse_list(raw_types.split(','));
+                if !formats.is_empty() {
+                    segments.push(PrefixSegmentSpec::Axis(
+                        VariantAxis::ImageFormats(formats),
+                    ));
+                }
+            },
+            _ => {},
+        }
+    }
+    Some(segments)
+}
+
+fn resolve_variant_spec(
+    config: &PingapConfig,
+    plugin_name: Option<&str>,
+    location_name: Option<&str>,
+) -> VariantSpec {
+    if let Some(loc_name) = location_name
+        && let Some(pipeline) = location_variant_pipeline(config, loc_name)
+    {
+        return VariantSpec::pipeline(pipeline);
+    }
+    if let Some(name) = plugin_name {
+        let pipelines: Vec<Vec<PrefixSegmentSpec>> =
+            locations_mounting_plugin(config, name)
+                .into_iter()
+                .filter_map(|loc| location_variant_pipeline(config, &loc))
+                .collect();
+        if !pipelines.is_empty() {
+            return VariantSpec::Pipelines(pipelines);
+        }
+    }
+    VariantSpec::BuiltinMatrix
+}
+
 fn resolve_cache_context(
     config: &PingapConfig,
     plugin: Option<&str>,
@@ -355,19 +419,21 @@ fn resolve_cache_context(
     directory: Option<&str>,
     namespace: Option<&str>,
 ) -> Result<ResolvedCacheContext, String> {
-    let plugin_name = match (trim_non_empty(plugin), trim_non_empty(location)) {
-        (Some(p), _) => Some(p),
-        (None, Some(loc)) => find_plugin_for_location(config, &loc)?,
-        (None, None) => None,
-    };
+    let trimmed_location = trim_non_empty(location);
+    let plugin_name =
+        match (trim_non_empty(plugin), trimmed_location.as_deref()) {
+            (Some(p), _) => Some(p),
+            (None, Some(loc)) => find_plugin_for_location(config, loc)?,
+            (None, None) => None,
+        };
 
     let mut plugin_dir = None;
     let mut plugin_ns = None;
     let mut key_headers = None;
     let mut query_rule = None;
 
-    if let Some(name) = plugin_name {
-        let Some(conf) = config.plugins.get(&name) else {
+    if let Some(name) = plugin_name.as_deref() {
+        let Some(conf) = config.plugins.get(name) else {
             return Err(format!("plugin '{name}' not found"));
         };
         if !is_cache_plugin(conf) {
@@ -387,11 +453,18 @@ fn resolve_cache_context(
         query_rule = query_rule_from_conf(conf);
     }
 
+    let variants = resolve_variant_spec(
+        config,
+        plugin_name.as_deref(),
+        trimmed_location.as_deref(),
+    );
+
     Ok(ResolvedCacheContext {
         directory: trim_non_empty(directory).or(plugin_dir),
         namespace: trim_non_empty(namespace).or(plugin_ns),
         key_headers,
         query_rule,
+        variants,
     })
 }
 
@@ -401,10 +474,7 @@ fn parse_purge_url(raw: &str) -> Result<(String, String, bool), String> {
     let Some(host_str) = parsed.host_str() else {
         return Err(format!("cache purge url '{raw}' is missing host"));
     };
-    let host = match parsed.port() {
-        Some(port) => format!("{host_str}:{port}"),
-        None => host_str.to_string(),
-    };
+    let host = host_str.to_string();
     let path = parsed.path();
     if path.ends_with('*') && parsed.query().is_none() {
         let prefix = path.trim_end_matches('*').to_string();
@@ -468,211 +538,20 @@ fn parse_cache_purge_selector(
     Err("one of key, url, tag, namespace, or clear_all is required".to_string())
 }
 
-fn build_cache_request_header(
-    method: &str,
-    host: &str,
-    path_and_query: &str,
-    extra_headers: Option<&BTreeMap<String, String>>,
-) -> Result<RequestHeader, String> {
-    let mut req_hdr =
-        RequestHeader::build(method, path_and_query.as_bytes(), None)
-            .map_err(|e| e.to_string())?;
-    let _ = req_hdr.insert_header(header::HOST, host);
-    if let Some(headers) = extra_headers {
-        for (k, v) in headers {
-            if k.eq_ignore_ascii_case("host") {
-                continue;
-            }
-            let _ = req_hdr.insert_header(k.clone(), v);
-        }
-    }
-    Ok(req_hdr)
-}
-
-fn settled_host_and_path_query(
-    host: &str,
-    req_hdr: &RequestHeader,
-    query_rule: Option<&Arc<CacheQueryRule>>,
-) -> String {
-    let mut host_norm = String::new();
-    pingap_core::push_cache_key_host(&mut host_norm, host);
-    let path = req_hdr.uri.path();
-    let settled_query = match query_rule {
-        Some(rule) => rule.key_query(req_hdr.uri.query().unwrap_or_default()),
-        None => req_hdr.uri.query().unwrap_or_default().to_string(),
-    };
-    if settled_query.is_empty() {
-        format!("{host_norm}{path}")
-    } else {
-        format!("{host_norm}{path}?{settled_query}")
-    }
-}
-
-fn alternative_key_prefixes() -> Vec<Vec<String>> {
-    let codings = ["", "gzip", "br", "zstd"];
-    let images = [
-        vec![],
-        vec!["image/webp".to_string()],
-        vec!["image/avif".to_string()],
-        vec!["image/avif".to_string(), "image/webp".to_string()],
-    ];
-    let mut out = Vec::new();
-    for coding in codings {
-        for img in &images {
-            let mut prefix = Vec::new();
-            if !coding.is_empty() {
-                prefix.push(coding.to_string());
-            }
-            prefix.extend(img.iter().cloned());
-            out.push(prefix);
-            if !coding.is_empty() && !img.is_empty() {
-                let mut rev = img.clone();
-                rev.push(coding.to_string());
-                out.push(rev);
-            }
-        }
-    }
-    out
-}
-
-fn compute_url_candidate_keys(
+fn build_url_keyspace(
     ctx: &ResolvedCacheContext,
     host: &str,
     path_and_query: &str,
-    methods: &[&str],
     extra_headers: Option<&BTreeMap<String, String>>,
-) -> Result<(String, Vec<(String, String)>), String> {
-    let ns = ctx.namespace.clone();
-    let mut seen = HashSet::new();
-    let mut candidates = Vec::new();
-    let mut host_and_settled = String::new();
-
-    for &method in methods {
-        let req_hdr = build_cache_request_header(
-            method,
-            host,
-            path_and_query,
-            extra_headers,
-        )?;
-        if host_and_settled.is_empty() {
-            host_and_settled = settled_host_and_path_query(
-                host,
-                &req_hdr,
-                ctx.query_rule.as_ref(),
-            );
-        }
-        for prefix in alternative_key_prefixes() {
-            let probe_ctx = Ctx {
-                cache: Some(Box::new(CacheInfo {
-                    namespace: ns.clone(),
-                    keys: (!prefix.is_empty()).then_some(prefix),
-                    key_headers: ctx.key_headers.clone(),
-                    query_rule: ctx.query_rule.clone(),
-                    ..Default::default()
-                })),
-                ..Default::default()
-            };
-            let key = get_cache_key(&probe_ctx, method, &req_hdr);
-            let combined = key.combined();
-            if seen.insert(combined.clone()) {
-                let primary =
-                    key.primary_key_str().unwrap_or_default().to_string();
-                candidates.push((combined, primary));
-            }
-        }
-    }
-    Ok((host_and_settled, candidates))
-}
-
-async fn purge_exact_url_on_backend(
-    backend: &'static HttpCache,
-    ctx: &ResolvedCacheContext,
-    host: &str,
-    path_and_query: &str,
-) -> Result<usize, String> {
-    let ns = ctx.namespace.as_deref().unwrap_or("");
-    let req_hdr =
-        build_cache_request_header("GET", host, path_and_query, None)?;
-    let core_ctx = Ctx {
-        cache: Some(Box::new(CacheInfo {
-            namespace: (!ns.is_empty()).then(|| ns.to_string()),
-            key_headers: ctx.key_headers.clone(),
-            query_rule: ctx.query_rule.clone(),
-            ..Default::default()
-        })),
-        ..Default::default()
-    };
-    let mut entries: Vec<CachePurgeEntry> = [Method::GET, Method::HEAD]
-        .iter()
-        .map(|method| {
-            let cache_key = get_cache_key(&core_ctx, method.as_ref(), &req_hdr);
-            CachePurgeEntry {
-                key: cache_key.combined(),
-                namespace: ns.to_string(),
-            }
-        })
-        .collect();
-    let base_event =
-        CachePurgeEvent::entries(backend.directory.clone(), entries.clone());
-    let mut removed = pingap_cache::apply_purge_event(&base_event)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let base_get_key = get_cache_key(&core_ctx, Method::GET.as_ref(), &req_hdr);
-    let base_primary = base_get_key.primary_key_str().unwrap_or_default();
-    let base_rest = base_primary.strip_prefix(ns).unwrap_or(base_primary);
-    let slice_purged = backend
-        .purge_slices_for_base(ns, base_primary, |slot| {
-            pingora::cache::CacheKey::new(format!("{ns}{slot}:{base_rest}"), ns)
-                .combined()
-        })
-        .await
-        .map_err(|e| e.to_string())?;
-    for entry in slice_purged {
-        removed += 1;
-        if !entries.contains(&entry) {
-            entries.push(entry);
-        }
-    }
-
-    let (host_and_settled, mut extra_candidates) = compute_url_candidate_keys(
-        ctx,
+) -> CacheResourceKeyspace {
+    CacheResourceKeyspace::from_url_parts(
+        ctx.namespace.as_deref(),
         host,
         path_and_query,
-        &["GET", "HEAD"],
-        None,
-    )?;
-    for (variant_key, variant_primary) in
-        backend.find_exact_variants(ns, None, &host_and_settled)
-    {
-        extra_candidates.push((variant_key, variant_primary));
-    }
-    let mut seen: HashSet<String> =
-        entries.iter().map(|e| e.key.clone()).collect();
-    for (candidate_key, _) in extra_candidates {
-        if !seen.insert(candidate_key.clone()) {
-            continue;
-        }
-        if backend
-            .remove_existing(&candidate_key, ns)
-            .await
-            .map_err(|e| e.to_string())?
-        {
-            removed += 1;
-            entries.push(CachePurgeEntry {
-                key: candidate_key,
-                namespace: ns.to_string(),
-            });
-        }
-    }
-
-    if removed > 0 {
-        pingap_cache::broadcast_purge(CachePurgeEvent::entries(
-            backend.directory.clone(),
-            entries,
-        ));
-    }
-    Ok(removed)
+        ctx.query_rule.as_deref(),
+        ctx.key_headers.as_deref().map(Vec::as_slice),
+        extra_headers,
+    )
 }
 
 async fn purge_backend_with_selector(
@@ -704,9 +583,8 @@ async fn purge_backend_with_selector(
             is_prefix,
         } => {
             if *is_prefix {
-                let mut host_norm = String::new();
-                pingap_core::push_cache_key_host(&mut host_norm, host);
-                let host_and_prefix = format!("{host_norm}{path_and_query}");
+                let host_and_prefix =
+                    CacheTargetUri::format_host_prefix(host, path_and_query);
                 let purged = backend
                     .purge_by_prefix(ns, &host_and_prefix)
                     .await
@@ -720,7 +598,19 @@ async fn purge_backend_with_selector(
                 }
                 return Ok(removed);
             }
-            purge_exact_url_on_backend(backend, ctx, host, path_and_query).await
+            let keyspace = build_url_keyspace(ctx, host, path_and_query, None);
+            let spec =
+                ResourcePurgeSpec::all_variants(keyspace, ctx.variants.clone());
+            let purged = backend
+                .purge_resource(&spec)
+                .await
+                .map_err(|e| e.to_string())?;
+            let removed = purged.len();
+            pingap_cache::broadcast_purge(CachePurgeEvent::resource(
+                backend.directory.clone(),
+                spec,
+            ));
+            Ok(removed)
         },
         CachePurgeSelector::Tags(tags) => {
             let purged = backend
@@ -812,29 +702,16 @@ fn build_control_panel_purge_event(
             is_prefix,
         } => {
             if *is_prefix {
-                let mut host_norm = String::new();
-                pingap_core::push_cache_key_host(&mut host_norm, host);
                 return Ok(CachePurgeEvent::prefix(
                     dir,
                     ns.to_string(),
-                    format!("{host_norm}{path_and_query}"),
+                    CacheTargetUri::format_host_prefix(host, path_and_query),
                 ));
             }
-            let (_, candidates) = compute_url_candidate_keys(
-                ctx,
-                host,
-                path_and_query,
-                &["GET", "HEAD"],
-                None,
-            )?;
-            let entries = candidates
-                .into_iter()
-                .map(|(key, _)| CachePurgeEntry {
-                    key,
-                    namespace: ns.to_string(),
-                })
-                .collect();
-            Ok(CachePurgeEvent::entries(dir, entries))
+            let keyspace = build_url_keyspace(ctx, host, path_and_query, None);
+            let spec =
+                ResourcePurgeSpec::all_variants(keyspace, ctx.variants.clone());
+            Ok(CachePurgeEvent::resource(dir, spec))
         },
         CachePurgeSelector::Tags(tags) => Ok(CachePurgeEvent::tags(
             dir,
@@ -1008,42 +885,11 @@ async fn lookup_url_across_backends(
     ),
     String,
 > {
-    let ns = ctx.namespace.as_deref().unwrap_or("");
-    let req_hdr = build_cache_request_header(
-        method,
-        host,
-        path_and_query,
-        extra_headers,
-    )?;
-    let primary_ctx = Ctx {
-        cache: Some(Box::new(CacheInfo {
-            namespace: (!ns.is_empty()).then(|| ns.to_string()),
-            key_headers: ctx.key_headers.clone(),
-            query_rule: ctx.query_rule.clone(),
-            ..Default::default()
-        })),
-        ..Default::default()
-    };
-    let base_key = get_cache_key(&primary_ctx, method, &req_hdr);
+    let keyspace = build_url_keyspace(ctx, host, path_and_query, extra_headers);
+    let base_key = keyspace.plain_representation_key(method);
     let computed_primary =
         base_key.primary_key_str().unwrap_or_default().to_string();
     let computed_combined = base_key.combined();
-    let (host_and_settled, base_candidates) = compute_url_candidate_keys(
-        ctx,
-        host,
-        path_and_query,
-        &[method],
-        extra_headers,
-    )?;
-
-    let base_rest = computed_primary
-        .strip_prefix(ns)
-        .unwrap_or(computed_primary.as_str());
-    let manifest_key = pingora::cache::CacheKey::new(
-        format!("{ns}{}:{base_rest}", pingap_cache::SLICE_META_SLOT),
-        ns,
-    )
-    .combined();
 
     let mut entries = Vec::new();
     let mut slices = Vec::new();
@@ -1052,40 +898,24 @@ async fn lookup_url_across_backends(
             .directory
             .clone()
             .unwrap_or_else(|| "memory://".to_string());
-        let mut seen = HashSet::new();
-        let mut all_candidates = base_candidates.clone();
-        for (k, p) in
-            backend.find_exact_variants(ns, Some(method), &host_and_settled)
-        {
-            all_candidates.push((k, p));
-        }
-        for (candidate_key, primary_hint) in all_candidates {
-            if !seen.insert(candidate_key.clone()) {
-                continue;
-            }
-            if let Some(mut entry) = backend
-                .inspect_entry(&candidate_key, ns, Some(&primary_hint))
-                .await
-                .map_err(|e| e.to_string())?
-            {
-                if read_only {
-                    mask_sensitive_entry_headers(&mut entry);
-                }
-                entries.push(CacheLookupEntryItem {
-                    backend_id: backend_id.clone(),
-                    entry,
-                });
-            }
-        }
-        let slice_groups = backend
-            .inspect_slice_manifest(&manifest_key, ns)
+        let inspected = backend
+            .inspect_resource(&keyspace, method, &ctx.variants)
             .await
             .map_err(|e| e.to_string())?;
-        if !slice_groups.is_empty() {
+        for mut entry in inspected.entries {
+            if read_only {
+                mask_sensitive_entry_headers(&mut entry);
+            }
+            entries.push(CacheLookupEntryItem {
+                backend_id: backend_id.clone(),
+                entry,
+            });
+        }
+        if let Some(manifest) = inspected.slice_manifest {
             slices.push(CacheLookupSliceInfo {
                 backend_id,
-                manifest_key: manifest_key.clone(),
-                groups: slice_groups,
+                manifest_key: manifest.manifest_key,
+                groups: manifest.groups,
             });
         }
     }
@@ -1148,22 +978,13 @@ pub(super) async fn execute_cache_lookup(
         );
     }
     if !backend_initialized {
-        let req_hdr = build_cache_request_header(
-            &method,
+        let keyspace = build_url_keyspace(
+            &ctx,
             &host,
             &path_and_query,
             req.headers.as_ref(),
-        )?;
-        let primary_ctx = Ctx {
-            cache: Some(Box::new(CacheInfo {
-                namespace: (!ns.is_empty()).then(|| ns.to_string()),
-                key_headers: ctx.key_headers.clone(),
-                query_rule: ctx.query_rule.clone(),
-                ..Default::default()
-            })),
-            ..Default::default()
-        };
-        let k = get_cache_key(&primary_ctx, &method, &req_hdr);
+        );
+        let k = keyspace.plain_representation_key(&method);
         return serde_json::to_value(&CacheLookupResponse {
             backend_initialized: false,
             computed_primary: Some(
@@ -1196,4 +1017,195 @@ pub(super) async fn execute_cache_lookup(
         slices,
     })
     .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+pub(super) static CACHE_PURGE_TEST_LOCK: tokio::sync::Mutex<()> =
+    tokio::sync::Mutex::const_new(());
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+    use pingap_cache::{CachePurgeAction, apply_purge_event};
+    use pingap_config::new_file_config_manager;
+    use pingap_core::{CacheSlot, SliceSlot};
+    use pingora::cache::{CacheMeta, Storage};
+    use pingora::http::ResponseHeader;
+    use pretty_assertions::assert_eq;
+    use std::time::{Duration, SystemTime};
+
+    #[tokio::test]
+    async fn test_admin_cold_disk_png_jpeg_ports_and_cp_slice_purge() {
+        let _lock = CACHE_PURGE_TEST_LOCK.lock().await;
+        let conf_dir = tempfile::tempdir().unwrap();
+        let cache_dir = tempfile::tempdir().unwrap();
+        let file = conf_dir.path().join("pingap.toml");
+        let dir_str = cache_dir.path().to_string_lossy().to_string();
+        let backend_a = format!("{dir_str}?inactive=1h");
+        let backend_b = format!("{dir_str}?inactive=2h");
+
+        std::fs::write(
+            &file,
+            format!(
+                r#"[locations.media]
+path = "/img"
+plugins = ["img_opt", "media_cache"]
+
+[plugins.img_opt]
+category = "image_optim"
+output_types = "png,jpeg"
+
+[plugins.media_cache]
+category = "cache"
+directory = "{backend_a}"
+namespace = "media"
+"#
+            ),
+        )
+        .unwrap();
+
+        let mgr = new_file_config_manager(&file.to_string_lossy()).unwrap();
+        let cfg = mgr
+            .load_all()
+            .await
+            .unwrap()
+            .to_pingap_config(true)
+            .unwrap();
+        mgr.set_current_config(cfg);
+
+        // Seed cold-disk `image/png` and `image/jpeg` variants + a Cache Slice
+        // manifest & segment under writer instance `backend_a`.
+        let writer = pingap_cache::new_cache_backend(&backend_a).unwrap();
+        let ks = CacheResourceKeyspace::from_parts(
+            Some("media"),
+            "img.example",
+            "/img/hero.bmp",
+            Some("v=1"),
+            None,
+            vec![],
+            vec![],
+        );
+        let span = pingora::cache::trace::Span::inactive().handle();
+        let now = SystemTime::now();
+        let seed_key = async |key: pingora::cache::CacheKey| {
+            let meta = CacheMeta::new(
+                now + Duration::from_secs(60),
+                now,
+                0,
+                0,
+                ResponseHeader::build(200, None).unwrap(),
+            );
+            let mut miss =
+                Storage::get_miss_handler(writer, &key, &meta, &span)
+                    .await
+                    .unwrap();
+            miss.write_body(Bytes::from_static(b"payload"), true)
+                .await
+                .unwrap();
+            miss.finish().await.unwrap();
+        };
+        let k_png = ks.key_for(CacheSlot::Representation {
+            method: "GET",
+            prefix_keys: &["image/png".to_string()],
+        });
+        let k_jpeg = ks.key_for(CacheSlot::Representation {
+            method: "GET",
+            prefix_keys: &["image/jpeg".to_string()],
+        });
+        let k_slice0 = ks.slice_key(SliceSlot::Segment { start: 0, end: 99 });
+        seed_key(k_png.clone()).await;
+        seed_key(k_jpeg.clone()).await;
+        seed_key(k_slice0.clone()).await;
+        writer.record_slice_cached(&ks, 100, 0).await.unwrap();
+
+        // Re-open directory with empty `meta_index` (`backend_b`) to prove cold
+        // lookup & purge find `image/png`, `image/jpeg`, and ignore `:8443` port.
+        let cold_worker = pingap_cache::new_cache_backend(&backend_b).unwrap();
+        assert_eq!(0, cold_worker.meta_index_len());
+
+        let ctx = ResolvedCacheContext {
+            directory: Some(backend_b.clone()),
+            namespace: Some("media".to_string()),
+            key_headers: None,
+            query_rule: None,
+            variants: VariantSpec::BuiltinMatrix,
+        };
+        let (_primary, _key, found_entries, found_slices) =
+            lookup_url_across_backends(
+                &[cold_worker],
+                &ctx,
+                "GET",
+                "img.example",
+                "/img/hero.bmp?v=1",
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(2, found_entries.len());
+        assert_eq!(1, found_slices.len());
+
+        // Control-panel event built with explicit `:8443` strips port and
+        // emits `CachePurgeAction::Resource`; applying it on the cold worker
+        // removes PNG, JPEG, slice=meta, and slice 0.
+        let selector = parse_cache_purge_selector(
+            &CachePurgeRequest {
+                directory: Some(backend_b.clone()),
+                namespace: Some("media".to_string()),
+                url: Some(
+                    "https://img.example:8443/img/hero.bmp?v=1".to_string(),
+                ),
+                ..Default::default()
+            },
+            Some("media"),
+        )
+        .unwrap();
+        let config = mgr.get_current_config();
+        let plugin_ctx = resolve_cache_context(
+            &config,
+            Some("media_cache"),
+            None,
+            Some(&backend_b),
+            None,
+        )
+        .unwrap();
+        let cp_event = build_control_panel_purge_event(
+            Some(dir_str),
+            &selector,
+            &plugin_ctx,
+        )
+        .unwrap();
+        assert!(matches!(cp_event.action, CachePurgeAction::Resource { .. }));
+
+        // Match worker backend directory url (`backend_b` uses path `dir_str`).
+        let mut worker_ev = cp_event;
+        worker_ev.directory = cold_worker.directory.clone();
+        let removed = apply_purge_event(&worker_ev).await.unwrap();
+        assert_eq!(4, removed);
+        assert!(
+            cold_worker
+                .cache
+                .get(&k_png.combined(), b"media")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            cold_worker
+                .cache
+                .get(&k_jpeg.combined(), b"media")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            cold_worker
+                .cache
+                .get(&k_slice0.combined(), b"media")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
 }

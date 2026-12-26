@@ -103,6 +103,7 @@ pub const ACCESS_LOG_PRESETS: [&str; 5] =
 
 mod attempt;
 mod auto_ban_store;
+mod cache_key;
 mod cluster_quota;
 mod compression;
 mod credential_pool_metrics;
@@ -123,6 +124,7 @@ mod util;
 
 pub use attempt::*;
 pub use auto_ban_store::*;
+pub use cache_key::*;
 pub use cluster_quota::*;
 pub use compression::{
     BrotliTail, ResponseCompression, ResponseCompressionBuilder,

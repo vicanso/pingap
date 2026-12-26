@@ -278,18 +278,12 @@ impl TryFrom<&PluginConf> for Compression {
             support_compression,
             upstream_mode,
             key_alternatives: Arc::new(
-                std::iter::once(vec![])
-                    .chain(
-                        [
-                            (ZSTD, zstd_level),
-                            (BR, br_level),
-                            (GZIP, gzip_level),
-                        ]
-                        .into_iter()
-                        .filter(|(_, level)| *level > 0)
-                        .map(|(coding, _)| vec![coding.to_string()]),
-                    )
-                    .collect(),
+                pingap_core::VariantAxis::Coding(
+                    pingap_core::CacheCoding::from_levels(
+                        zstd_level, br_level, gzip_level,
+                    ),
+                )
+                .expand(),
             ),
             min_length,
             types,

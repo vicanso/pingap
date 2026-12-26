@@ -4054,6 +4054,7 @@ dependencies = [
  "prometheus",
  "scopeguard",
  "serde",
+ "serde_json",
  "serde_qs",
  "snafu",
  "strum 0.28.0",
