@@ -445,9 +445,9 @@ fn normalize_sni_and_host<'a>(
 ) -> Option<(&'a str, &'a str)> {
     let sni = sni
         .map(pingap_core::strip_root_label)
-        .filter(|s| !s.is_empty())?;
+        .filter(|s| !s.is_empty() && !s.ends_with('.'))?;
     let host = pingap_core::strip_root_label(host);
-    (!host.is_empty()).then_some((sni, host))
+    (!host.is_empty() && !host.ends_with('.')).then_some((sni, host))
 }
 
 fn sni_matches_certificate(
@@ -531,16 +531,17 @@ pub trait CertificateProvider: Send + Sync {
 }
 
 /// Resolves the effective [`ClientAuthPolicy`] for `host_or_sni` (normalized
-/// lowercase, empty/missing maps to `"*"`) by checking per-certificate overrides
-/// in `provider` first and falling back to `listener_policy`.
+/// lowercase with at most one trailing root dot stripped; empty, missing, or
+/// still-dot-terminated values map to `"*"`) by checking per-certificate
+/// overrides in `provider` first and falling back to `listener_policy`.
 pub(crate) fn resolve_host_client_auth(
     provider: &dyn CertificateProvider,
     listener_policy: &ClientAuthPolicy,
     host_or_sni: Option<&str>,
 ) -> ClientAuthPolicy {
     let raw = host_or_sni
-        .map(|s| s.trim().trim_end_matches('.'))
-        .filter(|s| !s.is_empty())
+        .map(|s| pingap_core::strip_root_label(s.trim()))
+        .filter(|s| !s.is_empty() && !s.ends_with('.'))
         .unwrap_or(DEFAULT_SERVER_NAME);
     let lower;
     let key = if raw.bytes().any(|b| b.is_ascii_uppercase()) {
@@ -857,5 +858,228 @@ CRVQZGgOQL6WDg3tUUDXYOs=
         // Unknown host falls back to default certificate.
         let fallback = lookup_certificates(&map, "unknown.org");
         assert_eq!(true, Arc::ptr_eq(fallback.first().unwrap(), &ec_default));
+    }
+
+    #[test]
+    fn test_multi_dot_host_rejected_by_sni_match_and_client_auth_fallback() {
+        use super::{
+            CertificatePair, CertificateProvider, ClientAuthPolicy,
+            DynamicCertificates, ListenerClientAuth, TlsAccessError,
+            TlsCertificate, lookup_certificates, normalize_sni_and_host,
+            resolve_host_client_auth, sni_matches_host, sni_matches_host_with,
+        };
+        use pingap_config::CertificateConf;
+        use pingap_core::TlsHandshakeState;
+        use std::sync::Arc;
+
+        assert_eq!(
+            Some(("public.example.com", "public.example.com")),
+            normalize_sni_and_host(
+                Some("public.example.com."),
+                "public.example.com.",
+            )
+        );
+        assert_eq!(
+            None,
+            normalize_sni_and_host(
+                Some("public.example.com"),
+                "public.example.com..",
+            )
+        );
+        assert_eq!(
+            None,
+            normalize_sni_and_host(
+                Some("public.example.com.."),
+                "public.example.com",
+            )
+        );
+        assert_eq!(
+            None,
+            normalize_sni_and_host(
+                Some("public.example.com.."),
+                "public.example.com..",
+            )
+        );
+        assert_eq!(None, normalize_sni_and_host(Some("."), "."));
+        assert_eq!(None, normalize_sni_and_host(Some(".."), ".."));
+
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+            .unwrap();
+        let params =
+            rcgen::CertificateParams::new(vec!["*.example.com".to_string()])
+                .unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        let wild_cert = Arc::new(
+            TlsCertificate::try_from(&CertificateConf {
+                tls_cert: Some(cert.pem()),
+                tls_key: Some(key.serialize_pem()),
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let mut certs = DynamicCertificates::new();
+        certs.insert("*.example.com".to_string(), wild_cert);
+
+        // Single trailing dot matches exact and shared-wildcard hosts.
+        assert_eq!(
+            true,
+            sni_matches_host(
+                &certs,
+                Some("public.example.com"),
+                "public.example.com.",
+            )
+        );
+        assert_eq!(
+            true,
+            sni_matches_host(&certs, Some("a.example.com."), "b.example.com.")
+        );
+        // Multi-dot trailing hosts are rejected even across shared wildcards or identical `..`.
+        assert_eq!(
+            false,
+            sni_matches_host(
+                &certs,
+                Some("public.example.com"),
+                "public.example.com..",
+            )
+        );
+        assert_eq!(
+            false,
+            sni_matches_host(&certs, Some("a.example.com"), "b.example.com..")
+        );
+        assert_eq!(
+            false,
+            sni_matches_host_with(
+                Some("public.example.com.."),
+                "public.example.com..",
+                || Arc::new(certs.clone()),
+            )
+        );
+
+        let mut ca_params =
+            rcgen::CertificateParams::new(vec!["ca.test".to_string()]).unwrap();
+        ca_params.is_ca =
+            rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let listener_policy = ClientAuthPolicy::from_listener(
+            "web",
+            Some(&ca_cert.pem()),
+            Some("require"),
+            None,
+        )
+        .unwrap();
+
+        struct MapProvider(Arc<DynamicCertificates>);
+        impl CertificateProvider for MapProvider {
+            fn get(&self, sni: &str) -> Option<Arc<TlsCertificate>> {
+                self.0.get(sni).cloned()
+            }
+            fn get_pair(&self, sni: &str) -> CertificatePair {
+                lookup_certificates(&self.0, sni)
+            }
+            fn list(&self) -> Arc<DynamicCertificates> {
+                Arc::clone(&self.0)
+            }
+            fn store(&self, _data: DynamicCertificates) {}
+        }
+
+        #[cfg(feature = "openssl")]
+        {
+            let pub_params = rcgen::CertificateParams::new(vec![
+                "public.example.com".to_string(),
+            ])
+            .unwrap();
+            let pub_key = rcgen::KeyPair::generate().unwrap();
+            let pub_cert = pub_params.self_signed(&pub_key).unwrap();
+            let (dynamic, errors) =
+                super::parse_certificates(&std::collections::HashMap::from([
+                    (
+                        "public".to_string(),
+                        CertificateConf {
+                            domains: Some("public.example.com".to_string()),
+                            tls_cert: Some(pub_cert.pem()),
+                            tls_key: Some(pub_key.serialize_pem()),
+                            tls_client_auth: Some("none".to_string()),
+                            ..Default::default()
+                        },
+                    ),
+                ]));
+            assert_eq!(true, errors.is_empty(), "{errors:?}");
+            let provider = MapProvider(Arc::new(dynamic));
+            let listener_auth =
+                ListenerClientAuth::new(listener_policy.clone());
+
+            // Single trailing dot keeps matching the per-domain `none` exemption.
+            assert_eq!(
+                TlsHandshakeState::NONE,
+                resolve_host_client_auth(
+                    &provider,
+                    &listener_policy,
+                    Some("public.example.com."),
+                )
+                .policy_token()
+            );
+            assert_eq!(
+                Ok(()),
+                listener_auth.verify_handshake(
+                    &provider,
+                    TlsHandshakeState::NONE,
+                    || Some("public.example.com."),
+                )
+            );
+
+            // Multi-dot or dot-only hosts fall back to `DEFAULT_SERVER_NAME` (`listener_policy`).
+            for bad in [
+                "public.example.com..",
+                "public.example.com.. ",
+                ".",
+                "..",
+                "",
+            ] {
+                assert_eq!(
+                    listener_policy.policy_token(),
+                    resolve_host_client_auth(
+                        &provider,
+                        &listener_policy,
+                        Some(bad),
+                    )
+                    .policy_token(),
+                    "unexpected policy for {bad:?}"
+                );
+                assert_eq!(
+                    Err(TlsAccessError::ClientAuthRejected),
+                    listener_auth.verify_handshake(
+                        &provider,
+                        TlsHandshakeState::NONE,
+                        || Some(bad),
+                    ),
+                    "expected 421 coalescing rejection for {bad:?}"
+                );
+            }
+        }
+
+        #[cfg(feature = "tls-rustls")]
+        {
+            let provider = MapProvider(Arc::new(certs));
+            let listener_auth =
+                ListenerClientAuth::new(listener_policy.clone());
+            assert_eq!(
+                listener_policy.policy_token(),
+                resolve_host_client_auth(
+                    &provider,
+                    &listener_policy,
+                    Some("public.example.com.."),
+                )
+                .policy_token()
+            );
+            assert_eq!(
+                Err(TlsAccessError::ClientAuthRejected),
+                listener_auth.verify_handshake(
+                    &provider,
+                    TlsHandshakeState::NONE,
+                    || Some("public.example.com.."),
+                )
+            );
+        }
     }
 }

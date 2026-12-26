@@ -36,12 +36,12 @@ use pingap_proxy::{
     AppContext, ListenerRegistry, PreparedServerRuntime, ServerLocations,
     ServerLocationsProvider, StreamContext,
 };
-use pingap_upstream::{UpstreamProvider, Upstreams};
+use pingap_upstream::UpstreamProvider;
 use pingora::server::configuration::ServerConf as PingoraServerConf;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::Sender;
@@ -72,8 +72,7 @@ impl Drop for PluginScopeGuard {
     }
 }
 
-/// Reload strategy requested by callers of [`ProxyRuntime::apply_config`] and
-/// [`ProxyRuntime::sync_storage`].
+/// Reload strategy requested by callers of [`ProxyRuntime::sync_storage`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReloadMode {
     /// Apply hot-reloadable changes only; report restart-only deltas via
@@ -84,7 +83,8 @@ pub enum ReloadMode {
     AutoRestart,
 }
 
-/// Outcome returned by [`ProxyRuntime::apply_config`].
+/// Outcome returned by [`ProxyRuntime::sync_storage`] and
+/// [`ProxyRuntime::apply_docker_routes`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReloadOutcome {
     pub applied_diff: bool,
@@ -129,6 +129,30 @@ struct LastFailed {
 struct DockerOverlayState {
     static_base_config: Option<Arc<PingapConfig>>,
     routes: Vec<DockerLabelRoute>,
+    base_version: u64,
+    routes_version: u64,
+}
+
+#[derive(Clone, Copy)]
+enum ReloadSource<'a> {
+    Explicit(&'a PingapConfig),
+    StaticWithDockerOverlay(&'a PingapConfig),
+    DockerRoutesOverlay,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct DockerOverlayToken {
+    base_version: u64,
+    routes_version: u64,
+}
+
+#[derive(Default)]
+struct Tier2Rollback {
+    identity: bool,
+    log_level: bool,
+    certificates: HashSet<String>,
+    servers: HashSet<String>,
+    streams: HashSet<String>,
 }
 
 /// Owned runtime state container for one proxy instance: config manager, live
@@ -145,6 +169,8 @@ pub struct ProxyRuntime {
     admin_addr: RwLock<Option<String>>,
     capabilities: RwLock<RuntimeCapabilities>,
     only_hot_reload: AtomicBool,
+    // 0 = inherit crate::validate::strict_mode(), 1 = false, 2 = true (tests).
+    strict_override: AtomicU8,
     effects: Arc<dyn ReloadEffects>,
     reload_state: Mutex<ReloadLoopState>,
     docker_state: Mutex<DockerOverlayState>,
@@ -160,8 +186,9 @@ struct PreparedSyncArtifacts {
 
 struct PreparedReload {
     snapshot: Arc<PingapConfig>,
+    docker_token: Option<DockerOverlayToken>,
     effective_upstreams: std::collections::HashMap<String, UpstreamConf>,
-    upstreams: Option<(Upstreams, Vec<String>)>,
+    upstreams: Option<pingap_upstream::PreparedUpstreams>,
     plugins: Option<PreparedPlugins>,
     locations: Option<(Locations, Vec<String>)>,
     server_locations: Option<(ServerLocations, Vec<String>)>,
@@ -207,6 +234,7 @@ impl ProxyRuntime {
             admin_addr: RwLock::new(admin_addr),
             capabilities: RwLock::new(RuntimeCapabilities::default()),
             only_hot_reload: AtomicBool::new(only_hot_reload),
+            strict_override: AtomicU8::new(0),
             effects,
             reload_state: Mutex::new(ReloadLoopState::default()),
             docker_state: Mutex::new(DockerOverlayState::default()),
@@ -472,20 +500,56 @@ impl ProxyRuntime {
     /// Records the clean static configuration for subsequent Docker label
     /// overlays without writing discovered routes to storage.
     pub fn set_static_base_config(&self, config: &PingapConfig) {
-        self.docker_state.lock().static_base_config =
-            Some(Arc::new(config.clone()));
+        let mut state = self.docker_state.lock();
+        state.static_base_config = Some(Arc::new(config.clone()));
+        state.base_version = state.base_version.wrapping_add(1);
     }
 
     /// Overlays active Docker routes onto `base` when Docker labels are
     /// enabled; returns `base` cloned otherwise.
+    #[cfg(test)]
     #[must_use]
     pub fn overlay_docker_routes(&self, base: &PingapConfig) -> PingapConfig {
         let state = self.docker_state.lock();
-        if base.basic.docker_labels_enabled.unwrap_or_default() {
-            crate::process::merge_docker_routes(base, &state.routes)
-        } else {
-            base.clone()
-        }
+        merge_docker_if_enabled(base, &state.routes)
+    }
+
+    fn overlay_with_token(
+        &self,
+        base: &PingapConfig,
+    ) -> (PingapConfig, DockerOverlayToken) {
+        let state = self.docker_state.lock();
+        let merged = merge_docker_if_enabled(base, &state.routes);
+        let token = DockerOverlayToken {
+            base_version: state.base_version,
+            routes_version: state.routes_version,
+        };
+        (merged, token)
+    }
+
+    fn current_docker_overlay(
+        &self,
+    ) -> Option<(PingapConfig, DockerOverlayToken)> {
+        let state = self.docker_state.lock();
+        let base = state.static_base_config.as_ref()?;
+        let merged = merge_docker_if_enabled(base, &state.routes);
+        let token = DockerOverlayToken {
+            base_version: state.base_version,
+            routes_version: state.routes_version,
+        };
+        Some((merged, token))
+    }
+
+    fn docker_token_matches(
+        &self,
+        expected: Option<DockerOverlayToken>,
+    ) -> bool {
+        let Some(expected) = expected else {
+            return true;
+        };
+        let state = self.docker_state.lock();
+        state.base_version == expected.base_version
+            && state.routes_version == expected.routes_version
     }
 
     #[cfg(test)]
@@ -493,7 +557,42 @@ impl ProxyRuntime {
         &self,
         routes: Vec<DockerLabelRoute>,
     ) {
-        self.docker_state.lock().routes = routes;
+        let mut state = self.docker_state.lock();
+        state.routes = routes;
+        state.routes_version = state.routes_version.wrapping_add(1);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn static_base_config_for_test(
+        &self,
+    ) -> Option<Arc<PingapConfig>> {
+        self.docker_state.lock().static_base_config.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_strict_for_test(&self, strict: Option<bool>) {
+        let val = match strict {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        };
+        self.strict_override.store(val, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expire_failed_doc_for_test(&self) {
+        let mut state = self.reload_state.lock();
+        if let Some(failed) = &mut state.last_failed {
+            failed.at -= RETRY_FAILED_AFTER + Duration::from_secs(1);
+        }
+    }
+
+    fn strict_override(&self) -> Option<bool> {
+        match self.strict_override.load(Ordering::Relaxed) {
+            1 => Some(false),
+            2 => Some(true),
+            _ => None,
+        }
     }
 
     /// Updates discovered Docker container routes and applies the projected
@@ -502,34 +601,74 @@ impl ProxyRuntime {
         self: &Arc<Self>,
         routes: Vec<DockerLabelRoute>,
     ) -> Result<ReloadOutcome, String> {
-        let merged = {
+        let has_base = {
             let mut state = self.docker_state.lock();
             state.routes = routes;
-            let Some(base) = state.static_base_config.as_ref() else {
-                return Ok(ReloadOutcome::default());
-            };
-            if base.basic.docker_labels_enabled.unwrap_or_default() {
-                crate::process::merge_docker_routes(base, &state.routes)
-            } else {
-                base.as_ref().clone()
-            }
+            state.routes_version = state.routes_version.wrapping_add(1);
+            state.static_base_config.is_some()
         };
-        self.apply_config(&merged, ReloadMode::HotReloadOnly).await
+        if !has_base {
+            return Ok(ReloadOutcome::default());
+        }
+        self.execute_reload(
+            ReloadSource::DockerRoutesOverlay,
+            ReloadMode::HotReloadOnly,
+        )
+        .await
     }
 
     /// Applies `wanted` to this runtime via two-tier off-lock preparation and
     /// lock-held commit.
+    #[cfg(test)]
     pub async fn apply_config(
         self: &Arc<Self>,
         wanted: &PingapConfig,
         mode: ReloadMode,
     ) -> Result<ReloadOutcome, String> {
-        self.validate_wanted_config(wanted).await?;
+        self.execute_reload(ReloadSource::Explicit(wanted), mode)
+            .await
+    }
 
-        for _ in 0..MAX_PREPARE_COMMIT_RETRIES {
-            let prepared = self.prepare_reload(wanted).await?;
-            let Some(outcome) =
-                self.try_commit_prepared(prepared, wanted, mode).await?
+    fn resolve_reload_target(
+        &self,
+        source: ReloadSource<'_>,
+    ) -> Option<(PingapConfig, Option<DockerOverlayToken>)> {
+        match source {
+            ReloadSource::Explicit(wanted) => Some((wanted.clone(), None)),
+            ReloadSource::StaticWithDockerOverlay(static_config) => {
+                let (merged, token) = self.overlay_with_token(static_config);
+                Some((merged, Some(token)))
+            },
+            ReloadSource::DockerRoutesOverlay => self
+                .current_docker_overlay()
+                .map(|(merged, token)| (merged, Some(token))),
+        }
+    }
+
+    async fn execute_reload(
+        self: &Arc<Self>,
+        source: ReloadSource<'_>,
+        mode: ReloadMode,
+    ) -> Result<ReloadOutcome, String> {
+        let mut last_validated_token: Option<DockerOverlayToken> = None;
+        let static_base = match source {
+            ReloadSource::StaticWithDockerOverlay(cfg) => Some(cfg),
+            _ => None,
+        };
+
+        for attempt in 0..MAX_PREPARE_COMMIT_RETRIES {
+            let Some((wanted, token)) = self.resolve_reload_target(source)
+            else {
+                return Ok(ReloadOutcome::default());
+            };
+            if attempt == 0 || token != last_validated_token {
+                self.validate_wanted_config(&wanted).await?;
+                last_validated_token = token;
+            }
+            let prepared = self.prepare_reload(&wanted, token).await?;
+            let Some(outcome) = self
+                .try_commit_prepared(prepared, &wanted, mode, static_base)
+                .await?
             else {
                 continue;
             };
@@ -544,16 +683,61 @@ impl ProxyRuntime {
     }
 
     /// Polls configured storage, deduplicates unchanged/recently-failed raw
-    /// documents, applies Docker route overlays when active, and triggers
-    /// [`Self::apply_config`].
+    /// documents, applies Docker route overlays when active, and commits the
+    /// hot reload.
     pub async fn sync_storage(
         self: &Arc<Self>,
         mode: ReloadMode,
     ) -> Result<ReloadOutcome, String> {
-        let document = match self.config_manager.load_all().await {
+        let document = self.load_storage_document().await?;
+        let raw_hash = document_hash(&document);
+        let restart_eligible =
+            mode == ReloadMode::AutoRestart && !self.only_hot_reload();
+        if self.should_skip_poll(raw_hash, restart_eligible) {
+            return Ok(ReloadOutcome::default());
+        }
+
+        let static_config =
+            self.parse_and_check_document(document, raw_hash).await?;
+
+        let source = if self.capabilities().docker_labels_reloadable {
+            ReloadSource::StaticWithDockerOverlay(&static_config)
+        } else {
+            ReloadSource::Explicit(&static_config)
+        };
+
+        match self.execute_reload(source, mode).await {
+            Ok(outcome) => {
+                if outcome.applied_whole {
+                    self.record_seen_success(
+                        raw_hash,
+                        restart_eligible && !outcome.restart_requested,
+                    );
+                } else {
+                    let _ = self
+                        .record_failed_doc(raw_hash, "partial reload rollback");
+                }
+                Ok(outcome)
+            },
+            Err(err) => {
+                self.handle_sync_storage_error(
+                    raw_hash,
+                    "apply config fail",
+                    &err,
+                )
+                .await;
+                Err(err)
+            },
+        }
+    }
+
+    async fn load_storage_document(
+        &self,
+    ) -> Result<pingap_config::PingapTomlConfig, String> {
+        match self.config_manager.load_all().await {
             Ok(doc) => {
                 self.mark_load_succeeded();
-                doc
+                Ok(doc)
             },
             Err(err) => {
                 let msg = err.to_string();
@@ -568,72 +752,74 @@ impl ProxyRuntime {
                         })
                         .await;
                 }
-                return Err(msg);
+                Err(msg)
             },
-        };
-
-        let raw_hash = document_hash(&document);
-        let restart_eligible =
-            mode == ReloadMode::AutoRestart && !self.only_hot_reload();
-        if self.should_skip_poll(raw_hash, restart_eligible) {
-            return Ok(ReloadOutcome::default());
         }
+    }
 
+    async fn parse_and_check_document(
+        &self,
+        document: pingap_config::PingapTomlConfig,
+        raw_hash: u64,
+    ) -> Result<PingapConfig, String> {
+        let strict = self.strict_override();
         let static_config = match tokio::task::spawn_blocking(move || {
-            document.to_running_config(pingap_config::MissingReference::Refuse)
+            check_document_unknown_keys(&document, strict)?;
+            document
+                .to_running_config(pingap_config::MissingReference::Refuse)
+                .map_err(|e| e.to_string())
         })
         .await
         .map_err(|e| e.to_string())
-        .and_then(|res| res.map_err(|e| e.to_string()))
+        .and_then(|res| res)
         {
             Ok(cfg) => cfg,
             Err(msg) => {
-                if self.record_failed_doc(raw_hash, &msg) {
-                    error!(target: LOG_TARGET, error = msg, "parse config fail");
-                    self.effects.record_config_reload(false);
-                    self.effects
-                        .notify(NotificationData {
-                            category: "reload_config_fail".to_string(),
-                            level: NotificationLevel::Error,
-                            message: msg.clone(),
-                            ..Default::default()
-                        })
-                        .await;
-                }
+                self.handle_sync_storage_error(
+                    raw_hash,
+                    "parse config fail",
+                    &msg,
+                )
+                .await;
                 return Err(msg);
             },
         };
 
-        let effective = if self.capabilities().docker_labels_reloadable {
-            self.set_static_base_config(&static_config);
-            self.overlay_docker_routes(&static_config)
-        } else {
-            static_config.clone()
-        };
+        if let Err(msg) = check_config_build_keys(&static_config, strict) {
+            self.handle_sync_storage_error(
+                raw_hash,
+                "validate config fail",
+                &msg,
+            )
+            .await;
+            return Err(msg);
+        }
 
-        match self.apply_config(&effective, mode).await {
-            Ok(outcome) => {
-                self.record_seen_success(
-                    raw_hash,
-                    restart_eligible && !outcome.restart_requested,
-                );
-                Ok(outcome)
-            },
-            Err(err) => {
-                if self.record_failed_doc(raw_hash, &err) {
-                    error!(target: LOG_TARGET, error = err, "apply config fail");
-                    self.effects.record_config_reload(false);
-                    self.effects
-                        .notify(NotificationData {
-                            category: "reload_config_fail".to_string(),
-                            level: NotificationLevel::Error,
-                            message: err.clone(),
-                            ..Default::default()
-                        })
-                        .await;
-                }
-                Err(err)
-            },
+        let running_snapshot = self.config_manager.get_current_config();
+        crate::validate::check_settings_without_effect(
+            &static_config,
+            &running_snapshot,
+        );
+        Ok(static_config)
+    }
+
+    async fn handle_sync_storage_error(
+        &self,
+        raw_hash: u64,
+        context: &str,
+        err: &str,
+    ) {
+        if self.record_failed_doc(raw_hash, err) {
+            error!(target: LOG_TARGET, error = err, "{context}");
+            self.effects.record_config_reload(false);
+            self.effects
+                .notify(NotificationData {
+                    category: "reload_config_fail".to_string(),
+                    level: NotificationLevel::Error,
+                    message: err.to_string(),
+                    ..Default::default()
+                })
+                .await;
         }
     }
 
@@ -717,9 +903,14 @@ impl ProxyRuntime {
     ) -> Result<(), String> {
         let checked = wanted.clone();
         let effects = self.effects.clone();
+        let has_admin = self.admin_addr().is_some();
         tokio::task::spawn_blocking(move || {
             checked.validate().map_err(|e| e.to_string())?;
             validate_tls_config(&checked).map_err(|e| e.to_string())?;
+            crate::plugin::validate_plugin_references_with_admin(
+                &checked, has_admin,
+            )
+            .map_err(|e| e.to_string())?;
             for (name, server) in &checked.servers {
                 effects.validate_server_observability(name, server)?;
             }
@@ -733,6 +924,7 @@ impl ProxyRuntime {
     async fn prepare_reload(
         self: &Arc<Self>,
         wanted: &PingapConfig,
+        docker_token: Option<DockerOverlayToken>,
     ) -> Result<PreparedReload, String> {
         let snapshot = self.config_manager.get_current_config();
         let plan = HotReloadPlan::build(&snapshot, wanted, self.capabilities());
@@ -746,12 +938,15 @@ impl ProxyRuntime {
         }
 
         let upstreams = if plan.reload_upstreams {
-            let prepared = self
-                .upstreams
-                .prepare(&effective_upstreams, self.effects.webhook_sender())
-                .await
-                .map_err(|e| e.to_string())?;
-            Some(prepared.activate().await)
+            Some(
+                self.upstreams
+                    .prepare(
+                        &effective_upstreams,
+                        self.effects.webhook_sender(),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?,
+            )
         } else {
             None
         };
@@ -766,6 +961,7 @@ impl ProxyRuntime {
 
         Ok(PreparedReload {
             snapshot,
+            docker_token,
             effective_upstreams,
             upstreams,
             plugins: artifacts.plugins,
@@ -859,11 +1055,14 @@ impl ProxyRuntime {
         prepared: PreparedReload,
         wanted: &PingapConfig,
         mode: ReloadMode,
+        static_base: Option<&PingapConfig>,
     ) -> Result<Option<ReloadOutcome>, String> {
         let lock_guard = self.config_manager.lock_current_config().await;
         let current = self.config_manager.get_current_config();
 
-        if !non_cert_state_matches(&prepared.snapshot, &current) {
+        if !non_cert_state_matches(&prepared.snapshot, &current)
+            || !self.docker_token_matches(prepared.docker_token)
+        {
             return Ok(None);
         }
 
@@ -871,6 +1070,7 @@ impl ProxyRuntime {
             HotReloadPlan::build(&current, wanted, self.capabilities());
         let (_, original_diff) = current.diff(&plan.projected);
         if original_diff.is_empty() && !plan.certificates.changed {
+            self.initialize_static_base_if_absent(static_base, &plan);
             self.record_left_certs(&[]);
             self.record_restart_needed(&[]);
             if mode == ReloadMode::HotReloadOnly || self.only_hot_reload() {
@@ -894,9 +1094,33 @@ impl ProxyRuntime {
         }
 
         let outcome = self
-            .commit_under_lock(lock_guard, &current, &mut plan, prepared, mode)
+            .commit_under_lock(
+                lock_guard,
+                &current,
+                &mut plan,
+                prepared,
+                mode,
+                static_base,
+            )
             .await;
         Ok(Some(outcome))
+    }
+
+    fn initialize_static_base_if_absent(
+        &self,
+        static_base: Option<&PingapConfig>,
+        plan: &HotReloadPlan,
+    ) {
+        let Some(base) = static_base else {
+            return;
+        };
+        if self.docker_state.lock().static_base_config.is_some() {
+            return;
+        }
+        let mut initialized = base.clone();
+        initialized.basic.docker_labels_enabled =
+            plan.projected.basic.docker_labels_enabled;
+        self.set_static_base_config(&initialized);
     }
 
     async fn commit_under_lock(
@@ -906,10 +1130,12 @@ impl ProxyRuntime {
         plan: &mut HotReloadPlan,
         prepared: PreparedReload,
         mode: ReloadMode,
+        static_base: Option<&PingapConfig>,
     ) -> ReloadOutcome {
         let mut running_config = plan.projected.clone();
         let mut fail_messages = Vec::new();
         let mut handed_to_acme = plan.certificates.handed.clone();
+        let mut rollback = Tier2Rollback::default();
 
         if plan.reload_identity
             && let Err(err) = self.effects.apply_identity(
@@ -923,6 +1149,7 @@ impl ProxyRuntime {
                 .basic
                 .labels
                 .clone_from(&current.basic.labels);
+            rollback.identity = true;
         }
 
         let mut wb_baseline = current.basic.clone();
@@ -950,6 +1177,7 @@ impl ProxyRuntime {
                 .basic
                 .log_level
                 .clone_from(&current.basic.log_level);
+            rollback.log_level = true;
         }
 
         self.commit_store_deltas(
@@ -959,61 +1187,31 @@ impl ProxyRuntime {
             &mut running_config,
             &mut handed_to_acme,
             &mut fail_messages,
+            &mut rollback,
         )
         .await;
 
         let failed_any = !fail_messages.is_empty();
         running_config.prune_referenced();
 
-        let (_, original_diff) = current.diff(&plan.projected);
-        let applied_diff = !original_diff.is_empty();
+        let (_, committed_diff) = current.diff(&running_config);
+        let applied_diff = !committed_diff.is_empty();
         let restart_requested = mode == ReloadMode::AutoRestart
             && !self.only_hot_reload()
             && !plan.left_for_restart.is_empty();
 
-        if !plan.certificates.unanswered_http.is_empty()
-            && self.record_left_certs(&plan.certificates.unanswered_http)
-        {
-            warn!(
-                target: LOG_TARGET,
-                certificates = plan.certificates.unanswered_http.join(","),
-                "acme http-01 challenge requires a listener on port 80; restart to apply"
-            );
-        } else if plan.certificates.unanswered_http.is_empty() {
-            self.record_left_certs(&[]);
-        }
+        self.sync_unanswered_http_certs(plan);
 
         if applied_diff {
-            let trusted = running_config.basic.trusted_proxies.as_deref();
-            self.effects.apply_trusted_proxies(trusted);
-            self.effects.apply_process_timeouts(
-                running_config.basic.shutdown_drain_delay,
-                running_config.basic.restart_ready_timeout,
-            );
-            self.effects.apply_traffic_config(&running_config.basic);
-            self.config_manager.set_current_config(running_config);
-            self.effects.hand_over_acme(&handed_to_acme);
-            let applied_whole = !failed_any;
-            if !restart_requested || !applied_whole {
-                self.effects.record_config_reload(applied_whole);
-            }
-            self.effects
-                .notify(NotificationData {
-                    category: "diff_config".to_string(),
-                    message: original_diff.join("\n").trim().to_string(),
-                    ..Default::default()
-                })
-                .await;
-            if !fail_messages.is_empty() {
-                self.effects
-                    .notify(NotificationData {
-                        category: "reload_config_fail".to_string(),
-                        level: NotificationLevel::Error,
-                        message: fail_messages.join(";"),
-                        ..Default::default()
-                    })
-                    .await;
-            }
+            self.apply_committed_runtime_effects(
+                running_config,
+                &handed_to_acme,
+                failed_any,
+                restart_requested,
+                &committed_diff,
+                &fail_messages,
+            )
+            .await;
         } else if !fail_messages.is_empty() {
             self.effects.record_config_reload(false);
             self.effects
@@ -1024,6 +1222,12 @@ impl ProxyRuntime {
                     ..Default::default()
                 })
                 .await;
+        }
+
+        if let Some(base) = static_base
+            && (!failed_any || applied_diff)
+        {
+            self.commit_static_base(base, current, plan, &rollback);
         }
 
         drop(lock_guard);
@@ -1040,39 +1244,137 @@ impl ProxyRuntime {
         }
     }
 
+    fn sync_unanswered_http_certs(&self, plan: &HotReloadPlan) {
+        if !plan.certificates.unanswered_http.is_empty()
+            && self.record_left_certs(&plan.certificates.unanswered_http)
+        {
+            warn!(
+                target: LOG_TARGET,
+                certificates = plan.certificates.unanswered_http.join(","),
+                "acme http-01 challenge requires a listener on port 80; restart to apply"
+            );
+        } else if plan.certificates.unanswered_http.is_empty() {
+            self.record_left_certs(&[]);
+        }
+    }
+
+    async fn apply_committed_runtime_effects(
+        &self,
+        running_config: PingapConfig,
+        handed_to_acme: &[String],
+        failed_any: bool,
+        restart_requested: bool,
+        committed_diff: &[String],
+        fail_messages: &[String],
+    ) {
+        let trusted = running_config.basic.trusted_proxies.as_deref();
+        self.effects.apply_trusted_proxies(trusted);
+        self.effects.apply_process_timeouts(
+            running_config.basic.shutdown_drain_delay,
+            running_config.basic.restart_ready_timeout,
+        );
+        self.effects.apply_traffic_config(&running_config.basic);
+        self.config_manager.set_current_config(running_config);
+        self.effects.hand_over_acme(handed_to_acme);
+        let applied_whole = !failed_any;
+        if !restart_requested || !applied_whole {
+            self.effects.record_config_reload(applied_whole);
+        }
+        self.effects
+            .notify(NotificationData {
+                category: "diff_config".to_string(),
+                message: committed_diff.join("\n").trim().to_string(),
+                ..Default::default()
+            })
+            .await;
+        if !fail_messages.is_empty() {
+            self.effects
+                .notify(NotificationData {
+                    category: "reload_config_fail".to_string(),
+                    level: NotificationLevel::Error,
+                    message: fail_messages.join(";"),
+                    ..Default::default()
+                })
+                .await;
+        }
+    }
+
+    fn commit_static_base(
+        &self,
+        base: &PingapConfig,
+        current: &PingapConfig,
+        plan: &HotReloadPlan,
+        rollback: &Tier2Rollback,
+    ) {
+        let prev_base = self.docker_state.lock().static_base_config.clone();
+        let prev = prev_base.as_deref().unwrap_or(current);
+        let mut next = base.clone();
+        next.basic.docker_labels_enabled =
+            plan.projected.basic.docker_labels_enabled;
+        if rollback.identity {
+            next.basic.name.clone_from(&prev.basic.name);
+            next.basic.labels.clone_from(&prev.basic.labels);
+        }
+        if rollback.log_level {
+            next.basic.log_level.clone_from(&prev.basic.log_level);
+        }
+        restore_failed_map_entries(
+            &mut next.certificates,
+            &prev.certificates,
+            &rollback.certificates,
+        );
+        if !rollback.servers.is_empty() {
+            next.basic
+                .error_template
+                .clone_from(&prev.basic.error_template);
+            for name in &rollback.servers {
+                if let (Some(target), Some(source)) =
+                    (next.servers.get_mut(name), prev.servers.get(name))
+                {
+                    restore_server_runtime_fields(target, source);
+                }
+            }
+        }
+        restore_failed_map_entries(
+            &mut next.streams,
+            &prev.streams,
+            &rollback.streams,
+        );
+        self.set_static_base_config(&next);
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn commit_store_deltas(
         &self,
         current: &PingapConfig,
         plan: &HotReloadPlan,
-        prepared: PreparedReload,
+        mut prepared: PreparedReload,
         running_config: &mut PingapConfig,
         handed_to_acme: &mut Vec<String>,
         fail_messages: &mut Vec<String>,
+        rollback: &mut Tier2Rollback,
     ) {
-        if let Some((upstreams, updated_ups)) = prepared.upstreams {
+        if let Some(prepared_upstreams) = prepared.upstreams.take() {
+            let (upstreams, updated_ups) = prepared_upstreams.activate().await;
             self.upstreams.commit_activated(upstreams, &updated_ups);
             if !updated_ups.is_empty() {
                 self.notify_category("Upstream", &updated_ups).await;
             }
         }
-        if let Some(prepared_plugins) = prepared.plugins {
-            let (updated_plugins, _) = self
-                .plugins
-                .commit_prepared(prepared_plugins, &self.locations);
-            if !updated_plugins.is_empty() {
-                self.notify_category("Plugin", &updated_plugins).await;
-            }
-        }
-        if let Some((next_locations, updated_locs)) = prepared.locations {
-            self.locations.commit(next_locations);
-            if !updated_locs.is_empty() {
-                self.notify_category("Location", &updated_locs).await;
-            }
-        }
-        if plan.reload_plugins {
-            self.plugins
-                .remove_unconfigured(&plan.projected.plugins, &self.locations);
-        }
+
+        // Commit locations and server route tables synchronously back-to-back
+        // before dropping unconfigured plugins so live requests never see an
+        // old `Arc<Location>` in `ServerLocationsStore` pointing at a removed
+        // plugin.
+        let (updated_plugins, updated_locs, updated_srv_locs) =
+            self.commit_routing_and_plugin_stores(plan, &mut prepared);
+        self.notify_routing_and_plugin_updates(
+            plan,
+            &updated_plugins,
+            &updated_locs,
+            &updated_srv_locs,
+        )
+        .await;
 
         self.commit_certificates(
             current,
@@ -1080,22 +1382,16 @@ impl ProxyRuntime {
             running_config,
             handed_to_acme,
             fail_messages,
+            &mut rollback.certificates,
         )
         .await;
-
-        if let Some((routes, updated_srv_locs)) = prepared.server_locations {
-            self.server_locations.commit(routes);
-            if plan.reload_server_locations && !updated_srv_locs.is_empty() {
-                self.notify_category("Server Location", &updated_srv_locs)
-                    .await;
-            }
-        }
 
         self.commit_server_runtimes(
             current,
             prepared.server_runtimes,
             running_config,
             fail_messages,
+            &mut rollback.servers,
         )
         .await;
 
@@ -1105,12 +1401,69 @@ impl ProxyRuntime {
                 prepared.streams,
                 running_config,
                 fail_messages,
+                &mut rollback.streams,
             )
             .await;
 
         if !stream_failed {
             self.upstreams
                 .remove_unconfigured(&prepared.effective_upstreams);
+        }
+    }
+
+    fn commit_routing_and_plugin_stores(
+        &self,
+        plan: &HotReloadPlan,
+        prepared: &mut PreparedReload,
+    ) -> (Vec<String>, Vec<String>, Vec<String>) {
+        let updated_plugins = prepared
+            .plugins
+            .take()
+            .map(|prepared_plugins| {
+                self.plugins
+                    .commit_prepared(prepared_plugins, &self.locations)
+                    .0
+            })
+            .unwrap_or_default();
+        let updated_locs = prepared
+            .locations
+            .take()
+            .map(|(next_locations, updated_locs)| {
+                self.locations.commit(next_locations);
+                updated_locs
+            })
+            .unwrap_or_default();
+        let updated_srv_locs = prepared
+            .server_locations
+            .take()
+            .map(|(routes, updated_srv_locs)| {
+                self.server_locations.commit(routes);
+                updated_srv_locs
+            })
+            .unwrap_or_default();
+        if plan.reload_plugins {
+            self.plugins
+                .remove_unconfigured(&plan.projected.plugins, &self.locations);
+        }
+        (updated_plugins, updated_locs, updated_srv_locs)
+    }
+
+    async fn notify_routing_and_plugin_updates(
+        &self,
+        plan: &HotReloadPlan,
+        updated_plugins: &[String],
+        updated_locs: &[String],
+        updated_srv_locs: &[String],
+    ) {
+        if !updated_plugins.is_empty() {
+            self.notify_category("Plugin", updated_plugins).await;
+        }
+        if !updated_locs.is_empty() {
+            self.notify_category("Location", updated_locs).await;
+        }
+        if plan.reload_server_locations && !updated_srv_locs.is_empty() {
+            self.notify_category("Server Location", updated_srv_locs)
+                .await;
         }
     }
 
@@ -1121,6 +1474,7 @@ impl ProxyRuntime {
         running_config: &mut PingapConfig,
         handed_to_acme: &mut Vec<String>,
         fail_messages: &mut Vec<String>,
+        failed_certs: &mut HashSet<String>,
     ) {
         if !plan.certificates.changed {
             return;
@@ -1132,18 +1486,12 @@ impl ProxyRuntime {
             });
         if !report.failed_names.is_empty() {
             handed_to_acme.retain(|n| !report.failed_names.contains(n));
-            for name in &report.failed_names {
-                match current.certificates.get(name) {
-                    Some(prev) => {
-                        running_config
-                            .certificates
-                            .insert(name.clone(), prev.clone());
-                    },
-                    None => {
-                        running_config.certificates.remove(name);
-                    },
-                }
-            }
+            restore_failed_map_entries(
+                &mut running_config.certificates,
+                &current.certificates,
+                &report.failed_names,
+            );
+            failed_certs.extend(report.failed_names.iter().cloned());
             fail_messages.push(report.error_messages.clone());
             self.effects
                 .notify(NotificationData {
@@ -1193,12 +1541,12 @@ impl ProxyRuntime {
         prepared_runtimes: Vec<PreparedServerRuntime>,
         running_config: &mut PingapConfig,
         fail_messages: &mut Vec<String>,
+        failed_servers: &mut HashSet<String>,
     ) {
         if prepared_runtimes.is_empty() {
             return;
         }
         let mut reloaded = Vec::new();
-        let mut failed_servers = HashSet::new();
         for prepared_srv in prepared_runtimes {
             let name = prepared_srv.name().to_string();
             let res = self
@@ -1221,7 +1569,7 @@ impl ProxyRuntime {
                 .basic
                 .error_template
                 .clone_from(&current.basic.error_template);
-            for name in &failed_servers {
+            for name in failed_servers.iter() {
                 if let (Some(running), Some(prev)) = (
                     running_config.servers.get_mut(name),
                     current.servers.get(name),
@@ -1242,21 +1590,18 @@ impl ProxyRuntime {
         prepared_streams: Option<PreparedStreams>,
         running_config: &mut PingapConfig,
         fail_messages: &mut Vec<String>,
+        failed_streams: &mut HashSet<String>,
     ) -> bool {
         let Some(prepared) = prepared_streams else {
             return false;
         };
         let report = self.streams.commit(prepared, &self.listeners);
-        for name in &report.failed_names {
-            match current.streams.get(name) {
-                Some(prev) => {
-                    running_config.streams.insert(name.clone(), prev.clone());
-                },
-                None => {
-                    running_config.streams.remove(name);
-                },
-            }
-        }
+        restore_failed_map_entries(
+            &mut running_config.streams,
+            &current.streams,
+            &report.failed_names,
+        );
+        failed_streams.extend(report.failed_names.iter().cloned());
         let active: Vec<&str> =
             running_config.streams.keys().map(String::as_str).collect();
         self.effects.forget_removed_streams(&active);
@@ -1354,6 +1699,7 @@ impl ProxyRuntime {
 
     fn record_failed_doc(&self, hash: u64, message: &str) -> bool {
         let mut state = self.reload_state.lock();
+        state.last_seen = None;
         let news = state.last_failed.as_ref().is_none_or(|prev| {
             prev.hash != hash
                 || prev.message != message
@@ -1365,6 +1711,56 @@ impl ProxyRuntime {
             message: message.to_string(),
         });
         news
+    }
+}
+
+fn merge_docker_if_enabled(
+    base: &PingapConfig,
+    routes: &[DockerLabelRoute],
+) -> PingapConfig {
+    if base.basic.docker_labels_enabled.unwrap_or_default() {
+        crate::process::merge_docker_routes(base, routes)
+    } else {
+        base.clone()
+    }
+}
+
+fn check_document_unknown_keys(
+    document: &pingap_config::PingapTomlConfig,
+    strict: Option<bool>,
+) -> Result<(), String> {
+    let res = match strict {
+        Some(s) => crate::validate::check_unknown_keys_with_strict(document, s),
+        None => crate::validate::check_unknown_keys(document),
+    };
+    res.map_err(|e| e.to_string())
+}
+
+fn check_config_build_keys(
+    config: &PingapConfig,
+    strict: Option<bool>,
+) -> Result<(), String> {
+    let res = match strict {
+        Some(s) => crate::validate::check_build_keys_with_strict(config, s),
+        None => crate::validate::check_build_keys(config),
+    };
+    res.map_err(|e| e.to_string())
+}
+
+fn restore_failed_map_entries<V: Clone>(
+    target: &mut std::collections::HashMap<String, V>,
+    source: &std::collections::HashMap<String, V>,
+    failed_names: &HashSet<String>,
+) {
+    for name in failed_names {
+        match source.get(name) {
+            Some(prev) => {
+                target.insert(name.clone(), prev.clone());
+            },
+            None => {
+                target.remove(name);
+            },
+        }
     }
 }
 

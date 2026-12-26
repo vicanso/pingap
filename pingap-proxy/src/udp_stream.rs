@@ -806,8 +806,17 @@ fn record_delivered_reply(
         .last_activity_ms
         .store(monotonic_ms(), Ordering::Release);
     *counters.rx_bytes += sent as u64;
+    let first_reply = *counters.responses_received == 0;
     *counters.responses_received =
         counters.responses_received.saturating_add(1);
+    if first_reply
+        && let Some(up) = args
+            .state
+            .upstream_provider
+            .get(&args.session.upstream_name)
+    {
+        up.record_tcp_connect_result(&args.lease.peer.addr_str, true);
+    }
     let reached_limit = counters.expected_responses.is_some_and(|max| {
         args.session
             .gate
@@ -4025,5 +4034,491 @@ mod tests {
         let _ = proxy_task.await;
         p_task.abort();
         fb_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_udp_circuit_breaker_dead_backend_econnrefused_and_half_open()
+    {
+        use pingap_config::UpstreamConf;
+
+        // Bind then drop an ephemeral port so loopback UDP traffic gets ICMP ECONNREFUSED.
+        let dead_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_sock.local_addr().unwrap();
+        drop(dead_sock);
+        let dead_str = dead_addr.to_string();
+
+        let make_cb_upstream = |open_duration: Duration| {
+            Arc::new(
+                Upstream::new(
+                    "dead_udp",
+                    &UpstreamConf {
+                        addrs: vec![dead_str.clone()],
+                        circuit_break_max_consecutive_failures: Some(2),
+                        circuit_break_max_failure_percent: Some(50),
+                        circuit_break_min_requests_threshold: Some(2),
+                        circuit_break_open_duration: Some(open_duration),
+                        circuit_break_half_open_consecutive_success_threshold:
+                            Some(1),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .unwrap(),
+            )
+        };
+
+        // 1. End-to-end against a dead loopback UDP backend: 2 failed sessions must
+        //    record 2 failures (`100.0%`, zero fake successes) and trip `OPEN` (`1`).
+        let up_e2e = make_cb_upstream(Duration::from_millis(60));
+        let mut up_map_e2e = AHashMap::new();
+        up_map_e2e.insert("dead_udp".to_string(), up_e2e.clone());
+        let (log_tx, mut log_rx) = tokio::sync::mpsc::channel(16);
+        let stream_name = format!("udp-cb-econn-{}", std::process::id());
+        let conf = StreamConf {
+            addr: "127.0.0.1:0".to_string(),
+            protocol: Some("udp".to_string()),
+            upstream: Some("dead_udp".to_string()),
+            udp_responses: Some(1),
+            idle_timeout: Some(Duration::from_millis(300)),
+            access_log: Some("{stream} {result}".to_string()),
+            ..Default::default()
+        };
+        let sock =
+            bind_udp_socket("127.0.0.1:0".parse().unwrap(), true).unwrap();
+        let proxy_addr = sock.local_addr().unwrap();
+        let state_e2e = UdpListenerState {
+            name: stream_name.clone(),
+            reuse_port: true,
+            stream_provider: StaticStreams::new(&stream_name, &conf),
+            upstream_provider: Arc::new(StaticUpstreams(up_map_e2e)),
+            access_logger: Arc::new(ArcSwap::from_pointee(
+                ActiveAccessLogger {
+                    sink_key: None,
+                    to_application: false,
+                    sender: Some(log_tx),
+                },
+            )),
+            active_sessions: Arc::new(AtomicUsize::new(0)),
+            sessions: Arc::new(UdpSessionMap::new()),
+            next_session_id: Arc::new(AtomicU64::new(1)),
+            in_flight_tasks: Arc::new(AtomicUsize::new(0)),
+            drain_notify: Arc::new(Notify::new()),
+        };
+        let (stop_tx, shutdown) = tokio::sync::watch::channel(false);
+        let proxy_task = tokio::spawn(serve_udp_listener_socket(
+            state_e2e,
+            Arc::new(sock),
+            shutdown,
+        ));
+
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client.send_to(b"probe-1", proxy_addr).await.unwrap();
+        let log1 = String::from_utf8(
+            tokio::time::timeout(Duration::from_secs(1), log_rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(log1.contains("upstream_error"), "{log1}");
+        let snap1 = up_e2e.stats();
+        assert_eq!(1, snap1.backend_stats[&dead_str].total_requests);
+        assert_eq!(100.0, snap1.backend_stats[&dead_str].failure_rate_percent);
+        assert_eq!(0, snap1.circuit_states[&dead_str]);
+
+        client.send_to(b"probe-2", proxy_addr).await.unwrap();
+        let log2 = String::from_utf8(
+            tokio::time::timeout(Duration::from_secs(1), log_rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(log2.contains("upstream_error"), "{log2}");
+        let snap2 = up_e2e.stats();
+        assert_eq!(2, snap2.backend_stats[&dead_str].total_requests);
+        assert_eq!(100.0, snap2.backend_stats[&dead_str].failure_rate_percent);
+        // `>= 2` consecutive failures tripped circuit breaker to `OPEN` (`1`).
+        assert_eq!(1, snap2.circuit_states[&dead_str]);
+
+        // After `open_duration`, a probe against the still-dead backend must
+        // re-open (`1`) rather than closing (`0`).
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        client.send_to(b"probe-3", proxy_addr).await.unwrap();
+        let log3 = String::from_utf8(
+            tokio::time::timeout(Duration::from_secs(1), log_rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(log3.contains("upstream_error"), "{log3}");
+        let snap3 = up_e2e.stats();
+        assert_eq!(3, snap3.backend_stats[&dead_str].total_requests);
+        assert_eq!(100.0, snap3.backend_stats[&dead_str].failure_rate_percent);
+        assert_eq!(1, snap3.circuit_states[&dead_str]);
+
+        let _ = stop_tx.send(true);
+        let _ = proxy_task.await;
+
+        // 2. Deterministic state-machine check for `HALF_OPEN`: dialing a UDP
+        //    session leaves the breaker `HALF_OPEN` (`2`) until a real reply
+        //    arrives (`0` `CLOSED`), while `ECONNREFUSED` returns it to `OPEN` (`1`).
+        let up_ho = make_cb_upstream(Duration::from_millis(25));
+        let mut up_map_ho = AHashMap::new();
+        up_map_ho.insert("dead_udp".to_string(), up_ho.clone());
+        up_ho.record_tcp_connect_result(&dead_str, false);
+        up_ho.record_tcp_connect_result(&dead_str, false);
+        assert_eq!(1, up_ho.stats().circuit_states[&dead_str]);
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let listener_sock =
+            Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let client_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client_sock.local_addr().unwrap();
+        let runtime_ho =
+            Arc::new(StreamRuntime::try_from_conf("udp-ho", &conf).unwrap());
+        let (_sd_tx, sd_rx) = tokio::sync::watch::channel(false);
+        let outcome = dial_udp_session(
+            &StaticUpstreams(up_map_ho.clone()),
+            UdpDialRequest {
+                runtime: &runtime_ho,
+                primary_upstream: "dead_udp",
+                client_addr,
+                local_addr: listener_sock.local_addr().ok(),
+                initial_datagram: b"probe",
+                shutdown: &sd_rx,
+            },
+        )
+        .await
+        .unwrap();
+        // Dialing alone must NOT close `HALF_OPEN` (`2`).
+        assert_eq!(2, up_ho.stats().circuit_states[&dead_str]);
+        assert_eq!(2, up_ho.stats().backend_stats[&dead_str].total_requests);
+
+        let (connected, _, up_name, lease) = outcome.into_parts();
+        let state_ho = UdpListenerState {
+            name: "udp-ho".to_string(),
+            reuse_port: true,
+            stream_provider: StaticStreams::new("udp-ho", &conf),
+            upstream_provider: Arc::new(StaticUpstreams(up_map_ho)),
+            access_logger: Arc::new(ArcSwap::from_pointee(
+                ActiveAccessLogger::default(),
+            )),
+            active_sessions: Arc::new(AtomicUsize::new(1)),
+            sessions: Arc::new(UdpSessionMap::new()),
+            next_session_id: Arc::new(AtomicU64::new(1)),
+            in_flight_tasks: Arc::new(AtomicUsize::new(0)),
+            drain_notify: Arc::new(Notify::new()),
+        };
+        let handle = Arc::new(UdpSessionHandle {
+            id: 1,
+            upstream_sock: connected.socket,
+            backend_addr: connected.backend_addr,
+            backend_str: lease.peer.addr_str.clone(),
+            upstream_name: up_name.to_string(),
+            proxy_header: None,
+            tx_bytes: AtomicU64::new(5),
+            last_activity_ms: AtomicU64::new(monotonic_ms()),
+            gate: UdpSessionGate::new(1),
+        });
+        let args = SessionReplyArgs {
+            state: state_ho.clone(),
+            listener: Arc::downgrade(&listener_sock),
+            reply_source_ip: None,
+            draining_bind_addr: None,
+            client_addr,
+            session: handle,
+            lease,
+            initial_runtime: runtime_ho,
+            _active_guard: try_acquire_connection(
+                &state_ho.active_sessions,
+                None,
+            )
+            .unwrap(),
+            shutdown: sd_rx.clone(),
+        };
+        let mut responses_received = 0u32;
+        let mut rx_bytes = 0u64;
+        let err_outcome = handle_upstream_datagram(
+            &args,
+            Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "Connection refused",
+            )),
+            &[],
+            ReplyCounters {
+                responses_received: &mut responses_received,
+                rx_bytes: &mut rx_bytes,
+                expected_responses: Some(1),
+            },
+        )
+        .await;
+        assert_eq!(
+            true,
+            matches!(err_outcome, ReplyWaitOutcome::Done("upstream_error"))
+        );
+        // Failed `HALF_OPEN` probe returns to `OPEN` (`1`) with `100.0%` failure rate.
+        let snap_ho = up_ho.stats();
+        assert_eq!(1, snap_ho.circuit_states[&dead_str]);
+        assert_eq!(3, snap_ho.backend_stats[&dead_str].total_requests);
+        assert_eq!(
+            100.0,
+            snap_ho.backend_stats[&dead_str].failure_rate_percent
+        );
+
+        // Once cooldown passes again and a real reply arrives, `HALF_OPEN` closes (`0`).
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let _probe_peer = up_ho.select_udp_peer(None, &[], false).unwrap();
+        assert_eq!(2, up_ho.stats().circuit_states[&dead_str]);
+        let ok_outcome = handle_upstream_datagram(
+            &args,
+            Ok(4),
+            b"pong",
+            ReplyCounters {
+                responses_received: &mut responses_received,
+                rx_bytes: &mut rx_bytes,
+                expected_responses: Some(1),
+            },
+        )
+        .await;
+        assert_eq!(true, matches!(ok_outcome, ReplyWaitOutcome::Done("ok")));
+        assert_eq!(1, responses_received);
+        assert_eq!(0, up_ho.stats().circuit_states[&dead_str]);
+        assert_eq!(4, up_ho.stats().backend_stats[&dead_str].total_requests);
+    }
+
+    #[tokio::test]
+    async fn test_udp_circuit_breaker_healthy_echo_and_fire_and_forget() {
+        use pingap_config::UpstreamConf;
+
+        let make_stats_upstream = |name: &str, addr: SocketAddr| {
+            Arc::new(
+                Upstream::new(
+                    name,
+                    &UpstreamConf {
+                        addrs: vec![addr.to_string()],
+                        circuit_break_max_consecutive_failures: Some(2),
+                        circuit_break_max_failure_percent: Some(50),
+                        circuit_break_min_requests_threshold: Some(2),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .unwrap(),
+            )
+        };
+
+        // 1. Healthy `udp_responses = Some(1)` echo session records exactly 1 success.
+        let (echo_addr, _echo_rx, echo_task) =
+            spawn_tagged_udp_echo(b"OK:").await;
+        let echo_str = echo_addr.to_string();
+        let up_echo = make_stats_upstream("echo_up", echo_addr);
+        let mut map_echo = AHashMap::new();
+        map_echo.insert("echo_up".to_string(), up_echo.clone());
+        let conf_echo = StreamConf {
+            addr: "127.0.0.1:0".to_string(),
+            protocol: Some("udp".to_string()),
+            upstream: Some("echo_up".to_string()),
+            udp_responses: Some(1),
+            ..Default::default()
+        };
+        let sock_echo =
+            bind_udp_socket("127.0.0.1:0".parse().unwrap(), true).unwrap();
+        let (proxy_echo, stop_echo, _, task_echo) = spawn_udp_proxy(
+            "udp-cb-echo",
+            StaticStreams::new("udp-cb-echo", &conf_echo),
+            Arc::new(StaticUpstreams(map_echo)),
+            sock_echo,
+        );
+        let client_echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client_echo.send_to(b"ping", proxy_echo).await.unwrap();
+        let mut buf = [0u8; 64];
+        let (n, _) = tokio::time::timeout(
+            Duration::from_secs(1),
+            client_echo.recv_from(&mut buf),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(b"OK:ping", &buf[..n]);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let stat_echo = &up_echo.stats().backend_stats[&echo_str];
+        assert_eq!(1, stat_echo.total_requests);
+        assert_eq!(0.0, stat_echo.failure_rate_percent);
+        let _ = stop_echo.send(true);
+        let _ = task_echo.await;
+
+        // 2. Healthy `udp_responses = Some(0)` fire-and-forget session records 1 success.
+        let ff_backend = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let ff_addr = ff_backend.local_addr().unwrap();
+        let ff_str = ff_addr.to_string();
+        let up_ff = make_stats_upstream("ff_up", ff_addr);
+        let mut map_ff = AHashMap::new();
+        map_ff.insert("ff_up".to_string(), up_ff.clone());
+        let conf_ff = StreamConf {
+            addr: "127.0.0.1:0".to_string(),
+            protocol: Some("udp".to_string()),
+            upstream: Some("ff_up".to_string()),
+            udp_responses: Some(0),
+            ..Default::default()
+        };
+        let sock_ff =
+            bind_udp_socket("127.0.0.1:0".parse().unwrap(), true).unwrap();
+        let (proxy_ff, stop_ff, _, task_ff) = spawn_udp_proxy(
+            "udp-cb-ff",
+            StaticStreams::new("udp-cb-ff", &conf_ff),
+            Arc::new(StaticUpstreams(map_ff)),
+            sock_ff,
+        );
+        let client_ff = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client_ff.send_to(b"one-way", proxy_ff).await.unwrap();
+        let (fn_len, _) = tokio::time::timeout(
+            Duration::from_secs(1),
+            ff_backend.recv_from(&mut buf),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(b"one-way", &buf[..fn_len]);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let stat_ff = &up_ff.stats().backend_stats[&ff_str];
+        assert_eq!(1, stat_ff.total_requests);
+        assert_eq!(0.0, stat_ff.failure_rate_percent);
+        let _ = stop_ff.send(true);
+        let _ = task_ff.await;
+
+        // 3. Multi-reply session (`udp_responses = None`) records `true` only once on
+        //    0 -> 1 reply transition, and still records `false` on a later recv error.
+        let up_multi = make_stats_upstream("echo_up", echo_addr);
+        let mut map_multi = AHashMap::new();
+        map_multi.insert("echo_up".to_string(), up_multi.clone());
+        let conf_multi = StreamConf {
+            addr: "127.0.0.1:0".to_string(),
+            protocol: Some("udp".to_string()),
+            upstream: Some("echo_up".to_string()),
+            udp_responses: None,
+            ..Default::default()
+        };
+        let rt_multi = Arc::new(
+            StreamRuntime::try_from_conf("udp-multi", &conf_multi).unwrap(),
+        );
+        let listener_sock =
+            Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let client_multi = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client_multi.local_addr().unwrap();
+        let (_sd_tx, sd_rx) = tokio::sync::watch::channel(false);
+        let outcome = dial_udp_session(
+            &StaticUpstreams(map_multi.clone()),
+            UdpDialRequest {
+                runtime: &rt_multi,
+                primary_upstream: "echo_up",
+                client_addr,
+                local_addr: listener_sock.local_addr().ok(),
+                initial_datagram: b"first",
+                shutdown: &sd_rx,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            0,
+            up_multi
+                .stats()
+                .backend_stats
+                .get(&echo_str)
+                .map_or(0, |s| s.total_requests)
+        );
+        let (connected, _, up_name, lease) = outcome.into_parts();
+        let state_multi = UdpListenerState {
+            name: "udp-multi".to_string(),
+            reuse_port: true,
+            stream_provider: StaticStreams::new("udp-multi", &conf_multi),
+            upstream_provider: Arc::new(StaticUpstreams(map_multi)),
+            access_logger: Arc::new(ArcSwap::from_pointee(
+                ActiveAccessLogger::default(),
+            )),
+            active_sessions: Arc::new(AtomicUsize::new(1)),
+            sessions: Arc::new(UdpSessionMap::new()),
+            next_session_id: Arc::new(AtomicU64::new(1)),
+            in_flight_tasks: Arc::new(AtomicUsize::new(0)),
+            drain_notify: Arc::new(Notify::new()),
+        };
+        let handle = Arc::new(UdpSessionHandle {
+            id: 1,
+            upstream_sock: connected.socket,
+            backend_addr: connected.backend_addr,
+            backend_str: lease.peer.addr_str.clone(),
+            upstream_name: up_name.to_string(),
+            proxy_header: None,
+            tx_bytes: AtomicU64::new(5),
+            last_activity_ms: AtomicU64::new(monotonic_ms()),
+            gate: UdpSessionGate::new(1),
+        });
+        let args = SessionReplyArgs {
+            state: state_multi.clone(),
+            listener: Arc::downgrade(&listener_sock),
+            reply_source_ip: None,
+            draining_bind_addr: None,
+            client_addr,
+            session: handle,
+            lease,
+            initial_runtime: rt_multi,
+            _active_guard: try_acquire_connection(
+                &state_multi.active_sessions,
+                None,
+            )
+            .unwrap(),
+            shutdown: sd_rx,
+        };
+        let mut responses_received = 0u32;
+        let mut rx_bytes = 0u64;
+        for reply in [b"r1", b"r2"] {
+            let res = handle_upstream_datagram(
+                &args,
+                Ok(reply.len()),
+                reply,
+                ReplyCounters {
+                    responses_received: &mut responses_received,
+                    rx_bytes: &mut rx_bytes,
+                    expected_responses: None,
+                },
+            )
+            .await;
+            assert_eq!(true, matches!(res, ReplyWaitOutcome::Continue));
+        }
+        assert_eq!(2, responses_received);
+        // Only the 0 -> 1 reply transition recorded a success.
+        let stat_multi = &up_multi.stats().backend_stats[&echo_str];
+        assert_eq!(1, stat_multi.total_requests);
+        assert_eq!(0.0, stat_multi.failure_rate_percent);
+
+        // Subsequent recv error on the same session still records `false`.
+        let err_res = handle_upstream_datagram(
+            &args,
+            Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "Connection refused",
+            )),
+            &[],
+            ReplyCounters {
+                responses_received: &mut responses_received,
+                rx_bytes: &mut rx_bytes,
+                expected_responses: None,
+            },
+        )
+        .await;
+        assert_eq!(
+            true,
+            matches!(err_res, ReplyWaitOutcome::Done("upstream_error"))
+        );
+        let stat_after = &up_multi.stats().backend_stats[&echo_str];
+        assert_eq!(2, stat_after.total_requests);
+        assert_eq!(50.0, stat_after.failure_rate_percent);
+
+        echo_task.abort();
     }
 }

@@ -460,19 +460,36 @@ impl Plugin for UnavailablePlugin {
 /// A misspelled name used to pass `--test` and load, and the location then
 /// served without that plugin.
 pub fn validate_plugin_references(config: &PingapConfig) -> Result<()> {
-    validate_plugin_names(config)?;
+    validate_plugin_references_with_admin(config, get_admin_addr().is_some())
+}
+
+/// Checks that every plugin a location names exists: defined in the config,
+/// one of the built-in `pingap:*` plugins, or `pingap:admin` when `has_admin`
+/// is true.
+pub fn validate_plugin_references_with_admin(
+    config: &PingapConfig,
+    has_admin: bool,
+) -> Result<()> {
+    validate_plugin_names_with_admin(config, has_admin)?;
     validate_plugin_features(config)
 }
 
 /// The part of [`validate_plugin_references`] that holds for any build:
 /// every plugin a location names is defined, or built in.
 pub fn validate_plugin_names(config: &PingapConfig) -> Result<()> {
+    validate_plugin_names_with_admin(config, get_admin_addr().is_some())
+}
+
+/// Checks that every plugin a location names is defined or built in, allowing
+/// `pingap:admin` only when `has_admin` is true.
+pub fn validate_plugin_names_with_admin(
+    config: &PingapConfig,
+    has_admin: bool,
+) -> Result<()> {
     let builtin: Vec<String> = get_builtin_proxy_plugins()
         .into_iter()
         .map(|(name, _)| name)
         .collect();
-    // The admin plugin is only there when this process was given `--admin`.
-    let has_admin = get_admin_addr().is_some();
     for (location_name, location) in config.locations.iter() {
         for name in location.plugins.iter().flatten() {
             if config.plugins.contains_key(name)
@@ -884,6 +901,24 @@ plugins = {plugins}
         assert_eq!(
             "Plugin location invalid, message: plugin(pingap:admin) of location(app) is not found",
             validate(r#"["pingap:admin"]"#).unwrap_err()
+        );
+        let admin_cfg = PingapConfig::new(
+            br#"
+[locations.app]
+plugins = ["pingap:admin"]
+"#,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            Ok(()),
+            validate_plugin_references_with_admin(&admin_cfg, true)
+                .map_err(|e| e.to_string())
+        );
+        assert_eq!(
+            Err("Plugin location invalid, message: plugin(pingap:admin) of location(app) is not found".to_string()),
+            validate_plugin_references_with_admin(&admin_cfg, false)
+                .map_err(|e| e.to_string())
         );
     }
 

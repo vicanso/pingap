@@ -446,7 +446,14 @@ impl CertificateStore {
 
 impl CertificateProvider for CertificateStore {
     fn get(&self, sni: &str) -> Option<Arc<TlsCertificate>> {
-        self.certificates.load().map.get(sni).cloned()
+        self.get_pair(sni).first().cloned()
+    }
+
+    fn get_pair(&self, sni: &str) -> pingap_certificate::CertificatePair {
+        pingap_certificate::lookup_certificates(
+            &self.certificates.load().map,
+            sni,
+        )
     }
 
     fn list(&self) -> Arc<DynamicCertificates> {
@@ -1473,5 +1480,201 @@ mod tests {
             HashMap::from([("ok_stream".to_string(), ok_conf.clone())]);
         store.try_init(&initial, &listeners).unwrap();
         assert_eq!(true, store.get("ok_stream").is_some());
+    }
+
+    fn test_cert_with_alg(
+        domain: &str,
+        rsa: bool,
+        is_default: bool,
+    ) -> CertificateConf {
+        let alg = if rsa {
+            &rcgen::PKCS_RSA_SHA256
+        } else {
+            &rcgen::PKCS_ECDSA_P256_SHA256
+        };
+        let key = rcgen::KeyPair::generate_for(alg).unwrap();
+        let cert = rcgen::CertificateParams::new(vec![domain.to_string()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        CertificateConf {
+            domains: Some(domain.to_string()),
+            tls_cert: Some(cert.pem()),
+            tls_key: Some(key.serialize_pem()),
+            is_default: is_default.then_some(true),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_certificate_store_lookup_rsa_wildcard_default_dual_and_client_auth()
+    {
+        let store = CertificateStore::new();
+        let rsa_only = test_cert_with_alg("rsa-only.example.com", true, false);
+        let wildcard = test_cert_with_alg("*.wild.example.com", false, false);
+        let default_cert =
+            test_cert_with_alg("default.example.com", false, true);
+        let dual_ec = test_cert_with_alg("dual.example.com", false, false);
+        let dual_rsa = test_cert_with_alg("dual.example.com", true, false);
+
+        let report = store.try_update_except(
+            &HashMap::from([
+                ("rsa_only".to_string(), rsa_only),
+                ("wildcard".to_string(), wildcard),
+                ("default".to_string(), default_cert),
+                ("dual_ec".to_string(), dual_ec),
+                ("dual_rsa".to_string(), dual_rsa),
+            ]),
+            |_| false,
+        );
+        assert_eq!("", report.error_messages);
+
+        // RSA-only entry stored under `<domain>\0rsa` resolves via get() & get_pair().
+        let rsa_cert = store.get("RSA-ONLY.example.com").expect("rsa cert");
+        assert_eq!(true, rsa_cert.is_rsa());
+        assert_eq!(Some("rsa_only"), rsa_cert.name.as_deref());
+        let rsa_pair = store.get_pair("rsa-only.example.com");
+        assert_eq!(true, rsa_pair.other.is_none());
+        assert_eq!(true, rsa_pair.rsa.is_some());
+
+        // Wildcard entry matches subdomain case-insensitively.
+        let wild_cert =
+            store.get("App.Wild.Example.com").expect("wildcard cert");
+        assert_eq!(Some("wildcard"), wild_cert.name.as_deref());
+        assert_eq!(
+            Some("wildcard"),
+            store
+                .get_pair("api.wild.example.com")
+                .first()
+                .and_then(|c| c.name.as_deref())
+        );
+
+        // Unknown SNI falls back to the `*` default entry (`is_default = true`).
+        let fallback_cert = store
+            .get("unknown.other.org")
+            .expect("default fallback cert");
+        assert_eq!(Some("default"), fallback_cert.name.as_deref());
+        assert_eq!(
+            Some("default"),
+            store
+                .get_pair("unknown.other.org")
+                .first()
+                .and_then(|c| c.name.as_deref())
+        );
+
+        // Dual ECDSA + RSA pair returns both certs in get_pair() and ECDSA first in get().
+        let dual_pair = store.get_pair("dual.example.com");
+        assert_eq!(
+            Some("dual_ec"),
+            dual_pair.other.as_ref().and_then(|c| c.name.as_deref())
+        );
+        assert_eq!(
+            Some("dual_rsa"),
+            dual_pair.rsa.as_ref().and_then(|c| c.name.as_deref())
+        );
+        assert_eq!(
+            Some("dual_ec"),
+            store
+                .get("dual.example.com")
+                .and_then(|c| c.name.clone())
+                .as_deref()
+        );
+
+        // Wildcard per-certificate ClientAuthPolicy override lookup through CertificateStore.
+        #[cfg(feature = "openssl")]
+        {
+            use pingap_certificate::{
+                ClientAuthPolicy, ListenerClientAuth, TlsAccessError,
+            };
+            use pingap_core::TlsHandshakeState;
+
+            let mk_ca = |cn: &str| {
+                let mut params =
+                    rcgen::CertificateParams::new(vec![cn.to_string()])
+                        .unwrap();
+                params.is_ca =
+                    rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+                let key = rcgen::KeyPair::generate().unwrap();
+                params.self_signed(&key).unwrap().pem()
+            };
+            let listener_ca = mk_ca("listener-ca.test");
+            let strict_ca = mk_ca("strict-ca.test");
+
+            let mut mtls_none =
+                test_cert_with_alg("*.mtls-none.example.com", false, false);
+            mtls_none.tls_client_auth = Some("none".to_string());
+
+            let mut mtls_custom =
+                test_cert_with_alg("*.mtls-custom.example.com", true, false);
+            mtls_custom.tls_client_ca = Some(strict_ca.clone());
+            mtls_custom.tls_client_auth = Some("require".to_string());
+
+            let mtls_store = CertificateStore::new();
+            let report = mtls_store.try_update_except(
+                &HashMap::from([
+                    ("wild_none".to_string(), mtls_none),
+                    ("wild_custom".to_string(), mtls_custom),
+                ]),
+                |_| false,
+            );
+            assert_eq!("", report.error_messages);
+            assert_eq!(true, mtls_store.has_client_auth_overrides());
+
+            let listener_policy = ClientAuthPolicy::from_listener(
+                "web",
+                Some(&listener_ca),
+                Some("require"),
+                None,
+            )
+            .unwrap();
+            let listener_auth =
+                ListenerClientAuth::new(listener_policy.clone());
+
+            // Wildcard `tls_client_auth = "none"` disables mTLS requirement for subdomains.
+            assert_eq!(
+                TlsHandshakeState::NONE,
+                listener_auth.handshake_state_for(
+                    &mtls_store,
+                    Some("sub.mtls-none.example.com"),
+                    false
+                )
+            );
+            assert_eq!(
+                Ok(()),
+                listener_auth.verify_handshake(
+                    &mtls_store,
+                    TlsHandshakeState::NONE,
+                    || Some("sub.mtls-none.example.com"),
+                )
+            );
+
+            // Wildcard RSA cert with custom `tls_client_ca` overrides listener policy.
+            let custom_state = listener_auth.handshake_state_for(
+                &mtls_store,
+                Some("api.mtls-custom.example.com"),
+                true,
+            );
+            assert_ne!(TlsHandshakeState::NONE, custom_state);
+            assert_ne!(
+                listener_policy.policy_token(),
+                custom_state.policy_commitment()
+            );
+            assert_eq!(
+                Ok(()),
+                listener_auth.verify_handshake(
+                    &mtls_store,
+                    custom_state,
+                    || Some("api.mtls-custom.example.com"),
+                )
+            );
+            assert_eq!(
+                Err(TlsAccessError::ClientAuthRejected),
+                listener_auth.verify_handshake(
+                    &mtls_store,
+                    TlsHandshakeState::NONE,
+                    || Some("other.example.com"),
+                )
+            );
+        }
     }
 }

@@ -12,7 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::execute::ReloadOutcome;
 use super::*;
+use parking_lot::Mutex;
 use pingap_certificate::rcgen;
 use pingap_config::{
     CertificateConf, LocationConf, PingapConfig, new_memory_config_manager,
@@ -858,5 +860,780 @@ status = 999
     assert!(
         min_wait.unwrap_or_default() > Duration::from_millis(500),
         "sync_interval was unexpectedly shortened: {min_wait:?}"
+    );
+}
+
+struct InspectingReloadEffects {
+    inner: Arc<super::effects::test_recorder::RecordedReloadEffects>,
+    runtime: std::sync::OnceLock<Arc<ProxyRuntime>>,
+    saw_missing_plugin: std::sync::atomic::AtomicBool,
+    yield_on_notify: bool,
+    on_webhook_sender: Mutex<Option<Box<dyn FnOnce() + Send + Sync>>>,
+}
+
+impl InspectingReloadEffects {
+    fn new(yield_on_notify: bool) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Arc::new(
+                super::effects::test_recorder::RecordedReloadEffects::new(),
+            ),
+            runtime: std::sync::OnceLock::new(),
+            saw_missing_plugin: std::sync::atomic::AtomicBool::new(false),
+            yield_on_notify,
+            on_webhook_sender: Mutex::new(None),
+        })
+    }
+
+    fn inspect_live_routes(&self) {
+        let Some(rt) = self.runtime.get() else {
+            return;
+        };
+        let Some(route) = rt.server_locations_provider().get("web") else {
+            return;
+        };
+        let plugins = rt.plugin_provider();
+        for idx in 0..route.ordered.len() {
+            let Some(loc) = route.location(idx) else {
+                continue;
+            };
+            if let Some(chain) = loc.plugin_chain_for(plugins.as_ref()) {
+                for (name, plugin) in chain.plugins.iter() {
+                    if plugins.get(name).is_none()
+                        || plugin.config_key().is_empty()
+                    {
+                        self.saw_missing_plugin.store(true, Ordering::SeqCst);
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl super::effects::ReloadEffects for InspectingReloadEffects {
+    fn apply_identity(
+        &self,
+        name: Option<&str>,
+        labels: Option<&[String]>,
+    ) -> Result<(), String> {
+        self.inner.apply_identity(name, labels)
+    }
+
+    fn reload_webhook(
+        &self,
+        current: &mut pingap_config::BasicConf,
+        next: &pingap_config::BasicConf,
+    ) -> bool {
+        self.inner.reload_webhook(current, next)
+    }
+
+    fn webhook_sender(&self) -> Option<Arc<pingap_core::NotificationSender>> {
+        let hook = self.on_webhook_sender.lock().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        self.inner.webhook_sender()
+    }
+
+    fn apply_trusted_proxies(&self, proxies: Option<&[String]>) {
+        self.inner.apply_trusted_proxies(proxies);
+    }
+
+    fn apply_process_timeouts(
+        &self,
+        shutdown_drain_delay: Option<Duration>,
+        restart_ready_timeout: Option<Duration>,
+    ) {
+        self.inner.apply_process_timeouts(
+            shutdown_drain_delay,
+            restart_ready_timeout,
+        );
+    }
+
+    fn apply_traffic_config(&self, basic: &pingap_config::BasicConf) {
+        self.inner.apply_traffic_config(basic);
+    }
+
+    fn reload_log_level(&self, level: Option<&str>) -> Result<bool, String> {
+        self.inner.reload_log_level(level)
+    }
+
+    fn validate_server_observability(
+        &self,
+        name: &str,
+        conf: &pingap_config::ServerConf,
+    ) -> Result<(), String> {
+        self.inner.validate_server_observability(name, conf)
+    }
+
+    fn reload_server_tracer(
+        &self,
+        name: &str,
+        endpoint: Option<&str>,
+    ) -> Result<(), String> {
+        self.inner.reload_server_tracer(name, endpoint)
+    }
+
+    fn forget_removed_streams(&self, active_names: &[&str]) {
+        self.inner.forget_removed_streams(active_names);
+    }
+
+    fn hand_over_acme(&self, handed: &[String]) {
+        self.inner.hand_over_acme(handed);
+    }
+
+    fn record_config_reload(&self, success: bool) {
+        self.inner.record_config_reload(success);
+    }
+
+    fn notify<'a>(
+        &'a self,
+        data: pingap_core::NotificationData,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>>
+    {
+        self.inspect_live_routes();
+        let fut = self.inner.notify(data);
+        let yield_now = self.yield_on_notify;
+        Box::pin(async move {
+            if yield_now {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            fut.await;
+            self.inspect_live_routes();
+        })
+    }
+
+    fn request_restart<'a>(
+        &'a self,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>,
+    > {
+        self.inner.request_restart()
+    }
+}
+
+#[tokio::test]
+async fn test_runtime_static_upstream_not_mutated_when_reload_fails() {
+    let base = test_config(
+        r#"
+[upstreams.api]
+addrs = ["127.0.0.1:9001"]
+
+[locations.root]
+path = "/"
+upstream = "api"
+
+[servers.web]
+addr = "127.0.0.1:18080"
+locations = ["root"]
+"#,
+    );
+    let (rt, _) = test_runtime_with(&base);
+
+    let live_addrs = || -> Vec<String> {
+        rt.upstream_provider()
+            .get("api")
+            .unwrap()
+            .get_backends()
+            .unwrap()
+            .get_backend()
+            .iter()
+            .map(|b| b.addr.to_string())
+            .collect()
+    };
+    assert_eq!(vec!["127.0.0.1:9001".to_string()], live_addrs());
+
+    // Change static upstream `addrs` paired with an invalid plugin config that
+    // fails inside `prepare_sync_artifacts` (after `upstreams.prepare`).
+    let mut bad_plugin = base.clone();
+    bad_plugin.upstreams.get_mut("api").unwrap().addrs =
+        vec!["127.0.0.1:9002".to_string()];
+    bad_plugin.plugins.insert(
+        "bad_limit".to_string(),
+        toml::from_str("category = \"limit\"\nmax = \"not_a_number\"\n")
+            .unwrap(),
+    );
+    bad_plugin.locations.get_mut("root").unwrap().plugins =
+        Some(vec!["bad_limit".to_string()]);
+    assert_eq!(
+        true,
+        rt.apply_config(&bad_plugin, ReloadMode::HotReloadOnly)
+            .await
+            .is_err()
+    );
+    assert_eq!(vec!["127.0.0.1:9001".to_string()], live_addrs());
+
+    // Pair upstream `addrs` change with an invalid location regex as well.
+    let mut bad_loc = base.clone();
+    bad_loc.upstreams.get_mut("api").unwrap().addrs =
+        vec!["127.0.0.1:9002".to_string()];
+    bad_loc.locations.get_mut("root").unwrap().path =
+        Some("~ ^/unclosed(".to_string());
+    assert_eq!(
+        true,
+        rt.apply_config(&bad_loc, ReloadMode::HotReloadOnly)
+            .await
+            .is_err()
+    );
+    assert_eq!(vec!["127.0.0.1:9001".to_string()], live_addrs());
+
+    // Reverting to `base` leaves zero drift and preserves the original backend.
+    let revert = rt
+        .apply_config(&base, ReloadMode::HotReloadOnly)
+        .await
+        .unwrap();
+    assert_eq!(false, revert.applied_diff);
+    assert_eq!(true, revert.applied_whole);
+    assert_eq!(vec!["127.0.0.1:9001".to_string()], live_addrs());
+
+    // A subsequent valid `addrs` update activates cleanly.
+    let mut valid_next = base.clone();
+    valid_next.upstreams.get_mut("api").unwrap().addrs =
+        vec!["127.0.0.1:9003".to_string()];
+    let applied = rt
+        .apply_config(&valid_next, ReloadMode::HotReloadOnly)
+        .await
+        .unwrap();
+    assert_eq!(true, applied.applied_diff);
+    assert_eq!(true, applied.applied_whole);
+    assert_eq!(vec!["127.0.0.1:9003".to_string()], live_addrs());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_runtime_no_transient_missing_plugin_window_on_plugin_deletion() {
+    let (cert_v1, key_v1) = new_cert_pair("site.example.test");
+    let (cert_v2, key_v2) = new_cert_pair("site.example.test");
+    let mut base = test_config(
+        r#"
+[upstreams.api]
+addrs = ["127.0.0.1:9000"]
+
+[plugins.temp_mock]
+category = "mock"
+path = "/ok"
+data = "ok"
+
+[locations.api]
+path = "/"
+upstream = "api"
+plugins = ["temp_mock"]
+
+[servers.web]
+addr = "127.0.0.1:18080"
+locations = ["api"]
+"#,
+    );
+    base.certificates.insert(
+        "site".to_string(),
+        CertificateConf {
+            domains: Some("site.example.test".to_string()),
+            tls_cert: Some(cert_v1),
+            tls_key: Some(key_v1),
+            ..Default::default()
+        },
+    );
+
+    let manager = Arc::new(new_memory_config_manager("", None));
+    let effects = InspectingReloadEffects::new(true);
+    let rt = ProxyRuntime::with_effects(manager, effects.clone(), None, false);
+    let _ = effects.runtime.set(rt.clone());
+    rt.initialize_from_config(&base, true).unwrap();
+
+    // Prime the cached plugin chain on the live route location.
+    let initial_loc = rt
+        .server_locations_provider()
+        .get("web")
+        .unwrap()
+        .location(0)
+        .unwrap()
+        .clone();
+    assert_eq!(
+        1,
+        initial_loc
+            .plugin_chain_for(rt.plugin_provider().as_ref())
+            .unwrap()
+            .plugins
+            .len()
+    );
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_reader = stop.clone();
+    let rt_reader = rt.clone();
+    let reader_saw_missing =
+        Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reader_flag = reader_saw_missing.clone();
+    let reader_task = tokio::spawn(async move {
+        while !stop_reader.load(Ordering::Relaxed) {
+            if let Some(route) =
+                rt_reader.server_locations_provider().get("web")
+                && let Some(loc) = route.location(0)
+                && let Some(chain) =
+                    loc.plugin_chain_for(rt_reader.plugin_provider().as_ref())
+            {
+                for (name, plugin) in chain.plugins.iter() {
+                    if rt_reader.plugin_provider().get(name).is_none()
+                        || plugin.config_key().is_empty()
+                    {
+                        reader_flag.store(true, Ordering::SeqCst);
+                    }
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+    });
+
+    // Delete `temp_mock` from `[plugins]` AND from `[locations.api]`, while
+    // also rotating a certificate so `commit_certificates().await` runs.
+    let mut wanted = base.clone();
+    wanted.plugins.remove("temp_mock");
+    wanted.locations.get_mut("api").unwrap().plugins = None;
+    wanted.certificates.insert(
+        "site".to_string(),
+        CertificateConf {
+            domains: Some("site.example.test".to_string()),
+            tls_cert: Some(cert_v2),
+            tls_key: Some(key_v2),
+            ..Default::default()
+        },
+    );
+
+    let outcome = rt
+        .apply_config(&wanted, ReloadMode::HotReloadOnly)
+        .await
+        .unwrap();
+    stop.store(true, Ordering::Relaxed);
+    reader_task.await.unwrap();
+
+    assert_eq!(true, outcome.applied_whole);
+    assert_eq!(false, effects.saw_missing_plugin.load(Ordering::SeqCst));
+    assert_eq!(false, reader_saw_missing.load(Ordering::SeqCst));
+    assert_eq!(true, rt.plugin_provider().get("temp_mock").is_none());
+}
+
+#[tokio::test]
+async fn test_runtime_rejects_undefined_plugin_and_strict_unknown_keys_on_reload()
+ {
+    let base_toml = r#"
+[basic]
+name = "base"
+
+[upstreams.api]
+addrs = ["127.0.0.1:9000"]
+
+[locations.root]
+path = "/"
+upstream = "api"
+
+[servers.web]
+addr = "127.0.0.1:18080"
+locations = ["root"]
+"#;
+    let base = test_config(base_toml);
+    let (rt, _) = test_runtime_with(&base);
+
+    // 1. Undefined plugin reference fails upfront in `validate_wanted_config`.
+    let mut bad_plugin_ref = base.clone();
+    bad_plugin_ref.locations.get_mut("root").unwrap().plugins =
+        Some(vec!["no_such_plugin".to_string()]);
+    let err = rt
+        .apply_config(&bad_plugin_ref, ReloadMode::HotReloadOnly)
+        .await
+        .unwrap_err();
+    assert!(err.contains("no_such_plugin"), "{err}");
+    assert!(err.contains("is not found"), "{err}");
+
+    // 2. `pingap:admin` reference respects `self.admin_addr().is_some()` on the runtime.
+    let mut admin_ref = base.clone();
+    admin_ref.locations.get_mut("root").unwrap().plugins =
+        Some(vec![crate::plugin::ADMIN_SERVER_PLUGIN.to_string()]);
+    assert_eq!(
+        true,
+        rt.apply_config(&admin_ref, ReloadMode::HotReloadOnly)
+            .await
+            .is_err()
+    );
+
+    let admin_mgr = Arc::new(new_memory_config_manager("", None));
+    let admin_effects =
+        Arc::new(super::effects::test_recorder::RecordedReloadEffects::new());
+    let rt_with_admin = ProxyRuntime::with_effects(
+        admin_mgr,
+        admin_effects,
+        Some("127.0.0.1:3018".to_string()),
+        false,
+    );
+    rt_with_admin.initialize_from_config(&base, true).unwrap();
+    let outcome = rt_with_admin
+        .apply_config(&admin_ref, ReloadMode::HotReloadOnly)
+        .await
+        .unwrap();
+    assert_eq!(true, outcome.applied_whole);
+
+    // 3. `--strict` unknown-key rejection during `sync_storage` reload.
+    let dir = tempfile::tempdir().unwrap();
+    let conf_path = dir.path().join("pingap.toml");
+    std::fs::write(&conf_path, base_toml).unwrap();
+    let file_mgr = Arc::new(
+        pingap_config::new_file_config_manager(&conf_path.to_string_lossy())
+            .unwrap(),
+    );
+    let (file_rt, file_effects) = ProxyRuntime::new_for_test(file_mgr);
+    file_rt.initialize_from_config(&base, true).unwrap();
+
+    // Non-strict mode warns on unknown keys but still applies valid changes.
+    file_rt.set_strict_for_test(Some(false));
+    let warn_toml = base_toml
+        .replace("name = \"base\"", "name = \"warned\"")
+        .replace(
+            "addrs = [\"127.0.0.1:9000\"]",
+            "addrs = [\"127.0.0.1:9000\"]\nbogus_timeout = \"3s\"",
+        );
+    std::fs::write(&conf_path, warn_toml).unwrap();
+    let warn_outcome = file_rt
+        .sync_storage(ReloadMode::HotReloadOnly)
+        .await
+        .unwrap();
+    assert_eq!(true, warn_outcome.applied_diff);
+    assert_eq!(
+        Some("warned"),
+        file_rt
+            .config_manager()
+            .get_current_config()
+            .basic
+            .name
+            .as_deref()
+    );
+
+    // Strict mode refuses unknown keys on `sync_storage` and preserves running config.
+    file_rt.set_strict_for_test(Some(true));
+    let strict_toml = base_toml
+        .replace("name = \"base\"", "name = \"rejected\"")
+        .replace(
+            "addrs = [\"127.0.0.1:9000\"]",
+            "addrs = [\"127.0.0.1:9000\"]\nbogus_strict_key = \"5s\"",
+        );
+    std::fs::write(&conf_path, strict_toml).unwrap();
+    let strict_err = file_rt
+        .sync_storage(ReloadMode::HotReloadOnly)
+        .await
+        .unwrap_err();
+    assert!(strict_err.contains("--strict"), "{strict_err}");
+    assert!(strict_err.contains("bogus_strict_key"), "{strict_err}");
+    assert_eq!(
+        Some("warned"),
+        file_rt
+            .config_manager()
+            .get_current_config()
+            .basic
+            .name
+            .as_deref()
+    );
+    assert_eq!(
+        true,
+        file_effects
+            .notifications
+            .lock()
+            .iter()
+            .any(|n| n.category == "reload_config_fail"
+                && n.message.contains("bogus_strict_key"))
+    );
+}
+
+#[tokio::test]
+async fn test_runtime_tier2_rollback_diff_and_retry_after_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let conf_path = dir.path().join("pingap.toml");
+    let cert_path = dir.path().join("site.pem");
+    let key_path = dir.path().join("site.key");
+    let (cert_ok, key_ok) = new_cert_pair("retry.example.test");
+    let (_, key_mismatch) = new_cert_pair("other.example.test");
+    std::fs::write(&cert_path, &cert_ok).unwrap();
+    std::fs::write(&key_path, &key_mismatch).unwrap();
+
+    let alloc_port = || {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let srv_port = alloc_port();
+    let base_log = format!("{} tiny", dir.path().join("base.log").display());
+    let blocker = dir.path().join("log-blocker");
+    std::fs::write(&blocker, b"file-not-dir").unwrap();
+    let blocked_log = format!("{} tiny", blocker.join("srv.log").display());
+
+    let base_toml = format!(
+        r#"
+[basic]
+threads = 2
+
+[upstreams.api]
+addrs = ["127.0.0.1:9000"]
+
+[locations.root]
+path = "/"
+upstream = "api"
+
+[servers.web]
+addr = "127.0.0.1:{srv_port}"
+locations = ["root"]
+access_log = "{base_log}"
+"#
+    );
+    std::fs::write(&conf_path, &base_toml).unwrap();
+    let base = test_config(&base_toml);
+
+    let file_mgr = Arc::new(
+        pingap_config::new_file_config_manager(&conf_path.to_string_lossy())
+            .unwrap(),
+    );
+    let (rt, effects) = ProxyRuntime::new_for_test(file_mgr);
+    rt.initialize_from_config(&base, true).unwrap();
+    let pingora_conf =
+        Arc::new(pingora::server::configuration::ServerConf::default());
+    for sconf in parse_from_conf(base.clone()) {
+        let srv = Server::new(&sconf, rt.app_context(None)).unwrap();
+        let _ = srv.run(pingora_conf.clone()).unwrap();
+    }
+
+    // 1. Total Tier-2 rollback (mismatched cert+key PEMs on disk):
+    //    `applied_diff` must be `false`, NO `diff_config` emitted, YES `reload_config_fail`.
+    let cert_toml = format!(
+        r#"{base_toml}
+[certificates.site]
+domains = "retry.example.test"
+tls_cert = "{}"
+tls_key = "{}"
+"#,
+        cert_path.display(),
+        key_path.display()
+    );
+    std::fs::write(&conf_path, &cert_toml).unwrap();
+    let first = rt.sync_storage(ReloadMode::HotReloadOnly).await.unwrap();
+    assert_eq!(false, first.applied_diff);
+    assert_eq!(false, first.applied_whole);
+    {
+        let notes = effects.notifications.lock();
+        assert_eq!(
+            false,
+            notes.iter().any(|n| n.category == "diff_config"),
+            "{notes:?}"
+        );
+        assert_eq!(
+            true,
+            notes.iter().any(|n| n.category == "reload_config_fail"),
+            "{notes:?}"
+        );
+    }
+
+    // Immediate re-poll before RETRY_FAILED_AFTER is throttled.
+    let throttled = rt.sync_storage(ReloadMode::HotReloadOnly).await.unwrap();
+    assert_eq!(ReloadOutcome::default(), throttled);
+
+    // Fix the private key on disk without changing the TOML document; once
+    // RETRY_FAILED_AFTER elapses, `sync_storage` retries and commits the cert.
+    std::fs::write(&key_path, &key_ok).unwrap();
+    rt.expire_failed_doc_for_test();
+    effects.notifications.lock().clear();
+    let recovered = rt.sync_storage(ReloadMode::HotReloadOnly).await.unwrap();
+    assert_eq!(true, recovered.applied_diff);
+    assert_eq!(true, recovered.applied_whole);
+    assert_eq!(
+        true,
+        rt.certificate_provider()
+            .get("retry.example.test")
+            .is_some()
+    );
+    assert_eq!(
+        true,
+        effects
+            .notifications
+            .lock()
+            .iter()
+            .any(|n| n.category == "diff_config")
+    );
+
+    // 2. Partial Tier-2 rollback + restart flag semantics:
+    //    Change upstream `addrs` (succeeds), set `threads = 4` (restart-only),
+    //    and set `access_log` to blocked path (fails Tier-2).
+    //    `diff_config` must list ONLY the upstream change (NOT `access_log`).
+    let partial_toml = cert_toml
+        .replace("threads = 2", "threads = 4")
+        .replace("127.0.0.1:9000", "127.0.0.1:9001")
+        .replace(&base_log, &blocked_log);
+    std::fs::write(&conf_path, &partial_toml).unwrap();
+    effects.notifications.lock().clear();
+    let partial = rt.sync_storage(ReloadMode::HotReloadOnly).await.unwrap();
+    assert_eq!(true, partial.applied_diff);
+    assert_eq!(false, partial.applied_whole);
+    assert_eq!(false, partial.restart_requested);
+    {
+        let notes = effects.notifications.lock();
+        let diff_msg = notes
+            .iter()
+            .find(|n| n.category == "diff_config")
+            .map(|n| n.message.as_str())
+            .unwrap_or("");
+        assert!(diff_msg.contains("9001"), "{diff_msg}");
+        assert!(!diff_msg.contains("log-blocker"), "{diff_msg}");
+        assert!(
+            notes.iter().any(|n| n.category == "reload_config_fail"),
+            "{notes:?}"
+        );
+    }
+
+    // Replace the blocker file with a directory and advance past RETRY_FAILED_AFTER;
+    // running with `AutoRestart` retries the same TOML, commits `access_log`, and
+    // preserves `restart_requested = true` for `threads = 4`.
+    std::fs::remove_file(&blocker).unwrap();
+    std::fs::create_dir_all(&blocker).unwrap();
+    rt.expire_failed_doc_for_test();
+    effects.notifications.lock().clear();
+    let retried = rt.sync_storage(ReloadMode::AutoRestart).await.unwrap();
+    assert_eq!(true, retried.applied_diff);
+    assert_eq!(true, retried.applied_whole);
+    assert_eq!(true, retried.restart_requested);
+    assert_eq!(
+        Some(blocked_log),
+        rt.config_manager().get_current_config().servers["web"].access_log
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_runtime_sync_storage_does_not_poison_static_base_and_preserves_docker_routes()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let conf_path = dir.path().join("pingap.toml");
+    let base_toml = r#"
+[basic]
+name = "static-v1"
+docker_labels_enabled = true
+docker_labels_server = "web"
+
+[upstreams.static_up]
+addrs = ["127.0.0.1:9000"]
+
+[locations.static_loc]
+path = "/static"
+upstream = "static_up"
+
+[servers.web]
+addr = "127.0.0.1:18080"
+locations = ["static_loc"]
+"#;
+    std::fs::write(&conf_path, base_toml).unwrap();
+    let base = test_config(base_toml);
+    let mgr = Arc::new(
+        pingap_config::new_file_config_manager(&conf_path.to_string_lossy())
+            .unwrap(),
+    );
+    let effects = InspectingReloadEffects::new(false);
+    let rt = ProxyRuntime::with_effects(mgr, effects.clone(), None, false);
+    rt.initialize_from_config(&base, true).unwrap();
+    rt.set_docker_labels_reloadable(true);
+    rt.set_static_base_config(&base);
+
+    let alloc_closed_addr = || {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().to_string()
+    };
+    let docker_addr_1 = alloc_closed_addr();
+    let docker_addr_2 = alloc_closed_addr();
+    let docker_addr_3 = alloc_closed_addr();
+
+    let route_v1 = DockerLabelRoute {
+        name: "app".to_string(),
+        addrs: vec![docker_addr_1],
+        hosts: vec!["app.example.test".to_string()],
+        path: Some("/".to_string()),
+        tls: None,
+        plugins: vec![],
+        server: None,
+        weight: None,
+    };
+    let _ = rt.apply_docker_routes(vec![route_v1]).await.unwrap();
+
+    // 1. Rejected `sync_storage` (undefined plugin reference) must NOT poison `static_base_config`.
+    let bad_toml = base_toml.replace(
+        "upstream = \"static_up\"",
+        "upstream = \"static_up\"\nplugins = [\"missing_plugin\"]",
+    );
+    std::fs::write(&conf_path, bad_toml).unwrap();
+    assert_eq!(
+        true,
+        rt.sync_storage(ReloadMode::HotReloadOnly).await.is_err()
+    );
+    let intact_base = rt.static_base_config_for_test().unwrap();
+    assert_eq!(Some("static-v1"), intact_base.basic.name.as_deref());
+    assert_eq!(None, intact_base.locations["static_loc"].plugins);
+
+    // Subsequent `apply_docker_routes` keeps working cleanly against the intact static base.
+    let route_v2 = DockerLabelRoute {
+        name: "app".to_string(),
+        addrs: vec![docker_addr_2.clone()],
+        hosts: vec!["app.example.test".to_string()],
+        path: Some("/".to_string()),
+        tls: None,
+        plugins: vec![],
+        server: None,
+        weight: None,
+    };
+    let docker_outcome = rt.apply_docker_routes(vec![route_v2]).await.unwrap();
+    assert_eq!(true, docker_outcome.applied_whole);
+    assert_eq!(
+        vec![docker_addr_2],
+        rt.config_manager().get_current_config().upstreams["docker_app"].addrs
+    );
+
+    // 2. Concurrent `apply_docker_routes` during `sync_storage` triggers CAS retry and neither
+    //    overwrites the other: both `static-v2` and `docker_app_v3` land in running config.
+    let v2_toml = base_toml
+        .replace("name = \"static-v1\"", "name = \"static-v2\"")
+        .replace("127.0.0.1:9000", "127.0.0.1:9001");
+    std::fs::write(&conf_path, v2_toml).unwrap();
+
+    let (tx_prep, rx_prep) = std::sync::mpsc::channel::<()>();
+    let (tx_docker_done, rx_docker_done) = std::sync::mpsc::channel::<()>();
+    let rx_docker_done = Mutex::new(rx_docker_done);
+    *effects.on_webhook_sender.lock() = Some(Box::new(move || {
+        let _ = tx_prep.send(());
+        let _ = rx_docker_done.lock().recv();
+    }));
+
+    let rt_docker = rt.clone();
+    let docker_task = tokio::spawn(async move {
+        let _ = tokio::task::spawn_blocking(move || rx_prep.recv()).await;
+        let route_v3 = DockerLabelRoute {
+            name: "app_v3".to_string(),
+            addrs: vec![docker_addr_3],
+            hosts: vec!["v3.example.test".to_string()],
+            path: Some("/v3".to_string()),
+            tls: None,
+            plugins: vec![],
+            server: None,
+            weight: None,
+        };
+        let res = rt_docker.apply_docker_routes(vec![route_v3]).await;
+        let _ = tx_docker_done.send(());
+        res
+    });
+
+    let sync_outcome =
+        rt.sync_storage(ReloadMode::HotReloadOnly).await.unwrap();
+    let docker_res = docker_task.await.unwrap().unwrap();
+    assert_eq!(true, sync_outcome.applied_whole);
+    assert_eq!(true, docker_res.applied_whole);
+
+    let final_cfg = rt.config_manager().get_current_config();
+    assert_eq!(Some("static-v2"), final_cfg.basic.name.as_deref());
+    assert_eq!(
+        vec!["127.0.0.1:9001".to_string()],
+        final_cfg.upstreams["static_up"].addrs
+    );
+    assert_eq!(true, final_cfg.locations.contains_key("docker_app_v3"));
+    assert_eq!(
+        Some("static-v2"),
+        rt.static_base_config_for_test()
+            .unwrap()
+            .basic
+            .name
+            .as_deref()
     );
 }

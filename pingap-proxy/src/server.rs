@@ -2565,7 +2565,7 @@ impl Server {
             .verify_handshake(
                 self.certificate_provider.as_ref(),
                 ctx.conn.tls_handshake_state,
-                || pingap_core::get_host(session.req_header()),
+                || pingap_core::get_request_host(session.req_header()),
             )
             .map_err(|err| match err {
                 TlsAccessError::AcmeAlpn => new_internal_error(
@@ -2676,8 +2676,8 @@ impl ProxyHttp for Server {
         // different certificate than the handshake's SNI did.
         self.check_client_auth_coalescing(session, ctx)?;
         if runtime.strict_sni && ctx.conn.tls_version.is_some() {
-            let host =
-                pingap_core::get_host(session.req_header()).unwrap_or_default();
+            let host = pingap_core::get_request_host(session.req_header())
+                .unwrap_or_default();
             if !pingap_certificate::sni_matches_host_with(
                 ctx.conn.tls_server_name.as_deref(),
                 host,
@@ -7313,11 +7313,35 @@ addr = "127.0.0.1:6188"
             (res, ctx)
         };
 
-        // Matching SNI and Host: accepted.
+        // Matching SNI and Host: accepted (including single trailing root dot).
         let (res, ctx) =
             run(&server, Some("a.example.com"), "a.example.com:443").await;
         assert_eq!(true, res.is_ok());
         assert_eq!(true, ctx.upstream.location_instance.is_some());
+
+        let (res, ctx) =
+            run(&server, Some("a.example.com"), "a.example.com.").await;
+        assert_eq!(true, res.is_ok());
+        assert_eq!(true, ctx.upstream.location_instance.is_some());
+
+        let (res, ctx) =
+            run(&server, Some("a.example.com"), "a.example.com.:443").await;
+        assert_eq!(true, res.is_ok());
+        assert_eq!(true, ctx.upstream.location_instance.is_some());
+
+        // Multi-dot trailing Host: rejected with 421 before location matching.
+        for bad_host in ["a.example.com..", "a.example.com..:443", "..", "."] {
+            let (res, ctx) =
+                run(&server, Some("a.example.com"), bad_host).await;
+            let err = res.unwrap_err();
+            assert_eq!(pingora::ErrorType::HTTPStatus(421), *err.etype());
+            assert_eq!(true, ctx.upstream.location_instance.is_none());
+        }
+        let (res, ctx) =
+            run(&server, Some("a.example.com.."), "a.example.com..").await;
+        let err = res.unwrap_err();
+        assert_eq!(pingora::ErrorType::HTTPStatus(421), *err.etype());
+        assert_eq!(true, ctx.upstream.location_instance.is_none());
 
         // Mismatched Host: rejected with 421 Misdirected Request before
         // location matching.
@@ -10264,6 +10288,132 @@ addr = "127.0.0.1:6188"
             .await
             .unwrap_err();
         assert_eq!(pingora::ErrorType::HTTPStatus(421), *err.etype());
+    }
+
+    #[cfg(feature = "openssl")]
+    #[tokio::test]
+    async fn test_client_auth_coalescing_and_strict_sni_multi_dot_host_421() {
+        use pingap_certificate::{
+            ClientAuthPolicy, ListenerClientAuth, parse_certificates,
+        };
+        use pingap_config::CertificateConf;
+
+        struct MapCerts(Arc<DynamicCertificates>);
+        impl CertificateProvider for MapCerts {
+            fn get(&self, sni: &str) -> Option<Arc<TlsCertificate>> {
+                self.get_pair(sni).first().cloned()
+            }
+            fn get_pair(
+                &self,
+                sni: &str,
+            ) -> pingap_certificate::CertificatePair {
+                pingap_certificate::lookup_certificates(&self.0, sni)
+            }
+            fn list(&self) -> Arc<DynamicCertificates> {
+                Arc::clone(&self.0)
+            }
+            fn store(&self, _data: DynamicCertificates) {}
+        }
+
+        let (ca_pem, _, cert_pub, key_pub) =
+            make_test_ca_and_crl("public.example.com", 21);
+        let listener_policy = ClientAuthPolicy::from_listener(
+            "web",
+            Some(&ca_pem),
+            Some("require"),
+            None,
+        )
+        .unwrap();
+        let (parsed, errors) = parse_certificates(&HashMap::from([(
+            "public".to_string(),
+            CertificateConf {
+                domains: Some("public.example.com".to_string()),
+                tls_cert: Some(cert_pub),
+                tls_key: Some(key_pub),
+                tls_client_auth: Some("none".to_string()),
+                ..Default::default()
+            },
+        )]));
+        assert_eq!(true, errors.is_empty(), "{errors:?}");
+        let cert_provider = Arc::new(MapCerts(Arc::new(parsed)));
+
+        let toml_cfg = r#"
+[upstreams.u_pub]
+addrs = ["127.0.0.1:5000"]
+
+[upstreams.u_catchall]
+addrs = ["127.0.0.1:5001"]
+
+[locations.public]
+upstream = "u_pub"
+host = "public.example.com"
+path = "/"
+
+[locations.catch_all]
+upstream = "u_catchall"
+path = "/"
+
+[servers.web]
+addr = "127.0.0.1:0"
+locations = ["public", "catch_all"]
+"#;
+        let (mut server, _, _) = build_multi_route_server(
+            toml_cfg,
+            vec!["public".to_string(), "catch_all".to_string()],
+            Some(cert_provider),
+        );
+        server.listener_client_auth = ListenerClientAuth::new(listener_policy);
+
+        let run_req = async |server: &Server, sni: Option<&str>, host: &str| {
+            let req = format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n");
+            let mock_io = Builder::new().read(req.as_bytes()).build();
+            let mut session = Session::new_h1(Box::new(mock_io));
+            session.read_request().await.unwrap();
+            let mut ctx = Ctx::default();
+            ctx.conn.tls_version = Some("TLSv1.3".into());
+            ctx.conn.tls_server_name = sni.map(Arc::from);
+            ctx.conn.tls_handshake_state = pingap_core::TlsHandshakeState::NONE;
+            let res = server.early_request_filter(&mut session, &mut ctx).await;
+            (res, ctx)
+        };
+
+        for strict in [false, true] {
+            server.update_runtime_for_test(|rt| rt.strict_sni = strict);
+
+            // Single trailing dot stays synchronized across coalescing, strict_sni, and Location routing.
+            for ok_host in ["public.example.com.", "public.example.com.:443"] {
+                let (res, ctx) =
+                    run_req(&server, Some("public.example.com"), ok_host).await;
+                assert_eq!(true, res.is_ok(), "strict={strict} host={ok_host}");
+                assert_eq!(
+                    Some("public"),
+                    ctx.upstream
+                        .location_instance
+                        .as_deref()
+                        .map(|loc| loc.name()),
+                    "strict={strict} host={ok_host}"
+                );
+            }
+
+            // Multi-dot trailing Host must fail with 421 before reaching `catch_all` location.
+            for bad_host in ["public.example.com..", "public.example.com..:443"]
+            {
+                let (res, ctx) =
+                    run_req(&server, Some("public.example.com"), bad_host)
+                        .await;
+                let err = res.unwrap_err();
+                assert_eq!(
+                    pingora::ErrorType::HTTPStatus(421),
+                    *err.etype(),
+                    "strict={strict} host={bad_host}"
+                );
+                assert_eq!(
+                    true,
+                    ctx.upstream.location_instance.is_none(),
+                    "strict={strict} host={bad_host}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

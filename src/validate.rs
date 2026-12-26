@@ -178,8 +178,13 @@ pub fn set_strict(strict: bool) {
     STRICT.store(strict, Ordering::Relaxed);
 }
 
-fn is_strict() -> bool {
+/// Returns whether `--strict` mode is active.
+pub fn strict_mode() -> bool {
     STRICT.load(Ordering::Relaxed)
+}
+
+fn is_strict() -> bool {
+    strict_mode()
 }
 
 /// The error of a configuration that has keys pingap does not read, when
@@ -655,9 +660,16 @@ fn warn_once(reported: &AtomicU64, found: &[String]) {
 pub fn check_unknown_keys(
     document: &PingapTomlConfig,
 ) -> Result<(), Box<dyn Error>> {
+    check_unknown_keys_with_strict(document, strict_mode())
+}
+
+pub(crate) fn check_unknown_keys_with_strict(
+    document: &PingapTomlConfig,
+    strict: bool,
+) -> Result<(), Box<dyn Error>> {
     let found = document.unknown_keys();
     warn_once(&UNKNOWN_KEYS_REPORTED, &found);
-    refuse_unknown_keys(&found, is_strict())
+    refuse_unknown_keys(&found, strict)
 }
 
 /// Warns about what `config` sets that this build was compiled without,
@@ -666,9 +678,16 @@ pub fn check_unknown_keys(
 /// places. A configuration is often shared between builds, which is why
 /// it is no error by itself.
 pub fn check_build_keys(config: &PingapConfig) -> Result<(), Box<dyn Error>> {
+    check_build_keys_with_strict(config, strict_mode())
+}
+
+pub(crate) fn check_build_keys_with_strict(
+    config: &PingapConfig,
+    strict: bool,
+) -> Result<(), Box<dyn Error>> {
     let found = keys_of_other_builds(config, BUILD_FEATURES);
     warn_once(&BUILD_KEYS_REPORTED, &found);
-    refuse_build_keys(&found, is_strict())
+    refuse_build_keys(&found, strict)
 }
 
 /// And of what goes by a fingerprint where there is none.
@@ -984,6 +1003,14 @@ weigth = 10
             validate_stored_as(&document, true).unwrap_err().to_string();
         assert_eq!(true, refused.contains("--strict"), "{refused}");
         assert_eq!(true, validate_stored_as(&toml_config(VALID), true).is_ok());
+        assert_eq!(
+            true,
+            check_unknown_keys_with_strict(&document, false).is_ok()
+        );
+        assert_eq!(
+            true,
+            check_unknown_keys_with_strict(&document, true).is_err()
+        );
     }
 
     /// Regression: a key that needs a cargo feature was read by no code

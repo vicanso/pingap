@@ -315,6 +315,7 @@ struct TargetDialCtx<'a> {
     upstream_name: &'a str,
     connect_timeout: Option<Duration>,
     send_proxy_protocol: Option<ProxyProtocolVersion>,
+    udp_fire_and_forget: bool,
     client_addr: Option<SocketAddr>,
     local_addr: Option<SocketAddr>,
     initial_payload: &'a [u8],
@@ -436,7 +437,9 @@ async fn try_connect_peer<'a, T: L4Transport>(
     };
     match transport.connect_and_send(attempt).await {
         Ok(conn) => {
-            upstream.record_tcp_connect_result(&peer.addr_str, true);
+            if !T::IS_UDP || ctx.udp_fire_and_forget {
+                upstream.record_tcp_connect_result(&peer.addr_str, true);
+            }
             let elapsed_ms = u64::try_from(started.elapsed().as_millis())
                 .unwrap_or(u64::MAX);
             Ok(Some((conn, proxy_header, peer, elapsed_ms)))
@@ -551,6 +554,7 @@ pub(crate) async fn dial_l4<'a, T: L4Transport>(
         upstream_name,
         connect_timeout: params.runtime.connect_timeout,
         send_proxy_protocol: params.runtime.send_proxy_protocol,
+        udp_fire_and_forget: params.runtime.udp_responses == Some(0),
         client_addr: params.client_addr,
         local_addr: params.local_addr,
         initial_payload: params.initial_payload,
@@ -1127,5 +1131,145 @@ mod tests {
             echo.as_slice()
         );
         server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_udp_dial_defers_connect_success_except_fire_and_forget() {
+        let make_udp_up = || {
+            make_upstream(
+                "udp_cb",
+                UpstreamConf {
+                    addrs: vec!["192.0.2.50:53".to_string()],
+                    circuit_break_max_consecutive_failures: Some(2),
+                    circuit_break_max_failure_percent: Some(50),
+                    circuit_break_min_requests_threshold: Some(2),
+                    ..Default::default()
+                },
+            )
+        };
+        let make_udp_rt = |udp_responses: Option<u32>| {
+            StreamRuntime::try_from_conf(
+                "test-udp-dial",
+                &StreamConf {
+                    addr: "127.0.0.1:0".to_string(),
+                    protocol: Some("udp".to_string()),
+                    upstream: Some("udp_cb".to_string()),
+                    udp_responses,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        let (_tx, shutdown) = tokio::sync::watch::channel(false);
+
+        // 1. Reply-expecting UDP (`Some(1)` and `None`) must NOT record `true` on local send.
+        for responses in [Some(1), None] {
+            let up = make_udp_up();
+            let provider = StaticUpstreams(AHashMap::from([(
+                "udp_cb".to_string(),
+                up.clone(),
+            )]));
+            let rt = make_udp_rt(responses);
+            let outcome = dial_l4(
+                &provider,
+                &FakeTransport::<true>::default(),
+                L4DialParams {
+                    runtime: &rt,
+                    primary_upstream: "udp_cb",
+                    client_addr: Some("198.51.100.10:1234".parse().unwrap()),
+                    local_addr: Some("203.0.113.10:53".parse().unwrap()),
+                    initial_payload: b"dns",
+                    shutdown: &shutdown,
+                },
+            )
+            .await
+            .unwrap();
+            let stat = &up.stats().backend_stats["192.0.2.50:53"];
+            assert_eq!(0, stat.total_requests);
+            drop(outcome);
+        }
+
+        // 2. Fire-and-forget UDP (`Some(0)`) still records 1 clean success on dial.
+        let up_ff = make_udp_up();
+        let provider_ff = StaticUpstreams(AHashMap::from([(
+            "udp_cb".to_string(),
+            up_ff.clone(),
+        )]));
+        let rt_ff = make_udp_rt(Some(0));
+        let outcome_ff = dial_l4(
+            &provider_ff,
+            &FakeTransport::<true>::default(),
+            L4DialParams {
+                runtime: &rt_ff,
+                primary_upstream: "udp_cb",
+                client_addr: Some("198.51.100.10:1234".parse().unwrap()),
+                local_addr: Some("203.0.113.10:53".parse().unwrap()),
+                initial_payload: b"syslog",
+                shutdown: &shutdown,
+            },
+        )
+        .await
+        .unwrap();
+        let stat_ff = &up_ff.stats().backend_stats["192.0.2.50:53"];
+        assert_eq!(1, stat_ff.total_requests);
+        assert_eq!(0.0, stat_ff.failure_rate_percent);
+        drop(outcome_ff);
+
+        // 3. Immediate UDP send I/O failure still records 1 failure (`100.0%`).
+        let up_err = make_udp_up();
+        let provider_err = StaticUpstreams(AHashMap::from([(
+            "udp_cb".to_string(),
+            up_err.clone(),
+        )]));
+        let rt_err = make_udp_rt(Some(1));
+        let fake_err = FakeTransport::<true>::with_outcomes([Err(
+            DialIoError::Io(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "econnrefused",
+            )),
+        )]);
+        let res = dial_l4(
+            &provider_err,
+            &fake_err,
+            L4DialParams {
+                runtime: &rt_err,
+                primary_upstream: "udp_cb",
+                client_addr: Some("198.51.100.10:1234".parse().unwrap()),
+                local_addr: Some("203.0.113.10:53".parse().unwrap()),
+                initial_payload: b"dns",
+                shutdown: &shutdown,
+            },
+        )
+        .await;
+        assert_eq!(true, res.is_err());
+        let stat_err = &up_err.stats().backend_stats["192.0.2.50:53"];
+        assert_eq!(1, stat_err.total_requests);
+        assert_eq!(100.0, stat_err.failure_rate_percent);
+
+        // 4. TCP transport continues to record 1 clean success on connect+send.
+        let up_tcp = make_udp_up();
+        let provider_tcp = StaticUpstreams(AHashMap::from([(
+            "udp_cb".to_string(),
+            up_tcp.clone(),
+        )]));
+        let rt_tcp = make_runtime("udp_cb", None, None);
+        let outcome_tcp = dial_l4(
+            &provider_tcp,
+            &FakeTransport::<false>::default(),
+            L4DialParams {
+                runtime: &rt_tcp,
+                primary_upstream: "udp_cb",
+                client_addr: None,
+                local_addr: None,
+                initial_payload: b"hi",
+                shutdown: &shutdown,
+            },
+        )
+        .await
+        .unwrap();
+        let stat_tcp = &up_tcp.stats().backend_stats["192.0.2.50:53"];
+        assert_eq!(1, stat_tcp.total_requests);
+        assert_eq!(0.0, stat_tcp.failure_rate_percent);
+        drop(outcome_tcp);
     }
 }
