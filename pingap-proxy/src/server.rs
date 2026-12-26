@@ -18,8 +18,8 @@ use super::tracing::{
     inject_trace_context, set_otel_request_attrs,
 };
 use super::{
-    ActiveAccessLogger, ErrorTemplate, LOG_TARGET, ServerConf,
-    set_append_proxy_headers,
+    ActiveAccessLogger, ErrorTemplate, LOG_TARGET, ListenerRegistry,
+    ServerConf, set_append_proxy_headers,
 };
 use crate::ServerLocationsProvider;
 use crate::ja4::{Ja4Collector, Ja4Store};
@@ -219,7 +219,7 @@ struct ServerCounters {
 
 /// Hot-reloadable per-server runtime fields swapped atomically via [`ArcSwap`].
 #[derive(Debug)]
-pub struct ServerRuntime {
+pub(crate) struct ServerRuntime {
     /// Optional parser for customizing access log format and output
     pub log_parser: Option<Parser>,
     /// Which requests get a line in the access log; every one of them
@@ -416,20 +416,68 @@ pub fn can_hot_reload_server_prometheus_metrics(
     true
 }
 
-struct ServerReloadEntry {
-    runtime: Arc<ArcSwap<ServerRuntime>>,
-    access_logger: Arc<ArcSwap<ActiveAccessLogger>>,
-    global_certificates: bool,
-    tls: Arc<crate::ListenerTlsEntry>,
+#[derive(Clone)]
+pub(crate) struct ServerReloadEntry {
+    pub(crate) runtime: Arc<ArcSwap<ServerRuntime>>,
+    pub(crate) access_logger: Arc<ArcSwap<ActiveAccessLogger>>,
+    pub(crate) global_certificates: bool,
+    pub(crate) tls: Arc<crate::ListenerTlsEntry>,
     #[cfg(feature = "tracing")]
-    prometheus: Arc<OnceLock<Arc<Prometheus>>>,
+    pub(crate) prometheus: Arc<OnceLock<Arc<Prometheus>>>,
     #[cfg(feature = "tracing")]
-    prometheus_push: PrometheusPushHandle,
+    pub(crate) prometheus_push: PrometheusPushHandle,
 }
 
-static SERVER_REGISTRY: LazyLock<
-    parking_lot::RwLock<AHashMap<String, ServerReloadEntry>>,
-> = LazyLock::new(|| parking_lot::RwLock::new(AHashMap::new()));
+/// Precompiled HTTP server runtime rules and listener `Client Auth Policy`
+/// ready to commit atomically onto a registered listener.
+///
+/// Built without touching live sinks, OTel providers, or Prometheus handles so
+/// pre-flight validation fails cleanly before side effects run.
+pub struct PreparedServerRuntime {
+    name: String,
+    runtime: Arc<ServerRuntime>,
+    client_auth: Option<(ClientAuthPolicy, Option<u64>)>,
+    access_log: Option<String>,
+    #[cfg(feature = "tracing")]
+    otlp_exporter: Option<String>,
+}
+
+impl PreparedServerRuntime {
+    /// Validates runtime parameters and compiles any listener `Client Auth Policy`
+    /// without opening files or mutating OTel/Prometheus state.
+    pub fn try_from_conf(conf: &ServerConf) -> Result<Self> {
+        let runtime = Arc::new(ServerRuntime::try_from_conf(conf)?);
+        let client_auth = compile_server_client_auth(conf)?.map(|policy| {
+            let hash = pingap_config::listener_tls_files_hash(
+                Some(conf.global_certificates),
+                conf.tls_client_ca.as_deref(),
+                conf.tls_client_crl.as_deref(),
+            );
+            (policy, hash)
+        });
+        Ok(Self {
+            name: conf.name.clone(),
+            runtime,
+            client_auth,
+            access_log: conf.access_log.clone(),
+            #[cfg(feature = "tracing")]
+            otlp_exporter: conf.otlp_exporter.clone(),
+        })
+    }
+
+    /// Overrides the target listener name for commit lookup.
+    #[must_use]
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+
+    /// Returns the HTTP server name targeted by this prepared update.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
 
 /// Returns whether changing `old_access_log` to `new_access_log` on server
 /// `name` can be hot-reloaded in place without restarting the process.
@@ -460,124 +508,54 @@ fn compile_server_client_auth(
     })
 }
 
-/// Validates and builds a new [`ServerRuntime`] (plus listener mTLS policy when
-/// `global_certificates` is enabled, live Prometheus pull/push config, and live
-/// `otlp_exporter` tracer provider on `tracing` builds) from `conf`, swapping
-/// them onto live server `name`.
-///
-/// Returns `Ok(true)` when a registered server's runtime was swapped, and
-/// `Ok(false)` when no live server named `name` is currently registered.
-pub fn try_reload_server_runtime(
-    name: &str,
-    conf: &ServerConf,
-) -> Result<bool> {
-    let new_runtime = ServerRuntime::try_from_conf(conf)?;
-    let new_client_auth = compile_server_client_auth(conf)?;
-    #[cfg(feature = "tracing")]
-    let (prometheus_handle, prometheus_push_handle);
-    let (runtime_handle, access_logger_handle, global_certificates, tls_handle) = {
-        let registry = SERVER_REGISTRY.read();
-        let Some(entry) = registry.get(name) else {
-            return Ok(false);
-        };
-        #[cfg(feature = "tracing")]
-        {
-            prometheus_handle = entry.prometheus.clone();
-            prometheus_push_handle = entry.prometheus_push.clone();
-        }
-        (
-            entry.runtime.clone(),
-            entry.access_logger.clone(),
-            entry.global_certificates,
-            entry.tls.clone(),
-        )
-    };
+pub(crate) fn commit_server_entry<F>(
+    entry: &ServerReloadEntry,
+    prepared: PreparedServerRuntime,
+    reload_tracer: F,
+) -> Result<()>
+where
+    F: FnOnce(&str, Option<&str>) -> std::result::Result<(), String>,
+{
     let prepared_logger = crate::prepare_access_logger_reload(
-        &access_logger_handle.load(),
-        conf.access_log.as_ref(),
+        &entry.access_logger.load(),
+        prepared.access_log.as_ref(),
     )
     .map_err(|message| Error::Common {
         category: "access_log".to_string(),
         message,
     })?;
     #[cfg(feature = "tracing")]
-    if (new_runtime.prometheus_pull_path.is_some()
-        || new_runtime.prometheus_push_target.is_some())
-        && prometheus_handle.get().is_none()
+    if (prepared.runtime.prometheus_pull_path.is_some()
+        || prepared.runtime.prometheus_push_target.is_some())
+        && entry.prometheus.get().is_none()
     {
-        let p = new_prometheus(name).map_err(|e| Error::Common {
+        let p = new_prometheus(&prepared.name).map_err(|e| Error::Common {
             category: "prometheus".to_string(),
             message: e.to_string(),
         })?;
-        let _ = prometheus_handle.set(Arc::new(p));
+        let _ = entry.prometheus.set(Arc::new(p));
     }
     #[cfg(feature = "tracing")]
-    pingap_otel::reload_server_tracer(name, conf.otlp_exporter.as_deref())
-        .map_err(|message| Error::Common {
+    reload_tracer(&prepared.name, prepared.otlp_exporter.as_deref()).map_err(
+        |message| Error::Common {
             category: "otel".to_string(),
             message,
-        })?;
-    prepared_logger.apply(&access_logger_handle);
+        },
+    )?;
+    #[cfg(not(feature = "tracing"))]
+    let _ = reload_tracer;
+    prepared_logger.apply(&entry.access_logger);
     #[cfg(feature = "tracing")]
-    let next_push = new_runtime.prometheus_push_target.clone();
-    runtime_handle.store(Arc::new(new_runtime));
+    let next_push = prepared.runtime.prometheus_push_target.clone();
+    entry.runtime.store(prepared.runtime);
     #[cfg(feature = "tracing")]
-    prometheus_push_handle.update(next_push);
-    if let Some(policy) = new_client_auth
-        && global_certificates
+    entry.prometheus_push.update(next_push);
+    if let Some((policy, files_hash)) = prepared.client_auth
+        && entry.global_certificates
     {
-        let new_hash = pingap_config::listener_tls_files_hash(
-            Some(true),
-            conf.tls_client_ca.as_deref(),
-            conf.tls_client_crl.as_deref(),
-        );
-        tls_handle.store_policy(policy, new_hash);
+        entry.tls.store_policy(policy, files_hash);
     }
-    Ok(true)
-}
-
-/// Reloads listener client authentication CAs/CRLs for live registered HTTP
-/// servers whose on-disk `tls_client_ca`/`tls_client_crl` file hashes changed.
-pub fn try_reload_server_tls_files(
-    servers: &std::collections::HashMap<String, pingap_config::ServerConf>,
-) -> (Vec<String>, Vec<String>) {
-    let mut updated = Vec::new();
-    let mut errors = Vec::new();
-    let mut names: Vec<&String> = servers.keys().collect();
-    names.sort();
-    for name in names {
-        let Some(conf) = servers.get(name) else {
-            continue;
-        };
-        if !conf.global_certificates.unwrap_or_default() {
-            continue;
-        }
-        let Some(entry_tls) = SERVER_REGISTRY
-            .read()
-            .get(name.as_str())
-            .filter(|e| e.global_certificates)
-            .map(|e| Arc::clone(&e.tls))
-        else {
-            continue;
-        };
-        let optional = conf
-            .tls_client_auth
-            .as_deref()
-            .is_some_and(|mode| mode.trim() == "optional");
-        let owner = format!("server({name})");
-        match entry_tls.reload_if_hash_changed(
-            &owner,
-            conf.tls_client_ca.as_deref(),
-            optional,
-            conf.tls_client_crl.as_deref(),
-            conf.tls_files_hash(),
-        ) {
-            Ok(true) => updated.push(name.clone()),
-            Ok(false) => {},
-            Err(err) => errors.push(err),
-        }
-    }
-    (updated, errors)
+    Ok(())
 }
 
 pub struct Server {
@@ -683,6 +661,9 @@ pub struct Server {
 
     // live swappable access logger
     access_logger: Arc<ArcSwap<ActiveAccessLogger>>,
+
+    // instance-owned registry for live reloads
+    listeners: ListenerRegistry,
 }
 
 pub struct ServerServices {
@@ -1253,6 +1234,7 @@ pub struct AppContext {
     pub upstream_provider: Arc<dyn UpstreamProvider>,
     pub plugin_provider: Arc<dyn PluginProvider>,
     pub certificate_provider: Arc<dyn CertificateProvider>,
+    pub listeners: ListenerRegistry,
 }
 
 impl Server {
@@ -1348,6 +1330,7 @@ impl Server {
             certificate_provider: ctx.certificate_provider,
             access_logger,
             config_manager: ctx.config_manager,
+            listeners: ctx.listeners,
         };
         Ok(s)
     }
@@ -1441,8 +1424,9 @@ impl Server {
             #[cfg(feature = "tracing")]
             prometheus_push: self.prometheus_push.clone(),
         };
+        let listeners = self.listeners.clone();
         let services = self.build(conf, true)?;
-        SERVER_REGISTRY.write().insert(name, entry);
+        listeners.insert_server(name, entry);
         Ok(services)
     }
     /// Builds what [`Server::run`] builds and drops it, for a check of the
@@ -4829,6 +4813,7 @@ value = 'proxy_set_headers = ["name:value"]'
                 upstream_provider: Arc::new(TmpUpstreamLoader { upstreams }),
                 plugin_provider,
                 certificate_provider: Arc::new(TmpCertificateLoader {}),
+                listeners: ListenerRegistry::new(),
             },
         )
         .unwrap()
@@ -9478,15 +9463,8 @@ addr = "127.0.0.1:6188"
         let _access_log_lock =
             crate::access_log::ACCESS_LOG_TEST_LOCK.lock().await;
 
-        struct Cleanup(&'static str);
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                SERVER_REGISTRY.write().remove(self.0);
-            }
-        }
-
         const SERVER_NAME: &str = "runtime-hot-swap-test";
-        let _cleanup = Cleanup(SERVER_NAME);
+        let listeners = ListenerRegistry::new();
 
         let dir = tempfile::tempdir().unwrap();
         let log_path = dir.path().join("access.log");
@@ -9576,21 +9554,15 @@ addr = "127.0.0.1:6188"
                 }
                 EmptyCerts
             }),
+            listeners: listeners.clone(),
         };
         let _ = pingap_conf;
 
         let server = Server::new(&base_conf, ctx_template).unwrap();
         let runtime_ref = server.runtime.clone();
-        // `check` must NOT register in SERVER_REGISTRY.
-        assert_eq!(false, SERVER_REGISTRY.read().contains_key(SERVER_NAME));
+        // `check` must NOT register in ListenerRegistry.
+        assert_eq!(false, listeners.contains_server(SERVER_NAME));
 
-        // Hold a second Server clone via `runtime_ref`? Instead keep one Server
-        // to drive hooks and register via `run()` on a matching Server sharing
-        // `SERVER_REGISTRY`! Wait: `run` consumes `self` into HttpProxy, so
-        // let's drive hooks via `Server` before `run`? Wait: `Server::run` builds
-        // HttpProxy which owns `Server`, and we also want to call `server.logging`!
-        // Let's register via a `Server` built with `Server::new` -> `run`, and
-        // inspect `runtime_ref` + `SERVER_REGISTRY`!
         let server_for_run = Server::new(
             &base_conf,
             AppContext {
@@ -9603,22 +9575,22 @@ addr = "127.0.0.1:6188"
                 upstream_provider: server.upstream_provider.clone(),
                 plugin_provider: server.plugin_provider.clone(),
                 certificate_provider: server.certificate_provider.clone(),
+                listeners: listeners.clone(),
             },
         )
         .unwrap();
         let _services = server_for_run
             .run(Arc::new(configuration::ServerConf::default()))
             .unwrap();
-        assert_eq!(true, SERVER_REGISTRY.read().contains_key(SERVER_NAME));
+        assert_eq!(true, listeners.contains_server(SERVER_NAME));
         // Point `server.runtime` and `server.access_logger` to the registered
         // server's handles so calling `server.logging` / `write_access_log`
         // observes the live swap too.
         let mut live_server = server;
         {
-            let registry = SERVER_REGISTRY.read();
-            let entry = registry.get(SERVER_NAME).unwrap();
-            live_server.runtime = entry.runtime.clone();
-            live_server.access_logger = entry.access_logger.clone();
+            let entry = listeners.server_entry(SERVER_NAME).unwrap();
+            live_server.runtime = entry.runtime;
+            live_server.access_logger = entry.access_logger;
         }
         drop(runtime_ref);
 
@@ -9658,7 +9630,9 @@ addr = "127.0.0.1:6188"
 
         assert_eq!(
             true,
-            try_reload_server_runtime(SERVER_NAME, &base_conf).unwrap()
+            listeners
+                .try_reload_server_runtime(SERVER_NAME, &base_conf)
+                .unwrap()
         );
         {
             let rt = live_server.runtime.load();
@@ -9697,7 +9671,9 @@ addr = "127.0.0.1:6188"
         };
         assert_eq!(
             true,
-            try_reload_server_runtime(SERVER_NAME, &bad_conf).is_err()
+            listeners
+                .try_reload_server_runtime(SERVER_NAME, &bad_conf)
+                .is_err()
         );
         assert_eq!(true, live_server.runtime.load().strict_sni);
 
@@ -9706,7 +9682,9 @@ addr = "127.0.0.1:6188"
         base_conf.access_log = Some(app_log.clone());
         assert_eq!(
             true,
-            try_reload_server_runtime(SERVER_NAME, &base_conf).unwrap()
+            listeners
+                .try_reload_server_runtime(SERVER_NAME, &base_conf)
+                .unwrap()
         );
         assert_eq!(true, live_server.runtime.load().access_log_to_application);
         assert_eq!(true, live_server.access_logger.load().to_application);
@@ -9739,7 +9717,9 @@ addr = "127.0.0.1:6188"
         base_conf.access_log = Some(file_a_conf);
         assert_eq!(
             true,
-            try_reload_server_runtime(SERVER_NAME, &base_conf).unwrap()
+            listeners
+                .try_reload_server_runtime(SERVER_NAME, &base_conf)
+                .unwrap()
         );
         assert_eq!(false, live_server.runtime.load().access_log_to_application);
         live_server.write_access_log(
@@ -9753,7 +9733,9 @@ addr = "127.0.0.1:6188"
             Some(format!("{}?rolling=never tiny", file_b_path.display()));
         assert_eq!(
             true,
-            try_reload_server_runtime(SERVER_NAME, &base_conf).unwrap()
+            listeners
+                .try_reload_server_runtime(SERVER_NAME, &base_conf)
+                .unwrap()
         );
         live_server.write_access_log(
             BytesMut::from("line-in-file-b\n"),
@@ -9767,7 +9749,9 @@ addr = "127.0.0.1:6188"
             Some(format!("{}/bad.log tiny", blocking_file.display()));
         assert_eq!(
             true,
-            try_reload_server_runtime(SERVER_NAME, &bad_conf).is_err()
+            listeners
+                .try_reload_server_runtime(SERVER_NAME, &bad_conf)
+                .is_err()
         );
         live_server.write_access_log(
             BytesMut::from("still-in-file-b\n"),
@@ -9779,7 +9763,9 @@ addr = "127.0.0.1:6188"
         base_conf.access_log = None;
         assert_eq!(
             true,
-            try_reload_server_runtime(SERVER_NAME, &base_conf).unwrap()
+            listeners
+                .try_reload_server_runtime(SERVER_NAME, &base_conf)
+                .unwrap()
         );
         assert_eq!(true, live_server.access_logger.load().sender.is_none());
 
@@ -9803,7 +9789,8 @@ addr = "127.0.0.1:6188"
         // Unregistered server returns Ok(false).
         assert_eq!(
             false,
-            try_reload_server_runtime("unregistered-server", &base_conf)
+            listeners
+                .try_reload_server_runtime("unregistered-server", &base_conf)
                 .unwrap()
         );
     }
@@ -9839,14 +9826,8 @@ addr = "127.0.0.1:6188"
         use std::os::unix::io::AsRawFd;
         use tokio::net::{TcpListener, TcpStream};
 
-        struct Cleanup(&'static str);
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                SERVER_REGISTRY.write().remove(self.0);
-            }
-        }
         const SERVER_NAME: &str = "acl-tlv-live-test";
-        let _cleanup = Cleanup(SERVER_NAME);
+        let listeners = ListenerRegistry::new();
 
         let dir = tempfile::tempdir().unwrap();
         let toml = TEST_TOML
@@ -9881,17 +9862,13 @@ addr = "127.0.0.1:6188"
             upstream_provider: server.upstream_provider.clone(),
             plugin_provider: server.plugin_provider.clone(),
             certificate_provider: server.certificate_provider.clone(),
+            listeners: listeners.clone(),
         };
         let _services = Server::new(&base_conf, run_ctx)
             .unwrap()
             .run(Arc::new(configuration::ServerConf::default()))
             .unwrap();
-        server.runtime = SERVER_REGISTRY
-            .read()
-            .get(SERVER_NAME)
-            .unwrap()
-            .runtime
-            .clone();
+        server.runtime = listeners.server_entry(SERVER_NAME).unwrap().runtime;
 
         // Real connected socket gives Session a SocketDigest without TLS (`ssl_digest = None`).
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -9946,7 +9923,9 @@ addr = "127.0.0.1:6188"
         base_conf.total_drain_timeout = Some(Duration::from_secs(7));
         assert_eq!(
             true,
-            try_reload_server_runtime(SERVER_NAME, &base_conf).unwrap()
+            listeners
+                .try_reload_server_runtime(SERVER_NAME, &base_conf)
+                .unwrap()
         );
         assert_eq!(Some(2048), server.runtime.load().min_send_rate);
         assert_eq!(
@@ -11077,14 +11056,8 @@ addr = "127.0.0.1:6188"
 
     #[tokio::test]
     async fn test_listener_client_auth_reload_and_coalescing() {
-        struct Cleanup(&'static str);
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                SERVER_REGISTRY.write().remove(self.0);
-            }
-        }
         const SERVER_NAME: &str = "listener-mtls-live-test";
-        let _cleanup = Cleanup(SERVER_NAME);
+        let listeners = ListenerRegistry::new();
 
         let dir = tempfile::tempdir().unwrap();
         let (ca_pem, crl1_pem, _, _) =
@@ -11131,6 +11104,7 @@ tls_client_crl = "{}"
                 upstream_provider: server_probe.upstream_provider.clone(),
                 plugin_provider: server_probe.plugin_provider.clone(),
                 certificate_provider: server_probe.certificate_provider.clone(),
+                listeners: listeners.clone(),
             },
         )
         .unwrap();
@@ -11139,9 +11113,8 @@ tls_client_crl = "{}"
             .unwrap();
 
         let mut server = server_probe;
-        server.listener_client_auth = SERVER_REGISTRY
-            .read()
-            .get(SERVER_NAME)
+        server.listener_client_auth = listeners
+            .server_entry(SERVER_NAME)
             .unwrap()
             .tls
             .auth
@@ -11154,7 +11127,9 @@ tls_client_crl = "{}"
         live_conf.tls_client_auth_optional = true;
         assert_eq!(
             true,
-            try_reload_server_runtime(SERVER_NAME, &live_conf).unwrap()
+            listeners
+                .try_reload_server_runtime(SERVER_NAME, &live_conf)
+                .unwrap()
         );
         let p_opt = server.listener_client_auth.load().policy_id();
         assert_ne!(p_initial, p_opt);
@@ -11166,21 +11141,23 @@ tls_client_crl = "{}"
             Some(dir.path().join("missing-ca.pem").to_string_lossy().into());
         assert_eq!(
             true,
-            try_reload_server_runtime(SERVER_NAME, &bad_conf).is_err()
+            listeners
+                .try_reload_server_runtime(SERVER_NAME, &bad_conf)
+                .is_err()
         );
         assert_eq!(p_opt, server.listener_client_auth.load().policy_id());
 
         // 2. File-watch reload picks up CRL update on disk and retries cleanly on transient invalid PEM.
         std::fs::write(&crl_path, "corrupt crl").unwrap();
         let (updated, errors) =
-            try_reload_server_tls_files(&base_pingap_conf.servers);
+            listeners.reload_server_tls_files(&base_pingap_conf.servers);
         assert_eq!(true, updated.is_empty());
         assert_eq!(1, errors.len());
         assert_eq!(p_opt, server.listener_client_auth.load().policy_id());
 
         std::fs::write(&crl_path, &crl2_pem).unwrap();
         let (updated, errors) =
-            try_reload_server_tls_files(&base_pingap_conf.servers);
+            listeners.reload_server_tls_files(&base_pingap_conf.servers);
         assert_eq!(vec![SERVER_NAME.to_string()], updated);
         assert_eq!(true, errors.is_empty());
         let p_reloaded = server.listener_client_auth.load().policy_id();
@@ -11188,7 +11165,7 @@ tls_client_crl = "{}"
 
         // Unchanged second pass is a no-op.
         let (updated, errors) =
-            try_reload_server_tls_files(&base_pingap_conf.servers);
+            listeners.reload_server_tls_files(&base_pingap_conf.servers);
         assert_eq!(true, updated.is_empty());
         assert_eq!(true, errors.is_empty());
 
@@ -11539,12 +11516,12 @@ locations = ["lo"]
         struct Cleanup(&'static str);
         impl Drop for Cleanup {
             fn drop(&mut self) {
-                SERVER_REGISTRY.write().remove(self.0);
                 let _ = pingap_otel::remove_server_tracer(self.0);
             }
         }
         const SERVER_NAME: &str = "otlp-live-reload-test";
         let _cleanup = Cleanup(SERVER_NAME);
+        let listeners = ListenerRegistry::new();
 
         let base_toml = format!(
             r#"
@@ -11577,6 +11554,7 @@ locations = ["lo"]
                 upstream_provider: server_probe.upstream_provider.clone(),
                 plugin_provider: server_probe.plugin_provider.clone(),
                 certificate_provider: server_probe.certificate_provider.clone(),
+                listeners: listeners.clone(),
             },
         )
         .unwrap();
@@ -11586,12 +11564,7 @@ locations = ["lo"]
 
         let mut server = server_probe;
         server.name = SERVER_NAME.to_string();
-        server.runtime = SERVER_REGISTRY
-            .read()
-            .get(SERVER_NAME)
-            .unwrap()
-            .runtime
-            .clone();
+        server.runtime = listeners.server_entry(SERVER_NAME).unwrap().runtime;
         assert_eq!(false, server.runtime.load().enabled_otel);
         assert!(pingap_otel::new_http_proxy_tracer(SERVER_NAME).is_none());
 
@@ -11601,7 +11574,9 @@ locations = ["lo"]
         );
         assert_eq!(
             true,
-            try_reload_server_runtime(SERVER_NAME, &live_conf).unwrap()
+            listeners
+                .try_reload_server_runtime(SERVER_NAME, &live_conf)
+                .unwrap()
         );
         assert_eq!(true, server.runtime.load().enabled_otel);
         assert!(pingap_otel::new_http_proxy_tracer(SERVER_NAME).is_some());
@@ -11629,7 +11604,9 @@ locations = ["lo"]
             Some("http://127.0.0.1:4317?sampler=bogus".to_string());
         assert_eq!(
             true,
-            try_reload_server_runtime(SERVER_NAME, &live_conf).is_err()
+            listeners
+                .try_reload_server_runtime(SERVER_NAME, &live_conf)
+                .is_err()
         );
         assert_eq!(true, server.runtime.load().enabled_otel);
         assert!(pingap_otel::new_http_proxy_tracer(SERVER_NAME).is_some());
@@ -11641,7 +11618,9 @@ locations = ["lo"]
         );
         assert_eq!(
             true,
-            try_reload_server_runtime(SERVER_NAME, &live_conf).unwrap()
+            listeners
+                .try_reload_server_runtime(SERVER_NAME, &live_conf)
+                .unwrap()
         );
         assert_eq!(true, server.runtime.load().enabled_otel);
         assert!(pingap_otel::new_http_proxy_tracer(SERVER_NAME).is_some());
@@ -11650,7 +11629,9 @@ locations = ["lo"]
         live_conf.otlp_exporter = None;
         assert_eq!(
             true,
-            try_reload_server_runtime(SERVER_NAME, &live_conf).unwrap()
+            listeners
+                .try_reload_server_runtime(SERVER_NAME, &live_conf)
+                .unwrap()
         );
         assert_eq!(false, server.runtime.load().enabled_otel);
         assert!(pingap_otel::new_http_proxy_tracer(SERVER_NAME).is_none());
@@ -12076,6 +12057,7 @@ locations = ["lo"]
                 plugin_provider: Arc::new(EmptyPlugins),
                 certificate_provider: cert_provider
                     .unwrap_or_else(|| Arc::new(NoCerts)),
+                listeners: ListenerRegistry::new(),
             },
         )
         .unwrap();
@@ -12184,13 +12166,11 @@ locations = ["lo"]
         use pingap_config::CertificateConf;
 
         struct Cleanup {
-            server_name: String,
             stop: tokio::sync::watch::Sender<bool>,
         }
         impl Drop for Cleanup {
             fn drop(&mut self) {
                 let _ = self.stop.send(true);
-                SERVER_REGISTRY.write().remove(&self.server_name);
             }
         }
 
@@ -12277,15 +12257,13 @@ global_certificates = true
             vec!["lo".to_string()],
             Some(Arc::new(StaticCerts(Arc::new(certs)))),
         );
+        let listeners = server.listeners.clone();
         let mut live_conf = parse_from_conf(pingap_conf).pop().unwrap();
         let mut services = server
             .run(Arc::new(configuration::ServerConf::default()))
             .unwrap();
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-        let _cleanup = Cleanup {
-            server_name: server_name.clone(),
-            stop: stop_tx,
-        };
+        let _cleanup = Cleanup { stop: stop_tx };
         let srv_task = tokio::spawn(async move {
             let (tx, _rx) = tokio::sync::watch::channel(false);
             let notifier = pingora::services::ServiceReadyNotifier::new(tx);
@@ -12303,6 +12281,7 @@ global_certificates = true
             let _ = ca_der;
             let srv_name_c = server_name.clone();
             let ca_path_c = ca_path.to_string_lossy().into_owned();
+            let listeners_c = listeners.clone();
             tokio::task::spawn_blocking(move || {
                 let tcp = loop {
                     match std::net::TcpStream::connect_timeout(
@@ -12382,7 +12361,9 @@ global_certificates = true
                 live_conf.tls_client_auth_optional = false;
                 assert_eq!(
                     true,
-                    try_reload_server_runtime(&srv_name_c, &live_conf).unwrap()
+                    listeners_c
+                        .try_reload_server_runtime(&srv_name_c, &live_conf)
+                        .unwrap()
                 );
 
                 tls.write_all(
@@ -12493,7 +12474,9 @@ global_certificates = true
             live_conf.tls_client_auth_optional = false;
             assert_eq!(
                 true,
-                try_reload_server_runtime(&server_name, &live_conf).unwrap()
+                listeners
+                    .try_reload_server_runtime(&server_name, &live_conf)
+                    .unwrap()
             );
 
             tls.write_all(
@@ -12523,14 +12506,12 @@ global_certificates = true
         use std::io::{ErrorKind, Read, Write};
 
         struct Cleanup {
-            server_name: String,
             acme_domain: String,
             stop: tokio::sync::watch::Sender<bool>,
         }
         impl Drop for Cleanup {
             fn drop(&mut self) {
                 let _ = self.stop.send(true);
-                SERVER_REGISTRY.write().remove(&self.server_name);
                 remove_acme_alpn_cert(&self.acme_domain);
             }
         }
@@ -12650,7 +12631,7 @@ global_certificates = true
             vec!["lo".to_string()],
             Some(Arc::clone(&cert_provider)),
         );
-        let (server, server_name, _) = build_multi_route_server(
+        let (server, _, _) = build_multi_route_server(
             &toml_cfg,
             vec!["lo".to_string()],
             Some(Arc::clone(&cert_provider)),
@@ -12660,7 +12641,6 @@ global_certificates = true
             .unwrap();
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
         let _cleanup = Cleanup {
-            server_name,
             acme_domain: acme_domain.clone(),
             stop: stop_tx,
         };
@@ -13511,7 +13491,6 @@ locations = ["lo"]
         impl Drop for Cleanup {
             fn drop(&mut self) {
                 let _ = self.1.send(true);
-                SERVER_REGISTRY.write().remove(&self.0);
                 let _ = pingap_otel::remove_server_tracer(&self.0);
             }
         }
@@ -13548,6 +13527,7 @@ locations = ["lo"]
         let (server, server_name, pingap_conf) =
             build_multi_route_server(&toml_cfg, vec!["lo".to_string()], None);
         let runtime_handle = server.runtime.clone();
+        let listeners = server.listeners.clone();
         let mut live_conf = parse_from_conf(pingap_conf).pop().unwrap();
         let mut services = server
             .run(Arc::new(configuration::ServerConf::default()))
@@ -13595,7 +13575,9 @@ locations = ["lo"]
         );
         assert_eq!(
             true,
-            try_reload_server_runtime(&server_name, &live_conf).unwrap()
+            listeners
+                .try_reload_server_runtime(&server_name, &live_conf)
+                .unwrap()
         );
         assert_eq!(true, runtime_handle.load().enabled_otel);
         assert!(pingap_otel::new_http_proxy_tracer(&server_name).is_some());
@@ -13605,7 +13587,9 @@ locations = ["lo"]
         live_conf.otlp_exporter = None;
         assert_eq!(
             true,
-            try_reload_server_runtime(&server_name, &live_conf).unwrap()
+            listeners
+                .try_reload_server_runtime(&server_name, &live_conf)
+                .unwrap()
         );
         assert_eq!(false, runtime_handle.load().enabled_otel);
         assert!(pingap_otel::new_http_proxy_tracer(&server_name).is_none());
@@ -13619,11 +13603,10 @@ locations = ["lo"]
     async fn test_live_server_modules_grpc_web_hot_reload() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        struct Cleanup(String, tokio::sync::watch::Sender<bool>);
+        struct Cleanup(tokio::sync::watch::Sender<bool>);
         impl Drop for Cleanup {
             fn drop(&mut self) {
-                let _ = self.1.send(true);
-                SERVER_REGISTRY.write().remove(&self.0);
+                let _ = self.0.send(true);
             }
         }
 
@@ -13674,12 +13657,13 @@ locations = ["lo"]
         let (server, server_name, pingap_conf) =
             build_multi_route_server(&toml_cfg, vec!["lo".to_string()], None);
         let runtime_handle = server.runtime.clone();
+        let listeners = server.listeners.clone();
         let mut live_conf = parse_from_conf(pingap_conf).pop().unwrap();
         let mut services = server
             .run(Arc::new(configuration::ServerConf::default()))
             .unwrap();
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-        let _cleanup = Cleanup(server_name.clone(), stop_tx);
+        let _cleanup = Cleanup(stop_tx);
         let srv_task = tokio::spawn(async move {
             let (tx, _rx) = tokio::sync::watch::channel(false);
             let notifier = pingora::services::ServiceReadyNotifier::new(tx);
@@ -13723,7 +13707,9 @@ locations = ["lo"]
         live_conf.modules = Some(vec!["grpc-web".to_string()]);
         assert_eq!(
             true,
-            try_reload_server_runtime(&server_name, &live_conf).unwrap()
+            listeners
+                .try_reload_server_runtime(&server_name, &live_conf)
+                .unwrap()
         );
         assert_eq!(true, runtime_handle.load().enabled_grpc_web);
         let resp = send_grpc_web().await;
@@ -13734,7 +13720,9 @@ locations = ["lo"]
         live_conf.modules = None;
         assert_eq!(
             true,
-            try_reload_server_runtime(&server_name, &live_conf).unwrap()
+            listeners
+                .try_reload_server_runtime(&server_name, &live_conf)
+                .unwrap()
         );
         assert_eq!(false, runtime_handle.load().enabled_grpc_web);
         let resp = send_grpc_web().await;
@@ -13826,11 +13814,10 @@ locations = ["lo"]
         use pingora::services::background::BackgroundService;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        struct Cleanup(String, tokio::sync::watch::Sender<bool>);
+        struct Cleanup(tokio::sync::watch::Sender<bool>);
         impl Drop for Cleanup {
             fn drop(&mut self) {
-                let _ = self.1.send(true);
-                SERVER_REGISTRY.write().remove(&self.0);
+                let _ = self.0.send(true);
             }
         }
 
@@ -13893,6 +13880,7 @@ locations = ["lo"]
         let (server, server_name, pingap_conf) =
             build_multi_route_server(&toml_cfg, vec!["lo".to_string()], None);
         let prom_handle = server.prometheus.clone();
+        let listeners = server.listeners.clone();
         let push_svc = server.prometheus_push_service();
         let mut live_conf = parse_from_conf(pingap_conf).pop().unwrap();
         let mut services = server
@@ -13900,7 +13888,7 @@ locations = ["lo"]
             .unwrap();
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
         let push_stop_rx = stop_rx.clone();
-        let _cleanup = Cleanup(server_name.clone(), stop_tx);
+        let _cleanup = Cleanup(stop_tx);
         let srv_task = tokio::spawn(async move {
             let (tx, _rx) = tokio::sync::watch::channel(false);
             let notifier = pingora::services::ServiceReadyNotifier::new(tx);
@@ -13950,7 +13938,9 @@ locations = ["lo"]
         live_conf.prometheus_metrics = Some("/metrics".to_string());
         assert_eq!(
             true,
-            try_reload_server_runtime(&server_name, &live_conf).unwrap()
+            listeners
+                .try_reload_server_runtime(&server_name, &live_conf)
+                .unwrap()
         );
         assert_eq!(true, prom_handle.get().is_some());
         assert_eq!(true, send_get("/").await.ends_with("backend"));
@@ -13968,7 +13958,9 @@ locations = ["lo"]
         ));
         assert_eq!(
             true,
-            try_reload_server_runtime(&server_name, &live_conf).unwrap()
+            listeners
+                .try_reload_server_runtime(&server_name, &live_conf)
+                .unwrap()
         );
         assert_eq!(true, send_get("/metrics").await.ends_with("backend"));
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
@@ -13986,7 +13978,9 @@ locations = ["lo"]
         ));
         assert_eq!(
             true,
-            try_reload_server_runtime(&server_name, &live_conf).unwrap()
+            listeners
+                .try_reload_server_runtime(&server_name, &live_conf)
+                .unwrap()
         );
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         while push_b_hits.load(Ordering::Relaxed) == 0 {
@@ -14002,7 +13996,9 @@ locations = ["lo"]
         live_conf.prometheus_metrics = Some("/_prom".to_string());
         assert_eq!(
             true,
-            try_reload_server_runtime(&server_name, &live_conf).unwrap()
+            listeners
+                .try_reload_server_runtime(&server_name, &live_conf)
+                .unwrap()
         );
         let scrape = send_get("/_prom").await;
         assert_eq!(
@@ -14017,7 +14013,9 @@ locations = ["lo"]
         live_conf.prometheus_metrics = None;
         assert_eq!(
             true,
-            try_reload_server_runtime(&server_name, &live_conf).unwrap()
+            listeners
+                .try_reload_server_runtime(&server_name, &live_conf)
+                .unwrap()
         );
         assert_eq!(true, send_get("/_prom").await.ends_with("backend"));
 
@@ -14026,7 +14024,9 @@ locations = ["lo"]
             Some("ftp://bad.push/metrics".to_string());
         assert_eq!(
             true,
-            try_reload_server_runtime(&server_name, &live_conf).is_err()
+            listeners
+                .try_reload_server_runtime(&server_name, &live_conf)
+                .is_err()
         );
         assert_eq!(true, send_get("/_prom").await.ends_with("backend"));
 
@@ -14175,13 +14175,11 @@ ja4 = false
         use std::sync::Mutex;
 
         struct Cleanup {
-            server_name: String,
             stop: tokio::sync::watch::Sender<bool>,
         }
         impl Drop for Cleanup {
             fn drop(&mut self) {
                 let _ = self.stop.send(true);
-                SERVER_REGISTRY.write().remove(&self.server_name);
             }
         }
 
@@ -14277,15 +14275,13 @@ ja4 = false
             vec!["lo".to_string()],
             Some(Arc::new(StaticCerts(Arc::new(certs)))),
         );
+        let listeners = server.listeners.clone();
         let mut live_conf = parse_from_conf(pingap_conf).pop().unwrap();
         let mut services = server
             .run(Arc::new(configuration::ServerConf::default()))
             .unwrap();
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-        let _cleanup = Cleanup {
-            server_name: server_name.clone(),
-            stop: stop_tx,
-        };
+        let _cleanup = Cleanup { stop: stop_tx };
         let srv_task = tokio::spawn(async move {
             let (tx, _rx) = tokio::sync::watch::channel(false);
             let notifier = pingora::services::ServiceReadyNotifier::new(tx);
@@ -14296,6 +14292,7 @@ ja4 = false
         });
 
         let srv_name_c = server_name.clone();
+        let listeners_c = listeners.clone();
         tokio::task::spawn_blocking(move || {
             let connect_tls = || {
                 let tcp = loop {
@@ -14382,7 +14379,9 @@ ja4 = false
             live_conf.ja4 = true;
             assert_eq!(
                 true,
-                try_reload_server_runtime(&srv_name_c, &live_conf).unwrap()
+                listeners_c
+                    .try_reload_server_runtime(&srv_name_c, &live_conf)
+                    .unwrap()
             );
 
             // New TLS connection picks up JA4 fingerprint on first request.
@@ -14397,7 +14396,9 @@ ja4 = false
             live_conf.ja4 = false;
             assert_eq!(
                 true,
-                try_reload_server_runtime(&srv_name_c, &live_conf).unwrap()
+                listeners_c
+                    .try_reload_server_runtime(&srv_name_c, &live_conf)
+                    .unwrap()
             );
             tls2.write_all(
                 b"GET / HTTP/1.1\r\nHost: a.ja4.test\r\nConnection: close\r\n\r\n",
@@ -14514,6 +14515,7 @@ ja4 = false
                 plugin_provider: plugin_provider
                     .unwrap_or_else(|| Arc::new(TmpPluginLoader)),
                 certificate_provider: Arc::new(EmptyCertLoader),
+                listeners: ListenerRegistry::new(),
             },
         )
         .unwrap()

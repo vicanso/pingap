@@ -14,9 +14,8 @@
 
 use crate::process::get_admin_addr;
 use ahash::AHashMap;
-use arc_swap::ArcSwap;
 use pingap_config::{PingapConfig, PluginConf};
-use pingap_core::{Plugin, PluginProvider, PluginStep, Plugins};
+use pingap_core::{Plugin, Plugins};
 use pingap_plugin::{PluginFactory, get_plugin_factory};
 // Reuse the canonical plugin-config helpers instead of keeping a second copy.
 // `get_hash_key` in particular MUST stay byte-identical to the one plugins use
@@ -29,12 +28,10 @@ use pingap_proxy::ServerConf;
 use pingap_util::base64_encode;
 use serde::{Deserialize, Serialize};
 use snafu::Snafu;
-use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, Once};
-use tracing::{error, info, warn};
+use std::sync::Once;
+use tracing::warn;
 
 mod admin;
 mod admin_backup;
@@ -400,41 +397,6 @@ remark = "Adjust the accept encoding order and choose one encoding"
     ]
 }
 
-struct Provider {
-    plugins: ArcSwap<Plugins>,
-    /// Bumped on every `store`, so locations drop the plugin lists they
-    /// resolved against the previous set.
-    version: AtomicU64,
-}
-
-impl Provider {
-    fn store(&self, data: Plugins) {
-        self.plugins.store(Arc::new(data));
-        self.version.fetch_add(1, Ordering::Release);
-    }
-}
-
-static PLUGIN_PROVIDER: LazyLock<Arc<Provider>> = LazyLock::new(|| {
-    Arc::new(Provider {
-        plugins: ArcSwap::from_pointee(AHashMap::new()),
-        version: AtomicU64::new(0),
-    })
-});
-
-impl PluginProvider for Provider {
-    fn get(&self, name: &str) -> Option<Arc<dyn Plugin>> {
-        self.plugins.load().get(name).cloned()
-    }
-
-    fn version(&self) -> u64 {
-        self.version.load(Ordering::Acquire)
-    }
-}
-
-pub fn new_plugin_provider() -> Arc<dyn PluginProvider> {
-    PLUGIN_PROVIDER.clone()
-}
-
 /// A plugin category that only some builds have.
 struct GatedCategory {
     category: &'static str,
@@ -643,307 +605,12 @@ pub fn parse_plugins(
     (plugins, errors)
 }
 
-/// Initializes or updates plugins based on configuration.
-///
-/// A plugin whose new config fails to build keeps its previous instance.
-/// Dropping it left its locations without the plugin - without the
-/// authentication, when that is what it was - for as long as the config
-/// stayed broken. A plugin that never built has no instance to keep, and
-/// the locations naming it reject their requests.
-///
-/// # Arguments
-/// * `plugins` - HashMap of plugin names to configurations
-///
-/// # Returns
-/// The names of the plugins that were created or updated, and the errors
-/// joined into one message (empty when everything built).
-pub fn try_init_plugins(
-    plugins: &HashMap<String, PluginConf>,
-) -> (Vec<String>, String) {
-    let mut plugin_configs: Vec<(String, PluginConf)> = plugins
-        .iter()
-        .map(|(name, value)| (name.to_string(), value.clone()))
-        .collect();
-
-    // add admin plugin
-    let mut errors = vec![];
-    if let Some(addr) = &get_admin_addr() {
-        match parse_admin_plugin(addr) {
-            Ok((_, name, proxy_plugin_info)) => {
-                plugin_configs.push((name, proxy_plugin_info));
-            },
-            Err(e) => {
-                errors.push(e);
-            },
-        }
-    }
-
-    plugin_configs.extend(get_builtin_proxy_plugins());
-
-    let mut pending_plugins = vec![];
-    let mut plugins = AHashMap::new();
-    let plugin_configs: Vec<(String, PluginConf)> = plugin_configs
-        .into_iter()
-        .filter(|(name, conf)| {
-            let conf_hash_key = get_hash_key(conf);
-            let mut exists = false;
-            if let Some(plugin) = PLUGIN_PROVIDER.get(name) {
-                exists = true;
-                // exists plugin with same config
-                if plugin.config_key() == conf_hash_key {
-                    plugins.insert(name.to_string(), plugin);
-                    return false;
-                }
-            }
-            let step = get_step_conf(conf, PluginStep::Request).to_string();
-            let category = if let Some(value) = conf.get("category") {
-                value.as_str().unwrap_or_default().to_string()
-            } else {
-                "".to_string()
-            };
-            if exists {
-                info!(target: LOG_TARGET, name, step, category, "plugin will be reloaded");
-            } else {
-                info!(target: LOG_TARGET, name, step, category, "plugin will be created");
-            }
-            pending_plugins.push(name.to_string());
-            true
-        })
-        .collect();
-    let (mut new_plugins, new_errors) = parse_plugins(plugin_configs);
-    let mut updated_plugins = vec![];
-    for name in pending_plugins {
-        if let Some(plugin) = new_plugins.remove(&name) {
-            plugins.insert(name.clone(), plugin);
-            updated_plugins.push(name);
-        } else if let Some(plugin) = PLUGIN_PROVIDER.get(&name) {
-            warn!(
-                target: LOG_TARGET,
-                name,
-                "plugin reload failed, the previous instance stays in use"
-            );
-            plugins.insert(name, plugin);
-        }
-    }
-    errors.extend(new_errors);
-    // A plugin that is no longer configured stays for now. Locations are
-    // reloaded after the plugins, and until they are, one of them may still
-    // name it: taken away here, that location answered 500 in between.
-    // `remove_unconfigured_plugins` drops it once the locations are in.
-    for (name, plugin) in PLUGIN_PROVIDER.plugins.load().iter() {
-        if !plugins.contains_key(name) {
-            plugins.insert(name.clone(), plugin.clone());
-        }
-    }
-    PLUGIN_PROVIDER.store(plugins);
-    crate::locations::clear_location_resolved_plugins();
-    let error = if !errors.is_empty() {
-        let error = errors
-            .iter()
-            .map(|e| e.to_string())
-            .collect::<Vec<_>>()
-            .join(";");
-        error!(target: LOG_TARGET, error, "parse plugins failed");
-        error
-    } else {
-        "".to_string()
-    };
-
-    (updated_plugins, error)
-}
-
-/// Drops the plugins that `configs` no longer has, the second half of a
-/// plugin reload: `try_init_plugins` keeps them until the locations that
-/// named them are gone.
-pub fn remove_unconfigured_plugins(configs: &HashMap<String, PluginConf>) {
-    let builtin: Vec<String> = get_builtin_proxy_plugins()
-        .into_iter()
-        .map(|(name, _)| name)
-        .collect();
-    let configured = |name: &String| {
-        configs.contains_key(name)
-            || builtin.contains(name)
-            || name == ADMIN_SERVER_PLUGIN
-    };
-    let current = PLUGIN_PROVIDER.plugins.load();
-    if current.keys().all(configured) {
-        return;
-    }
-    let plugins: Plugins = current
-        .iter()
-        .filter(|(name, _)| configured(name))
-        .map(|(name, plugin)| (name.clone(), plugin.clone()))
-        .collect();
-    PLUGIN_PROVIDER.store(plugins);
-    crate::locations::clear_location_resolved_plugins();
-}
-
-#[test]
-pub fn initialize_test_plugins() {
-    let _plugin_lock = PLUGIN_PROVIDER_TEST_LOCK.blocking_lock();
-    let plugins = HashMap::from([
-        (
-            "test:mock".to_string(),
-            toml::from_str::<PluginConf>(
-                r###"
-category = "mock"
-path = "/mock"
-status = 999
-data = "abc"
-"###,
-            )
-            .unwrap(),
-        ),
-        (
-            "test:add_headers".to_string(),
-            toml::from_str::<PluginConf>(
-                r###"
-category = "response_headers"
-step = "response"
-add_headers = [
-"X-Service:1",
-"X-Service:2",
-]
-set_headers = [
-"X-Response-Id:123"
-]
-remove_headers = [
-"Content-Type"
-]
-"###,
-            )
-            .unwrap(),
-        ),
-    ]);
-    let (_, error) = try_init_plugins(&plugins);
-    assert!(error.is_empty());
-
-    // A reload that breaks one plugin and adds a broken one. Same test on
-    // purpose: the provider is one global, and tests run in parallel.
-    let mock = PLUGIN_PROVIDER.get("test:mock").unwrap();
-    let mut broken = plugins.clone();
-    broken.insert(
-        "test:mock".to_string(),
-        toml::from_str::<PluginConf>(
-            r###"
-category = "mock"
-path = "/mock"
-status = 999
-data = "abc"
-step = "response"
-"###,
-        )
-        .unwrap(),
-    );
-    broken.insert(
-        "test:typo".to_string(),
-        toml::from_str::<PluginConf>(r#"category = "basic_auht""#).unwrap(),
-    );
-    let (updated, error) = try_init_plugins(&broken);
-    assert!(updated.is_empty());
-    assert!(error.contains("create plugin test:mock failed"));
-    assert!(error.contains("create plugin test:typo failed"));
-    // The plugin that was running stays, the very same instance.
-    let kept = PLUGIN_PROVIDER.get("test:mock").unwrap();
-    assert!(Arc::ptr_eq(&mock, &kept));
-    // The one that never built is absent: its locations reject requests.
-    assert!(PLUGIN_PROVIDER.get("test:typo").is_none());
-    assert!(PLUGIN_PROVIDER.get("test:add_headers").is_some());
-
-    // A plugin taken out of the config outlives the plugin reload, for the
-    // locations that still name it, and goes once they have been reloaded.
-    let mut fewer = plugins.clone();
-    fewer.remove("test:add_headers");
-    let version = PLUGIN_PROVIDER.version();
-    let (_, error) = try_init_plugins(&fewer);
-    assert!(error.is_empty());
-    assert!(PLUGIN_PROVIDER.get("test:add_headers").is_some());
-    remove_unconfigured_plugins(&fewer);
-    assert!(PLUGIN_PROVIDER.get("test:add_headers").is_none());
-    assert!(PLUGIN_PROVIDER.get("test:mock").is_some());
-    assert!(PLUGIN_PROVIDER.get("pingap:requestId").is_some());
-    assert!(PLUGIN_PROVIDER.version() > version);
-    // Nothing to drop: the plugins are left as they are.
-    let version = PLUGIN_PROVIDER.version();
-    remove_unconfigured_plugins(&fewer);
-    assert_eq!(version, PLUGIN_PROVIDER.version());
-}
-
-#[cfg(test)]
-pub(crate) static PLUGIN_PROVIDER_TEST_LOCK: tokio::sync::Mutex<()> =
-    tokio::sync::Mutex::const_new(());
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pingap_config::LocationConf;
+    use pingap_core::PluginProvider;
     use pretty_assertions::assert_eq;
-
-    #[tokio::test]
-    async fn test_try_init_plugins_clears_idle_location_resolved_plugins() {
-        let _loc_lock =
-            crate::locations::LOCATION_PROVIDER_TEST_LOCK.lock().await;
-        let _plugin_lock = PLUGIN_PROVIDER_TEST_LOCK.lock().await;
-
-        let make_mock = |body: &str| {
-            toml::from_str::<PluginConf>(&format!(
-                "category = \"mock\"\npath = \"/idle\"\nstatus = 200\ndata = \"{body}\"\n"
-            ))
-            .unwrap()
-        };
-
-        let (_, err) = try_init_plugins(&HashMap::from([(
-            "idle_clear:mock".to_string(),
-            make_mock("v1"),
-        )]));
-        assert_eq!("", err);
-
-        crate::locations::try_init_locations(&HashMap::from([(
-            "idle_clear:loc".to_string(),
-            LocationConf {
-                upstream: Some("up".to_string()),
-                plugins: Some(vec!["idle_clear:mock".to_string()]),
-                ..Default::default()
-            },
-        )]))
-        .unwrap();
-
-        let loc = crate::locations::new_location_provider()
-            .get("idle_clear:loc")
-            .unwrap();
-        let chain_v1 = loc
-            .plugin_chain_for(new_plugin_provider().as_ref())
-            .expect("v1 plugin chain");
-        let weak_v1 = Arc::downgrade(&chain_v1.plugins[0].1);
-        drop(chain_v1);
-        assert_eq!(2, weak_v1.strong_count());
-
-        // Reload the plugin while the location stays idle: both provider and
-        // idle location cache must release the old instance immediately.
-        let (updated, err) = try_init_plugins(&HashMap::from([(
-            "idle_clear:mock".to_string(),
-            make_mock("v2"),
-        )]));
-        assert_eq!(vec!["idle_clear:mock".to_string()], updated);
-        assert_eq!("", err);
-        assert_eq!(0, weak_v1.strong_count());
-
-        // Resolve v2, then remove it and confirm remove_unconfigured_plugins
-        // clears the idle location's reference as well.
-        let chain_v2 = loc
-            .plugin_chain_for(new_plugin_provider().as_ref())
-            .expect("v2 plugin chain");
-        let weak_v2 = Arc::downgrade(&chain_v2.plugins[0].1);
-        drop(chain_v2);
-        let empty = HashMap::new();
-        let (_, err) = try_init_plugins(&empty);
-        assert_eq!("", err);
-        assert_eq!(true, weak_v2.strong_count() >= 1);
-        remove_unconfigured_plugins(&empty);
-        assert_eq!(0, weak_v2.strong_count());
-
-        let _ = crate::locations::try_init_locations(&HashMap::new());
-    }
+    use std::collections::HashMap;
 
     /// The plugins of the binary, and `image_optim` in a build that has it,
     /// are in the factory for whoever uses it first: there is no call that
@@ -989,17 +656,13 @@ mod tests {
             vec![format!("mon:{digest}")],
             get_str_slice_conf(&conf, "readonly_tokens")
         );
-        // It is a configuration the admin takes. The admin is built on
-        // the configuration of the process, which a test has to give it.
-        let file = tempfile::NamedTempFile::with_suffix(".toml").unwrap();
-        crate::config_manager::try_init_config_manager(
-            &file.path().to_string_lossy(),
-        )
-        .unwrap();
-        assert_eq!(
-            None,
-            admin::AdminServe::new(&conf).err().map(|e| e.to_string())
-        );
+        let rt = crate::runtime::ProxyRuntime::ephemeral();
+        rt.with_plugin_scope(|| {
+            assert_eq!(
+                None,
+                admin::AdminServe::new(&conf).err().map(|e| e.to_string())
+            );
+        });
 
         // A `+` is a plus, in a password after the address as in the one
         // before it; what stands for something else in an address is
@@ -1470,6 +1133,7 @@ locations = ["chat"]
                 upstream_provider: Arc::new(LocalUpstreams(upstream)),
                 plugin_provider: Arc::new(LocalPlugins(plugins_map)),
                 certificate_provider: Arc::new(NoCerts),
+                listeners: pingap_proxy::ListenerRegistry::new(),
             },
         )
         .unwrap();

@@ -24,7 +24,7 @@
 use super::stream::{
     ActiveConnectionGuard, MAX_CONNECT_ATTEMPTS, StreamProvider, StreamRuntime,
     StreamSessionLog, UpstreamProcessingGuard, finish_stream_session,
-    register_stream_access_logger, try_acquire_connection,
+    try_acquire_connection,
 };
 use super::{ActiveAccessLogger, Error, LOG_TARGET};
 use ahash::AHashMap;
@@ -1803,6 +1803,7 @@ pub(crate) fn build_udp_stream_service(
     stream_provider: Arc<dyn StreamProvider>,
     upstream_provider: Arc<dyn UpstreamProvider>,
     access_logger: Arc<ArcSwap<ActiveAccessLogger>>,
+    listeners: &crate::ListenerRegistry,
 ) -> Result<Box<dyn ServiceWithDependents>> {
     check_udp_stream(&name, &conf)?;
     let addrs = parse_udp_addrs(&name, &conf.addr)?;
@@ -1810,7 +1811,7 @@ pub(crate) fn build_udp_stream_service(
     let threads = conf
         .threads
         .map(|value| if value == 0 { num_cpus::get() } else { value });
-    register_stream_access_logger(name.clone(), access_logger.clone());
+    listeners.insert_stream_logger(name.clone(), access_logger.clone());
     let service = UdpStreamService {
         name: name.clone(),
         addrs,
@@ -2424,6 +2425,7 @@ mod tests {
             certificate_provider: Arc::new(NoopCerts),
             server_conf: Arc::new(PingoraServerConf::default()),
             logger: None,
+            listeners: crate::ListenerRegistry::new(),
         };
         StreamServer::new("udp_srv".to_string(), conf.clone(), ctx.clone())
             .unwrap()
@@ -2448,6 +2450,7 @@ mod tests {
             certificate_provider: Arc::new(NoopCerts),
             server_conf: Arc::new(PingoraServerConf::default()),
             logger: None,
+            listeners: crate::ListenerRegistry::new(),
         };
         assert_eq!(
             true,
@@ -3457,10 +3460,8 @@ mod tests {
         let _access_log_lock =
             crate::access_log::ACCESS_LOG_TEST_LOCK.lock().await;
 
-        use crate::stream::{
-            StreamContext, StreamServer, prepare_stream_access_logger_reload,
-            remove_stream_access_logger_for_test,
-        };
+        use crate::ListenerRegistry;
+        use crate::stream::{StreamContext, StreamServer};
         use pingap_certificate::{
             CertificateProvider, DynamicCertificates, TlsCertificate,
         };
@@ -3475,12 +3476,6 @@ mod tests {
                 Arc::new(AHashMap::new())
             }
             fn store(&self, _data: DynamicCertificates) {}
-        }
-        struct Cleanup(String);
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                remove_stream_access_logger_for_test(&self.0);
-            }
         }
 
         let dir = tempfile::tempdir().unwrap();
@@ -3504,7 +3499,7 @@ mod tests {
         drop(probe);
 
         let stream_name = format!("udp-log-reload-{}", std::process::id());
-        let _cleanup = Cleanup(stream_name.clone());
+        let listeners = ListenerRegistry::new();
         let mut up_map = AHashMap::new();
         up_map.insert(
             "udp_up".to_string(),
@@ -3527,6 +3522,7 @@ mod tests {
                 certificate_provider: Arc::new(EmptyCerts),
                 server_conf: Arc::new(PingoraServerConf::default()),
                 logger: None,
+                listeners: listeners.clone(),
             },
         )
         .unwrap();
@@ -3564,14 +3560,16 @@ mod tests {
                 access_log,
                 ..base_conf.clone()
             };
-            let prepared = prepare_stream_access_logger_reload(
-                &stream_name,
-                next.access_log.as_ref(),
-            )
-            .unwrap()
-            .unwrap();
             streams.swap(&stream_name, &next);
-            prepared.apply();
+            assert_eq!(
+                true,
+                listeners
+                    .reload_stream_access_logger(
+                        &stream_name,
+                        next.access_log.as_deref(),
+                    )
+                    .unwrap()
+            );
         };
 
         // Wait for UDP listener startup, then switch file_a -> "tiny" -> file_b -> None.

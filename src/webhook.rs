@@ -244,6 +244,10 @@ pub fn flush_pending_before_exit() {
 }
 
 #[cfg(test)]
+pub(crate) static NOTIFICATION_TEST_LOCK: tokio::sync::Mutex<()> =
+    tokio::sync::Mutex::const_new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
@@ -297,6 +301,14 @@ mod tests {
 
     #[tokio::test]
     async fn test_reload_reaches_senders_handed_out_earlier() {
+        struct ResetNotify;
+        impl Drop for ResetNotify {
+            fn drop(&mut self) {
+                pingap_core::set_global_notification_sender(None);
+            }
+        }
+        let _notify_lock = NOTIFICATION_TEST_LOCK.lock().await;
+        let _reset = ResetNotify;
         let (url, mut bodies) = spawn_endpoint().await;
         let mut current = BasicConf {
             webhook: Some(url),

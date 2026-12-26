@@ -12,79 +12,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use arc_swap::{ArcSwap, ArcSwapOption};
+use crate::runtime::ProxyRuntime;
 use async_trait::async_trait;
 use pingap_config::{
-    CertificateConf, ConfigManager, LocationConf, PingapConfig, UpstreamConf,
+    CertificateConf, LocationConf, PingapConfig, UpstreamConf,
 };
 use pingap_discovery::{DockerLabelRoute, DockerLabelWatcher};
 use pingora::server::ShutdownWatch;
 use pingora::services::background::BackgroundService;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use tracing::{error, info, warn};
 
 static LOG_TARGET: &str = "main::process";
 
 const DOCKER_ROUTE_PREFIX: &str = "docker_";
-
-static STATIC_BASE_CONFIG: LazyLock<ArcSwapOption<PingapConfig>> =
-    LazyLock::new(ArcSwapOption::empty);
-
-static DOCKER_ROUTES: LazyLock<ArcSwap<Vec<DockerLabelRoute>>> =
-    LazyLock::new(|| ArcSwap::from_pointee(Vec::new()));
-
-static DOCKER_LABELS_SERVICE_RUNNING: AtomicBool = AtomicBool::new(false);
-
-/// Records whether the [`DockerLabelService`] background watcher was started
-/// for this process.
-pub fn set_docker_labels_service_running(running: bool) {
-    DOCKER_LABELS_SERVICE_RUNNING.store(running, Ordering::Relaxed);
-}
-
-/// Returns `true` when [`DockerLabelService`] is active in this process.
-pub fn is_docker_labels_service_running() -> bool {
-    DOCKER_LABELS_SERVICE_RUNNING.load(Ordering::Relaxed)
-}
-
-/// Returns `true` when changing `basic.docker_labels_enabled` to `wanted` can
-/// take effect via hot reload without starting a new process.
-pub fn can_hot_reload_docker_labels_enabled(wanted: Option<bool>) -> bool {
-    !wanted.unwrap_or_default() || is_docker_labels_service_running()
-}
-
-#[cfg(test)]
-pub(crate) static DOCKER_LABELS_TEST_LOCK: tokio::sync::Mutex<()> =
-    tokio::sync::Mutex::const_new(());
-
-#[cfg(test)]
-pub(crate) fn set_docker_routes_for_test(routes: Vec<DockerLabelRoute>) {
-    DOCKER_ROUTES.store(Arc::new(routes));
-}
-
-#[cfg(test)]
-pub(crate) fn clear_static_base_config_for_test() {
-    STATIC_BASE_CONFIG.store(None);
-}
-
-/// Records the latest validated static configuration so Docker label updates
-/// always overlay on top of the clean static baseline without persisting
-/// ephemeral container routes back to config storage.
-pub fn set_static_base_config(config: &PingapConfig) {
-    STATIC_BASE_CONFIG.store(Some(Arc::new(config.clone())));
-}
-
-/// Records `base` as the clean static configuration and overlays active Docker
-/// label routes when `basic.docker_labels_enabled` is true.
-pub fn overlay_docker_routes(base: &PingapConfig) -> PingapConfig {
-    set_static_base_config(base);
-    if base.basic.docker_labels_enabled.unwrap_or_default() {
-        merge_docker_routes(base, &DOCKER_ROUTES.load_full())
-    } else {
-        base.clone()
-    }
-}
 
 fn sorted_server_names(base: &PingapConfig) -> Vec<&String> {
     let mut names: Vec<&String> = base.servers.keys().collect();
@@ -256,16 +198,17 @@ pub fn merge_docker_routes(
 }
 
 /// Background service that watches Docker container labels and hot-reloads
-/// merged runtime routes.
+/// merged runtime routes on its owned [`ProxyRuntime`].
 pub struct DockerLabelService {
-    config_manager: Arc<ConfigManager>,
+    runtime: Arc<ProxyRuntime>,
 }
 
-/// Creates a new [`DockerLabelService`] bound to `config_manager`.
+/// Creates a new [`DockerLabelService`] bound to `runtime`.
+#[must_use]
 pub fn new_docker_label_service(
-    config_manager: Arc<ConfigManager>,
+    runtime: Arc<ProxyRuntime>,
 ) -> DockerLabelService {
-    DockerLabelService { config_manager }
+    DockerLabelService { runtime }
 }
 
 #[async_trait]
@@ -276,7 +219,7 @@ impl BackgroundService for DockerLabelService {
         ) {
             Ok(w) => w,
             Err(e) => {
-                DOCKER_LABELS_SERVICE_RUNNING.store(false, Ordering::Relaxed);
+                self.runtime.set_docker_labels_reloadable(false);
                 error!(
                     target: LOG_TARGET,
                     error = e.to_string(),
@@ -285,24 +228,11 @@ impl BackgroundService for DockerLabelService {
                 return;
             },
         };
-        DOCKER_LABELS_SERVICE_RUNNING.store(true, Ordering::Relaxed);
+        self.runtime.set_docker_labels_reloadable(true);
         info!(target: LOG_TARGET, "docker label discovery service started");
         watcher
             .watch(shutdown, |routes| async move {
-                DOCKER_ROUTES.store(Arc::new(routes.clone()));
-                let base = STATIC_BASE_CONFIG
-                    .load_full()
-                    .unwrap_or_else(|| self.config_manager.get_current_config());
-                if !base.basic.docker_labels_enabled.unwrap_or_default() {
-                    return;
-                }
-                let merged = merge_docker_routes(&base, &routes);
-                if let Err(e) = super::apply_runtime_config(
-                    self.config_manager.clone(),
-                    &merged,
-                )
-                .await
-                {
+                if let Err(e) = self.runtime.apply_docker_routes(routes).await {
                     let msg = format!("apply docker label routes fail: {e}");
                     error!(target: LOG_TARGET, error = msg, "docker label apply fail");
                     pingap_core::record_recent_event(pingap_core::RecentEvent {
@@ -460,27 +390,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_docker_labels_service_state_and_overlay() {
-        struct ResetGuard;
-        impl Drop for ResetGuard {
-            fn drop(&mut self) {
-                set_docker_labels_service_running(false);
-                set_docker_routes_for_test(Vec::new());
-                clear_static_base_config_for_test();
-            }
-        }
-
-        let _lock = DOCKER_LABELS_TEST_LOCK.lock().await;
-        let _guard = ResetGuard;
-
-        set_docker_labels_service_running(false);
-        assert_eq!(false, is_docker_labels_service_running());
-        assert_eq!(true, can_hot_reload_docker_labels_enabled(None));
-        assert_eq!(true, can_hot_reload_docker_labels_enabled(Some(false)));
-        assert_eq!(false, can_hot_reload_docker_labels_enabled(Some(true)));
-
-        set_docker_labels_service_running(true);
-        assert_eq!(true, is_docker_labels_service_running());
-        assert_eq!(true, can_hot_reload_docker_labels_enabled(Some(true)));
+        let rt = ProxyRuntime::ephemeral();
+        assert_eq!(false, rt.capabilities().docker_labels_reloadable);
+        rt.set_docker_labels_reloadable(true);
+        assert_eq!(true, rt.capabilities().docker_labels_reloadable);
 
         let mut base = sample_base_config();
         base.servers.insert(
@@ -499,7 +412,7 @@ mod tests {
             },
         );
 
-        set_docker_routes_for_test(vec![
+        rt.set_docker_routes_for_test(vec![
             DockerLabelRoute {
                 name: "app".to_string(),
                 addrs: vec!["172.17.0.10:8080".to_string()],
@@ -522,7 +435,7 @@ mod tests {
             },
         ]);
 
-        let initial = overlay_docker_routes(&base);
+        let initial = rt.overlay_docker_routes(&base);
         assert_eq!(
             true,
             initial.servers["http_srv"]
@@ -538,13 +451,11 @@ mod tests {
                 .is_some_and(|l| l.contains(&"docker_tls_app".to_string()))
         );
 
-        // Retargeting docker_labels_server / docker_labels_tls_server moves
-        // active DOCKER_ROUTES onto the new servers.
         let mut retargeted = base.clone();
         retargeted.basic.docker_labels_server = Some("http_srv_2".to_string());
         retargeted.basic.docker_labels_tls_server =
             Some("https_srv_2".to_string());
-        let moved = overlay_docker_routes(&retargeted);
+        let moved = rt.overlay_docker_routes(&retargeted);
         assert_eq!(
             false,
             moved.servers["http_srv"]
@@ -567,10 +478,9 @@ mod tests {
                 .is_some_and(|l| l.contains(&"docker_tls_app".to_string()))
         );
 
-        // Disabling docker_labels_enabled strips all docker_* entries cleanly.
         let mut disabled = retargeted.clone();
         disabled.basic.docker_labels_enabled = Some(false);
-        let stripped = overlay_docker_routes(&disabled);
+        let stripped = rt.overlay_docker_routes(&disabled);
         assert_eq!(false, stripped.upstreams.contains_key("docker_app"));
         assert_eq!(false, stripped.locations.contains_key("docker_app"));
         assert_eq!(false, stripped.locations.contains_key("docker_tls_app"));

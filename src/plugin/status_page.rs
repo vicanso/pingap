@@ -15,8 +15,7 @@
 //! Service Portal builder and public `status_page` plugin.
 
 use super::{Plugin, get_hash_key};
-use crate::config_manager::get_config_manager;
-use crate::upstreams::get_upstream_provider;
+use crate::runtime::ProxyRuntime;
 use async_trait::async_trait;
 use bytes::Bytes;
 use http::header::{self, HeaderValue};
@@ -32,14 +31,14 @@ use pingap_performance::{
     TrafficSnapshot, TrafficWindow, traffic_snapshot_for,
 };
 use pingap_plugin::{Error, get_plugin_factory, get_step_conf_in};
-use pingap_upstream::UpstreamHealthyStatus;
+use pingap_upstream::{UpstreamHealthyStatus, UpstreamProvider};
 use pingap_util::parse_duration;
 use pingora::proxy::Session;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tracing::{debug, warn};
 
@@ -220,6 +219,7 @@ pub(super) fn build_portal_sites(
 /// test managers) with `$ENV:`/`$FILE:` and `includes` resolved.
 pub(super) async fn build_portal_sites_for_manager(
     manager: &ConfigManager,
+    upstream_provider: Option<&Arc<dyn UpstreamProvider>>,
     include_all: bool,
 ) -> std::result::Result<Vec<PortalSite>, String> {
     let config = if manager.current_config_hash().is_some() {
@@ -231,7 +231,9 @@ pub(super) async fn build_portal_sites_for_manager(
                 .map_err(|e| e.to_string())?,
         )
     };
-    let upstream_health = get_upstream_provider().healthy_status();
+    let upstream_health = upstream_provider
+        .map(|provider| provider.healthy_status())
+        .unwrap_or_default();
     let traffic_1h = traffic_snapshot_for(TrafficWindow::OneHour);
     Ok(build_portal_sites(
         &config,
@@ -302,6 +304,7 @@ pub struct StatusPage {
     description: String,
     show_health: bool,
     show_availability: bool,
+    runtime: Weak<ProxyRuntime>,
 }
 
 impl TryFrom<&PluginConf> for StatusPage {
@@ -348,6 +351,10 @@ impl TryFrom<&PluginConf> for StatusPage {
             description,
             show_health,
             show_availability,
+            runtime: ProxyRuntime::resolve_for_plugin()
+                .as_ref()
+                .map(Arc::downgrade)
+                .unwrap_or_default(),
         })
     }
 }
@@ -678,9 +685,19 @@ impl Plugin for StatusPage {
             }));
         }
 
-        let sites = match get_config_manager() {
-            Ok(manager) => {
-                match build_portal_sites_for_manager(&manager, false).await {
+        let sites = match self
+            .runtime
+            .upgrade()
+            .or_else(ProxyRuntime::try_process_default)
+        {
+            Some(rt) => {
+                match build_portal_sites_for_manager(
+                    rt.config_manager(),
+                    Some(&rt.upstream_provider()),
+                    false,
+                )
+                .await
+                {
                     Ok(sites) => sites,
                     Err(err) => {
                         return Ok(RequestPluginResult::Respond(
@@ -689,7 +706,7 @@ impl Plugin for StatusPage {
                     },
                 }
             },
-            Err(_) => Vec::new(),
+            None => Vec::new(),
         };
 
         let mut resp = if wants_json_response(session) {
@@ -1062,7 +1079,7 @@ includes = ["portal_frag"]
         // Corrupt the on-disk TOML; public portal continues reading running config.
         std::fs::write(&file, "[[[broken toml").unwrap();
 
-        let sites = build_portal_sites_for_manager(&manager, false)
+        let sites = build_portal_sites_for_manager(&manager, None, false)
             .await
             .unwrap();
         assert_eq!(1, sites.len());

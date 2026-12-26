@@ -413,6 +413,7 @@ locations = ["root"]
                 upstream_provider: Arc::new(LocalUpstreams(upstream)),
                 plugin_provider: Arc::new(LocalPlugins(plugins_map)),
                 certificate_provider: Arc::new(NoCerts),
+                listeners: pingap_proxy::ListenerRegistry::new(),
             },
         )
         .expect("create Server");

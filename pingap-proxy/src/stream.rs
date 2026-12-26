@@ -24,10 +24,7 @@
 use super::proxy_protocol::{
     self, IpAllowCheck, PreTls, ProxyProtocolTlvStore,
 };
-use super::{
-    ActiveAccessLogger, Error, LOG_TARGET, PreparedAccessLogger,
-    prepare_access_logger_reload,
-};
+use super::{ActiveAccessLogger, Error, LOG_TARGET, ListenerRegistry};
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 use ahash::AHashMap;
@@ -65,10 +62,10 @@ use pingora::server::ShutdownWatch;
 use pingora::server::configuration::ServerConf as PingoraServerConf;
 use pingora::services::ServiceWithDependents;
 use pingora::services::listening::Service;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -1005,6 +1002,7 @@ pub struct StreamContext {
     pub certificate_provider: Arc<dyn CertificateProvider>,
     pub server_conf: Arc<PingoraServerConf>,
     pub logger: Option<Sender<BytesMut>>,
+    pub listeners: ListenerRegistry,
 }
 
 /// Pingora [`ServerApp`] serving a Layer 4 TCP / TLS (passthrough or terminated)
@@ -1602,154 +1600,42 @@ fn add_stream_endpoint(
     }
 }
 
-static STREAM_TLS_REGISTRY: LazyLock<
-    parking_lot::RwLock<AHashMap<String, Arc<crate::ListenerTlsEntry>>>,
-> = LazyLock::new(|| parking_lot::RwLock::new(AHashMap::new()));
-
-static STREAM_LOGGER_REGISTRY: LazyLock<
-    parking_lot::RwLock<AHashMap<String, Arc<ArcSwap<ActiveAccessLogger>>>>,
-> = LazyLock::new(|| parking_lot::RwLock::new(AHashMap::new()));
-
-pub(crate) fn register_stream_access_logger(
-    name: String,
-    handle: Arc<ArcSwap<ActiveAccessLogger>>,
-) {
-    STREAM_LOGGER_REGISTRY.write().insert(name, handle);
+/// Precompiled `Stream` listener `Client Auth Policy` ready to commit atomically.
+pub struct PreparedStreamTls {
+    pub(crate) policy: ClientAuthPolicy,
+    pub(crate) files_hash: Option<u64>,
 }
 
-#[cfg(test)]
-pub(crate) fn remove_stream_access_logger_for_test(name: &str) {
-    STREAM_LOGGER_REGISTRY.write().remove(name);
-}
-
-/// Prepared access-log sink swap ready to apply atomically to a registered
-/// live TCP or UDP stream listener.
-pub struct PreparedStreamAccessLogger {
-    handle: Arc<ArcSwap<ActiveAccessLogger>>,
-    prepared: PreparedAccessLogger,
-}
-
-impl PreparedStreamAccessLogger {
-    /// Applies the prepared logger swap and starts any newly opened writer task.
-    pub fn apply(self) {
-        self.prepared.apply(&self.handle);
-    }
-}
-
-/// Validates and opens any new access-log sink required when stream `name`
-/// updates its `access_log` directive, without disturbing live logging yet.
-pub fn prepare_stream_access_logger_reload(
-    name: &str,
-    access_log: Option<&String>,
-) -> Result<Option<PreparedStreamAccessLogger>> {
-    let Some(handle) = STREAM_LOGGER_REGISTRY.read().get(name).cloned() else {
-        return Ok(None);
-    };
-    let prepared = prepare_access_logger_reload(&handle.load(), access_log)
-        .map_err(|message| Error::Common {
-            category: "access_log".to_string(),
-            message,
-        })?;
-    Ok(Some(PreparedStreamAccessLogger { handle, prepared }))
-}
-
-/// Precompiled TLS client auth update ready to commit to a live stream listener.
-pub struct PreparedStreamTlsReload {
-    name: String,
-    policy: ClientAuthPolicy,
-    files_hash: Option<u64>,
-}
-
-impl PreparedStreamTlsReload {
-    /// Swaps the precompiled policy into the registered live stream listener,
-    /// returning whether a registered TLS stream listener existed.
-    pub fn apply(self) -> bool {
-        let Some(entry) =
-            STREAM_TLS_REGISTRY.read().get(self.name.as_str()).cloned()
-        else {
-            return false;
-        };
-        entry.store_policy(self.policy, self.files_hash);
-        true
-    }
-}
-
-/// Validates and prepares a stream listener's TLS client authentication
-/// reload without mutating live state. Returns `Ok(None)` for passthrough
-/// streams (`global_certificates != Some(true)`).
-pub fn prepare_stream_tls_reload(
-    name: &str,
-    conf: &StreamConf,
-) -> Result<Option<PreparedStreamTlsReload>> {
-    if !conf.global_certificates.unwrap_or_default() {
-        return Ok(None);
-    }
-    let optional = conf
-        .tls_client_auth
-        .as_deref()
-        .is_some_and(|mode| mode.trim() == "optional");
-    let policy = ClientAuthPolicy::from_listener(
-        name,
-        conf.tls_client_ca.as_deref(),
-        optional,
-        conf.tls_client_crl.as_deref(),
-    )
-    .map_err(|e| Error::Common {
-        category: "tls".to_string(),
-        message: e.to_string(),
-    })?;
-    Ok(Some(PreparedStreamTlsReload {
-        name: name.to_string(),
-        policy,
-        files_hash: conf.tls_files_hash(),
-    }))
-}
-
-/// Compiles and immediately swaps a TLS stream listener's client auth policy.
-pub fn try_reload_stream_tls(name: &str, conf: &StreamConf) -> Result<bool> {
-    Ok(prepare_stream_tls_reload(name, conf)?
-        .is_some_and(PreparedStreamTlsReload::apply))
-}
-
-/// Reloads listener client authentication CAs/CRLs for live registered TLS
-/// stream listeners whose on-disk `tls_client_ca`/`tls_client_crl` hashes changed.
-pub fn try_reload_stream_tls_files(
-    streams: &HashMap<String, StreamConf>,
-) -> (Vec<String>, Vec<String>) {
-    let mut updated = Vec::new();
-    let mut errors = Vec::new();
-    let mut names: Vec<&String> = streams.keys().collect();
-    names.sort();
-    for name in names {
-        let Some(conf) = streams.get(name) else {
-            continue;
-        };
+impl PreparedStreamTls {
+    /// Validates and prepares a `Stream` listener's `Client Auth Policy` without
+    /// mutating live state. Returns `Ok(None)` for passthrough or UDP `Stream`s
+    /// (`global_certificates != Some(true)`).
+    pub fn try_from_conf(
+        name: &str,
+        conf: &StreamConf,
+    ) -> Result<Option<Self>> {
         if !conf.global_certificates.unwrap_or_default() {
-            continue;
+            return Ok(None);
         }
-        let Some(entry) =
-            STREAM_TLS_REGISTRY.read().get(name.as_str()).cloned()
-        else {
-            continue;
-        };
         let optional = conf
             .tls_client_auth
             .as_deref()
             .is_some_and(|mode| mode.trim() == "optional");
-        let owner = format!("stream({name})");
-        match entry.reload_if_hash_changed(
-            &owner,
+        let policy = ClientAuthPolicy::from_listener(
+            name,
             conf.tls_client_ca.as_deref(),
             optional,
             conf.tls_client_crl.as_deref(),
-            conf.tls_files_hash(),
-        ) {
-            Ok(true) => updated.push(name.clone()),
-            Ok(false) => {},
-            Err(err) => errors.push(err),
-        }
+        )
+        .map_err(|e| Error::Common {
+            category: "tls".to_string(),
+            message: e.to_string(),
+        })?;
+        Ok(Some(Self {
+            policy,
+            files_hash: conf.tls_files_hash(),
+        }))
     }
-    (updated, errors)
 }
 
 /// Builder that turns a `[streams.<name>]` entry into a Pingora listening
@@ -1759,6 +1645,7 @@ pub struct StreamServer {
     conf: StreamConf,
     certificate_provider: Arc<dyn CertificateProvider>,
     server_conf: Arc<PingoraServerConf>,
+    listeners: ListenerRegistry,
     app: StreamApp,
 }
 
@@ -1790,6 +1677,7 @@ impl StreamServer {
             conf,
             certificate_provider: ctx.certificate_provider,
             server_conf: ctx.server_conf,
+            listeners: ctx.listeners,
             app,
         })
     }
@@ -1811,6 +1699,7 @@ impl StreamServer {
                 self.app.stream_provider,
                 self.app.upstream_provider,
                 self.app.access_logger,
+                &self.listeners,
             );
         }
         self.build_internal(true)
@@ -1914,14 +1803,15 @@ impl StreamServer {
             )?;
         }
         if announce {
-            register_stream_access_logger(self.name.clone(), logger_handle);
+            self.listeners
+                .insert_stream_logger(self.name.clone(), logger_handle);
         }
         if announce && let Some(auth) = listener_auth {
             let entry = Arc::new(crate::ListenerTlsEntry::new(
                 auth,
                 self.conf.tls_files_hash(),
             ));
-            STREAM_TLS_REGISTRY.write().insert(self.name, entry);
+            self.listeners.insert_stream_tls(self.name, entry);
         }
         Ok(service)
     }
@@ -1937,6 +1827,7 @@ mod tests {
     };
     use pingora::protocols::SocketDigest;
     use pretty_assertions::assert_eq;
+    use std::collections::HashMap;
     use tokio::net::TcpListener;
 
     struct StaticStreams(RwLock<AHashMap<String, Arc<StreamRuntime>>>);
@@ -2121,6 +2012,7 @@ mod tests {
                 certificate_provider: Arc::new(EmptyCerts),
                 server_conf: Arc::new(PingoraServerConf::default()),
                 logger: None,
+                listeners: ListenerRegistry::new(),
             },
         )
         .unwrap();
@@ -2926,6 +2818,7 @@ mod tests {
                 certificate_provider: Arc::new(EmptyCerts),
                 server_conf: Arc::new(PingoraServerConf::default()),
                 logger: None,
+                listeners: ListenerRegistry::new(),
             },
         )
         .unwrap();
@@ -2948,6 +2841,7 @@ mod tests {
                     certificate_provider: Arc::new(EmptyCerts),
                     server_conf: Arc::new(PingoraServerConf::default()),
                     logger: None,
+                    listeners: ListenerRegistry::new(),
                 },
             )
             .unwrap();
@@ -3305,6 +3199,7 @@ mod tests {
                 certificate_provider: Arc::new(StaticCerts(Arc::new(certs))),
                 server_conf: Arc::new(PingoraServerConf::default()),
                 logger: Some(log_tx),
+                listeners: ListenerRegistry::new(),
             },
         )
         .unwrap();
@@ -3374,14 +3269,8 @@ mod tests {
     async fn test_stream_client_auth_hot_reload_and_file_watch() {
         use pingap_certificate::rcgen;
 
-        struct Cleanup(&'static str);
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                STREAM_TLS_REGISTRY.write().remove(self.0);
-            }
-        }
         const STREAM_NAME: &str = "stream-mtls-live-test";
-        let _cleanup = Cleanup(STREAM_NAME);
+        let listeners = ListenerRegistry::new();
 
         let dir = tempfile::tempdir().unwrap();
         let mut ca_params =
@@ -3446,6 +3335,7 @@ mod tests {
             certificate_provider: Arc::new(EmptyCerts),
             server_conf: Arc::new(PingoraServerConf::default()),
             logger: None,
+            listeners: listeners.clone(),
         };
         let _service =
             StreamServer::new(STREAM_NAME.to_string(), conf.clone(), ctx)
@@ -3453,15 +3343,17 @@ mod tests {
                 .build_service()
                 .unwrap();
 
-        let entry =
-            STREAM_TLS_REGISTRY.read().get(STREAM_NAME).unwrap().clone();
+        let entry = listeners.stream_tls_entry(STREAM_NAME).unwrap();
         let p_initial = entry.auth.load().policy_id();
         assert_ne!(0, p_initial);
         assert_eq!(true, entry.auth.load().is_require());
 
         // Hot-reload `require` -> `optional`.
         conf.tls_client_auth = Some("optional".to_string());
-        assert_eq!(true, try_reload_stream_tls(STREAM_NAME, &conf).unwrap());
+        assert_eq!(
+            true,
+            listeners.try_reload_stream_tls(STREAM_NAME, &conf).unwrap()
+        );
         let p_opt = entry.auth.load().policy_id();
         assert_ne!(p_initial, p_opt);
         assert_eq!(false, entry.auth.load().is_require());
@@ -3469,13 +3361,13 @@ mod tests {
         // On-disk CRL update reloads via file watcher; invalid write returns error and keeps prior policy.
         let streams = HashMap::from([(STREAM_NAME.to_string(), conf.clone())]);
         std::fs::write(&crl_path, "not a crl").unwrap();
-        let (updated, errors) = try_reload_stream_tls_files(&streams);
+        let (updated, errors) = listeners.reload_stream_tls_files(&streams);
         assert_eq!(true, updated.is_empty());
         assert_eq!(1, errors.len());
         assert_eq!(p_opt, entry.auth.load().policy_id());
 
         std::fs::write(&crl_path, mk_crl(2)).unwrap();
-        let (updated, errors) = try_reload_stream_tls_files(&streams);
+        let (updated, errors) = listeners.reload_stream_tls_files(&streams);
         assert_eq!(vec![STREAM_NAME.to_string()], updated);
         assert_eq!(true, errors.is_empty());
         assert_ne!(p_opt, entry.auth.load().policy_id());
@@ -3759,7 +3651,6 @@ mod tests {
         );
 
         struct Cleanup {
-            stream_name: String,
             #[cfg(feature = "openssl")]
             acme_domain: String,
             stop: tokio::sync::watch::Sender<bool>,
@@ -3768,7 +3659,6 @@ mod tests {
         impl Drop for Cleanup {
             fn drop(&mut self) {
                 let _ = self.stop.send(true);
-                STREAM_TLS_REGISTRY.write().remove(&self.stream_name);
                 #[cfg(feature = "openssl")]
                 pingap_certificate::remove_acme_alpn_cert(&self.acme_domain);
                 self.up_task.abort();
@@ -3915,6 +3805,7 @@ mod tests {
         };
 
         let streams = StaticStreams::new(&stream_name, &conf);
+        let listeners = ListenerRegistry::new();
         let (log_tx, mut log_rx) = tokio::sync::mpsc::channel::<BytesMut>(16);
         let srv = StreamServer::new(
             stream_name.clone(),
@@ -3925,13 +3816,13 @@ mod tests {
                 certificate_provider: Arc::new(StaticCerts(Arc::new(certs))),
                 server_conf: Arc::new(PingoraServerConf::default()),
                 logger: Some(log_tx),
+                listeners: listeners.clone(),
             },
         )
         .unwrap();
         let mut service = srv.build_service().unwrap();
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
         let _cleanup = Cleanup {
-            stream_name: stream_name.clone(),
             #[cfg(feature = "openssl")]
             acme_domain: acme_domain.clone(),
             stop: stop_tx,
@@ -4144,7 +4035,9 @@ mod tests {
         };
         assert_eq!(
             true,
-            try_reload_stream_tls(&stream_name, &opt_conf).unwrap()
+            listeners
+                .try_reload_stream_tls(&stream_name, &opt_conf)
+                .unwrap()
         );
 
         assert_eq!(
@@ -4419,13 +4312,6 @@ mod tests {
         let _access_log_lock =
             crate::access_log::ACCESS_LOG_TEST_LOCK.lock().await;
 
-        struct Cleanup(String);
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                STREAM_LOGGER_REGISTRY.write().remove(&self.0);
-            }
-        }
-
         let dir = tempfile::tempdir().unwrap();
         let file_a = dir.path().join("tcp_a.log");
         let file_b = dir.path().join("tcp_b.log");
@@ -4437,7 +4323,7 @@ mod tests {
         );
 
         let stream_name = format!("tcp-log-reload-{}", std::process::id());
-        let _cleanup = Cleanup(stream_name.clone());
+        let listeners = ListenerRegistry::new();
         let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let proxy_addr = probe.local_addr().unwrap();
         drop(probe);
@@ -4457,6 +4343,7 @@ mod tests {
                 certificate_provider: Arc::new(EmptyCerts),
                 server_conf: Arc::new(PingoraServerConf::default()),
                 logger: None,
+                listeners: listeners.clone(),
             },
         )
         .unwrap();
@@ -4491,14 +4378,16 @@ mod tests {
                 access_log,
                 ..base_conf.clone()
             };
-            let prepared = prepare_stream_access_logger_reload(
-                &stream_name,
-                next.access_log.as_ref(),
-            )
-            .unwrap()
-            .unwrap();
             streams.swap(&stream_name, &next);
-            prepared.apply();
+            assert_eq!(
+                true,
+                listeners
+                    .reload_stream_access_logger(
+                        &stream_name,
+                        next.access_log.as_deref(),
+                    )
+                    .unwrap()
+            );
         };
 
         // 1. None -> file_a

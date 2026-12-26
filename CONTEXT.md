@@ -63,3 +63,7 @@ _Avoid_: Global config lock, document revision
 **Credential Checksum**:
 A deterministic fingerprint token standing in for a sensitive value in read-only views, diffs, and logs so credential rotations remain distinguishable without exposing plaintext, resolved back to the stored secret when submitted unchanged and rejected when unmatched.
 _Avoid_: Starred placeholder, irreversible redaction
+
+**Hot-Reload Projection**:
+The subset of a target configuration that can take effect in place on a running instance given its active listeners and runtime capabilities, separating immediately applicable changes from changes that remain pending a graceful restart.
+_Avoid_: Static reload allowlist, partial config diff

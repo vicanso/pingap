@@ -18,14 +18,10 @@ use super::config_mutation::{
 use super::{
     get_bool_conf, get_hash_key, get_int_conf, get_str_conf, get_str_slice_conf,
 };
-use crate::certificates::new_certificate_provider;
-use crate::config_manager::get_config_manager;
-use crate::locations::new_location_provider;
 use crate::process::{
     Mark, abnormal_exit, get_start_time, no_restart, restart_now,
 };
-use crate::server_locations::new_server_locations_provider;
-use crate::upstreams::{get_upstream_provider, new_upstream_provider};
+use crate::runtime::{ProxyRuntime, RuntimeCapabilities, order_location_names};
 use ahash::AHashMap;
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -68,7 +64,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::str::FromStr;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Weak};
 use std::time::Duration;
 use substring::Substring;
 use tracing::{debug, error, info, warn};
@@ -196,11 +192,33 @@ pub struct AdminServe {
     tokens: Vec<ApiToken>,
     pub plugin_step: PluginStep,
     pub(super) manager: Arc<ConfigManager>,
+    pub(crate) runtime: Weak<ProxyRuntime>,
+    #[cfg(test)]
+    pub(crate) test_runtime: Option<Arc<ProxyRuntime>>,
     max_age: Duration,
     hash_value: String,
     ip_fail_limit: TtlLruLimit,
     pub(super) enable_mcp: bool,
     totp_secret: Option<Vec<u8>>,
+}
+
+impl AdminServe {
+    pub(crate) fn runtime(&self) -> Option<Arc<ProxyRuntime>> {
+        #[cfg(test)]
+        if let Some(rt) = &self.test_runtime {
+            return Some(rt.clone());
+        }
+        self.runtime.upgrade().or_else(|| {
+            ProxyRuntime::try_process_default()
+                .filter(|rt| Arc::ptr_eq(rt.config_manager(), &self.manager))
+        })
+    }
+
+    pub(crate) fn capabilities(&self) -> RuntimeCapabilities {
+        self.runtime()
+            .map(|rt| rt.capabilities())
+            .unwrap_or_default()
+    }
 }
 
 const ADMIN_KNOWN_KEYS: [&str; 12] = [
@@ -514,6 +532,12 @@ impl TryFrom<&PluginConf> for AdminServe {
             message,
         })?;
 
+        let runtime = ProxyRuntime::resolve_for_plugin().ok_or_else(|| {
+            Error::Invalid {
+                category: "config_manager".to_string(),
+                message: "proxy runtime is not initialized".to_string(),
+            }
+        })?;
         let params = AdminServe {
             hash_value,
             max_age,
@@ -524,10 +548,10 @@ impl TryFrom<&PluginConf> for AdminServe {
                 Duration::from_secs(5 * 60),
                 ip_fail_limit as usize,
             ),
-            manager: get_config_manager().map_err(|e| Error::Invalid {
-                category: "config_manager".to_string(),
-                message: e.to_string(),
-            })?,
+            manager: runtime.config_manager().clone(),
+            runtime: Arc::downgrade(&runtime),
+            #[cfg(test)]
+            test_runtime: None,
             authorizations,
             readonly_authorizations,
             tokens,
@@ -1189,6 +1213,7 @@ impl AdminServe {
         condition: Option<&pingap_config::EntryCondition>,
     ) -> pingora::Result<HttpResponse> {
         match ConfigMutator::rest(&self.manager)
+            .with_capabilities(self.capabilities())
             .delete_entry(category, name, condition, dry_run)
             .await
         {
@@ -1209,6 +1234,7 @@ impl AdminServe {
         condition: Option<&pingap_config::EntryCondition>,
     ) -> pingora::Result<HttpResponse> {
         match ConfigMutator::rest(&self.manager)
+            .with_capabilities(self.capabilities())
             .upsert_entry(category, name, buf, condition, dry_run)
             .await
         {
@@ -1255,6 +1281,7 @@ impl AdminServe {
         dry_run: bool,
     ) -> pingora::Result<HttpResponse> {
         match ConfigMutator::rest(&self.manager)
+            .with_capabilities(self.capabilities())
             .import_document(buf, format_hint, content_type, dry_run)
             .await
         {
@@ -1296,6 +1323,7 @@ impl AdminServe {
         dry_run: bool,
     ) -> pingora::Result<HttpResponse> {
         match ConfigMutator::rest(&self.manager)
+            .with_capabilities(self.capabilities())
             .apply_batch(buf, dry_run)
             .await
         {
@@ -1319,6 +1347,7 @@ impl AdminServe {
         buf: &[u8],
     ) -> pingora::Result<HttpResponse> {
         match ConfigMutator::rest(&self.manager)
+            .with_capabilities(self.capabilities())
             .create_quick_site(buf)
             .await
         {
@@ -1336,6 +1365,7 @@ impl AdminServe {
     ) -> pingora::Result<HttpResponse> {
         let buf = get_request_body(session).await?;
         match ConfigMutator::rest(&self.manager)
+            .with_capabilities(self.capabilities())
             .create_quick_site(&buf)
             .await
         {
@@ -1353,6 +1383,7 @@ impl AdminServe {
     ) -> pingora::Result<HttpResponse> {
         let buf = get_request_body(session).await?;
         match ConfigMutator::rest(&self.manager)
+            .with_capabilities(self.capabilities())
             .apply_plugin_preset(&buf)
             .await
         {
@@ -1411,7 +1442,10 @@ impl AdminServe {
             tcp6_count: info.tcp6_count,
             supported_plugins: super::plugin_factory().supported_plugins(),
             builtin_plugins: builtin_plugin_infos(),
-            upstream_healthy_status: new_upstream_provider().healthy_status(),
+            upstream_healthy_status: self
+                .runtime()
+                .map(|rt| rt.upstream_provider().healthy_status())
+                .unwrap_or_default(),
             support_history: self.manager.support_history(),
             read_only,
             restart_unsupported: no_restart()
@@ -1927,7 +1961,8 @@ pub(super) async fn handle_request_admin(
         HttpResponse::try_from_json(&AesResp { value })
             .unwrap_or(HttpResponse::unknown_error("Json serde fail"))
     } else if path == "/certificates" {
-        HttpResponse::try_from_json(&certificates_json())
+        let certs = plugin.runtime().map(|rt| rt.certificate_provider());
+        HttpResponse::try_from_json(&certificates_json(certs.as_deref()))
             .unwrap_or(HttpResponse::unknown_error("Json serde fail"))
     } else if path == "/certificates/local-ca" && method == Method::GET {
         local_ca_cert_response(None).await
@@ -1935,12 +1970,14 @@ pub(super) async fn handle_request_admin(
         super::admin_cert_preflight::handle_cert_preflight_request(
             session,
             &plugin.manager,
+            plugin.capabilities().http_challenge_listener,
         )
         .await?
     } else if path == "/docker/containers" && method == Method::GET {
         docker_containers_response(&plugin.manager, identity.read_only).await
     } else if path == "/upstreams/status" && method == Method::GET {
-        HttpResponse::try_from_json(&upstreams_status_json())
+        let ups = plugin.runtime().map(|rt| rt.upstream_provider());
+        HttpResponse::try_from_json(&upstreams_status_json(ups.as_deref()))
             .unwrap_or(HttpResponse::unknown_error("Json serde fail"))
     } else if path == "/cache/status" && method == Method::GET {
         HttpResponse::try_from_json(&super::admin_cache::cache_status_json(
@@ -1987,7 +2024,8 @@ pub(super) async fn handle_request_admin(
     } else if path == "/notifications/test" && method == Method::POST {
         test_webhook_response(plugin, session).await
     } else if path == "/portal" && method == Method::GET {
-        portal_response(&plugin.manager, session).await
+        let ups = plugin.runtime().map(|rt| rt.upstream_provider());
+        portal_response(&plugin.manager, ups.as_ref(), session).await
     } else if path == "/backup" && matches!(method, Method::GET | Method::POST)
     {
         super::admin_backup::handle_backup_request(session, &plugin.manager)
@@ -2356,6 +2394,7 @@ async fn local_ca_cert_response(
 
 async fn portal_response(
     manager: &ConfigManager,
+    upstream_provider: Option<&Arc<dyn pingap_upstream::UpstreamProvider>>,
     session: &Session,
 ) -> HttpResponse {
     let include_all =
@@ -2366,6 +2405,7 @@ async fn portal_response(
             });
     match super::status_page::build_portal_sites_for_manager(
         manager,
+        upstream_provider,
         include_all,
     )
     .await
@@ -2504,8 +2544,10 @@ fn build_upstream_status(
     }
 }
 
-pub(super) fn upstreams_status_json() -> serde_json::Value {
-    let mut list = get_upstream_provider().list();
+pub(super) fn upstreams_status_json(
+    provider: Option<&dyn pingap_upstream::UpstreamProvider>,
+) -> serde_json::Value {
+    let mut list = provider.map(|p| p.list()).unwrap_or_default();
     list.sort_by(|(a, _), (b, _)| a.cmp(b));
     let upstreams = list
         .into_iter()
@@ -2785,10 +2827,7 @@ fn build_fallback_route(
 ) -> Option<ServerLocationRoute> {
     let server = config.servers.get(server_name)?;
     let raw_items = server.locations.as_deref().unwrap_or_default();
-    let items = crate::server_locations::order_location_names(
-        raw_items,
-        &config.locations,
-    );
+    let items = order_location_names(raw_items, &config.locations);
     Some(ServerLocationRoute::build(items, |loc_name| {
         let conf = config.locations.get(loc_name)?;
         Location::new(loc_name, conf).ok().map(Arc::new)
@@ -2964,10 +3003,13 @@ impl AdminServe {
         let (req_header, normalized_path) = build_synthetic_request(&params)?;
         let host = get_host(&req_header).unwrap_or_default().to_string();
 
-        let route = new_server_locations_provider()
-            .get(&server)
+        let runtime = self.runtime();
+        let route = runtime
+            .as_ref()
+            .and_then(|rt| rt.server_locations_provider().get(&server))
             .or_else(|| build_fallback_route(&server, &config).map(Arc::new));
-        let location_provider = new_location_provider();
+        let location_provider =
+            runtime.as_ref().map(|rt| rt.location_provider());
         let mut matched = None;
         let mut candidates = Vec::new();
         if let Some(route) = route {
@@ -2981,7 +3023,9 @@ impl AdminServe {
                 let location = match route.location(idx) {
                     Some(loc) => Some(loc),
                     None => {
-                        looked_up = location_provider.get(name);
+                        looked_up = location_provider
+                            .as_ref()
+                            .and_then(|lp| lp.get(name));
                         looked_up.as_ref()
                     },
                 };
@@ -3028,8 +3072,10 @@ impl AdminServe {
     }
 }
 
-pub(super) fn certificates_json() -> serde_json::Value {
-    let certificates = new_certificate_provider().list();
+pub(super) fn certificates_json(
+    provider: Option<&dyn pingap_certificate::CertificateProvider>,
+) -> serde_json::Value {
+    let certificates = provider.map(|p| p.list()).unwrap_or_default();
     serde_json::to_value(certificate_infos(&certificates))
         .unwrap_or_else(|_| json!({}))
 }
@@ -3247,17 +3293,13 @@ pub(super) fn register() {
 }
 
 #[cfg(test)]
-pub(super) static ROUTE_SIM_TEST_LOCK: LazyLock<tokio::sync::Mutex<()>> =
-    LazyLock::new(|| tokio::sync::Mutex::new(()));
-
-#[cfg(test)]
 pub(super) mod tests {
     use super::{
         AdminAsset, AdminServe, EmbeddedStaticFile, api_route,
         certificate_infos, handle_request_admin, local_ca_cert_response,
         token_time_is_current,
     };
-    use crate::config_manager::try_init_config_manager;
+    use crate::runtime::ProxyRuntime;
     use hex::ToHex;
     use http::header;
     use pingap_config::PluginConf;
@@ -3273,22 +3315,17 @@ pub(super) mod tests {
     #[test]
     fn test_admin_params() {
         let file = tempfile::NamedTempFile::with_suffix(".toml").unwrap();
-        try_init_config_manager(&file.path().to_string_lossy()).unwrap();
         // spellchecker:off
-        let params = AdminServe::try_from(
-            &toml::from_str::<PluginConf>(
-                r#"
-    category = "admin"
+        let (params, _manager) = new_admin_on(
+            file.path(),
+            r#"
     path = "/"
     authorizations = [
         "YWRtaW46MTIzMTIz",
         "cGluZ2FwOjEyMzEyMw=="
     ]
     "#,
-            )
-            .unwrap(),
-        )
-        .unwrap();
+        );
         // spellchecker:on
         assert_eq!(
             "admin:123123,pingap:123123",
@@ -3302,18 +3339,21 @@ pub(super) mod tests {
         assert_eq!("request", params.plugin_step.to_string());
         assert_eq!("/", params.path);
 
-        let result = AdminServe::try_from(
-            &toml::from_str::<PluginConf>(
-                r#"
+        let rt = params.runtime().unwrap();
+        let result = rt.with_plugin_scope(|| {
+            AdminServe::try_from(
+                &toml::from_str::<PluginConf>(
+                    r#"
     category = "admin"
     path = "/"
     authorizations = [
         "123",
     ]
     "#,
+                )
+                .unwrap(),
             )
-            .unwrap(),
-        );
+        });
 
         assert_eq!(
             "Plugin basic_auth, base64 decode error Invalid padding",
@@ -3444,19 +3484,14 @@ pub(super) mod tests {
     #[tokio::test]
     async fn test_admin_requires_auth_for_api_only() {
         let file = tempfile::NamedTempFile::with_suffix(".toml").unwrap();
-        try_init_config_manager(&file.path().to_string_lossy()).unwrap();
         // spellchecker:off
-        let admin = AdminServe::try_from(
-            &toml::from_str::<PluginConf>(
-                r#"
-    category = "admin"
+        let (admin, _) = new_admin_on(
+            file.path(),
+            r#"
     path = "/"
     authorizations = ["YWRtaW46MTIzMTIz"]
     "#,
-            )
-            .unwrap(),
-        )
-        .unwrap();
+        );
         // spellchecker:on
 
         let status = async |req: &str| {
@@ -3546,20 +3581,15 @@ pub(super) mod tests {
     #[tokio::test]
     async fn test_admin_refuses_a_token_from_the_future() {
         let file = tempfile::NamedTempFile::with_suffix(".toml").unwrap();
-        try_init_config_manager(&file.path().to_string_lossy()).unwrap();
         // spellchecker:off
-        let admin = AdminServe::try_from(
-            &toml::from_str::<PluginConf>(
-                r#"
-    category = "admin"
+        let (admin, _) = new_admin_on(
+            file.path(),
+            r#"
     path = "/"
     authorizations = ["YWRtaW46MTIzMTIz"]
     ip_fail_limit = 2
     "#,
-            )
-            .unwrap(),
-        )
-        .unwrap();
+        );
         // spellchecker:on
         let request = async |password: &str, issued_at: u64| {
             let mut hasher = Sha256::new();
@@ -3787,19 +3817,14 @@ pub(super) mod tests {
     #[tokio::test]
     async fn test_admin_path_prefix() {
         let file = tempfile::NamedTempFile::with_suffix(".toml").unwrap();
-        try_init_config_manager(&file.path().to_string_lossy()).unwrap();
         // spellchecker:off
-        let admin = AdminServe::try_from(
-            &toml::from_str::<PluginConf>(
-                r#"
-    category = "admin"
+        let (admin, _) = new_admin_on(
+            file.path(),
+            r#"
     path = "/pingap/"
     authorizations = ["YWRtaW46MTIzMTIz"]
     "#,
-            )
-            .unwrap(),
-        )
-        .unwrap();
+        );
         // spellchecker:on
         let status = async |path: &str| {
             let mut session =
@@ -3823,14 +3848,20 @@ pub(super) mod tests {
     #[test]
     fn test_admin_rejects_malformed_authorization() {
         let file = tempfile::NamedTempFile::with_suffix(".toml").unwrap();
-        try_init_config_manager(&file.path().to_string_lossy()).unwrap();
-        let new_admin = |authorization: &str| {
-            AdminServe::try_from(
-                &toml::from_str::<PluginConf>(&format!(
-                    "category = \"admin\"\nauthorizations = [\"{authorization}\"]"
-                ))
+        let manager = Arc::new(
+            pingap_config::new_config_manager(&file.path().to_string_lossy())
                 .unwrap(),
-            )
+        );
+        let rt = ProxyRuntime::new(manager, None, None, false);
+        let new_admin = |authorization: &str| {
+            rt.with_plugin_scope(|| {
+                AdminServe::try_from(
+                    &toml::from_str::<PluginConf>(&format!(
+                        "category = \"admin\"\nauthorizations = [\"{authorization}\"]"
+                    ))
+                    .unwrap(),
+                )
+            })
             .map(|admin| admin.authorizations.len())
             .map_err(|e| e.to_string())
         };
@@ -3855,22 +3886,37 @@ pub(super) mod tests {
     /// An admin without credentials on a config file of its own. The
     /// manager the plugin is built with is the one of the process, shared
     /// by every test; a test that writes gets its own.
+    fn try_admin_from_conf(
+        manager: Arc<pingap_config::ConfigManager>,
+        conf: &PluginConf,
+    ) -> super::Result<AdminServe> {
+        let rt = ProxyRuntime::new(manager, None, None, false);
+        rt.with_plugin_scope(|| {
+            let mut admin = AdminServe::try_from(conf)?;
+            admin.test_runtime = Some(rt.clone());
+            Ok(admin)
+        })
+    }
+
+    pub(crate) fn new_admin_with_manager(
+        manager: Arc<pingap_config::ConfigManager>,
+        conf: &str,
+    ) -> AdminServe {
+        let parsed = toml::from_str::<PluginConf>(&format!(
+            "category = \"admin\"\n{conf}"
+        ))
+        .unwrap();
+        try_admin_from_conf(manager, &parsed).unwrap()
+    }
+
     fn new_admin_on(
         file: &std::path::Path,
         conf: &str,
     ) -> (AdminServe, Arc<pingap_config::ConfigManager>) {
-        try_init_config_manager(&file.to_string_lossy()).unwrap();
-        let mut admin = AdminServe::try_from(
-            &toml::from_str::<PluginConf>(&format!(
-                "category = \"admin\"\n{conf}"
-            ))
-            .unwrap(),
-        )
-        .unwrap();
         let manager = Arc::new(
             pingap_config::new_config_manager(&file.to_string_lossy()).unwrap(),
         );
-        admin.manager = manager.clone();
+        let admin = new_admin_with_manager(manager.clone(), conf);
         (admin, manager)
     }
 
@@ -4095,14 +4141,20 @@ pub(super) mod tests {
         // one up and passed when another had: run alone, or ahead of the
         // others, it failed.
         let file = tempfile::NamedTempFile::with_suffix(".toml").unwrap();
-        try_init_config_manager(&file.path().to_string_lossy()).unwrap();
-        let new = |conf: &str| {
-            AdminServe::try_from(
-                &toml::from_str::<PluginConf>(&format!(
-                    "category = \"admin\"\n{conf}"
-                ))
+        let manager = Arc::new(
+            pingap_config::new_config_manager(&file.path().to_string_lossy())
                 .unwrap(),
-            )
+        );
+        let rt = ProxyRuntime::new(manager, None, None, false);
+        let new = |conf: &str| {
+            rt.with_plugin_scope(|| {
+                AdminServe::try_from(
+                    &toml::from_str::<PluginConf>(&format!(
+                        "category = \"admin\"\n{conf}"
+                    ))
+                    .unwrap(),
+                )
+            })
             .map(|admin| admin.has_credentials())
             .map_err(|e| e.to_string())
         };
@@ -4644,11 +4696,7 @@ path = "/api"
     #[tokio::test]
     async fn test_config_history_without_name() {
         let file = tempfile::NamedTempFile::with_suffix(".toml").unwrap();
-        try_init_config_manager(&file.path().to_string_lossy()).unwrap();
-        let admin = AdminServe::try_from(
-            &toml::from_str::<PluginConf>(r#"category = "admin""#).unwrap(),
-        )
-        .unwrap();
+        let (admin, _) = new_admin_on(file.path(), "");
 
         let mock_io = Builder::new()
             .read(b"GET /api/config-history/upstream HTTP/1.1\r\n\r\n")
@@ -5022,13 +5070,13 @@ locations = ["api_canary", "api_default"]
             .to_pingap_config(false)
             .unwrap();
         manager.set_current_config(cfg.clone());
-        let _sim_lock = super::ROUTE_SIM_TEST_LOCK.lock().await;
-        crate::locations::try_init_locations(&cfg.locations).unwrap();
-        crate::server_locations::try_init_server_locations(
+        let rt = admin.runtime().unwrap();
+        rt.location_store().try_init(&cfg.locations).unwrap();
+        rt.server_locations_store().try_init(
             &cfg.servers,
             &cfg.locations,
-        )
-        .unwrap();
+            rt.location_store(),
+        );
 
         let (code, body) = post(
             &admin,
@@ -5095,13 +5143,13 @@ locations = ["items_all", "items_read"]
             .to_pingap_config(false)
             .unwrap();
         manager.set_current_config(cfg.clone());
-        let _sim_lock = super::ROUTE_SIM_TEST_LOCK.lock().await;
-        crate::locations::try_init_locations(&cfg.locations).unwrap();
-        crate::server_locations::try_init_server_locations(
+        let rt = admin.runtime().unwrap();
+        rt.location_store().try_init(&cfg.locations).unwrap();
+        rt.server_locations_store().try_init(
             &cfg.servers,
             &cfg.locations,
-        )
-        .unwrap();
+            rt.location_store(),
+        );
 
         let (code, get_body) = post(
             &admin,
@@ -6922,20 +6970,20 @@ header = "Authorization"
 
         // 2. GET /api/upstreams/status returns live upstream & backend stats.
         {
-            let _upstream_lock =
-                crate::upstreams::UPSTREAM_PROVIDER_TEST_LOCK.lock().await;
+            let rt = admin2.runtime().unwrap();
             let up_conf = pingap_config::UpstreamConf {
                 addrs: vec!["127.0.0.1:5000".to_string()],
                 ..Default::default()
             };
-            crate::upstreams::try_init_upstreams(
-                &std::collections::HashMap::from([(
-                    "status_test_up".to_string(),
-                    up_conf,
-                )]),
-                None,
-            )
-            .unwrap();
+            rt.upstream_store()
+                .try_init(
+                    &std::collections::HashMap::from([(
+                        "status_test_up".to_string(),
+                        up_conf,
+                    )]),
+                    None,
+                )
+                .unwrap();
             let (up_code, up_body) =
                 req_on(&admin2, "GET", "/api/upstreams/status", &ro_auth, "")
                     .await;
@@ -7133,7 +7181,6 @@ header = "Authorization"
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("init.toml");
         std::fs::write(&file, "").unwrap();
-        try_init_config_manager(&file.to_string_lossy()).unwrap();
 
         let b64 = pingap_util::base64_encode;
         let auth_body = format!(
@@ -7172,12 +7219,10 @@ header = "Authorization"
         }
 
         // 1. Empty memory config manager refuses snapshot creation with 400.
-        let mut empty_admin = AdminServe::try_from(
-            &toml::from_str::<PluginConf>(&auth_conf).unwrap(),
-        )
-        .unwrap();
-        empty_admin.manager =
-            Arc::new(pingap_config::new_memory_config_manager("", None));
+        let empty_admin = new_admin_with_manager(
+            Arc::new(pingap_config::new_memory_config_manager("", None)),
+            &auth_body,
+        );
         let (empty_code, _) = req_on(
             &empty_admin,
             "POST",
@@ -7206,13 +7251,13 @@ category = "jwt"
 secret = "jwt-mem-secret"
 header = "Authorization"
 "#;
-        let mut mem_admin = AdminServe::try_from(
+        let mem_mgr =
+            Arc::new(pingap_config::new_memory_config_manager(initial, None));
+        let mem_admin = try_admin_from_conf(
+            mem_mgr.clone(),
             &toml::from_str::<PluginConf>(&auth_conf).unwrap(),
         )
         .unwrap();
-        let mem_mgr =
-            Arc::new(pingap_config::new_memory_config_manager(initial, None));
-        mem_admin.manager = mem_mgr.clone();
 
         let (c_code, c_body) = req_on(
             &mem_admin,
@@ -7678,9 +7723,6 @@ header = "Authorization"
     #[tokio::test]
     async fn test_upstreams_status_circuit_states_stats_extra_addrs_and_method()
     {
-        let _upstream_lock =
-            crate::upstreams::UPSTREAM_PROVIDER_TEST_LOCK.lock().await;
-
         assert_eq!("closed", super::circuit_state_name(0));
         assert_eq!("open", super::circuit_state_name(1));
         assert_eq!("half_open", super::circuit_state_name(2));
@@ -7695,6 +7737,7 @@ header = "Authorization"
         );
         let ro_auth = signed("bob", "pw-b");
         let (admin, _mgr) = new_admin_on(file.path(), &auth_conf);
+        let rt = admin.runtime().unwrap();
 
         let up_conf = pingap_config::UpstreamConf {
             addrs: vec!["127.0.0.1:5100".to_string()],
@@ -7703,15 +7746,17 @@ header = "Authorization"
             circuit_break_open_duration: Some(Duration::from_millis(60)),
             ..Default::default()
         };
-        crate::upstreams::try_init_upstreams(
-            &std::collections::HashMap::from([("cb_up".to_string(), up_conf)]),
-            None,
-        )
-        .unwrap();
-
-        let up = crate::upstreams::get_upstream_provider()
-            .get("cb_up")
+        rt.upstream_store()
+            .try_init(
+                &std::collections::HashMap::from([(
+                    "cb_up".to_string(),
+                    up_conf,
+                )]),
+                None,
+            )
             .unwrap();
+
+        let up = rt.upstream_provider().get("cb_up").unwrap();
         // Record failure for primary backend (trips circuit -> open) AND for an
         // extra address not present in the static backend pool (tests `extra_addrs`).
         up.record_tcp_connect_result("127.0.0.1:5100", false);
@@ -8307,12 +8352,11 @@ tokens = ["rw:{rw_hash}"]
             pingap_util::base64_encode("admin:secret123"),
         ))
         .unwrap();
-        let mut admin = AdminServe::try_from(&conf).unwrap();
-        admin.manager = manager;
+        let admin = try_admin_from_conf(manager.clone(), &conf).unwrap();
 
         // Invalid Base32 totp_secret fails config construction.
         conf.insert("totp_secret".to_string(), "111!".into());
-        assert!(AdminServe::try_from(&conf).is_err());
+        assert!(try_admin_from_conf(manager, &conf).is_err());
 
         let now = pingap_core::now_sec();
         let ts = now.to_string();
@@ -8479,8 +8523,7 @@ readonly_tokens = ["ro:{ro_hash}"]
 "#
         ))
         .unwrap();
-        let mut admin = AdminServe::try_from(&conf).unwrap();
-        admin.manager = manager;
+        let admin = try_admin_from_conf(manager, &conf).unwrap();
         let rw_auth = format!("Bearer {rw_tok}");
         let ro_auth = format!("Bearer {ro_tok}");
 
@@ -8766,8 +8809,8 @@ tokens = ["rw:{tok_hash}"]
 "#
         ))
         .unwrap();
-        let mut tok_admin = AdminServe::try_from(&tok_conf).unwrap();
-        tok_admin.manager = manager.clone();
+        let tok_admin =
+            try_admin_from_conf(manager.clone(), &tok_conf).unwrap();
         let tok_basic = call_with_headers(
             &tok_admin,
             "GET",
@@ -8790,8 +8833,7 @@ authorizations = ["{}"]
             pingap_util::base64_encode("totp_replay_user:pw-old"),
         ))
         .unwrap();
-        let mut admin = AdminServe::try_from(&conf).unwrap();
-        admin.manager = manager.clone();
+        let admin = try_admin_from_conf(manager.clone(), &conf).unwrap();
 
         let now = pingap_core::now_sec();
         let ts = now.to_string();
@@ -8880,8 +8922,8 @@ authorizations = ["{}"]
             pingap_util::base64_encode("totp_replay_user:pw-new"),
         ))
         .unwrap();
-        let mut rotated_admin = AdminServe::try_from(&rotated_conf).unwrap();
-        rotated_admin.manager = manager;
+        let rotated_admin =
+            try_admin_from_conf(manager, &rotated_conf).unwrap();
         let new_hash =
             Sha256::digest(format!("totp_replay_user:pw-new:{ts}").as_bytes())
                 .encode_hex::<String>();
@@ -8959,8 +9001,7 @@ readonly_tokens = ["ro:{}"]
             Sha256::digest(ro_tok.as_bytes()).encode_hex::<String>(),
         ))
         .unwrap();
-        let mut admin = AdminServe::try_from(&conf).unwrap();
-        admin.manager = manager;
+        let admin = try_admin_from_conf(manager, &conf).unwrap();
         let ro_auth = format!("Bearer {ro_tok}");
         let rw_auth = format!("Bearer {rw_tok}");
 
@@ -9085,27 +9126,22 @@ readonly_tokens = ["ro:{}"]
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("pingap.toml");
         std::fs::write(&file, "[basic]\nname = \"auth-flag\"\n").unwrap();
-        try_init_config_manager(&file.to_string_lossy()).unwrap();
         let manager = Arc::new(
             pingap_config::new_file_config_manager(file.to_str().unwrap())
                 .unwrap(),
         );
 
-        let build_admin = |body: &str| {
-            let conf = toml::from_str::<PluginConf>(body).unwrap();
-            let mut admin = AdminServe::try_from(&conf).unwrap();
-            admin.manager = manager.clone();
-            admin
-        };
+        let build_admin =
+            |body: &str| new_admin_with_manager(manager.clone(), body);
 
         // Unauthenticated admin reports admin_auth_enabled: false.
-        let open_admin = build_admin("category = \"admin\"\npath = \"/\"\n");
+        let open_admin = build_admin("path = \"/\"\n");
         let open_json = open_admin.basic_info_json(false).await.unwrap();
         assert_eq!(false, open_json["admin_auth_enabled"]);
 
         // Basic authorization reports admin_auth_enabled: true.
         let auth_admin = build_admin(&format!(
-            "category = \"admin\"\npath = \"/\"\nauthorizations = [\"{}\"]\n",
+            "path = \"/\"\nauthorizations = [\"{}\"]\n",
             pingap_util::base64_encode("rw:pw"),
         ));
         let auth_json = auth_admin.basic_info_json(false).await.unwrap();
@@ -9115,14 +9151,14 @@ readonly_tokens = ["ro:{}"]
         let rw_tok = Sha256::digest(b"rw-tok").encode_hex::<String>();
         let ro_tok = Sha256::digest(b"ro-tok").encode_hex::<String>();
         let tok_admin = build_admin(&format!(
-            "category = \"admin\"\npath = \"/\"\ntokens = [\"rw:{rw_tok}\"]\nreadonly_tokens = [\"ro:{ro_tok}\"]\n",
+            "path = \"/\"\ntokens = [\"rw:{rw_tok}\"]\nreadonly_tokens = [\"ro:{ro_tok}\"]\n",
         ));
         let tok_json = tok_admin.basic_info_json(false).await.unwrap();
         assert_eq!(true, tok_json["admin_auth_enabled"]);
 
         // Also cover readonly_authorizations and readonly_tokens independently.
         let mut ro_auth_admin = build_admin(&format!(
-            "category = \"admin\"\npath = \"/\"\nauthorizations = [\"{}\"]\nreadonly_authorizations = [\"{}\"]\n",
+            "path = \"/\"\nauthorizations = [\"{}\"]\nreadonly_authorizations = [\"{}\"]\n",
             pingap_util::base64_encode("rw:pw"),
             pingap_util::base64_encode("ro:pw"),
         ));
@@ -9264,26 +9300,18 @@ addrs = ["10.9.9.9:9999"]
         // Verify HTTP handler allowlist allows read_only and returns 200 JSON.
         let cfg_file = tempdir.path().join("pingap.toml");
         std::fs::write(&cfg_file, "[basic]\nname = \"docker-http\"\n").unwrap();
-        try_init_config_manager(&cfg_file.to_string_lossy()).unwrap();
-        let manager = Arc::new(
-            pingap_config::new_file_config_manager(cfg_file.to_str().unwrap())
-                .unwrap(),
-        );
         let rw_tok = "rw-docker-tok";
         let ro_tok = "ro-docker-tok";
-        let admin_conf = toml::from_str::<PluginConf>(&format!(
+        let admin_conf = format!(
             r#"
-category = "admin"
 path = "/"
 tokens = ["rw:{}"]
 readonly_tokens = ["ro:{}"]
 "#,
             Sha256::digest(rw_tok.as_bytes()).encode_hex::<String>(),
             Sha256::digest(ro_tok.as_bytes()).encode_hex::<String>(),
-        ))
-        .unwrap();
-        let mut admin = AdminServe::try_from(&admin_conf).unwrap();
-        admin.manager = manager;
+        );
+        let (admin, _manager) = new_admin_on(&cfg_file, &admin_conf);
 
         let ro_http = call_with_headers(
             &admin,
@@ -9316,17 +9344,7 @@ readonly_tokens = ["ro:{}"]
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("pingap.toml");
         std::fs::write(&file, "[basic]\nname = \"builtin-check\"\n").unwrap();
-        try_init_config_manager(&file.to_string_lossy()).unwrap();
-        let manager = Arc::new(
-            pingap_config::new_file_config_manager(file.to_str().unwrap())
-                .unwrap(),
-        );
-        let conf = toml::from_str::<PluginConf>(
-            "category = \"admin\"\npath = \"/\"\n",
-        )
-        .unwrap();
-        let mut admin = AdminServe::try_from(&conf).unwrap();
-        admin.manager = manager;
+        let (admin, _manager) = new_admin_on(&file, "path = \"/\"\n");
 
         let resp =
             call_with_headers(&admin, "GET", "/api/basic", &[], "").await;

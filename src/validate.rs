@@ -458,23 +458,26 @@ pub fn validate_upstreams(config: &PingapConfig) -> Result<(), Box<dyn Error>> {
 /// construction error, an unknown category included, is treated as fatal.
 pub fn validate_plugins(config: &PingapConfig) -> Result<(), Box<dyn Error>> {
     let factory = crate::plugin::plugin_factory();
-    for (name, conf) in config.plugins.iter() {
-        match factory.create(conf) {
-            Ok(_) => {},
-            Err(e) if plugin::is_unavailable_in_build(&e) => {
-                warn!(
-                    target: LOG_TARGET,
-                    name = %name,
-                    error = %e,
-                    "plugin category is unavailable in this build, skipping validation"
-                );
-            },
-            Err(e) => {
-                return Err(format!("plugin \"{name}\" is invalid: {e}").into());
-            },
+    let ephemeral = crate::runtime::ProxyRuntime::ephemeral();
+    ephemeral.with_plugin_scope_if_unset(|| {
+        for (name, conf) in config.plugins.iter() {
+            match factory.create(conf) {
+                Ok(_) => {},
+                Err(e) if plugin::is_unavailable_in_build(&e) => {
+                    warn!(
+                        target: LOG_TARGET,
+                        name = %name,
+                        error = %e,
+                        "plugin category is unavailable in this build, skipping validation"
+                    );
+                },
+                Err(e) => {
+                    return Err(format!("plugin \"{name}\" is invalid: {e}").into());
+                },
+            }
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Loads each certificate that has both its parts the way the certificate
@@ -513,8 +516,7 @@ pub fn validate_servers(config: &PingapConfig) -> Result<(), Box<dyn Error>> {
     // What a server is handed and only uses once it serves.
     let pingora_conf =
         Arc::new(pingora::server::configuration::ServerConf::default());
-    let config_manager =
-        Arc::new(pingap_config::new_memory_config_manager("", None));
+    let runtime = crate::runtime::ProxyRuntime::ephemeral();
     for server_conf in pingap_proxy::parse_from_conf(config.clone()) {
         let name = server_conf.name.clone();
         // A sampler that is not known would be every request traced.
@@ -523,17 +525,7 @@ pub fn validate_servers(config: &PingapConfig) -> Result<(), Box<dyn Error>> {
             pingap_otel::validate_endpoint(otlp_exporter)
                 .map_err(|e| format!("server \"{name}\" is invalid: {e}"))?;
         }
-        let ctx = pingap_proxy::AppContext {
-            logger: None,
-            config_manager: config_manager.clone(),
-            server_locations_provider:
-                crate::server_locations::new_server_locations_provider(),
-            location_provider: crate::locations::new_location_provider(),
-            upstream_provider: crate::upstreams::new_upstream_provider(),
-            plugin_provider: plugin::new_plugin_provider(),
-            certificate_provider: crate::certificates::new_certificate_provider(
-            ),
-        };
+        let ctx = runtime.app_context(None);
         pingap_proxy::Server::new(&server_conf, ctx)
             .and_then(|server| server.check(pingora_conf.clone()))
             .map_err(|e| format!("server \"{name}\" is invalid: {e}"))?;
@@ -549,17 +541,9 @@ pub fn validate_streams(config: &PingapConfig) -> Result<(), Box<dyn Error>> {
     }
     let server_conf =
         Arc::new(pingora::server::configuration::ServerConf::default());
-    let stream_provider = crate::streams::new_stream_provider();
-    let upstream_provider = crate::upstreams::new_upstream_provider();
-    let certificate_provider = crate::certificates::new_certificate_provider();
+    let runtime = crate::runtime::ProxyRuntime::ephemeral();
     for (name, stream_conf) in config.streams.iter() {
-        let ctx = pingap_proxy::StreamContext {
-            stream_provider: stream_provider.clone(),
-            upstream_provider: upstream_provider.clone(),
-            certificate_provider: certificate_provider.clone(),
-            server_conf: server_conf.clone(),
-            logger: None,
-        };
+        let ctx = runtime.stream_context(server_conf.clone(), None);
         pingap_proxy::StreamServer::new(name.clone(), stream_conf.clone(), ctx)
             .and_then(|server| server.check())
             .map_err(|e| format!("stream \"{name}\" is invalid: {e}"))?;
@@ -833,8 +817,8 @@ fn plugins_cluster_sync_without_event_bus(
     config: &PingapConfig,
 ) -> Vec<String> {
     let has_event_bus = !CONTROL_PANEL.load(Ordering::Relaxed)
-        && crate::config_manager::get_config_manager()
-            .is_ok_and(|m| m.support_events());
+        && crate::runtime::ProxyRuntime::try_process_default()
+            .is_some_and(|rt| rt.config_manager().support_events());
     plugins_cluster_sync_without_event_bus_for(config, has_event_bus)
 }
 

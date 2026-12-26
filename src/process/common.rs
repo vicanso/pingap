@@ -574,8 +574,10 @@ where
     T: Send + 'static,
     F: FnOnce(&PingapConfig) -> Result<T, String> + Send + 'static,
 {
-    let manager = crate::config_manager::get_config_manager()
-        .map_err(|e| e.to_string())?;
+    let manager = crate::runtime::ProxyRuntime::try_process_default()
+        .ok_or_else(|| "config manager not initialized".to_string())?
+        .config_manager()
+        .clone();
     let document = manager.load_all().await.map_err(|e| e.to_string())?;
     // Off this thread: a `$FILE:` reference is read from disk.
     tokio::task::spawn_blocking(move || {

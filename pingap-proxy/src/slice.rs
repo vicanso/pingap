@@ -2663,6 +2663,7 @@ category = "cache"
                 upstream_provider: Arc::new(OneUpstream(upstream)),
                 plugin_provider: Arc::new(OnePlugin(plugin)),
                 certificate_provider: Arc::new(EmptyCerts),
+                listeners: crate::ListenerRegistry::new(),
             },
         )
         .unwrap();

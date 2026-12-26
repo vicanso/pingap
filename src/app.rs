@@ -12,24 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::certificates::{new_certificate_provider, try_update_certificates};
-use crate::config_manager::{
-    get_config_manager, try_init_config_manager, try_init_memory_config_manager,
-};
-use crate::locations::new_location_provider;
-use crate::locations::try_init_locations;
-use crate::plugin::new_plugin_provider;
 use crate::process::{
     get_admin_addr, get_start_time, new_auto_restart_service,
     new_observer_service, set_admin_addr,
 };
-use crate::server_locations::new_server_locations_provider;
-use crate::server_locations::try_init_server_locations;
-use crate::streams::new_stream_provider;
-use crate::streams::try_init_streams;
-use crate::upstreams::new_upstream_provider;
-use crate::upstreams::{effective_upstreams_for_config, try_init_upstreams};
+use crate::runtime::{ProxyRuntime, effective_upstreams_for_config};
 use crate::{plugin, process, quick_start, validate, webhook};
+use arc_swap::ArcSwap;
 use bytes::BytesMut;
 use clap::Parser;
 use crossbeam_channel::Receiver;
@@ -42,8 +31,10 @@ use pingap_certificate::{
     validate_dual_certificate_client_auth, validate_servers_tls_for_backend,
     validate_streams_tls_for_backend,
 };
-use pingap_config::PingapConfig;
-use pingap_config::{ConfigManager, ETCD_PROTOCOL};
+use pingap_config::{
+    ConfigManager, ETCD_PROTOCOL, PingapConfig, new_config_manager,
+    new_memory_config_manager,
+};
 use pingap_core::BackgroundTaskService;
 use pingap_logger::parse_access_log_directive;
 use pingap_logger::{
@@ -57,7 +48,7 @@ use pingap_performance::{
     set_metrics_certificate_provider, set_metrics_location_provider,
     set_metrics_upstream_provider,
 };
-use pingap_proxy::{AppContext, Server, ServerConf, parse_from_conf};
+use pingap_proxy::{Server, ServerConf, parse_from_conf};
 use pingap_upstream::new_upstream_health_check_task;
 use pingora::server;
 use pingora::server::configuration::Opt;
@@ -845,9 +836,17 @@ fn run_admin_node(args: Args) -> Result<(), Box<dyn Error>> {
     // manager comes first. The other way round the plugin was never created
     // and this node answered 404 to everything.
     let config_manager =
-        try_init_config_manager(&args.conf.clone().unwrap_or_default())?;
-    let (_, error) =
-        plugin::try_init_plugins(&HashMap::from([(name, proxy_plugin_info)]));
+        Arc::new(new_config_manager(&args.conf.clone().unwrap_or_default())?);
+    let runtime =
+        ProxyRuntime::new(config_manager.clone(), None, get_admin_addr(), true);
+    ProxyRuntime::install_process_default(&runtime);
+    let (_, error) = runtime.with_plugin_scope(|| {
+        runtime.plugin_store().try_init(
+            &HashMap::from([(name, proxy_plugin_info)]),
+            None,
+            runtime.location_store(),
+        )
+    });
     if !error.is_empty() {
         return Err(format!("init plugins fail: {error}").into());
     }
@@ -875,15 +874,7 @@ fn run_admin_node(args: Args) -> Result<(), Box<dyn Error>> {
         validate::new_trusted_proxies_service(config_manager.clone());
     let service_name = trusted_proxies.name().to_string();
     my_server.add_service(background_service(&service_name, trusted_proxies));
-    let ctx = AppContext {
-        server_locations_provider: new_server_locations_provider(),
-        location_provider: new_location_provider(),
-        upstream_provider: new_upstream_provider(),
-        plugin_provider: new_plugin_provider(),
-        certificate_provider: new_certificate_provider(),
-        config_manager,
-        logger: None,
-    };
+    let ctx = runtime.app_context(None);
     let ps = Server::new(&server_conf, ctx)?;
     let services = ps.run(my_server.configuration.clone())?;
     // See run(): bootstrap as a service, with the listener depending on it so
@@ -901,6 +892,7 @@ fn run_admin_node(args: Args) -> Result<(), Box<dyn Error>> {
     info!(target: LOG_TARGET, "Admin node server is running");
     let _ = get_start_time();
 
+    let _ = &runtime;
     // `run`, not `run_forever`: it returns once the runtimes have exited.
     // A fast stop (SIGINT) never runs the flush service, so the same flush
     // runs once more here. This path writes no exit mark.
@@ -1227,15 +1219,15 @@ fn run_with_parsed_args(args: Args) -> Result<(), Box<dyn Error>> {
         {
             quick_start::save_config_blocking(&config, save_path)?;
             println!("saved quick-start config to: {save_path}");
-            try_init_config_manager(save_path)?
+            Arc::new(new_config_manager(save_path)?)
         } else {
-            try_init_memory_config_manager(
+            Arc::new(new_memory_config_manager(
                 &toml::to_string_pretty(&config)?,
                 acme_state_path,
-            )?
+            ))
         }
     } else {
-        try_init_config_manager(&args.conf.clone().unwrap_or_default())?
+        Arc::new(new_config_manager(&args.conf.clone().unwrap_or_default())?)
     };
 
     // Checking or converting a config is not the moment to rewrite it:
@@ -1255,7 +1247,7 @@ fn run_with_parsed_args(args: Args) -> Result<(), Box<dyn Error>> {
     } else {
         pingap_config::MissingReference::Refuse
     };
-    let r = get_config(get_config_manager()?, !read_only, missing_reference);
+    let r = get_config(config_manager.clone(), !read_only, missing_reference);
     // A broken config is fatal on its own, but not with `--admin`: the admin
     // server has to come up so the configuration can be repaired through it.
     // Starting on an empty config is indistinguishable from a healthy server
@@ -1291,7 +1283,7 @@ fn run_with_parsed_args(args: Args) -> Result<(), Box<dyn Error>> {
     };
 
     config_manager.set_current_config(config.clone());
-    process::set_static_base_config(&config);
+    pingap_core::set_trusted_proxies(&config.basic.trusted_proxies);
 
     // Convert config to HCL and output. As it is written: with the
     // includes replaced, the output kept the shared fragments and no entry
@@ -1459,17 +1451,38 @@ fn run_with_parsed_args(args: Args) -> Result<(), Box<dyn Error>> {
         process::set_restart_process_command(cmd);
     }
 
+    let current_log_level = Arc::new(ArcSwap::from_pointee(
+        config.basic.log_level.clone().unwrap_or_default(),
+    ));
+    let only_hot_reload = !args.autorestart || process::no_restart().is_some();
+    let runtime = ProxyRuntime::new(
+        config_manager.clone(),
+        Some((reload_handle, current_log_level)),
+        get_admin_addr(),
+        only_hot_reload,
+    );
+    ProxyRuntime::install_process_default(&runtime);
+    runtime.set_static_base_config(&config);
+
     let effective_upstreams = effective_upstreams_for_config(&config);
-    try_init_upstreams(&effective_upstreams, webhook::get_webhook_sender())?;
+    runtime
+        .upstream_store()
+        .try_init(&effective_upstreams, webhook::get_webhook_sender())?;
     // Wire upstreams into Prometheus scrapes for per-backend gauges.
     #[cfg(feature = "tracing")]
-    set_metrics_upstream_provider(new_upstream_provider());
-    try_init_locations(&config.locations)?;
+    set_metrics_upstream_provider(runtime.upstream_provider());
+    runtime.location_store().try_init(&config.locations)?;
     // And the locations, for the series of the ones that are gone.
     #[cfg(feature = "tracing")]
-    set_metrics_location_provider(new_location_provider());
-    try_init_server_locations(&config.servers, &config.locations)?;
-    try_init_streams(&config.streams)?;
+    set_metrics_location_provider(runtime.location_provider());
+    runtime.server_locations_store().try_init(
+        &config.servers,
+        &config.locations,
+        runtime.location_store(),
+    );
+    runtime
+        .stream_store()
+        .try_init(&config.streams, runtime.listeners())?;
     let certificates = config.certificates.clone();
 
     let opt = Opt {
@@ -1584,14 +1597,21 @@ fn run_with_parsed_args(args: Args) -> Result<(), Box<dyn Error>> {
         plugins = plugin::plugin_factory().supported_plugins().join(","),
         "plugins are registered"
     );
-    let (_, error) = plugin::try_init_plugins(&config.plugins);
+    let (_, error) = runtime.with_plugin_scope(|| {
+        runtime.plugin_store().try_init(
+            &config.plugins,
+            runtime.admin_addr().as_deref(),
+            runtime.location_store(),
+        )
+    });
     if !error.is_empty() {
         // A plugin that does not build is fatal: logging it and going on
         // served its locations without it. With the admin server up a
         // fresh start stays, so the config can be repaired through it -
         // the locations naming the plugin reject their requests meanwhile.
         let admin_ready = get_admin_addr().is_some()
-            && new_plugin_provider()
+            && runtime
+                .plugin_provider()
                 .get(plugin::ADMIN_SERVER_PLUGIN)
                 .is_some();
         // Not when this process is to replace a running one. That one is
@@ -1674,7 +1694,7 @@ fn run_with_parsed_args(args: Args) -> Result<(), Box<dyn Error>> {
             OtelService::new(initial_exporters),
         ));
     }
-    let certificate_provider = new_certificate_provider();
+    let certificate_provider = runtime.certificate_provider();
     #[cfg(feature = "tracing")]
     set_metrics_certificate_provider(certificate_provider.clone());
 
@@ -1700,8 +1720,8 @@ fn run_with_parsed_args(args: Args) -> Result<(), Box<dyn Error>> {
             (
                 "performance_metrics".to_string(),
                 new_performance_metrics_log_service(
-                    new_location_provider(),
-                    new_upstream_provider(),
+                    runtime.location_provider(),
+                    runtime.upstream_provider(),
                 ),
             ),
         ],
@@ -1735,22 +1755,28 @@ fn run_with_parsed_args(args: Args) -> Result<(), Box<dyn Error>> {
         );
     }
 
-    let (updated_certificates, errors) = try_update_certificates(&certificates);
-    if !updated_certificates.is_empty() {
+    let cert_report = runtime
+        .certificate_store()
+        .try_update_except(&certificates, |_| false);
+    if !cert_report.updated.is_empty() {
         info!(
             target: LOG_TARGET,
-            updated_certificates = updated_certificates.join(","),
+            updated_certificates = cert_report.updated.join(","),
             "init certificates success"
         );
     }
-    if !errors.is_empty() {
-        error!(target: LOG_TARGET, error = errors, "parse certificate fail");
+    if !cert_report.error_messages.is_empty() {
+        error!(
+            target: LOG_TARGET,
+            error = cert_report.error_messages,
+            "parse certificate fail"
+        );
     }
 
     // What a reload goes by when it is given a certificate of ACME:
     // whether the service above is there to hand it to, and whether a
     // server is there for the http-01 challenge - it cannot add one.
-    process::set_acme_here(acme_enabled, exits_80_server);
+    runtime.set_acme_capabilities(acme_enabled, exits_80_server);
 
     for server_conf in server_conf_list {
         let listen_80_port = listens_on_port_80(&server_conf.addr);
@@ -1759,15 +1785,7 @@ fn run_with_parsed_args(args: Args) -> Result<(), Box<dyn Error>> {
             &mut my_server,
             &mut application_log_paths,
         )?;
-        let ctx = AppContext {
-            server_locations_provider: new_server_locations_provider(),
-            location_provider: new_location_provider(),
-            upstream_provider: new_upstream_provider(),
-            plugin_provider: new_plugin_provider(),
-            certificate_provider: certificate_provider.clone(),
-            config_manager: config_manager.clone(),
-            logger: access_logger,
-        };
+        let ctx = runtime.app_context(access_logger);
         let mut ps = Server::new(&server_conf, ctx)?;
         // Every server on port 80, whether or not a certificate is
         // ordered with the http-01 challenge now: one may be after the
@@ -1810,13 +1828,8 @@ fn run_with_parsed_args(args: Args) -> Result<(), Box<dyn Error>> {
             &mut my_server,
             &mut application_log_paths,
         )?;
-        let ctx = pingap_proxy::StreamContext {
-            stream_provider: new_stream_provider(),
-            upstream_provider: new_upstream_provider(),
-            certificate_provider: certificate_provider.clone(),
-            server_conf: my_server.configuration.clone(),
-            logger: stream_logger,
-        };
+        let ctx = runtime
+            .stream_context(my_server.configuration.clone(), stream_logger);
         let stream_server = pingap_proxy::StreamServer::new(
             name.clone(),
             stream_conf.clone(),
@@ -1867,25 +1880,20 @@ fn run_with_parsed_args(args: Args) -> Result<(), Box<dyn Error>> {
                 "--autorestart only reloads here: what a reload cannot apply is reported, and waits"
             );
         }
-        let only_hot_reload = !args.autorestart || no_restart.is_some();
         if config_manager.support_observer() {
             my_server.add_service(background_service(
                 "observer",
                 new_observer_service(
-                    config_manager.clone(),
-                    reload_handle,
+                    runtime.clone(),
                     auto_restart_check_interval,
-                    only_hot_reload,
                 ),
             ));
         } else {
             my_server.add_service(background_service(
                 "auto_restart",
                 new_auto_restart_service(
-                    config_manager.clone(),
-                    reload_handle,
+                    runtime.clone(),
                     auto_restart_check_interval,
-                    only_hot_reload,
                 ),
             ));
         }
@@ -1896,7 +1904,7 @@ fn run_with_parsed_args(args: Args) -> Result<(), Box<dyn Error>> {
     my_server.add_service(background_service(&name, simple_background_service));
 
     let upstream_health_check_task = new_upstream_health_check_task(
-        new_upstream_provider(),
+        runtime.upstream_provider(),
         Duration::from_secs(10),
         webhook::get_webhook_sender(),
     );
@@ -1917,11 +1925,11 @@ fn run_with_parsed_args(args: Args) -> Result<(), Box<dyn Error>> {
 
     let docker_labels_enabled =
         config.basic.docker_labels_enabled.unwrap_or_default() && !args.cp;
-    process::set_docker_labels_service_running(docker_labels_enabled);
+    runtime.set_docker_labels_reloadable(docker_labels_enabled);
     if docker_labels_enabled {
         my_server.add_service(background_service(
             "docker_labels",
-            process::new_docker_label_service(config_manager.clone()),
+            process::new_docker_label_service(runtime.clone()),
         ));
     }
     if config_manager.support_events() && !args.cp {
@@ -1949,6 +1957,7 @@ fn run_with_parsed_args(args: Args) -> Result<(), Box<dyn Error>> {
     );
     let _ = get_start_time();
 
+    let _ = &runtime;
     // `run`, not `run_forever`: it returns once the runtimes have exited, and
     // a fast shutdown (SIGINT) takes them down without running the flush
     // service, so the webhook gets one more chance to post its last batch

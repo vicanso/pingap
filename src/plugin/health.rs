@@ -15,18 +15,18 @@
 use super::{
     Plugin, get_hash_key, get_int_conf, get_str_conf, get_str_slice_conf,
 };
-use crate::upstreams::new_upstream_provider;
+use crate::runtime::ProxyRuntime;
 use async_trait::async_trait;
 use http::StatusCode;
 use pingap_config::PluginConf;
 use pingap_core::{Ctx, HttpResponse, PluginStep, RequestPluginResult};
 use pingap_plugin::{Error, get_plugin_factory};
-use pingap_upstream::UpstreamProvider;
+use pingap_upstream::{Upstream, UpstreamProvider};
 use pingora::proxy::Session;
 use serde::Serialize;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use tracing::{debug, warn};
 
 static LOG_TARGET: &str = "main::health";
@@ -50,6 +50,19 @@ pub struct Health {
     /// How many healthy backends an upstream needs.
     min_healthy: u32,
     hash_value: String,
+    runtime: Weak<ProxyRuntime>,
+}
+
+struct EmptyUpstreamProvider;
+
+impl UpstreamProvider for EmptyUpstreamProvider {
+    fn get(&self, _name: &str) -> Option<Arc<Upstream>> {
+        None
+    }
+
+    fn list(&self) -> Vec<(String, Arc<Upstream>)> {
+        Vec::new()
+    }
 }
 
 /// What is known of one upstream.
@@ -191,6 +204,10 @@ impl Health {
                 .filter(|name| !name.is_empty())
                 .collect(),
             min_healthy,
+            runtime: ProxyRuntime::resolve_for_plugin()
+                .as_ref()
+                .map(Arc::downgrade)
+                .unwrap_or_default(),
         })
     }
 }
@@ -215,7 +232,12 @@ impl Plugin for Health {
         if session.req_header().uri.path() != self.path {
             return Ok(RequestPluginResult::Skipped);
         }
-        let provider = new_upstream_provider();
+        let provider: Arc<dyn UpstreamProvider> = self
+            .runtime
+            .upgrade()
+            .or_else(ProxyRuntime::try_process_default)
+            .map(|rt| rt.upstream_provider())
+            .unwrap_or_else(|| Arc::new(EmptyUpstreamProvider));
         let readiness = readiness(
             provider.as_ref(),
             &self.upstreams,

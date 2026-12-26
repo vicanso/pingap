@@ -99,15 +99,10 @@ pub use pingora::proxy::Session;
 pub use pingora::{BError, Error as PingoraError, Result as PingoraResult};
 
 mod app;
-mod certificates;
-mod config_manager;
-mod locations;
 mod plugin;
 mod process;
 mod quick_start;
-mod server_locations;
-mod streams;
-mod upstreams;
+mod runtime;
 mod validate;
 mod webhook;
 

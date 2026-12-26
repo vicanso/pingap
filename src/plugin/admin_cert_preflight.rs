@@ -864,6 +864,7 @@ async fn load_config_for_preflight(
 pub(super) async fn handle_cert_preflight_request(
     session: &mut Session,
     manager: &ConfigManager,
+    http_listener_active: bool,
 ) -> pingora::Result<HttpResponse> {
     let body = get_request_body(session).await?;
     let req: CertPreflightRequest = if body.iter().all(u8::is_ascii_whitespace)
@@ -886,7 +887,6 @@ pub(super) async fn handle_cert_preflight_request(
         .unwrap_or_default()
         .trim()
         .is_empty();
-    let (_, http_listener_active) = crate::process::acme_here();
 
     let resolver = |host: String| -> LookupFuture {
         Box::pin(resolve_with_system_dns(host))
@@ -1260,7 +1260,6 @@ global_certificates = true
 
     #[tokio::test]
     async fn test_preflight_http_endpoint_allows_readonly_and_auth() {
-        let _sim_lock = crate::plugin::admin::ROUTE_SIM_TEST_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("pingap.toml");
         std::fs::write(
@@ -1278,12 +1277,12 @@ global_certificates = true
 "#,
         )
         .unwrap();
-        crate::config_manager::try_init_config_manager(&file.to_string_lossy())
-            .unwrap();
         let manager = Arc::new(
             pingap_config::new_file_config_manager(file.to_str().unwrap())
                 .unwrap(),
         );
+        let runtime =
+            crate::runtime::ProxyRuntime::new(manager, None, None, false);
         let rw_tok = "rw-pf-tok";
         let ro_tok = "ro-pf-tok";
         let rw_hash = hex::encode(sha2::Sha256::digest(rw_tok.as_bytes()));
@@ -1297,9 +1296,10 @@ readonly_tokens = ["ro:{ro_hash}"]
 "#
         ))
         .unwrap();
-        let mut admin =
-            crate::plugin::admin::AdminServe::try_from(&admin_conf).unwrap();
-        admin.manager = manager;
+        let mut admin = runtime.with_plugin_scope(|| {
+            crate::plugin::admin::AdminServe::try_from(&admin_conf).unwrap()
+        });
+        admin.test_runtime = Some(runtime);
 
         // Unauthenticated -> 401.
         let unauth = crate::plugin::admin::tests::call_with_headers(

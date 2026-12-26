@@ -804,10 +804,10 @@ impl ConfigManager {
         self.current_config.load().clone()
     }
     pub fn set_current_config(&self, config: PingapConfig) {
-        // Keep the global trusted-proxy set in sync with the active config so
-        // client-IP resolution (X-Forwarded-For handling) is applied on both
-        // boot and every reload without a separate wiring point.
-        pingap_core::set_trusted_proxies(&config.basic.trusted_proxies);
+        // Mutates only this ConfigManager instance; process-global trusted-proxy
+        // synchronization belongs to the runtime effects seam (`ProxyRuntime`)
+        // and control-panel refreshes (`apply_stored_trusted_proxies`).
+        //
         // Once here, not by whoever asks for it: the hash is every entry
         // written out, and the admin's home page asks every five seconds.
         let hash = config.hash().unwrap_or_default();

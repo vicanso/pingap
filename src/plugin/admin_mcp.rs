@@ -255,14 +255,14 @@ pub(super) async fn handle_mcp_request(
     let Some(id) = req.id else {
         return Ok(accepted_empty());
     };
-    let resp = match dispatch_method(
+    let resp = match Box::pin(dispatch_method(
         plugin,
         identity,
         ip,
         &req.method,
         req.params,
         &id,
-    )
+    ))
     .await
     {
         Ok(result) => jsonrpc_result_http(id, result),
@@ -970,7 +970,10 @@ async fn call_read_tool(
                 .unwrap_or_else(|_| json!({}));
             Ok(tool_ok_json(&val))
         },
-        "list_certificates" => Ok(tool_ok_json(&certificates_json())),
+        "list_certificates" => {
+            let certs = plugin.runtime().map(|rt| rt.certificate_provider());
+            Ok(tool_ok_json(&certificates_json(certs.as_deref())))
+        },
         "get_recent_events" => tool_get_recent_events(&args, id),
         "get_recent_requests" => {
             tool_get_recent_requests(&args, identity.read_only, id)
@@ -987,7 +990,10 @@ async fn call_read_tool(
                 plugin.list_config_snapshots(identity.read_only).await;
             Ok(tool_ok_json(&json!({ "snapshots": snapshots })))
         },
-        "get_upstreams_status" => Ok(tool_ok_json(&upstreams_status_json())),
+        "get_upstreams_status" => {
+            let ups = plugin.runtime().map(|rt| rt.upstream_provider());
+            Ok(tool_ok_json(&upstreams_status_json(ups.as_deref())))
+        },
         "get_cache_status" => {
             Ok(tool_ok_json(&cache_status_json(&plugin.manager)))
         },
@@ -1437,6 +1443,7 @@ async fn tool_preview_config_diff(
 ) -> std::result::Result<Value, JsonRpcFailure> {
     let data = req_str(args, "data", id)?;
     match ConfigMutator::mcp(&plugin.manager)
+        .with_capabilities(plugin.capabilities())
         .preview_diff(&data)
         .await
     {
@@ -1488,6 +1495,7 @@ async fn tool_upsert_config(
     })?;
     let condition = parse_expected_digest(args, id)?;
     match ConfigMutator::mcp(&plugin.manager)
+        .with_capabilities(plugin.capabilities())
         .upsert_entry(&category, &name, &buf, condition.as_ref(), dry_run)
         .await
     {
@@ -1547,6 +1555,7 @@ async fn tool_delete_config(
         name.as_str()
     };
     match ConfigMutator::mcp(&plugin.manager)
+        .with_capabilities(plugin.capabilities())
         .delete_entry(&category, effective_name, condition.as_ref(), dry_run)
         .await
     {
@@ -1594,6 +1603,7 @@ async fn tool_quick_site(
         JsonRpcFailure::ok(id.clone(), -32602, format!("Invalid params: {e}"))
     })?;
     match ConfigMutator::mcp(&plugin.manager)
+        .with_capabilities(plugin.capabilities())
         .create_quick_site(&bytes)
         .await
     {
@@ -1633,6 +1643,7 @@ async fn tool_apply_plugin_preset(
         JsonRpcFailure::ok(id.clone(), -32602, format!("Invalid params: {e}"))
     })?;
     match ConfigMutator::mcp(&plugin.manager)
+        .with_capabilities(plugin.capabilities())
         .apply_plugin_preset(&bytes)
         .await
     {
@@ -1830,6 +1841,7 @@ async fn tool_restore_snapshot(
     let snapshot_id = req_str(args, "snapshot_id", id)?;
     let dry_run = opt_bool(args, "dry_run", id)?;
     match ConfigMutator::mcp(&plugin.manager)
+        .with_capabilities(plugin.capabilities())
         .restore_snapshot(&snapshot_id, dry_run)
         .await
     {
@@ -1921,11 +1933,16 @@ async fn handle_resources_read(
             ))
             .unwrap_or_default(),
         ),
-        "pingap://certificates" => (
-            "application/json",
-            serde_json::to_string_pretty(&certificates_json())
+        "pingap://certificates" => {
+            let certs = plugin.runtime().map(|rt| rt.certificate_provider());
+            (
+                "application/json",
+                serde_json::to_string_pretty(&certificates_json(
+                    certs.as_deref(),
+                ))
                 .unwrap_or_default(),
-        ),
+            )
+        },
         _ => return read_schema_resource(uri, id),
     };
     Ok(json!({
@@ -1972,8 +1989,8 @@ fn read_schema_resource(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config_manager::try_init_config_manager;
     use crate::plugin::admin::AdminServe;
+    use crate::runtime::ProxyRuntime;
     use hex::ToHex;
     use pingap_config::{ConfigManager, PingapTomlConfig, PluginConf};
     use pingap_core::Ctx;
@@ -2003,17 +2020,19 @@ mod tests {
         let file = dir.path().join("pingap.toml");
         std::fs::write(&file, toml_body).unwrap();
         let url = format!("{}?enable_history=true", file.to_string_lossy());
-        try_init_config_manager(&url).unwrap();
-        let mut admin = AdminServe::try_from(
-            &toml::from_str::<PluginConf>(&format!(
-                "category = \"admin\"\n{extra_admin_conf}"
-            ))
-            .unwrap(),
-        )
-        .unwrap();
         let manager =
             Arc::new(pingap_config::new_config_manager(&url).unwrap());
-        admin.manager = manager.clone();
+        let rt = ProxyRuntime::new(manager.clone(), None, None, false);
+        let mut admin = rt.with_plugin_scope(|| {
+            AdminServe::try_from(
+                &toml::from_str::<PluginConf>(&format!(
+                    "category = \"admin\"\n{extra_admin_conf}"
+                ))
+                .unwrap(),
+            )
+            .unwrap()
+        });
+        admin.test_runtime = Some(rt);
         (dir, file, admin, manager)
     }
 
@@ -2085,7 +2104,7 @@ mod tests {
             }
         });
         let (status, resp) =
-            mcp_call(admin, Some(auth), &payload.to_string()).await;
+            Box::pin(mcp_call(admin, Some(auth), &payload.to_string())).await;
         assert_eq!(200, status, "{resp}");
         resp
     }
@@ -2565,14 +2584,13 @@ enable_mcp = true
 
         // simulate_route_match (with cookies).
         {
-            let _sim_lock =
-                crate::plugin::admin::ROUTE_SIM_TEST_LOCK.lock().await;
-            crate::locations::try_init_locations(&cfg.locations).unwrap();
-            crate::server_locations::try_init_server_locations(
+            let rt = admin.runtime().unwrap();
+            rt.location_store().try_init(&cfg.locations).unwrap();
+            rt.server_locations_store().try_init(
                 &cfg.servers,
                 &cfg.locations,
-            )
-            .unwrap();
+                rt.location_store(),
+            );
             let sim = parse_tool_json(
                 &tool_call(
                     &admin,
@@ -3336,19 +3354,19 @@ enable_mcp = true
         assert_eq!("mcp-snap", created_snap["remark"]);
 
         {
-            let _upstream_lock =
-                crate::upstreams::UPSTREAM_PROVIDER_TEST_LOCK.lock().await;
-            crate::upstreams::try_init_upstreams(
-                &std::collections::HashMap::from([(
-                    "mcp_up".to_string(),
-                    pingap_config::UpstreamConf {
-                        addrs: vec!["127.0.0.1:5055".to_string()],
-                        ..Default::default()
-                    },
-                )]),
-                None,
-            )
-            .unwrap();
+            let rt = admin.runtime().unwrap();
+            rt.upstream_store()
+                .try_init(
+                    &std::collections::HashMap::from([(
+                        "mcp_up".to_string(),
+                        pingap_config::UpstreamConf {
+                            addrs: vec!["127.0.0.1:5055".to_string()],
+                            ..Default::default()
+                        },
+                    )]),
+                    None,
+                )
+                .unwrap();
             let up_status = parse_tool_json(
                 &tool_call(&admin, rw, "get_upstreams_status", json!({})).await,
             );

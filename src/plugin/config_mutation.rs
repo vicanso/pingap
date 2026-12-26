@@ -22,6 +22,9 @@
 //! commits, pre-commit snapshots, and conditional runtime synchronization.
 
 use super::ADMIN_SERVER_PLUGIN;
+use crate::runtime::{
+    HotReloadPlan, ProxyRuntime, ReloadMode, RuntimeCapabilities,
+};
 use http::{HeaderValue, StatusCode, header};
 use pingap_config::{
     BasicConf, Category, CertificateConf, CommitOptions, CommitReceipt,
@@ -710,6 +713,7 @@ async fn validate_and_build_diff(
     stored: PingapTomlConfig,
     candidate: PingapTomlConfig,
     tier: ValidationTier,
+    capabilities: RuntimeCapabilities,
 ) -> std::result::Result<ConfigDiffResponse, MutationError> {
     struct Preview {
         updated_categories: Vec<String>,
@@ -745,10 +749,9 @@ async fn validate_and_build_diff(
                         .unwrap_or_else(|_| fallback_current.as_ref().clone())
                 };
                 let (updated_categories, diff) = current.diff(&cand_running);
-                let left_for_restart = crate::process::preview_left_for_restart(
-                    &current,
-                    &cand_running,
-                );
+                let left_for_restart =
+                    HotReloadPlan::build(&current, &cand_running, capabilities)
+                        .left_for_restart;
                 Ok(Preview {
                     updated_categories,
                     diff,
@@ -1547,6 +1550,7 @@ fn parse_preset_request(
 /// tools, and offline backup restoration.
 pub(super) struct ConfigMutator<'a> {
     manager: &'a Arc<ConfigManager>,
+    capabilities: RuntimeCapabilities,
     channel: ChannelPolicy,
 }
 
@@ -1555,8 +1559,13 @@ impl<'a> ConfigMutator<'a> {
     /// management of custom `admin` plugins while guarding bulk/wizard paths.
     #[must_use]
     pub(super) fn rest(manager: &'a Arc<ConfigManager>) -> Self {
+        let capabilities = ProxyRuntime::try_process_default()
+            .filter(|rt| Arc::ptr_eq(rt.config_manager(), manager))
+            .map(|rt| rt.capabilities())
+            .unwrap_or_default();
         Self {
             manager,
+            capabilities,
             channel: ChannelPolicy::Rest,
         }
     }
@@ -1565,10 +1574,26 @@ impl<'a> ConfigMutator<'a> {
     /// targeting, or deletion of `admin`-category plugins across every tool.
     #[must_use]
     pub(super) fn mcp(manager: &'a Arc<ConfigManager>) -> Self {
+        let capabilities = ProxyRuntime::try_process_default()
+            .filter(|rt| Arc::ptr_eq(rt.config_manager(), manager))
+            .map(|rt| rt.capabilities())
+            .unwrap_or_default();
         Self {
             manager,
+            capabilities,
             channel: ChannelPolicy::Mcp,
         }
+    }
+
+    /// Overrides the [`RuntimeCapabilities`] used for hot-reload vs restart
+    /// diff previews.
+    #[must_use]
+    pub(super) fn with_capabilities(
+        mut self,
+        capabilities: RuntimeCapabilities,
+    ) -> Self {
+        self.capabilities = capabilities;
+        self
     }
 
     fn single_entry_policy(&self) -> AdminPluginPolicy {
@@ -1726,6 +1751,7 @@ impl<'a> ConfigMutator<'a> {
             tx.stored().clone(),
             draft.candidate.clone(),
             ValidationTier::IncrementalChange,
+            self.capabilities,
         )
         .await?;
         if dry_run {
@@ -1786,6 +1812,7 @@ impl<'a> ConfigMutator<'a> {
             tx.stored().clone(),
             draft.candidate.clone(),
             ValidationTier::IncrementalChange,
+            self.capabilities,
         )
         .await?;
         if dry_run {
@@ -1837,6 +1864,7 @@ impl<'a> ConfigMutator<'a> {
             tx.stored().clone(),
             draft.candidate.clone(),
             ValidationTier::IncrementalChange,
+            self.capabilities,
         )
         .await?;
         if dry_run || (draft.deleted.is_empty() && draft.upserted.is_empty()) {
@@ -1891,6 +1919,7 @@ impl<'a> ConfigMutator<'a> {
             tx.stored().clone(),
             draft.candidate.clone(),
             ValidationTier::FullStored,
+            self.capabilities,
         )
         .await?;
         if dry_run {
@@ -1958,6 +1987,7 @@ impl<'a> ConfigMutator<'a> {
             tx.stored().clone(),
             draft.candidate.clone(),
             ValidationTier::FullStored,
+            self.capabilities,
         )
         .await?;
         if dry_run {
@@ -2006,6 +2036,7 @@ impl<'a> ConfigMutator<'a> {
             tx.stored().clone(),
             draft.candidate.clone(),
             ValidationTier::FullStored,
+            self.capabilities,
         )
         .await?;
 
@@ -2066,6 +2097,7 @@ impl<'a> ConfigMutator<'a> {
             tx.stored().clone(),
             draft.candidate.clone(),
             ValidationTier::FullStored,
+            self.capabilities,
         )
         .await?;
 
@@ -2160,13 +2192,14 @@ impl<'a> ConfigMutator<'a> {
         crate::validate::apply_stored_trusted_proxies(manager).await;
         crate::process::apply_stored_traffic_config(manager).await;
         if !crate::validate::is_control_panel()
-            && crate::process::trigger_hot_reload(manager.clone())
-                .await
-                .is_none()
+            && let Some(rt) = ProxyRuntime::try_process_default()
+                .filter(|rt| Arc::ptr_eq(rt.config_manager(), manager))
+            && let Err(err) = rt.sync_storage(ReloadMode::HotReloadOnly).await
         {
             warn!(
                 target: LOG_TARGET,
-                "hot reload after restore reported no live diff or failed"
+                error = err,
+                "hot reload after restore reported an error"
             );
         }
 

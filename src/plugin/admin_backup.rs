@@ -1674,7 +1674,6 @@ upstream = "api"
     #[tokio::test]
     async fn test_backup_export_and_restore_preserves_env_acme_local_ca_and_snapshots()
      {
-        let _sim_lock = crate::plugin::admin::ROUTE_SIM_TEST_LOCK.lock().await;
         let (env_key, _) = std::env::vars()
             .find(|(k, v)| {
                 !v.is_empty()
@@ -1718,15 +1717,21 @@ addrs = ["127.0.0.1:4099"]
         )
         .await;
         let _ = &mut dst_manager;
-        let _ = crate::config_manager::try_init_memory_config_manager("", None);
         let admin_conf = toml::from_str::<pingap_config::PluginConf>(
             r#"category = "admin"
 path = "/""#,
         )
         .unwrap();
-        let mut admin =
-            crate::plugin::admin::AdminServe::try_from(&admin_conf).unwrap();
-        admin.manager = dst_manager.clone();
+        let dst_rt = crate::runtime::ProxyRuntime::new(
+            dst_manager.clone(),
+            None,
+            None,
+            false,
+        );
+        let mut admin = dst_rt.with_plugin_scope(|| {
+            crate::plugin::admin::AdminServe::try_from(&admin_conf).unwrap()
+        });
+        admin.test_runtime = Some(dst_rt);
         let dst_acme = tempfile::tempdir().unwrap();
         let dst_ca = tempfile::tempdir().unwrap();
 
@@ -1840,7 +1845,6 @@ path = "/""#,
     #[tokio::test]
     async fn test_restore_rejects_broken_plugin_ref_and_unsafe_paths_before_writes()
      {
-        let _sim_lock = crate::plugin::admin::ROUTE_SIM_TEST_LOCK.lock().await;
         let (_dir, manager) = setup_manager("[basic]\nname = \"old\"\n").await;
         let acme_dir = tempfile::tempdir().unwrap();
         let ca_dir = tempfile::tempdir().unwrap();
@@ -1914,7 +1918,6 @@ path = "/""#,
     #[tokio::test]
     async fn test_auto_backup_atomic_permissions_and_same_second_disambiguation()
      {
-        let _sim_lock = crate::plugin::admin::ROUTE_SIM_TEST_LOCK.lock().await;
         let backup_dir = tempfile::tempdir().unwrap();
         let acme_dir = tempfile::tempdir().unwrap();
         let ca_dir = tempfile::tempdir().unwrap();
@@ -1981,7 +1984,6 @@ auto_backup_dir = "{}"
 
     #[tokio::test]
     async fn test_auto_backup_encrypted_round_trip_restore() {
-        let _sim_lock = crate::plugin::admin::ROUTE_SIM_TEST_LOCK.lock().await;
         let backup_dir = tempfile::tempdir().unwrap();
         let acme_dir = tempfile::tempdir().unwrap();
         let ca_dir = tempfile::tempdir().unwrap();
@@ -2072,7 +2074,6 @@ addrs = ["127.0.0.1:4123"]
     #[cfg(unix)]
     #[tokio::test]
     async fn test_auto_backup_refuses_symlink_dir_and_skips_symlink_files() {
-        let _sim_lock = crate::plugin::admin::ROUTE_SIM_TEST_LOCK.lock().await;
         let parent = tempfile::tempdir().unwrap();
         let real_target = parent.path().join("real-target");
         std::fs::create_dir_all(&real_target).unwrap();
@@ -2149,7 +2150,6 @@ auto_backup_max_count = 1
 
     #[tokio::test]
     async fn test_auto_backup_retention_pruning_preserves_unrelated_files() {
-        let _sim_lock = crate::plugin::admin::ROUTE_SIM_TEST_LOCK.lock().await;
         let backup_dir = tempfile::tempdir().unwrap();
         let acme_dir = tempfile::tempdir().unwrap();
         let ca_dir = tempfile::tempdir().unwrap();
@@ -2227,7 +2227,7 @@ auto_backup_max_count = 2
             }
         }
 
-        let _sim_lock = crate::plugin::admin::ROUTE_SIM_TEST_LOCK.lock().await;
+        let _notify_lock = crate::webhook::NOTIFICATION_TEST_LOCK.lock().await;
         let captured = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
         set_global_notification_sender(Some(Arc::new(Box::new(Sink(
             captured.clone(),
@@ -2286,7 +2286,6 @@ auto_backup_passphrase = "$ENV:PINGAP_NO_SUCH_AUTO_BACKUP_PASS_999"
     #[tokio::test]
     async fn test_http_auto_backup_status_and_run_rbac_and_no_passphrase_leak()
     {
-        let _sim_lock = crate::plugin::admin::ROUTE_SIM_TEST_LOCK.lock().await;
         let backup_dir = tempfile::tempdir().unwrap();
         let rw_tok = "rw-auto-bk-tok";
         let ro_tok = "ro-auto-bk-tok";
@@ -2305,7 +2304,6 @@ auto_backup_passphrase = "ultra-secret-passphrase"
             backup_dir.path().display()
         );
         let (_cfg_dir, manager) = setup_manager(&toml).await;
-        let _ = crate::config_manager::try_init_memory_config_manager("", None);
         let admin_conf = toml::from_str::<pingap_config::PluginConf>(&format!(
             r#"
 category = "admin"
@@ -2315,9 +2313,16 @@ readonly_tokens = ["ro:{ro_hash}"]
 "#
         ))
         .unwrap();
-        let mut admin =
-            crate::plugin::admin::AdminServe::try_from(&admin_conf).unwrap();
-        admin.manager = manager;
+        let rt = crate::runtime::ProxyRuntime::new(
+            manager.clone(),
+            None,
+            None,
+            false,
+        );
+        let mut admin = rt.with_plugin_scope(|| {
+            crate::plugin::admin::AdminServe::try_from(&admin_conf).unwrap()
+        });
+        admin.test_runtime = Some(rt);
 
         let ro_auth = format!("Bearer {ro_tok}");
         let rw_auth = format!("Bearer {rw_tok}");
@@ -2392,7 +2397,6 @@ readonly_tokens = ["ro:{ro_hash}"]
 
     #[tokio::test]
     async fn test_http_auto_backup_download_and_restore_contract() {
-        let _sim_lock = crate::plugin::admin::ROUTE_SIM_TEST_LOCK.lock().await;
         let backup_dir = tempfile::tempdir().unwrap();
         let rw_tok = "rw-auto-dl-tok";
         let ro_tok = "ro-auto-dl-tok";
@@ -2472,7 +2476,6 @@ addrs = ["127.0.0.1:4999"]
             backup_dir.path().display()
         );
         let (_dst_dir, dst_manager) = setup_manager(&dst_toml).await;
-        let _ = crate::config_manager::try_init_memory_config_manager("", None);
         let admin_conf = toml::from_str::<pingap_config::PluginConf>(&format!(
             r#"
 category = "admin"
@@ -2482,9 +2485,16 @@ readonly_tokens = ["ro:{ro_hash}"]
 "#
         ))
         .unwrap();
-        let mut admin =
-            crate::plugin::admin::AdminServe::try_from(&admin_conf).unwrap();
-        admin.manager = dst_manager.clone();
+        let dst_rt = crate::runtime::ProxyRuntime::new(
+            dst_manager.clone(),
+            None,
+            None,
+            false,
+        );
+        let mut admin = dst_rt.with_plugin_scope(|| {
+            crate::plugin::admin::AdminServe::try_from(&admin_conf).unwrap()
+        });
+        admin.test_runtime = Some(dst_rt);
 
         let ro_auth = format!("Bearer {ro_tok}");
         let rw_auth = format!("Bearer {rw_tok}");
