@@ -568,9 +568,56 @@ fn parse_cache_tags(meta: &CacheMeta) -> Vec<String> {
     parse_cache_tag_headers(meta.headers().get_all("cache-tag"))
 }
 
+fn merge_unique_tags(
+    mut existing: Vec<String>,
+    incoming: Vec<String>,
+) -> (Vec<String>, bool) {
+    let mut changed = false;
+    for tag in incoming {
+        if !existing.iter().any(|t| t == &tag) {
+            existing.push(tag);
+            changed = true;
+        }
+    }
+    (existing, changed)
+}
+
+fn build_slice_manifest_meta(tags: &[String]) -> Result<BinaryMeta> {
+    let mut resp =
+        pingora::http::ResponseHeader::build(200, None).map_err(|e| {
+            Error::Invalid {
+                message: e.to_string(),
+            }
+        })?;
+    let joined = tags.join(",");
+    resp.insert_header("cache-tag", &joined)
+        .map_err(|e| Error::Invalid {
+            message: e.to_string(),
+        })?;
+    resp.insert_header(SLICE_MANIFEST_META_HEADER, "1")
+        .map_err(|e| Error::Invalid {
+            message: e.to_string(),
+        })?;
+    let now = SystemTime::now();
+    let meta = CacheMeta::new(
+        now + Duration::from_secs(365 * 24 * 3600),
+        now,
+        0,
+        0,
+        resp,
+    );
+    let (m0, m1) = meta.serialize().map_err(|e| Error::Invalid {
+        message: format!("serialize slice manifest meta failed: {e}"),
+    })?;
+    Ok((Bytes::from(m0), Bytes::from(m1)))
+}
+
 const SLICE_MANIFEST_MAGIC: &[u8; 5] = b"PSLM\x01";
+const SLICE_MANIFEST_MAGIC_V2: &[u8; 5] = b"PSLM\x02";
 const SLICE_MANIFEST_MAX_GROUPS: usize = 4;
 const SLICE_MANIFEST_MAX_INDICES: usize = 65_536;
+const SLICE_MANIFEST_MAX_BASE_REST: usize = 64 * 1024;
+const SLICE_MANIFEST_META_HEADER: &str = "x-pingap-slice-manifest";
 const MANIFEST_LOCK_SHARDS: usize = 32;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -581,21 +628,68 @@ struct SliceManifestGroup {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct SliceManifest {
+    base_rest: Option<String>,
     groups: Vec<SliceManifestGroup>,
+}
+
+fn decode_manifest_groups(
+    data: &mut Bytes,
+    group_count: usize,
+) -> Option<Vec<SliceManifestGroup>> {
+    let mut groups = Vec::with_capacity(group_count);
+    for _ in 0..group_count {
+        if data.remaining() < 12 {
+            return None;
+        }
+        let slice_size = data.get_u64();
+        let count = data.get_u32() as usize;
+        if slice_size == 0
+            || count > SLICE_MANIFEST_MAX_INDICES
+            || data.remaining() < count.saturating_mul(4)
+        {
+            return None;
+        }
+        let mut indices = Vec::with_capacity(count);
+        for _ in 0..count {
+            indices.push(data.get_u32());
+        }
+        groups.push(SliceManifestGroup {
+            slice_size,
+            indices,
+        });
+    }
+    if data.has_remaining() {
+        return None;
+    }
+    Some(groups)
 }
 
 impl SliceManifest {
     fn encode(&self) -> Bytes {
         let group_count =
             self.groups.len().min(SLICE_MANIFEST_MAX_GROUPS) as u8;
+        let base_bytes = self
+            .base_rest
+            .as_deref()
+            .filter(|s| {
+                !s.is_empty() && s.len() <= SLICE_MANIFEST_MAX_BASE_REST
+            })
+            .map(str::as_bytes);
+        let base_extra = base_bytes.map_or(0, |b| 4 + b.len());
         let indices_total: usize = self
             .groups
             .iter()
             .take(usize::from(group_count))
             .map(|g| g.indices.len().min(SLICE_MANIFEST_MAX_INDICES) * 4 + 12)
             .sum();
-        let mut buf = BytesMut::with_capacity(6 + indices_total);
-        buf.put_slice(SLICE_MANIFEST_MAGIC);
+        let mut buf = BytesMut::with_capacity(6 + base_extra + indices_total);
+        if let Some(bytes) = base_bytes {
+            buf.put_slice(SLICE_MANIFEST_MAGIC_V2);
+            buf.put_u32(bytes.len() as u32);
+            buf.put_slice(bytes);
+        } else {
+            buf.put_slice(SLICE_MANIFEST_MAGIC);
+        }
         buf.put_u8(group_count);
         for group in self.groups.iter().take(usize::from(group_count)) {
             let count = group.indices.len().min(SLICE_MANIFEST_MAX_INDICES);
@@ -609,40 +703,51 @@ impl SliceManifest {
     }
 
     fn decode(mut data: Bytes) -> Option<Self> {
-        if data.len() < 6 || &data[..5] != SLICE_MANIFEST_MAGIC {
+        if data.len() < 6 {
             return None;
         }
-        data.advance(5);
+        let base_rest = match &data[..5] {
+            magic if magic == SLICE_MANIFEST_MAGIC => {
+                data.advance(5);
+                None
+            },
+            magic if magic == SLICE_MANIFEST_MAGIC_V2 => {
+                data.advance(5);
+                if data.remaining() < 5 {
+                    return None;
+                }
+                let base_len = data.get_u32() as usize;
+                if base_len == 0
+                    || base_len > SLICE_MANIFEST_MAX_BASE_REST
+                    || data.remaining() < base_len + 1
+                {
+                    return None;
+                }
+                let raw = data.split_to(base_len);
+                let text = std::str::from_utf8(&raw).ok()?.to_string();
+                Some(text)
+            },
+            _ => return None,
+        };
         let group_count = usize::from(data.get_u8());
         if group_count > SLICE_MANIFEST_MAX_GROUPS {
             return None;
         }
-        let mut groups = Vec::with_capacity(group_count);
-        for _ in 0..group_count {
-            if data.remaining() < 12 {
-                return None;
-            }
-            let slice_size = data.get_u64();
-            let count = data.get_u32() as usize;
-            if slice_size == 0
-                || count > SLICE_MANIFEST_MAX_INDICES
-                || data.remaining() < count.saturating_mul(4)
-            {
-                return None;
-            }
-            let mut indices = Vec::with_capacity(count);
-            for _ in 0..count {
-                indices.push(data.get_u32());
-            }
-            groups.push(SliceManifestGroup {
-                slice_size,
-                indices,
-            });
+        let groups = decode_manifest_groups(&mut data, group_count)?;
+        Some(Self { base_rest, groups })
+    }
+
+    fn set_base_rest(&mut self, base_rest: &str) -> bool {
+        if base_rest.is_empty()
+            || base_rest.len() > SLICE_MANIFEST_MAX_BASE_REST
+        {
+            return false;
         }
-        if data.has_remaining() {
-            return None;
+        if self.base_rest.as_deref() == Some(base_rest) {
+            return false;
         }
-        Some(Self { groups })
+        self.base_rest = Some(base_rest.to_string());
+        true
     }
 
     fn into_candidates(
@@ -907,11 +1012,11 @@ impl CacheMetaIndex {
         matches
     }
 
-    pub(crate) fn find_by_tags(
+    pub(crate) fn find_by_tags_detailed(
         &self,
         namespace: Option<&str>,
         tags: &[String],
-    ) -> Vec<CachePurgeEntry> {
+    ) -> Vec<(CachePurgeEntry, Option<String>)> {
         let mut matches = Vec::new();
         for shard in &self.shards {
             let guard = shard.inner.read();
@@ -925,10 +1030,78 @@ impl CacheMetaIndex {
                         .iter()
                         .any(|t| tags.iter().any(|wanted| wanted == t))
                     {
-                        matches.push(CachePurgeEntry {
-                            key: entry.combined_key.clone(),
-                            namespace: entry.namespace.clone(),
-                        });
+                        let base_rest = entry
+                            .offsets
+                            .is_slice()
+                            .then(|| {
+                                entry
+                                    .offsets
+                                    .slice_base_rest(&entry.primary)
+                                    .map(str::to_string)
+                            })
+                            .flatten();
+                        matches.push((
+                            CachePurgeEntry {
+                                key: entry.combined_key.clone(),
+                                namespace: entry.namespace.clone(),
+                            },
+                            base_rest,
+                        ));
+                    }
+                }
+            }
+        }
+        matches
+    }
+
+    pub(crate) fn get_tags(
+        &self,
+        namespace: &str,
+        combined_key: &str,
+    ) -> Option<Vec<String>> {
+        let guard = self.shard(combined_key).inner.read();
+        guard
+            .entries
+            .get(combined_key)?
+            .iter()
+            .find(|entry| entry.namespace == namespace)
+            .map(|entry| entry.tags.clone())
+    }
+
+    pub(crate) fn find_slice_manifests_by_prefix(
+        &self,
+        namespace: &str,
+        host_and_prefix: &str,
+    ) -> Vec<(String, String)> {
+        let mut seen = AHashSet::new();
+        let mut matches = Vec::new();
+        for shard in &self.shards {
+            let guard = shard.inner.read();
+            for list in guard.entries.values() {
+                for entry in list {
+                    if !entry.offsets.is_slice()
+                        || !entry.offsets.matches_prefix(
+                            &entry.namespace,
+                            &entry.primary,
+                            namespace,
+                            host_and_prefix,
+                        )
+                    {
+                        continue;
+                    }
+                    if let Some(base_rest) =
+                        entry.offsets.slice_base_rest(&entry.primary)
+                    {
+                        let manifest_key =
+                            CacheResourceKeyspace::slice_key_from_base_rest(
+                                namespace,
+                                base_rest,
+                                SliceSlot::Manifest,
+                            )
+                            .combined();
+                        if seen.insert(manifest_key.clone()) {
+                            matches.push((manifest_key, base_rest.to_string()));
+                        }
                     }
                 }
             }
@@ -1353,11 +1526,11 @@ impl HttpCache {
         Ok(stats)
     }
 
-    async fn purge_candidates(
+    async fn purge_candidates_with_seen(
         &self,
         candidates: Vec<CachePurgeEntry>,
+        seen: &mut AHashSet<(String, String)>,
     ) -> Result<Vec<CachePurgeEntry>> {
-        let mut seen = AHashSet::with_capacity(candidates.len());
         let mut purged = Vec::new();
         let is_file_backend = self.directory.is_some();
         for entry in candidates {
@@ -1376,20 +1549,111 @@ impl HttpCache {
         Ok(purged)
     }
 
+    async fn slice_segment_tags(
+        &self,
+        keyspace: &CacheResourceKeyspace,
+        slice_size: u64,
+        slice_index: u32,
+    ) -> Result<Vec<String>> {
+        let Some(seg_slot) =
+            SliceSlot::aligned_segment(slice_size, slice_index)
+        else {
+            return Ok(Vec::new());
+        };
+        let ns = keyspace.namespace();
+        let seg_key = keyspace.slice_key(seg_slot).combined();
+        if let Some(tags) = self.meta_index.get_tags(ns, &seg_key) {
+            return Ok(tags);
+        }
+        let Some((binary_meta, _, _)) =
+            self.cache.inspect_entry(&seg_key, ns.as_bytes()).await?
+        else {
+            return Ok(Vec::new());
+        };
+        Ok(CacheMeta::deserialize(&binary_meta.0, &binary_meta.1)
+            .map(|meta| parse_cache_tags(&meta))
+            .unwrap_or_default())
+    }
+
+    async fn try_purge_cold_slice_manifest(
+        &self,
+        namespace: &str,
+        key: &str,
+        seen: &mut AHashSet<(String, String)>,
+    ) -> Result<Option<Vec<CachePurgeEntry>>> {
+        let Some((binary_meta, _, _)) =
+            self.cache.inspect_entry(key, namespace.as_bytes()).await?
+        else {
+            return Ok(None);
+        };
+        let Ok(meta) = CacheMeta::deserialize(&binary_meta.0, &binary_meta.1)
+        else {
+            return Ok(None);
+        };
+        if !meta.headers().contains_key(SLICE_MANIFEST_META_HEADER) {
+            return Ok(None);
+        }
+        let Some(obj) = self.cache.get(key, namespace.as_bytes()).await? else {
+            return Ok(None);
+        };
+        let Some(manifest) = SliceManifest::decode(obj.body) else {
+            return Ok(None);
+        };
+        let Some(base_rest) = manifest.base_rest else {
+            return Ok(None);
+        };
+        let base_primary = format!("{namespace}{base_rest}");
+        let group_purged = self
+            .purge_manifest_group(
+                namespace,
+                key,
+                &base_primary,
+                &base_rest,
+                seen,
+            )
+            .await?;
+        Ok(Some(group_purged))
+    }
+
     /// Purges cached entries in `namespace` whose primary key matches
-    /// `<METHOD>:<host><prefix>`.
+    /// `<METHOD>:<host><prefix>`, expanding any `slice=meta` manifests before
+    /// deleting them so evicted slice segments are removed together.
     pub async fn purge_by_prefix(
         &self,
         namespace: &str,
         host_and_prefix: &str,
     ) -> Result<Vec<CachePurgeEntry>> {
+        let mut seen = AHashSet::new();
+        let mut purged = Vec::new();
+        for (manifest_key, base_rest) in self
+            .meta_index
+            .find_slice_manifests_by_prefix(namespace, host_and_prefix)
+        {
+            let base_primary = format!("{namespace}{base_rest}");
+            purged.extend(
+                self.purge_manifest_group(
+                    namespace,
+                    &manifest_key,
+                    &base_primary,
+                    &base_rest,
+                    &mut seen,
+                )
+                .await?,
+            );
+        }
         let candidates =
             self.meta_index.find_by_prefix(namespace, host_and_prefix);
-        self.purge_candidates(candidates).await
+        purged.extend(
+            self.purge_candidates_with_seen(candidates, &mut seen)
+                .await?,
+        );
+        Ok(purged)
     }
 
     /// Purges cached entries matching any tag in `tags` (scoped to `namespace`
-    /// when `Some`), searching both the in-memory index and cold disk storage.
+    /// when `Some`), searching both the in-memory index and cold disk storage
+    /// and cascading any matched `Cache Slice` entries with their `slice=meta`
+    /// manifest.
     pub async fn purge_by_tags(
         &self,
         namespace: Option<&str>,
@@ -1398,13 +1662,57 @@ impl HttpCache {
         if tags.is_empty() {
             return Ok(Vec::new());
         }
-        let mut candidates = self.meta_index.find_by_tags(namespace, tags);
+        let mut seen = AHashSet::new();
+        let mut purged = Vec::new();
+        let mut direct_candidates = Vec::new();
+
+        for (entry, slice_base_rest) in
+            self.meta_index.find_by_tags_detailed(namespace, tags)
+        {
+            if let Some(base_rest) = slice_base_rest {
+                let manifest_key =
+                    CacheResourceKeyspace::slice_key_from_base_rest(
+                        &entry.namespace,
+                        &base_rest,
+                        SliceSlot::Manifest,
+                    )
+                    .combined();
+                let base_primary = format!("{}{}", entry.namespace, base_rest);
+                purged.extend(
+                    self.purge_manifest_group(
+                        &entry.namespace,
+                        &manifest_key,
+                        &base_primary,
+                        &base_rest,
+                        &mut seen,
+                    )
+                    .await?,
+                );
+            } else {
+                direct_candidates.push(entry);
+            }
+        }
+
         let disk_matches =
             self.cache.find_keys_by_tags(namespace, tags).await?;
         for (key, ns) in disk_matches {
-            candidates.push(CachePurgeEntry { key, namespace: ns });
+            if seen.contains(&(ns.clone(), key.clone())) {
+                continue;
+            }
+            if let Some(group_purged) = self
+                .try_purge_cold_slice_manifest(&ns, &key, &mut seen)
+                .await?
+            {
+                purged.extend(group_purged);
+            } else {
+                direct_candidates.push(CachePurgeEntry { key, namespace: ns });
+            }
         }
-        self.purge_candidates(candidates).await
+        purged.extend(
+            self.purge_candidates_with_seen(direct_candidates, &mut seen)
+                .await?,
+        );
+        Ok(purged)
     }
 
     /// Records a newly cached slice index in `keyspace`'s persisted slice
@@ -1419,32 +1727,57 @@ impl HttpCache {
         if slice_size == 0 {
             return Ok(());
         }
+        let seg_tags = self
+            .slice_segment_tags(keyspace, slice_size, slice_index)
+            .await?;
         let ns = keyspace.namespace();
         let manifest_ck = keyspace.slice_key(SliceSlot::Manifest);
         let manifest_key = manifest_ck.combined();
         let manifest_primary =
             manifest_ck.primary_key_str().unwrap_or_default();
+        let base_get = keyspace.plain_representation_key("GET");
+        let base_primary = base_get.primary_key_str().unwrap_or_default();
+        let base_rest = base_primary.strip_prefix(ns).unwrap_or(base_primary);
         let _guard = self.manifest_lock(&manifest_key).lock().await;
         let existing = self.cache.get(&manifest_key, ns.as_bytes()).await?;
+        let existing_tags = existing
+            .as_ref()
+            .and_then(|obj| {
+                CacheMeta::deserialize(&obj.meta.0, &obj.meta.1).ok()
+            })
+            .map(|meta| parse_cache_tags(&meta))
+            .unwrap_or_default();
+        let (merged_tags, tags_changed) =
+            merge_unique_tags(existing_tags, seg_tags);
         let mut manifest = existing
             .as_ref()
             .and_then(|obj| SliceManifest::decode(obj.body.clone()))
             .unwrap_or_default();
-        let changed = manifest.insert(slice_size, slice_index);
-        if changed || existing.is_none() {
+        let base_changed = manifest.set_base_rest(base_rest);
+        let index_changed = manifest.insert(slice_size, slice_index);
+        if index_changed || tags_changed || base_changed || existing.is_none() {
+            let meta = if merged_tags.is_empty() {
+                (Bytes::new(), Bytes::new())
+            } else {
+                build_slice_manifest_meta(&merged_tags)?
+            };
             self.cache
                 .put(
                     &manifest_key,
                     ns.as_bytes(),
                     CacheObject {
-                        meta: (Bytes::new(), Bytes::new()),
+                        meta,
                         body: manifest.encode(),
                     },
                 )
                 .await?;
         }
-        self.meta_index
-            .upsert(ns, manifest_primary, &manifest_key, Vec::new());
+        self.meta_index.upsert(
+            ns,
+            manifest_primary,
+            &manifest_key,
+            merged_tags,
+        );
         Ok(())
     }
 
@@ -3086,6 +3419,23 @@ mod tests {
         assert_eq!(1, ipv6_hits.len());
         assert_eq!("k-ipv6", ipv6_hits[0].key);
         assert!(index.find_by_prefix("ns", "a.com/blog/").is_empty());
+
+        // Uppercase header/prefix slots before `/` or unclosed `[` still index under real host.
+        index.upsert(
+            "ns",
+            "nsUS:text/html:GET:shop.example.com/a",
+            "k-hdr-slash",
+            Vec::new(),
+        );
+        index.upsert(
+            "ns",
+            "nsMOBILE:[v1:GET:shop.example.com/b",
+            "k-hdr-bracket",
+            Vec::new(),
+        );
+        let shop_hits = index.find_by_prefix("ns", "shop.example.com/");
+        assert_eq!(2, shop_hits.len());
+        assert!(index.find_by_prefix("ns", "text/html").is_empty());
     }
 
     #[tokio::test]
@@ -3240,6 +3590,202 @@ mod tests {
         assert_eq!(manifest, decoded);
         assert_eq!(vec![0, 2], decoded.groups[0].indices);
         assert!(SliceManifest::decode(Bytes::from_static(b"bad")).is_none());
+
+        let mut v2 = SliceManifest {
+            base_rest: Some("GET:a.com/file.bin".to_string()),
+            ..Default::default()
+        };
+        assert!(v2.insert(512, 3));
+        let v2_decoded = SliceManifest::decode(v2.encode()).unwrap();
+        assert_eq!(v2, v2_decoded);
+    }
+
+    #[tokio::test]
+    async fn test_purge_prefix_evicted_slices_and_tag_purge_manifest() {
+        use crate::file::FileCache;
+        use tempfile::TempDir;
+
+        let span = pingora::cache::trace::Span::inactive().handle();
+        let now = SystemTime::now();
+
+        let seed_slice = async |http_cache: &'static HttpCache,
+                                ks: &CacheResourceKeyspace,
+                                idx: u32,
+                                slice_size: u64,
+                                tag: Option<&str>| {
+            let slot = SliceSlot::aligned_segment(slice_size, idx).unwrap();
+            let key = ks.slice_key(slot);
+            let mut resp =
+                pingora::http::ResponseHeader::build(206, None).unwrap();
+            if let Some(t) = tag {
+                resp.insert_header("cache-tag", t).unwrap();
+            }
+            let meta =
+                CacheMeta::new(now + Duration::from_secs(60), now, 0, 0, resp);
+            let mut miss = http_cache
+                .get_miss_handler(&key, &meta, &span)
+                .await
+                .unwrap();
+            miss.write_body(Bytes::from_static(b"slice-bytes"), true)
+                .await
+                .unwrap();
+            miss.finish().await.unwrap();
+            http_cache
+                .record_slice_cached(ks, slice_size, idx)
+                .await
+                .unwrap();
+            key
+        };
+
+        // 1. Prefix purge expands `slice=meta` even after segment keys are evicted from meta_index.
+        let mem_storage = Arc::new(TinyUfoCache::new(CacheMode::Normal, 200));
+        let mut bounded_cache = HttpCache::new(None, mem_storage, 4096 * 200);
+        bounded_cache.meta_index = Arc::new(CacheMetaIndex::with_shard_cap(2));
+        let bounded: &'static HttpCache = Box::leak(Box::new(bounded_cache));
+
+        let ks_evicted = CacheResourceKeyspace::from_parts(
+            Some("ns"),
+            "a.com",
+            "/dir/evicted.bin",
+            None,
+            None,
+            vec![],
+            vec![],
+        );
+        let es0 = seed_slice(bounded, &ks_evicted, 0, 100, Some("evict")).await;
+        let es1 = seed_slice(bounded, &ks_evicted, 1, 100, None).await;
+        let em = ks_evicted.slice_key(SliceSlot::Manifest).combined();
+        // Force meta_index eviction of segment keys while slice=meta stays or vice-versa.
+        bounded.meta_index.remove("ns", &es0.combined());
+        bounded.meta_index.remove("ns", &es1.combined());
+
+        let prefix_purged =
+            bounded.purge_by_prefix("ns", "a.com/dir/").await.unwrap();
+        assert_eq!(3, prefix_purged.len());
+        assert!(bounded.lookup(&es0, &span).await.unwrap().is_none());
+        assert!(bounded.lookup(&es1, &span).await.unwrap().is_none());
+        assert!(bounded.cache.get(&em, b"ns").await.unwrap().is_none());
+
+        // Also works when slice=meta itself was evicted from meta_index while a segment stayed.
+        let ks_meta_evicted = CacheResourceKeyspace::from_parts(
+            Some("ns"),
+            "a.com",
+            "/dir/meta-evicted.bin",
+            None,
+            None,
+            vec![],
+            vec![],
+        );
+        let ms0 =
+            seed_slice(bounded, &ks_meta_evicted, 0, 100, Some("m-evict"))
+                .await;
+        let ms1 = seed_slice(bounded, &ks_meta_evicted, 1, 100, None).await;
+        let mm = ks_meta_evicted.slice_key(SliceSlot::Manifest).combined();
+        bounded.meta_index.remove("ns", &mm);
+        bounded.meta_index.remove("ns", &ms1.combined());
+
+        let prefix_purged2 =
+            bounded.purge_by_prefix("ns", "a.com/dir/").await.unwrap();
+        assert_eq!(3, prefix_purged2.len());
+        assert!(bounded.lookup(&ms0, &span).await.unwrap().is_none());
+        assert!(bounded.lookup(&ms1, &span).await.unwrap().is_none());
+        assert!(bounded.cache.get(&mm, b"ns").await.unwrap().is_none());
+
+        // 2. Warm tag purge clears tagged segments, untagged sibling segments, and slice=meta.
+        let ks_warm_tag = CacheResourceKeyspace::from_parts(
+            Some("ns"),
+            "a.com",
+            "/warm-tagged.bin",
+            None,
+            None,
+            vec![],
+            vec![],
+        );
+        let wt0 =
+            seed_slice(bounded, &ks_warm_tag, 0, 100, Some("t-warm")).await;
+        let wt1 = seed_slice(bounded, &ks_warm_tag, 1, 100, None).await;
+        let wm = ks_warm_tag.slice_key(SliceSlot::Manifest).combined();
+        assert!(
+            bounded
+                .inspect_slice_manifest(&ks_warm_tag)
+                .await
+                .unwrap()
+                .len()
+                == 1
+        );
+
+        let warm_purged = bounded
+            .purge_by_tags(Some("ns"), &["t-warm".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(3, warm_purged.len());
+        assert!(bounded.lookup(&wt0, &span).await.unwrap().is_none());
+        assert!(bounded.lookup(&wt1, &span).await.unwrap().is_none());
+        assert!(bounded.cache.get(&wm, b"ns").await.unwrap().is_none());
+        assert!(
+            bounded
+                .inspect_slice_manifest(&ks_warm_tag)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // 3. Cold disk restart: empty meta_index tag purge removes segments AND slice=meta.
+        let dir = TempDir::new().unwrap();
+        let dir_str = dir.path().to_string_lossy().to_string();
+        let disk_1 = Box::leak(Box::new(HttpCache::new(
+            Some(dir_str.clone()),
+            Arc::new(FileCache::new(&dir_str).unwrap()),
+            0,
+        )));
+        let ks_cold = CacheResourceKeyspace::from_parts(
+            Some("ns"),
+            "a.com",
+            "/cold-tagged.bin",
+            None,
+            None,
+            vec![],
+            vec![],
+        );
+        let ct0 = seed_slice(disk_1, &ks_cold, 0, 100, Some("t-cold")).await;
+        let ct1 = seed_slice(disk_1, &ks_cold, 1, 100, None).await;
+        let cm = ks_cold.slice_key(SliceSlot::Manifest).combined();
+
+        let disk_2 = Box::leak(Box::new(HttpCache::new(
+            Some(dir_str.clone()),
+            Arc::new(FileCache::new(&dir_str).unwrap()),
+            0,
+        )));
+        assert_eq!(0, disk_2.meta_index_len());
+        let cold_purged = disk_2
+            .purge_by_tags(Some("ns"), &["t-cold".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(3, cold_purged.len());
+        assert!(
+            disk_2
+                .cache
+                .get(&ct0.combined(), b"ns")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            disk_2
+                .cache
+                .get(&ct1.combined(), b"ns")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(disk_2.cache.get(&cm, b"ns").await.unwrap().is_none());
+        assert!(
+            disk_2
+                .inspect_slice_manifest(&ks_cold)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]

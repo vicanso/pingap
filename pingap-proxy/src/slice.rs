@@ -23,7 +23,8 @@ use parking_lot::Mutex;
 use pingap_cache::HttpCache;
 use pingap_core::{
     AddrStr, CacheInfo, CacheQueryRule, CacheResourceKeyspace,
-    CacheSliceConfig, CacheUseStale, Ctx, LocationInstance, SliceSlot,
+    CacheSliceConfig, CacheUseStale, Ctx, LocationInstance, NamedPlugin,
+    PluginChainFlags, RequestPluginResult, SliceSlot,
 };
 use pingora::cache::{CacheOptionOverrides, CachePhase};
 use pingora::http::{RequestHeader, ResponseHeader};
@@ -407,6 +408,27 @@ impl SliceCacheTemplate {
     }
 }
 
+/// Key under `Ctx::set_plugin_value` tracking indices of main-request plugins
+/// that registered an [`UpstreamAttemptHook`](pingap_core::UpstreamAttemptHook).
+const SLICE_ATTEMPT_HOOK_PLUGINS_KEY: &str =
+    "__pingap_slice_attempt_hook_plugins";
+
+/// Records the plugin index on `ctx` when a main-request plugin registers an
+/// `UpstreamAttemptHook` so slice subrequests can re-register it without
+/// re-running auth, rate-limit, or header-mutating plugins.
+#[inline]
+pub(crate) fn record_attempt_hook_plugin_index(ctx: &mut Ctx, index: usize) {
+    if let Some(indices) =
+        ctx.get_plugin_value_mut::<Vec<usize>>(SLICE_ATTEMPT_HOOK_PLUGINS_KEY)
+    {
+        if !indices.contains(&index) {
+            indices.push(index);
+        }
+        return;
+    }
+    ctx.set_plugin_value(SLICE_ATTEMPT_HOOK_PLUGINS_KEY, vec![index]);
+}
+
 /// Snapshot of subrequest cache and upstream metadata captured on header arrival.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SliceResponseMeta {
@@ -417,6 +439,7 @@ pub(crate) struct SliceResponseMeta {
     pub(crate) lock_duration: Option<Duration>,
     pub(crate) upstream_name: Option<Arc<str>>,
     pub(crate) upstream_address: Option<Arc<str>>,
+    pub(crate) upstream_status: Option<StatusCode>,
     pub(crate) stale_cache_evictable: bool,
     pub(crate) sub_range_applied: bool,
 }
@@ -440,6 +463,9 @@ pub(crate) struct SliceSubrequestSpec {
     pub(crate) server_addr: Option<AddrStr>,
     pub(crate) server_port: Option<u16>,
     pub(crate) variables: Option<AHashMap<String, String>>,
+    pub(crate) plugins: Option<Arc<[NamedPlugin]>>,
+    pub(crate) plugin_flags: PluginChainFlags,
+    pub(crate) attempt_hook_plugins: Option<Arc<[NamedPlugin]>>,
     pub(crate) keyspace: CacheResourceKeyspace,
     pub(crate) cache_template: SliceCacheTemplate,
     pub(crate) slice_cfg: CacheSliceConfig,
@@ -460,6 +486,7 @@ impl SliceSubrequestSpec {
         &self,
         resp: &ResponseHeader,
         session: &Session,
+        ctx: &Ctx,
     ) {
         {
             let mut raw = self.raw_header.lock();
@@ -480,6 +507,15 @@ impl SliceSubrequestSpec {
                 CachePhase::Hit | CachePhase::Stale | CachePhase::StaleUpdating
             );
         }
+        if !ctx.upstream.name.is_empty() {
+            outcome.upstream_name = Some(ctx.upstream.name.clone());
+        }
+        if !ctx.upstream.address.is_empty() {
+            outcome.upstream_address = Some(ctx.upstream.address.clone());
+        }
+        if outcome.upstream_status.is_none() {
+            outcome.upstream_status = ctx.upstream.status;
+        }
     }
 
     pub(crate) fn record_upstream_info(&self, ctx: &Ctx) {
@@ -489,6 +525,9 @@ impl SliceSubrequestSpec {
         }
         if !ctx.upstream.address.is_empty() {
             outcome.upstream_address = Some(ctx.upstream.address.clone());
+        }
+        if outcome.upstream_status.is_none() {
+            outcome.upstream_status = ctx.upstream.status;
         }
     }
 }
@@ -527,6 +566,12 @@ pub(crate) fn init_subrequest_context(
     if let Some(vars) = &spec.variables {
         ctx.extend_variables(vars.clone());
     }
+    ctx.plugins.clone_from(&spec.plugins);
+    ctx.plugin_flags = if spec.plugins.is_some() {
+        spec.plugin_flags
+    } else {
+        PluginChainFlags::EMPTY
+    };
 
     *session.req_header_mut() = spec.req_header.clone();
 
@@ -561,6 +606,31 @@ pub(crate) fn init_subrequest_context(
     }
 }
 
+/// Registers per-attempt [`UpstreamAttemptHook`]s (such as `credential_pool`)
+/// onto a slice subrequest without re-running downstream request/auth/limit
+/// plugins that already ran on the main request.
+pub(crate) async fn register_subrequest_attempt_hooks(
+    spec: &SliceSubrequestSpec,
+    session: &mut Session,
+    ctx: &mut Ctx,
+) -> pingora::Result<bool> {
+    let Some(plugins) = &spec.attempt_hook_plugins else {
+        return Ok(false);
+    };
+    for (_, plugin) in plugins.iter() {
+        if let RequestPluginResult::Respond(resp) =
+            plugin.handle_request(plugin.step(), session, ctx).await?
+        {
+            if resp.status.as_u16() < 900 {
+                ctx.state.status = Some(resp.status);
+                resp.send(session).await?;
+            }
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Filters upstream request headers on a slice subrequest after `ask_with_key_query`.
 pub(crate) fn apply_upstream_request_headers(
     spec: &SliceSubrequestSpec,
@@ -580,8 +650,9 @@ pub(crate) fn slice_range_header_filter(
     spec: &SliceSubrequestSpec,
     session: &mut Session,
     resp: &mut ResponseHeader,
+    ctx: &Ctx,
 ) -> RangeType {
-    spec.record_header_snapshot(resp, session);
+    spec.record_header_snapshot(resp, session, ctx);
     let Some((rel_start, rel_end)) = spec.sub_range else {
         return RangeType::None;
     };
@@ -656,7 +727,7 @@ pub(crate) trait SliceSubrequestStream: Sized {
     fn take_proxy_error(&mut self) -> Option<pingora::BError>;
     async fn finish_drained(self);
     fn drain(self);
-    fn abort(self);
+    async fn abort(self);
 }
 
 /// Narrow internal seam decoupling `Cache Slice` orchestration from `&Server`
@@ -785,9 +856,17 @@ impl SliceSubrequestStream for PingoraSliceStream {
         });
     }
 
-    fn abort(self) {
+    async fn abort(self) {
         drop(self.handle);
-        self.join.abort();
+        let mut join = self.join;
+        if tokio::time::timeout(Duration::from_secs(1), &mut join)
+            .await
+            .is_err()
+        {
+            tokio::spawn(async move {
+                let _ = join.await;
+            });
+        }
     }
 }
 
@@ -827,11 +906,42 @@ struct SliceRequestTemplate {
     server_addr: Option<AddrStr>,
     server_port: Option<u16>,
     variables: Option<AHashMap<String, String>>,
+    plugins: Option<Arc<[NamedPlugin]>>,
+    plugin_flags: PluginChainFlags,
+    attempt_hook_plugins: Option<Arc<[NamedPlugin]>>,
     started_at: Instant,
 }
 
+fn select_attempt_hook_plugins(
+    server: &Server,
+    ctx: &Ctx,
+) -> Option<Arc<[NamedPlugin]>> {
+    let plugins = ctx.plugins.as_ref()?;
+    let recorded =
+        ctx.get_plugin_value::<Vec<usize>>(SLICE_ATTEMPT_HOOK_PLUGINS_KEY);
+    let config = server.config_manager.get_current_config();
+    let selected: Vec<NamedPlugin> = plugins
+        .iter()
+        .enumerate()
+        .filter(|(idx, (name, _))| {
+            if let Some(conf) = config.plugins.get(name.as_ref()) {
+                conf.get("category").and_then(|v| v.as_str())
+                    == Some("credential_pool")
+            } else {
+                recorded.is_some_and(|indices| indices.contains(idx))
+            }
+        })
+        .map(|(_, named)| named.clone())
+        .collect();
+    (!selected.is_empty()).then(|| Arc::from(selected))
+}
+
 impl SliceRequestTemplate {
-    fn from_main(req_header: &RequestHeader, ctx: &Ctx) -> Option<Self> {
+    fn from_main(
+        req_header: &RequestHeader,
+        ctx: &Ctx,
+        attempt_hook_plugins: Option<Arc<[NamedPlugin]>>,
+    ) -> Option<Self> {
         let cache = ctx.cache.as_ref()?;
         let slice_cfg = cache.slice.clone()?;
         let location_instance = ctx.upstream.location_instance.clone()?;
@@ -855,6 +965,9 @@ impl SliceRequestTemplate {
             server_addr: ctx.conn.server_addr.clone(),
             server_port: ctx.conn.server_port,
             variables: ctx.features.as_ref().and_then(|f| f.variables.clone()),
+            plugins: ctx.plugins.clone(),
+            plugin_flags: ctx.plugin_flags,
+            attempt_hook_plugins,
             started_at: ctx.timing.created_at,
         })
     }
@@ -886,6 +999,9 @@ impl SliceRequestTemplate {
             server_addr: self.server_addr.clone(),
             server_port: self.server_port,
             variables: self.variables.clone(),
+            plugins: self.plugins.clone(),
+            plugin_flags: self.plugin_flags,
+            attempt_hook_plugins: self.attempt_hook_plugins.clone(),
             keyspace: self.keyspace.clone(),
             cache_template: self.cache_template.clone(),
             slice_cfg: self.slice_cfg.clone(),
@@ -951,9 +1067,19 @@ fn copy_upstream_meta(
     if let Some(addr) = &meta.upstream_address {
         ctx.upstream.address = addr.clone();
     }
-    ctx.timing.upstream_response = Some(
-        i32::try_from(started_at.elapsed().as_millis()).unwrap_or(i32::MAX),
-    );
+    if let Some(status) = meta.upstream_status {
+        ctx.upstream.status = Some(status);
+    }
+    if meta.upstream_address.is_some()
+        && !matches!(
+            meta.cache_phase,
+            Some(CachePhase::Hit | CachePhase::StaleUpdating)
+        )
+    {
+        ctx.timing.upstream_response = Some(
+            i32::try_from(started_at.elapsed().as_millis()).unwrap_or(i32::MAX),
+        );
+    }
 }
 
 fn apply_slice_cache_headers(
@@ -997,7 +1123,12 @@ impl<'a> ServerSliceRuntime<'a> {
         if let Some(cache) = ctx.cache.as_mut() {
             cache.settle_key_query(session.req_header());
         }
-        let tpl = SliceRequestTemplate::from_main(session.req_header(), ctx)?;
+        let attempt_hook_plugins = select_attempt_hook_plugins(server, ctx);
+        let tpl = SliceRequestTemplate::from_main(
+            session.req_header(),
+            ctx,
+            attempt_hook_plugins,
+        )?;
         Some(Self {
             server,
             session,
@@ -1387,7 +1518,9 @@ async fn stream_slice_plan<R: SliceRuntime>(
                     rt, expected, idx, sub_range,
                 )
                 .await?;
-                let actual_trimmed = sub.meta().sub_range_applied;
+                let meta = sub.meta();
+                rt.record_upstream_from_meta(&meta, ctx);
+                let actual_trimmed = meta.sub_range_applied;
                 (sub, actual_trimmed)
             },
         };
@@ -1427,14 +1560,14 @@ async fn forward_non_206_response<R: SliceRuntime>(
     };
 
     if matches!(body_range, RangeType::Multi(_)) {
-        sub.abort();
+        sub.abort().await;
         return Ok(SliceAction::FallbackUncached);
     }
 
     rt.send_downstream_header(ctx, &meta, hdr, header_only)
         .await?;
     if header_only {
-        sub.abort();
+        sub.abort().await;
         return Ok(SliceAction::Handled);
     }
 
@@ -1574,17 +1707,17 @@ async fn handle_416_probe<R: SliceRuntime>(
     if total_len == 0
         && (matches!(client_range, ClientByteRange::None) || has_if_range)
     {
-        sub.drain();
+        sub.abort().await;
         return Ok(Probe416Outcome::Handled(SliceAction::FallbackUncached));
     }
     if client_range.resolve(total_len).is_err() {
         let hdr_416 = build_416_header(sub.response_header(), total_len)?;
-        sub.drain();
+        sub.abort().await;
         rt.send_downstream_header(ctx, &meta, hdr_416, true).await?;
         return Ok(Probe416Outcome::Handled(SliceAction::Handled));
     }
     // Origin size grew or shifted past `initial_idx`: re-probe slice 0.
-    sub.drain();
+    sub.abort().await;
     let reprobed = rt.open_slice(0, None, false).await?;
     Ok(Probe416Outcome::Reprobed(reprobed))
 }
@@ -1897,9 +2030,13 @@ mod tests {
         },
     }
 
+    type OriginOverrideFn =
+        Box<dyn FnMut(&RecordedOriginReq) -> Option<Vec<u8>> + Send + Sync>;
+
     struct MockOrigin {
         behavior: Mutex<OriginBehavior>,
         requests: Mutex<Vec<RecordedOriginReq>>,
+        custom_override: Mutex<Option<OriginOverrideFn>>,
     }
 
     impl MockOrigin {
@@ -1916,6 +2053,7 @@ mod tests {
                     rotate_after_slice0: None,
                 }),
                 requests: Mutex::new(Vec::new()),
+                custom_override: Mutex::new(None),
             })
         }
 
@@ -1923,11 +2061,20 @@ mod tests {
             *self.behavior.lock() = next;
         }
 
+        fn set_custom_override(&self, handler: Option<OriginOverrideFn>) {
+            *self.custom_override.lock() = handler;
+        }
+
         fn take_requests(&self) -> Vec<RecordedOriginReq> {
             std::mem::take(&mut *self.requests.lock())
         }
 
         fn build_response(&self, req: &RecordedOriginReq) -> Vec<u8> {
+            if let Some(handler) = self.custom_override.lock().as_mut()
+                && let Some(resp) = handler(req)
+            {
+                return resp;
+            }
             let range = req.headers.get("range").map(String::as_str);
             let mut state = self.behavior.lock();
             match &mut *state {
@@ -2495,6 +2642,7 @@ mod tests {
     struct Harness {
         _cache_dir: TempDir,
         http_cache: &'static HttpCache,
+        upstream: Arc<Upstream>,
         proxy_addr: std::net::SocketAddr,
         origin: Arc<MockOrigin>,
         origin_task: tokio::task::JoinHandle<()>,
@@ -2512,6 +2660,27 @@ mod tests {
         slice_size: usize,
         payload: &[u8],
         etag: &str,
+    ) -> Harness {
+        spawn_slice_harness_with(
+            slice_size,
+            payload,
+            etag,
+            Vec::new(),
+            None,
+            None,
+            false,
+        )
+        .await
+    }
+
+    async fn spawn_slice_harness_with(
+        slice_size: usize,
+        payload: &[u8],
+        etag: &str,
+        extra_plugins: Vec<(&'static str, Arc<dyn Plugin>)>,
+        access_log: Option<&str>,
+        logger: Option<tokio::sync::mpsc::Sender<bytes::BytesMut>>,
+        populate_config_manager: bool,
     ) -> Harness {
         let cache_dir = TempDir::new().unwrap();
         let http_cache =
@@ -2531,6 +2700,30 @@ mod tests {
             default_ttl: Some(Duration::from_secs(30)),
         });
 
+        let mut plugin_names = vec!["\"sliceCache\"".to_string()];
+        let mut extra_plugin_toml = String::new();
+        for (name, _) in &extra_plugins {
+            plugin_names.push(format!("\"{name}\""));
+            let category = if name.contains("cred") {
+                "credential_pool"
+            } else if name.contains("quota") {
+                "token_quota"
+            } else {
+                "response_headers"
+            };
+            extra_plugin_toml.push_str(&format!(
+                "\n[plugins.{name}]\ncategory = \"{category}\"\n"
+            ));
+            if category == "credential_pool" {
+                extra_plugin_toml.push_str("credentials = [\"dummy\"]\n");
+            } else if category == "token_quota" {
+                extra_plugin_toml.push_str("max = 100\n");
+            }
+        }
+        let access_log_line = access_log
+            .map(|fmt| format!("access_log = \"{fmt}\"\n"))
+            .unwrap_or_default();
+
         let toml_conf = format!(
             r#"
 [upstreams.origin]
@@ -2539,16 +2732,18 @@ addrs = ["{origin_addr}"]
 [locations.lo]
 upstream = "origin"
 path = "/"
-plugins = ["sliceCache"]
+plugins = [{}]
 
 [servers.test]
 addr = "127.0.0.1:0"
 locations = ["lo"]
 threads = 1
-
+{access_log_line}
 [plugins.sliceCache]
 category = "cache"
+{extra_plugin_toml}
 "#,
+            plugin_names.join(", "),
         );
         let pingap_conf =
             PingapConfig::new(toml_conf.as_bytes(), false).unwrap();
@@ -2565,12 +2760,19 @@ category = "cache"
             .unwrap(),
         );
 
-        struct OnePlugin(Arc<dyn Plugin>);
-        impl PluginProvider for OnePlugin {
+        struct MapPlugins(Vec<(&'static str, Arc<dyn Plugin>)>);
+        impl PluginProvider for MapPlugins {
             fn get(&self, name: &str) -> Option<Arc<dyn Plugin>> {
-                (name == "sliceCache").then(|| self.0.clone())
+                self.0
+                    .iter()
+                    .find(|(k, _)| *k == name)
+                    .map(|(_, v)| v.clone())
             }
         }
+        let mut all_plugins: Vec<(&'static str, Arc<dyn Plugin>)> =
+            vec![("sliceCache", plugin)];
+        all_plugins.extend(extra_plugins);
+
         struct OneLocation(Arc<Location>);
         impl LocationProvider for OneLocation {
             fn get(&self, _name: &str) -> Option<Arc<Location>> {
@@ -2609,8 +2811,15 @@ category = "cache"
             fn store(&self, _data: DynamicCertificates) {}
         }
 
-        let confs = crate::server_conf::parse_from_conf(pingap_conf);
+        let confs = crate::server_conf::parse_from_conf(pingap_conf.clone());
         let conf_file = tempfile::NamedTempFile::with_suffix(".toml").unwrap();
+        let config_manager = Arc::new(
+            new_file_config_manager(&conf_file.path().to_string_lossy())
+                .unwrap(),
+        );
+        if populate_config_manager {
+            config_manager.set_current_config(pingap_conf);
+        }
         let route_loc = location.clone();
         let route = Arc::new(crate::ServerLocationRoute::build(
             vec!["lo".to_string()],
@@ -2619,17 +2828,12 @@ category = "cache"
         let server = Server::new(
             &confs[0],
             crate::AppContext {
-                logger: None,
-                config_manager: Arc::new(
-                    new_file_config_manager(
-                        &conf_file.path().to_string_lossy(),
-                    )
-                    .unwrap(),
-                ),
+                logger,
+                config_manager,
                 server_locations_provider: Arc::new(OneRoutes(route)),
                 location_provider: Arc::new(OneLocation(location)),
-                upstream_provider: Arc::new(OneUpstream(upstream)),
-                plugin_provider: Arc::new(OnePlugin(plugin)),
+                upstream_provider: Arc::new(OneUpstream(upstream.clone())),
+                plugin_provider: Arc::new(MapPlugins(all_plugins)),
                 certificate_provider: Arc::new(EmptyCerts),
                 listeners: crate::ListenerRegistry::new(),
             },
@@ -2666,6 +2870,7 @@ category = "cache"
         Harness {
             _cache_dir: cache_dir,
             http_cache,
+            upstream,
             proxy_addr,
             origin,
             origin_task,
@@ -3780,7 +3985,7 @@ category = "cache"
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
 
-        fn abort(self) {
+        async fn abort(self) {
             self.aborted_counter
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
@@ -4112,5 +4317,694 @@ category = "cache"
             vec![(2, None, false), (0, None, false), (2, None, false)],
             rt_re.opened
         );
+    }
+
+    #[tokio::test]
+    async fn test_slice_abort_paths_release_upstream_processing() {
+        let h = spawn_slice_harness(4, b"0123456789", r#""p1""#).await;
+
+        // 1. HEAD against 200 full-body with a 512 KiB payload must abort the
+        //    upstream GET subrequest and drop processing back to 0 immediately.
+        let large_body = Bytes::from(vec![b'X'; 512 * 1024]);
+        h.origin.set_behavior(OriginBehavior::Force200 {
+            payload: large_body,
+            etag: Some(r#""big-200""#.to_string()),
+        });
+        let r_head_200 =
+            send_http(h.proxy_addr, "HEAD", "/big-200.bin", &[]).await;
+        assert_eq!(200, r_head_200.status);
+        assert!(r_head_200.body.is_empty());
+        assert_eq!(
+            Some("524288"),
+            r_head_200.headers.get("content-length").map(String::as_str)
+        );
+        assert_eq!(0, h.upstream.stats().processing);
+
+        // 2. 200 full-body with invalid Range -> 416 abort path.
+        let r_200_416 = send_http(
+            h.proxy_addr,
+            "GET",
+            "/big-200.bin",
+            &[("Range", "bytes=999999-1000000")],
+        )
+        .await;
+        assert_eq!(416, r_200_416.status);
+        assert_eq!(0, h.upstream.stats().processing);
+
+        // 3. 200 full-body with If-None-Match -> 304 abort path.
+        let r_200_304 = send_http(
+            h.proxy_addr,
+            "GET",
+            "/big-200.bin",
+            &[("If-None-Match", r#""big-200""#)],
+        )
+        .await;
+        assert_eq!(304, r_200_304.status);
+        assert_eq!(0, h.upstream.stats().processing);
+
+        // 4. 200 full-body with multi-range -> RangeType::Multi abort + uncached fallback.
+        h.origin.set_behavior(OriginBehavior::Force200 {
+            payload: Bytes::from_static(b"0123456789"),
+            etag: Some(r#""small-200""#.to_string()),
+        });
+        h.origin.take_requests();
+        let r_multi = send_http(
+            h.proxy_addr,
+            "GET",
+            "/small-200.bin",
+            &[("Range", "bytes=0-1, 4-5")],
+        )
+        .await;
+        assert_eq!(200, r_multi.status);
+        assert_eq!(b"0123456789", r_multi.body.as_slice());
+        assert_eq!(2, h.origin.take_requests().len());
+        assert_eq!(0, h.upstream.stats().processing);
+
+        // 5. HEAD and GET against 404 with non-empty body.
+        h.origin.set_behavior(OriginBehavior::FixedStatus {
+            status: 404,
+            reason: "Not Found",
+            body: Bytes::from_static(b"<html>not found payload</html>"),
+        });
+        let r_head_404 =
+            send_http(h.proxy_addr, "HEAD", "/missing.html", &[]).await;
+        assert_eq!(404, r_head_404.status);
+        assert!(r_head_404.body.is_empty());
+        assert_eq!(0, h.upstream.stats().processing);
+
+        let r_get_404 =
+            send_http(h.proxy_addr, "GET", "/missing.html", &[]).await;
+        assert_eq!(404, r_get_404.status);
+        assert_eq!(
+            b"<html>not found payload</html>",
+            r_get_404.body.as_slice()
+        );
+        assert_eq!(0, h.upstream.stats().processing);
+
+        // 6. Ranged 206 origin returning 416 on out-of-bounds probe.
+        h.origin.set_behavior(OriginBehavior::Ranged {
+            payload: Bytes::from_static(b"0123456789"),
+            etag: Some(r#""r416""#.to_string()),
+            last_modified: None,
+            cache_control: Some("max-age=60".to_string()),
+            cache_tag: None,
+            rotate_after_slice0: None,
+        });
+        let r_416 = send_http(
+            h.proxy_addr,
+            "GET",
+            "/r416.bin",
+            &[("Range", "bytes=50-60")],
+        )
+        .await;
+        assert_eq!(416, r_416.status);
+        assert_eq!(0, h.upstream.stats().processing);
+    }
+
+    #[tokio::test]
+    async fn test_slice_credential_pool_injects_and_rotates_on_429() {
+        use pingap_core::{UpstreamAttemptAction, UpstreamAttemptHook};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct MockAuthAndHidePlugin {
+            calls: AtomicUsize,
+        }
+        #[async_trait]
+        impl Plugin for MockAuthAndHidePlugin {
+            fn step(&self) -> PluginStep {
+                PluginStep::Request
+            }
+            async fn handle_request(
+                &self,
+                step: PluginStep,
+                session: &mut Session,
+                _ctx: &mut Ctx,
+            ) -> pingora::Result<RequestPluginResult> {
+                if step != PluginStep::Request {
+                    return Ok(RequestPluginResult::Skipped);
+                }
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                let ok = session
+                    .req_header()
+                    .headers
+                    .get("x-client-key")
+                    .and_then(|v| v.to_str().ok())
+                    == Some("client-secret");
+                if !ok {
+                    return Ok(RequestPluginResult::Respond(HttpResponse {
+                        status: StatusCode::UNAUTHORIZED,
+                        ..Default::default()
+                    }));
+                }
+                session.req_header_mut().remove_header("x-client-key");
+                Ok(RequestPluginResult::Continue)
+            }
+        }
+
+        struct MockProxyUpstreamHeaderPlugin {
+            calls: AtomicUsize,
+        }
+        #[async_trait]
+        impl Plugin for MockProxyUpstreamHeaderPlugin {
+            fn step(&self) -> PluginStep {
+                PluginStep::ProxyUpstream
+            }
+            async fn handle_request(
+                &self,
+                step: PluginStep,
+                session: &mut Session,
+                _ctx: &mut Ctx,
+            ) -> pingora::Result<RequestPluginResult> {
+                if step != PluginStep::ProxyUpstream {
+                    return Ok(RequestPluginResult::Skipped);
+                }
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                let _ = session
+                    .req_header_mut()
+                    .append_header("x-proxy-once", "v1");
+                Ok(RequestPluginResult::Continue)
+            }
+        }
+
+        struct PoolState {
+            key1_cooled: AtomicBool,
+        }
+        struct MockCredHook {
+            pool: Arc<PoolState>,
+            current_key: Option<&'static str>,
+        }
+        impl UpstreamAttemptHook for MockCredHook {
+            fn prepare_upstream_request(
+                &mut self,
+                _upstream_name: &str,
+                upstream_request: &mut RequestHeader,
+            ) -> pingora::Result<()> {
+                let key = if !self.pool.key1_cooled.load(Ordering::Relaxed) {
+                    "Bearer key-1"
+                } else {
+                    "Bearer key-2"
+                };
+                self.current_key = Some(key);
+                let _ =
+                    upstream_request.insert_header(header::AUTHORIZATION, key);
+                Ok(())
+            }
+            fn on_upstream_status(
+                &mut self,
+                _upstream_name: &str,
+                status: StatusCode,
+            ) -> UpstreamAttemptAction {
+                if status == StatusCode::TOO_MANY_REQUESTS
+                    && self.current_key == Some("Bearer key-1")
+                {
+                    self.pool.key1_cooled.store(true, Ordering::Relaxed);
+                    UpstreamAttemptAction::RetryWithFreshCredential
+                } else {
+                    UpstreamAttemptAction::None
+                }
+            }
+        }
+        struct MockCredPoolPlugin {
+            step: PluginStep,
+            pool: Arc<PoolState>,
+        }
+        #[async_trait]
+        impl Plugin for MockCredPoolPlugin {
+            fn step(&self) -> PluginStep {
+                self.step
+            }
+            async fn handle_request(
+                &self,
+                step: PluginStep,
+                _session: &mut Session,
+                ctx: &mut Ctx,
+            ) -> pingora::Result<RequestPluginResult> {
+                if step != self.step {
+                    return Ok(RequestPluginResult::Skipped);
+                }
+                ctx.push_upstream_attempt_hook(Box::new(MockCredHook {
+                    pool: Arc::clone(&self.pool),
+                    current_key: None,
+                }));
+                Ok(RequestPluginResult::Continue)
+            }
+        }
+
+        async fn run_cred_test(
+            h: Harness,
+            auth: Arc<MockAuthAndHidePlugin>,
+            proxy_hdr: Arc<MockProxyUpstreamHeaderPlugin>,
+            step: PluginStep,
+        ) {
+            // Origin enforces Authorization and rate-limits `Bearer key-1` on slice 1 (`bytes=4-7`).
+            h.origin.set_custom_override(Some(Box::new(|req| {
+                let auth_hdr =
+                    req.headers.get("authorization").map(String::as_str);
+                let range = req.headers.get("range").map(String::as_str);
+                match auth_hdr {
+                    Some("Bearer key-1") if range == Some("bytes=4-7") => Some(
+                        b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_vec(),
+                    ),
+                    Some("Bearer key-1") | Some("Bearer key-2") => None,
+                    _ => Some(
+                        b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_vec(),
+                    ),
+                }
+            })));
+
+            let resp = send_http(
+                h.proxy_addr,
+                "GET",
+                "/secured.bin",
+                &[("x-client-key", "client-secret")],
+            )
+            .await;
+            assert_eq!(200, resp.status, "step={step:?}");
+            assert_eq!(b"0123456789", resp.body.as_slice(), "step={step:?}");
+            assert_eq!(
+                Some("miss"),
+                resp.headers.get("x-cache-status").map(String::as_str)
+            );
+            assert_eq!(0, h.upstream.stats().processing);
+
+            // Downstream Request auth & ProxyUpstream header plugins ran ONLY on main request.
+            assert_eq!(1, auth.calls.load(Ordering::Relaxed));
+            assert_eq!(1, proxy_hdr.calls.load(Ordering::Relaxed));
+
+            let origin_reqs = h.origin.take_requests();
+            assert_eq!(4, origin_reqs.len(), "{origin_reqs:?}");
+            assert_eq!(
+                Some("Bearer key-1"),
+                origin_reqs[0]
+                    .headers
+                    .get("authorization")
+                    .map(String::as_str)
+            );
+            assert_eq!(
+                Some("Bearer key-1"),
+                origin_reqs[1]
+                    .headers
+                    .get("authorization")
+                    .map(String::as_str)
+            );
+            assert_eq!(
+                Some("Bearer key-2"),
+                origin_reqs[2]
+                    .headers
+                    .get("authorization")
+                    .map(String::as_str)
+            );
+            assert_eq!(
+                Some("Bearer key-2"),
+                origin_reqs[3]
+                    .headers
+                    .get("authorization")
+                    .map(String::as_str)
+            );
+            assert!(origin_reqs.iter().all(|r| {
+                !r.headers.contains_key("x-client-key")
+                    && r.headers.get("x-proxy-once").map(String::as_str)
+                        == Some("v1")
+            }));
+
+            // Second GET is served 100% from cache with 0 origin calls.
+            let resp_hit = send_http(
+                h.proxy_addr,
+                "GET",
+                "/secured.bin",
+                &[("x-client-key", "client-secret")],
+            )
+            .await;
+            assert_eq!(200, resp_hit.status);
+            assert_eq!(b"0123456789", resp_hit.body.as_slice());
+            assert_eq!(
+                Some("hit"),
+                resp_hit.headers.get("x-cache-status").map(String::as_str)
+            );
+            assert!(h.origin.take_requests().is_empty());
+        }
+
+        for (step, populate_cfg) in [
+            (PluginStep::Request, false),
+            (PluginStep::ProxyUpstream, true),
+        ] {
+            let auth = Arc::new(MockAuthAndHidePlugin {
+                calls: AtomicUsize::new(0),
+            });
+            let proxy_hdr = Arc::new(MockProxyUpstreamHeaderPlugin {
+                calls: AtomicUsize::new(0),
+            });
+            let cred_pool = Arc::new(MockCredPoolPlugin {
+                step,
+                pool: Arc::new(PoolState {
+                    key1_cooled: AtomicBool::new(false),
+                }),
+            });
+
+            if populate_cfg {
+                struct MockQuotaPlugin {
+                    calls: AtomicUsize,
+                }
+                #[async_trait]
+                impl Plugin for MockQuotaPlugin {
+                    fn step(&self) -> PluginStep {
+                        PluginStep::Request
+                    }
+                    async fn handle_request(
+                        &self,
+                        step: PluginStep,
+                        _session: &mut Session,
+                        ctx: &mut Ctx,
+                    ) -> pingora::Result<RequestPluginResult>
+                    {
+                        if step != PluginStep::Request {
+                            return Ok(RequestPluginResult::Skipped);
+                        }
+                        self.calls.fetch_add(1, Ordering::Relaxed);
+                        struct NoopHook;
+                        impl UpstreamAttemptHook for NoopHook {
+                            fn prepare_upstream_request(
+                                &mut self,
+                                _upstream_name: &str,
+                                _upstream_request: &mut RequestHeader,
+                            ) -> pingora::Result<()>
+                            {
+                                Ok(())
+                            }
+                        }
+                        ctx.push_upstream_attempt_hook(Box::new(NoopHook));
+                        Ok(RequestPluginResult::Continue)
+                    }
+                }
+                let quota = Arc::new(MockQuotaPlugin {
+                    calls: AtomicUsize::new(0),
+                });
+                let h = spawn_slice_harness_with(
+                    4,
+                    b"0123456789",
+                    r#""cp-v1""#,
+                    vec![
+                        ("auth", auth.clone()),
+                        ("quota", quota.clone()),
+                        ("reqHdr", proxy_hdr.clone()),
+                        ("credPool", cred_pool),
+                    ],
+                    None,
+                    None,
+                    true,
+                )
+                .await;
+                run_cred_test(h, auth, proxy_hdr, step).await;
+                // Ran once per main client request (miss + hit), never on slice subrequests.
+                assert_eq!(2, quota.calls.load(Ordering::Relaxed));
+            } else {
+                let h = spawn_slice_harness_with(
+                    4,
+                    b"0123456789",
+                    r#""cp-v1""#,
+                    vec![
+                        ("auth", auth.clone()),
+                        ("reqHdr", proxy_hdr.clone()),
+                        ("credPool", cred_pool),
+                    ],
+                    None,
+                    None,
+                    false,
+                )
+                .await;
+                run_cred_test(h, auth, proxy_hdr, step).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_slice_upstream_response_headers_strips_set_cookie_before_cache()
+     {
+        use pingap_core::ResponsePluginResult;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct MockRespHeadersPlugin {
+            upstream_calls: AtomicUsize,
+            downstream_calls: AtomicUsize,
+        }
+        #[async_trait]
+        impl Plugin for MockRespHeadersPlugin {
+            fn handle_upstream_response(
+                &self,
+                _session: &mut Session,
+                _ctx: &mut Ctx,
+                upstream_response: &mut ResponseHeader,
+            ) -> pingora::Result<ResponsePluginResult> {
+                self.upstream_calls.fetch_add(1, Ordering::Relaxed);
+                upstream_response.remove_header(&header::SET_COOKIE);
+                let _ =
+                    upstream_response.insert_header("cache-tag", "media-slice");
+                Ok(ResponsePluginResult::Modified)
+            }
+            async fn handle_response(
+                &self,
+                _session: &mut Session,
+                _ctx: &mut Ctx,
+                upstream_response: &mut ResponseHeader,
+            ) -> pingora::Result<ResponsePluginResult> {
+                self.downstream_calls.fetch_add(1, Ordering::Relaxed);
+                let _ =
+                    upstream_response.append_header("x-downstream-once", "1");
+                Ok(ResponsePluginResult::Modified)
+            }
+        }
+
+        let resp_hdrs = Arc::new(MockRespHeadersPlugin {
+            upstream_calls: AtomicUsize::new(0),
+            downstream_calls: AtomicUsize::new(0),
+        });
+        let h = spawn_slice_harness_with(
+            4,
+            b"0123456789",
+            r#""rh-v1""#,
+            vec![("respHeaders", resp_hdrs.clone())],
+            None,
+            None,
+            false,
+        )
+        .await;
+
+        // Origin includes `Set-Cookie` on every 206 slice; without upstream-mode
+        // header stripping before `response_cache_filter`, nothing would cache.
+        h.origin.set_custom_override(Some(Box::new(|req| {
+            let range = req.headers.get("range").map(String::as_str);
+            let mut raw = format_ranged_response(
+                &Bytes::from_static(b"0123456789"),
+                range,
+                Some(r#""rh-v1""#),
+                None,
+                Some("max-age=60"),
+                None,
+                None,
+                req.method == "HEAD",
+            );
+            let marker = b"\r\n\r\n";
+            let pos = raw.windows(4).position(|w| w == marker).unwrap();
+            let mut injected = raw[..pos].to_vec();
+            injected.extend_from_slice(b"\r\nSet-Cookie: sid=secret");
+            injected.extend_from_slice(&raw[pos..]);
+            raw = injected;
+            Some(raw)
+        })));
+
+        let r1 = send_http(h.proxy_addr, "GET", "/cookie.bin", &[]).await;
+        assert_eq!(200, r1.status);
+        assert_eq!(b"0123456789", r1.body.as_slice());
+        assert_eq!(
+            Some("miss"),
+            r1.headers.get("x-cache-status").map(String::as_str)
+        );
+        assert!(!r1.headers.contains_key("set-cookie"));
+        assert_eq!(
+            Some("media-slice"),
+            r1.headers.get("cache-tag").map(String::as_str)
+        );
+        assert_eq!(
+            Some("1"),
+            r1.headers.get("x-downstream-once").map(String::as_str)
+        );
+        assert_eq!(3, h.origin.take_requests().len());
+        assert_eq!(3, resp_hdrs.upstream_calls.load(Ordering::Relaxed));
+        assert_eq!(1, resp_hdrs.downstream_calls.load(Ordering::Relaxed));
+        assert_eq!(0, h.upstream.stats().processing);
+
+        // Second request must hit cached slices cleanly.
+        let r2 = send_http(h.proxy_addr, "GET", "/cookie.bin", &[]).await;
+        assert_eq!(200, r2.status);
+        assert_eq!(b"0123456789", r2.body.as_slice());
+        assert_eq!(
+            Some("hit"),
+            r2.headers.get("x-cache-status").map(String::as_str)
+        );
+        assert!(!r2.headers.contains_key("set-cookie"));
+        assert_eq!(
+            Some("media-slice"),
+            r2.headers.get("cache-tag").map(String::as_str)
+        );
+        assert!(h.origin.take_requests().is_empty());
+        assert_eq!(2, resp_hdrs.downstream_calls.load(Ordering::Relaxed));
+
+        // Tag added by `UpstreamResponse` plugin also participates in tag purge.
+        let r_purge = send_http(
+            h.proxy_addr,
+            "PURGE",
+            "/",
+            &[("Cache-Tag", "media-slice")],
+        )
+        .await;
+        assert_eq!(204, r_purge.status);
+        let r3 = send_http(h.proxy_addr, "GET", "/cookie.bin", &[]).await;
+        assert_eq!(
+            Some("miss"),
+            r3.headers.get("x-cache-status").map(String::as_str)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_slice_upstream_meta_and_timing_miss_vs_hit() {
+        use pingap_core::ResponsePluginResult;
+
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        struct Snapshot {
+            upstream_name: String,
+            upstream_addr: String,
+            upstream_response: Option<i32>,
+        }
+        struct SnapshotPlugin {
+            snapshots: Mutex<Vec<Snapshot>>,
+        }
+        #[async_trait]
+        impl Plugin for SnapshotPlugin {
+            async fn handle_response(
+                &self,
+                _session: &mut Session,
+                ctx: &mut Ctx,
+                _upstream_response: &mut ResponseHeader,
+            ) -> pingora::Result<ResponsePluginResult> {
+                self.snapshots.lock().push(Snapshot {
+                    upstream_name: ctx.upstream.name.to_string(),
+                    upstream_addr: ctx.upstream.address.to_string(),
+                    upstream_response: ctx.timing.upstream_response,
+                });
+                Ok(ResponsePluginResult::Unchanged)
+            }
+        }
+
+        let snap = Arc::new(SnapshotPlugin {
+            snapshots: Mutex::new(Vec::new()),
+        });
+        let (log_tx, mut log_rx) =
+            tokio::sync::mpsc::channel::<bytes::BytesMut>(8);
+        let h = spawn_slice_harness_with(
+            4,
+            b"0123456789",
+            r#""meta-v1""#,
+            vec![("snap", snap.clone())],
+            Some("{:upstream_name}|{:upstream_addr}|{:upstream_response_time}"),
+            Some(log_tx),
+            false,
+        )
+        .await;
+
+        let expected_addr = h
+            .upstream
+            .stats()
+            .backend_stats
+            .keys()
+            .next()
+            .cloned()
+            .unwrap_or_else(|| {
+                // Fall back to resolved peer address from `MockOrigin` request if stats map is empty.
+                String::new()
+            });
+
+        // 1. Multi-chunk cache miss sets `ctx.upstream.name`, `ctx.upstream.address`,
+        //    and `ctx.timing.upstream_response` BEFORE body streaming finishes.
+        let r_miss = send_http(h.proxy_addr, "GET", "/meta.bin", &[]).await;
+        assert_eq!(200, r_miss.status);
+        assert_eq!(b"0123456789", r_miss.body.as_slice());
+        assert_eq!(3, h.origin.take_requests().len());
+
+        let log_miss =
+            tokio::time::timeout(Duration::from_secs(2), log_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        let log_miss_str = std::str::from_utf8(&log_miss).unwrap().to_string();
+        let miss_parts: Vec<&str> = log_miss_str.split('|').collect();
+        assert_eq!(3, miss_parts.len(), "{log_miss_str:?}");
+        assert_eq!("origin", miss_parts[0]);
+        assert!(!miss_parts[1].is_empty(), "{log_miss_str:?}");
+        if !expected_addr.is_empty() {
+            assert_eq!(expected_addr, miss_parts[1]);
+        }
+        assert!(miss_parts[2].parse::<u32>().is_ok(), "{log_miss_str:?}");
+
+        // 2. 100% cache hit leaves `ctx.upstream.address` empty and `ctx.timing.upstream_response` `None`.
+        let r_hit = send_http(h.proxy_addr, "GET", "/meta.bin", &[]).await;
+        assert_eq!(200, r_hit.status);
+        assert_eq!(b"0123456789", r_hit.body.as_slice());
+        assert_eq!(
+            Some("hit"),
+            r_hit.headers.get("x-cache-status").map(String::as_str)
+        );
+        assert!(h.origin.take_requests().is_empty());
+
+        let log_hit =
+            tokio::time::timeout(Duration::from_secs(2), log_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        let log_hit_str = std::str::from_utf8(&log_hit).unwrap().to_string();
+        let hit_parts: Vec<&str> = log_hit_str.split('|').collect();
+        assert_eq!(3, hit_parts.len(), "{log_hit_str:?}");
+        assert_eq!("", hit_parts[0], "{log_hit_str:?}");
+        assert_eq!("", hit_parts[1], "{log_hit_str:?}");
+        assert_eq!("", hit_parts[2], "{log_hit_str:?}");
+
+        let snaps = snap.snapshots.lock().clone();
+        assert_eq!(2, snaps.len());
+        assert_eq!("origin", snaps[0].upstream_name);
+        assert!(!snaps[0].upstream_addr.is_empty());
+        assert!(snaps[0].upstream_response.is_some());
+
+        assert_eq!("", snaps[1].upstream_name);
+        assert_eq!("", snaps[1].upstream_addr);
+        assert_eq!(None, snaps[1].upstream_response);
+
+        // 3. Mixed partial hit (slice 0 cached, slices 1..2 miss) sets upstream name/addr/timing.
+        let r_part = send_http(
+            h.proxy_addr,
+            "GET",
+            "/mixed.bin",
+            &[("Range", "bytes=0-3")],
+        )
+        .await;
+        assert_eq!(206, r_part.status);
+        let _ = log_rx.recv().await.unwrap();
+        h.origin.take_requests();
+
+        let r_mixed = send_http(h.proxy_addr, "GET", "/mixed.bin", &[]).await;
+        assert_eq!(200, r_mixed.status);
+        assert_eq!(b"0123456789", r_mixed.body.as_slice());
+        assert_eq!(2, h.origin.take_requests().len());
+        let log_mixed =
+            tokio::time::timeout(Duration::from_secs(2), log_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        let log_mixed_str =
+            std::str::from_utf8(&log_mixed).unwrap().to_string();
+        let mixed_parts: Vec<&str> = log_mixed_str.split('|').collect();
+        assert_eq!("origin", mixed_parts[0], "{log_mixed_str:?}");
+        assert!(!mixed_parts[1].is_empty(), "{log_mixed_str:?}");
+        assert!(mixed_parts[2].parse::<u32>().is_ok(), "{log_mixed_str:?}");
     }
 }

@@ -590,12 +590,11 @@ async fn purge_backend_with_selector(
                     .await
                     .map_err(|e| e.to_string())?;
                 let removed = purged.len();
-                if !purged.is_empty() {
-                    pingap_cache::broadcast_purge(CachePurgeEvent::entries(
-                        backend.directory.clone(),
-                        purged,
-                    ));
-                }
+                pingap_cache::broadcast_purge(CachePurgeEvent::prefix(
+                    backend.directory.clone(),
+                    ns.to_string(),
+                    host_and_prefix,
+                ));
                 return Ok(removed);
             }
             let keyspace = build_url_keyspace(ctx, host, path_and_query, None);
@@ -618,12 +617,11 @@ async fn purge_backend_with_selector(
                 .await
                 .map_err(|e| e.to_string())?;
             let removed = purged.len();
-            if !purged.is_empty() {
-                pingap_cache::broadcast_purge(CachePurgeEvent::entries(
-                    backend.directory.clone(),
-                    purged,
-                ));
-            }
+            pingap_cache::broadcast_purge(CachePurgeEvent::tags(
+                backend.directory.clone(),
+                ctx.namespace.clone(),
+                tags.clone(),
+            ));
             Ok(removed)
         },
         CachePurgeSelector::NamespaceOnly => {
@@ -1203,6 +1201,137 @@ namespace = "media"
             cold_worker
                 .cache
                 .get(&k_slice0.combined(), b"media")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_worker_admin_prefix_and_tag_purge_broadcast_when_local_empty()
+    {
+        use pingap_cache::{
+            CachePurgeAction, CachePurgeBroadcaster, set_purge_broadcaster,
+        };
+        use pingora::cache::{CacheKey, Storage};
+
+        let _lock = CACHE_PURGE_TEST_LOCK.lock().await;
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                set_purge_broadcaster(None);
+            }
+        }
+        let _reset = Reset;
+
+        struct Recorder(std::sync::Mutex<Vec<CachePurgeEvent>>);
+        impl CachePurgeBroadcaster for Recorder {
+            fn broadcast(&self, event: CachePurgeEvent) {
+                if let Ok(mut guard) = self.0.lock() {
+                    guard.push(event);
+                }
+            }
+        }
+
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let backend_a =
+            pingap_cache::new_cache_backend(&dir_a.path().to_string_lossy())
+                .unwrap();
+        let backend_b =
+            pingap_cache::new_cache_backend(&dir_b.path().to_string_lossy())
+                .unwrap();
+
+        // Populate only peer node B while node A has 0 entries.
+        let span = pingora::cache::trace::Span::inactive().handle();
+        let now = SystemTime::now();
+        let seed_b = async |primary: &str, tag: &str| {
+            let key = CacheKey::new(primary, "ns1");
+            let mut resp = ResponseHeader::build(200, None).unwrap();
+            resp.insert_header("cache-tag", tag).unwrap();
+            let meta =
+                CacheMeta::new(now + Duration::from_secs(60), now, 0, 0, resp);
+            let mut miss =
+                Storage::get_miss_handler(backend_b, &key, &meta, &span)
+                    .await
+                    .unwrap();
+            miss.write_body(Bytes::from_static(b"peer"), true)
+                .await
+                .unwrap();
+            miss.finish().await.unwrap();
+            key
+        };
+        let b_pfx =
+            seed_b("ns1GET:shop.example.com/assets/app.js", "keep").await;
+        let b_tag = seed_b("ns1GET:shop.example.com/other/page", "news").await;
+
+        let recorder = Arc::new(Recorder(std::sync::Mutex::new(Vec::new())));
+        set_purge_broadcaster(Some(recorder.clone()));
+
+        let ctx = ResolvedCacheContext {
+            directory: backend_a.directory.clone(),
+            namespace: Some("ns1".to_string()),
+            key_headers: None,
+            query_rule: None,
+            variants: VariantSpec::BuiltinMatrix,
+        };
+        let pfx_removed = purge_backend_with_selector(
+            backend_a,
+            &CachePurgeSelector::Url {
+                host: "shop.example.com".to_string(),
+                path_and_query: "/assets/".to_string(),
+                is_prefix: true,
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(0, pfx_removed);
+
+        let tag_removed = purge_backend_with_selector(
+            backend_a,
+            &CachePurgeSelector::Tags(vec!["news".to_string()]),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(0, tag_removed);
+
+        let events = recorder.0.lock().unwrap().clone();
+        assert_eq!(2, events.len());
+        assert_eq!(backend_a.directory, events[0].directory);
+        assert_eq!(
+            CachePurgeAction::Prefix {
+                namespace: "ns1".to_string(),
+                host_and_prefix: "shop.example.com/assets/".to_string(),
+            },
+            events[0].action
+        );
+        assert_eq!(backend_a.directory, events[1].directory);
+        assert_eq!(
+            CachePurgeAction::Tags {
+                namespace: Some("ns1".to_string()),
+                tags: vec!["news".to_string()],
+            },
+            events[1].action
+        );
+
+        for mut ev in events {
+            ev.directory = backend_b.directory.clone();
+            assert_eq!(1, apply_purge_event(&ev).await.unwrap());
+        }
+        assert!(
+            backend_b
+                .cache
+                .get(&b_pfx.combined(), b"ns1")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            backend_b
+                .cache
+                .get(&b_tag.combined(), b"ns1")
                 .await
                 .unwrap()
                 .is_none()

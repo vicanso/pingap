@@ -1025,22 +1025,105 @@ impl VariantSpec {
 
 #[inline]
 fn is_method_token(seg: &str) -> bool {
-    !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_uppercase())
+    matches!(
+        seg,
+        "GET"
+            | "HEAD"
+            | "POST"
+            | "PUT"
+            | "DELETE"
+            | "OPTIONS"
+            | "PATCH"
+            | "CONNECT"
+            | "TRACE"
+            | "PURGE"
+            | "PROPFIND"
+            | "PROPPATCH"
+            | "MKCOL"
+            | "COPY"
+            | "MOVE"
+            | "LOCK"
+            | "UNLOCK"
+            | "REPORT"
+            | "SEARCH"
+            | "QUERY"
+    )
 }
 
 #[inline]
-fn is_host_prefix_without_nested_method(tail: &str) -> bool {
-    let before_slash = tail.split('/').next().unwrap_or(tail);
-    let mut in_brackets = false;
-    for byte in before_slash.bytes() {
-        match byte {
-            b'[' => in_brackets = true,
-            b']' => in_brackets = false,
-            b':' if !in_brackets => return false,
-            _ => {},
-        }
+fn is_valid_bracketed_ipv6(host: &str) -> bool {
+    let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+    else {
+        return false;
+    };
+    !inner.is_empty()
+        && inner.contains(':')
+        && !inner.contains(['[', ']', ' ', ',', ';'])
+}
+
+#[inline]
+fn valid_target_host(tail: &str) -> Option<&str> {
+    if tail.is_empty() {
+        return None;
     }
-    true
+    let (host, has_slash) = match tail.find(['/', '?']) {
+        Some(idx) => (&tail[..idx], tail.as_bytes()[idx] == b'/'),
+        None => (tail, false),
+    };
+    if host.is_empty() {
+        return has_slash.then_some(host);
+    }
+    if host.starts_with('[') || host.ends_with(']') {
+        return is_valid_bracketed_ipv6(host).then_some(host);
+    }
+    (!host.contains([':', '[', ']', ' ', ',', ';'])).then_some(host)
+}
+
+#[inline]
+fn is_strong_target_host(host: &str) -> bool {
+    host.contains('.')
+        || host.starts_with('[')
+        || host.eq_ignore_ascii_case("localhost")
+}
+
+#[inline]
+fn parse_slice_prefix(rest: &str, rest_start: usize) -> (u8, usize, u32) {
+    if rest.starts_with(SLICE_SLOT_PREFIX)
+        && let Some((seg, _)) = rest.split_once(':')
+        && let Some(slot) = SliceSlot::parse_prefixed(seg)
+    {
+        let base_start = rest_start + seg.len() + 1;
+        let kind = match slot {
+            SliceSlot::Manifest => KIND_SLICE_MANIFEST,
+            SliceSlot::Segment { .. } => KIND_SLICE_SEGMENT,
+        };
+        return (kind, base_start, base_start as u32);
+    }
+    (KIND_REPRESENTATION, rest_start, 0)
+}
+
+fn find_method_offsets(primary: &str, scan_start: usize) -> Option<(u32, u32)> {
+    let mut fallback: Option<(usize, u32, u32)> = None;
+    let mut pos = scan_start;
+    while let Some((seg, tail)) = primary[pos..].split_once(':') {
+        let next_pos = pos + seg.len() + 1;
+        if let Some(host) = is_method_token(seg)
+            .then(|| valid_target_host(tail))
+            .flatten()
+        {
+            let m_start = pos as u32;
+            let m_end = (pos + seg.len()) as u32;
+            if is_strong_target_host(host)
+                && !fallback
+                    .is_some_and(|(p, _, _)| primary[p..pos].contains('?'))
+            {
+                return Some((m_start, m_end));
+            }
+            fallback.get_or_insert((pos, m_start, m_end));
+        }
+        pos = next_pos;
+    }
+    fallback.map(|(_, m_start, m_end)| (m_start, m_end))
 }
 
 /// Pre-parsed byte offsets into a primary cache key string
@@ -1069,40 +1152,20 @@ impl PrimaryKeyOffsets {
         } else {
             0
         };
-        let rest = &primary[rest_start..];
-        let (kind, scan_start, slice_base_rest_start) = if rest
-            .starts_with(SLICE_SLOT_PREFIX)
-            && let Some((seg, _)) = rest.split_once(':')
-            && let Some(slot) = SliceSlot::parse_prefixed(seg)
-        {
-            let base_start = rest_start + seg.len() + 1;
-            let k = match slot {
-                SliceSlot::Manifest => KIND_SLICE_MANIFEST,
-                SliceSlot::Segment { .. } => KIND_SLICE_SEGMENT,
-            };
-            (k, base_start, base_start as u32)
-        } else {
-            (KIND_REPRESENTATION, rest_start, 0)
+        let (kind, scan_start, slice_base_rest_start) =
+            parse_slice_prefix(&primary[rest_start..], rest_start);
+        let Some((method_start, method_end)) =
+            find_method_offsets(primary, scan_start)
+        else {
+            return Self::default();
         };
-
-        let mut pos = scan_start;
-        while let Some((seg, tail)) = primary[pos..].split_once(':') {
-            if is_method_token(seg)
-                && is_host_prefix_without_nested_method(tail)
-            {
-                let m_start = pos as u32;
-                let m_end = (pos + seg.len()) as u32;
-                return Self {
-                    method_start: m_start,
-                    method_end: m_end,
-                    target_start: m_end + 1,
-                    slice_base_rest_start,
-                    kind,
-                };
-            }
-            pos += seg.len() + 1;
+        Self {
+            method_start,
+            method_end,
+            target_start: method_end + 1,
+            slice_base_rest_start,
+            kind,
         }
-        Self::default()
     }
 
     /// Returns `true` when `primary` parsed as a valid key structure.
@@ -1563,5 +1626,122 @@ mod tests {
         let invalid = PrimaryKeyOffsets::parse("ns", "nsslice=meta");
         assert!(!invalid.is_valid());
         assert!(!invalid.is_slice());
+
+        // Uppercase header/custom prefix before a `/` slot or unclosed `[`
+        // must not hijack method/target parsing.
+        let p_country = "nsUS:text/html:GET:shop.example.com/a";
+        let o_country = PrimaryKeyOffsets::parse("ns", p_country);
+        assert_eq!(Some("GET"), o_country.method(p_country));
+        assert_eq!(Some("shop.example.com/a"), o_country.target(p_country));
+        assert!(o_country.matches_prefix(
+            "ns",
+            p_country,
+            "ns",
+            "shop.example.com/"
+        ));
+        assert!(!o_country.matches_prefix("ns", p_country, "ns", "text/html"));
+
+        let p_bracket = "nsMOBILE:[v1:GET:shop.example.com/a";
+        let o_bracket = PrimaryKeyOffsets::parse("ns", p_bracket);
+        assert_eq!(Some("GET"), o_bracket.method(p_bracket));
+        assert_eq!(Some("shop.example.com/a"), o_bracket.target(p_bracket));
+
+        // Header value matching an HTTP method followed by a `/` header slot
+        // must resolve the later real method + host, while paths containing
+        // `:GET:` after the host's `/` must keep the outer method + target.
+        let p_method_hdr = "nsGET:text/html:OPTIONS:shop.example.com/api";
+        let o_method_hdr = PrimaryKeyOffsets::parse("ns", p_method_hdr);
+        assert_eq!(Some("OPTIONS"), o_method_hdr.method(p_method_hdr));
+        assert_eq!(
+            Some("shop.example.com/api"),
+            o_method_hdr.target(p_method_hdr)
+        );
+
+        let p_wiki = "nsGET:shop.example.com/wiki/Category:GET:started/intro";
+        let o_wiki = PrimaryKeyOffsets::parse("ns", p_wiki);
+        assert_eq!(Some("GET"), o_wiki.method(p_wiki));
+        assert_eq!(
+            Some("shop.example.com/wiki/Category:GET:started/intro"),
+            o_wiki.target(p_wiki)
+        );
+
+        let p_local_wiki = "nsGET:localhost/wiki/Category:GET:started/intro";
+        let o_local_wiki = PrimaryKeyOffsets::parse("ns", p_local_wiki);
+        assert_eq!(Some("GET"), o_local_wiki.method(p_local_wiki));
+        assert_eq!(
+            Some("localhost/wiki/Category:GET:started/intro"),
+            o_local_wiki.target(p_local_wiki)
+        );
+
+        let p_backend_query = "nsGET:backend/other?next=GET:a.com/blog/post";
+        let o_backend_query = PrimaryKeyOffsets::parse("ns", p_backend_query);
+        assert_eq!(Some("GET"), o_backend_query.method(p_backend_query));
+        assert_eq!(
+            Some("backend/other?next=GET:a.com/blog/post"),
+            o_backend_query.target(p_backend_query)
+        );
+
+        // Hostless, slashless, bracketed IPv6, malformed brackets, and WebDAV/QUERY methods.
+        let p_hostless = "cluster-nsGET:/assets/app.js";
+        let o_hostless = PrimaryKeyOffsets::parse("cluster-ns", p_hostless);
+        assert_eq!(Some("GET"), o_hostless.method(p_hostless));
+        assert_eq!(Some("/assets/app.js"), o_hostless.target(p_hostless));
+
+        let p_no_slash = "nsGET:shop.example.com";
+        let o_no_slash = PrimaryKeyOffsets::parse("ns", p_no_slash);
+        assert_eq!(Some("GET"), o_no_slash.method(p_no_slash));
+        assert_eq!(Some("shop.example.com"), o_no_slash.target(p_no_slash));
+
+        let p_ipv6_no_slash = "nsGET:[::1]";
+        let o_ipv6_no_slash = PrimaryKeyOffsets::parse("ns", p_ipv6_no_slash);
+        assert_eq!(Some("GET"), o_ipv6_no_slash.method(p_ipv6_no_slash));
+        assert_eq!(Some("[::1]"), o_ipv6_no_slash.target(p_ipv6_no_slash));
+
+        assert!(!PrimaryKeyOffsets::parse("ns", "nsGET:[v1]/a").is_valid());
+        assert!(
+            !PrimaryKeyOffsets::parse("ns", "nsGET:[::1][::2]/a").is_valid()
+        );
+        assert!(!PrimaryKeyOffsets::parse("ns", "nsGET:").is_valid());
+        assert!(!PrimaryKeyOffsets::parse("ns", "nsGET:?a=1").is_valid());
+        assert!(!PrimaryKeyOffsets::parse("ns", "nsFOO:a.com/a").is_valid());
+
+        for method in [
+            "GET",
+            "HEAD",
+            "POST",
+            "PUT",
+            "DELETE",
+            "OPTIONS",
+            "PATCH",
+            "CONNECT",
+            "TRACE",
+            "PURGE",
+            "PROPFIND",
+            "PROPPATCH",
+            "MKCOL",
+            "COPY",
+            "MOVE",
+            "LOCK",
+            "UNLOCK",
+            "REPORT",
+            "SEARCH",
+            "QUERY",
+        ] {
+            let key = format!("nsUS:{method}:a.com/x");
+            let parsed = PrimaryKeyOffsets::parse("ns", &key);
+            assert_eq!(Some(method), parsed.method(&key), "{method}");
+            assert_eq!(Some("a.com/x"), parsed.target(&key), "{method}");
+        }
+
+        let p_slice_pfx = "nsslice=0-99:US:text/html:GET:shop.example.com/a";
+        let o_slice_pfx = PrimaryKeyOffsets::parse("ns", p_slice_pfx);
+        assert!(o_slice_pfx.is_slice());
+        assert!(!o_slice_pfx.is_slice_manifest());
+        assert_eq!(Some("GET"), o_slice_pfx.method(p_slice_pfx));
+        assert_eq!(Some("shop.example.com/a"), o_slice_pfx.target(p_slice_pfx));
+        assert_eq!(
+            Some("US:text/html:GET:shop.example.com/a"),
+            o_slice_pfx.slice_base_rest(p_slice_pfx)
+        );
     }
 }

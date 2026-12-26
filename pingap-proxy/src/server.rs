@@ -115,6 +115,17 @@ pub enum Error {
 }
 type Result<T, E = Error> = std::result::Result<T, E>;
 
+#[inline]
+fn attempt_request_facts(
+    session: &Session,
+) -> pingap_core::AttemptRequestFacts {
+    let mut facts = pingap_core::AttemptRequestFacts::from(session);
+    if crate::slice::slice_spec(session).is_some() {
+        facts.is_subrequest = false;
+    }
+    facts
+}
+
 /// Marks the start of a phase: the milliseconds since `started_at`, stored
 /// as `-(elapsed + 1)` so that a start is always negative, even in the
 /// request's first millisecond, and a finished latency never is.
@@ -614,7 +625,7 @@ pub struct Server {
     certificate_provider: Arc<dyn CertificateProvider>,
 
     // config manager
-    config_manager: Arc<ConfigManager>,
+    pub(crate) config_manager: Arc<ConfigManager>,
 
     // live swappable access logger
     access_logger: Arc<ArcSwap<ActiveAccessLogger>>,
@@ -1881,8 +1892,16 @@ impl Server {
                 if plugin.step() != step {
                     continue;
                 }
+                let had_hooks =
+                    !ctx.state.internal_subrequest && ctx.attempt().has_hooks();
                 let now = record_timing.then(Instant::now);
                 let result = plugin.handle_request(step, session, ctx).await?;
+                if !ctx.state.internal_subrequest
+                    && !had_hooks
+                    && ctx.attempt().has_hooks()
+                {
+                    crate::slice::record_attempt_hook_plugin_index(ctx, index);
+                }
 
                 // extract repeated logging and timing logic
                 let mut record_time = |msg: &str| {
@@ -2762,6 +2781,14 @@ impl ProxyHttp for Server {
         debug!(target: LOG_TARGET, "--> proxy upstream filter");
         defer!(debug!(target: LOG_TARGET, "<-- proxy upstream filter"););
         if ctx.state.internal_subrequest {
+            if let Some(spec) = crate::slice::slice_spec(session).cloned()
+                && crate::slice::register_subrequest_attempt_hooks(
+                    &spec, session, ctx,
+                )
+                .await?
+            {
+                return Ok(false);
+            }
             ctx.state.proxying = true;
             return Ok(true);
         }
@@ -2902,8 +2929,12 @@ impl ProxyHttp for Server {
         ctx: &mut Self::CTX,
         client_reused: bool,
     ) -> Box<pingora::Error> {
-        ctx.attempt_mut()
-            .on_proxy_error(peer, &*session, e, client_reused)
+        ctx.attempt_mut().on_proxy_error(
+            peer,
+            attempt_request_facts(&*session),
+            e,
+            client_reused,
+        )
     }
 
     fn fail_to_connect(
@@ -3130,7 +3161,7 @@ impl ProxyHttp for Server {
             return Ok(());
         }
         if let Some(spec) = crate::slice::slice_spec(session) {
-            spec.record_header_snapshot(upstream_response, session);
+            spec.record_header_snapshot(upstream_response, session, ctx);
             return Ok(());
         }
         if session.cache.enabled() {
@@ -3184,10 +3215,10 @@ impl ProxyHttp for Server {
     ) -> pingora::Result<()> {
         debug!(target: LOG_TARGET, "--> upstream response filter");
         defer!(debug!(target: LOG_TARGET, "<-- upstream response filter"););
-        let header_latency = match ctx
-            .attempt_mut()
-            .evaluate_status(&*session, upstream_response.status)
-        {
+        let header_latency = match ctx.attempt_mut().evaluate_status(
+            attempt_request_facts(&*session),
+            upstream_response.status,
+        ) {
             UpstreamStatusOutcome::Interim => return Ok(()),
             UpstreamStatusOutcome::Abort {
                 header_latency,
@@ -3308,11 +3339,11 @@ impl ProxyHttp for Server {
         &self,
         session: &mut Session,
         resp: &mut ResponseHeader,
-        _ctx: &mut Self::CTX,
+        ctx: &mut Self::CTX,
     ) -> pingora::proxy::RangeType {
         if let Some(spec) = crate::slice::slice_spec(session).cloned() {
             return crate::slice::slice_range_header_filter(
-                &spec, session, resp,
+                &spec, session, resp, ctx,
             );
         }
         pingora::proxy::range_header_filter(
