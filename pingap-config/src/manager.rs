@@ -1924,8 +1924,11 @@ impl ConfigWriteTx<'_> {
         let Some(raw) = entry.value else {
             return Ok(None);
         };
-        let doc = PingapTomlConfig::from_toml(&raw)?;
-        Ok(doc.get(category, name).cloned())
+        match PingapTomlConfig::from_toml(&raw) {
+            Ok(doc) => Ok(doc.get(category, name).cloned()),
+            Err(Error::De { .. } | Error::Invalid { .. }) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// Commits a single-entry repair in `ConfigMode::MultiByItem` when the full
@@ -4880,5 +4883,273 @@ addrs = ["127.0.0.1:9003"]
         assert_eq!(70, receipt.delta.added.len());
         assert_eq!(70, storage.last_guard_count.load(Ordering::SeqCst));
         assert_eq!(false, storage.lease_held.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn test_multi_by_item_repair_overwrite_and_delete_broken_item() {
+        // 1. FileStorage (separation=true, enable_history=true): repair overwrite & delete.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("conf");
+        std::fs::create_dir_all(root.join("upstreams")).unwrap();
+        std::fs::write(
+            root.join("upstreams/healthy.toml"),
+            "[upstreams.healthy]\naddrs = [\"127.0.0.1:9001\"]\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("upstreams/broken.toml"), "addrs = [")
+            .unwrap();
+
+        let url =
+            format!("{}?separation=true&enable_history=true", root.display());
+        let mgr = new_file_config_manager(&url).unwrap();
+
+        let tx = mgr.begin_write().await.unwrap();
+        assert_eq!(false, tx.is_stored_healthy());
+        assert_eq!(
+            None,
+            tx.fetch_item_entry(&Category::Upstream, "broken")
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            true,
+            tx.fetch_item_entry(&Category::Upstream, "healthy")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let repaired_val: Value =
+            toml::from_str("addrs = [\"127.0.0.1:9002\"]").unwrap();
+        tx.commit_raw_item_repair(
+            Category::Upstream,
+            "broken",
+            Some(&repaired_val),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let loaded = mgr.load_all().await.unwrap();
+        assert_eq!(true, loaded.get(&Category::Upstream, "broken").is_some());
+        let hist = mgr
+            .history(Category::Upstream, "broken")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(1, hist.len());
+        assert_eq!("addrs = [", hist[0].data);
+
+        // Break it again and delete via `commit_raw_item_repair`.
+        std::fs::write(root.join("upstreams/broken.toml"), "addrs = [")
+            .unwrap();
+        let tx2 = mgr.begin_write().await.unwrap();
+        assert_eq!(false, tx2.is_stored_healthy());
+        assert_eq!(
+            None,
+            tx2.fetch_item_entry(&Category::Upstream, "broken")
+                .await
+                .unwrap()
+        );
+        tx2.commit_raw_item_repair(Category::Upstream, "broken", None, None)
+            .await
+            .unwrap();
+        assert_eq!(false, root.join("upstreams/broken.toml").exists());
+        let loaded_after_del = mgr.load_all().await.unwrap();
+        assert_eq!(
+            true,
+            loaded_after_del
+                .get(&Category::Upstream, "broken")
+                .is_none()
+        );
+
+        // 2. Mock/Etcd-style key-value storage with corrupted item text and I/O error.
+        struct BrokenOrIoMockStorage {
+            inner: SimulatedCasStorage,
+            fail_key: std::sync::Mutex<Option<String>>,
+        }
+
+        #[async_trait::async_trait]
+        impl Storage for BrokenOrIoMockStorage {
+            async fn fetch(&self, key: &str) -> Result<String> {
+                self.inner.fetch(key).await
+            }
+            async fn save(&self, key: &str, value: &str) -> Result<()> {
+                self.inner.save(key, value).await
+            }
+            async fn delete(&self, key: &str) -> Result<()> {
+                self.inner.delete(key).await
+            }
+            async fn fetch_entry(
+                &self,
+                key: &str,
+            ) -> Result<crate::StoredEntry> {
+                if self.fail_key.lock().unwrap().as_deref() == Some(key) {
+                    return Err(Error::Io {
+                        source: std::io::Error::other(
+                            "simulated storage io error",
+                        ),
+                        file: key.to_string(),
+                    });
+                }
+                let entries = self.inner.entries.lock().unwrap();
+                Ok(match entries.get(key) {
+                    Some((v, r)) => crate::StoredEntry {
+                        value: Some(v.clone()),
+                        revision: Some(*r),
+                    },
+                    None => crate::StoredEntry {
+                        value: None,
+                        revision: Some(0),
+                    },
+                })
+            }
+            async fn fetch_all_entries(
+                &self,
+            ) -> Result<Option<BTreeMap<String, crate::StoredEntry>>>
+            {
+                self.inner.fetch_all_entries().await
+            }
+            async fn commit_cas_delta(
+                &self,
+                guards: &[StorageRevisionGuard],
+                ops: &[StorageDeltaOp],
+            ) -> Result<CasCommitOutcome> {
+                self.inner.commit_cas_delta(guards, ops).await
+            }
+        }
+
+        let mock = Arc::new(BrokenOrIoMockStorage {
+            inner: SimulatedCasStorage::new(vec![(
+                "upstreams/broken.toml",
+                "addrs = [",
+            )]),
+            fail_key: std::sync::Mutex::new(None),
+        });
+        let mock_mgr =
+            ConfigManager::new(mock.clone(), ConfigMode::MultiByItem);
+
+        let tx_mock = mock_mgr.begin_write().await.unwrap();
+        assert_eq!(false, tx_mock.is_stored_healthy());
+        assert_eq!(
+            None,
+            tx_mock
+                .fetch_item_entry(&Category::Upstream, "broken")
+                .await
+                .unwrap()
+        );
+        *mock.fail_key.lock().unwrap() =
+            Some("upstreams/io_err.toml".to_string());
+        assert_eq!(
+            true,
+            matches!(
+                tx_mock
+                    .fetch_item_entry(&Category::Upstream, "io_err")
+                    .await,
+                Err(Error::Io { .. })
+            )
+        );
+        *mock.fail_key.lock().unwrap() = None;
+
+        tx_mock
+            .commit_raw_item_repair(
+                Category::Upstream,
+                "broken",
+                Some(&repaired_val),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            true,
+            mock_mgr
+                .load_all()
+                .await
+                .unwrap()
+                .get(&Category::Upstream, "broken")
+                .is_some()
+        );
+
+        // Break key again and delete via repair.
+        mock.save("upstreams/broken.toml", "addrs = [")
+            .await
+            .unwrap();
+        let tx_mock2 = mock_mgr.begin_write().await.unwrap();
+        tx_mock2
+            .commit_raw_item_repair(Category::Upstream, "broken", None, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            true,
+            mock_mgr
+                .load_all()
+                .await
+                .unwrap()
+                .get(&Category::Upstream, "broken")
+                .is_none()
+        );
+
+        // 3. Real EtcdStorage: corrupted `.toml` key overwritten & deleted via repair.
+        let etcd_url =
+            format!("etcd://127.0.0.1:2379/repair-{}?timeout=2s", nanoid!(10));
+        let etcd_storage = EtcdStorage::new(&etcd_url).unwrap();
+        let etcd_mgr = new_etcd_config_manager(&etcd_url).unwrap();
+        etcd_storage
+            .save("upstreams/broken.toml", "addrs = [")
+            .await
+            .unwrap();
+        let tx_etcd = etcd_mgr.begin_write().await.unwrap();
+        assert_eq!(false, tx_etcd.is_stored_healthy());
+        assert_eq!(
+            None,
+            tx_etcd
+                .fetch_item_entry(&Category::Upstream, "broken")
+                .await
+                .unwrap()
+        );
+        tx_etcd
+            .commit_raw_item_repair(
+                Category::Upstream,
+                "broken",
+                Some(&repaired_val),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            true,
+            etcd_mgr
+                .load_all()
+                .await
+                .unwrap()
+                .get(&Category::Upstream, "broken")
+                .is_some()
+        );
+
+        etcd_storage
+            .save("upstreams/broken.toml", "addrs = [")
+            .await
+            .unwrap();
+        let tx_etcd2 = etcd_mgr.begin_write().await.unwrap();
+        assert_eq!(
+            None,
+            tx_etcd2
+                .fetch_item_entry(&Category::Upstream, "broken")
+                .await
+                .unwrap()
+        );
+        tx_etcd2
+            .commit_raw_item_repair(Category::Upstream, "broken", None, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            true,
+            etcd_mgr
+                .load_all()
+                .await
+                .unwrap()
+                .get(&Category::Upstream, "broken")
+                .is_none()
+        );
+        crate::etcd_storage::test_cleanup_etcd_prefix(&etcd_url).await;
     }
 }

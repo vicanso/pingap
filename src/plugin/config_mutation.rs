@@ -1348,6 +1348,21 @@ fn save_plugin_preset_template(
             "saving a plugin preset requires at least one plugin".to_string()
         );
     }
+    if let Some(existing) = storages_section
+        .as_ref()
+        .and_then(|map| map.get(&preset_name))
+    {
+        let existing_cat = existing
+            .get("category")
+            .and_then(toml::Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if !existing_cat.is_empty() && existing_cat != "plugin_preset" {
+            return Err(format!(
+                "storage '{preset_name}' already exists with category '{existing_cat}' and cannot be overwritten as a plugin preset"
+            ));
+        }
+    }
     let description = req
         .save_preset_description
         .as_deref()
@@ -1536,6 +1551,28 @@ fn check_preset_admin_guard(
     Ok(())
 }
 
+fn unmask_preset_plugins(
+    stored: &PingapTomlConfig,
+    plugins: &mut [PresetPluginDef],
+) -> std::result::Result<(), MutationError> {
+    for def in plugins {
+        let name = validate_wizard_name(&def.name)
+            .map_err(MutationError::BadRequest)?;
+        let mut val = toml::Value::Table(std::mem::take(&mut def.config));
+        unmask_and_verify_entry_secrets(
+            &Category::Plugin,
+            name,
+            stored.get(&Category::Plugin, name),
+            &mut val,
+        )
+        .map_err(|e| MutationError::BadRequest(e.to_string()))?;
+        if let toml::Value::Table(table) = val {
+            def.config = table;
+        }
+    }
+    Ok(())
+}
+
 fn parse_preset_request(
     json_bytes: &[u8],
 ) -> std::result::Result<ApplyPluginPresetRequest, MutationError> {
@@ -1544,6 +1581,78 @@ fn parse_preset_request(
     let clean = strip_json_nulls(raw);
     serde_json::from_value(clean)
         .map_err(|e| MutationError::BadRequest(e.to_string()))
+}
+
+async fn fetch_repair_stored_entry(
+    tx: &ConfigWriteTx<'_>,
+    category: &Category,
+    effective_name: &str,
+) -> std::result::Result<Option<toml::Value>, MutationError> {
+    match tx.fetch_item_entry(category, effective_name).await {
+        Ok(entry) => Ok(entry),
+        Err(pingap_config::Error::De { .. }) => Ok(None),
+        Err(pingap_config::Error::Invalid { ref message })
+            if !message.contains("permission denied")
+                && !message.starts_with("invalid config name:") =>
+        {
+            Ok(None)
+        },
+        Err(err) => Err(MutationError::from(err)),
+    }
+}
+
+fn enforce_repair_admin_policy(
+    policy: AdminPluginPolicy,
+    category: &Category,
+    effective_name: &str,
+    incoming_json: Option<&serde_json::Value>,
+    stored_entry: Option<&toml::Value>,
+) -> std::result::Result<(), MutationError> {
+    if *category != Category::Plugin {
+        return Ok(());
+    }
+    let forbidden = effective_name == ADMIN_SERVER_PLUGIN
+        || (policy == AdminPluginPolicy::ForbidAllAdmin
+            && (incoming_json
+                .is_some_and(|v| json_entry_is_admin(effective_name, v))
+                || stored_entry.is_some_and(is_admin_plugin_toml)));
+    if forbidden {
+        return Err(MutationError::Forbidden(
+            "Forbidden: admin plugins cannot be created, modified, or deleted"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn check_repair_entry_condition(
+    category: &Category,
+    effective_name: &str,
+    stored_entry: Option<&toml::Value>,
+    condition: Option<&EntryCondition>,
+) -> std::result::Result<(), MutationError> {
+    let Some(cond) = condition else {
+        return Ok(());
+    };
+    let mut doc = PingapTomlConfig::default();
+    if let Some(val) = stored_entry {
+        doc.update(category, effective_name, val.clone());
+    }
+    check_entry_condition(&doc, category, effective_name, cond)
+        .map_err(MutationError::from)
+}
+
+fn repair_preview_diff(category: Category) -> ConfigDiffResponse {
+    ConfigDiffResponse {
+        valid: true,
+        updated_categories: vec![category.to_string()],
+        diff: vec![],
+        restart_required: false,
+        left_for_restart: vec![],
+        restart_unsupported: crate::process::no_restart()
+            .map(|o| o.code().to_string())
+            .unwrap_or_default(),
+    }
 }
 
 /// Capability-scoped configuration mutation seam shared by REST Admin, MCP
@@ -1614,23 +1723,21 @@ impl<'a> ConfigMutator<'a> {
     ) -> std::result::Result<UpsertOutcome, MutationError> {
         let policy = self.single_entry_policy();
         let clean = parse_raw_json_for_admin_check(raw_json);
-        let stored_entry = tx
-            .fetch_item_entry(&category, effective_name)
-            .await
-            .map_err(MutationError::from)?;
-        if category == Category::Plugin
-            && (effective_name == ADMIN_SERVER_PLUGIN
-                || (policy == AdminPluginPolicy::ForbidAllAdmin
-                    && (json_entry_is_admin(effective_name, &clean)
-                        || stored_entry
-                            .as_ref()
-                            .is_some_and(is_admin_plugin_toml))))
-        {
-            return Err(MutationError::Forbidden(
-                "Forbidden: admin plugins cannot be created, modified, or deleted"
-                    .to_string(),
-            ));
-        }
+        let stored_entry =
+            fetch_repair_stored_entry(&tx, &category, effective_name).await?;
+        enforce_repair_admin_policy(
+            policy,
+            &category,
+            effective_name,
+            Some(&clean),
+            stored_entry.as_ref(),
+        )?;
+        check_repair_entry_condition(
+            &category,
+            effective_name,
+            stored_entry.as_ref(),
+            condition,
+        )?;
         let toml_val = convert_and_unmask_json_entry(
             &category,
             effective_name,
@@ -1640,17 +1747,7 @@ impl<'a> ConfigMutator<'a> {
         let digest = entry_digest_from_toml(&category, Some(&toml_val))
             .unwrap_or_default();
         if dry_run {
-            let diff = ConfigDiffResponse {
-                valid: true,
-                updated_categories: vec![category.to_string()],
-                diff: vec![],
-                restart_required: false,
-                left_for_restart: vec![],
-                restart_unsupported: crate::process::no_restart()
-                    .map(|o| o.code().to_string())
-                    .unwrap_or_default(),
-            };
-            return Ok(UpsertOutcome::Preview(diff));
+            return Ok(UpsertOutcome::Preview(repair_preview_diff(category)));
         }
         let receipt = tx
             .commit_raw_item_repair(
@@ -1674,31 +1771,23 @@ impl<'a> ConfigMutator<'a> {
         dry_run: bool,
     ) -> std::result::Result<DeleteOutcome, MutationError> {
         let policy = self.single_entry_policy();
-        let stored_entry = tx
-            .fetch_item_entry(&category, effective_name)
-            .await
-            .map_err(MutationError::from)?;
-        if category == Category::Plugin
-            && (effective_name == ADMIN_SERVER_PLUGIN
-                || (policy == AdminPluginPolicy::ForbidAllAdmin
-                    && stored_entry.as_ref().is_some_and(is_admin_plugin_toml)))
-        {
-            return Err(MutationError::Forbidden(
-                "Forbidden: admin plugins cannot be created, modified, or deleted"
-                    .to_string(),
-            ));
-        }
+        let stored_entry =
+            fetch_repair_stored_entry(&tx, &category, effective_name).await?;
+        enforce_repair_admin_policy(
+            policy,
+            &category,
+            effective_name,
+            None,
+            stored_entry.as_ref(),
+        )?;
+        check_repair_entry_condition(
+            &category,
+            effective_name,
+            stored_entry.as_ref(),
+            condition,
+        )?;
         if dry_run {
-            return Ok(DeleteOutcome::Preview(ConfigDiffResponse {
-                valid: true,
-                updated_categories: vec![category.to_string()],
-                diff: vec![],
-                restart_required: false,
-                left_for_restart: vec![],
-                restart_unsupported: crate::process::no_restart()
-                    .map(|o| o.code().to_string())
-                    .unwrap_or_default(),
-            }));
+            return Ok(DeleteOutcome::Preview(repair_preview_diff(category)));
         }
         let receipt = tx
             .commit_raw_item_repair(category, effective_name, None, condition)
@@ -2062,31 +2151,17 @@ impl<'a> ConfigMutator<'a> {
         &self,
         json_bytes: &[u8],
     ) -> std::result::Result<ApplyPluginPresetResponse, MutationError> {
-        let req = parse_preset_request(json_bytes)?;
+        let mut req = parse_preset_request(json_bytes)?;
 
         let tx = self.manager.begin_write().await?;
         tx.require_stored()?;
         check_preset_admin_guard(tx.stored(), &req)?;
+        unmask_preset_plugins(tx.stored(), &mut req.plugins)?;
 
         let mut draft =
             MutationDraft::new(tx.stored(), AdminPluginPolicy::ForbidAllAdmin);
         let resp = apply_plugin_preset_to_doc(&mut draft.candidate, &req)
             .map_err(MutationError::BadRequest)?;
-        for name in &resp.created_plugins {
-            if let Some(entry_val) =
-                draft.candidate.get(&Category::Plugin, name).cloned()
-            {
-                let mut unmasked = entry_val;
-                unmask_and_verify_entry_secrets(
-                    &Category::Plugin,
-                    name,
-                    tx.stored().get(&Category::Plugin, name),
-                    &mut unmasked,
-                )
-                .map_err(|e| MutationError::BadRequest(e.to_string()))?;
-                draft.candidate.update(&Category::Plugin, name, unmasked);
-            }
-        }
         draft.enforce_admin_doc(
             &draft.candidate,
             "Forbidden: apply_plugin_preset cannot create, modify, or target admin plugins",
@@ -2650,5 +2725,354 @@ addrs = ["127.0.0.1:9002"]
                 .unwrap_or_default()
                 .len()
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_multi_by_item_repair_dry_run_enforces_conditions_and_corrupted_items()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("conf");
+        std::fs::create_dir_all(&root).unwrap();
+        let mgr = Arc::new(
+            new_file_config_manager(&format!(
+                "{}?separation=true",
+                root.display()
+            ))
+            .unwrap(),
+        );
+        let base = PingapTomlConfig::from_toml(
+            r#"
+[upstreams.good]
+addrs = ["127.0.0.1:9001"]
+
+[plugins.custom_adm]
+category = "admin"
+path = "/adm"
+"#,
+        )
+        .unwrap();
+        mgr.save_all(&base).await.unwrap();
+
+        // Corrupt a separate file AND another item file with broken TOML syntax.
+        let locations_dir = root.join("locations");
+        std::fs::create_dir_all(&locations_dir).unwrap();
+        std::fs::write(locations_dir.join("broken.toml"), "invalid = [\n")
+            .unwrap();
+        let upstreams_dir = root.join("upstreams");
+        std::fs::write(
+            upstreams_dir.join("corrupted.toml"),
+            "[upstreams.corrupted]\naddrs = [\n",
+        )
+        .unwrap();
+
+        let stored_good = {
+            let tx = mgr.begin_write().await.unwrap();
+            assert!(!tx.is_stored_healthy());
+            tx.fetch_item_entry(&Category::Upstream, "good")
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        let good_digest =
+            entry_digest_from_toml(&Category::Upstream, Some(&stored_good))
+                .unwrap();
+
+        let rest = ConfigMutator::rest(&mgr);
+        let mcp = ConfigMutator::mcp(&mgr);
+
+        // dry_run upsert with wrong If-Match -> 409 Conflict.
+        let wrong_match =
+            EntryCondition::from_expected_digest("deadbeef").unwrap();
+        let err_wrong = rest
+            .upsert_entry(
+                "upstream",
+                "good",
+                &serde_json::to_vec(&json!({ "addrs": ["127.0.0.1:9002"] }))
+                    .unwrap(),
+                Some(&wrong_match),
+                true,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(StatusCode::CONFLICT, err_wrong.status_code());
+
+        // dry_run upsert with If-None-Match: * on existing -> 409 Conflict.
+        let err_absent = rest
+            .upsert_entry(
+                "upstream",
+                "good",
+                &serde_json::to_vec(&json!({ "addrs": ["127.0.0.1:9002"] }))
+                    .unwrap(),
+                Some(&EntryCondition::Absent),
+                true,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(StatusCode::CONFLICT, err_absent.status_code());
+
+        // dry_run upsert with matching If-Match -> Preview.
+        let ok_match =
+            EntryCondition::from_expected_digest(&good_digest).unwrap();
+        let preview = rest
+            .upsert_entry(
+                "upstream",
+                "good",
+                &serde_json::to_vec(&json!({ "addrs": ["127.0.0.1:9002"] }))
+                    .unwrap(),
+                Some(&ok_match),
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(preview, UpsertOutcome::Preview(d) if d.valid));
+
+        // dry_run delete with wrong If-Match -> 409 Conflict.
+        let del_wrong = rest
+            .delete_entry("upstream", "good", Some(&wrong_match), true)
+            .await
+            .unwrap_err();
+        assert_eq!(StatusCode::CONFLICT, del_wrong.status_code());
+
+        // dry_run delete with If-Match: * on missing entry -> 409 Conflict.
+        let del_missing = rest
+            .delete_entry(
+                "upstream",
+                "absent_up",
+                Some(&EntryCondition::AnyExisting),
+                true,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(StatusCode::CONFLICT, del_missing.status_code());
+
+        // dry_run delete with matching If-Match -> Preview.
+        let del_ok = rest
+            .delete_entry("upstream", "good", Some(&ok_match), true)
+            .await
+            .unwrap();
+        assert!(matches!(del_ok, DeleteOutcome::Preview(d) if d.valid));
+
+        // Admin guards remain active in MultiByItem repair mode.
+        let builtin_err = rest
+            .upsert_entry(
+                "plugin",
+                ADMIN_SERVER_PLUGIN,
+                &serde_json::to_vec(
+                    &json!({ "category": "admin", "path": "/x" }),
+                )
+                .unwrap(),
+                None,
+                true,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(StatusCode::FORBIDDEN, builtin_err.status_code());
+
+        let mcp_adm_err = mcp
+            .delete_entry("plugin", "custom_adm", None, true)
+            .await
+            .unwrap_err();
+        assert_eq!(StatusCode::FORBIDDEN, mcp_adm_err.status_code());
+
+        // Corrupted target item syntax can be repaired (overwritten / deleted) cleanly.
+        let repair_corrupt = rest
+            .upsert_entry(
+                "upstream",
+                "corrupted",
+                &serde_json::to_vec(&json!({ "addrs": ["127.0.0.1:9005"] }))
+                    .unwrap(),
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(repair_corrupt, UpsertOutcome::Committed { .. }));
+
+        // And corrupted location file can be deleted via repair mode.
+        let del_corrupt_loc = rest
+            .delete_entry("location", "broken", None, false)
+            .await
+            .unwrap();
+        assert!(matches!(del_corrupt_loc, DeleteOutcome::Committed));
+        assert!(mgr.begin_write().await.unwrap().is_stored_healthy());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_apply_plugin_preset_unmasks_all_modes_and_guards_storage_category()
+     {
+        let initial = r#"
+[upstreams.u1]
+addrs = ["127.0.0.1:9001"]
+
+[locations.l1]
+path = "/"
+upstream = "u1"
+
+[plugins.jwt_auth]
+category = "jwt"
+secret = "preset-jwt-secret"
+header = "Authorization"
+
+[storages.cfg_frag]
+category = "config"
+value = "threads = 2"
+
+[storages.existing_preset]
+category = "plugin_preset"
+value = "{}"
+"#;
+        let (_dir, manager) = setup_manager_with_toml(initial, false);
+        let stored_cfg = manager
+            .load_all()
+            .await
+            .unwrap()
+            .to_pingap_config(false)
+            .unwrap();
+        let masked_cfg = mask_pingap_config(&stored_cfg);
+        let masked_secret = masked_cfg.plugins["jwt_auth"]["secret"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(masked_secret.starts_with("crc32:"));
+
+        let rest = ConfigMutator::rest(&manager);
+
+        // 1. overwrite_plugins = false with valid crc32: unmasks saved preset template and reuses plugin.
+        let res_reuse = rest
+            .apply_plugin_preset(
+                &serde_json::to_vec(&json!({
+                    "save_preset_name": "tpl_reuse",
+                    "overwrite_plugins": false,
+                    "plugins": [{
+                        "name": "jwt_auth",
+                        "config": {
+                            "category": "jwt",
+                            "secret": masked_secret,
+                            "header": "X-Ignored-When-Reused"
+                        }
+                    }],
+                    "locations": ["l1"]
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(res_reuse.created_plugins.is_empty());
+        assert_eq!(vec!["jwt_auth".to_string()], res_reuse.reused_plugins);
+        assert_eq!(Some("tpl_reuse".to_string()), res_reuse.saved_preset);
+
+        let after_reuse = manager
+            .load_all()
+            .await
+            .unwrap()
+            .to_pingap_config(false)
+            .unwrap();
+        assert_eq!(
+            "Authorization",
+            after_reuse.plugins["jwt_auth"]["header"].as_str().unwrap()
+        );
+        let tpl_reuse_val = &after_reuse.storages["tpl_reuse"].value;
+        assert!(
+            tpl_reuse_val.contains("preset-jwt-secret"),
+            "{tpl_reuse_val}"
+        );
+        assert!(!tpl_reuse_val.contains("crc32:"), "{tpl_reuse_val}");
+
+        // 2. overwrite_plugins = false MUST still reject bogus crc32: placeholders.
+        let err_bogus_reuse = rest
+            .apply_plugin_preset(
+                &serde_json::to_vec(&json!({
+                    "save_preset_name": "tpl_bad",
+                    "overwrite_plugins": false,
+                    "plugins": [{
+                        "name": "jwt_auth",
+                        "config": {
+                            "category": "jwt",
+                            "secret": "crc32:DEADBEEF",
+                            "header": "Authorization"
+                        }
+                    }],
+                    "locations": ["l1"]
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(StatusCode::BAD_REQUEST, err_bogus_reuse.status_code());
+
+        // 3. overwrite_plugins = true unmasks both the updated plugin and the saved preset template.
+        let res_overwrite = rest
+            .apply_plugin_preset(
+                &serde_json::to_vec(&json!({
+                    "save_preset_name": "existing_preset",
+                    "overwrite_plugins": true,
+                    "plugins": [{
+                        "name": "jwt_auth",
+                        "config": {
+                            "category": "jwt",
+                            "secret": masked_secret,
+                            "header": "X-Updated-Jwt"
+                        }
+                    }],
+                    "locations": ["l1"]
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(vec!["jwt_auth".to_string()], res_overwrite.created_plugins);
+        let after_overwrite = manager
+            .load_all()
+            .await
+            .unwrap()
+            .to_pingap_config(false)
+            .unwrap();
+        assert_eq!(
+            "preset-jwt-secret",
+            after_overwrite.plugins["jwt_auth"]["secret"]
+                .as_str()
+                .unwrap()
+        );
+        assert_eq!(
+            "X-Updated-Jwt",
+            after_overwrite.plugins["jwt_auth"]["header"]
+                .as_str()
+                .unwrap()
+        );
+        let existing_tpl_val =
+            &after_overwrite.storages["existing_preset"].value;
+        assert!(
+            existing_tpl_val.contains("preset-jwt-secret"),
+            "{existing_tpl_val}"
+        );
+        assert!(!existing_tpl_val.contains("crc32:"), "{existing_tpl_val}");
+
+        // 4. Saving a preset onto an existing non-plugin_preset storage is rejected with 400.
+        let err_collision = rest
+            .apply_plugin_preset(
+                &serde_json::to_vec(&json!({
+                    "save_preset_name": "cfg_frag",
+                    "plugin_names": ["jwt_auth"],
+                    "locations": ["l1"]
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(StatusCode::BAD_REQUEST, err_collision.status_code());
+        assert!(
+            err_collision.message().contains("cfg_frag")
+                && err_collision.message().contains("config"),
+            "{}",
+            err_collision.message()
+        );
+        let after_collision = manager
+            .load_all()
+            .await
+            .unwrap()
+            .to_pingap_config(false)
+            .unwrap();
+        assert_eq!("config", after_collision.storages["cfg_frag"].category);
+        assert_eq!("threads = 2", after_collision.storages["cfg_frag"].value);
     }
 }

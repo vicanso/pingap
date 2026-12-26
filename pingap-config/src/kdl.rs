@@ -217,6 +217,11 @@ fn child_node_to_toml_with_subfields(
     let Some(subfields) = subfields else {
         return child_node_to_toml(node);
     };
+    if node.entries().is_empty()
+        && node.children().is_none_or(|c| c.nodes().is_empty())
+    {
+        return Ok(TomlValue::Array(Vec::new()));
+    }
     let sub_scope = ListScope::Subfields(subfields);
     if let Some(children) = node.children() {
         let nodes = children.nodes();
@@ -833,6 +838,8 @@ fn write_kdl_property(
                     }
                 }
                 out.push_str(&format!("{pad}}}\n"));
+            } else if arr.is_empty() && scope.table_subfields(key).is_some() {
+                out.push_str(&format!("{pad}{rendered_key} {{\n{pad}}}\n"));
             } else if arr.is_empty() && !always_list {
                 // Nothing to write: a node without values reads back as an
                 // empty string, which is not what an empty list is. Left
@@ -1896,5 +1903,86 @@ plugin "geo" {
         let rt_toml: TomlValue =
             toml::from_str(&convert_kdl_to_toml(&rt_kdl).unwrap()).unwrap();
         assert_eq!(val, rt_toml);
+    }
+
+    #[test]
+    fn test_kdl_empty_table_list_roundtrip() {
+        let toml_input = r#"
+[plugins.auth_empty]
+category = "combined_auth"
+authorizations = []
+
+[plugins.auth_non_empty]
+category = "combined_auth"
+[[plugins.auth_non_empty.authorizations]]
+app_id = "app-1"
+secret = "sec-1"
+ip_list = ["127.0.0.1"]
+"#;
+        let kdl_str = convert_toml_to_kdl(toml_input).unwrap();
+        assert_eq!(
+            true,
+            kdl_str.contains("authorizations {\n    }"),
+            "expected empty authorizations block in:\n{kdl_str}"
+        );
+        assert_eq!(false, kdl_str.contains("authorizations \n"), "{kdl_str}");
+
+        let toml_back = convert_kdl_to_toml(&kdl_str).unwrap();
+        let parsed: TomlValue = toml::from_str(&toml_back).unwrap();
+        assert_eq!(
+            Some(true),
+            parsed["plugins"]["auth_empty"]["authorizations"]
+                .as_array()
+                .map(Vec::is_empty),
+            "{toml_back}"
+        );
+        let orig: TomlValue = toml::from_str(toml_input).unwrap();
+        assert_eq!(orig, parsed);
+
+        let cfg =
+            crate::convert_pingap_config(toml_back.as_bytes(), false).unwrap();
+        cfg.validate().unwrap();
+
+        // Hand-written bare `authorizations` and empty `authorizations {}` both
+        // parse as empty arrays rather than `""` or `[{}]`.
+        let hand_kdl = r#"
+plugin "bare_auth" {
+    category "combined_auth"
+    authorizations
+}
+plugin "braced_auth" {
+    category "combined_auth"
+    authorizations {}
+}
+"#;
+        let hand_toml: TomlValue =
+            toml::from_str(&convert_kdl_to_toml(hand_kdl).unwrap()).unwrap();
+        for name in ["bare_auth", "braced_auth"] {
+            let arr = hand_toml["plugins"][name]["authorizations"]
+                .as_array()
+                .unwrap();
+            assert_eq!(0, arr.len(), "{name}: {hand_toml}");
+        }
+
+        // FileStorage `.kdl` save & fetch round-trip with empty `authorizations = []`.
+        let dir = tempfile::tempdir().unwrap();
+        let kdl_file = dir.path().join("pingap.kdl");
+        let storage =
+            crate::file_storage::FileStorage::new(&kdl_file.to_string_lossy())
+                .unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            crate::Storage::save(&storage, "pingap.toml", toml_input)
+                .await
+                .unwrap();
+            let loaded = crate::Storage::fetch(&storage, "pingap.toml")
+                .await
+                .unwrap();
+            let loaded_cfg =
+                crate::convert_pingap_config(loaded.as_bytes(), false).unwrap();
+            loaded_cfg.validate().unwrap();
+            let loaded_val: TomlValue = toml::from_str(&loaded).unwrap();
+            assert_eq!(orig, loaded_val);
+        });
     }
 }

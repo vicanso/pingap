@@ -109,6 +109,20 @@ fn encode_for_file(file: &Path, value: &str) -> Result<String> {
     Ok(encoded)
 }
 
+fn decode_entry_bytes(ext: &str, data: &[u8]) -> Result<String> {
+    let raw = String::from_utf8_lossy(data);
+    let converted = match ext {
+        "hcl" => convert_hcl_to_toml(&raw),
+        "kdl" => convert_kdl_to_toml(&raw),
+        _ => return Ok(raw.into_owned()),
+    };
+    match converted {
+        Ok(text) => Ok(text),
+        Err(Error::Invalid { .. }) => Ok(raw.into_owned()),
+        Err(e) => Err(e),
+    }
+}
+
 /// Keeps the temporary files of one process apart.
 static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -454,6 +468,28 @@ impl FileStorage {
         files.sort_by_key(|file| std::cmp::Reverse(file.0));
         Ok(files)
     }
+    async fn read_entry_raw(&self, key: &str) -> Result<Option<String>> {
+        let target_path = self.get_target_path(key);
+        if self.is_dir
+            && (key.is_empty() || key.ends_with('/') || target_path.is_dir())
+        {
+            let data = self.fetch(key).await?;
+            return Ok((!data.is_empty()).then_some(data));
+        }
+        let data = match fs::read(&target_path).await {
+            Ok(data) => data,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(permission_error_message(&target_path, e)),
+        };
+        let ext = target_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("");
+        let content = decode_entry_bytes(ext, &data)?;
+        let trimmed = content.trim();
+        Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
+    }
+
     /// Copies the current value of `key` into the history directory.
     ///
     /// Returns whether the value is recoverable afterwards: `false` only when
@@ -468,10 +504,9 @@ impl FileStorage {
         let Some(history_path) = &self.history_path else {
             return Ok(false);
         };
-        let value = self.fetch(key).await?;
-        if value.is_empty() {
+        let Some(value) = self.read_entry_raw(key).await? else {
             return Ok(true);
-        }
+        };
         let versions = self.history_files(key).await?;
         let stamp = match versions.first().map(|(at, _)| *at) {
             // A second save within the same second. What is kept for that
@@ -626,6 +661,16 @@ impl Storage for FileStorage {
     fn ensure_writable(&self) -> Result<()> {
         FileStorage::ensure_writable(self)
     }
+    async fn fetch_entry(
+        &self,
+        key: &str,
+    ) -> Result<crate::storage::StoredEntry> {
+        Ok(crate::storage::StoredEntry {
+            value: self.read_entry_raw(key).await?,
+            revision: None,
+        })
+    }
+
     async fn fetch(&self, key: &str) -> Result<String> {
         let target_path = self.get_target_path(key);
         if target_path.is_file() {
@@ -1756,5 +1801,63 @@ addrs = ["127.0.0.1:5000"]
                 Err(crate::Error::Io { .. })
             )
         );
+    }
+
+    #[tokio::test]
+    async fn test_file_storage_fetch_entry_and_save_history_tolerate_broken_toml()
+     {
+        let dir = tempdir().unwrap();
+        let conf_dir = dir.path().join("conf");
+        let hist_dir = dir.path().join("history");
+        std::fs::create_dir_all(conf_dir.join("upstreams")).unwrap();
+        let broken_path = conf_dir.join("upstreams/broken.toml");
+        std::fs::write(&broken_path, "addrs = [").unwrap();
+
+        let mut storage =
+            FileStorage::new(&conf_dir.to_string_lossy()).unwrap();
+        storage
+            .with_history_path(&hist_dir.to_string_lossy())
+            .unwrap();
+
+        // `fetch` continues to reject invalid TOML syntax.
+        assert_eq!(true, storage.fetch("upstreams/broken.toml").await.is_err());
+        // `fetch_entry` returns the raw unparsed text without failing.
+        let entry = storage.fetch_entry("upstreams/broken.toml").await.unwrap();
+        assert_eq!(Some("addrs = [".to_string()), entry.value);
+
+        // Missing file returns `None`.
+        let missing =
+            storage.fetch_entry("upstreams/missing.toml").await.unwrap();
+        assert_eq!(None, missing.value);
+
+        // Real storage I/O error (non-directory parent) propagates cleanly.
+        std::fs::write(conf_dir.join("not_a_dir"), "x").unwrap();
+        assert_eq!(
+            true,
+            storage.fetch_entry("not_a_dir/item.toml").await.is_err()
+        );
+
+        // `save` archives the broken raw text in history and overwrites cleanly.
+        let repaired = "[upstreams.broken]\naddrs = [\"127.0.0.1:8080\"]\n";
+        storage
+            .save("upstreams/broken.toml", repaired)
+            .await
+            .unwrap();
+        assert_eq!(
+            repaired.trim(),
+            storage.fetch("upstreams/broken.toml").await.unwrap()
+        );
+        let history = storage
+            .fetch_history("upstreams/broken.toml")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(1, history.len());
+        assert_eq!("addrs = [", history[0].data);
+
+        // Corrupt again and verify `delete` removes the broken file.
+        std::fs::write(&broken_path, "addrs = [").unwrap();
+        storage.delete("upstreams/broken.toml").await.unwrap();
+        assert_eq!(false, broken_path.exists());
     }
 }

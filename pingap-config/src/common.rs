@@ -4328,6 +4328,8 @@ impl PingapConfig {
                 if let Some((location_name, _)) =
                     self.locations.iter().find(|(_, location)| {
                         location.upstream.as_deref() == Some(name)
+                            || location.fallback_upstream.as_deref()
+                                == Some(name)
                     })
                 {
                     return Err(in_use("upstream", "location", location_name));
@@ -4344,6 +4346,19 @@ impl PingapConfig {
                     .find(|(_, upstream)| *upstream == name)
                 {
                     return Err(in_use("upstream", "plugin", plugin_name));
+                }
+            },
+            CATEGORY_SERVER => {
+                for (field, target) in [
+                    ("docker_labels_server", &self.basic.docker_labels_server),
+                    (
+                        "docker_labels_tls_server",
+                        &self.basic.docker_labels_tls_server,
+                    ),
+                ] {
+                    if target.as_deref().map(str::trim) == Some(name) {
+                        return Err(in_use("server", "basic", field));
+                    }
                 }
             },
             CATEGORY_LOCATION => {
@@ -4430,6 +4445,9 @@ impl PingapConfig {
             },
             CATEGORY_CERTIFICATE => {
                 self.certificates.remove(name);
+            },
+            CATEGORY_STORAGE => {
+                self.storages.remove(name);
             },
             _ => {},
         };
@@ -8238,5 +8256,100 @@ fallback_on_status = true
             .to_running_config(crate::MissingReference::Refuse)
             .unwrap();
         assert_eq!(true, bad_resolved.validate().is_err());
+    }
+
+    #[test]
+    fn test_check_removable_and_remove_location_fallback_docker_servers_and_storage()
+     {
+        let mut config = PingapConfig::new(
+            br#"
+[basic]
+docker_labels_server = "docker_http"
+docker_labels_tls_server = "docker_https"
+
+[upstreams.primary]
+addrs = ["127.0.0.1:8080"]
+
+[upstreams.backup]
+addrs = ["127.0.0.1:8081"]
+
+[locations.api]
+upstream = "primary"
+fallback_upstream = "backup"
+path = "/api"
+
+[servers.docker_http]
+addr = "0.0.0.0:80"
+locations = ["api"]
+
+[servers.docker_https]
+addr = "0.0.0.0:443"
+locations = ["api"]
+
+[servers.extra]
+addr = "0.0.0.0:8088"
+
+[storages.used_frag]
+category = "config"
+value = 'remark = "in-use"'
+
+[storages.unused_sec]
+category = "secret"
+value = "top-secret"
+
+[plugins.with_inc]
+category = "mock"
+includes = ["used_frag"]
+"#,
+            false,
+        )
+        .unwrap();
+
+        let err_fb = config
+            .check_removable(CATEGORY_UPSTREAM, "backup")
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            "Invalid error upstream(backup) is in used by location(api)",
+            err_fb
+        );
+        assert_eq!(true, config.remove(CATEGORY_UPSTREAM, "backup").is_err());
+
+        let err_http = config
+            .check_removable(crate::CATEGORY_SERVER, "docker_http")
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            "Invalid error server(docker_http) is in used by basic(docker_labels_server)",
+            err_http
+        );
+        assert_eq!(
+            true,
+            config
+                .remove(crate::CATEGORY_SERVER, "docker_http")
+                .is_err()
+        );
+
+        let err_tls = config
+            .check_removable(crate::CATEGORY_SERVER, "docker_https")
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            "Invalid error server(docker_https) is in used by basic(docker_labels_tls_server)",
+            err_tls
+        );
+        assert_eq!(
+            true,
+            config
+                .remove(crate::CATEGORY_SERVER, "docker_https")
+                .is_err()
+        );
+
+        config.remove(crate::CATEGORY_SERVER, "extra").unwrap();
+        assert_eq!(false, config.servers.contains_key("extra"));
+
+        config.remove(CATEGORY_STORAGE, "unused_sec").unwrap();
+        assert_eq!(false, config.storages.contains_key("unused_sec"));
+        assert_eq!(true, config.storages.contains_key("used_frag"));
     }
 }

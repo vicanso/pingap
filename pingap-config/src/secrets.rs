@@ -440,17 +440,79 @@ fn mask_storage_value(raw: &str, referenced: &HashSet<String>) -> String {
 }
 
 fn mask_storage_table(table: &mut Table, referenced: &HashSet<String>) {
-    if table.values().any(Value::is_table) {
-        for (_, value) in table.iter_mut() {
-            if let Value::Table(entry) = value {
-                mask_storage_table(entry, referenced);
-            }
-        }
-        return;
-    }
     if let Some(Value::String(raw)) = table.get_mut("value") {
         *raw = mask_storage_value(raw, referenced);
     }
+    for (_, value) in table.iter_mut() {
+        if let Value::Table(entry) = value {
+            mask_storage_table(entry, referenced);
+        }
+    }
+}
+
+fn snapshot_section_category(section: &str) -> Option<Category> {
+    match section {
+        "basic" => Some(Category::Basic),
+        "upstreams" => Some(Category::Upstream),
+        "locations" => Some(Category::Location),
+        "servers" => Some(Category::Server),
+        "streams" => Some(Category::Stream),
+        "plugins" => Some(Category::Plugin),
+        "certificates" => Some(Category::Certificate),
+        "storages" => Some(Category::Storage),
+        _ => None,
+    }
+}
+
+fn mask_section_entries(
+    category: Category,
+    value: &Value,
+    referenced: &HashSet<String>,
+) -> Value {
+    let Value::Table(entries) = value else {
+        if category == Category::Storage
+            && let Value::String(raw) = value
+        {
+            return Value::String(mask_storage_value(raw, referenced));
+        }
+        return mask_value("", value, false);
+    };
+    let masked = entries
+        .iter()
+        .map(|(name, entry)| {
+            let masked_entry = if entry.is_table() {
+                mask_category_toml_value(category.clone(), entry, referenced)
+            } else if category == Category::Storage && name == "value" {
+                match entry {
+                    Value::String(raw) => {
+                        Value::String(mask_storage_value(raw, referenced))
+                    },
+                    other => mask_value(name, other, false),
+                }
+            } else {
+                mask_value(name, entry, false)
+            };
+            (name.clone(), masked_entry)
+        })
+        .collect();
+    Value::Table(masked)
+}
+
+fn mask_snapshot_table(table: &Table) -> Table {
+    let empty = HashSet::new();
+    table
+        .iter()
+        .map(|(section, value)| {
+            let masked = match snapshot_section_category(section) {
+                Some(Category::Basic) => {
+                    mask_category_toml_value(Category::Basic, value, &empty)
+                },
+                Some(category) => mask_section_entries(category, value, &empty),
+                None => mask_value(section, value, false),
+            };
+            (section.clone(), masked)
+        })
+        .collect()
 }
 
 /// Returns `value` with credentials masked for read-only viewing according to
@@ -540,7 +602,8 @@ pub fn mask_snapshot_toml(raw_toml: &str) -> String {
     let Ok(table) = toml::from_str::<Table>(raw_toml) else {
         return String::new();
     };
-    masked_toml(&table)
+    let masked = mask_snapshot_table(&table);
+    toml::to_string_pretty(&masked).unwrap_or_else(|_| masked.to_string())
 }
 
 /// Returns a copy of `conf` with every secret, PEM key/cert, URL credential,
@@ -2220,5 +2283,61 @@ secret = "aes-key"
             .unwrap_err()
             .to_string();
         assert!(err.contains("storages.frag.value.secret"), "{err}");
+    }
+
+    #[test]
+    fn test_mask_snapshot_toml_masks_storages_on_fallback() {
+        let broken_snapshot = r#"
+[basic]
+webhook_secret = "wh-fallback-secret"
+
+[upstreams.broken]
+addrs = 1
+
+[plugins.jwt_auth]
+category = "jwt"
+secret = "jwt-fallback-secret"
+
+[storages.raw_sec]
+category = "secret"
+value = "raw-secret-token"
+
+[storages.frag]
+category = "config"
+value = '''
+read_timeout = "7s"
+secret = "frag-secret"
+'''
+secret = "storage-aes-secret"
+"#;
+        assert_eq!(
+            true,
+            crate::PingapTomlConfig::from_toml(broken_snapshot)
+                .unwrap()
+                .to_pingap_config(true)
+                .is_err()
+        );
+        let masked = mask_snapshot_toml(broken_snapshot);
+        assert_eq!(false, masked.is_empty());
+        for leaked in [
+            "wh-fallback-secret",
+            "jwt-fallback-secret",
+            "raw-secret-token",
+            "frag-secret",
+            "storage-aes-secret",
+        ] {
+            assert_eq!(
+                false,
+                masked.contains(leaked),
+                "{leaked} leaked in:\n{masked}"
+            );
+        }
+        let table: Table = toml::from_str(&masked).unwrap();
+        let raw_val = table["storages"]["raw_sec"]["value"].as_str().unwrap();
+        assert_eq!(true, raw_val.starts_with("crc32:"), "{raw_val}");
+        let frag_val = table["storages"]["frag"]["value"].as_str().unwrap();
+        assert_eq!(true, frag_val.contains("read_timeout"), "{frag_val}");
+        assert_eq!(true, frag_val.contains("crc32:"), "{frag_val}");
+        assert_eq!(false, frag_val.contains("frag-secret"), "{frag_val}");
     }
 }
