@@ -59,3 +59,7 @@ _Avoid_: Partial body cache, unvalidated chunk
 **Entry Digest**:
 A content fingerprint of a single named configuration item used for optimistic concurrency checks so concurrent edits to other items never conflict, while stale overwrites of the same item are rejected.
 _Avoid_: Global config lock, document revision
+
+**Credential Checksum**:
+A deterministic fingerprint token standing in for a sensitive value in read-only views, diffs, and logs so credential rotations remain distinguishable without exposing plaintext, resolved back to the stored secret when submitted unchanged and rejected when unmatched.
+_Avoid_: Starred placeholder, irreversible redaction

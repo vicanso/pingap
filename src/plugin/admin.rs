@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::config_mutation::{
+    ConfigMutator, DeleteOutcome, ImportOutcome, UpsertOutcome, with_etag,
+};
 use super::{
     get_bool_conf, get_hash_key, get_int_conf, get_str_conf, get_str_slice_conf,
 };
@@ -37,10 +40,8 @@ use parking_lot::RwLock;
 use pingap_config::hcl::convert_toml_to_hcl;
 use pingap_config::kdl::convert_toml_to_kdl;
 use pingap_config::{
-    BasicConf, CATEGORY_BASIC, CATEGORY_CERTIFICATE, CATEGORY_STORAGE,
-    CATEGORY_STREAM, Category, CertificateConf, ConfigManager, LocationConf,
-    PluginCategory, PluginConf, ServerConf, StorageConf, StreamConf,
-    UpstreamConf, Validate, format_category,
+    BasicConf, CATEGORY_BASIC, CATEGORY_CERTIFICATE, CATEGORY_STREAM, Category,
+    ConfigManager, LocationConf, PluginCategory, PluginConf, format_category,
 };
 use pingap_config::{
     CATEGORY_LOCATION, CATEGORY_PLUGIN, CATEGORY_SERVER, CATEGORY_UPSTREAM,
@@ -60,15 +61,14 @@ use pingora::http::RequestHeader;
 use pingora::proxy::Session;
 use rust_embed::EmbeddedFile;
 use rust_embed::RustEmbed;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Weak};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use substring::Substring;
 use tracing::{debug, error, info, warn};
@@ -401,55 +401,6 @@ struct ConfigsResponse<'a> {
     digests: pingap_config::ConfigDigests,
 }
 
-#[derive(Serialize)]
-struct ConflictResponse {
-    code: &'static str,
-    message: String,
-    category: String,
-    name: String,
-    expected_digest: String,
-    current_digest: Option<String>,
-    current_config: Option<serde_json::Value>,
-}
-
-fn with_etag(mut resp: HttpResponse, digest: &str) -> HttpResponse {
-    if let Ok(val) = HeaderValue::from_str(&format!("\"{digest}\"")) {
-        resp.headers
-            .get_or_insert_default()
-            .push((header::ETAG, val));
-    }
-    resp
-}
-
-pub(super) fn conflict_http_response(
-    detail: &pingap_config::ConflictDetail,
-) -> HttpResponse {
-    let name = if detail.category == Category::Basic && detail.name.is_empty() {
-        "basic".to_string()
-    } else {
-        detail.name.clone()
-    };
-    let payload = ConflictResponse {
-        code: "conflict",
-        message: detail.to_string(),
-        category: detail.category.to_string(),
-        name,
-        expected_digest: detail.expected_digest.clone(),
-        current_digest: detail.current_digest.clone(),
-        current_config: pingap_config::normalize_entry_json(
-            &detail.category,
-            detail.current_value.as_ref(),
-        ),
-    };
-    let resp =
-        HttpResponse::try_from_json_status(&payload, StatusCode::CONFLICT)
-            .unwrap_or_else(|_| HttpResponse::unknown_error("Json serde fail"));
-    match &detail.current_digest {
-        Some(current) => with_etag(resp, current),
-        None => resp,
-    }
-}
-
 fn parse_request_entry_condition(
     req_header: &RequestHeader,
 ) -> pingora::Result<Option<pingap_config::EntryCondition>> {
@@ -779,19 +730,10 @@ const MAX_HISTORY_VERSIONS: usize = 20;
 
 /// How many full-config snapshots are kept per config manager (persisted when
 /// backed by file/etcd storage, or kept in-memory for memory storage).
+#[cfg(test)]
 const MAX_CONFIG_SNAPSHOTS: usize = pingap_config::MAX_CONFIG_SNAPSHOTS;
-const MAX_SNAPSHOT_MANAGERS: usize = 64;
-static SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub(super) type ConfigSnapshotItem = pingap_config::ConfigSnapshot;
-
-struct SnapshotBucket {
-    owner: Weak<ConfigManager>,
-    items: VecDeque<ConfigSnapshotItem>,
-}
-
-static CONFIG_SNAPSHOTS: LazyLock<RwLock<HashMap<usize, SnapshotBucket>>> =
-    LazyLock::new(|| RwLock::new(HashMap::new()));
 
 #[derive(Serialize)]
 struct SnapshotsResponse {
@@ -801,46 +743,6 @@ struct SnapshotsResponse {
 #[derive(Deserialize, Default)]
 struct CreateSnapshotRequest {
     remark: Option<String>,
-}
-
-fn render_pretty_toml(conf: &PingapTomlConfig) -> Option<String> {
-    let raw = toml::to_string_pretty(conf).ok()?;
-    Some(pingap_util::toml_omit_empty_value(&raw).unwrap_or(raw))
-}
-
-fn mask_snapshot_toml(raw_toml: &str) -> String {
-    if let Ok(parsed) = PingapTomlConfig::from_toml(raw_toml)
-        && let Ok(conf) = parsed
-            .to_pingap_config(false)
-            .or_else(|_| parsed.to_pingap_config(true))
-    {
-        let masked = pingap_config::mask_pingap_config(&conf);
-        if let Ok(raw) = toml::to_string_pretty(&masked) {
-            return pingap_util::toml_omit_empty_value(&raw).unwrap_or(raw);
-        }
-    }
-    let Ok(table) = toml::from_str::<toml::Table>(raw_toml) else {
-        return String::new();
-    };
-    pingap_config::masked_toml(&table)
-}
-
-fn snapshot_bucket_mut<'a>(
-    guard: &'a mut HashMap<usize, SnapshotBucket>,
-    manager: &Arc<ConfigManager>,
-) -> &'a mut SnapshotBucket {
-    guard.retain(|_, bucket| bucket.owner.strong_count() > 0);
-    let manager_key = Arc::as_ptr(manager) as usize;
-    if !guard.contains_key(&manager_key)
-        && guard.len() >= MAX_SNAPSHOT_MANAGERS
-        && let Some(&evict_key) = guard.keys().next()
-    {
-        guard.remove(&evict_key);
-    }
-    guard.entry(manager_key).or_insert_with(|| SnapshotBucket {
-        owner: Arc::downgrade(manager),
-        items: VecDeque::new(),
-    })
 }
 
 /// What `/certificates` answers with: the loaded certificates by name.
@@ -1098,6 +1000,7 @@ impl AdminServe {
         })?;
         Ok(config)
     }
+    #[cfg(test)]
     pub(super) async fn record_snapshot_from_toml(
         &self,
         stored: &PingapTomlConfig,
@@ -1105,81 +1008,9 @@ impl AdminServe {
         remark: &str,
         dedup_auto: bool,
     ) -> Option<ConfigSnapshotItem> {
-        if stored_toml_is_empty(stored) {
-            return None;
-        }
-        let canonical_toml = render_pretty_toml(stored)?;
-        let lines = canonical_toml.lines().count();
-        let digest =
-            Sha256::digest(canonical_toml.as_bytes()).encode_hex::<String>();
-        let hash = digest.get(..12).unwrap_or(&digest).to_string();
-
-        if self.manager.support_snapshots() {
-            let existing =
-                self.manager.load_snapshots().await.unwrap_or_else(|e| {
-                    warn!(
-                        target: LOG_TARGET,
-                        error = %e,
-                        "load persisted snapshots fail"
-                    );
-                    Vec::new()
-                });
-            if dedup_auto
-                && let Some(front) = existing.first()
-                && front.source != "manual"
-                && front.hash == hash
-            {
-                return Some(front.clone());
-            }
-            let created_at = pingap_core::now_sec();
-            let seq = SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
-            let item = ConfigSnapshotItem {
-                id: format!("{created_at}-{seq}"),
-                created_at,
-                source: source.to_string(),
-                remark: remark.to_string(),
-                hash: hash.clone(),
-                lines,
-                toml: canonical_toml.clone(),
-            };
-            if let Err(e) = self
-                .manager
-                .save_snapshot(&item, MAX_CONFIG_SNAPSHOTS)
-                .await
-            {
-                warn!(
-                    target: LOG_TARGET,
-                    error = %e,
-                    "save config snapshot fail, falling back to in-memory ring"
-                );
-            } else {
-                return Some(item);
-            }
-        }
-
-        let mut guard = CONFIG_SNAPSHOTS.write();
-        let bucket = snapshot_bucket_mut(&mut guard, &self.manager);
-        if dedup_auto
-            && let Some(front) = bucket.items.front()
-            && front.source != "manual"
-            && front.hash == hash
-        {
-            return Some(front.clone());
-        }
-        let created_at = pingap_core::now_sec();
-        let seq = SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
-        let item = ConfigSnapshotItem {
-            id: format!("{created_at}-{seq}"),
-            created_at,
-            source: source.to_string(),
-            remark: remark.to_string(),
-            hash,
-            lines,
-            toml: canonical_toml,
-        };
-        bucket.items.push_front(item.clone());
-        bucket.items.truncate(MAX_CONFIG_SNAPSHOTS);
-        Some(item)
+        self.manager
+            .record_snapshot_from_toml(stored, source, remark, dedup_auto)
+            .await
     }
 
     pub(super) async fn record_config_snapshot(
@@ -1188,8 +1019,8 @@ impl AdminServe {
         remark: &str,
         dedup_auto: bool,
     ) -> Option<ConfigSnapshotItem> {
-        let stored = self.manager.load_all().await.ok()?;
-        self.record_snapshot_from_toml(&stored, source, remark, dedup_auto)
+        self.manager
+            .record_current_snapshot(source, remark, dedup_auto)
             .await
     }
 
@@ -1197,85 +1028,7 @@ impl AdminServe {
         &self,
         read_only: bool,
     ) -> Vec<ConfigSnapshotItem> {
-        let fallback_items: Vec<ConfigSnapshotItem> = {
-            let manager_key = Arc::as_ptr(&self.manager) as usize;
-            let guard = CONFIG_SNAPSHOTS.read();
-            match guard.get(&manager_key) {
-                Some(bucket) if bucket.owner.strong_count() > 0 => {
-                    bucket.items.iter().cloned().collect()
-                },
-                _ => Vec::new(),
-            }
-        };
-        let items = if self.manager.support_snapshots() {
-            let mut persisted = match self.manager.load_snapshots().await {
-                Ok(list) => list,
-                Err(e) => {
-                    warn!(
-                        target: LOG_TARGET,
-                        error = %e,
-                        "load persisted snapshots fail"
-                    );
-                    Vec::new()
-                },
-            };
-            if !fallback_items.is_empty() {
-                fn id_seq(id: &str) -> u64 {
-                    id.rsplit_once('-')
-                        .and_then(|(_, seq)| seq.parse::<u64>().ok())
-                        .unwrap_or(0)
-                }
-                let mut seen: HashSet<String> =
-                    persisted.iter().map(|item| item.id.clone()).collect();
-                for item in fallback_items {
-                    if seen.insert(item.id.clone()) {
-                        persisted.push(item);
-                    }
-                }
-                persisted.sort_by(|a, b| {
-                    b.created_at
-                        .cmp(&a.created_at)
-                        .then_with(|| id_seq(&b.id).cmp(&id_seq(&a.id)))
-                        .then_with(|| b.id.cmp(&a.id))
-                });
-                persisted.truncate(MAX_CONFIG_SNAPSHOTS);
-            }
-            persisted
-        } else {
-            fallback_items
-        };
-        items
-            .into_iter()
-            .map(|item| {
-                if read_only {
-                    ConfigSnapshotItem {
-                        toml: mask_snapshot_toml(&item.toml),
-                        ..item
-                    }
-                } else {
-                    item
-                }
-            })
-            .collect()
-    }
-
-    pub(super) async fn get_snapshot_by_id(
-        &self,
-        id: &str,
-    ) -> Option<ConfigSnapshotItem> {
-        if self.manager.support_snapshots()
-            && let Ok(items) = self.manager.load_snapshots().await
-            && let Some(found) = items.into_iter().find(|item| item.id == id)
-        {
-            return Some(found);
-        }
-        let manager_key = Arc::as_ptr(&self.manager) as usize;
-        let guard = CONFIG_SNAPSHOTS.read();
-        let bucket = guard.get(&manager_key)?;
-        if bucket.owner.strong_count() == 0 {
-            return None;
-        }
-        bucket.items.iter().find(|item| item.id == id).cloned()
+        self.manager.list_snapshots(read_only).await
     }
 
     async fn create_snapshot(
@@ -1428,254 +1181,26 @@ impl AdminServe {
         })
     }
 
-    async fn preview_delete_diff(
-        &self,
-        category: &Category,
-        name: &str,
-        condition: Option<&pingap_config::EntryCondition>,
-    ) -> pingora::Result<HttpResponse> {
-        let stored = self.manager.load_all().await.map_err(|e| {
-            error!(target: LOG_TARGET, error = e.to_string(), "load config fail");
-            pingap_core::new_internal_error(400, e)
-        })?;
-        if let Some(cond) = condition
-            && let Err(pingap_config::Error::Conflict { detail }) =
-                pingap_config::check_entry_condition(
-                    &stored, category, name, cond,
-                )
-        {
-            return Ok(conflict_http_response(&detail));
-        }
-        check_delete_references(&stored, category, name)?;
-        let mut candidate = stored.clone();
-        candidate.delete(category, name);
-        self.preview_config_diff(stored, candidate).await
-    }
-
-    pub(super) async fn remove_config_with_condition(
+    async fn remove_config_with_condition(
         &self,
         category: &str,
         name: &str,
         dry_run: bool,
         condition: Option<&pingap_config::EntryCondition>,
     ) -> pingora::Result<HttpResponse> {
-        let category = Category::from_str(category)
-            .map_err(|e| pingap_core::new_internal_error(400, e))?;
-        if name.contains('/') || name.contains('\\') || name.contains('\0') {
-            return Err(pingap_core::new_internal_error(
-                400,
-                format!("invalid config name: {name:?}"),
-            ));
-        }
-        let basic = category == Category::Basic;
-        let effective_name = if basic { "" } else { name };
-        if dry_run {
-            return self
-                .preview_delete_diff(&category, effective_name, condition)
-                .await;
-        }
-        let cat_section = format_category(&category).to_string();
-        let pre_snapshot = self.manager.load_all().await.ok();
-        match self
-            .manager
-            .delete_with_condition(category, effective_name, condition)
+        match ConfigMutator::rest(&self.manager)
+            .delete_entry(category, name, condition, dry_run)
             .await
         {
-            Ok(()) => {},
-            Err(pingap_config::Error::Conflict { detail }) => {
-                return Ok(conflict_http_response(&detail));
+            Ok(DeleteOutcome::Preview(diff)) => {
+                HttpResponse::try_from_json(&diff)
             },
-            Err(e) => {
-                error!(target: LOG_TARGET, error = e.to_string(), "delete config fail");
-                return Err(pingap_core::new_internal_error(400, e));
-            },
+            Ok(DeleteOutcome::Committed) => Ok(HttpResponse::no_content()),
+            Err(err) => err.into_pingora_result(),
         }
-        if let Some(stored) = pre_snapshot {
-            let remark = if effective_name.is_empty() {
-                cat_section
-            } else {
-                format!("{cat_section}/{effective_name}")
-            };
-            self.record_snapshot_from_toml(
-                &stored,
-                "before_delete",
-                &remark,
-                true,
-            )
-            .await;
-        }
-        if basic {
-            crate::validate::apply_stored_trusted_proxies(&self.manager).await;
-            crate::process::apply_stored_traffic_config(&self.manager).await;
-        }
-        Ok(HttpResponse::no_content())
-    }
-    async fn handle_update_config<T>(
-        &self,
-        name: &str,
-        buf: &[u8],
-        category: Category,
-        dry_run: bool,
-        condition: Option<&pingap_config::EntryCondition>,
-    ) -> pingora::Result<Option<HttpResponse>>
-    where
-        T: DeserializeOwned + Serialize + Send + Sync + Validate,
-    {
-        let conf: T = serde_json::from_slice(buf).map_err(|e| {
-            error!(
-                target: LOG_TARGET,
-                error = e.to_string(),
-                "parse {} config fail",
-                category.to_string()
-            );
-            pingap_core::new_internal_error(400, e)
-        })?;
-        // An entry with a `$ENV:` or `$FILE:` reference is not what runs:
-        // an address written as one is only an address once it is
-        // replaced. It is checked below, in the configuration it leads
-        // to, where the references are replaced as a start replaces them.
-        // A storage is not looked at for references, only what includes
-        // it is.
-        if category == Category::Storage
-            || !pingap_config::entry_has_reference(&conf)
-        {
-            conf.validate().map_err(|e| {
-                error!(target: LOG_TARGET, error = e.to_string(), "validate config fail");
-                pingap_core::new_internal_error(400, e)
-            })?;
-        }
-
-        if dry_run {
-            let stored = self.manager.load_all().await.map_err(|e| {
-                error!(target: LOG_TARGET, error = e.to_string(), "load config fail");
-                pingap_core::new_internal_error(400, e)
-            })?;
-            if let Some(cond) = condition
-                && let Err(pingap_config::Error::Conflict { detail }) =
-                    pingap_config::check_entry_condition(
-                        &stored, &category, name, cond,
-                    )
-            {
-                return Ok(Some(conflict_http_response(&detail)));
-            }
-            let value = toml::Value::try_from(&conf)
-                .map_err(|e| pingap_core::new_internal_error(400, e))?;
-            let mut candidate = stored.clone();
-            overlay_toml_entry(&mut candidate, &category, name, value);
-            let resp = self.preview_config_diff(stored, candidate).await?;
-            return Ok(Some(resp));
-        }
-
-        // Not only the entry: the configuration the storage would hold
-        // with it, checked the way `--test` checks one. A location with a
-        // regex that does not compile, or a plugin option of the wrong
-        // type, used to be stored; every reload after that failed, and so
-        // did the next start.
-        let pre_snapshot = self.manager.load_all().await.ok();
-        let remark = if name.is_empty() {
-            category.to_string()
-        } else {
-            format!("{}/{}", format_category(&category), name)
-        };
-        let digest = match self
-            .manager
-            .update_checked_with_condition(
-                category,
-                name,
-                &conf,
-                Some(crate::validate::check_change),
-                condition,
-            )
-            .await
-        {
-            Ok(digest) => digest,
-            Err(pingap_config::Error::Conflict { detail }) => {
-                return Ok(Some(conflict_http_response(&detail)));
-            },
-            Err(e) => {
-                error!(target: LOG_TARGET, error = e.to_string(), "update config fail");
-                return Err(pingap_core::new_internal_error(400, e));
-            },
-        };
-        if let Some(stored) = pre_snapshot {
-            self.record_snapshot_from_toml(
-                &stored,
-                "before_update",
-                &remark,
-                true,
-            )
-            .await;
-        }
-
-        Ok(Some(with_etag(HttpResponse::no_content(), &digest)))
     }
 
-    async fn preview_config_diff(
-        &self,
-        stored_toml: PingapTomlConfig,
-        candidate_toml: PingapTomlConfig,
-    ) -> pingora::Result<HttpResponse> {
-        struct DiffPreview {
-            updated_categories: Vec<String>,
-            diff: Vec<String>,
-            left_for_restart: Vec<String>,
-        }
-        let fallback_current = self.manager.get_current_config();
-        let has_running = self.manager.current_config_hash().is_some();
-        let mut preview = tokio::task::spawn_blocking(
-            move || -> std::result::Result<DiffPreview, String> {
-                pingap_cache::dry_run(|| {
-                    crate::validate::validate_stored(&candidate_toml)
-                        .map_err(|e| e.to_string())?;
-                    let candidate = toml_to_running_config(&candidate_toml)?;
-                    let current =
-                        if stored_toml_is_empty(&stored_toml) && has_running {
-                            fallback_current.as_ref().clone()
-                        } else {
-                            toml_to_running_config(&stored_toml)
-                                .or_else(|_| {
-                                    stored_toml
-                                        .to_pingap_config(true)
-                                        .map_err(|e| e.to_string())
-                                })
-                                .unwrap_or_else(|_| {
-                                    fallback_current.as_ref().clone()
-                                })
-                        };
-                    let (updated_categories, diff) = current.diff(&candidate);
-                    let left_for_restart =
-                        crate::process::preview_left_for_restart(
-                            &current, &candidate,
-                        );
-                    Ok(DiffPreview {
-                        updated_categories,
-                        diff,
-                        left_for_restart,
-                    })
-                })
-            },
-        )
-        .await
-        .map_err(|e| pingap_core::new_internal_error(400, e))?
-        .map_err(|e| pingap_core::new_internal_error(400, e))?;
-
-        let restart_required = !preview.left_for_restart.is_empty();
-        preview.updated_categories.sort();
-        let restart_unsupported = no_restart()
-            .map(|obstacle| obstacle.code().to_string())
-            .unwrap_or_default();
-
-        HttpResponse::try_from_json(&ConfigDiffResponse {
-            valid: true,
-            updated_categories: preview.updated_categories,
-            diff: preview.diff,
-            restart_required,
-            left_for_restart: preview.left_for_restart,
-            restart_unsupported,
-        })
-    }
-
-    pub(super) async fn update_config_from_bytes_with_condition(
+    async fn update_config_from_bytes_with_condition(
         &self,
         category: &str,
         name: &str,
@@ -1683,122 +1208,18 @@ impl AdminServe {
         dry_run: bool,
         condition: Option<&pingap_config::EntryCondition>,
     ) -> pingora::Result<HttpResponse> {
-        if name.is_empty() && !matches!(category, CATEGORY_BASIC | "pingap") {
-            return Err(pingap_core::new_internal_error(
-                400,
-                "name is empty".to_string(),
-            ));
+        match ConfigMutator::rest(&self.manager)
+            .upsert_entry(category, name, buf, condition, dry_run)
+            .await
+        {
+            Ok(UpsertOutcome::Preview(diff)) => {
+                HttpResponse::try_from_json(&diff)
+            },
+            Ok(UpsertOutcome::Committed { digest }) => {
+                Ok(with_etag(HttpResponse::no_content(), &digest))
+            },
+            Err(err) => err.into_pingora_result(),
         }
-
-        let preview = match category {
-            CATEGORY_UPSTREAM => {
-                self.handle_update_config::<UpstreamConf>(
-                    name,
-                    buf,
-                    Category::Upstream,
-                    dry_run,
-                    condition,
-                )
-                .await?
-            },
-            CATEGORY_LOCATION => {
-                self.handle_update_config::<LocationConf>(
-                    name,
-                    buf,
-                    Category::Location,
-                    dry_run,
-                    condition,
-                )
-                .await?
-            },
-            CATEGORY_SERVER => {
-                self.handle_update_config::<ServerConf>(
-                    name,
-                    buf,
-                    Category::Server,
-                    dry_run,
-                    condition,
-                )
-                .await?
-            },
-            CATEGORY_STREAM => {
-                self.handle_update_config::<StreamConf>(
-                    name,
-                    buf,
-                    Category::Stream,
-                    dry_run,
-                    condition,
-                )
-                .await?
-            },
-            CATEGORY_PLUGIN => {
-                self.handle_update_config::<PluginConf>(
-                    name,
-                    buf,
-                    Category::Plugin,
-                    dry_run,
-                    condition,
-                )
-                .await?
-            },
-            CATEGORY_CERTIFICATE => {
-                self.handle_update_config::<CertificateConf>(
-                    name,
-                    buf,
-                    Category::Certificate,
-                    dry_run,
-                    condition,
-                )
-                .await?
-            },
-            CATEGORY_STORAGE => {
-                self.handle_update_config::<StorageConf>(
-                    name,
-                    buf,
-                    Category::Storage,
-                    dry_run,
-                    condition,
-                )
-                .await?
-            },
-            // `pingap` is what the admin page posts the basic config as.
-            CATEGORY_BASIC | "pingap" => {
-                let preview = self
-                    .handle_update_config::<BasicConf>(
-                        "",
-                        buf,
-                        Category::Basic,
-                        dry_run,
-                        condition,
-                    )
-                    .await?;
-                if preview
-                    .as_ref()
-                    .is_none_or(|resp| resp.status == StatusCode::NO_CONTENT)
-                {
-                    // A control panel node runs with this one setting of
-                    // what it stores.
-                    crate::validate::apply_stored_trusted_proxies(
-                        &self.manager,
-                    )
-                    .await;
-                    crate::process::apply_stored_traffic_config(&self.manager)
-                        .await;
-                }
-                preview
-            },
-            // Anything else used to be stored as the basic config, which a
-            // body meant for another category - `upstreams/x` for
-            // `upstream/x` - then replaced with an empty one.
-            _ => {
-                return Err(pingap_core::new_internal_error(
-                    400,
-                    format!("invalid category: {category}"),
-                ));
-            },
-        };
-
-        Ok(preview.unwrap_or_else(HttpResponse::no_content))
     }
 
     async fn update_config(
@@ -1826,15 +1247,6 @@ impl AdminServe {
         .await
     }
 
-    pub(super) async fn import_config_from_toml(
-        &self,
-        raw_toml: &str,
-        dry_run: bool,
-    ) -> pingora::Result<HttpResponse> {
-        self.import_config_from_bytes(raw_toml.as_bytes(), None, None, dry_run)
-            .await
-    }
-
     async fn import_config_from_bytes(
         &self,
         buf: &[u8],
@@ -1842,65 +1254,16 @@ impl AdminServe {
         content_type: Option<&str>,
         dry_run: bool,
     ) -> pingora::Result<HttpResponse> {
-        let refuse = |message: String| {
-            error!(target: LOG_TARGET, error = message, "import config fail");
-            pingap_core::new_internal_error(400, message)
-        };
-        let table = parse_import_table(buf, format_hint, content_type)
-            .map_err(refuse)?;
-        // An import replaces what is stored. One with nothing in it, or
-        // with its sections under names pingap does not read
-        // (`[upstream.x]` for `[upstreams.x]`), reads as an empty
-        // configuration and would replace everything with nothing.
-        if table.is_empty() {
-            return Err(refuse("the config to import is empty".to_string()));
-        }
-        if let Some(key) = table
-            .keys()
-            .find(|key| !IMPORT_SECTIONS.contains(&key.as_str()))
+        match ConfigMutator::rest(&self.manager)
+            .import_document(buf, format_hint, content_type, dry_run)
+            .await
         {
-            return Err(refuse(format!(
-                "unknown section: {key}, expect one of {}",
-                IMPORT_SECTIONS.join(", ")
-            )));
+            Ok(ImportOutcome::Preview(diff)) => {
+                HttpResponse::try_from_json(&diff)
+            },
+            Ok(ImportOutcome::Committed) => Ok(HttpResponse::no_content()),
+            Err(err) => err.into_pingora_result(),
         }
-        let config: PingapTomlConfig = toml::Value::Table(table)
-            .try_into()
-            .map_err(|e: toml::de::Error| refuse(e.to_string()))?;
-        if dry_run {
-            let stored = self.manager.load_all().await.unwrap_or_default();
-            return self.preview_config_diff(stored, config).await;
-        }
-        // And it has to stand on its own, checked the way `--test` checks
-        // a configuration. It used to be written as it came.
-        let config = tokio::task::spawn_blocking(move || {
-            pingap_cache::dry_run(|| {
-                crate::validate::validate_stored(&config)
-                    .map(|_| config)
-                    .map_err(|e| e.to_string())
-            })
-        })
-        .await
-        .map_err(|e| refuse(e.to_string()))?
-        .map_err(refuse)?;
-        let pre_snapshot = self.manager.load_all().await.ok();
-        self.manager.save_all(&config).await.map_err(|e| {
-            error!(target: LOG_TARGET, error = e.to_string(), "import config fail");
-            pingap_core::new_internal_error(400, e)
-        })?;
-        if let Some(stored) = pre_snapshot {
-            self.record_snapshot_from_toml(
-                &stored,
-                "before_import",
-                "import",
-                true,
-            )
-            .await;
-        }
-        crate::validate::apply_stored_trusted_proxies(&self.manager).await;
-        crate::process::apply_stored_traffic_config(&self.manager).await;
-
-        Ok(HttpResponse::no_content())
     }
 
     async fn import_config(
@@ -1927,160 +1290,18 @@ impl AdminServe {
         .await
     }
 
-    pub(super) async fn batch_config_from_bytes(
+    async fn batch_config_from_bytes(
         &self,
         buf: &[u8],
         dry_run: bool,
     ) -> pingora::Result<HttpResponse> {
-        let req: BatchConfigRequest = serde_json::from_slice(buf)
-            .map_err(|e| pingap_core::new_internal_error(400, e))?;
-        let deletes = parse_batch_deletes(&req.deletes)?;
-        let upserts = parse_batch_upserts(&req.upserts)?;
-
-        if let Some(resp) = check_request_admin_plugin_guard(&upserts, &deletes)
+        match ConfigMutator::rest(&self.manager)
+            .apply_batch(buf, dry_run)
+            .await
         {
-            return Ok(resp);
+            Ok(diff) => HttpResponse::try_from_json(&diff),
+            Err(err) => err.into_pingora_result(),
         }
-
-        let stored = self.manager.load_all().await.map_err(|e| {
-            error!(target: LOG_TARGET, error = e.to_string(), "load config fail");
-            pingap_core::new_internal_error(400, e)
-        })?;
-
-        if let Some(resp) =
-            check_stored_admin_plugin_guard(&stored, &upserts, &deletes)
-        {
-            return Ok(resp);
-        }
-
-        if let Some(conflict) =
-            check_batch_conditions(&stored, &deletes, &upserts)
-        {
-            return Ok(conflict);
-        }
-
-        let mut candidate = stored.clone();
-        for delete in &deletes {
-            candidate.delete(&delete.category, &delete.effective_name);
-        }
-        for upsert in &upserts {
-            let stored_entry = toml_config_entry(
-                &stored,
-                &upsert.category,
-                &upsert.effective_name,
-            );
-            let value = prepare_batch_upsert_value(
-                &upsert.category,
-                stored_entry,
-                upsert.config.clone(),
-            )?;
-            overlay_toml_entry(
-                &mut candidate,
-                &upsert.category,
-                &upsert.effective_name,
-                value,
-            );
-        }
-
-        let diff_resp = self
-            .validate_and_diff_batch(stored.clone(), candidate.clone())
-            .await?;
-
-        if dry_run {
-            return HttpResponse::try_from_json(&diff_resp);
-        }
-
-        if !deletes.is_empty() || !upserts.is_empty() {
-            self.manager.save_all(&candidate).await.map_err(|e| {
-                error!(target: LOG_TARGET, error = e.to_string(), "batch save config fail");
-                pingap_core::new_internal_error(400, e)
-            })?;
-            let snapshot_remark = req
-                .remark
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("batch");
-            self.record_snapshot_from_toml(
-                &stored,
-                "before_batch",
-                snapshot_remark,
-                true,
-            )
-            .await;
-            crate::validate::apply_stored_trusted_proxies(&self.manager).await;
-            crate::process::apply_stored_traffic_config(&self.manager).await;
-        }
-
-        HttpResponse::try_from_json(&diff_resp)
-    }
-
-    async fn validate_and_diff_batch(
-        &self,
-        stored_toml: PingapTomlConfig,
-        candidate_toml: PingapTomlConfig,
-    ) -> pingora::Result<ConfigDiffResponse> {
-        struct DiffPreview {
-            updated_categories: Vec<String>,
-            diff: Vec<String>,
-            left_for_restart: Vec<String>,
-        }
-        let fallback_current = self.manager.get_current_config();
-        let has_running = self.manager.current_config_hash().is_some();
-        let mut preview = tokio::task::spawn_blocking(
-            move || -> std::result::Result<DiffPreview, String> {
-                pingap_cache::dry_run(|| {
-                    crate::validate::check_change(
-                        &stored_toml,
-                        &candidate_toml,
-                    )
-                    .map_err(|e| e.to_string())?;
-                    let candidate = toml_to_running_config(&candidate_toml)?;
-                    let current =
-                        if stored_toml_is_empty(&stored_toml) && has_running {
-                            fallback_current.as_ref().clone()
-                        } else {
-                            toml_to_running_config(&stored_toml)
-                                .or_else(|_| {
-                                    stored_toml
-                                        .to_pingap_config(true)
-                                        .map_err(|e| e.to_string())
-                                })
-                                .unwrap_or_else(|_| {
-                                    fallback_current.as_ref().clone()
-                                })
-                        };
-                    let (updated_categories, diff) = current.diff(&candidate);
-                    let left_for_restart =
-                        crate::process::preview_left_for_restart(
-                            &current, &candidate,
-                        );
-                    Ok(DiffPreview {
-                        updated_categories,
-                        diff,
-                        left_for_restart,
-                    })
-                })
-            },
-        )
-        .await
-        .map_err(|e| pingap_core::new_internal_error(400, e))?
-        .map_err(|e| pingap_core::new_internal_error(400, e))?;
-
-        let restart_required = !preview.left_for_restart.is_empty();
-        preview.updated_categories.sort();
-        let restart_unsupported = no_restart()
-            .map(|obstacle| obstacle.code().to_string())
-            .unwrap_or_default();
-
-        Ok(ConfigDiffResponse {
-            valid: true,
-            updated_categories: preview.updated_categories,
-            diff: preview.diff,
-            restart_required,
-            left_for_restart: preview.left_for_restart,
-            restart_unsupported,
-        })
     }
 
     async fn batch_config(
@@ -2092,55 +1313,21 @@ impl AdminServe {
         self.batch_config_from_bytes(&buf, dry_run).await
     }
 
+    #[cfg(test)]
     pub(super) async fn create_quick_site_from_bytes(
         &self,
         buf: &[u8],
     ) -> pingora::Result<HttpResponse> {
-        let refuse = |message: String| {
-            error!(
-                target: LOG_TARGET,
-                error = message,
-                "quick site create fail"
-            );
-            pingap_core::new_internal_error(400, message)
-        };
-        let req: QuickSiteRequest =
-            serde_json::from_slice(buf).map_err(|e| refuse(e.to_string()))?;
-        let mut config = self
-            .manager
-            .load_all()
+        match ConfigMutator::rest(&self.manager)
+            .create_quick_site(buf)
             .await
-            .map_err(|e| refuse(e.to_string()))?;
-        let pre_snapshot = config.clone();
-        let resp = apply_quick_site(&mut config, &req).map_err(refuse)?;
-        let config = tokio::task::spawn_blocking(move || {
-            crate::validate::validate_stored(&config)
-                .map(|_| config)
-                .map_err(|e| e.to_string())
-        })
-        .await
-        .map_err(|e| refuse(e.to_string()))?
-        .map_err(refuse)?;
-        self.manager.save_all(&config).await.map_err(|e| {
-            error!(
-                target: LOG_TARGET,
-                error = e.to_string(),
-                "quick site save fail"
-            );
-            pingap_core::new_internal_error(400, e)
-        })?;
-        let remark = format!("quick-site/{}", req.name);
-        self.record_snapshot_from_toml(
-            &pre_snapshot,
-            "before_quick_site",
-            &remark,
-            true,
-        )
-        .await;
-        crate::validate::apply_stored_trusted_proxies(&self.manager).await;
-
-        HttpResponse::try_from_json_status(&resp, StatusCode::CREATED)
-            .map_err(|e| pingap_core::new_internal_error(500, e))
+        {
+            Ok(resp) => {
+                HttpResponse::try_from_json_status(&resp, StatusCode::CREATED)
+                    .map_err(|e| pingap_core::new_internal_error(500, e))
+            },
+            Err(err) => err.into_pingora_result(),
+        }
     }
 
     async fn create_quick_site(
@@ -2148,57 +1335,16 @@ impl AdminServe {
         session: &mut Session,
     ) -> pingora::Result<HttpResponse> {
         let buf = get_request_body(session).await?;
-        self.create_quick_site_from_bytes(&buf).await
-    }
-
-    pub(super) async fn apply_plugin_preset_from_bytes(
-        &self,
-        buf: &[u8],
-    ) -> pingora::Result<HttpResponse> {
-        let refuse = |message: String| {
-            error!(
-                target: LOG_TARGET,
-                error = message,
-                "apply plugin preset fail"
-            );
-            pingap_core::new_internal_error(400, message)
-        };
-        let req: ApplyPluginPresetRequest =
-            serde_json::from_slice(buf).map_err(|e| refuse(e.to_string()))?;
-        let mut config = self
-            .manager
-            .load_all()
+        match ConfigMutator::rest(&self.manager)
+            .create_quick_site(&buf)
             .await
-            .map_err(|e| refuse(e.to_string()))?;
-        let pre_snapshot = config.clone();
-        let resp = apply_plugin_preset(&mut config, &req).map_err(refuse)?;
-        let config = tokio::task::spawn_blocking(move || {
-            crate::validate::validate_stored(&config)
-                .map(|_| config)
-                .map_err(|e| e.to_string())
-        })
-        .await
-        .map_err(|e| refuse(e.to_string()))?
-        .map_err(refuse)?;
-        self.manager.save_all(&config).await.map_err(|e| {
-            error!(
-                target: LOG_TARGET,
-                error = e.to_string(),
-                "apply plugin preset save fail"
-            );
-            pingap_core::new_internal_error(400, e)
-        })?;
-        self.record_snapshot_from_toml(
-            &pre_snapshot,
-            "before_preset",
-            "plugin-preset",
-            true,
-        )
-        .await;
-        crate::validate::apply_stored_trusted_proxies(&self.manager).await;
-
-        HttpResponse::try_from_json_status(&resp, StatusCode::OK)
-            .map_err(|e| pingap_core::new_internal_error(500, e))
+        {
+            Ok(resp) => {
+                HttpResponse::try_from_json_status(&resp, StatusCode::CREATED)
+                    .map_err(|e| pingap_core::new_internal_error(500, e))
+            },
+            Err(err) => err.into_pingora_result(),
+        }
     }
 
     async fn apply_plugin_preset(
@@ -2206,7 +1352,16 @@ impl AdminServe {
         session: &mut Session,
     ) -> pingora::Result<HttpResponse> {
         let buf = get_request_body(session).await?;
-        self.apply_plugin_preset_from_bytes(&buf).await
+        match ConfigMutator::rest(&self.manager)
+            .apply_plugin_preset(&buf)
+            .await
+        {
+            Ok(resp) => {
+                HttpResponse::try_from_json_status(&resp, StatusCode::OK)
+                    .map_err(|e| pingap_core::new_internal_error(500, e))
+            },
+            Err(err) => err.into_pingora_result(),
+        }
     }
 
     pub(super) async fn basic_info_json(
@@ -2371,670 +1526,6 @@ impl AdminServe {
     }
 }
 
-fn check_delete_references(
-    stored: &PingapTomlConfig,
-    category: &Category,
-    name: &str,
-) -> pingora::Result<()> {
-    if *category == Category::Storage
-        && let Some((kind, by)) = stored.including(name)
-    {
-        return Err(pingap_core::new_internal_error(
-            400,
-            format!("storage({name}) is in used by {kind}({by})"),
-        ));
-    }
-    let cat_name = category.to_string();
-    for replace_include in [true, false] {
-        if let Ok(cfg) = stored.to_pingap_config(replace_include) {
-            cfg.check_removable(&cat_name, name)
-                .map_err(|e| pingap_core::new_internal_error(400, e))?;
-        }
-    }
-    Ok(())
-}
-
-#[derive(Debug, Deserialize, Serialize, Clone)]
-pub(super) struct PresetPluginDef {
-    pub(super) name: String,
-    pub(super) config: toml::map::Map<String, toml::Value>,
-}
-
-#[derive(Debug, Deserialize)]
-pub(super) struct ApplyPluginPresetRequest {
-    save_preset_name: Option<String>,
-    save_preset_description: Option<String>,
-    #[serde(default)]
-    pub(super) plugins: Vec<PresetPluginDef>,
-    #[serde(default)]
-    pub(super) plugin_names: Vec<String>,
-    #[serde(default)]
-    locations: Vec<String>,
-    position: Option<String>,
-    #[serde(default)]
-    overwrite_plugins: bool,
-}
-
-#[derive(Debug, Serialize)]
-struct ApplyPluginPresetResponse {
-    created_plugins: Vec<String>,
-    reused_plugins: Vec<String>,
-    updated_locations: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    saved_preset: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-struct SavedPluginPreset {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    description: Option<String>,
-    plugin_names: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    plugins: Vec<PresetPluginDef>,
-}
-
-#[derive(Debug, Deserialize)]
-pub(super) struct QuickSiteRequest {
-    pub(super) name: String,
-    #[serde(default)]
-    domains: Vec<String>,
-    #[serde(default)]
-    upstreams: Vec<String>,
-    path: Option<String>,
-    addr: Option<String>,
-    existing_server: Option<String>,
-    tls_mode: Option<String>,
-    tls_cert: Option<String>,
-    tls_key: Option<String>,
-    enable_reverse_proxy_headers: Option<bool>,
-    pub(super) enable_compression: Option<bool>,
-    pub(super) enable_security_headers: Option<bool>,
-}
-
-#[derive(Debug, Serialize)]
-struct QuickSiteResponse {
-    server: String,
-    server_created: bool,
-    location: String,
-    upstream: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    certificate: Option<String>,
-    plugins: Vec<String>,
-}
-
-fn clean_list(items: &[String]) -> Vec<String> {
-    items
-        .iter()
-        .map(|item| item.trim())
-        .filter(|item| !item.is_empty())
-        .map(str::to_string)
-        .collect()
-}
-
-fn validate_quick_site_name(name: &str) -> std::result::Result<&str, String> {
-    let trimmed = name.trim();
-    if trimmed.is_empty() {
-        return Err("site name should not be empty".to_string());
-    }
-    if trimmed == "."
-        || trimmed == ".."
-        || !trimmed
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-    {
-        return Err(
-            "site name may only contain letters, digits, '.', '-' and '_'"
-                .to_string(),
-        );
-    }
-    Ok(trimmed)
-}
-
-fn toml_value_of<T: Serialize>(
-    value: &T,
-) -> std::result::Result<toml::Value, String> {
-    toml::Value::try_from(value).map_err(|e| e.to_string())
-}
-
-fn insert_unique_entry(
-    section: &mut Option<toml::map::Map<String, toml::Value>>,
-    category: &str,
-    name: &str,
-    value: toml::Value,
-) -> std::result::Result<(), String> {
-    let map = section.get_or_insert_with(toml::map::Map::new);
-    if map.contains_key(name) {
-        return Err(format!("{category} '{name}' already exists"));
-    }
-    map.insert(name.to_string(), value);
-    Ok(())
-}
-
-fn build_quick_site_certificate(
-    req: &QuickSiteRequest,
-    domains: &[String],
-) -> std::result::Result<Option<CertificateConf>, String> {
-    let mode = req
-        .tls_mode
-        .as_deref()
-        .map(str::trim)
-        .unwrap_or("none")
-        .to_ascii_lowercase();
-    match mode.as_str() {
-        "" | "none" => Ok(None),
-        "acme" => {
-            if domains.is_empty() {
-                return Err(
-                    "domains are required when tls_mode is acme".to_string()
-                );
-            }
-            Ok(Some(CertificateConf {
-                domains: Some(domains.join(",")),
-                acme: Some("lets_encrypt".to_string()),
-                ..Default::default()
-            }))
-        },
-        "local_ca" => {
-            if domains.is_empty() {
-                return Err("domains are required when tls_mode is local_ca"
-                    .to_string());
-            }
-            Ok(Some(CertificateConf {
-                domains: Some(domains.join(",")),
-                local_ca: Some(true),
-                ..Default::default()
-            }))
-        },
-        "custom" => {
-            let cert = req
-                .tls_cert
-                .as_deref()
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-                .ok_or_else(|| {
-                    "tls_cert is required when tls_mode is custom".to_string()
-                })?;
-            let key = req
-                .tls_key
-                .as_deref()
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-                .ok_or_else(|| {
-                    "tls_key is required when tls_mode is custom".to_string()
-                })?;
-            Ok(Some(CertificateConf {
-                domains: (!domains.is_empty()).then(|| domains.join(",")),
-                tls_cert: Some(cert.to_string()),
-                tls_key: Some(key.to_string()),
-                ..Default::default()
-            }))
-        },
-        other => Err(format!(
-            "invalid tls_mode: {other} (expected none, acme, local_ca, or custom)"
-        )),
-    }
-}
-
-fn insert_quick_site_plugins(
-    plugins_section: &mut Option<toml::map::Map<String, toml::Value>>,
-    req: &QuickSiteRequest,
-    name: &str,
-) -> std::result::Result<Vec<String>, String> {
-    let mut created = Vec::new();
-    if req.enable_compression.unwrap_or(false) {
-        let plugin_name = format!("{name}-compression");
-        let mut table = toml::map::Map::new();
-        table.insert(
-            "category".to_string(),
-            toml::Value::String("compression".to_string()),
-        );
-        table.insert("gzip_level".to_string(), toml::Value::Integer(6));
-        table.insert("br_level".to_string(), toml::Value::Integer(6));
-        table.insert("zstd_level".to_string(), toml::Value::Integer(3));
-        insert_unique_entry(
-            plugins_section,
-            CATEGORY_PLUGIN,
-            &plugin_name,
-            toml::Value::Table(table),
-        )?;
-        created.push(plugin_name);
-    }
-    if req.enable_security_headers.unwrap_or(false) {
-        let plugin_name = format!("{name}-security-headers");
-        let mut table = toml::map::Map::new();
-        table.insert(
-            "category".to_string(),
-            toml::Value::String("response_headers".to_string()),
-        );
-        table.insert(
-            "preset".to_string(),
-            toml::Value::String("security".to_string()),
-        );
-        insert_unique_entry(
-            plugins_section,
-            CATEGORY_PLUGIN,
-            &plugin_name,
-            toml::Value::Table(table),
-        )?;
-        created.push(plugin_name);
-    }
-    Ok(created)
-}
-
-fn attach_location_to_server(
-    servers_section: &mut Option<toml::map::Map<String, toml::Value>>,
-    req: &QuickSiteRequest,
-    name: &str,
-    has_tls: bool,
-) -> std::result::Result<(String, bool), String> {
-    if let Some(existing) = req
-        .existing_server
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-    {
-        let map = servers_section
-            .as_mut()
-            .ok_or_else(|| format!("server '{existing}' does not exist"))?;
-        let entry = map
-            .get_mut(existing)
-            .ok_or_else(|| format!("server '{existing}' does not exist"))?;
-        let table = entry
-            .as_table_mut()
-            .ok_or_else(|| format!("server '{existing}' is not a table"))?;
-        let locations = table
-            .entry("locations".to_string())
-            .or_insert_with(|| toml::Value::Array(Vec::new()));
-        let list = locations.as_array_mut().ok_or_else(|| {
-            format!("server '{existing}' locations is not an array")
-        })?;
-        let loc_value = toml::Value::String(name.to_string());
-        if !list.contains(&loc_value) {
-            list.push(loc_value);
-        }
-        if has_tls {
-            if !table.contains_key("global_certificates") {
-                table.insert(
-                    "global_certificates".to_string(),
-                    toml::Value::Boolean(true),
-                );
-            }
-            if !table.contains_key("enabled_h2") {
-                table.insert(
-                    "enabled_h2".to_string(),
-                    toml::Value::Boolean(true),
-                );
-            }
-        }
-        return Ok((existing.to_string(), false));
-    }
-
-    let addr = req
-        .addr
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| {
-            if has_tls {
-                "0.0.0.0:443".to_string()
-            } else {
-                "0.0.0.0:80".to_string()
-            }
-        });
-    let server = ServerConf {
-        addr,
-        access_log: Some("combined".to_string()),
-        locations: Some(vec![name.to_string()]),
-        global_certificates: has_tls.then_some(true),
-        enabled_h2: has_tls.then_some(true),
-        ..Default::default()
-    };
-    insert_unique_entry(
-        servers_section,
-        CATEGORY_SERVER,
-        name,
-        toml_value_of(&server)?,
-    )?;
-    Ok((name.to_string(), true))
-}
-
-fn apply_quick_site(
-    config: &mut PingapTomlConfig,
-    req: &QuickSiteRequest,
-) -> std::result::Result<QuickSiteResponse, String> {
-    let name = validate_quick_site_name(&req.name)?;
-    let upstreams = clean_list(&req.upstreams);
-    if upstreams.is_empty() {
-        return Err("at least one upstream address is required".to_string());
-    }
-    let domains = clean_list(&req.domains);
-    let cert = build_quick_site_certificate(req, &domains)?;
-    let has_tls = cert.is_some();
-
-    let upstream = UpstreamConf {
-        addrs: upstreams,
-        ..Default::default()
-    };
-    insert_unique_entry(
-        &mut config.upstreams,
-        CATEGORY_UPSTREAM,
-        name,
-        toml_value_of(&upstream)?,
-    )?;
-
-    let plugins = insert_quick_site_plugins(&mut config.plugins, req, name)?;
-
-    let path = req
-        .path
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .unwrap_or("/")
-        .to_string();
-    let location = LocationConf {
-        path: Some(path),
-        host: (!domains.is_empty()).then(|| domains.join(",")),
-        upstream: Some(name.to_string()),
-        enable_reverse_proxy_headers: req
-            .enable_reverse_proxy_headers
-            .unwrap_or(true)
-            .then_some(true),
-        plugins: (!plugins.is_empty()).then(|| plugins.clone()),
-        ..Default::default()
-    };
-    insert_unique_entry(
-        &mut config.locations,
-        CATEGORY_LOCATION,
-        name,
-        toml_value_of(&location)?,
-    )?;
-
-    let certificate = if let Some(cert_conf) = cert {
-        insert_unique_entry(
-            &mut config.certificates,
-            CATEGORY_CERTIFICATE,
-            name,
-            toml_value_of(&cert_conf)?,
-        )?;
-        Some(name.to_string())
-    } else {
-        None
-    };
-
-    let (server, server_created) =
-        attach_location_to_server(&mut config.servers, req, name, has_tls)?;
-
-    Ok(QuickSiteResponse {
-        server,
-        server_created,
-        location: name.to_string(),
-        upstream: name.to_string(),
-        certificate,
-        plugins,
-    })
-}
-
-fn parse_preset_position(
-    position: Option<&str>,
-) -> std::result::Result<bool, String> {
-    let normalized = position
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .unwrap_or("prepend")
-        .to_ascii_lowercase();
-    match normalized.as_str() {
-        "prepend" => Ok(true),
-        "append" => Ok(false),
-        other => Err(format!(
-            "invalid position: {other} (expected prepend or append)"
-        )),
-    }
-}
-
-struct AppliedPresetPlugins {
-    created: Vec<String>,
-    reused: Vec<String>,
-    def_names: Vec<String>,
-}
-
-fn apply_preset_plugins(
-    plugins_section: &mut Option<toml::map::Map<String, toml::Value>>,
-    defs: &[PresetPluginDef],
-    overwrite: bool,
-) -> std::result::Result<AppliedPresetPlugins, String> {
-    let mut created = Vec::new();
-    let mut reused = Vec::new();
-    let mut def_names = Vec::new();
-    for def in defs {
-        let name = validate_quick_site_name(&def.name)?.to_string();
-        let has_category = def
-            .config
-            .get("category")
-            .and_then(|v| v.as_str())
-            .is_some_and(|v| !v.trim().is_empty());
-        if !has_category {
-            return Err(format!("plugin '{name}' requires a category"));
-        }
-        let map = plugins_section.get_or_insert_with(toml::map::Map::new);
-        if map.contains_key(&name) && !overwrite {
-            reused.push(name.clone());
-        } else {
-            map.insert(name.clone(), toml::Value::Table(def.config.clone()));
-            created.push(name.clone());
-        }
-        if !def_names.contains(&name) {
-            def_names.push(name);
-        }
-    }
-    Ok(AppliedPresetPlugins {
-        created,
-        reused,
-        def_names,
-    })
-}
-
-fn resolve_preset_plugin_names(
-    plugins_section: Option<&toml::map::Map<String, toml::Value>>,
-    explicit_names: &[String],
-    def_names: Vec<String>,
-) -> std::result::Result<Vec<String>, String> {
-    let candidates = if explicit_names.is_empty() {
-        def_names
-    } else {
-        clean_list(explicit_names)
-    };
-    let mut ordered = Vec::with_capacity(candidates.len());
-    for name in candidates {
-        let exists = name.starts_with("pingap:")
-            || plugins_section.is_some_and(|map| map.contains_key(&name));
-        if !exists {
-            return Err(format!("plugin '{name}' does not exist"));
-        }
-        if !ordered.contains(&name) {
-            ordered.push(name);
-        }
-    }
-    Ok(ordered)
-}
-
-fn save_plugin_preset_template(
-    storages_section: &mut Option<toml::map::Map<String, toml::Value>>,
-    req: &ApplyPluginPresetRequest,
-    plugin_names: &[String],
-) -> std::result::Result<Option<String>, String> {
-    let Some(raw_name) = req
-        .save_preset_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-    else {
-        return Ok(None);
-    };
-    let preset_name = validate_quick_site_name(raw_name)?.to_string();
-    if plugin_names.is_empty() {
-        return Err(
-            "saving a plugin preset requires at least one plugin".to_string()
-        );
-    }
-    let description = req
-        .save_preset_description
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .map(str::to_string);
-    let doc = SavedPluginPreset {
-        description: description.clone(),
-        plugin_names: plugin_names.to_vec(),
-        plugins: req.plugins.clone(),
-    };
-    let value =
-        serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?;
-    let storage = StorageConf {
-        category: "plugin_preset".to_string(),
-        value,
-        secret: None,
-        remark: description,
-        created_at: Some(pingap_core::now_sec()),
-    };
-    storages_section
-        .get_or_insert_with(toml::map::Map::new)
-        .insert(preset_name.clone(), toml_value_of(&storage)?);
-    Ok(Some(preset_name))
-}
-
-fn mount_plugins_to_locations(
-    locations_section: &mut Option<toml::map::Map<String, toml::Value>>,
-    location_names: &[String],
-    attach_plugins: &[String],
-    prepend: bool,
-) -> std::result::Result<Vec<String>, String> {
-    let targets = clean_list(location_names);
-    if targets.is_empty() {
-        return Ok(Vec::new());
-    }
-    if attach_plugins.is_empty() {
-        return Err("at least one plugin is required to mount onto locations"
-            .to_string());
-    }
-    let map = locations_section
-        .as_mut()
-        .ok_or_else(|| "no locations are configured".to_string())?;
-    let mut updated = Vec::new();
-    for loc_name in targets {
-        if updated.contains(&loc_name) {
-            continue;
-        }
-        let entry = map
-            .get_mut(&loc_name)
-            .ok_or_else(|| format!("location '{loc_name}' does not exist"))?;
-        let table = entry
-            .as_table_mut()
-            .ok_or_else(|| format!("location '{loc_name}' is not a table"))?;
-        let existing: Vec<toml::Value> = match table.get("plugins") {
-            Some(toml::Value::Array(items)) => items.clone(),
-            Some(_) => {
-                return Err(format!(
-                    "location '{loc_name}' plugins is not an array"
-                ));
-            },
-            None => Vec::new(),
-        };
-        let to_add: Vec<toml::Value> = attach_plugins
-            .iter()
-            .map(|name| toml::Value::String(name.clone()))
-            .filter(|val| !existing.contains(val))
-            .collect();
-        let merged = if prepend {
-            let mut list = to_add;
-            list.extend(existing);
-            list
-        } else {
-            let mut list = existing;
-            list.extend(to_add);
-            list
-        };
-        table.insert("plugins".to_string(), toml::Value::Array(merged));
-        updated.push(loc_name);
-    }
-    Ok(updated)
-}
-
-fn apply_plugin_preset(
-    config: &mut PingapTomlConfig,
-    req: &ApplyPluginPresetRequest,
-) -> std::result::Result<ApplyPluginPresetResponse, String> {
-    let prepend = parse_preset_position(req.position.as_deref())?;
-    let AppliedPresetPlugins {
-        created: created_plugins,
-        reused: reused_plugins,
-        def_names,
-    } = apply_preset_plugins(
-        &mut config.plugins,
-        &req.plugins,
-        req.overwrite_plugins,
-    )?;
-    let attach_plugins = resolve_preset_plugin_names(
-        config.plugins.as_ref(),
-        &req.plugin_names,
-        def_names,
-    )?;
-    let saved_preset = save_plugin_preset_template(
-        &mut config.storages,
-        req,
-        &attach_plugins,
-    )?;
-    let updated_locations = mount_plugins_to_locations(
-        &mut config.locations,
-        &req.locations,
-        &attach_plugins,
-        prepend,
-    )?;
-    if created_plugins.is_empty()
-        && saved_preset.is_none()
-        && updated_locations.is_empty()
-    {
-        return Err(
-            "specify plugins to create, a template to save, or locations to update"
-                .to_string(),
-        );
-    }
-    Ok(ApplyPluginPresetResponse {
-        created_plugins,
-        reused_plugins,
-        updated_locations,
-        saved_preset,
-    })
-}
-
-/// The answer to a config request that failed: the status the error was
-/// made with, and its message.
-///
-/// Every failure used to be a 500 - a body that is not JSON, a config that
-/// does not validate - and the message was the error as pingora prints it,
-/// `HTTPStatus context: ... cause:  InternalError`.
-/// The top level sections of a configuration, which an import may have.
-const IMPORT_SECTIONS: [&str; 8] = [
-    "basic",
-    "servers",
-    "streams",
-    "upstreams",
-    "locations",
-    "plugins",
-    "certificates",
-    "storages",
-];
-
-#[derive(Serialize)]
-struct ConfigDiffResponse {
-    valid: bool,
-    updated_categories: Vec<String>,
-    diff: Vec<String>,
-    restart_required: bool,
-    left_for_restart: Vec<String>,
-    restart_unsupported: String,
-}
-
 fn builtin_plugin_infos() -> Vec<BuiltinPluginInfo> {
     static BUILTIN_INFOS: LazyLock<Vec<(String, String, String)>> =
         LazyLock::new(|| {
@@ -3064,499 +1555,6 @@ fn builtin_plugin_infos() -> Vec<BuiltinPluginInfo> {
         .collect()
 }
 
-fn deserialize_null_default<'de, D, T>(
-    deserializer: D,
-) -> std::result::Result<T, D::Error>
-where
-    T: Default + Deserialize<'de>,
-    D: serde::Deserializer<'de>,
-{
-    let opt = Option::deserialize(deserializer)?;
-    Ok(opt.unwrap_or_default())
-}
-
-#[derive(Debug, Deserialize)]
-struct BatchUpsertEntry {
-    category: String,
-    #[serde(default)]
-    name: String,
-    config: serde_json::Value,
-    expected_digest: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct BatchDeleteEntry {
-    category: String,
-    #[serde(default)]
-    name: String,
-    expected_digest: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct BatchConfigRequest {
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    upserts: Vec<BatchUpsertEntry>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    deletes: Vec<BatchDeleteEntry>,
-    remark: Option<String>,
-}
-
-struct ParsedBatchDelete {
-    category: Category,
-    effective_name: String,
-    condition: Option<pingap_config::EntryCondition>,
-}
-
-struct ParsedBatchUpsert {
-    category: Category,
-    effective_name: String,
-    config: serde_json::Value,
-    condition: Option<pingap_config::EntryCondition>,
-}
-
-fn parse_batch_entry_meta(
-    category_raw: &str,
-    name_raw: &str,
-    expected_digest: Option<&str>,
-) -> pingora::Result<(Category, String, Option<pingap_config::EntryCondition>)>
-{
-    let category = Category::from_str(category_raw.trim())
-        .map_err(|e| pingap_core::new_internal_error(400, e))?;
-    let trimmed = name_raw.trim();
-    if category != Category::Basic && trimmed.is_empty() {
-        return Err(pingap_core::new_internal_error(
-            400,
-            "name is empty".to_string(),
-        ));
-    }
-    if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains('\0')
-    {
-        return Err(pingap_core::new_internal_error(
-            400,
-            format!("invalid config name: {trimmed:?}"),
-        ));
-    }
-    let effective_name = if category == Category::Basic {
-        String::new()
-    } else {
-        trimmed.to_string()
-    };
-    let condition = match expected_digest {
-        Some(raw) => Some(
-            pingap_config::EntryCondition::from_expected_digest(raw)
-                .map_err(|e| pingap_core::new_internal_error(400, e))?,
-        ),
-        None => None,
-    };
-    Ok((category, effective_name, condition))
-}
-
-fn parse_batch_deletes(
-    items: &[BatchDeleteEntry],
-) -> pingora::Result<Vec<ParsedBatchDelete>> {
-    let mut parsed = Vec::with_capacity(items.len());
-    for item in items {
-        let (category, effective_name, condition) = parse_batch_entry_meta(
-            &item.category,
-            &item.name,
-            item.expected_digest.as_deref(),
-        )?;
-        parsed.push(ParsedBatchDelete {
-            category,
-            effective_name,
-            condition,
-        });
-    }
-    Ok(parsed)
-}
-
-fn parse_batch_upserts(
-    items: &[BatchUpsertEntry],
-) -> pingora::Result<Vec<ParsedBatchUpsert>> {
-    let mut parsed = Vec::with_capacity(items.len());
-    for item in items {
-        let (category, effective_name, condition) = parse_batch_entry_meta(
-            &item.category,
-            &item.name,
-            item.expected_digest.as_deref(),
-        )?;
-        if !item.config.is_object() {
-            return Err(pingap_core::new_internal_error(
-                400,
-                "config must be a JSON object".to_string(),
-            ));
-        }
-        parsed.push(ParsedBatchUpsert {
-            category,
-            effective_name,
-            config: item.config.clone(),
-            condition,
-        });
-    }
-    Ok(parsed)
-}
-
-fn is_admin_plugin_json_entry(name: &str, config: &serde_json::Value) -> bool {
-    name == super::ADMIN_SERVER_PLUGIN
-        || config
-            .get("category")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|c| c.trim().eq_ignore_ascii_case("admin"))
-}
-
-fn is_stored_admin_plugin(stored: &PingapTomlConfig, name: &str) -> bool {
-    name == super::ADMIN_SERVER_PLUGIN
-        || stored
-            .plugins
-            .as_ref()
-            .and_then(|map| map.get(name))
-            .and_then(|val| val.get("category"))
-            .and_then(toml::Value::as_str)
-            .is_some_and(|c| c.trim().eq_ignore_ascii_case("admin"))
-}
-
-fn forbidden_admin_plugin_response() -> HttpResponse {
-    HttpResponse::try_from_json_status(
-        &ErrorResponse {
-            message: "Forbidden: admin plugins cannot be created, modified, or deleted".to_string(),
-        },
-        StatusCode::FORBIDDEN,
-    )
-    .unwrap_or_else(|_| HttpResponse::unknown_error("Json serde fail"))
-}
-
-fn check_request_admin_plugin_guard(
-    upserts: &[ParsedBatchUpsert],
-    deletes: &[ParsedBatchDelete],
-) -> Option<HttpResponse> {
-    let touches_admin = upserts.iter().any(|u| {
-        u.category == Category::Plugin
-            && is_admin_plugin_json_entry(&u.effective_name, &u.config)
-    }) || deletes.iter().any(|d| {
-        d.category == Category::Plugin
-            && d.effective_name == super::ADMIN_SERVER_PLUGIN
-    });
-    touches_admin.then(forbidden_admin_plugin_response)
-}
-
-fn check_stored_admin_plugin_guard(
-    stored: &PingapTomlConfig,
-    upserts: &[ParsedBatchUpsert],
-    deletes: &[ParsedBatchDelete],
-) -> Option<HttpResponse> {
-    let touches_admin = upserts.iter().any(|u| {
-        u.category == Category::Plugin
-            && is_stored_admin_plugin(stored, &u.effective_name)
-    }) || deletes.iter().any(|d| {
-        d.category == Category::Plugin
-            && is_stored_admin_plugin(stored, &d.effective_name)
-    });
-    touches_admin.then(forbidden_admin_plugin_response)
-}
-
-fn check_batch_conditions(
-    stored: &PingapTomlConfig,
-    deletes: &[ParsedBatchDelete],
-    upserts: &[ParsedBatchUpsert],
-) -> Option<HttpResponse> {
-    for delete in deletes {
-        if let Some(cond) = &delete.condition
-            && let Err(pingap_config::Error::Conflict { detail }) =
-                pingap_config::check_entry_condition(
-                    stored,
-                    &delete.category,
-                    &delete.effective_name,
-                    cond,
-                )
-        {
-            return Some(conflict_http_response(&detail));
-        }
-    }
-    for upsert in upserts {
-        if let Some(cond) = &upsert.condition
-            && let Err(pingap_config::Error::Conflict { detail }) =
-                pingap_config::check_entry_condition(
-                    stored,
-                    &upsert.category,
-                    &upsert.effective_name,
-                    cond,
-                )
-        {
-            return Some(conflict_http_response(&detail));
-        }
-    }
-    None
-}
-
-fn is_masked_crc32_match(cand: &str, stored: &str, masked: &str) -> bool {
-    cand.contains("crc32:")
-        && cand != stored
-        && masked != stored
-        && (cand == masked
-            || (cand.starts_with("crc32:")
-                && cand.eq_ignore_ascii_case(masked)))
-}
-
-fn find_matching_table_index(
-    candidate: &toml::Value,
-    stored_arr: &[toml::Value],
-    fallback_idx: usize,
-) -> Option<usize> {
-    if let Some(tbl) = candidate.as_table() {
-        for key in ["app_id", "name"] {
-            if let Some(val) = tbl.get(key).and_then(toml::Value::as_str)
-                && let Some(pos) = stored_arr.iter().position(|item| {
-                    item.get(key).and_then(toml::Value::as_str) == Some(val)
-                })
-            {
-                return Some(pos);
-            }
-        }
-    }
-    (fallback_idx < stored_arr.len()).then_some(fallback_idx)
-}
-
-fn unmask_storage_value_field(cand_s: &mut String, st_s: &str, mk_s: &str) {
-    if is_masked_crc32_match(cand_s, st_s, mk_s) {
-        *cand_s = st_s.to_string();
-        return;
-    }
-    if !cand_s.contains("crc32:") {
-        return;
-    }
-    let (Ok(cand_sub), Ok(st_sub)) = (
-        toml::from_str::<toml::Table>(cand_s),
-        toml::from_str::<toml::Table>(st_s),
-    ) else {
-        return;
-    };
-    let mk_sub = toml::Value::Table(pingap_config::mask_secrets(&st_sub));
-    let mut cand_sub_val = toml::Value::Table(cand_sub.clone());
-    unmask_toml_value(
-        &Category::Plugin,
-        &toml::Value::Table(st_sub),
-        &mk_sub,
-        &mut cand_sub_val,
-    );
-    if let toml::Value::Table(updated) = cand_sub_val
-        && updated != cand_sub
-        && let Ok(serialized) = toml::to_string(&updated)
-    {
-        *cand_s = serialized;
-    }
-}
-
-fn unmask_toml_array(
-    category: &Category,
-    st_arr: &[toml::Value],
-    mk_arr: &[toml::Value],
-    cand_arr: &mut [toml::Value],
-) {
-    for (idx, cand_item) in cand_arr.iter_mut().enumerate() {
-        if let toml::Value::String(cand_s) = cand_item {
-            if !cand_s.contains("crc32:") {
-                continue;
-            }
-            if let (
-                Some(toml::Value::String(st_s)),
-                Some(toml::Value::String(mk_s)),
-            ) = (st_arr.get(idx), mk_arr.get(idx))
-                && is_masked_crc32_match(cand_s, st_s, mk_s)
-            {
-                *cand_s = st_s.clone();
-                continue;
-            }
-            if let Some(st_s) =
-                st_arr.iter().zip(mk_arr.iter()).find_map(|(st, mk)| {
-                    match (st, mk) {
-                        (
-                            toml::Value::String(st_s),
-                            toml::Value::String(mk_s),
-                        ) if is_masked_crc32_match(cand_s, st_s, mk_s) => {
-                            Some(st_s)
-                        },
-                        _ => None,
-                    }
-                })
-            {
-                *cand_s = st_s.clone();
-            }
-        } else if cand_item.is_table() {
-            let matched_idx = find_matching_table_index(cand_item, st_arr, idx);
-            if let (Some(st_item), Some(mk_item)) = (
-                matched_idx.and_then(|i| st_arr.get(i)),
-                matched_idx.and_then(|i| mk_arr.get(i)),
-            ) {
-                unmask_toml_value(category, st_item, mk_item, cand_item);
-            }
-        }
-    }
-}
-
-fn toml_config_entry<'a>(
-    stored: &'a PingapTomlConfig,
-    category: &Category,
-    name: &str,
-) -> Option<&'a toml::Value> {
-    let section = match category {
-        Category::Basic => return stored.basic.as_ref(),
-        Category::Server => &stored.servers,
-        Category::Stream => &stored.streams,
-        Category::Location => &stored.locations,
-        Category::Upstream => &stored.upstreams,
-        Category::Plugin => &stored.plugins,
-        Category::Certificate => &stored.certificates,
-        Category::Storage => &stored.storages,
-    };
-    section.as_ref()?.get(name)
-}
-
-fn unmask_toml_value(
-    category: &Category,
-    stored: &toml::Value,
-    masked: &toml::Value,
-    candidate: &mut toml::Value,
-) {
-    match (candidate, stored, masked) {
-        (
-            toml::Value::Table(cand_tbl),
-            toml::Value::Table(st_tbl),
-            toml::Value::Table(mk_tbl),
-        ) => {
-            for (key, cand_val) in cand_tbl.iter_mut() {
-                let (Some(st_val), Some(mk_val)) =
-                    (st_tbl.get(key), mk_tbl.get(key))
-                else {
-                    continue;
-                };
-                if *category == Category::Storage
-                    && key == "value"
-                    && let (
-                        toml::Value::String(cand_s),
-                        toml::Value::String(st_s),
-                        toml::Value::String(mk_s),
-                    ) = (&mut *cand_val, st_val, mk_val)
-                {
-                    unmask_storage_value_field(cand_s, st_s, mk_s);
-                    continue;
-                }
-                unmask_toml_value(category, st_val, mk_val, cand_val);
-            }
-        },
-        (
-            toml::Value::Array(cand_arr),
-            toml::Value::Array(st_arr),
-            toml::Value::Array(mk_arr),
-        ) => unmask_toml_array(category, st_arr, mk_arr, cand_arr),
-        (
-            toml::Value::String(cand_s),
-            toml::Value::String(st_s),
-            toml::Value::String(mk_s),
-        ) if is_masked_crc32_match(cand_s, st_s, mk_s) => {
-            *cand_s = st_s.clone();
-        },
-        _ => {},
-    }
-}
-
-fn unmask_crc32_secrets(
-    category: &Category,
-    stored_entry: Option<&toml::Value>,
-    candidate: &mut toml::Value,
-) {
-    let Some(stored_val) = stored_entry else {
-        return;
-    };
-    let masked_val = pingap_config::mask_category_toml_value(
-        category.clone(),
-        stored_val,
-        &HashSet::new(),
-    );
-    unmask_toml_value(category, stored_val, &masked_val, candidate);
-}
-
-fn strip_json_object_nulls(value: serde_json::Value) -> serde_json::Value {
-    match value {
-        serde_json::Value::Object(map) => {
-            let filtered = map
-                .into_iter()
-                .filter(|(_, v)| !v.is_null())
-                .map(|(k, v)| (k, strip_json_object_nulls(v)))
-                .collect();
-            serde_json::Value::Object(filtered)
-        },
-        serde_json::Value::Array(items) => serde_json::Value::Array(
-            items.into_iter().map(strip_json_object_nulls).collect(),
-        ),
-        other => other,
-    }
-}
-
-fn prepare_typed_upsert<T>(
-    category: &Category,
-    stored_entry: Option<&toml::Value>,
-    config: serde_json::Value,
-) -> pingora::Result<toml::Value>
-where
-    T: DeserializeOwned + Serialize + Validate,
-{
-    let conf: T = serde_json::from_value(config)
-        .map_err(|e| pingap_core::new_internal_error(400, e))?;
-    let mut value = toml::Value::try_from(&conf)
-        .map_err(|e| pingap_core::new_internal_error(400, e))?;
-    unmask_crc32_secrets(category, stored_entry, &mut value);
-    let unmasked: T = value
-        .clone()
-        .try_into()
-        .map_err(|e| pingap_core::new_internal_error(400, e))?;
-    if *category == Category::Storage
-        || !pingap_config::entry_has_reference(&unmasked)
-    {
-        unmasked
-            .validate()
-            .map_err(|e| pingap_core::new_internal_error(400, e))?;
-    }
-    toml::Value::try_from(&unmasked)
-        .map_err(|e| pingap_core::new_internal_error(400, e))
-}
-
-fn prepare_batch_upsert_value(
-    category: &Category,
-    stored_entry: Option<&toml::Value>,
-    config: serde_json::Value,
-) -> pingora::Result<toml::Value> {
-    match category {
-        Category::Upstream => {
-            prepare_typed_upsert::<UpstreamConf>(category, stored_entry, config)
-        },
-        Category::Location => {
-            prepare_typed_upsert::<LocationConf>(category, stored_entry, config)
-        },
-        Category::Server => {
-            prepare_typed_upsert::<ServerConf>(category, stored_entry, config)
-        },
-        Category::Stream => {
-            prepare_typed_upsert::<StreamConf>(category, stored_entry, config)
-        },
-        Category::Plugin => prepare_typed_upsert::<PluginConf>(
-            category,
-            stored_entry,
-            strip_json_object_nulls(config),
-        ),
-        Category::Certificate => prepare_typed_upsert::<CertificateConf>(
-            category,
-            stored_entry,
-            config,
-        ),
-        Category::Storage => {
-            prepare_typed_upsert::<StorageConf>(category, stored_entry, config)
-        },
-        Category::Basic => {
-            prepare_typed_upsert::<BasicConf>(category, stored_entry, config)
-        },
-    }
-}
-
 pub(super) fn query_param<'a>(
     query: Option<&'a str>,
     key: &str,
@@ -3575,124 +1573,6 @@ pub(super) fn is_dry_run_query(query: Option<&str>) -> bool {
         let trimmed = val.trim();
         trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
     })
-}
-
-fn parse_import_table(
-    buf: &[u8],
-    format_hint: Option<&str>,
-    content_type: Option<&str>,
-) -> std::result::Result<toml::Table, String> {
-    let text = std::str::from_utf8(buf).map_err(|e| e.to_string())?;
-    let hint = format_hint
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_ascii_lowercase)
-        .or_else(|| {
-            let ct = content_type?.to_ascii_lowercase();
-            if ct.contains("hcl") {
-                Some("hcl".to_string())
-            } else if ct.contains("kdl") {
-                Some("kdl".to_string())
-            } else if ct.contains("toml") {
-                Some("toml".to_string())
-            } else {
-                None
-            }
-        });
-    let toml_text = match hint.as_deref() {
-        Some("toml") => Cow::Borrowed(text),
-        Some("hcl") => Cow::Owned(
-            pingap_config::hcl::convert_hcl_to_toml(text)
-                .map_err(|e| e.to_string())?,
-        ),
-        Some("kdl") => Cow::Owned(
-            pingap_config::kdl::convert_kdl_to_toml(text)
-                .map_err(|e| e.to_string())?,
-        ),
-        Some(other) => {
-            return Err(format!(
-                "unsupported config format: {other} (expected toml, hcl, or kdl)"
-            ));
-        },
-        None => match toml::from_str::<toml::Table>(text) {
-            Ok(table) => return Ok(table),
-            Err(toml_err) => {
-                if let Ok(hcl_toml) =
-                    pingap_config::hcl::convert_hcl_to_toml(text)
-                {
-                    Cow::Owned(hcl_toml)
-                } else if let Ok(kdl_toml) =
-                    pingap_config::kdl::convert_kdl_to_toml(text)
-                {
-                    Cow::Owned(kdl_toml)
-                } else {
-                    return Err(toml_err.to_string());
-                }
-            },
-        },
-    };
-    toml::from_str::<toml::Table>(toml_text.as_ref()).map_err(|e| e.to_string())
-}
-
-fn overlay_toml_entry(
-    config: &mut PingapTomlConfig,
-    category: &Category,
-    name: &str,
-    value: toml::Value,
-) {
-    let name = name.to_string();
-    match category {
-        Category::Basic => config.basic = Some(value),
-        Category::Server => {
-            config.servers.get_or_insert_default().insert(name, value);
-        },
-        Category::Stream => {
-            config.streams.get_or_insert_default().insert(name, value);
-        },
-        Category::Location => {
-            config.locations.get_or_insert_default().insert(name, value);
-        },
-        Category::Upstream => {
-            config.upstreams.get_or_insert_default().insert(name, value);
-        },
-        Category::Plugin => {
-            config.plugins.get_or_insert_default().insert(name, value);
-        },
-        Category::Certificate => {
-            config
-                .certificates
-                .get_or_insert_default()
-                .insert(name, value);
-        },
-        Category::Storage => {
-            config.storages.get_or_insert_default().insert(name, value);
-        },
-    }
-}
-
-fn stored_toml_is_empty(conf: &PingapTomlConfig) -> bool {
-    conf.basic.is_none()
-        && conf.servers.as_ref().is_none_or(toml::map::Map::is_empty)
-        && conf.streams.as_ref().is_none_or(toml::map::Map::is_empty)
-        && conf.upstreams.as_ref().is_none_or(toml::map::Map::is_empty)
-        && conf.locations.as_ref().is_none_or(toml::map::Map::is_empty)
-        && conf.plugins.as_ref().is_none_or(toml::map::Map::is_empty)
-        && conf
-            .certificates
-            .as_ref()
-            .is_none_or(toml::map::Map::is_empty)
-        && conf.storages.as_ref().is_none_or(toml::map::Map::is_empty)
-}
-
-fn toml_to_running_config(
-    toml_conf: &PingapTomlConfig,
-) -> std::result::Result<PingapConfig, String> {
-    match toml_conf.to_running_config(pingap_config::MissingReference::Refuse) {
-        Ok(cfg) => Ok(cfg),
-        Err(_) => toml_conf
-            .to_running_config(pingap_config::MissingReference::Keep)
-            .map_err(|e| e.to_string()),
-    }
 }
 
 pub(super) fn config_error_response(err: &pingora::Error) -> HttpResponse {
@@ -4128,12 +2008,13 @@ pub(super) async fn handle_request_admin(
     } else if path == "/backup/auto/restore" && method == Method::POST {
         super::admin_backup::handle_auto_backup_restore_request(
             session,
-            plugin,
+            &plugin.manager,
             identity.read_only,
         )
         .await?
     } else if path == "/restore" && method == Method::POST {
-        super::admin_backup::handle_restore_request(session, plugin).await?
+        super::admin_backup::handle_restore_request(session, &plugin.manager)
+            .await?
     } else if path == "/convert-config" && method == Method::POST {
         convert_config_response(session)
             .await
@@ -8522,7 +6403,7 @@ header = "Authorization"
 
         // 1. `mask_snapshot_toml` resolves `includes` when `to_pingap_config(false)`
         //    fails due to `addrs` coming from `[storages.shared_pool]`.
-        let masked_inc = super::mask_snapshot_toml(with_includes);
+        let masked_inc = pingap_config::mask_snapshot_toml(with_includes);
         assert_eq!(false, masked_inc.is_empty());
         assert_eq!(true, masked_inc.contains("127.0.0.1:9001"), "{masked_inc}");
         assert_eq!(
@@ -8549,7 +6430,8 @@ includes = ["missing_storage"]
 category = "jwt"
 secret = "jwt-broken-secret"
 "#;
-        let masked_broken = super::mask_snapshot_toml(broken_with_secret);
+        let masked_broken =
+            pingap_config::mask_snapshot_toml(broken_with_secret);
         assert_eq!(false, masked_broken.is_empty());
         assert_eq!(
             false,

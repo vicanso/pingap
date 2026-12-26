@@ -38,7 +38,7 @@ use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, UNIX_EPOCH};
-use tracing::{error, warn};
+use tracing::error;
 
 static LOG_TARGET: &str = "main::admin_backup";
 
@@ -589,20 +589,17 @@ fn decode_backup_value(
     }
 }
 
-struct PreparedRestore {
+struct DecodedRestoreBundle {
     candidate_toml: PingapTomlConfig,
     acme_decoded: Vec<(String, Vec<u8>, u32)>,
     local_ca_decoded: Vec<(String, Vec<u8>, u32)>,
     traffic_snapshot: Option<TrafficPersistedState>,
-    summary: BackupDryRunSummary,
 }
 
-fn prepare_restore_sync(
+fn decode_restore_bundle_sync(
     body: &[u8],
     passphrase_override: Option<&str>,
-    stored_toml: &PingapTomlConfig,
-    dry_run: bool,
-) -> Result<PreparedRestore, String> {
+) -> Result<DecodedRestoreBundle, String> {
     let (backup_val, parsed_passphrase) =
         parse_restore_bundle_from_bytes(body)?;
     let effective_passphrase =
@@ -615,36 +612,11 @@ fn prepare_restore_sync(
 
     let candidate_toml = PingapTomlConfig::from_toml(&config_toml)
         .map_err(|e| format!("invalid TOML config in backup: {e}"))?;
-    let acme_files_count = acme_decoded.len();
-    let local_ca_files_count = local_ca_decoded.len();
-    let has_traffic_snapshot = bundle.traffic_snapshot.is_some();
-
-    let summary =
-        pingap_cache::dry_run(|| -> Result<BackupDryRunSummary, String> {
-            crate::validate::validate_stored(&candidate_toml)
-                .map_err(|e| e.to_string())?;
-            let candidate = candidate_toml
-                .to_running_config(MissingReference::Keep)
-                .map_err(|e| e.to_string())?;
-            let current = stored_toml
-                .to_running_config(MissingReference::Keep)
-                .unwrap_or_default();
-            Ok(compute_diff_summary(
-                &current,
-                &candidate,
-                acme_files_count,
-                local_ca_files_count,
-                has_traffic_snapshot,
-                dry_run,
-            ))
-        })?;
-
-    Ok(PreparedRestore {
+    Ok(DecodedRestoreBundle {
         candidate_toml,
         acme_decoded,
         local_ca_decoded,
         traffic_snapshot: bundle.traffic_snapshot,
-        summary,
     })
 }
 
@@ -687,11 +659,11 @@ pub(super) async fn export_backup_json(
     .map_err(|e| e.to_string())?
 }
 
+#[cfg(test)]
 pub(super) async fn restore_backup_from_bytes(
-    manager: &std::sync::Arc<ConfigManager>,
+    manager: &Arc<ConfigManager>,
     acme_dir: &Path,
     local_ca_dir: &Path,
-    plugin: Option<&super::admin::AdminServe>,
     body: &[u8],
     dry_run: bool,
 ) -> Result<BackupDryRunSummary, String> {
@@ -699,87 +671,74 @@ pub(super) async fn restore_backup_from_bytes(
         manager,
         acme_dir,
         local_ca_dir,
-        plugin,
         body,
         None,
         dry_run,
     )
     .await
+    .map_err(|err| err.message().to_string())
 }
 
 async fn restore_backup_from_bytes_with_passphrase(
-    manager: &std::sync::Arc<ConfigManager>,
+    manager: &Arc<ConfigManager>,
     acme_dir: &Path,
     local_ca_dir: &Path,
-    plugin: Option<&super::admin::AdminServe>,
     body: &[u8],
     passphrase_override: Option<&str>,
     dry_run: bool,
-) -> Result<BackupDryRunSummary, String> {
-    let stored_toml = manager.load_all().await.unwrap_or_default();
+) -> Result<BackupDryRunSummary, super::config_mutation::MutationError> {
     let body_owned = body.to_vec();
     let passphrase_owned = passphrase_override.map(str::to_string);
-    let prepared = tokio::task::spawn_blocking(move || {
-        prepare_restore_sync(
-            &body_owned,
-            passphrase_owned.as_deref(),
-            &stored_toml,
-            dry_run,
-        )
+    let decoded = tokio::task::spawn_blocking(move || {
+        decode_restore_bundle_sync(&body_owned, passphrase_owned.as_deref())
     })
     .await
-    .map_err(|e| e.to_string())??;
+    .map_err(|e| {
+        super::config_mutation::MutationError::BadRequest(e.to_string())
+    })?
+    .map_err(super::config_mutation::MutationError::BadRequest)?;
 
-    if dry_run {
-        return Ok(prepared.summary);
-    }
-
-    let pre_snapshot = manager.load_all().await.ok();
-    manager
-        .save_all(&prepared.candidate_toml)
-        .await
-        .map_err(|e| format!("failed saving restored config: {e}"))?;
-
+    let acme_files_count = decoded.acme_decoded.len();
+    let local_ca_files_count = decoded.local_ca_decoded.len();
+    let has_traffic_snapshot = decoded.traffic_snapshot.is_some();
     let acme_dir = acme_dir.to_path_buf();
     let local_ca_dir = local_ca_dir.to_path_buf();
-    let acme_decoded = prepared.acme_decoded;
-    let local_ca_decoded = prepared.local_ca_decoded;
-    tokio::task::spawn_blocking(move || {
-        write_dir_files_atomic(&acme_dir, &acme_decoded, "ACME")?;
-        write_dir_files_atomic(&local_ca_dir, &local_ca_decoded, "local CA")
-    })
-    .await
-    .map_err(|e| e.to_string())??;
+    let acme_decoded = decoded.acme_decoded;
+    let local_ca_decoded = decoded.local_ca_decoded;
+    let traffic_snapshot = decoded.traffic_snapshot;
 
-    if let (Some(admin), Some(stored)) = (plugin, pre_snapshot) {
-        admin
-            .record_snapshot_from_toml(
-                &stored,
-                "before_restore",
-                "restore",
-                true,
+    super::config_mutation::ConfigMutator::restore_raw_document(
+        manager,
+        decoded.candidate_toml,
+        dry_run,
+        move |current, candidate, _delta| {
+            compute_diff_summary(
+                current,
+                candidate,
+                acme_files_count,
+                local_ca_files_count,
+                has_traffic_snapshot,
+                dry_run,
             )
-            .await;
-    }
-
-    if let Some(ref snapshot) = prepared.traffic_snapshot {
-        import_traffic_persisted_state(snapshot);
-    }
-
-    crate::validate::apply_stored_trusted_proxies(manager).await;
-    crate::process::apply_stored_traffic_config(manager).await;
-    if !crate::validate::is_control_panel()
-        && crate::process::trigger_hot_reload(manager.clone())
+        },
+        move || async move {
+            tokio::task::spawn_blocking(move || {
+                write_dir_files_atomic(&acme_dir, &acme_decoded, "ACME")?;
+                write_dir_files_atomic(
+                    &local_ca_dir,
+                    &local_ca_decoded,
+                    "local CA",
+                )
+            })
             .await
-            .is_none()
-    {
-        warn!(
-            target: LOG_TARGET,
-            "hot reload after restore reported no live diff or failed"
-        );
-    }
-
-    Ok(prepared.summary)
+            .map_err(|e| e.to_string())??;
+            if let Some(ref snapshot) = traffic_snapshot {
+                import_traffic_persisted_state(snapshot);
+            }
+            Ok(())
+        },
+    )
+    .await
 }
 
 /// `GET` / `POST /api/backup` handler.
@@ -1591,7 +1550,7 @@ pub(super) async fn handle_auto_backup_download_request(
 /// `POST /api/backup/auto/restore[?dry_run=1]` handler.
 pub(super) async fn handle_auto_backup_restore_request(
     session: &mut Session,
-    plugin: &super::admin::AdminServe,
+    manager: &Arc<ConfigManager>,
     read_only: bool,
 ) -> pingora::Result<HttpResponse> {
     if read_only {
@@ -1609,18 +1568,16 @@ pub(super) async fn handle_auto_backup_restore_request(
         },
     };
     let file_bytes =
-        match read_validated_auto_backup_file(&plugin.manager, &req.file).await
-        {
+        match read_validated_auto_backup_file(manager, &req.file).await {
             Ok(bytes) => bytes,
             Err((status, message)) => return Ok(json_error(status, message)),
         };
     let acme_dir = resolve_acme_dir();
     let local_ca_dir = default_local_ca_dir();
     match restore_backup_from_bytes_with_passphrase(
-        &plugin.manager,
+        manager,
         &acme_dir,
         &local_ca_dir,
-        Some(plugin),
         &file_bytes,
         req.passphrase.as_deref(),
         dry_run,
@@ -1634,10 +1591,10 @@ pub(super) async fn handle_auto_backup_restore_request(
         Err(err) => {
             error!(
                 target: LOG_TARGET,
-                error = err,
+                error = err.message(),
                 "restore auto backup fail"
             );
-            Ok(json_error(StatusCode::BAD_REQUEST, err))
+            Ok(json_error(err.status_code(), err.message().to_string()))
         },
     }
 }
@@ -1645,18 +1602,18 @@ pub(super) async fn handle_auto_backup_restore_request(
 /// `POST /api/restore` handler.
 pub(super) async fn handle_restore_request(
     session: &mut Session,
-    plugin: &super::admin::AdminServe,
+    manager: &Arc<ConfigManager>,
 ) -> pingora::Result<HttpResponse> {
     let dry_run = is_dry_run_query(session.req_header().uri.query());
     let body = get_request_body(session).await?;
     let acme_dir = resolve_acme_dir();
     let local_ca_dir = default_local_ca_dir();
-    match restore_backup_from_bytes(
-        &plugin.manager,
+    match restore_backup_from_bytes_with_passphrase(
+        manager,
         &acme_dir,
         &local_ca_dir,
-        Some(plugin),
         &body,
+        None,
         dry_run,
     )
     .await
@@ -1666,8 +1623,12 @@ pub(super) async fn handle_restore_request(
                 json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
             })),
         Err(err) => {
-            error!(target: LOG_TARGET, error = err, "restore backup fail");
-            Ok(json_error(StatusCode::BAD_REQUEST, err))
+            error!(
+                target: LOG_TARGET,
+                error = err.message(),
+                "restore backup fail"
+            );
+            Ok(json_error(err.status_code(), err.message().to_string()))
         },
     }
 }
@@ -1779,7 +1740,6 @@ path = "/""#,
             &dst_manager,
             dst_acme.path(),
             dst_ca.path(),
-            Some(&admin),
             &wrong_req,
             true,
         )
@@ -1798,7 +1758,6 @@ path = "/""#,
             &dst_manager,
             dst_acme.path(),
             dst_ca.path(),
-            Some(&admin),
             &ok_req,
             true,
         )
@@ -1821,7 +1780,6 @@ path = "/""#,
             &dst_manager,
             dst_acme.path(),
             dst_ca.path(),
-            Some(&admin),
             &ok_req,
             false,
         )
@@ -1912,7 +1870,6 @@ path = "/""#,
                 &manager,
                 acme_dir.path(),
                 ca_dir.path(),
-                None,
                 &payload,
                 false,
             )
@@ -1941,7 +1898,6 @@ path = "/""#,
             &manager,
             acme_dir.path(),
             ca_dir.path(),
-            None,
             &broken_payload,
             false,
         )
@@ -2086,7 +2042,6 @@ addrs = ["127.0.0.1:4123"]
             &dst_manager,
             dst_acme.path(),
             dst_ca.path(),
-            None,
             &wrong_req,
             true,
         )
@@ -2103,7 +2058,6 @@ addrs = ["127.0.0.1:4123"]
             &dst_manager,
             dst_acme.path(),
             dst_ca.path(),
-            None,
             &ok_req,
             false,
         )

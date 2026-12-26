@@ -15,6 +15,7 @@
 use crate::{Error, EventObserver, Observer};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
@@ -117,6 +118,28 @@ pub struct History {
 pub struct StoredEntry {
     pub value: Option<String>,
     pub revision: Option<u64>,
+}
+
+/// Expected backend revision for a single storage key checked atomically
+/// before committing a delta (`0` asserts the key does not exist).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StorageRevisionGuard {
+    pub key: String,
+    pub expected_revision: u64,
+}
+
+/// Single key-level mutation emitted by a delta commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StorageDeltaOp {
+    Put { key: String, value: String },
+    Delete { key: String },
+}
+
+/// Outcome of an atomic delta commit against storage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CasCommitOutcome {
+    Committed,
+    Conflict,
 }
 
 #[async_trait]
@@ -265,6 +288,34 @@ pub trait Storage: Send + Sync {
         _keep: usize,
     ) -> Result<()> {
         Ok(())
+    }
+
+    /// Loads all keys with per-item backend revisions when the backend tracks
+    /// item-level revisions (`EtcdStorage`). Returns `Ok(None)` when not supported.
+    async fn fetch_all_entries(
+        &self,
+    ) -> Result<Option<BTreeMap<String, StoredEntry>>> {
+        Ok(None)
+    }
+
+    /// Applies `ops` atomically against `guards` (`0` = absent, `> 0` =
+    /// expected `mod_revision`). Returns `Ok(CasCommitOutcome::Conflict)` on race.
+    async fn commit_cas_delta(
+        &self,
+        _guards: &[StorageRevisionGuard],
+        ops: &[StorageDeltaOp],
+    ) -> Result<CasCommitOutcome> {
+        for op in ops {
+            match op {
+                StorageDeltaOp::Put { key, value } => {
+                    self.save(key, value).await?;
+                },
+                StorageDeltaOp::Delete { key } => {
+                    self.delete(key).await?;
+                },
+            }
+        }
+        Ok(CasCommitOutcome::Committed)
     }
 }
 

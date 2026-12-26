@@ -1,0 +1,2621 @@
+// Copyright 2024-2026 Tree xie.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Unified configuration mutation module for REST Admin, MCP tools, and
+//! offline backup restoration.
+//!
+//! All configuration mutations flow through [`ConfigMutator`], which holds
+//! channel-bound policy defaults and coordinates write-lock serialization,
+//! Entry Digest optimistic concurrency, Credential Checksum resolution,
+//! two-tier validation (`check_change` vs `validate_stored`), delta/CAS
+//! commits, pre-commit snapshots, and conditional runtime synchronization.
+
+use super::ADMIN_SERVER_PLUGIN;
+use http::{HeaderValue, StatusCode, header};
+use pingap_config::{
+    BasicConf, Category, CertificateConf, CommitOptions, CommitReceipt,
+    ConfigDelta, ConfigManager, ConfigMode, ConfigSnapshot, ConfigWriteTx,
+    ConflictDetail, EntryCondition, LocationConf, MissingReference,
+    PingapConfig, PingapTomlConfig, PluginConf, ServerConf, SnapshotSpec,
+    StorageConf, StreamConf, UpstreamConf, Validate, check_entry_condition,
+    check_removable_in_doc, entry_digest_from_toml, entry_has_reference,
+    format_category, normalize_entry_json, strip_json_nulls,
+    unmask_and_verify_document_secrets, unmask_and_verify_entry_secrets,
+};
+use pingap_core::HttpResponse;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::str::FromStr;
+use std::sync::Arc;
+use tracing::warn;
+
+static LOG_TARGET: &str = "main::admin";
+
+const IMPORT_SECTIONS: [&str; 8] = [
+    "basic",
+    "servers",
+    "streams",
+    "upstreams",
+    "locations",
+    "plugins",
+    "certificates",
+    "storages",
+];
+
+#[derive(Debug, Serialize)]
+pub(super) struct ConfigDiffResponse {
+    pub valid: bool,
+    pub updated_categories: Vec<String>,
+    pub diff: Vec<String>,
+    pub restart_required: bool,
+    pub left_for_restart: Vec<String>,
+    pub restart_unsupported: String,
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub(super) struct PresetPluginDef {
+    pub(super) name: String,
+    pub(super) config: toml::map::Map<String, toml::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct ApplyPluginPresetRequest {
+    save_preset_name: Option<String>,
+    save_preset_description: Option<String>,
+    #[serde(default)]
+    pub(super) plugins: Vec<PresetPluginDef>,
+    #[serde(default)]
+    pub(super) plugin_names: Vec<String>,
+    #[serde(default)]
+    locations: Vec<String>,
+    position: Option<String>,
+    #[serde(default)]
+    overwrite_plugins: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct ApplyPluginPresetResponse {
+    pub created_plugins: Vec<String>,
+    pub reused_plugins: Vec<String>,
+    pub updated_locations: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub saved_preset: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct SavedPluginPreset {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+    plugin_names: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    plugins: Vec<PresetPluginDef>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct QuickSiteRequest {
+    pub(super) name: String,
+    #[serde(default)]
+    domains: Vec<String>,
+    #[serde(default)]
+    upstreams: Vec<String>,
+    path: Option<String>,
+    addr: Option<String>,
+    existing_server: Option<String>,
+    tls_mode: Option<String>,
+    tls_cert: Option<String>,
+    tls_key: Option<String>,
+    enable_reverse_proxy_headers: Option<bool>,
+    pub(super) enable_compression: Option<bool>,
+    pub(super) enable_security_headers: Option<bool>,
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct QuickSiteResponse {
+    pub server: String,
+    pub server_created: bool,
+    pub location: String,
+    pub upstream: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub certificate: Option<String>,
+    pub plugins: Vec<String>,
+}
+
+fn deserialize_null_default<'de, D, T>(
+    deserializer: D,
+) -> std::result::Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::deserialize(deserializer)?;
+    Ok(opt.unwrap_or_default())
+}
+
+#[derive(Debug, Deserialize)]
+struct BatchUpsertEntry {
+    category: String,
+    #[serde(default)]
+    name: String,
+    config: serde_json::Value,
+    expected_digest: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BatchDeleteEntry {
+    category: String,
+    #[serde(default)]
+    name: String,
+    expected_digest: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BatchConfigRequest {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    upserts: Vec<BatchUpsertEntry>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    deletes: Vec<BatchDeleteEntry>,
+    remark: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ErrorPayload<'a> {
+    message: &'a str,
+}
+
+#[derive(Serialize)]
+struct ConflictResponse {
+    code: &'static str,
+    message: String,
+    category: String,
+    name: String,
+    expected_digest: String,
+    current_digest: Option<String>,
+    current_config: Option<serde_json::Value>,
+}
+
+pub(super) fn with_etag(mut resp: HttpResponse, digest: &str) -> HttpResponse {
+    if let Ok(val) = HeaderValue::from_str(&format!("\"{digest}\"")) {
+        resp.headers
+            .get_or_insert_default()
+            .push((header::ETAG, val));
+    }
+    resp
+}
+
+pub(super) fn conflict_json_value(
+    detail: &ConflictDetail,
+) -> serde_json::Value {
+    let name = if detail.category == Category::Basic && detail.name.is_empty() {
+        "basic".to_string()
+    } else {
+        detail.name.clone()
+    };
+    let payload = ConflictResponse {
+        code: "conflict",
+        message: detail.to_string(),
+        category: detail.category.to_string(),
+        name,
+        expected_digest: detail.expected_digest.clone(),
+        current_digest: detail.current_digest.clone(),
+        current_config: normalize_entry_json(
+            &detail.category,
+            detail.current_value.as_ref(),
+        ),
+    };
+    serde_json::to_value(payload).unwrap_or_default()
+}
+
+pub(super) fn conflict_http_response(detail: &ConflictDetail) -> HttpResponse {
+    let payload = conflict_json_value(detail);
+    let resp =
+        HttpResponse::try_from_json_status(&payload, StatusCode::CONFLICT)
+            .unwrap_or_else(|_| HttpResponse::unknown_error("Json serde fail"));
+    match &detail.current_digest {
+        Some(current) => with_etag(resp, current),
+        None => resp,
+    }
+}
+
+#[derive(Debug)]
+pub(super) enum MutationError {
+    BadRequest(String),
+    Forbidden(String),
+    NotFound(String),
+    Conflict(Box<ConflictDetail>),
+    Internal(String),
+}
+
+impl From<pingap_config::Error> for MutationError {
+    fn from(err: pingap_config::Error) -> Self {
+        match err {
+            pingap_config::Error::Conflict { detail } => Self::Conflict(detail),
+            other => Self::BadRequest(other.to_string()),
+        }
+    }
+}
+
+impl MutationError {
+    pub(super) fn message(&self) -> &str {
+        match self {
+            Self::BadRequest(msg)
+            | Self::Forbidden(msg)
+            | Self::NotFound(msg)
+            | Self::Internal(msg) => msg,
+            Self::Conflict(_) => "config conflict",
+        }
+    }
+
+    pub(super) fn status_code(&self) -> StatusCode {
+        match self {
+            Self::BadRequest(_) => StatusCode::BAD_REQUEST,
+            Self::Forbidden(_) => StatusCode::FORBIDDEN,
+            Self::NotFound(_) => StatusCode::NOT_FOUND,
+            Self::Conflict(_) => StatusCode::CONFLICT,
+            Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
+
+    pub(super) fn into_http_response(self) -> HttpResponse {
+        match self {
+            Self::Conflict(detail) => conflict_http_response(&detail),
+            other => HttpResponse::try_from_json_status(
+                &ErrorPayload {
+                    message: other.message(),
+                },
+                other.status_code(),
+            )
+            .unwrap_or_else(|_| HttpResponse::unknown_error("Json serde fail")),
+        }
+    }
+
+    pub(super) fn into_pingora_result(self) -> pingora::Result<HttpResponse> {
+        match self {
+            Self::Conflict(detail) => Ok(conflict_http_response(&detail)),
+            Self::Forbidden(_) => Ok(self.into_http_response()),
+            other => Err(pingap_core::new_internal_error(
+                other.status_code().as_u16(),
+                other.message().to_string(),
+            )),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(super) enum UpsertOutcome {
+    Committed { digest: String },
+    Preview(ConfigDiffResponse),
+}
+
+#[derive(Debug)]
+pub(super) enum DeleteOutcome {
+    Committed,
+    Preview(ConfigDiffResponse),
+}
+
+#[derive(Debug)]
+pub(super) enum ImportOutcome {
+    Committed,
+    Preview(ConfigDiffResponse),
+}
+
+#[derive(Debug)]
+pub(super) enum SnapshotRestoreOutcome {
+    Committed { snapshot: ConfigSnapshot },
+    Preview(ConfigDiffResponse),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChannelPolicy {
+    Rest,
+    Mcp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AdminPluginPolicy {
+    AllowCustomAdmin,
+    ForbidAllAdmin,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ValidationTier {
+    IncrementalChange,
+    FullStored,
+}
+
+fn is_admin_category_str(value: &str) -> bool {
+    value.trim().eq_ignore_ascii_case("admin")
+}
+
+fn is_admin_plugin_toml(value: &toml::Value) -> bool {
+    value
+        .get("category")
+        .and_then(toml::Value::as_str)
+        .is_some_and(is_admin_category_str)
+}
+
+fn is_stored_admin_plugin(stored: &PingapTomlConfig, name: &str) -> bool {
+    name == ADMIN_SERVER_PLUGIN
+        || stored
+            .get(&Category::Plugin, name)
+            .is_some_and(is_admin_plugin_toml)
+}
+
+fn admin_plugins_map(cfg: &PingapTomlConfig) -> BTreeMap<String, toml::Value> {
+    cfg.plugins
+        .iter()
+        .flatten()
+        .filter(|(_, val)| is_admin_plugin_toml(val))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
+fn normalize_target(
+    raw_category: &str,
+    raw_name: &str,
+    allow_pingap_alias: bool,
+) -> std::result::Result<(Category, String), MutationError> {
+    let trimmed_cat = raw_category.trim();
+    let category = if allow_pingap_alias && trimmed_cat == "pingap" {
+        Category::Basic
+    } else {
+        Category::from_str(trimmed_cat)
+            .map_err(|e| MutationError::BadRequest(e.to_string()))?
+    };
+    let trimmed_name = raw_name.trim();
+    if trimmed_name.contains(['/', '\\', '\0']) {
+        return Err(MutationError::BadRequest(format!(
+            "invalid config name: {trimmed_name:?}"
+        )));
+    }
+    if category != Category::Basic && trimmed_name.is_empty() {
+        return Err(MutationError::BadRequest("name is empty".to_string()));
+    }
+    let effective_name = if category == Category::Basic {
+        String::new()
+    } else {
+        trimmed_name.to_string()
+    };
+    Ok((category, effective_name))
+}
+
+fn deserialize_typed_and_unmask<T>(
+    category: &Category,
+    name: &str,
+    stored_entry: Option<&toml::Value>,
+    clean_json: serde_json::Value,
+) -> std::result::Result<toml::Value, MutationError>
+where
+    T: DeserializeOwned + Serialize + Validate,
+{
+    let conf: T = serde_json::from_value(clean_json)
+        .map_err(|e| MutationError::BadRequest(e.to_string()))?;
+    let mut value = toml::Value::try_from(&conf)
+        .map_err(|e| MutationError::BadRequest(e.to_string()))?;
+    unmask_and_verify_entry_secrets(category, name, stored_entry, &mut value)
+        .map_err(|e| MutationError::BadRequest(e.to_string()))?;
+    let unmasked: T = value.try_into().map_err(|e: toml::de::Error| {
+        MutationError::BadRequest(e.to_string())
+    })?;
+    if *category == Category::Storage || !entry_has_reference(&unmasked) {
+        unmasked
+            .validate()
+            .map_err(|e| MutationError::BadRequest(e.to_string()))?;
+    }
+    toml::Value::try_from(&unmasked)
+        .map_err(|e| MutationError::BadRequest(e.to_string()))
+}
+
+fn convert_and_unmask_json_entry(
+    category: &Category,
+    name: &str,
+    stored_entry: Option<&toml::Value>,
+    raw_json: serde_json::Value,
+) -> std::result::Result<toml::Value, MutationError> {
+    let clean = strip_json_nulls(raw_json);
+    match category {
+        Category::Upstream => deserialize_typed_and_unmask::<UpstreamConf>(
+            category,
+            name,
+            stored_entry,
+            clean,
+        ),
+        Category::Location => deserialize_typed_and_unmask::<LocationConf>(
+            category,
+            name,
+            stored_entry,
+            clean,
+        ),
+        Category::Server => deserialize_typed_and_unmask::<ServerConf>(
+            category,
+            name,
+            stored_entry,
+            clean,
+        ),
+        Category::Stream => deserialize_typed_and_unmask::<StreamConf>(
+            category,
+            name,
+            stored_entry,
+            clean,
+        ),
+        Category::Plugin => deserialize_typed_and_unmask::<PluginConf>(
+            category,
+            name,
+            stored_entry,
+            clean,
+        ),
+        Category::Certificate => {
+            deserialize_typed_and_unmask::<CertificateConf>(
+                category,
+                name,
+                stored_entry,
+                clean,
+            )
+        },
+        Category::Storage => deserialize_typed_and_unmask::<StorageConf>(
+            category,
+            name,
+            stored_entry,
+            clean,
+        ),
+        Category::Basic => deserialize_typed_and_unmask::<BasicConf>(
+            category,
+            name,
+            stored_entry,
+            clean,
+        ),
+    }
+}
+
+fn parse_raw_json_for_admin_check(
+    raw_json: serde_json::Value,
+) -> serde_json::Value {
+    strip_json_nulls(raw_json)
+}
+
+fn json_entry_is_admin(name: &str, json_val: &serde_json::Value) -> bool {
+    name == ADMIN_SERVER_PLUGIN
+        || json_val
+            .get("category")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(is_admin_category_str)
+}
+
+/// Private guarded working draft ensuring every staged write satisfies admin
+/// plugin guards, Entry Digest preconditions, Credential Checksum resolution,
+/// and delete reference integrity before validation/commit.
+struct MutationDraft {
+    stored: PingapTomlConfig,
+    candidate: PingapTomlConfig,
+    policy: AdminPluginPolicy,
+    conditions: Vec<(Category, String, EntryCondition)>,
+    upserted: Vec<(Category, String)>,
+    deleted: Vec<(Category, String)>,
+}
+
+impl MutationDraft {
+    fn new(stored: &PingapTomlConfig, policy: AdminPluginPolicy) -> Self {
+        Self {
+            stored: stored.clone(),
+            candidate: stored.clone(),
+            policy,
+            conditions: Vec::new(),
+            upserted: Vec::new(),
+            deleted: Vec::new(),
+        }
+    }
+
+    fn enforce_admin_entry(
+        &self,
+        category: &Category,
+        name: &str,
+        incoming_json: Option<&serde_json::Value>,
+    ) -> std::result::Result<(), MutationError> {
+        if *category != Category::Plugin {
+            return Ok(());
+        }
+        if name == ADMIN_SERVER_PLUGIN {
+            return Err(MutationError::Forbidden(
+                "Forbidden: admin plugins cannot be created, modified, or deleted"
+                    .to_string(),
+            ));
+        }
+        if self.policy == AdminPluginPolicy::ForbidAllAdmin
+            && (incoming_json.is_some_and(|v| json_entry_is_admin(name, v))
+                || is_stored_admin_plugin(&self.stored, name))
+        {
+            return Err(MutationError::Forbidden(
+                "Forbidden: admin plugins cannot be created, modified, or deleted"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn enforce_admin_doc(
+        &self,
+        candidate: &PingapTomlConfig,
+        reason: &str,
+    ) -> std::result::Result<(), MutationError> {
+        let touches_builtin = candidate
+            .plugins
+            .as_ref()
+            .is_some_and(|m| m.contains_key(ADMIN_SERVER_PLUGIN))
+            || self
+                .stored
+                .plugins
+                .as_ref()
+                .is_some_and(|m| m.contains_key(ADMIN_SERVER_PLUGIN));
+        if touches_builtin {
+            let stored_val =
+                self.stored.get(&Category::Plugin, ADMIN_SERVER_PLUGIN);
+            let cand_val =
+                candidate.get(&Category::Plugin, ADMIN_SERVER_PLUGIN);
+            if stored_val != cand_val {
+                return Err(MutationError::Forbidden(reason.to_string()));
+            }
+        }
+        if self.policy == AdminPluginPolicy::ForbidAllAdmin
+            && admin_plugins_map(&self.stored) != admin_plugins_map(candidate)
+        {
+            return Err(MutationError::Forbidden(reason.to_string()));
+        }
+        Ok(())
+    }
+
+    fn record_condition(
+        &mut self,
+        category: &Category,
+        name: &str,
+        cond: Option<&EntryCondition>,
+    ) -> std::result::Result<(), MutationError> {
+        let Some(cond) = cond else {
+            return Ok(());
+        };
+        check_entry_condition(&self.stored, category, name, cond)?;
+        self.conditions.push((
+            category.clone(),
+            name.to_string(),
+            cond.clone(),
+        ));
+        Ok(())
+    }
+
+    fn stage_json_upsert(
+        &mut self,
+        category: Category,
+        name: &str,
+        raw_json: serde_json::Value,
+        cond: Option<&EntryCondition>,
+    ) -> std::result::Result<String, MutationError> {
+        let clean = parse_raw_json_for_admin_check(raw_json);
+        self.enforce_admin_entry(&category, name, Some(&clean))?;
+        self.record_condition(&category, name, cond)?;
+        let stored_entry = self.stored.get(&category, name);
+        let toml_val = convert_and_unmask_json_entry(
+            &category,
+            name,
+            stored_entry,
+            clean,
+        )?;
+        let digest = entry_digest_from_toml(&category, Some(&toml_val))
+            .unwrap_or_default();
+        self.candidate.update(&category, name, toml_val);
+        self.upserted.push((category, name.to_string()));
+        Ok(digest)
+    }
+
+    fn stage_delete(
+        &mut self,
+        category: Category,
+        name: &str,
+        cond: Option<&EntryCondition>,
+    ) -> std::result::Result<(), MutationError> {
+        self.enforce_admin_entry(&category, name, None)?;
+        self.record_condition(&category, name, cond)?;
+        self.candidate.delete(&category, name);
+        self.deleted.push((category, name.to_string()));
+        Ok(())
+    }
+
+    fn stage_unmasked_document(
+        &mut self,
+        mut doc: PingapTomlConfig,
+        admin_reason: &str,
+    ) -> std::result::Result<(), MutationError> {
+        self.enforce_admin_doc(&doc, admin_reason)?;
+        unmask_and_verify_document_secrets(&self.stored, &mut doc)
+            .map_err(|e| MutationError::BadRequest(e.to_string()))?;
+        self.candidate = doc;
+        Ok(())
+    }
+
+    fn stage_raw_document(
+        &mut self,
+        doc: PingapTomlConfig,
+        admin_reason: &str,
+    ) -> std::result::Result<(), MutationError> {
+        self.enforce_admin_doc(&doc, admin_reason)?;
+        self.candidate = doc;
+        Ok(())
+    }
+
+    fn verify_net_deletes(&self) -> std::result::Result<(), MutationError> {
+        for (cat, name) in &self.deleted {
+            if self
+                .upserted
+                .iter()
+                .any(|(u_cat, u_name)| u_cat == cat && u_name == name)
+            {
+                continue;
+            }
+            check_removable_in_doc(&self.candidate, cat, name)
+                .map_err(|e| MutationError::BadRequest(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    fn into_parts(
+        self,
+    ) -> (PingapTomlConfig, Vec<(Category, String, EntryCondition)>) {
+        (self.candidate, self.conditions)
+    }
+}
+
+async fn commit_draft(
+    tx: ConfigWriteTx<'_>,
+    draft: MutationDraft,
+    pre_snapshot: Option<SnapshotSpec<'_>>,
+    full_replacement: bool,
+) -> std::result::Result<CommitReceipt, MutationError> {
+    let (candidate, conditions) = draft.into_parts();
+    tx.commit(
+        &candidate,
+        CommitOptions {
+            conditions: &conditions,
+            pre_snapshot,
+            full_replacement,
+        },
+    )
+    .await
+    .map_err(MutationError::from)
+}
+
+fn toml_to_running_config(
+    toml_conf: &PingapTomlConfig,
+) -> std::result::Result<PingapConfig, String> {
+    match toml_conf.to_running_config(MissingReference::Refuse) {
+        Ok(cfg) => Ok(cfg),
+        Err(_) => toml_conf
+            .to_running_config(MissingReference::Keep)
+            .map_err(|e| e.to_string()),
+    }
+}
+
+async fn validate_and_build_diff(
+    manager: &ConfigManager,
+    stored: PingapTomlConfig,
+    candidate: PingapTomlConfig,
+    tier: ValidationTier,
+) -> std::result::Result<ConfigDiffResponse, MutationError> {
+    struct Preview {
+        updated_categories: Vec<String>,
+        diff: Vec<String>,
+        left_for_restart: Vec<String>,
+    }
+    let fallback_current = manager.get_current_config();
+    let has_running = manager.current_config_hash().is_some();
+
+    let mut preview = tokio::task::spawn_blocking(
+        move || -> std::result::Result<Preview, String> {
+            pingap_cache::dry_run(|| {
+                match tier {
+                    ValidationTier::IncrementalChange => {
+                        crate::validate::check_change(&stored, &candidate)
+                            .map_err(|e| e.to_string())?;
+                    },
+                    ValidationTier::FullStored => {
+                        crate::validate::validate_stored(&candidate)
+                            .map_err(|e| e.to_string())?;
+                    },
+                }
+                let cand_running = toml_to_running_config(&candidate)?;
+                let current = if stored.is_empty() && has_running {
+                    fallback_current.as_ref().clone()
+                } else {
+                    toml_to_running_config(&stored)
+                        .or_else(|_| {
+                            stored
+                                .to_pingap_config(true)
+                                .map_err(|e| e.to_string())
+                        })
+                        .unwrap_or_else(|_| fallback_current.as_ref().clone())
+                };
+                let (updated_categories, diff) = current.diff(&cand_running);
+                let left_for_restart = crate::process::preview_left_for_restart(
+                    &current,
+                    &cand_running,
+                );
+                Ok(Preview {
+                    updated_categories,
+                    diff,
+                    left_for_restart,
+                })
+            })
+        },
+    )
+    .await
+    .map_err(|e| MutationError::BadRequest(e.to_string()))?
+    .map_err(MutationError::BadRequest)?;
+
+    let restart_required = !preview.left_for_restart.is_empty();
+    preview.updated_categories.sort();
+    let restart_unsupported = crate::process::no_restart()
+        .map(|obstacle| obstacle.code().to_string())
+        .unwrap_or_default();
+
+    Ok(ConfigDiffResponse {
+        valid: true,
+        updated_categories: preview.updated_categories,
+        diff: preview.diff,
+        restart_required,
+        left_for_restart: preview.left_for_restart,
+        restart_unsupported,
+    })
+}
+
+async fn sync_basic_runtime_if_needed(
+    manager: &ConfigManager,
+    receipt: &CommitReceipt,
+    full_replacement: bool,
+) {
+    let should_sync =
+        receipt.basic_changed || (full_replacement && receipt.changed);
+    if should_sync {
+        crate::validate::apply_stored_trusted_proxies(manager).await;
+        crate::process::apply_stored_traffic_config(manager).await;
+    }
+}
+
+fn parse_import_table(
+    buf: &[u8],
+    format_hint: Option<&str>,
+    content_type: Option<&str>,
+) -> std::result::Result<toml::Table, String> {
+    let text = std::str::from_utf8(buf).map_err(|e| e.to_string())?;
+    let hint = format_hint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .or_else(|| {
+            let ct = content_type?.to_ascii_lowercase();
+            if ct.contains("hcl") {
+                Some("hcl".to_string())
+            } else if ct.contains("kdl") {
+                Some("kdl".to_string())
+            } else if ct.contains("toml") {
+                Some("toml".to_string())
+            } else {
+                None
+            }
+        });
+    let toml_text = match hint.as_deref() {
+        Some("toml") => Cow::Borrowed(text),
+        Some("hcl") => Cow::Owned(
+            pingap_config::hcl::convert_hcl_to_toml(text)
+                .map_err(|e| e.to_string())?,
+        ),
+        Some("kdl") => Cow::Owned(
+            pingap_config::kdl::convert_kdl_to_toml(text)
+                .map_err(|e| e.to_string())?,
+        ),
+        Some(other) => {
+            return Err(format!(
+                "unsupported config format: {other} (expected toml, hcl, or kdl)"
+            ));
+        },
+        None => match toml::from_str::<toml::Table>(text) {
+            Ok(table) => return Ok(table),
+            Err(toml_err) => {
+                if let Ok(hcl_toml) =
+                    pingap_config::hcl::convert_hcl_to_toml(text)
+                {
+                    Cow::Owned(hcl_toml)
+                } else if let Ok(kdl_toml) =
+                    pingap_config::kdl::convert_kdl_to_toml(text)
+                {
+                    Cow::Owned(kdl_toml)
+                } else {
+                    return Err(toml_err.to_string());
+                }
+            },
+        },
+    };
+    toml::from_str::<toml::Table>(toml_text.as_ref()).map_err(|e| e.to_string())
+}
+
+fn parse_import_document(
+    buf: &[u8],
+    format_hint: Option<&str>,
+    content_type: Option<&str>,
+) -> std::result::Result<PingapTomlConfig, MutationError> {
+    let table = parse_import_table(buf, format_hint, content_type)
+        .map_err(MutationError::BadRequest)?;
+    if table.is_empty() {
+        return Err(MutationError::BadRequest(
+            "the config to import is empty".to_string(),
+        ));
+    }
+    if let Some(key) = table
+        .keys()
+        .find(|key| !IMPORT_SECTIONS.contains(&key.as_str()))
+    {
+        return Err(MutationError::BadRequest(format!(
+            "unknown section: {key}, expect one of {}",
+            IMPORT_SECTIONS.join(", ")
+        )));
+    }
+    toml::Value::Table(table)
+        .try_into()
+        .map_err(|e: toml::de::Error| MutationError::BadRequest(e.to_string()))
+}
+
+struct ParsedBatch {
+    deletes: Vec<(Category, String, Option<EntryCondition>)>,
+    upserts: Vec<(Category, String, serde_json::Value, Option<EntryCondition>)>,
+    remark: Option<String>,
+}
+
+fn parse_batch_entry_meta(
+    category_raw: &str,
+    name_raw: &str,
+    expected_digest: Option<&str>,
+) -> std::result::Result<
+    (Category, String, Option<EntryCondition>),
+    MutationError,
+> {
+    let (category, effective_name) =
+        normalize_target(category_raw, name_raw, false)?;
+    let condition = match expected_digest {
+        Some(raw) => Some(
+            EntryCondition::from_expected_digest(raw)
+                .map_err(|e| MutationError::BadRequest(e.to_string()))?,
+        ),
+        None => None,
+    };
+    Ok((category, effective_name, condition))
+}
+
+fn parse_batch_request(
+    json_bytes: &[u8],
+) -> std::result::Result<ParsedBatch, MutationError> {
+    let req: BatchConfigRequest = serde_json::from_slice(json_bytes)
+        .map_err(|e| MutationError::BadRequest(e.to_string()))?;
+    let mut deletes = Vec::with_capacity(req.deletes.len());
+    for item in req.deletes {
+        let (cat, name, cond) = parse_batch_entry_meta(
+            &item.category,
+            &item.name,
+            item.expected_digest.as_deref(),
+        )?;
+        deletes.push((cat, name, cond));
+    }
+    let mut upserts = Vec::with_capacity(req.upserts.len());
+    for item in req.upserts {
+        let (cat, name, cond) = parse_batch_entry_meta(
+            &item.category,
+            &item.name,
+            item.expected_digest.as_deref(),
+        )?;
+        if !item.config.is_object() {
+            return Err(MutationError::BadRequest(
+                "config must be a JSON object".to_string(),
+            ));
+        }
+        upserts.push((cat, name, item.config, cond));
+    }
+    Ok(ParsedBatch {
+        deletes,
+        upserts,
+        remark: req.remark,
+    })
+}
+
+fn clean_list(items: &[String]) -> Vec<String> {
+    items
+        .iter()
+        .map(|item| item.trim())
+        .filter(|item| !item.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn validate_wizard_name(name: &str) -> std::result::Result<&str, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("site name should not be empty".to_string());
+    }
+    if trimmed == "."
+        || trimmed == ".."
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return Err(
+            "site name may only contain letters, digits, '.', '-' and '_'"
+                .to_string(),
+        );
+    }
+    Ok(trimmed)
+}
+
+fn toml_value_of<T: Serialize>(
+    value: &T,
+) -> std::result::Result<toml::Value, String> {
+    toml::Value::try_from(value).map_err(|e| e.to_string())
+}
+
+fn insert_unique_entry(
+    section: &mut Option<toml::map::Map<String, toml::Value>>,
+    category: &str,
+    name: &str,
+    value: toml::Value,
+) -> std::result::Result<(), String> {
+    let map = section.get_or_insert_with(toml::map::Map::new);
+    if map.contains_key(name) {
+        return Err(format!("{category} '{name}' already exists"));
+    }
+    map.insert(name.to_string(), value);
+    Ok(())
+}
+
+fn build_quick_site_certificate(
+    req: &QuickSiteRequest,
+    domains: &[String],
+) -> std::result::Result<Option<CertificateConf>, String> {
+    let mode = req
+        .tls_mode
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("none")
+        .to_ascii_lowercase();
+    match mode.as_str() {
+        "" | "none" => Ok(None),
+        "acme" => {
+            if domains.is_empty() {
+                return Err(
+                    "domains are required when tls_mode is acme".to_string()
+                );
+            }
+            Ok(Some(CertificateConf {
+                domains: Some(domains.join(",")),
+                acme: Some("lets_encrypt".to_string()),
+                ..Default::default()
+            }))
+        },
+        "local_ca" => {
+            if domains.is_empty() {
+                return Err("domains are required when tls_mode is local_ca"
+                    .to_string());
+            }
+            Ok(Some(CertificateConf {
+                domains: Some(domains.join(",")),
+                local_ca: Some(true),
+                ..Default::default()
+            }))
+        },
+        "custom" => {
+            let cert = req
+                .tls_cert
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| {
+                    "tls_cert is required when tls_mode is custom".to_string()
+                })?;
+            let key = req
+                .tls_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| {
+                    "tls_key is required when tls_mode is custom".to_string()
+                })?;
+            Ok(Some(CertificateConf {
+                domains: (!domains.is_empty()).then(|| domains.join(",")),
+                tls_cert: Some(cert.to_string()),
+                tls_key: Some(key.to_string()),
+                ..Default::default()
+            }))
+        },
+        other => Err(format!(
+            "invalid tls_mode: {other} (expected none, acme, local_ca, or custom)"
+        )),
+    }
+}
+
+fn insert_quick_site_plugins(
+    plugins_section: &mut Option<toml::map::Map<String, toml::Value>>,
+    req: &QuickSiteRequest,
+    name: &str,
+) -> std::result::Result<Vec<String>, String> {
+    let mut created = Vec::new();
+    if req.enable_compression.unwrap_or(false) {
+        let plugin_name = format!("{name}-compression");
+        let mut table = toml::map::Map::new();
+        table.insert(
+            "category".to_string(),
+            toml::Value::String("compression".to_string()),
+        );
+        table.insert("gzip_level".to_string(), toml::Value::Integer(6));
+        table.insert("br_level".to_string(), toml::Value::Integer(6));
+        table.insert("zstd_level".to_string(), toml::Value::Integer(3));
+        insert_unique_entry(
+            plugins_section,
+            "plugin",
+            &plugin_name,
+            toml::Value::Table(table),
+        )?;
+        created.push(plugin_name);
+    }
+    if req.enable_security_headers.unwrap_or(false) {
+        let plugin_name = format!("{name}-security-headers");
+        let mut table = toml::map::Map::new();
+        table.insert(
+            "category".to_string(),
+            toml::Value::String("response_headers".to_string()),
+        );
+        table.insert(
+            "preset".to_string(),
+            toml::Value::String("security".to_string()),
+        );
+        insert_unique_entry(
+            plugins_section,
+            "plugin",
+            &plugin_name,
+            toml::Value::Table(table),
+        )?;
+        created.push(plugin_name);
+    }
+    Ok(created)
+}
+
+fn attach_location_to_server(
+    servers_section: &mut Option<toml::map::Map<String, toml::Value>>,
+    req: &QuickSiteRequest,
+    name: &str,
+    has_tls: bool,
+) -> std::result::Result<(String, bool), String> {
+    if let Some(existing) = req
+        .existing_server
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        let map = servers_section
+            .as_mut()
+            .ok_or_else(|| format!("server '{existing}' does not exist"))?;
+        let entry = map
+            .get_mut(existing)
+            .ok_or_else(|| format!("server '{existing}' does not exist"))?;
+        let table = entry
+            .as_table_mut()
+            .ok_or_else(|| format!("server '{existing}' is not a table"))?;
+        let locations = table
+            .entry("locations".to_string())
+            .or_insert_with(|| toml::Value::Array(Vec::new()));
+        let list = locations.as_array_mut().ok_or_else(|| {
+            format!("server '{existing}' locations is not an array")
+        })?;
+        let loc_value = toml::Value::String(name.to_string());
+        if !list.contains(&loc_value) {
+            list.push(loc_value);
+        }
+        if has_tls {
+            if !table.contains_key("global_certificates") {
+                table.insert(
+                    "global_certificates".to_string(),
+                    toml::Value::Boolean(true),
+                );
+            }
+            if !table.contains_key("enabled_h2") {
+                table.insert(
+                    "enabled_h2".to_string(),
+                    toml::Value::Boolean(true),
+                );
+            }
+        }
+        return Ok((existing.to_string(), false));
+    }
+
+    let addr = req
+        .addr
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            if has_tls {
+                "0.0.0.0:443".to_string()
+            } else {
+                "0.0.0.0:80".to_string()
+            }
+        });
+    let server = ServerConf {
+        addr,
+        access_log: Some("combined".to_string()),
+        locations: Some(vec![name.to_string()]),
+        global_certificates: has_tls.then_some(true),
+        enabled_h2: has_tls.then_some(true),
+        ..Default::default()
+    };
+    insert_unique_entry(
+        servers_section,
+        "server",
+        name,
+        toml_value_of(&server)?,
+    )?;
+    Ok((name.to_string(), true))
+}
+
+fn apply_quick_site_to_doc(
+    config: &mut PingapTomlConfig,
+    req: &QuickSiteRequest,
+) -> std::result::Result<QuickSiteResponse, String> {
+    let name = validate_wizard_name(&req.name)?;
+    let upstreams = clean_list(&req.upstreams);
+    if upstreams.is_empty() {
+        return Err("at least one upstream address is required".to_string());
+    }
+    let domains = clean_list(&req.domains);
+    let cert = build_quick_site_certificate(req, &domains)?;
+    let has_tls = cert.is_some();
+
+    let upstream = UpstreamConf {
+        addrs: upstreams,
+        ..Default::default()
+    };
+    insert_unique_entry(
+        &mut config.upstreams,
+        "upstream",
+        name,
+        toml_value_of(&upstream)?,
+    )?;
+    let plugins = insert_quick_site_plugins(&mut config.plugins, req, name)?;
+    let path = req
+        .path
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or("/")
+        .to_string();
+    let location = LocationConf {
+        path: Some(path),
+        host: (!domains.is_empty()).then(|| domains.join(",")),
+        upstream: Some(name.to_string()),
+        enable_reverse_proxy_headers: req
+            .enable_reverse_proxy_headers
+            .unwrap_or(true)
+            .then_some(true),
+        plugins: (!plugins.is_empty()).then(|| plugins.clone()),
+        ..Default::default()
+    };
+    insert_unique_entry(
+        &mut config.locations,
+        "location",
+        name,
+        toml_value_of(&location)?,
+    )?;
+    let certificate = if let Some(cert_conf) = cert {
+        insert_unique_entry(
+            &mut config.certificates,
+            "certificate",
+            name,
+            toml_value_of(&cert_conf)?,
+        )?;
+        Some(name.to_string())
+    } else {
+        None
+    };
+    let (server, server_created) =
+        attach_location_to_server(&mut config.servers, req, name, has_tls)?;
+
+    Ok(QuickSiteResponse {
+        server,
+        server_created,
+        location: name.to_string(),
+        upstream: name.to_string(),
+        certificate,
+        plugins,
+    })
+}
+
+fn parse_preset_position(
+    position: Option<&str>,
+) -> std::result::Result<bool, String> {
+    let normalized = position
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or("prepend")
+        .to_ascii_lowercase();
+    match normalized.as_str() {
+        "prepend" => Ok(true),
+        "append" => Ok(false),
+        other => Err(format!(
+            "invalid position: {other} (expected prepend or append)"
+        )),
+    }
+}
+
+struct AppliedPresetPlugins {
+    created: Vec<String>,
+    reused: Vec<String>,
+    def_names: Vec<String>,
+}
+
+fn apply_preset_plugins(
+    plugins_section: &mut Option<toml::map::Map<String, toml::Value>>,
+    defs: &[PresetPluginDef],
+    overwrite: bool,
+) -> std::result::Result<AppliedPresetPlugins, String> {
+    let mut created = Vec::new();
+    let mut reused = Vec::new();
+    let mut def_names = Vec::new();
+    for def in defs {
+        let name = validate_wizard_name(&def.name)?.to_string();
+        let has_category = def
+            .config
+            .get("category")
+            .and_then(|v| v.as_str())
+            .is_some_and(|v| !v.trim().is_empty());
+        if !has_category {
+            return Err(format!("plugin '{name}' requires a category"));
+        }
+        let map = plugins_section.get_or_insert_with(toml::map::Map::new);
+        if map.contains_key(&name) && !overwrite {
+            reused.push(name.clone());
+        } else {
+            map.insert(name.clone(), toml::Value::Table(def.config.clone()));
+            created.push(name.clone());
+        }
+        if !def_names.contains(&name) {
+            def_names.push(name);
+        }
+    }
+    Ok(AppliedPresetPlugins {
+        created,
+        reused,
+        def_names,
+    })
+}
+
+fn resolve_preset_plugin_names(
+    plugins_section: Option<&toml::map::Map<String, toml::Value>>,
+    explicit_names: &[String],
+    def_names: Vec<String>,
+) -> std::result::Result<Vec<String>, String> {
+    let candidates = if explicit_names.is_empty() {
+        def_names
+    } else {
+        clean_list(explicit_names)
+    };
+    let mut ordered = Vec::with_capacity(candidates.len());
+    for name in candidates {
+        let exists = name.starts_with("pingap:")
+            || plugins_section.is_some_and(|map| map.contains_key(&name));
+        if !exists {
+            return Err(format!("plugin '{name}' does not exist"));
+        }
+        if !ordered.contains(&name) {
+            ordered.push(name);
+        }
+    }
+    Ok(ordered)
+}
+
+fn save_plugin_preset_template(
+    storages_section: &mut Option<toml::map::Map<String, toml::Value>>,
+    req: &ApplyPluginPresetRequest,
+    plugin_names: &[String],
+) -> std::result::Result<Option<String>, String> {
+    let Some(raw_name) = req
+        .save_preset_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    else {
+        return Ok(None);
+    };
+    let preset_name = validate_wizard_name(raw_name)?.to_string();
+    if plugin_names.is_empty() {
+        return Err(
+            "saving a plugin preset requires at least one plugin".to_string()
+        );
+    }
+    let description = req
+        .save_preset_description
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string);
+    let doc = SavedPluginPreset {
+        description: description.clone(),
+        plugin_names: plugin_names.to_vec(),
+        plugins: req.plugins.clone(),
+    };
+    let value =
+        serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?;
+    let storage = StorageConf {
+        category: "plugin_preset".to_string(),
+        value,
+        secret: None,
+        remark: description,
+        created_at: Some(pingap_core::now_sec()),
+    };
+    storages_section
+        .get_or_insert_with(toml::map::Map::new)
+        .insert(preset_name.clone(), toml_value_of(&storage)?);
+    Ok(Some(preset_name))
+}
+
+fn mount_plugins_to_locations(
+    locations_section: &mut Option<toml::map::Map<String, toml::Value>>,
+    location_names: &[String],
+    attach_plugins: &[String],
+    prepend: bool,
+) -> std::result::Result<Vec<String>, String> {
+    let targets = clean_list(location_names);
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
+    if attach_plugins.is_empty() {
+        return Err("at least one plugin is required to mount onto locations"
+            .to_string());
+    }
+    let map = locations_section
+        .as_mut()
+        .ok_or_else(|| "no locations are configured".to_string())?;
+    let mut updated = Vec::new();
+    for loc_name in targets {
+        if updated.contains(&loc_name) {
+            continue;
+        }
+        let entry = map
+            .get_mut(&loc_name)
+            .ok_or_else(|| format!("location '{loc_name}' does not exist"))?;
+        let table = entry
+            .as_table_mut()
+            .ok_or_else(|| format!("location '{loc_name}' is not a table"))?;
+        let existing: Vec<toml::Value> = match table.get("plugins") {
+            Some(toml::Value::Array(items)) => items.clone(),
+            Some(_) => {
+                return Err(format!(
+                    "location '{loc_name}' plugins is not an array"
+                ));
+            },
+            None => Vec::new(),
+        };
+        let to_add: Vec<toml::Value> = attach_plugins
+            .iter()
+            .map(|name| toml::Value::String(name.clone()))
+            .filter(|val| !existing.contains(val))
+            .collect();
+        let merged = if prepend {
+            let mut list = to_add;
+            list.extend(existing);
+            list
+        } else {
+            let mut list = existing;
+            list.extend(to_add);
+            list
+        };
+        table.insert("plugins".to_string(), toml::Value::Array(merged));
+        updated.push(loc_name);
+    }
+    Ok(updated)
+}
+
+fn apply_plugin_preset_to_doc(
+    config: &mut PingapTomlConfig,
+    req: &ApplyPluginPresetRequest,
+) -> std::result::Result<ApplyPluginPresetResponse, String> {
+    let prepend = parse_preset_position(req.position.as_deref())?;
+    let AppliedPresetPlugins {
+        created: created_plugins,
+        reused: reused_plugins,
+        def_names,
+    } = apply_preset_plugins(
+        &mut config.plugins,
+        &req.plugins,
+        req.overwrite_plugins,
+    )?;
+    let attach_plugins = resolve_preset_plugin_names(
+        config.plugins.as_ref(),
+        &req.plugin_names,
+        def_names,
+    )?;
+    let saved_preset = save_plugin_preset_template(
+        &mut config.storages,
+        req,
+        &attach_plugins,
+    )?;
+    let updated_locations = mount_plugins_to_locations(
+        &mut config.locations,
+        &req.locations,
+        &attach_plugins,
+        prepend,
+    )?;
+    if created_plugins.is_empty()
+        && saved_preset.is_none()
+        && updated_locations.is_empty()
+    {
+        return Err(
+            "specify plugins to create, a template to save, or locations to update"
+                .to_string(),
+        );
+    }
+    Ok(ApplyPluginPresetResponse {
+        created_plugins,
+        reused_plugins,
+        updated_locations,
+        saved_preset,
+    })
+}
+
+fn check_quick_site_admin_guard(
+    stored: &PingapTomlConfig,
+    req: &QuickSiteRequest,
+) -> std::result::Result<(), MutationError> {
+    let name = req.name.trim();
+    let checks = [
+        (
+            req.enable_compression.unwrap_or(false),
+            format!("{name}-compression"),
+        ),
+        (
+            req.enable_security_headers.unwrap_or(false),
+            format!("{name}-security-headers"),
+        ),
+    ];
+    for (enabled, plugin_name) in checks {
+        if enabled && is_stored_admin_plugin(stored, &plugin_name) {
+            return Err(MutationError::Forbidden(
+                "Forbidden: quick_site cannot overwrite an admin plugin"
+                    .to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_preset_admin_guard(
+    stored: &PingapTomlConfig,
+    req: &ApplyPluginPresetRequest,
+) -> std::result::Result<(), MutationError> {
+    for def in &req.plugins {
+        let name = def.name.trim();
+        let incoming_admin = def
+            .config
+            .get("category")
+            .and_then(toml::Value::as_str)
+            .is_some_and(is_admin_category_str);
+        if name == ADMIN_SERVER_PLUGIN
+            || incoming_admin
+            || is_stored_admin_plugin(stored, name)
+        {
+            return Err(MutationError::Forbidden(
+                "Forbidden: apply_plugin_preset cannot create, modify, or target admin plugins"
+                    .to_string(),
+            ));
+        }
+    }
+    for name in &req.plugin_names {
+        if is_stored_admin_plugin(stored, name.trim()) {
+            return Err(MutationError::Forbidden(
+                "Forbidden: apply_plugin_preset cannot create, modify, or target admin plugins"
+                    .to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn parse_preset_request(
+    json_bytes: &[u8],
+) -> std::result::Result<ApplyPluginPresetRequest, MutationError> {
+    let raw: serde_json::Value = serde_json::from_slice(json_bytes)
+        .map_err(|e| MutationError::BadRequest(e.to_string()))?;
+    let clean = strip_json_nulls(raw);
+    serde_json::from_value(clean)
+        .map_err(|e| MutationError::BadRequest(e.to_string()))
+}
+
+/// Capability-scoped configuration mutation seam shared by REST Admin, MCP
+/// tools, and offline backup restoration.
+pub(super) struct ConfigMutator<'a> {
+    manager: &'a Arc<ConfigManager>,
+    channel: ChannelPolicy,
+}
+
+impl<'a> ConfigMutator<'a> {
+    /// Creates a REST Admin mutator allowing direct single-entry/import
+    /// management of custom `admin` plugins while guarding bulk/wizard paths.
+    #[must_use]
+    pub(super) fn rest(manager: &'a Arc<ConfigManager>) -> Self {
+        Self {
+            manager,
+            channel: ChannelPolicy::Rest,
+        }
+    }
+
+    /// Creates an MCP tool mutator blocking all creation, modification,
+    /// targeting, or deletion of `admin`-category plugins across every tool.
+    #[must_use]
+    pub(super) fn mcp(manager: &'a Arc<ConfigManager>) -> Self {
+        Self {
+            manager,
+            channel: ChannelPolicy::Mcp,
+        }
+    }
+
+    fn single_entry_policy(&self) -> AdminPluginPolicy {
+        match self.channel {
+            ChannelPolicy::Rest => AdminPluginPolicy::AllowCustomAdmin,
+            ChannelPolicy::Mcp => AdminPluginPolicy::ForbidAllAdmin,
+        }
+    }
+
+    async fn repair_single_item_upsert(
+        &self,
+        tx: ConfigWriteTx<'_>,
+        category: Category,
+        effective_name: &str,
+        raw_json: serde_json::Value,
+        condition: Option<&EntryCondition>,
+        dry_run: bool,
+    ) -> std::result::Result<UpsertOutcome, MutationError> {
+        let policy = self.single_entry_policy();
+        let clean = parse_raw_json_for_admin_check(raw_json);
+        let stored_entry = tx
+            .fetch_item_entry(&category, effective_name)
+            .await
+            .map_err(MutationError::from)?;
+        if category == Category::Plugin
+            && (effective_name == ADMIN_SERVER_PLUGIN
+                || (policy == AdminPluginPolicy::ForbidAllAdmin
+                    && (json_entry_is_admin(effective_name, &clean)
+                        || stored_entry
+                            .as_ref()
+                            .is_some_and(is_admin_plugin_toml))))
+        {
+            return Err(MutationError::Forbidden(
+                "Forbidden: admin plugins cannot be created, modified, or deleted"
+                    .to_string(),
+            ));
+        }
+        let toml_val = convert_and_unmask_json_entry(
+            &category,
+            effective_name,
+            stored_entry.as_ref(),
+            clean,
+        )?;
+        let digest = entry_digest_from_toml(&category, Some(&toml_val))
+            .unwrap_or_default();
+        if dry_run {
+            let diff = ConfigDiffResponse {
+                valid: true,
+                updated_categories: vec![category.to_string()],
+                diff: vec![],
+                restart_required: false,
+                left_for_restart: vec![],
+                restart_unsupported: crate::process::no_restart()
+                    .map(|o| o.code().to_string())
+                    .unwrap_or_default(),
+            };
+            return Ok(UpsertOutcome::Preview(diff));
+        }
+        let receipt = tx
+            .commit_raw_item_repair(
+                category,
+                effective_name,
+                Some(&toml_val),
+                condition,
+            )
+            .await
+            .map_err(MutationError::from)?;
+        sync_basic_runtime_if_needed(self.manager, &receipt, false).await;
+        Ok(UpsertOutcome::Committed { digest })
+    }
+
+    async fn repair_single_item_delete(
+        &self,
+        tx: ConfigWriteTx<'_>,
+        category: Category,
+        effective_name: &str,
+        condition: Option<&EntryCondition>,
+        dry_run: bool,
+    ) -> std::result::Result<DeleteOutcome, MutationError> {
+        let policy = self.single_entry_policy();
+        let stored_entry = tx
+            .fetch_item_entry(&category, effective_name)
+            .await
+            .map_err(MutationError::from)?;
+        if category == Category::Plugin
+            && (effective_name == ADMIN_SERVER_PLUGIN
+                || (policy == AdminPluginPolicy::ForbidAllAdmin
+                    && stored_entry.as_ref().is_some_and(is_admin_plugin_toml)))
+        {
+            return Err(MutationError::Forbidden(
+                "Forbidden: admin plugins cannot be created, modified, or deleted"
+                    .to_string(),
+            ));
+        }
+        if dry_run {
+            return Ok(DeleteOutcome::Preview(ConfigDiffResponse {
+                valid: true,
+                updated_categories: vec![category.to_string()],
+                diff: vec![],
+                restart_required: false,
+                left_for_restart: vec![],
+                restart_unsupported: crate::process::no_restart()
+                    .map(|o| o.code().to_string())
+                    .unwrap_or_default(),
+            }));
+        }
+        let receipt = tx
+            .commit_raw_item_repair(category, effective_name, None, condition)
+            .await
+            .map_err(MutationError::from)?;
+        sync_basic_runtime_if_needed(self.manager, &receipt, false).await;
+        Ok(DeleteOutcome::Committed)
+    }
+
+    /// Creates or updates a single configuration entry using `check_change`
+    /// incremental validation in both `dry_run` and live modes.
+    pub(super) async fn upsert_entry(
+        &self,
+        raw_category: &str,
+        raw_name: &str,
+        json_bytes: &[u8],
+        condition: Option<&EntryCondition>,
+        dry_run: bool,
+    ) -> std::result::Result<UpsertOutcome, MutationError> {
+        let (category, effective_name) =
+            normalize_target(raw_category, raw_name, true)?;
+        let raw_json: serde_json::Value = serde_json::from_slice(json_bytes)
+            .map_err(|e| MutationError::BadRequest(e.to_string()))?;
+
+        let tx = self.manager.begin_write().await?;
+        if !tx.is_stored_healthy() && *tx.mode() == ConfigMode::MultiByItem {
+            return self
+                .repair_single_item_upsert(
+                    tx,
+                    category,
+                    &effective_name,
+                    raw_json,
+                    condition,
+                    dry_run,
+                )
+                .await;
+        }
+        tx.require_stored()?;
+
+        let mut draft =
+            MutationDraft::new(tx.stored(), self.single_entry_policy());
+        let digest = draft.stage_json_upsert(
+            category.clone(),
+            &effective_name,
+            raw_json,
+            condition,
+        )?;
+        let diff = validate_and_build_diff(
+            self.manager,
+            tx.stored().clone(),
+            draft.candidate.clone(),
+            ValidationTier::IncrementalChange,
+        )
+        .await?;
+        if dry_run {
+            return Ok(UpsertOutcome::Preview(diff));
+        }
+
+        let remark = if effective_name.is_empty() {
+            category.to_string()
+        } else {
+            format!("{}/{}", format_category(&category), effective_name)
+        };
+        let receipt = commit_draft(
+            tx,
+            draft,
+            Some(SnapshotSpec {
+                source: "before_update",
+                remark: &remark,
+                dedup_auto: true,
+            }),
+            false,
+        )
+        .await?;
+        sync_basic_runtime_if_needed(self.manager, &receipt, false).await;
+        Ok(UpsertOutcome::Committed { digest })
+    }
+
+    /// Deletes a single configuration entry after checking references and
+    /// validating through `check_change` in both `dry_run` and live modes.
+    pub(super) async fn delete_entry(
+        &self,
+        raw_category: &str,
+        raw_name: &str,
+        condition: Option<&EntryCondition>,
+        dry_run: bool,
+    ) -> std::result::Result<DeleteOutcome, MutationError> {
+        let (category, effective_name) =
+            normalize_target(raw_category, raw_name, true)?;
+        let tx = self.manager.begin_write().await?;
+        if !tx.is_stored_healthy() && *tx.mode() == ConfigMode::MultiByItem {
+            return self
+                .repair_single_item_delete(
+                    tx,
+                    category,
+                    &effective_name,
+                    condition,
+                    dry_run,
+                )
+                .await;
+        }
+        tx.require_stored()?;
+
+        let mut draft =
+            MutationDraft::new(tx.stored(), self.single_entry_policy());
+        draft.stage_delete(category.clone(), &effective_name, condition)?;
+        draft.verify_net_deletes()?;
+        let diff = validate_and_build_diff(
+            self.manager,
+            tx.stored().clone(),
+            draft.candidate.clone(),
+            ValidationTier::IncrementalChange,
+        )
+        .await?;
+        if dry_run {
+            return Ok(DeleteOutcome::Preview(diff));
+        }
+
+        let remark = if effective_name.is_empty() {
+            format_category(&category).to_string()
+        } else {
+            format!("{}/{}", format_category(&category), effective_name)
+        };
+        let receipt = commit_draft(
+            tx,
+            draft,
+            Some(SnapshotSpec {
+                source: "before_delete",
+                remark: &remark,
+                dedup_auto: true,
+            }),
+            false,
+        )
+        .await?;
+        sync_basic_runtime_if_needed(self.manager, &receipt, false).await;
+        Ok(DeleteOutcome::Committed)
+    }
+
+    /// Atomically applies multiple deletes and upserts in a single transaction.
+    pub(super) async fn apply_batch(
+        &self,
+        json_bytes: &[u8],
+        dry_run: bool,
+    ) -> std::result::Result<ConfigDiffResponse, MutationError> {
+        let batch = parse_batch_request(json_bytes)?;
+        let tx = self.manager.begin_write().await?;
+        tx.require_stored()?;
+
+        let mut draft =
+            MutationDraft::new(tx.stored(), AdminPluginPolicy::ForbidAllAdmin);
+        for (cat, name, cond) in &batch.deletes {
+            draft.stage_delete(cat.clone(), name, cond.as_ref())?;
+        }
+        for (cat, name, cfg, cond) in batch.upserts {
+            draft.stage_json_upsert(cat, &name, cfg, cond.as_ref())?;
+        }
+        draft.verify_net_deletes()?;
+
+        let diff = validate_and_build_diff(
+            self.manager,
+            tx.stored().clone(),
+            draft.candidate.clone(),
+            ValidationTier::IncrementalChange,
+        )
+        .await?;
+        if dry_run || (draft.deleted.is_empty() && draft.upserted.is_empty()) {
+            return Ok(diff);
+        }
+
+        let remark = batch
+            .remark
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("batch");
+        let receipt = commit_draft(
+            tx,
+            draft,
+            Some(SnapshotSpec {
+                source: "before_batch",
+                remark,
+                dedup_auto: true,
+            }),
+            false,
+        )
+        .await?;
+        sync_basic_runtime_if_needed(self.manager, &receipt, false).await;
+        Ok(diff)
+    }
+
+    /// Imports or diffs a full TOML/HCL/KDL document with Credential Checksum
+    /// resolution and full `validate_stored` validation.
+    pub(super) async fn import_document(
+        &self,
+        buf: &[u8],
+        format_hint: Option<&str>,
+        content_type: Option<&str>,
+        dry_run: bool,
+    ) -> std::result::Result<ImportOutcome, MutationError> {
+        let candidate = parse_import_document(buf, format_hint, content_type)?;
+        let tx = self.manager.begin_write().await?;
+        let policy = if dry_run {
+            AdminPluginPolicy::AllowCustomAdmin
+        } else {
+            self.single_entry_policy()
+        };
+        let mut draft = MutationDraft::new(tx.stored(), policy);
+        draft.stage_unmasked_document(
+            candidate,
+            "Forbidden: admin plugins cannot be created, modified, or deleted",
+        )?;
+
+        let diff = validate_and_build_diff(
+            self.manager,
+            tx.stored().clone(),
+            draft.candidate.clone(),
+            ValidationTier::FullStored,
+        )
+        .await?;
+        if dry_run {
+            return Ok(ImportOutcome::Preview(diff));
+        }
+
+        let receipt = commit_draft(
+            tx,
+            draft,
+            Some(SnapshotSpec {
+                source: "before_import",
+                remark: "import",
+                dedup_auto: true,
+            }),
+            true,
+        )
+        .await?;
+        sync_basic_runtime_if_needed(self.manager, &receipt, true).await;
+        Ok(ImportOutcome::Committed)
+    }
+
+    /// Previews diff/restart impact of a full TOML/HCL/KDL candidate config.
+    pub(super) async fn preview_diff(
+        &self,
+        raw_text: &str,
+    ) -> std::result::Result<ConfigDiffResponse, MutationError> {
+        match self
+            .import_document(raw_text.as_bytes(), None, None, true)
+            .await?
+        {
+            ImportOutcome::Preview(diff) => Ok(diff),
+            ImportOutcome::Committed => {
+                unreachable!("dry_run import always returns Preview")
+            },
+        }
+    }
+
+    /// Restores configuration from a saved snapshot ID (`full_replacement`).
+    pub(super) async fn restore_snapshot(
+        &self,
+        snapshot_id: &str,
+        dry_run: bool,
+    ) -> std::result::Result<SnapshotRestoreOutcome, MutationError> {
+        let Some(snapshot) = self.manager.get_snapshot(snapshot_id).await
+        else {
+            return Err(MutationError::NotFound(format!(
+                "snapshot '{snapshot_id}' not found"
+            )));
+        };
+        let parsed =
+            PingapTomlConfig::from_toml(&snapshot.toml).map_err(|e| {
+                MutationError::Internal(format!("invalid snapshot TOML: {e}"))
+            })?;
+
+        let tx = self.manager.begin_write().await?;
+        let mut draft =
+            MutationDraft::new(tx.stored(), self.single_entry_policy());
+        draft.stage_raw_document(
+            parsed,
+            "Forbidden: restore_snapshot cannot add, remove, or modify admin plugins",
+        )?;
+
+        let diff = validate_and_build_diff(
+            self.manager,
+            tx.stored().clone(),
+            draft.candidate.clone(),
+            ValidationTier::FullStored,
+        )
+        .await?;
+        if dry_run {
+            return Ok(SnapshotRestoreOutcome::Preview(diff));
+        }
+
+        let receipt = commit_draft(
+            tx,
+            draft,
+            Some(SnapshotSpec {
+                source: "before_import",
+                remark: "import",
+                dedup_auto: true,
+            }),
+            true,
+        )
+        .await?;
+        sync_basic_runtime_if_needed(self.manager, &receipt, true).await;
+        Ok(SnapshotRestoreOutcome::Committed { snapshot })
+    }
+
+    /// Atomically creates a server, location, upstream, optional TLS cert, and
+    /// starter plugins via the Quick Site wizard.
+    pub(super) async fn create_quick_site(
+        &self,
+        json_bytes: &[u8],
+    ) -> std::result::Result<QuickSiteResponse, MutationError> {
+        let req: QuickSiteRequest = serde_json::from_slice(json_bytes)
+            .map_err(|e| MutationError::BadRequest(e.to_string()))?;
+
+        let tx = self.manager.begin_write().await?;
+        tx.require_stored()?;
+        check_quick_site_admin_guard(tx.stored(), &req)?;
+
+        let mut draft =
+            MutationDraft::new(tx.stored(), AdminPluginPolicy::ForbidAllAdmin);
+        let resp = apply_quick_site_to_doc(&mut draft.candidate, &req)
+            .map_err(MutationError::BadRequest)?;
+        draft.enforce_admin_doc(
+            &draft.candidate,
+            "Forbidden: quick_site cannot overwrite an admin plugin",
+        )?;
+
+        validate_and_build_diff(
+            self.manager,
+            tx.stored().clone(),
+            draft.candidate.clone(),
+            ValidationTier::FullStored,
+        )
+        .await?;
+
+        let remark = format!("quick-site/{}", req.name.trim());
+        let receipt = commit_draft(
+            tx,
+            draft,
+            Some(SnapshotSpec {
+                source: "before_quick_site",
+                remark: &remark,
+                dedup_auto: true,
+            }),
+            false,
+        )
+        .await?;
+        sync_basic_runtime_if_needed(self.manager, &receipt, false).await;
+        Ok(resp)
+    }
+
+    /// Atomically creates/reuses preset plugins, optionally saves a preset
+    /// storage template, and mounts plugins onto target locations.
+    pub(super) async fn apply_plugin_preset(
+        &self,
+        json_bytes: &[u8],
+    ) -> std::result::Result<ApplyPluginPresetResponse, MutationError> {
+        let req = parse_preset_request(json_bytes)?;
+
+        let tx = self.manager.begin_write().await?;
+        tx.require_stored()?;
+        check_preset_admin_guard(tx.stored(), &req)?;
+
+        let mut draft =
+            MutationDraft::new(tx.stored(), AdminPluginPolicy::ForbidAllAdmin);
+        let resp = apply_plugin_preset_to_doc(&mut draft.candidate, &req)
+            .map_err(MutationError::BadRequest)?;
+        for name in &resp.created_plugins {
+            if let Some(entry_val) =
+                draft.candidate.get(&Category::Plugin, name).cloned()
+            {
+                let mut unmasked = entry_val;
+                unmask_and_verify_entry_secrets(
+                    &Category::Plugin,
+                    name,
+                    tx.stored().get(&Category::Plugin, name),
+                    &mut unmasked,
+                )
+                .map_err(|e| MutationError::BadRequest(e.to_string()))?;
+                draft.candidate.update(&Category::Plugin, name, unmasked);
+            }
+        }
+        draft.enforce_admin_doc(
+            &draft.candidate,
+            "Forbidden: apply_plugin_preset cannot create, modify, or target admin plugins",
+        )?;
+
+        validate_and_build_diff(
+            self.manager,
+            tx.stored().clone(),
+            draft.candidate.clone(),
+            ValidationTier::FullStored,
+        )
+        .await?;
+
+        let receipt = commit_draft(
+            tx,
+            draft,
+            Some(SnapshotSpec {
+                source: "before_preset",
+                remark: "plugin-preset",
+                dedup_auto: true,
+            }),
+            false,
+        )
+        .await?;
+        sync_basic_runtime_if_needed(self.manager, &receipt, false).await;
+        Ok(resp)
+    }
+
+    /// Restores an offline backup configuration untouched (no Credential
+    /// Checksum rewriting), invoking `after_storage_commit` before runtime sync
+    /// and immediate hot reload.
+    pub(super) async fn restore_raw_document<T, F, Fut>(
+        manager: &Arc<ConfigManager>,
+        candidate_toml: PingapTomlConfig,
+        dry_run: bool,
+        summarize: impl FnOnce(&PingapConfig, &PingapConfig, &ConfigDelta) -> T
+        + Send
+        + 'static,
+        after_storage_commit: F,
+    ) -> std::result::Result<T, MutationError>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> Fut + Send,
+        Fut: Future<Output = std::result::Result<(), String>> + Send,
+    {
+        let tx = manager.begin_write().await?;
+        let mut draft = MutationDraft::new(
+            tx.stored(),
+            AdminPluginPolicy::AllowCustomAdmin,
+        );
+        draft.stage_raw_document(
+            candidate_toml,
+            "Forbidden: builtin admin plugin cannot be modified via backup restore",
+        )?;
+
+        let stored_for_summary = tx.stored().clone();
+        let cand_for_summary = draft.candidate.clone();
+        let delta = pingap_config::compute_toml_delta(
+            &stored_for_summary,
+            &cand_for_summary,
+        );
+        let summary = tokio::task::spawn_blocking(
+            move || -> std::result::Result<T, String> {
+                pingap_cache::dry_run(|| {
+                    crate::validate::validate_stored(&cand_for_summary)
+                        .map_err(|e| e.to_string())?;
+                    let cand_running = cand_for_summary
+                        .to_running_config(MissingReference::Keep)
+                        .map_err(|e| e.to_string())?;
+                    let curr_running = stored_for_summary
+                        .to_running_config(MissingReference::Keep)
+                        .unwrap_or_default();
+                    Ok(summarize(&curr_running, &cand_running, &delta))
+                })
+            },
+        )
+        .await
+        .map_err(|e| MutationError::BadRequest(e.to_string()))?
+        .map_err(MutationError::BadRequest)?;
+
+        if dry_run {
+            return Ok(summary);
+        }
+
+        let receipt = commit_draft(
+            tx,
+            draft,
+            Some(SnapshotSpec {
+                source: "before_restore",
+                remark: "restore",
+                dedup_auto: true,
+            }),
+            true,
+        )
+        .await?;
+
+        after_storage_commit()
+            .await
+            .map_err(MutationError::BadRequest)?;
+
+        let _ = receipt;
+        crate::validate::apply_stored_trusted_proxies(manager).await;
+        crate::process::apply_stored_traffic_config(manager).await;
+        if !crate::validate::is_control_panel()
+            && crate::process::trigger_hot_reload(manager.clone())
+                .await
+                .is_none()
+        {
+            warn!(
+                target: LOG_TARGET,
+                "hot reload after restore reported no live diff or failed"
+            );
+        }
+
+        Ok(summary)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pingap_config::{mask_pingap_config, new_file_config_manager};
+    use pretty_assertions::assert_eq;
+    use serde_json::json;
+
+    fn setup_manager_with_toml(
+        toml_body: &str,
+        separation: bool,
+    ) -> (tempfile::TempDir, Arc<ConfigManager>) {
+        let dir = tempfile::tempdir().unwrap();
+        let url = if separation {
+            let root = dir.path().join("conf");
+            std::fs::create_dir_all(&root).unwrap();
+            let mgr = new_file_config_manager(&format!(
+                "{}?separation=true&enable_history=true",
+                root.display()
+            ))
+            .unwrap();
+            let parsed = PingapTomlConfig::from_toml(toml_body).unwrap();
+            tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current()
+                    .block_on(mgr.save_all(&parsed))
+                    .unwrap();
+            });
+            return (dir, Arc::new(mgr));
+        } else {
+            let file = dir.path().join("pingap.toml");
+            std::fs::write(&file, toml_body).unwrap();
+            file.to_string_lossy().to_string()
+        };
+        (dir, Arc::new(new_file_config_manager(&url).unwrap()))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_incremental_repair_dry_run_parity_vs_import_validate_stored()
+    {
+        let broken_toml = r#"
+[upstreams.ok]
+addrs = ["127.0.0.1:9001"]
+
+[locations.broken]
+path = "/broken"
+upstream = "missing_upstream"
+"#;
+        let (_dir, manager) = setup_manager_with_toml(broken_toml, false);
+        let rest = ConfigMutator::rest(&manager);
+
+        // Incremental single-entry dry_run uses check_change: allows repairing/updating items even while stored has another error.
+        let dry_upsert = rest
+            .upsert_entry(
+                "upstream",
+                "added",
+                &serde_json::to_vec(&json!({ "addrs": ["127.0.0.1:9002"] }))
+                    .unwrap(),
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(dry_upsert, UpsertOutcome::Preview(d) if d.valid));
+
+        let dry_del = rest
+            .delete_entry("location", "broken", None, true)
+            .await
+            .unwrap();
+        assert!(matches!(dry_del, DeleteOutcome::Preview(d) if d.valid));
+
+        // Applying the repair live succeeds and fixes the config.
+        let live_del = rest
+            .delete_entry("location", "broken", None, false)
+            .await
+            .unwrap();
+        assert!(matches!(live_del, DeleteOutcome::Committed));
+
+        // Full import/diff dry_run uses validate_stored: rejects an invalid candidate even on empty/broken candidates.
+        let bad_import = rest
+            .import_document(broken_toml.as_bytes(), None, None, true)
+            .await
+            .unwrap_err();
+        assert_eq!(StatusCode::BAD_REQUEST, bad_import.status_code());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_uniform_checksum_unmasking_null_strip_and_rejection() {
+        let initial = r#"
+[basic]
+name = "gw"
+webhook_secret = "wh-secret-xyz"
+
+[upstreams.api]
+addrs = ["127.0.0.1:9001"]
+health_check = "http://user:hc-pass@127.0.0.1:9001/ping"
+
+[plugins.jwt_auth]
+category = "jwt"
+secret = "jwt-secret-123"
+header = "Authorization"
+
+[storages.frag]
+category = "config"
+value = "read_timeout = \"5s\"\nsecret = \"frag-secret-abc\"\n"
+secret = "aes-key-999"
+"#;
+        let (_dir, manager) = setup_manager_with_toml(initial, false);
+        let stored_cfg = manager
+            .load_all()
+            .await
+            .unwrap()
+            .to_pingap_config(false)
+            .unwrap();
+        let masked_cfg = mask_pingap_config(&stored_cfg);
+        let masked_toml = PingapTomlConfig::from_pingap_config(&masked_cfg)
+            .unwrap()
+            .to_toml()
+            .unwrap();
+
+        let rest = ConfigMutator::rest(&manager);
+        let mcp = ConfigMutator::mcp(&manager);
+
+        // 1. Single-entry MCP & REST upsert unmasks unchanged crc32: secrets and strips JSON nulls.
+        let masked_jwt =
+            masked_cfg.plugins["jwt_auth"]["secret"].as_str().unwrap();
+        assert!(masked_jwt.starts_with("crc32:"));
+        let res = mcp
+            .upsert_entry(
+                "plugin",
+                "jwt_auth",
+                &serde_json::to_vec(&json!({
+                    "category": "jwt",
+                    "secret": masked_jwt,
+                    "header": "X-JWT",
+                    "remark": null
+                }))
+                .unwrap(),
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(res, UpsertOutcome::Committed { .. }));
+
+        let masked_frag_val = &masked_cfg.storages["frag"].value;
+        let masked_frag_sec =
+            masked_cfg.storages["frag"].secret.as_deref().unwrap();
+        rest.upsert_entry(
+            "storage",
+            "frag",
+            &serde_json::to_vec(&json!({
+                "category": "config",
+                "value": masked_frag_val,
+                "secret": masked_frag_sec
+            }))
+            .unwrap(),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+
+        let loaded_after = manager
+            .load_all()
+            .await
+            .unwrap()
+            .to_pingap_config(false)
+            .unwrap();
+        assert_eq!(
+            "jwt-secret-123",
+            loaded_after.plugins["jwt_auth"]["secret"].as_str().unwrap()
+        );
+        assert_eq!(
+            "X-JWT",
+            loaded_after.plugins["jwt_auth"]["header"].as_str().unwrap()
+        );
+        assert!(loaded_after.plugins["jwt_auth"].get("remark").is_none());
+        assert_eq!(
+            Some("aes-key-999"),
+            loaded_after.storages["frag"].secret.as_deref()
+        );
+        assert!(
+            loaded_after.storages["frag"]
+                .value
+                .contains("frag-secret-abc")
+        );
+
+        // 2. Full import with masked values unmasks unchanged secrets cleanly.
+        let edited_masked_toml = masked_toml.replace("gw", "gw-v2");
+        let imp = rest
+            .import_document(edited_masked_toml.as_bytes(), None, None, false)
+            .await
+            .unwrap();
+        assert!(matches!(imp, ImportOutcome::Committed));
+        let after_import = manager
+            .load_all()
+            .await
+            .unwrap()
+            .to_pingap_config(false)
+            .unwrap();
+        assert_eq!(Some("gw-v2"), after_import.basic.name.as_deref());
+        assert_eq!(
+            Some("wh-secret-xyz"),
+            after_import.basic.webhook_secret.as_deref()
+        );
+        assert_eq!(
+            Some("http://user:hc-pass@127.0.0.1:9001/ping"),
+            after_import.upstreams["api"].health_check.as_deref()
+        );
+
+        // 3. Unmatched crc32:<hex> in sensitive fields rejects with 400 naming field path across paths.
+        let err_single = rest
+            .upsert_entry(
+                "plugin",
+                "jwt_auth",
+                &serde_json::to_vec(&json!({
+                    "category": "jwt",
+                    "secret": "crc32:DEADBEEF",
+                    "header": "Authorization"
+                }))
+                .unwrap(),
+                None,
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(StatusCode::BAD_REQUEST, err_single.status_code());
+        assert!(err_single.message().contains("plugins.jwt_auth.secret"));
+
+        let err_batch = rest
+            .apply_batch(
+                &serde_json::to_vec(&json!({
+                    "upserts": [{
+                        "category": "upstream",
+                        "name": "api",
+                        "config": {
+                            "addrs": ["127.0.0.1:9001"],
+                            "health_check": "http://u:crc32:BAD123@127.0.0.1:9001/ping"
+                        }
+                    }]
+                }))
+                .unwrap(),
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(StatusCode::BAD_REQUEST, err_batch.status_code());
+        assert!(err_batch.message().contains("upstreams.api.health_check"));
+
+        let bad_import = initial.replace("wh-secret-xyz", "crc32:CAFE0001");
+        let err_import = rest
+            .import_document(bad_import.as_bytes(), None, None, false)
+            .await
+            .unwrap_err();
+        assert_eq!(StatusCode::BAD_REQUEST, err_import.status_code());
+        assert!(err_import.message().contains("basic.webhook_secret"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_unified_admin_plugin_policy_boundaries() {
+        let initial = r#"
+[upstreams.u1]
+addrs = ["127.0.0.1:5000"]
+
+[locations.l1]
+path = "/"
+upstream = "u1"
+
+[plugins.custom_adm]
+category = "admin"
+path = "/admin"
+
+[plugins.col-compression]
+category = "admin"
+path = "/col-adm"
+"#;
+        let (_dir, manager) = setup_manager_with_toml(initial, false);
+        let rest = ConfigMutator::rest(&manager);
+        let mcp = ConfigMutator::mcp(&manager);
+
+        // 1. Built-in ADMIN_SERVER_PLUGIN ("pingap:admin") forbidden everywhere.
+        let rest_builtin = rest
+            .upsert_entry(
+                "plugin",
+                ADMIN_SERVER_PLUGIN,
+                &serde_json::to_vec(
+                    &json!({ "category": "admin", "path": "/x" }),
+                )
+                .unwrap(),
+                None,
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(StatusCode::FORBIDDEN, rest_builtin.status_code());
+
+        let with_builtin = format!(
+            "{initial}\n[plugins.\"{ADMIN_SERVER_PLUGIN}\"]\ncategory = \"admin\"\npath = \"/x\"\n"
+        );
+        let imp_builtin = rest
+            .import_document(with_builtin.as_bytes(), None, None, false)
+            .await
+            .unwrap_err();
+        assert_eq!(StatusCode::FORBIDDEN, imp_builtin.status_code());
+
+        let raw_builtin = PingapTomlConfig::from_toml(&with_builtin).unwrap();
+        let res_builtin = ConfigMutator::restore_raw_document(
+            &manager,
+            raw_builtin,
+            false,
+            |_, _, _| (),
+            || async { Ok(()) },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(StatusCode::FORBIDDEN, res_builtin.status_code());
+
+        // 2. REST single-entry & import allow custom `admin`-category plugins.
+        let ok_custom = rest
+            .upsert_entry(
+                "plugin",
+                "custom_adm_2",
+                &serde_json::to_vec(
+                    &json!({ "category": "admin", "path": "/adm2" }),
+                )
+                .unwrap(),
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(ok_custom, UpsertOutcome::Committed { .. }));
+        rest.delete_entry("plugin", "custom_adm_2", None, false)
+            .await
+            .unwrap();
+
+        // 3. REST batch / quick-site / apply-plugin-preset forbid admin plugins (403).
+        let err_batch = rest
+            .apply_batch(
+                &serde_json::to_vec(&json!({
+                    "upserts": [{
+                        "category": "plugin",
+                        "name": "bad_adm",
+                        "config": { "category": "admin", "path": "/b" }
+                    }]
+                }))
+                .unwrap(),
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(StatusCode::FORBIDDEN, err_batch.status_code());
+
+        let err_qs = rest
+            .create_quick_site(
+                &serde_json::to_vec(&json!({
+                    "name": "col",
+                    "upstreams": ["127.0.0.1:6000"],
+                    "enable_compression": true
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(StatusCode::FORBIDDEN, err_qs.status_code());
+
+        let err_preset_create = rest
+            .apply_plugin_preset(
+                &serde_json::to_vec(&json!({
+                    "plugins": [{
+                        "name": "bad_adm",
+                        "config": { "category": "admin", "path": "/b" }
+                    }],
+                    "locations": ["l1"]
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(StatusCode::FORBIDDEN, err_preset_create.status_code());
+
+        let err_preset_target = rest
+            .apply_plugin_preset(
+                &serde_json::to_vec(&json!({
+                    "plugin_names": ["custom_adm"],
+                    "locations": ["l1"]
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(StatusCode::FORBIDDEN, err_preset_target.status_code());
+
+        // 4. MCP forbids custom admin plugins across upsert/delete as well.
+        let err_mcp = mcp
+            .delete_entry("plugin", "custom_adm", None, false)
+            .await
+            .unwrap_err();
+        assert_eq!(StatusCode::FORBIDDEN, err_mcp.status_code());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_multi_by_item_mutator_does_not_rewrite_untouched_history() {
+        let initial = r#"
+[basic]
+name = "item-gw"
+
+[upstreams.keep_up]
+addrs = ["127.0.0.1:9001"]
+
+[upstreams.edit_up]
+addrs = ["127.0.0.1:9002"]
+"#;
+        let (_dir, manager) = setup_manager_with_toml(initial, true);
+        let rest = ConfigMutator::rest(&manager);
+        rest.upsert_entry(
+            "upstream",
+            "edit_up",
+            &serde_json::to_vec(&json!({ "addrs": ["127.0.0.1:9022"] }))
+                .unwrap(),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            0,
+            manager
+                .history(Category::Upstream, "keep_up")
+                .await
+                .unwrap()
+                .unwrap_or_default()
+                .len()
+        );
+        assert_eq!(
+            1,
+            manager
+                .history(Category::Upstream, "edit_up")
+                .await
+                .unwrap()
+                .unwrap_or_default()
+                .len()
+        );
+    }
+}

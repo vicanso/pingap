@@ -19,7 +19,11 @@ use crate::etcd_storage::EtcdStorage;
 use crate::file_storage::{FileStorage, is_config_dir};
 use crate::memory_storage::MemoryStorage;
 use crate::reference::MissingReference;
-use crate::storage::{ConfigSnapshot, History, Storage};
+use crate::secrets::mask_snapshot_toml;
+use crate::storage::{
+    CasCommitOutcome, ConfigSnapshot, History, MAX_CONFIG_SNAPSHOTS, Storage,
+    StorageDeltaOp, StorageRevisionGuard, cmp_snapshots_newest_first,
+};
 use crate::{
     Category, ConflictDetail, EntryCondition, Error, EventObserver, Observer,
     entry_digest_from_toml, entry_digest_serializable,
@@ -27,9 +31,11 @@ use crate::{
 use arc_swap::{ArcSwap, ArcSwapOption};
 use pingap_util::resolve_path;
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
-use std::collections::{BTreeMap, HashSet};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use toml::{Value, map::Map};
 
 type Result<T, E = Error> = std::result::Result<T, E>;
@@ -203,13 +209,13 @@ impl PingapTomlConfig {
         names
     }
 
-    fn get_toml(&self, category: &Category, name: &str) -> Result<String> {
+    pub fn get_toml(&self, category: &Category, name: &str) -> Result<String> {
         match self.get(category, name) {
             Some(value) => format_item_toml_config(value, category, name),
             None => Ok(String::new()),
         }
     }
-    fn get_category_toml(&self, category: &Category) -> Result<String> {
+    pub fn get_category_toml(&self, category: &Category) -> Result<String> {
         let key = format_category(category);
         fn wrap<T: Serialize>(key: &str, value: Option<&T>) -> Result<String> {
             match value {
@@ -228,7 +234,7 @@ impl PingapTomlConfig {
             Category::Storage => wrap(key, self.storages.as_ref()),
         }
     }
-    fn update(&mut self, category: &Category, name: &str, value: Value) {
+    pub fn update(&mut self, category: &Category, name: &str, value: Value) {
         let name = name.to_string();
         match category {
             Category::Basic => {
@@ -281,11 +287,7 @@ impl PingapTomlConfig {
             Some((kind, by.as_str()))
         })
     }
-    pub(crate) fn get(
-        &self,
-        category: &Category,
-        name: &str,
-    ) -> Option<&Value> {
+    pub fn get(&self, category: &Category, name: &str) -> Option<&Value> {
         let section = match category {
             Category::Basic => return self.basic.as_ref(),
             Category::Server => &self.servers,
@@ -297,6 +299,17 @@ impl PingapTomlConfig {
             Category::Storage => &self.storages,
         };
         section.as_ref()?.get(name)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.basic.is_none()
+            && self.servers.as_ref().is_none_or(Map::is_empty)
+            && self.streams.as_ref().is_none_or(Map::is_empty)
+            && self.upstreams.as_ref().is_none_or(Map::is_empty)
+            && self.locations.as_ref().is_none_or(Map::is_empty)
+            && self.plugins.as_ref().is_none_or(Map::is_empty)
+            && self.certificates.as_ref().is_none_or(Map::is_empty)
+            && self.storages.as_ref().is_none_or(Map::is_empty)
     }
     pub fn delete(&mut self, category: &Category, name: &str) {
         match category {
@@ -482,7 +495,7 @@ pub fn check_entry_condition(
     Ok(())
 }
 
-fn check_removable_in_doc(
+pub fn check_removable_in_doc(
     stored: &PingapTomlConfig,
     category: &Category,
     name: &str,
@@ -519,6 +532,187 @@ async fn run_check(
     })?
 }
 
+static SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Identifies a single stored configuration item (or `[basic]` when `name` is empty).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct EntryKey {
+    pub category: Category,
+    pub name: String,
+}
+
+/// Structural diff between a stored configuration document and a candidate.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConfigDelta {
+    pub added: Vec<EntryKey>,
+    pub updated: Vec<EntryKey>,
+    pub removed: Vec<EntryKey>,
+    pub unchanged_count: usize,
+    pub basic_changed: bool,
+}
+
+impl ConfigDelta {
+    /// Returns `true` when zero entries were added, updated, or removed.
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty()
+            && self.updated.is_empty()
+            && self.removed.is_empty()
+    }
+}
+
+/// Metadata describing an automatic or manual snapshot captured on commit.
+#[derive(Debug, Clone, Copy)]
+pub struct SnapshotSpec<'a> {
+    pub source: &'a str,
+    pub remark: &'a str,
+    pub dedup_auto: bool,
+}
+
+/// Options controlling a [`ConfigWriteTx::commit`] execution.
+pub struct CommitOptions<'a> {
+    pub conditions: &'a [(Category, String, EntryCondition)],
+    pub pre_snapshot: Option<SnapshotSpec<'a>>,
+    pub full_replacement: bool,
+}
+
+/// Result returned after committing a [`ConfigWriteTx`].
+#[derive(Debug, Clone)]
+pub struct CommitReceipt {
+    pub changed: bool,
+    pub basic_changed: bool,
+    pub delta: ConfigDelta,
+    pub snapshot: Option<ConfigSnapshot>,
+}
+
+const SECTION_CATEGORIES: [Category; 7] = [
+    Category::Server,
+    Category::Stream,
+    Category::Location,
+    Category::Upstream,
+    Category::Plugin,
+    Category::Certificate,
+    Category::Storage,
+];
+
+fn section_map<'a>(
+    doc: &'a PingapTomlConfig,
+    category: &Category,
+) -> Option<&'a Map<String, Value>> {
+    match category {
+        Category::Basic => None,
+        Category::Server => doc.servers.as_ref(),
+        Category::Stream => doc.streams.as_ref(),
+        Category::Location => doc.locations.as_ref(),
+        Category::Upstream => doc.upstreams.as_ref(),
+        Category::Plugin => doc.plugins.as_ref(),
+        Category::Certificate => doc.certificates.as_ref(),
+        Category::Storage => doc.storages.as_ref(),
+    }
+}
+
+fn diff_section(
+    category: &Category,
+    stored: Option<&Map<String, Value>>,
+    candidate: Option<&Map<String, Value>>,
+    delta: &mut ConfigDelta,
+) {
+    if let Some(cand_map) = candidate {
+        for (name, cand_val) in cand_map {
+            match stored.and_then(|m| m.get(name)) {
+                None => delta.added.push(EntryKey {
+                    category: category.clone(),
+                    name: name.clone(),
+                }),
+                Some(st_val) if st_val != cand_val => {
+                    delta.updated.push(EntryKey {
+                        category: category.clone(),
+                        name: name.clone(),
+                    });
+                },
+                Some(_) => delta.unchanged_count += 1,
+            }
+        }
+    }
+    if let Some(st_map) = stored {
+        for name in st_map.keys() {
+            let kept = candidate.is_some_and(|m| m.contains_key(name));
+            if !kept {
+                delta.removed.push(EntryKey {
+                    category: category.clone(),
+                    name: name.clone(),
+                });
+            }
+        }
+    }
+}
+
+/// Computes an item-level structural delta between `stored` and `candidate`.
+pub fn compute_toml_delta(
+    stored: &PingapTomlConfig,
+    candidate: &PingapTomlConfig,
+) -> ConfigDelta {
+    let mut delta = ConfigDelta::default();
+    match (&stored.basic, &candidate.basic) {
+        (None, Some(_)) => {
+            delta.basic_changed = true;
+            delta.added.push(EntryKey {
+                category: Category::Basic,
+                name: String::new(),
+            });
+        },
+        (Some(a), Some(b)) if a != b => {
+            delta.basic_changed = true;
+            delta.updated.push(EntryKey {
+                category: Category::Basic,
+                name: String::new(),
+            });
+        },
+        (Some(_), None) => {
+            delta.basic_changed = true;
+            delta.removed.push(EntryKey {
+                category: Category::Basic,
+                name: String::new(),
+            });
+        },
+        (Some(_), Some(_)) => delta.unchanged_count += 1,
+        (None, None) => {},
+    }
+    for cat in SECTION_CATEGORIES {
+        diff_section(
+            &cat,
+            section_map(stored, &cat),
+            section_map(candidate, &cat),
+            &mut delta,
+        );
+    }
+    delta
+}
+
+fn render_pretty_snapshot_toml(conf: &PingapTomlConfig) -> Option<String> {
+    let raw = toml::to_string_pretty(conf).ok()?;
+    Some(pingap_util::toml_omit_empty_value(&raw).unwrap_or(raw))
+}
+
+fn build_snapshot_item(
+    source: &str,
+    remark: &str,
+    hash: String,
+    lines: usize,
+    canonical_toml: String,
+) -> ConfigSnapshot {
+    let created_at = pingap_core::now_sec();
+    let seq = SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
+    ConfigSnapshot {
+        id: format!("{created_at}-{seq}"),
+        created_at,
+        source: source.to_string(),
+        remark: remark.to_string(),
+        hash,
+        lines,
+        toml: canonical_toml,
+    }
+}
+
 pub struct ConfigManager {
     storage: Arc<dyn Storage>,
     mode: ConfigMode,
@@ -526,13 +720,27 @@ pub struct ConfigManager {
     /// The hash of `current_config`, worked out when it is set; `None`
     /// until a configuration has been.
     current_hash: ArcSwapOption<String>,
-    // Serializes read-modify-write config mutations (update/delete/save_all)
+    // Serializes read-modify-write config mutations (update/delete/save_all/begin_write)
     // so concurrent admin/ACME writes to the same storage file cannot clobber
     // each other's changes.
     write_lock: tokio::sync::Mutex<()>,
     // Held by whoever reads the running configuration to write it back
     // changed, see `lock_current_config`.
     current_lock: tokio::sync::Mutex<()>,
+    /// In-memory snapshot ring buffer used when the backend does not persist
+    /// snapshots or when persisted snapshot writes fail transiently.
+    memory_snapshots: std::sync::RwLock<VecDeque<ConfigSnapshot>>,
+}
+
+/// Exclusive write-locked configuration transaction capturing the baseline
+/// stored document and optional per-key backend revisions.
+pub struct ConfigWriteTx<'a> {
+    manager: &'a ConfigManager,
+    _guard: tokio::sync::MutexGuard<'a, ()>,
+    stored: PingapTomlConfig,
+    stored_healthy: bool,
+    stored_error: Option<String>,
+    revisions: Option<BTreeMap<String, u64>>,
 }
 
 impl ConfigManager {
@@ -544,6 +752,7 @@ impl ConfigManager {
             current_hash: ArcSwapOption::const_empty(),
             write_lock: tokio::sync::Mutex::new(()),
             current_lock: tokio::sync::Mutex::new(()),
+            memory_snapshots: std::sync::RwLock::new(VecDeque::new()),
         }
     }
     pub fn support_observer(&self) -> bool {
@@ -897,7 +1106,7 @@ impl ConfigManager {
         // that are retired next.
         {
             let _guard = self.write_lock.lock().await;
-            self.save_all_locked(&config).await?;
+            self.save_all_locked(&config, true).await?;
         }
         let mut retired = Vec::with_capacity(stale.len());
         for key in stale {
@@ -908,10 +1117,14 @@ impl ConfigManager {
     pub async fn save_all(&self, config: &PingapTomlConfig) -> Result<()> {
         let _guard = self.write_lock.lock().await;
         self.refuse_duplicating_write(None, None).await?;
-        self.save_all_locked(config).await
+        self.save_all_locked(config, false).await
     }
     /// [`ConfigManager::save_all`], by who holds the write lock.
-    async fn save_all_locked(&self, config: &PingapTomlConfig) -> Result<()> {
+    async fn save_all_locked(
+        &self,
+        config: &PingapTomlConfig,
+        write_all: bool,
+    ) -> Result<()> {
         match self.mode {
             ConfigMode::Single => {
                 self.storage
@@ -941,10 +1154,21 @@ impl ConfigManager {
                 }
             },
             ConfigMode::MultiByItem => {
-                // What is stored now, to find the items the new config no
-                // longer has. A storage that does not load has nothing to
-                // compare with, and is simply written over.
                 let existing = self.load_all().await.ok();
+                if !write_all && let Some(ref existing) = existing {
+                    let delta = compute_toml_delta(existing, config);
+                    for item in delta.added.iter().chain(delta.updated.iter()) {
+                        let key = self.get_key(&item.category, &item.name)?;
+                        let value =
+                            config.get_toml(&item.category, &item.name)?;
+                        self.storage.save(&key, &value).await?;
+                    }
+                    for item in &delta.removed {
+                        let key = self.get_key(&item.category, &item.name)?;
+                        self.storage.delete(&key).await?;
+                    }
+                    return Ok(());
+                }
                 let basic_config = config.get_toml(&Category::Basic, "")?;
                 self.storage
                     .save(&self.get_key(&Category::Basic, "")?, &basic_config)
@@ -1358,6 +1582,643 @@ impl ConfigManager {
         }
         let key = self.get_key(&category, name)?;
         self.storage.fetch_history(&key).await
+    }
+
+    pub fn mode(&self) -> &ConfigMode {
+        &self.mode
+    }
+
+    fn record_memory_snapshot(
+        &self,
+        source: &str,
+        remark: &str,
+        hash: String,
+        lines: usize,
+        canonical_toml: String,
+        dedup_auto: bool,
+    ) -> ConfigSnapshot {
+        let mut guard = self
+            .memory_snapshots
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if dedup_auto
+            && let Some(front) = guard.front()
+            && front.source != "manual"
+            && front.hash == hash
+        {
+            return front.clone();
+        }
+        let item =
+            build_snapshot_item(source, remark, hash, lines, canonical_toml);
+        guard.push_front(item.clone());
+        guard.truncate(MAX_CONFIG_SNAPSHOTS);
+        item
+    }
+
+    /// Captures a full-config snapshot from `stored` (skipping empty docs).
+    /// Persists via [`Storage::save_snapshot`] when supported, falling back to
+    /// the manager's bounded in-memory ring buffer on backends without snapshot
+    /// support or transient persistence errors.
+    pub async fn record_snapshot_from_toml(
+        &self,
+        stored: &PingapTomlConfig,
+        source: &str,
+        remark: &str,
+        dedup_auto: bool,
+    ) -> Option<ConfigSnapshot> {
+        if stored.is_empty() {
+            return None;
+        }
+        let canonical_toml = render_pretty_snapshot_toml(stored)?;
+        let lines = canonical_toml.lines().count();
+        let digest = hex::encode(Sha256::digest(canonical_toml.as_bytes()));
+        let hash = digest.get(..12).unwrap_or(&digest).to_string();
+
+        if self.support_snapshots() {
+            let existing = self.load_snapshots().await.unwrap_or_else(|e| {
+                tracing::warn!(
+                    error = %e,
+                    "load persisted snapshots fail"
+                );
+                Vec::new()
+            });
+            if dedup_auto
+                && let Some(front) = existing.first()
+                && front.source != "manual"
+                && front.hash == hash
+            {
+                return Some(front.clone());
+            }
+            let item = build_snapshot_item(
+                source,
+                remark,
+                hash.clone(),
+                lines,
+                canonical_toml.clone(),
+            );
+            match self.save_snapshot(&item, MAX_CONFIG_SNAPSHOTS).await {
+                Ok(()) => return Some(item),
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "save config snapshot fail, falling back to in-memory ring"
+                    );
+                },
+            }
+        }
+
+        Some(self.record_memory_snapshot(
+            source,
+            remark,
+            hash,
+            lines,
+            canonical_toml,
+            dedup_auto,
+        ))
+    }
+
+    /// Captures a snapshot of the currently stored configuration.
+    pub async fn record_current_snapshot(
+        &self,
+        source: &str,
+        remark: &str,
+        dedup_auto: bool,
+    ) -> Option<ConfigSnapshot> {
+        let stored = self.load_all().await.ok()?;
+        self.record_snapshot_from_toml(&stored, source, remark, dedup_auto)
+            .await
+    }
+
+    /// Lists up to [`MAX_CONFIG_SNAPSHOTS`] newest-first snapshots, masking
+    /// sensitive fields when `read_only` is `true`.
+    pub async fn list_snapshots(&self, read_only: bool) -> Vec<ConfigSnapshot> {
+        let fallback_items: Vec<ConfigSnapshot> = self
+            .memory_snapshots
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect();
+
+        let items = if self.support_snapshots() {
+            let mut persisted = match self.load_snapshots().await {
+                Ok(list) => list,
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "load persisted snapshots fail"
+                    );
+                    Vec::new()
+                },
+            };
+            if !fallback_items.is_empty() {
+                let mut seen: HashSet<String> =
+                    persisted.iter().map(|item| item.id.clone()).collect();
+                for item in fallback_items {
+                    if seen.insert(item.id.clone()) {
+                        persisted.push(item);
+                    }
+                }
+                persisted.sort_by(cmp_snapshots_newest_first);
+                persisted.truncate(MAX_CONFIG_SNAPSHOTS);
+            }
+            persisted
+        } else {
+            fallback_items
+        };
+
+        items
+            .into_iter()
+            .map(|item| {
+                if read_only {
+                    ConfigSnapshot {
+                        toml: mask_snapshot_toml(&item.toml),
+                        ..item
+                    }
+                } else {
+                    item
+                }
+            })
+            .collect()
+    }
+
+    /// Looks up a single snapshot by ID (persisted store first, then memory ring).
+    pub async fn get_snapshot(&self, id: &str) -> Option<ConfigSnapshot> {
+        if self.support_snapshots()
+            && let Ok(items) = self.load_snapshots().await
+            && let Some(found) = items.into_iter().find(|item| item.id == id)
+        {
+            return Some(found);
+        }
+        self.memory_snapshots
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|item| item.id == id)
+            .cloned()
+    }
+
+    /// Acquires `write_lock`, loads the full stored document (plus per-item
+    /// backend revisions when supported), and returns an RAII transaction guard.
+    pub async fn begin_write(&self) -> Result<ConfigWriteTx<'_>> {
+        let guard = self.write_lock.lock().await;
+        self.ensure_writable()?;
+
+        let (parsed, revisions) = match self.storage.fetch_all_entries().await?
+        {
+            Some(entries) => {
+                let mut revs = BTreeMap::new();
+                let mut raw = String::new();
+                for (k, entry) in &entries {
+                    revs.insert(k.clone(), entry.revision.unwrap_or(0));
+                    if let Some(ref val) = entry.value {
+                        if !raw.is_empty() {
+                            raw.push('\n');
+                        }
+                        raw.push_str(val);
+                    }
+                }
+                (PingapTomlConfig::from_toml(&raw), Some(revs))
+            },
+            None => {
+                let res = match self.load_all_raw().await {
+                    Ok(raw) => PingapTomlConfig::from_toml(&raw),
+                    Err(e) => Err(e),
+                };
+                (res, None)
+            },
+        };
+
+        let (stored, stored_healthy, stored_error) = match parsed {
+            Ok(doc) => (doc, true, None),
+            Err(err) => {
+                (PingapTomlConfig::default(), false, Some(err.to_string()))
+            },
+        };
+
+        Ok(ConfigWriteTx {
+            manager: self,
+            _guard: guard,
+            stored,
+            stored_healthy,
+            stored_error,
+            revisions,
+        })
+    }
+}
+
+fn candidate_storage_keys(
+    manager: &ConfigManager,
+    candidate: &PingapTomlConfig,
+) -> Result<HashSet<String>> {
+    let mut keys = HashSet::new();
+    if candidate.basic.is_some() {
+        keys.insert(manager.get_key(&Category::Basic, "")?);
+    }
+    for cat in SECTION_CATEGORIES {
+        if let Some(map) = section_map(candidate, &cat) {
+            for name in map.keys() {
+                keys.insert(manager.get_key(&cat, name)?);
+            }
+        }
+    }
+    Ok(keys)
+}
+
+fn collect_cas_guards(
+    manager: &ConfigManager,
+    revisions: &BTreeMap<String, u64>,
+    ops: &[StorageDeltaOp],
+    conditions: &[(Category, String, EntryCondition)],
+) -> Result<Vec<StorageRevisionGuard>> {
+    let mut keys = std::collections::BTreeSet::new();
+    for op in ops {
+        match op {
+            StorageDeltaOp::Put { key, .. }
+            | StorageDeltaOp::Delete { key } => {
+                keys.insert(key.clone());
+            },
+        }
+    }
+    for (cat, name, _) in conditions {
+        keys.insert(manager.get_key(cat, name)?);
+    }
+    Ok(keys
+        .into_iter()
+        .map(|key| {
+            let expected_revision = revisions.get(&key).copied().unwrap_or(0);
+            StorageRevisionGuard {
+                key,
+                expected_revision,
+            }
+        })
+        .collect())
+}
+
+impl ConfigWriteTx<'_> {
+    pub fn stored(&self) -> &PingapTomlConfig {
+        &self.stored
+    }
+
+    pub fn is_stored_healthy(&self) -> bool {
+        self.stored_healthy
+    }
+
+    pub fn stored_error(&self) -> Option<&str> {
+        self.stored_error.as_deref()
+    }
+
+    pub fn mode(&self) -> &ConfigMode {
+        &self.manager.mode
+    }
+
+    /// Requires a healthy, parseable stored baseline document before performing
+    /// an incremental mutation outside `MultiByItem` single-file repair.
+    pub fn require_stored(&self) -> Result<&PingapTomlConfig> {
+        if self.stored_healthy {
+            Ok(&self.stored)
+        } else {
+            Err(Error::Invalid {
+                message: self.stored_error.clone().unwrap_or_else(|| {
+                    "invalid stored configuration".to_string()
+                }),
+            })
+        }
+    }
+
+    /// Verifies every optimistic-concurrency precondition against `self.stored`.
+    pub fn check_conditions(
+        &self,
+        conditions: &[(Category, String, EntryCondition)],
+    ) -> Result<()> {
+        for (cat, name, cond) in conditions {
+            check_entry_condition(&self.stored, cat, name, cond)?;
+        }
+        Ok(())
+    }
+
+    /// Loads just one canonical entry in `ConfigMode::MultiByItem` for repairing
+    /// an entry when another file in the directory fails full-document parsing.
+    pub async fn fetch_item_entry(
+        &self,
+        category: &Category,
+        name: &str,
+    ) -> Result<Option<Value>> {
+        let key = self.manager.get_key(category, name)?;
+        let entry = self.manager.storage.fetch_entry(&key).await?;
+        let Some(raw) = entry.value else {
+            return Ok(None);
+        };
+        let doc = PingapTomlConfig::from_toml(&raw)?;
+        Ok(doc.get(category, name).cloned())
+    }
+
+    /// Commits a single-entry repair in `ConfigMode::MultiByItem` when the full
+    /// store did not parse cleanly (`!self.is_stored_healthy()`).
+    pub async fn commit_raw_item_repair(
+        self,
+        category: Category,
+        name: &str,
+        value: Option<&Value>,
+        condition: Option<&EntryCondition>,
+    ) -> Result<CommitReceipt> {
+        if self.manager.mode != ConfigMode::MultiByItem {
+            return Err(Error::Invalid {
+                message: self.stored_error.unwrap_or_else(|| {
+                    "stored configuration does not parse".to_string()
+                }),
+            });
+        }
+        let key = self.manager.get_key(&category, name)?;
+        self.manager
+            .refuse_duplicating_write(Some(&category), Some(name))
+            .await?;
+
+        let mut guards = Vec::new();
+        if let Some(cond) = condition {
+            let current = self.manager.storage.fetch_entry(&key).await?;
+            let doc = PingapTomlConfig::from_toml(
+                current.value.as_deref().unwrap_or(""),
+            )
+            .unwrap_or_default();
+            check_entry_condition(&doc, &category, name, cond)?;
+            if let Some(rev) = current.revision {
+                guards.push(StorageRevisionGuard {
+                    key: key.clone(),
+                    expected_revision: rev,
+                });
+            }
+        } else if let Some(ref revs) = self.revisions {
+            guards.push(StorageRevisionGuard {
+                key: key.clone(),
+                expected_revision: revs.get(&key).copied().unwrap_or(0),
+            });
+        }
+
+        let op = match value {
+            Some(val) => StorageDeltaOp::Put {
+                key: key.clone(),
+                value: format_item_toml_config(val, &category, name)?,
+            },
+            None => StorageDeltaOp::Delete { key: key.clone() },
+        };
+        if self
+            .manager
+            .storage
+            .commit_cas_delta(&guards, &[op])
+            .await?
+            == CasCommitOutcome::Conflict
+        {
+            let latest = self.manager.storage.fetch_entry(&key).await?;
+            let doc = PingapTomlConfig::from_toml(
+                latest.value.as_deref().unwrap_or(""),
+            )
+            .unwrap_or_default();
+            if let Some(cond) = condition {
+                return Err(entry_conflict_error(&doc, &category, name, cond));
+            }
+            return Err(Error::Conflict {
+                detail: Box::new(ConflictDetail {
+                    category: category.clone(),
+                    name: name.to_string(),
+                    expected_digest: String::new(),
+                    current_digest: entry_digest_from_toml(
+                        &category,
+                        doc.get(&category, name),
+                    ),
+                    current_value: doc.get(&category, name).cloned(),
+                }),
+            });
+        }
+        let mut delta = ConfigDelta {
+            basic_changed: category == Category::Basic,
+            ..Default::default()
+        };
+        let entry_key = EntryKey {
+            category,
+            name: name.to_string(),
+        };
+        if value.is_some() {
+            delta.updated.push(entry_key);
+        } else {
+            delta.removed.push(entry_key);
+        }
+        Ok(CommitReceipt {
+            changed: true,
+            basic_changed: delta.basic_changed,
+            delta,
+            snapshot: None,
+        })
+    }
+
+    async fn resolve_cas_conflict(
+        &self,
+        delta: &ConfigDelta,
+        conditions: &[(Category, String, EntryCondition)],
+    ) -> Error {
+        let latest = self.manager.load_all().await.unwrap_or_default();
+        for (cat, name, cond) in conditions {
+            if let Err(err) = check_entry_condition(&latest, cat, name, cond) {
+                return err;
+            }
+        }
+        let candidate_keys = delta
+            .updated
+            .iter()
+            .chain(delta.added.iter())
+            .chain(delta.removed.iter());
+        let chosen = candidate_keys
+            .clone()
+            .find(|k| {
+                latest.get(&k.category, &k.name)
+                    != self.stored.get(&k.category, &k.name)
+            })
+            .or_else(|| candidate_keys.clone().next())
+            .cloned()
+            .unwrap_or(EntryKey {
+                category: Category::Basic,
+                name: String::new(),
+            });
+        let raw_latest = latest.get(&chosen.category, &chosen.name);
+        let raw_stored = self.stored.get(&chosen.category, &chosen.name);
+        Error::Conflict {
+            detail: Box::new(ConflictDetail {
+                category: chosen.category.clone(),
+                name: chosen.name,
+                expected_digest: entry_digest_from_toml(
+                    &chosen.category,
+                    raw_stored,
+                )
+                .unwrap_or_default(),
+                current_digest: entry_digest_from_toml(
+                    &chosen.category,
+                    raw_latest,
+                ),
+                current_value: raw_latest.cloned(),
+            }),
+        }
+    }
+
+    async fn commit_multi_by_item(
+        &self,
+        candidate: &PingapTomlConfig,
+        delta: &ConfigDelta,
+        options: &CommitOptions<'_>,
+    ) -> Result<bool> {
+        let mut ops = Vec::new();
+        for item in delta.added.iter().chain(delta.updated.iter()) {
+            let key = self.manager.get_key(&item.category, &item.name)?;
+            let value = candidate.get_toml(&item.category, &item.name)?;
+            ops.push(StorageDeltaOp::Put { key, value });
+        }
+        for item in &delta.removed {
+            let key = self.manager.get_key(&item.category, &item.name)?;
+            ops.push(StorageDeltaOp::Delete { key });
+        }
+        if !self.stored_healthy && options.full_replacement {
+            let keep = candidate_storage_keys(self.manager, candidate)?;
+            let existing: Vec<String> = match &self.revisions {
+                Some(revs) => revs.keys().cloned().collect(),
+                None => self.manager.storage.list_keys("").await?,
+            };
+            for key in existing {
+                if self.manager.is_canonical_key(&key) && !keep.contains(&key) {
+                    ops.push(StorageDeltaOp::Delete { key });
+                }
+            }
+        }
+        let guards = match &self.revisions {
+            Some(revs) => collect_cas_guards(
+                self.manager,
+                revs,
+                &ops,
+                options.conditions,
+            )?,
+            None => Vec::new(),
+        };
+        if ops.is_empty() && guards.is_empty() {
+            return Ok(false);
+        }
+        let wrote = !ops.is_empty();
+        if self.manager.storage.commit_cas_delta(&guards, &ops).await?
+            == CasCommitOutcome::Conflict
+        {
+            return Err(self
+                .resolve_cas_conflict(delta, options.conditions)
+                .await);
+        }
+        Ok(wrote)
+    }
+
+    async fn check_duplicating_writes(
+        &self,
+        delta: &ConfigDelta,
+        full_replacement: bool,
+    ) -> Result<()> {
+        if full_replacement {
+            return self.manager.refuse_duplicating_write(None, None).await;
+        }
+        for item in delta
+            .added
+            .iter()
+            .chain(delta.updated.iter())
+            .chain(delta.removed.iter())
+        {
+            self.manager
+                .refuse_duplicating_write(
+                    Some(&item.category),
+                    Some(&item.name),
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Re-verifies `options.conditions`, computes the item-level delta,
+    /// writes only modified keys (atomically via revision CAS on etcd), and
+    /// captures `options.pre_snapshot` from the locked baseline when requested.
+    pub async fn commit(
+        self,
+        candidate: &PingapTomlConfig,
+        options: CommitOptions<'_>,
+    ) -> Result<CommitReceipt> {
+        if self.stored_healthy {
+            self.check_conditions(options.conditions)?;
+        }
+        let delta = compute_toml_delta(&self.stored, candidate);
+        self.check_duplicating_writes(&delta, options.full_replacement)
+            .await?;
+
+        let changed = match self.manager.mode {
+            ConfigMode::Single => {
+                if !delta.is_empty() || !self.stored_healthy {
+                    self.manager
+                        .storage
+                        .save(
+                            &self.manager.get_key(&Category::Basic, "")?,
+                            &to_string_pretty(candidate)?,
+                        )
+                        .await?;
+                    true
+                } else {
+                    false
+                }
+            },
+            ConfigMode::MultiByType => {
+                let mut dirty_cats = HashSet::new();
+                for item in delta
+                    .added
+                    .iter()
+                    .chain(delta.updated.iter())
+                    .chain(delta.removed.iter())
+                {
+                    dirty_cats.insert(item.category.clone());
+                }
+                let categories: Vec<Category> =
+                    if !self.stored_healthy && options.full_replacement {
+                        std::iter::once(Category::Basic)
+                            .chain(SECTION_CATEGORIES)
+                            .collect()
+                    } else {
+                        dirty_cats.into_iter().collect()
+                    };
+                let wrote = !categories.is_empty();
+                for cat in categories {
+                    let value = candidate.get_category_toml(&cat)?;
+                    self.manager
+                        .storage
+                        .save(&self.manager.get_key(&cat, "")?, &value)
+                        .await?;
+                }
+                wrote
+            },
+            ConfigMode::MultiByItem => {
+                self.commit_multi_by_item(candidate, &delta, &options)
+                    .await?
+            },
+        };
+
+        let snapshot = if self.stored_healthy
+            && let Some(spec) = options.pre_snapshot
+        {
+            self.manager
+                .record_snapshot_from_toml(
+                    &self.stored,
+                    spec.source,
+                    spec.remark,
+                    spec.dedup_auto,
+                )
+                .await
+        } else {
+            None
+        };
+
+        Ok(CommitReceipt {
+            changed,
+            basic_changed: delta.basic_changed,
+            delta,
+            snapshot,
+        })
     }
 }
 
@@ -3616,5 +4477,393 @@ addrs = ["127.0.0.1:7080"]
             .unwrap();
         assert_eq!(vec![snap_e], etcd_b.load_snapshots().await.unwrap());
         crate::etcd_storage::test_cleanup_etcd_prefix(&etcd_url).await;
+    }
+
+    #[tokio::test]
+    async fn test_manager_snapshots_ring_fallback_and_masking() {
+        let mgr = new_memory_config_manager(
+            "[basic]\nwebhook_secret = \"mem-sec\"\n",
+            None,
+        );
+        let stored = mgr.load_all().await.unwrap();
+        let snap1 = mgr
+            .record_snapshot_from_toml(&stored, "manual", "first", false)
+            .await
+            .unwrap();
+        let snap2 = mgr
+            .record_current_snapshot("before_update", "auto", true)
+            .await
+            .unwrap();
+        assert_ne!(snap1.id, snap2.id);
+
+        // Dedups identical consecutive auto-snapshot.
+        let snap3 = mgr
+            .record_current_snapshot("before_update", "auto2", true)
+            .await
+            .unwrap();
+        assert_eq!(snap2.id, snap3.id);
+
+        let rw_list = mgr.list_snapshots(false).await;
+        assert_eq!(2, rw_list.len());
+        assert!(rw_list[0].toml.contains("mem-sec"));
+
+        let ro_list = mgr.list_snapshots(true).await;
+        assert_eq!(2, ro_list.len());
+        assert!(!ro_list[0].toml.contains("mem-sec"));
+        assert!(ro_list[0].toml.contains("crc32:"));
+        assert_eq!(Some(snap1.clone()), mgr.get_snapshot(&snap1.id).await);
+
+        // Masking snapshot with includes and partial/broken includes.
+        let with_includes = r#"[basic]
+name = "pingap"
+webhook_secret = "wh-include-secret"
+
+[storages.shared_pool]
+category = "config"
+value = 'addrs = ["127.0.0.1:9001"]'
+
+[upstreams.u_inc]
+includes = ["shared_pool"]
+"#;
+        let masked_inc = mask_snapshot_toml(with_includes);
+        assert!(masked_inc.contains("127.0.0.1:9001"));
+        assert!(!masked_inc.contains("wh-include-secret"));
+        assert!(masked_inc.contains("crc32:"));
+    }
+
+    #[tokio::test]
+    async fn test_begin_write_delta_multi_by_item_preserves_untouched_history()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("conf");
+        std::fs::create_dir_all(&root).unwrap();
+        let url =
+            format!("{}?separation=true&enable_history=true", root.display());
+        let mgr = new_file_config_manager(&url).unwrap();
+
+        let init = PingapTomlConfig::from_toml(
+            r#"
+[basic]
+name = "gw"
+
+[upstreams.u_keep]
+addrs = ["127.0.0.1:9001"]
+
+[upstreams.u_edit]
+addrs = ["127.0.0.1:9002"]
+
+[upstreams.u_drop]
+addrs = ["127.0.0.1:9003"]
+"#,
+        )
+        .unwrap();
+        mgr.save_all(&init).await.unwrap();
+
+        // Record modify timestamps / histories after initial seed.
+        assert!(
+            mgr.history(Category::Upstream, "u_keep")
+                .await
+                .unwrap()
+                .unwrap_or_default()
+                .is_empty()
+        );
+
+        let tx = mgr.begin_write().await.unwrap();
+        let mut candidate = tx.stored().clone();
+        candidate.update(
+            &Category::Upstream,
+            "u_edit",
+            toml::from_str::<Value>("addrs = [\"127.0.0.1:9022\"]").unwrap(),
+        );
+        candidate.update(
+            &Category::Upstream,
+            "u_add",
+            toml::from_str::<Value>("addrs = [\"127.0.0.1:9004\"]").unwrap(),
+        );
+        candidate.delete(&Category::Upstream, "u_drop");
+
+        let receipt = tx
+            .commit(
+                &candidate,
+                CommitOptions {
+                    conditions: &[],
+                    pre_snapshot: Some(SnapshotSpec {
+                        source: "before_batch",
+                        remark: "partial",
+                        dedup_auto: true,
+                    }),
+                    full_replacement: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(true, receipt.changed);
+        assert_eq!(false, receipt.basic_changed);
+        assert_eq!(1, receipt.delta.added.len());
+        assert_eq!(1, receipt.delta.updated.len());
+        assert_eq!(1, receipt.delta.removed.len());
+
+        // Untouched items (`u_keep`, `basic`) must NOT have been rewritten or gained history.
+        assert_eq!(
+            0,
+            mgr.history(Category::Upstream, "u_keep")
+                .await
+                .unwrap()
+                .unwrap_or_default()
+                .len()
+        );
+        assert_eq!(
+            0,
+            mgr.history(Category::Basic, "")
+                .await
+                .unwrap()
+                .unwrap_or_default()
+                .len()
+        );
+        // Modified item `u_edit` HAS its prior version in history.
+        assert_eq!(
+            1,
+            mgr.history(Category::Upstream, "u_edit")
+                .await
+                .unwrap()
+                .unwrap_or_default()
+                .len()
+        );
+    }
+
+    struct SimulatedCasStorage {
+        entries: std::sync::Mutex<BTreeMap<String, (String, u64)>>,
+        next_rev: std::sync::atomic::AtomicU64,
+        lease_held: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        last_guard_count: std::sync::atomic::AtomicUsize,
+        race_once_key: std::sync::Mutex<Option<String>>,
+    }
+
+    impl SimulatedCasStorage {
+        fn new(initial: Vec<(&str, &str)>) -> Self {
+            let mut map = BTreeMap::new();
+            let mut rev = 1u64;
+            for (k, v) in initial {
+                map.insert(k.to_string(), (v.to_string(), rev));
+                rev += 1;
+            }
+            Self {
+                entries: std::sync::Mutex::new(map),
+                next_rev: std::sync::atomic::AtomicU64::new(rev),
+                lease_held: std::sync::Arc::new(
+                    std::sync::atomic::AtomicBool::new(false),
+                ),
+                last_guard_count: std::sync::atomic::AtomicUsize::new(0),
+                race_once_key: std::sync::Mutex::new(None),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Storage for SimulatedCasStorage {
+        async fn fetch(&self, key: &str) -> Result<String> {
+            let map = self.entries.lock().unwrap();
+            if key.is_empty() {
+                return Ok(map
+                    .values()
+                    .map(|(v, _)| v.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n"));
+            }
+            Ok(map.get(key).map(|(v, _)| v.clone()).unwrap_or_default())
+        }
+        async fn save(&self, key: &str, value: &str) -> Result<()> {
+            let rev = self.next_rev.fetch_add(1, Ordering::SeqCst);
+            self.entries
+                .lock()
+                .unwrap()
+                .insert(key.to_string(), (value.to_string(), rev));
+            Ok(())
+        }
+        async fn delete(&self, key: &str) -> Result<()> {
+            self.entries.lock().unwrap().remove(key);
+            Ok(())
+        }
+        async fn try_acquire_lock(
+            &self,
+            _key: &str,
+            _ttl: std::time::Duration,
+        ) -> Result<Option<crate::StorageLock>> {
+            if self.lease_held.swap(true, Ordering::SeqCst) {
+                return Ok(None);
+            }
+            let flag = self.lease_held.clone();
+            let dummy = tokio::spawn(async {});
+            Ok(Some(crate::StorageLock::new(
+                Box::pin(async move {
+                    flag.store(false, Ordering::SeqCst);
+                }),
+                dummy.abort_handle(),
+            )))
+        }
+        async fn fetch_all_entries(
+            &self,
+        ) -> Result<Option<BTreeMap<String, crate::StoredEntry>>> {
+            let map = self.entries.lock().unwrap();
+            Ok(Some(
+                map.iter()
+                    .map(|(k, (v, r))| {
+                        (
+                            k.clone(),
+                            crate::StoredEntry {
+                                value: Some(v.clone()),
+                                revision: Some(*r),
+                            },
+                        )
+                    })
+                    .collect(),
+            ))
+        }
+        async fn commit_cas_delta(
+            &self,
+            guards: &[StorageRevisionGuard],
+            ops: &[StorageDeltaOp],
+        ) -> Result<CasCommitOutcome> {
+            self.last_guard_count.store(guards.len(), Ordering::SeqCst);
+            if let Some(race_key) = self.race_once_key.lock().unwrap().take() {
+                let rev = self.next_rev.fetch_add(1, Ordering::SeqCst);
+                let mut map = self.entries.lock().unwrap();
+                if let Some((val, _)) = map.get(&race_key).cloned() {
+                    map.insert(race_key, (val, rev));
+                }
+            }
+            if guards.len() > 64 || ops.len() > 64 {
+                let lock = self
+                    .try_acquire_lock("txn", std::time::Duration::from_secs(5))
+                    .await?
+                    .expect("lease lock");
+                let outcome = {
+                    let mut map = self.entries.lock().unwrap();
+                    let conflict = guards.iter().any(|g| {
+                        map.get(&g.key).map_or(0, |(_, r)| *r)
+                            != g.expected_revision
+                    });
+                    if conflict {
+                        CasCommitOutcome::Conflict
+                    } else {
+                        for op in ops {
+                            match op {
+                                StorageDeltaOp::Put { key, value } => {
+                                    let r = self
+                                        .next_rev
+                                        .fetch_add(1, Ordering::SeqCst);
+                                    map.insert(key.clone(), (value.clone(), r));
+                                },
+                                StorageDeltaOp::Delete { key } => {
+                                    map.remove(key);
+                                },
+                            }
+                        }
+                        CasCommitOutcome::Committed
+                    }
+                };
+                lock.release().await;
+                return Ok(outcome);
+            }
+            let mut map = self.entries.lock().unwrap();
+            for g in guards {
+                let cur = map.get(&g.key).map_or(0, |(_, r)| *r);
+                if cur != g.expected_revision {
+                    return Ok(CasCommitOutcome::Conflict);
+                }
+            }
+            for op in ops {
+                match op {
+                    StorageDeltaOp::Put { key, value } => {
+                        let r = self.next_rev.fetch_add(1, Ordering::SeqCst);
+                        map.insert(key.clone(), (value.clone(), r));
+                    },
+                    StorageDeltaOp::Delete { key } => {
+                        map.remove(key);
+                    },
+                }
+            }
+            Ok(CasCommitOutcome::Committed)
+        }
+    }
+
+    #[tokio::test]
+    async fn test_begin_write_cas_conflict_and_large_delta() {
+        let storage = Arc::new(SimulatedCasStorage::new(vec![
+            (
+                "upstreams/u1.toml",
+                "[upstreams.u1]\naddrs = [\"127.0.0.1:9001\"]\n",
+            ),
+            (
+                "upstreams/u2.toml",
+                "[upstreams.u2]\naddrs = [\"127.0.0.1:9002\"]\n",
+            ),
+        ]));
+        let mgr = ConfigManager::new(storage.clone(), ConfigMode::MultiByItem);
+
+        // 1. Concurrent modification of u1 aborts entire multi-key commit with Error::Conflict (zero partial writes).
+        let tx = mgr.begin_write().await.unwrap();
+        let mut cand = tx.stored().clone();
+        cand.update(
+            &Category::Upstream,
+            "u1",
+            toml::from_str::<Value>("addrs = [\"127.0.0.1:9101\"]").unwrap(),
+        );
+        cand.update(
+            &Category::Upstream,
+            "u2",
+            toml::from_str::<Value>("addrs = [\"127.0.0.1:9102\"]").unwrap(),
+        );
+        *storage.race_once_key.lock().unwrap() =
+            Some("upstreams/u1.toml".to_string());
+        let err = tx
+            .commit(
+                &cand,
+                CommitOptions {
+                    conditions: &[],
+                    pre_snapshot: None,
+                    full_replacement: false,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Conflict { .. }), "{err}");
+        let stored_after_conflict = mgr.load_all().await.unwrap();
+        assert_eq!(
+            r#"["127.0.0.1:9002"]"#,
+            stored_after_conflict
+                .get(&Category::Upstream, "u2")
+                .unwrap()["addrs"]
+                .to_string()
+        );
+
+        // 2. Oversized delta (> 64 keys) uses lock fallback cleanly and commits all entries.
+        let tx2 = mgr.begin_write().await.unwrap();
+        let mut big_cand = tx2.stored().clone();
+        for idx in 0..70 {
+            big_cand.update(
+                &Category::Upstream,
+                &format!("bulk_{idx}"),
+                toml::from_str::<Value>(&format!(
+                    "addrs = [\"127.0.0.1:{}\"]",
+                    10000 + idx
+                ))
+                .unwrap(),
+            );
+        }
+        let receipt = tx2
+            .commit(
+                &big_cand,
+                CommitOptions {
+                    conditions: &[],
+                    pre_snapshot: None,
+                    full_replacement: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(70, receipt.delta.added.len());
+        assert_eq!(70, storage.last_guard_count.load(Ordering::SeqCst));
+        assert_eq!(false, storage.lease_held.load(Ordering::SeqCst));
     }
 }

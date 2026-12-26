@@ -13,7 +13,8 @@
 // limitations under the License.
 
 use crate::storage::{
-    ConfigSnapshot, History, Storage, StorageLock, StoredEntry,
+    CasCommitOutcome, ConfigSnapshot, History, Storage, StorageDeltaOp,
+    StorageLock, StorageRevisionGuard, StoredEntry,
     sort_snapshots_newest_first,
 };
 use crate::{Error, EventObserver, Observer};
@@ -26,6 +27,7 @@ use etcd_client::{
 use pingap_core::{now_ms, now_sec};
 use pingap_util::path_join;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
@@ -525,6 +527,144 @@ async fn publish_event_once(
     Ok(())
 }
 
+/// Maximum number of comparisons or mutations packed into a single etcd `Txn`.
+const ETCD_MAX_TXN_OPS: usize = 64;
+
+fn build_etcd_compare(full_key: &str, expected_revision: u64) -> Compare {
+    if expected_revision == 0 {
+        Compare::create_revision(full_key.as_bytes(), CompareOp::Equal, 0)
+    } else {
+        Compare::mod_revision(
+            full_key.as_bytes(),
+            CompareOp::Equal,
+            i64::try_from(expected_revision).unwrap_or(i64::MAX),
+        )
+    }
+}
+
+fn collect_guard_revisions(
+    guards: &[StorageRevisionGuard],
+) -> Option<BTreeMap<&str, u64>> {
+    let mut map = BTreeMap::new();
+    for guard in guards {
+        if let Some(prev) =
+            map.insert(guard.key.as_str(), guard.expected_revision)
+            && prev != guard.expected_revision
+        {
+            return None;
+        }
+    }
+    Some(map)
+}
+
+fn build_cas_txn(
+    storage: &EtcdStorage,
+    guard_map: &BTreeMap<&str, u64>,
+    ops: &[StorageDeltaOp],
+) -> Txn {
+    let compares: Vec<Compare> = guard_map
+        .iter()
+        .map(|(key, rev)| build_etcd_compare(&storage.get_path(key), *rev))
+        .collect();
+    let txn_ops: Vec<TxnOp> = ops
+        .iter()
+        .map(|op| match op {
+            StorageDeltaOp::Put { key, value } => {
+                let has_prev =
+                    guard_map.get(key.as_str()).is_some_and(|r| *r > 0);
+                let opts = (storage.enable_history && has_prev)
+                    .then(|| PutOptions::new().with_prev_key());
+                TxnOp::put(
+                    storage.get_path(key).into_bytes(),
+                    value.as_bytes(),
+                    opts,
+                )
+            },
+            StorageDeltaOp::Delete { key } => {
+                TxnOp::delete(storage.get_path(key).into_bytes(), None)
+            },
+        })
+        .collect();
+    let txn = Txn::new().when(compares);
+    if txn_ops.is_empty() {
+        txn
+    } else {
+        txn.and_then(txn_ops)
+    }
+}
+
+impl EtcdStorage {
+    async fn save_txn_put_histories(
+        &self,
+        ops: &[StorageDeltaOp],
+        op_responses: &[etcd_client::TxnOpResponse],
+    ) -> Result<()> {
+        if !self.enable_history {
+            return Ok(());
+        }
+        for (op, op_resp) in ops.iter().zip(op_responses.iter()) {
+            if let (
+                StorageDeltaOp::Put { key, .. },
+                etcd_client::TxnOpResponse::Put(put_resp),
+            ) = (op, op_resp)
+                && let Some(prev_kv) = put_resp.prev_key()
+            {
+                self.save_history_kv(key, prev_kv).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn acquire_txn_lock(&self) -> Result<Option<StorageLock>> {
+        for attempt in 0..25 {
+            if let Some(lock) = self
+                .try_acquire_lock("config-write-txn", Duration::from_secs(30))
+                .await?
+            {
+                return Ok(Some(lock));
+            }
+            if attempt < 24 {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+        Ok(None)
+    }
+
+    async fn commit_delta_with_lock(
+        &self,
+        guard_map: &BTreeMap<&str, u64>,
+        ops: &[StorageDeltaOp],
+    ) -> Result<CasCommitOutcome> {
+        let Some(lock) = self.acquire_txn_lock().await? else {
+            return Ok(CasCommitOutcome::Conflict);
+        };
+        let res = async {
+            let current = self.fetch_all_entries().await?.unwrap_or_default();
+            for (key, expected) in guard_map {
+                let actual =
+                    current.get(*key).and_then(|e| e.revision).unwrap_or(0);
+                if actual != *expected {
+                    return Ok(CasCommitOutcome::Conflict);
+                }
+            }
+            for op in ops {
+                match op {
+                    StorageDeltaOp::Put { key, value } => {
+                        self.save(key, value).await?;
+                    },
+                    StorageDeltaOp::Delete { key } => {
+                        self.delete(key).await?;
+                    },
+                }
+            }
+            Ok(CasCommitOutcome::Committed)
+        }
+        .await;
+        lock.release().await;
+        res
+    }
+}
+
 #[async_trait]
 impl Storage for EtcdStorage {
     async fn fetch(&self, key: &str) -> Result<String> {
@@ -947,6 +1087,60 @@ impl Storage for EtcdStorage {
             }
         }
         Ok(())
+    }
+
+    async fn fetch_all_entries(
+        &self,
+    ) -> Result<Option<BTreeMap<String, StoredEntry>>> {
+        let prefix = as_prefix(&self.path);
+        let kvs = self.fetch_prefix(&prefix).await?;
+        let mut entries = BTreeMap::new();
+        for kv in kvs {
+            let Ok(full_key) = kv.key_str() else {
+                continue;
+            };
+            let Some(rel_key) = full_key.strip_prefix(&prefix) else {
+                continue;
+            };
+            let val = String::from_utf8_lossy(kv.value()).into_owned();
+            entries.insert(
+                rel_key.to_string(),
+                StoredEntry {
+                    value: (!val.is_empty()).then_some(val),
+                    revision: Some(kv.mod_revision().max(0) as u64),
+                },
+            );
+        }
+        Ok(Some(entries))
+    }
+
+    async fn commit_cas_delta(
+        &self,
+        guards: &[StorageRevisionGuard],
+        ops: &[StorageDeltaOp],
+    ) -> Result<CasCommitOutcome> {
+        if guards.is_empty() && ops.is_empty() {
+            return Ok(CasCommitOutcome::Committed);
+        }
+        let Some(guard_map) = collect_guard_revisions(guards) else {
+            return Ok(CasCommitOutcome::Conflict);
+        };
+        if guard_map.len() <= ETCD_MAX_TXN_OPS && ops.len() <= ETCD_MAX_TXN_OPS
+        {
+            let resp = self
+                .with_kv(|mut kv| {
+                    let txn = build_cas_txn(self, &guard_map, ops);
+                    async move { kv.txn(txn).await }
+                })
+                .await?;
+            if !resp.succeeded() {
+                return Ok(CasCommitOutcome::Conflict);
+            }
+            self.save_txn_put_histories(ops, &resp.op_responses())
+                .await?;
+            return Ok(CasCommitOutcome::Committed);
+        }
+        self.commit_delta_with_lock(&guard_map, ops).await
     }
 }
 

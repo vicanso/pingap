@@ -43,6 +43,7 @@ mod admin_cert_preflight;
 mod admin_live;
 mod admin_mcp;
 mod admin_security;
+mod config_mutation;
 mod health;
 mod stats;
 mod status_page;

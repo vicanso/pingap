@@ -16,20 +16,22 @@
 //! inspecting and managing Pingap configuration with explicit opt-in and
 //! admin-plugin / restart safety boundaries.
 
-use super::ADMIN_SERVER_PLUGIN;
 use super::admin::{
-    AdminServe, ApplyPluginPresetRequest, Identity, QuickSiteRequest,
-    admin_traffic_snapshot, audit, certificates_json, config_error_response,
-    convert_config_from_bytes, get_request_body, recent_events_from_params,
-    upstreams_status_json,
+    AdminServe, Identity, admin_traffic_snapshot, audit, certificates_json,
+    config_error_response, convert_config_from_bytes, get_request_body,
+    recent_events_from_params, upstreams_status_json,
 };
 use super::admin_cache::{
     CacheLookupRequest, CachePurgeRequest, cache_status_json,
     execute_cache_lookup, execute_cache_purge,
 };
+use super::config_mutation::{
+    ApplyPluginPresetRequest, ConfigMutator, DeleteOutcome, MutationError,
+    QuickSiteRequest, SnapshotRestoreOutcome, UpsertOutcome,
+    conflict_json_value,
+};
 use bytes::Bytes;
 use http::{HeaderValue, Method, StatusCode, header};
-use pingap_config::{Category, PingapTomlConfig, PluginConf};
 use pingap_core::HttpResponse;
 use pingora::proxy::Session;
 use serde_json::{Map, Value, json};
@@ -1353,48 +1355,6 @@ async fn call_write_tool(
     }
 }
 
-fn is_admin_category_str(value: &str) -> bool {
-    value.trim().eq_ignore_ascii_case("admin")
-}
-
-fn is_admin_plugin_toml(value: &toml::Value) -> bool {
-    value
-        .get("category")
-        .and_then(toml::Value::as_str)
-        .is_some_and(is_admin_category_str)
-}
-
-fn is_admin_plugin_json(value: &Value) -> bool {
-    value
-        .get("category")
-        .and_then(Value::as_str)
-        .is_some_and(is_admin_category_str)
-}
-
-async fn stored_plugin_is_admin(plugin: &AdminServe, name: &str) -> bool {
-    if name == ADMIN_SERVER_PLUGIN {
-        return true;
-    }
-    if let Ok(stored) = plugin.manager.load_all().await {
-        return stored
-            .plugins
-            .as_ref()
-            .and_then(|map| map.get(name))
-            .is_some_and(is_admin_plugin_toml);
-    }
-    if let Ok(Some(conf)) = plugin
-        .manager
-        .get::<PluginConf>(Category::Plugin, name)
-        .await
-    {
-        return conf
-            .get("category")
-            .and_then(toml::Value::as_str)
-            .is_some_and(is_admin_category_str);
-    }
-    false
-}
-
 fn forbid_mcp_tool(
     identity: &Identity,
     ip: &str,
@@ -1412,49 +1372,39 @@ fn forbid_mcp_tool(
     JsonRpcFailure::ok(id.clone(), -32003, message)
 }
 
-fn audit_and_map_write_result(
+fn map_mutation_error(
     identity: &Identity,
     ip: &str,
     tool_name: &str,
-    res: pingora::Result<HttpResponse>,
-    ok_payload: Option<Value>,
-) -> Value {
-    match res {
-        Ok(resp) if resp.status == StatusCode::CONFLICT => {
+    id: &Value,
+    err: MutationError,
+) -> std::result::Result<Value, JsonRpcFailure> {
+    match err {
+        MutationError::Forbidden(msg) => {
+            Err(forbid_mcp_tool(identity, ip, tool_name, id, &msg))
+        },
+        MutationError::Conflict(detail) => {
             audit(
                 identity,
                 ip,
                 &Method::POST,
                 &format!("/mcp/{tool_name}"),
-                resp.status,
+                StatusCode::CONFLICT,
             );
-            let conflict = parse_response_json(&resp);
+            let conflict = conflict_json_value(&detail);
             let text = serde_json::to_string_pretty(&conflict)
                 .unwrap_or_else(|_| "{}".to_string());
-            tool_error_text(text)
+            Ok(tool_error_text(text))
         },
-        Ok(resp) => {
+        other => {
             audit(
                 identity,
                 ip,
                 &Method::POST,
                 &format!("/mcp/{tool_name}"),
-                resp.status,
+                other.status_code(),
             );
-            let value =
-                ok_payload.unwrap_or_else(|| parse_response_json(&resp));
-            tool_ok_json(&value)
-        },
-        Err(err) => {
-            let err_resp = config_error_response(&err);
-            audit(
-                identity,
-                ip,
-                &Method::POST,
-                &format!("/mcp/{tool_name}"),
-                err_resp.status,
-            );
-            tool_error_text(response_error_message(&err_resp))
+            Ok(tool_error_text(other.message().to_string()))
         },
     }
 }
@@ -1486,14 +1436,26 @@ async fn tool_preview_config_diff(
     id: &Value,
 ) -> std::result::Result<Value, JsonRpcFailure> {
     let data = req_str(args, "data", id)?;
-    let res = plugin.import_config_from_toml(&data, true).await;
-    Ok(audit_and_map_write_result(
-        identity,
-        ip,
-        "preview_config_diff",
-        res,
-        None,
-    ))
+    match ConfigMutator::mcp(&plugin.manager)
+        .preview_diff(&data)
+        .await
+    {
+        Ok(diff) => {
+            audit(
+                identity,
+                ip,
+                &Method::POST,
+                "/mcp/preview_config_diff",
+                StatusCode::OK,
+            );
+            Ok(tool_ok_json(
+                &serde_json::to_value(&diff).unwrap_or_default(),
+            ))
+        },
+        Err(err) => {
+            map_mutation_error(identity, ip, "preview_config_diff", id, err)
+        },
+    }
 }
 
 async fn tool_upsert_config(
@@ -1521,47 +1483,43 @@ async fn tool_upsert_config(
         ));
     };
     let dry_run = opt_bool(args, "dry_run", id)?;
-    if category == "plugin"
-        && (is_admin_plugin_json(config_val)
-            || stored_plugin_is_admin(plugin, &name).await)
-    {
-        return Err(forbid_mcp_tool(
-            identity,
-            ip,
-            "upsert_config",
-            id,
-            "Forbidden: admin plugins cannot be created or modified via MCP",
-        ));
-    }
     let buf = serde_json::to_vec(config_val).map_err(|e| {
         JsonRpcFailure::ok(id.clone(), -32602, format!("Invalid params: {e}"))
     })?;
     let condition = parse_expected_digest(args, id)?;
-    let res = plugin
-        .update_config_from_bytes_with_condition(
-            &category,
-            &name,
-            &buf,
-            dry_run,
-            condition.as_ref(),
-        )
-        .await;
-    let digest = res.as_ref().ok().and_then(response_etag);
-    let ok_payload = (!dry_run).then(|| {
-        json!({
-            "saved": true,
-            "category": category,
-            "name": name,
-            "digest": digest,
-        })
-    });
-    Ok(audit_and_map_write_result(
-        identity,
-        ip,
-        "upsert_config",
-        res,
-        ok_payload,
-    ))
+    match ConfigMutator::mcp(&plugin.manager)
+        .upsert_entry(&category, &name, &buf, condition.as_ref(), dry_run)
+        .await
+    {
+        Ok(UpsertOutcome::Preview(diff)) => {
+            audit(
+                identity,
+                ip,
+                &Method::POST,
+                "/mcp/upsert_config",
+                StatusCode::OK,
+            );
+            Ok(tool_ok_json(
+                &serde_json::to_value(&diff).unwrap_or_default(),
+            ))
+        },
+        Ok(UpsertOutcome::Committed { digest }) => {
+            audit(
+                identity,
+                ip,
+                &Method::POST,
+                "/mcp/upsert_config",
+                StatusCode::NO_CONTENT,
+            );
+            Ok(tool_ok_json(&json!({
+                "saved": true,
+                "category": category,
+                "name": name,
+                "digest": digest,
+            })))
+        },
+        Err(err) => map_mutation_error(identity, ip, "upsert_config", id, err),
+    }
 }
 
 async fn tool_delete_config(
@@ -1582,43 +1540,44 @@ async fn tool_delete_config(
         ));
     }
     let dry_run = opt_bool(args, "dry_run", id)?;
-    if category == "plugin" && stored_plugin_is_admin(plugin, &name).await {
-        return Err(forbid_mcp_tool(
-            identity,
-            ip,
-            "delete_config",
-            id,
-            "Forbidden: admin plugins cannot be deleted via MCP",
-        ));
-    }
     let condition = parse_expected_digest(args, id)?;
     let effective_name = if category == "basic" && name == "basic" {
         ""
     } else {
         name.as_str()
     };
-    let res = plugin
-        .remove_config_with_condition(
-            &category,
-            effective_name,
-            dry_run,
-            condition.as_ref(),
-        )
-        .await;
-    let ok_payload = (!dry_run).then(|| {
-        json!({
-            "deleted": true,
-            "category": category,
-            "name": name,
-        })
-    });
-    Ok(audit_and_map_write_result(
-        identity,
-        ip,
-        "delete_config",
-        res,
-        ok_payload,
-    ))
+    match ConfigMutator::mcp(&plugin.manager)
+        .delete_entry(&category, effective_name, condition.as_ref(), dry_run)
+        .await
+    {
+        Ok(DeleteOutcome::Preview(diff)) => {
+            audit(
+                identity,
+                ip,
+                &Method::POST,
+                "/mcp/delete_config",
+                StatusCode::OK,
+            );
+            Ok(tool_ok_json(
+                &serde_json::to_value(&diff).unwrap_or_default(),
+            ))
+        },
+        Ok(DeleteOutcome::Committed) => {
+            audit(
+                identity,
+                ip,
+                &Method::POST,
+                "/mcp/delete_config",
+                StatusCode::NO_CONTENT,
+            );
+            Ok(tool_ok_json(&json!({
+                "deleted": true,
+                "category": category,
+                "name": name,
+            })))
+        },
+        Err(err) => map_mutation_error(identity, ip, "delete_config", id, err),
+    }
 }
 
 async fn tool_quick_site(
@@ -1631,65 +1590,27 @@ async fn tool_quick_site(
     let bytes = serde_json::to_vec(args).map_err(|e| {
         JsonRpcFailure::ok(id.clone(), -32602, format!("Invalid params: {e}"))
     })?;
-    let req: QuickSiteRequest =
-        serde_json::from_slice(&bytes).map_err(|e| {
-            JsonRpcFailure::ok(
-                id.clone(),
-                -32602,
-                format!("Invalid params: {e}"),
-            )
-        })?;
-    let site_name = req.name.trim();
-    let touches_admin = (req.enable_compression.unwrap_or(false)
-        && stored_plugin_is_admin(plugin, &format!("{site_name}-compression"))
-            .await)
-        || (req.enable_security_headers.unwrap_or(false)
-            && stored_plugin_is_admin(
-                plugin,
-                &format!("{site_name}-security-headers"),
-            )
-            .await);
-    if touches_admin {
-        return Err(forbid_mcp_tool(
-            identity,
-            ip,
-            "quick_site",
-            id,
-            "Forbidden: quick_site cannot overwrite an admin plugin",
-        ));
+    let _: QuickSiteRequest = serde_json::from_slice(&bytes).map_err(|e| {
+        JsonRpcFailure::ok(id.clone(), -32602, format!("Invalid params: {e}"))
+    })?;
+    match ConfigMutator::mcp(&plugin.manager)
+        .create_quick_site(&bytes)
+        .await
+    {
+        Ok(resp) => {
+            audit(
+                identity,
+                ip,
+                &Method::POST,
+                "/mcp/quick_site",
+                StatusCode::CREATED,
+            );
+            Ok(tool_ok_json(
+                &serde_json::to_value(&resp).unwrap_or_default(),
+            ))
+        },
+        Err(err) => map_mutation_error(identity, ip, "quick_site", id, err),
     }
-    let res = plugin.create_quick_site_from_bytes(&bytes).await;
-    Ok(audit_and_map_write_result(
-        identity,
-        ip,
-        "quick_site",
-        res,
-        None,
-    ))
-}
-
-async fn preset_touches_admin_plugin(
-    plugin: &AdminServe,
-    req: &ApplyPluginPresetRequest,
-) -> bool {
-    for def in &req.plugins {
-        let incoming_admin = def
-            .config
-            .get("category")
-            .and_then(toml::Value::as_str)
-            .is_some_and(is_admin_category_str);
-        if incoming_admin
-            || stored_plugin_is_admin(plugin, def.name.trim()).await
-        {
-            return true;
-        }
-    }
-    for name in &req.plugin_names {
-        if stored_plugin_is_admin(plugin, name.trim()).await {
-            return true;
-        }
-    }
-    false
 }
 
 async fn tool_apply_plugin_preset(
@@ -1699,10 +1620,8 @@ async fn tool_apply_plugin_preset(
     args: &Map<String, Value>,
     id: &Value,
 ) -> std::result::Result<Value, JsonRpcFailure> {
-    let bytes = serde_json::to_vec(args).map_err(|e| {
-        JsonRpcFailure::ok(id.clone(), -32602, format!("Invalid params: {e}"))
-    })?;
-    let req: ApplyPluginPresetRequest = serde_json::from_slice(&bytes)
+    let clean = pingap_config::strip_json_nulls(Value::Object(args.clone()));
+    let _: ApplyPluginPresetRequest = serde_json::from_value(clean.clone())
         .map_err(|e| {
             JsonRpcFailure::ok(
                 id.clone(),
@@ -1710,32 +1629,29 @@ async fn tool_apply_plugin_preset(
                 format!("Invalid params: {e}"),
             )
         })?;
-    if preset_touches_admin_plugin(plugin, &req).await {
-        return Err(forbid_mcp_tool(
-            identity,
-            ip,
-            "apply_plugin_preset",
-            id,
-            "Forbidden: apply_plugin_preset cannot create, modify, or target admin plugins",
-        ));
+    let bytes = serde_json::to_vec(&clean).map_err(|e| {
+        JsonRpcFailure::ok(id.clone(), -32602, format!("Invalid params: {e}"))
+    })?;
+    match ConfigMutator::mcp(&plugin.manager)
+        .apply_plugin_preset(&bytes)
+        .await
+    {
+        Ok(resp) => {
+            audit(
+                identity,
+                ip,
+                &Method::POST,
+                "/mcp/apply_plugin_preset",
+                StatusCode::OK,
+            );
+            Ok(tool_ok_json(
+                &serde_json::to_value(&resp).unwrap_or_default(),
+            ))
+        },
+        Err(err) => {
+            map_mutation_error(identity, ip, "apply_plugin_preset", id, err)
+        },
     }
-    let res = plugin.apply_plugin_preset_from_bytes(&bytes).await;
-    Ok(audit_and_map_write_result(
-        identity,
-        ip,
-        "apply_plugin_preset",
-        res,
-        None,
-    ))
-}
-
-fn admin_plugins_map(cfg: &PingapTomlConfig) -> BTreeMap<String, toml::Value> {
-    cfg.plugins
-        .iter()
-        .flatten()
-        .filter(|(_, val)| is_admin_plugin_toml(val))
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect()
 }
 
 async fn tool_create_snapshot(
@@ -1913,69 +1829,45 @@ async fn tool_restore_snapshot(
 ) -> std::result::Result<Value, JsonRpcFailure> {
     let snapshot_id = req_str(args, "snapshot_id", id)?;
     let dry_run = opt_bool(args, "dry_run", id)?;
-    let Some(snapshot) = plugin.get_snapshot_by_id(&snapshot_id).await else {
-        audit(
-            identity,
-            ip,
-            &Method::POST,
-            "/mcp/restore_snapshot",
-            StatusCode::NOT_FOUND,
-        );
-        return Ok(tool_error_text(format!(
-            "snapshot '{snapshot_id}' not found"
-        )));
-    };
-    let snapshot_cfg =
-        PingapTomlConfig::from_toml(&snapshot.toml).map_err(|e| {
-            JsonRpcFailure::ok(
-                id.clone(),
-                -32603,
-                format!("invalid snapshot TOML: {e}"),
-            )
-        })?;
-    let stored = match plugin.manager.load_all().await {
-        Ok(cfg) => cfg,
-        Err(e) => {
+    match ConfigMutator::mcp(&plugin.manager)
+        .restore_snapshot(&snapshot_id, dry_run)
+        .await
+    {
+        Ok(SnapshotRestoreOutcome::Preview(diff)) => {
             audit(
                 identity,
                 ip,
                 &Method::POST,
                 "/mcp/restore_snapshot",
-                StatusCode::BAD_REQUEST,
+                StatusCode::OK,
             );
-            return Ok(tool_error_text(format!(
-                "failed to load current config: {e}"
-            )));
+            Ok(tool_ok_json(
+                &serde_json::to_value(&diff).unwrap_or_default(),
+            ))
         },
-    };
-    if admin_plugins_map(&stored) != admin_plugins_map(&snapshot_cfg) {
-        return Err(forbid_mcp_tool(
-            identity,
-            ip,
-            "restore_snapshot",
-            id,
-            "Forbidden: restore_snapshot cannot add, remove, or modify admin plugins",
-        ));
+        Ok(SnapshotRestoreOutcome::Committed { snapshot }) => {
+            audit(
+                identity,
+                ip,
+                &Method::POST,
+                "/mcp/restore_snapshot",
+                StatusCode::NO_CONTENT,
+            );
+            Ok(tool_ok_json(&json!({
+                "restored": true,
+                "snapshot_id": snapshot.id,
+                "hash": snapshot.hash,
+                "source": snapshot.source,
+                "remark": snapshot.remark,
+            })))
+        },
+        Err(MutationError::Internal(msg)) => {
+            Err(JsonRpcFailure::ok(id.clone(), -32603, msg))
+        },
+        Err(err) => {
+            map_mutation_error(identity, ip, "restore_snapshot", id, err)
+        },
     }
-    let res = plugin
-        .import_config_from_toml(&snapshot.toml, dry_run)
-        .await;
-    let ok_payload = (!dry_run).then(|| {
-        json!({
-            "restored": true,
-            "snapshot_id": snapshot.id,
-            "hash": snapshot.hash,
-            "source": snapshot.source,
-            "remark": snapshot.remark,
-        })
-    });
-    Ok(audit_and_map_write_result(
-        identity,
-        ip,
-        "restore_snapshot",
-        res,
-        ok_payload,
-    ))
 }
 
 async fn handle_resources_read(
@@ -2083,7 +1975,7 @@ mod tests {
     use crate::config_manager::try_init_config_manager;
     use crate::plugin::admin::AdminServe;
     use hex::ToHex;
-    use pingap_config::{ConfigManager, PluginConf};
+    use pingap_config::{ConfigManager, PingapTomlConfig, PluginConf};
     use pingap_core::Ctx;
     use pingora::proxy::Session;
     use pretty_assertions::assert_eq;
