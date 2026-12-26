@@ -40,6 +40,10 @@ _Avoid_: Total response timeout, request hedging
 A weighted set of upstream API credentials that rotates keys across requests, temporarily cools down keys rejected with rate-limit or auth errors, and substitutes a healthy key on retry.
 _Avoid_: Static auth header, multi-upstream key split
 
+**Upstream Attempt**:
+A single dispatch cycle of an HTTP request to a selected backend on a primary or fallback upstream, governing per-attempt credential or payload adaptation, `Slow Outlier` response-header timing, and the verdict to accept the response, rotate credentials, retry another backend, fail over, or serve stale cache.
+_Avoid_: Retry scratchpad, proxy callback flags
+
 ### Quotas & Caching
 
 **Cluster Quota Sync**:

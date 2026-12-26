@@ -22,10 +22,10 @@ use http::StatusCode;
 use http::{HeaderName, HeaderValue};
 #[cfg(feature = "tracing")]
 use opentelemetry::{
-    Context,
-    global::{BoxedSpan, BoxedTracer, ObjectSafeSpan},
+    Context, KeyValue,
+    global::{BoxedSpan, BoxedTracer},
     propagation::TextMapCompositePropagator,
-    trace::{SpanKind, TraceContextExt, Tracer},
+    trace::{Span, SpanKind, Status, TraceContextExt, Tracer},
 };
 use pingora::cache::eviction::EvictionManager;
 use pingora::cache::lock::CacheKeyLock;
@@ -626,6 +626,10 @@ pub trait UpstreamInstance: Send + Sync {
     fn host_authority(&self) -> Option<&http::uri::Authority> {
         None
     }
+    /// OpenTelemetry span name for an attempt routed to this upstream.
+    fn span_name(&self) -> &str {
+        ""
+    }
 }
 
 /// Trait for location instance
@@ -726,9 +730,6 @@ pub struct UpstreamInfo {
     pub status: Option<StatusCode>,
     /// The number of retries for failed connections.
     pub retries: u8,
-    /// The request has gone over to the fallback upstream of its location,
-    /// or is to with its next attempt.
-    pub fallback: bool,
     /// The upstream the request left for the fallback: it could not take
     /// it, which the dashboard counts as its error.
     pub fallback_from: Option<Arc<str>>,
@@ -742,10 +743,6 @@ pub struct UpstreamInfo {
     ///
     /// If set to `None`, there is no time limit for the retry process.
     pub max_retry_window: Option<Duration>,
-    /// The backends this request was sent to and that failed it in a way
-    /// that is retried. The next attempt goes to another one, where there
-    /// is one.
-    pub failed_addresses: Vec<String>,
     /// The request as one in flight on its backend, for an upstream that
     /// chooses by that (`least_conn`): counted from the attempt to the
     /// next one, or to the end of the request.
@@ -755,14 +752,6 @@ pub struct UpstreamInfo {
     /// to be set on the response when the client does not have it yet,
     /// or has it for another backend.
     pub sticky_cookie: Option<String>,
-    /// Whether an upstream HTTP response status triggered a retry under
-    /// `retry_status_codes`.
-    pub status_retried: bool,
-    /// Timestamp when the current upstream attempt started waiting for
-    /// response headers (refreshed as request-body chunks arrive prior to
-    /// response headers); `None` when `backend_slow_threshold` is not active
-    /// or once the final response headers have arrived.
-    pub header_wait_started_at: Option<Instant>,
 }
 
 impl Default for UpstreamInfo {
@@ -780,15 +769,11 @@ impl Default for UpstreamInfo {
             connected_count: None,
             status: None,
             retries: 0,
-            fallback: false,
             fallback_from: None,
             max_retries: None,
             max_retry_window: None,
-            failed_addresses: Vec::new(),
             backend_inflight: None,
             sticky_cookie: None,
-            status_retried: false,
-            header_wait_started_at: None,
         }
     }
 }
@@ -869,12 +854,6 @@ pub struct RequestState {
     /// The budget to report to the client, from the limit that has the
     /// least left of those that were asked to report theirs.
     pub rate_limit: Option<RateLimitQuota>,
-    /// Whether the request is currently retrying after an upstream response
-    /// status listed in `retry_status_codes`.
-    pub retrying_status: bool,
-    /// Whether the current retry was requested by an [`UpstreamAttemptHook`]
-    /// (for example after an API credential rejection).
-    pub retrying_credential: bool,
     /// Whether this context belongs to an internal subrequest (such as a cache
     /// slice segment fetch) that must not emit duplicate request metrics or
     /// access logs.
@@ -1435,15 +1414,6 @@ pub struct Features {
     pub llm_usage: Option<LlmTokenUsage>,
     /// Requested LLM model extracted from request header, path, or JSON body.
     pub llm_model: Option<Arc<str>>,
-    /// Rewritten request body payload replacing the original client body when
-    /// forwarding to upstreams across attempts.
-    pub request_body_override: Option<Bytes>,
-    /// Per-attempt request body override produced right before an attempt
-    /// dispatches, taking precedence over `request_body_override` for that attempt.
-    pub attempt_request_body_override: Option<Bytes>,
-    /// Per-attempt hooks invoked before each upstream request is sent and when
-    /// the upstream response status arrives.
-    pub upstream_attempt_hooks: Option<Vec<Box<dyn UpstreamAttemptHook>>>,
     /// OpenTelemetry tracer for distributed tracing (available with the "tracing" feature).
     #[cfg(feature = "tracing")]
     pub otel_tracer: Option<OtelTracer>,
@@ -1787,6 +1757,10 @@ pub struct Ctx {
     /// (`handles_plugin_response`), for a plugin that writes its response
     /// itself: see [`crate::decorate_plugin_response`].
     pub response_plugins: Option<Arc<[NamedPlugin]>>,
+    /// Per-request upstream attempt state machine governing retries,
+    /// failovers, `Slow Outlier` response-header timing, and attempt hooks.
+    #[doc(hidden)]
+    pub attempt: crate::UpstreamAttempt,
 }
 
 /// Helper struct to store connection timing and TLS details
@@ -2063,11 +2037,7 @@ impl Ctx {
         &mut self,
         hook: Box<dyn UpstreamAttemptHook>,
     ) {
-        self.features
-            .get_or_insert_default()
-            .upstream_attempt_hooks
-            .get_or_insert_default()
-            .push(hook);
+        self.attempt.push_hook(hook);
     }
 
     /// Stores a replacement request body sent to upstream peers instead of the
@@ -2077,30 +2047,14 @@ impl Ctx {
     /// populated via [`read_buffered_request_body`].
     #[inline]
     pub fn set_request_body_override(&mut self, body: Bytes) {
-        self.features.get_or_insert_default().request_body_override =
-            Some(body);
+        self.attempt.set_base_body_override(body);
     }
 
     /// Returns the replacement request body configured via
     /// [`Self::set_request_body_override`], if any.
     #[inline]
     pub fn request_body_override(&self) -> Option<&Bytes> {
-        self.features
-            .as_ref()
-            .and_then(|f| f.request_body_override.as_ref())
-    }
-
-    /// Sets or clears the per-attempt request body override for the current
-    /// upstream attempt.
-    #[inline]
-    pub fn set_attempt_request_body_override(&mut self, body: Option<Bytes>) {
-        if let Some(features) = self.features.as_mut() {
-            features.attempt_request_body_override = body;
-        } else if let Some(body) = body {
-            self.features
-                .get_or_insert_default()
-                .attempt_request_body_override = Some(body);
-        }
+        self.attempt.base_body_override()
     }
 
     /// Returns the effective replacement request body for the current upstream
@@ -2108,11 +2062,45 @@ impl Ctx {
     /// [`Self::request_body_override`].
     #[inline]
     pub fn effective_request_body_override(&self) -> Option<&Bytes> {
-        self.features.as_ref().and_then(|f| {
-            f.attempt_request_body_override
-                .as_ref()
-                .or(f.request_body_override.as_ref())
-        })
+        self.attempt.effective_body_override()
+    }
+
+    /// Ends any active OpenTelemetry upstream attempt span, recording
+    /// upstream address, connection reuse, phase timings, and error status.
+    #[cfg(feature = "tracing")]
+    #[inline]
+    pub fn finish_upstream_span(&mut self, is_error: bool) {
+        let Some(mut span) =
+            self.features.as_mut().and_then(|f| f.upstream_span.take())
+        else {
+            return;
+        };
+        if span.is_recording() {
+            // Through the getters: a phase that never finished still holds
+            // its start marker, a negative number.
+            span.set_attributes([
+                KeyValue::new("upstream.addr", self.upstream.address.clone()),
+                KeyValue::new("upstream.reused", self.upstream.reused),
+                KeyValue::new(
+                    "upstream.connect_time",
+                    self.get_upstream_connect_time().unwrap_or_default() as i64,
+                ),
+                KeyValue::new(
+                    "upstream.processing_time",
+                    self.get_upstream_processing_time().unwrap_or_default()
+                        as i64,
+                ),
+                KeyValue::new(
+                    "upstream.response_time",
+                    self.get_upstream_response_time().unwrap_or_default()
+                        as i64,
+                ),
+            ]);
+            if is_error {
+                span.set_status(Status::error(""));
+            }
+        }
+        span.end();
     }
 
     /// Says that a plugin reads the body of the answer to this request on
@@ -4195,8 +4183,8 @@ mod tests {
         }
 
         let ctx = Ctx::default();
-        assert!(!ctx.state.retrying_status);
-        assert!(!ctx.upstream.status_retried);
+        assert!(!ctx.attempt().is_on_fallback());
+        assert!(ctx.attempt().failed_addresses().is_empty());
         let cache = CacheInfo::default();
         assert_eq!(None, cache.stale_if_error);
         assert_eq!(None, cache.stale_while_revalidate);
@@ -4329,18 +4317,6 @@ mod tests {
             Some(&Bytes::from_static(b"{\"stream\":true}")),
             ctx.request_body_override()
         );
-        assert_eq!(
-            Some(&Bytes::from_static(b"{\"stream\":true}")),
-            ctx.effective_request_body_override()
-        );
-        ctx.set_attempt_request_body_override(Some(Bytes::from_static(
-            b"{\"model\":\"fallback\"}",
-        )));
-        assert_eq!(
-            Some(&Bytes::from_static(b"{\"model\":\"fallback\"}")),
-            ctx.effective_request_body_override()
-        );
-        ctx.set_attempt_request_body_override(None);
         assert_eq!(
             Some(&Bytes::from_static(b"{\"stream\":true}")),
             ctx.effective_request_body_override()

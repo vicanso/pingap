@@ -17,7 +17,7 @@ use pingap_core::{Ctx, ensure_client_ip};
 use pingap_otel::propagation::Injector;
 use pingap_otel::{
     KeyValue,
-    trace::{Span, SpanKind, Status, Tracer},
+    trace::{Span, SpanKind, Tracer},
 };
 use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::proxy::Session;
@@ -224,35 +224,7 @@ pub(crate) fn inject_trace_context(
 
 #[inline]
 pub(crate) fn finish_otel_upstream_span(ctx: &mut Ctx, is_error: bool) {
-    if let Some(mut span) =
-        ctx.features.as_mut().and_then(|f| f.upstream_span.take())
-    {
-        if span.is_recording() {
-            // Through the getters: a phase that never finished still holds
-            // its start marker, a negative number.
-            span.set_attributes([
-                KeyValue::new("upstream.addr", ctx.upstream.address.clone()),
-                KeyValue::new("upstream.reused", ctx.upstream.reused),
-                KeyValue::new(
-                    "upstream.connect_time",
-                    ctx.get_upstream_connect_time().unwrap_or_default() as i64,
-                ),
-                KeyValue::new(
-                    "upstream.processing_time",
-                    ctx.get_upstream_processing_time().unwrap_or_default()
-                        as i64,
-                ),
-                KeyValue::new(
-                    "upstream.response_time",
-                    ctx.get_upstream_response_time().unwrap_or_default() as i64,
-                ),
-            ]);
-            if is_error {
-                span.set_status(Status::error(""));
-            }
-        }
-        span.end();
-    }
+    ctx.finish_upstream_span(is_error);
 }
 
 #[inline]

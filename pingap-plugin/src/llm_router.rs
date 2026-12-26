@@ -772,17 +772,8 @@ default_upstream = "default_ai"
         assert_eq!("gpt-4o", rewritten_json["model"]);
         let mut up_hdr =
             RequestHeader::build("POST", b"/v1/chat", None).unwrap();
-        for hook in ctx_hdr
-            .features
-            .as_mut()
-            .unwrap()
-            .upstream_attempt_hooks
-            .as_mut()
-            .unwrap()
-        {
-            hook.prepare_upstream_request("openai", &mut up_hdr)
-                .unwrap();
-        }
+        ctx_hdr.upstream.name = "openai".into();
+        ctx_hdr.attempt_mut().prepare_request(&mut up_hdr).unwrap();
         assert_eq!(
             Some("gpt-4o"),
             up_hdr
@@ -818,17 +809,11 @@ default_upstream = "default_ai"
             None,
         )
         .unwrap();
-        for hook in ctx_gemini
-            .features
-            .as_mut()
-            .unwrap()
-            .upstream_attempt_hooks
-            .as_mut()
-            .unwrap()
-        {
-            hook.prepare_upstream_request("gemini", &mut gemini_up)
-                .unwrap();
-        }
+        ctx_gemini.upstream.name = "gemini".into();
+        ctx_gemini
+            .attempt_mut()
+            .prepare_request(&mut gemini_up)
+            .unwrap();
         assert_eq!(
             "/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse",
             gemini_up.uri.to_string()
@@ -908,21 +893,18 @@ ensure_stream_usage = true
         assert_eq!("gpt-4o", primary_a["model"]);
         assert_eq!(true, primary_a["stream_options"]["include_usage"]);
 
-        let base_a = ctx_a.request_body_override().cloned();
-        let hook_a = &mut ctx_a
-            .features
-            .as_mut()
-            .unwrap()
-            .upstream_attempt_hooks
-            .as_mut()
-            .unwrap()[0];
-        assert_eq!(
-            None,
-            hook_a.prepare_upstream_body("openai", base_a.as_deref())
-        );
-        let backup_bytes_a = hook_a
-            .prepare_upstream_body("backup", base_a.as_deref())
-            .unwrap();
+        let run_body_hooks = |ctx: &mut Ctx, upstream: &str| {
+            ctx.upstream.name = upstream.into();
+            let mut req =
+                RequestHeader::build("POST", b"/v1/chat/completions", None)
+                    .unwrap();
+            ctx.attempt_mut().prepare_request(&mut req).unwrap();
+            ctx.effective_request_body_override().cloned().unwrap()
+        };
+
+        let primary_a_eff = run_body_hooks(&mut ctx_a, "openai");
+        assert_eq!(ctx_a.request_body_override().unwrap(), &primary_a_eff);
+        let backup_bytes_a = run_body_hooks(&mut ctx_a, "backup");
         let backup_a: serde_json::Value =
             serde_json::from_slice(&backup_bytes_a).unwrap();
         assert_eq!("qwen-plus", backup_a["model"]);
@@ -948,25 +930,6 @@ ensure_stream_usage = true
         assert_eq!("gpt-4o", primary_b["model"]);
         assert_eq!(true, primary_b["stream_options"]["include_usage"]);
 
-        let run_body_hooks = |ctx: &mut Ctx, upstream: &str| {
-            let mut cur = ctx.request_body_override().cloned();
-            for hook in ctx
-                .features
-                .as_mut()
-                .unwrap()
-                .upstream_attempt_hooks
-                .as_mut()
-                .unwrap()
-                .iter_mut()
-            {
-                if let Some(next) =
-                    hook.prepare_upstream_body(upstream, cur.as_deref())
-                {
-                    cur = Some(next);
-                }
-            }
-            cur.unwrap()
-        };
         let backup_bytes_b = run_body_hooks(&mut ctx_b, "backup");
         let backup_b: serde_json::Value =
             serde_json::from_slice(&backup_bytes_b).unwrap();
@@ -1065,17 +1028,8 @@ credentials = ["gem-key-1", "gem-key-2"]
                 "https://gemini.override.internal/v1beta/models/gemini-alias:streamGenerateContent?alt=sse",
             ));
 
-            let hooks = ctx
-                .features
-                .as_mut()
-                .unwrap()
-                .upstream_attempt_hooks
-                .as_mut()
-                .unwrap();
-            for hook in hooks.iter_mut() {
-                hook.prepare_upstream_request("gemini", &mut up_req)
-                    .unwrap();
-            }
+            ctx.upstream.name = "gemini".into();
+            ctx.attempt_mut().prepare_request(&mut up_req).unwrap();
             assert_eq!(
                 "https://gemini.override.internal/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse&key=gem-key-1",
                 up_req.uri.to_string(),
@@ -1093,10 +1047,8 @@ credentials = ["gem-key-1", "gem-key-2"]
             fb_req.set_uri(http::Uri::from_static(
                 "https://fb.internal/v1beta/models/gemini-alias:streamGenerateContent?alt=sse",
             ));
-            for hook in hooks.iter_mut() {
-                hook.prepare_upstream_request("gem_fb", &mut fb_req)
-                    .unwrap();
-            }
+            ctx.upstream.name = "gem_fb".into();
+            ctx.attempt_mut().prepare_request(&mut fb_req).unwrap();
             assert_eq!(
                 "https://fb.internal/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse&key=gem-key-2",
                 fb_req.uri.to_string(),
@@ -1140,18 +1092,11 @@ max_body_bytes = 0
         assert_eq!("primary", ctx_hdr.upstream.name.as_ref());
         assert_eq!(false, s_hdr.as_mut().is_body_done());
 
-        let hook = &mut ctx_hdr
-            .features
-            .as_mut()
-            .unwrap()
-            .upstream_attempt_hooks
-            .as_mut()
-            .unwrap()[0];
         let mut req_pri =
             RequestHeader::build("POST", b"/v1/chat/completions", None)
                 .unwrap();
-        hook.prepare_upstream_request("primary", &mut req_pri)
-            .unwrap();
+        ctx_hdr.upstream.name = "primary".into();
+        ctx_hdr.attempt_mut().prepare_request(&mut req_pri).unwrap();
         assert_eq!(
             Some("custom-a"),
             req_pri
@@ -1162,8 +1107,8 @@ max_body_bytes = 0
         let mut req_fb =
             RequestHeader::build("POST", b"/v1/chat/completions", None)
                 .unwrap();
-        hook.prepare_upstream_request("backup", &mut req_fb)
-            .unwrap();
+        ctx_hdr.upstream.name = "backup".into();
+        ctx_hdr.attempt_mut().prepare_request(&mut req_fb).unwrap();
         assert_eq!(
             Some("qwen-max"),
             req_fb

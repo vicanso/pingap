@@ -3151,6 +3151,9 @@ impl UpstreamInstance for Upstream {
     fn host_authority(&self) -> Option<&http::uri::Authority> {
         self.host_authority.as_ref()
     }
+    fn span_name(&self) -> &str {
+        &self.span_name
+    }
     fn on_transport_failure(&self, address: &str) {
         let Some(backend_stats) = &self.backend_stats else {
             return;

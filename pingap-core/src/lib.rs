@@ -101,6 +101,7 @@ pub fn is_upstream_status_error(e: &pingora::Error) -> bool {
 pub const ACCESS_LOG_PRESETS: [&str; 5] =
     ["combined", "common", "short", "tiny", "json"];
 
+mod attempt;
 mod auto_ban_store;
 mod cluster_quota;
 mod compression;
@@ -120,6 +121,7 @@ mod ttl_lru_limit;
 mod unix_addr;
 mod util;
 
+pub use attempt::*;
 pub use auto_ban_store::*;
 pub use cluster_quota::*;
 pub use compression::{

@@ -2312,17 +2312,8 @@ interval = "1m""#,
         up_req
             .insert_header(http::header::ACCEPT_ENCODING, "gzip, br")
             .unwrap();
-        for hook in ctx_ae
-            .features
-            .as_mut()
-            .unwrap()
-            .upstream_attempt_hooks
-            .as_mut()
-            .unwrap()
-        {
-            hook.prepare_upstream_request("openai", &mut up_req)
-                .unwrap();
-        }
+        ctx_ae.upstream.name = "openai".into();
+        ctx_ae.attempt_mut().prepare_request(&mut up_req).unwrap();
         assert_eq!(None, up_req.headers.get(http::header::ACCEPT_ENCODING));
 
         // 2. inject_stream_usage_json edge cases.

@@ -44,12 +44,12 @@ use pingap_core::HttpResponse;
 use pingap_core::LocationInstance;
 use pingap_core::PluginProvider;
 use pingap_core::ProxyProtocolTlvs;
-use pingap_core::UpstreamInstance;
 use pingap_core::new_internal_error;
 use pingap_core::{
-    CompressionStat, Ctx, PluginChainFlags, PluginStep, RequestPluginResult,
-    ResponseBodyPluginResult, ResponsePluginResult, downstream_will_reuse,
-    get_cache_key,
+    AttemptPeerRequest, CompressionStat, Ctx, PeerLookup, PluginChainFlags,
+    PluginStep, RequestPluginResult, ResponseBodyPluginResult,
+    ResponsePluginResult, UpstreamPeerResolver, UpstreamStatusOutcome,
+    downstream_will_reuse, get_cache_key, is_interim_response,
 };
 use pingap_core::{HTTP_HEADER_NAME_X_REQUEST_ID, get_digest_detail_for};
 use pingap_location::{Location, LocationProvider, ServerLocationRoute};
@@ -58,14 +58,12 @@ use pingap_logger::{
     parse_access_log_directive,
 };
 #[cfg(feature = "tracing")]
-use pingap_otel::{KeyValue, trace::Span};
-#[cfg(feature = "tracing")]
 use pingap_performance::{
     Prometheus, PrometheusPushHandle, PrometheusPushService, PushMetricsTarget,
     new_prometheus, parse_push_metrics_target,
 };
 use pingap_performance::{accept_request, end_request};
-use pingap_upstream::{PeerAttempt, Upstream, UpstreamProvider};
+use pingap_upstream::{PeerAttempt, UpstreamProvider};
 use pingap_util::IpRules;
 use pingora::apps::HttpServerOptions;
 use pingora::cache::cache_control::{CacheControl, InterpretCacheControl};
@@ -141,15 +139,6 @@ pub fn get_latency(started_at: &Instant, value: &Option<i32>) -> Option<i32> {
     let latency = started_at.elapsed().as_millis() as i32 + *value + 1;
 
     Some(latency)
-}
-
-/// A 1xx other than 101: an interim response such as 103 Early Hints.
-/// pingora runs the response hooks for it and then again for the final
-/// response, which is the one the status, the timings and the plugins are
-/// about.
-#[inline]
-fn is_interim_response(status: StatusCode) -> bool {
-    status.is_informational() && status != StatusCode::SWITCHING_PROTOCOLS
 }
 
 /// Core HTTP proxy server implementation that handles request processing, caching, and monitoring.
@@ -855,212 +844,6 @@ impl ListenerParams {
         }
         Ok(())
     }
-}
-
-#[inline]
-fn request_method_retryable(session: &Session, ctx: &Ctx) -> bool {
-    session.req_header().method.is_idempotent()
-        || (ctx
-            .upstream
-            .location_instance
-            .as_deref()
-            .is_some_and(LocationInstance::retry_non_idempotent)
-            && !session.as_ref().retry_buffer_truncated()
-            && session.response_written().is_none())
-}
-
-#[inline]
-fn within_retry_window(ctx: &Ctx) -> bool {
-    ctx.upstream
-        .max_retry_window
-        .is_none_or(|w| ctx.timing.created_at.elapsed() <= w)
-}
-
-/// Whether an upstream HTTP response `status` should trigger a retry on
-/// another backend under `retry_status_codes`.
-fn should_retry_upstream_status(
-    session: &Session,
-    ctx: &Ctx,
-    status: StatusCode,
-) -> bool {
-    session.subrequest_ctx.is_none()
-        && session.response_written().is_none()
-        && !ctx.upstream.fallback
-        && request_method_retryable(session, ctx)
-        && !session.as_ref().retry_buffer_truncated()
-        && ctx
-            .upstream
-            .location_instance
-            .as_ref()
-            .is_some_and(|loc| loc.should_retry_status(status.as_u16()))
-        && within_retry_window(ctx)
-        && ctx.upstream.retries < ctx.upstream.max_retries.unwrap_or(1)
-}
-
-/// Whether an upstream HTTP response `status` matching `retry_status_codes`
-/// should fail over once to `fallback_upstream` when primary retries are
-/// exhausted (`LocationConf::fallback_on_status`).
-fn should_fallback_on_status(
-    session: &Session,
-    ctx: &Ctx,
-    status: StatusCode,
-) -> bool {
-    let Some(location) = ctx.upstream.location_instance.as_deref() else {
-        return false;
-    };
-    location.fallback_on_status()
-        && !ctx.upstream.fallback
-        && !location.fallback_upstream().is_empty()
-        && session.subrequest_ctx.is_none()
-        && session.response_written().is_none()
-        && request_method_retryable(session, ctx)
-        && !session.as_ref().retry_buffer_truncated()
-        && location.should_retry_status(status.as_u16())
-        && within_retry_window(ctx)
-}
-
-fn is_pre_header_fallback_error(
-    e: &pingora::Error,
-    session: &Session,
-    ctx: &Ctx,
-    retrying_status: bool,
-) -> bool {
-    if session.subrequest_ctx.is_some()
-        || session.response_written().is_some()
-        || session.as_ref().retry_buffer_truncated()
-    {
-        return false;
-    }
-    if retrying_status {
-        return true;
-    }
-    e.esource() == &pingora::ErrorSource::Upstream
-        && ctx.upstream.status.is_none()
-        && (matches!(
-            e.etype(),
-            pingora::ErrorType::ReadTimedout
-                | pingora::ErrorType::WriteTimedout
-                | pingora::ErrorType::ConnectionClosed
-                | pingora::ErrorType::ReadError
-                | pingora::ErrorType::WriteError
-                | pingora::ErrorType::H2Error
-                | pingora::ErrorType::InvalidH2
-        ) || *e.etype()
-            == pingora::protocols::http::v2::client::PING_TIMEDOUT)
-}
-
-fn should_fallback_in_error_while_proxy(
-    e: &pingora::Error,
-    session: &Session,
-    ctx: &Ctx,
-    stale_connection: bool,
-    retrying_status: bool,
-) -> bool {
-    if stale_connection || ctx.upstream.fallback || !within_retry_window(ctx) {
-        return false;
-    }
-    let Some(location) = ctx.upstream.location_instance.as_deref() else {
-        return false;
-    };
-    if !location.fallback_on_status()
-        || location.fallback_upstream().is_empty()
-        || !request_method_retryable(session, ctx)
-    {
-        return false;
-    }
-    is_pre_header_fallback_error(e, session, ctx, retrying_status)
-}
-
-fn apply_upstream_host_override(
-    upstream: Option<&dyn UpstreamInstance>,
-    upstream_request: &mut RequestHeader,
-) -> pingora::Result<()> {
-    let Some(host_header) = upstream.and_then(UpstreamInstance::host_header)
-    else {
-        return Ok(());
-    };
-    upstream_request
-        .insert_header(http::header::HOST, host_header.clone())
-        .map_err(|e| new_internal_error(500, e))?;
-    if upstream_request.uri.authority().is_some()
-        && upstream_request.raw_path_is_utf8()
-    {
-        let authority =
-            match upstream.and_then(UpstreamInstance::host_authority) {
-                Some(authority) => authority.clone(),
-                None => http::uri::Authority::try_from(host_header.as_bytes())
-                    .map_err(|e| new_internal_error(500, e))?,
-            };
-        let mut parts = upstream_request.uri.clone().into_parts();
-        parts.authority = Some(authority);
-        let uri = http::Uri::from_parts(parts)
-            .map_err(|e| new_internal_error(500, e))?;
-        upstream_request.set_uri(uri);
-    }
-    Ok(())
-}
-
-/// Evaluates all [`pingap_core::UpstreamAttemptHook`]s against `status` (even
-/// on a final attempt or truncated body so cooldown still records), returning
-/// whether the proxy may retry with a fresh credential.
-fn should_retry_credential(
-    session: &Session,
-    ctx: &mut Ctx,
-    status: StatusCode,
-) -> bool {
-    let mut wants_retry = false;
-    if let Some(hooks) = ctx
-        .features
-        .as_mut()
-        .and_then(|f| f.upstream_attempt_hooks.as_mut())
-    {
-        let upstream_name = ctx.upstream.name.as_ref();
-        for hook in hooks.iter_mut() {
-            if hook.on_upstream_status(upstream_name, status)
-                == pingap_core::UpstreamAttemptAction::RetryWithFreshCredential
-            {
-                wants_retry = true;
-            }
-        }
-    }
-    wants_retry
-        && session.subrequest_ctx.is_none()
-        && session.response_written().is_none()
-        && !session.as_ref().retry_buffer_truncated()
-        && ctx
-            .upstream
-            .max_retry_window
-            .is_none_or(|w| ctx.timing.created_at.elapsed() <= w)
-        && ctx.upstream.retries < ctx.upstream.max_retries.unwrap_or(1)
-}
-
-/// Returns an upstream HTTP status error (without retry) when a non-`5xx`
-/// response should be replaced by a cached stale entry under `use_stale`.
-fn stale_error_for_non_5xx(
-    session: &Session,
-    ctx: &Ctx,
-    status: StatusCode,
-) -> Option<pingora::BError> {
-    if status.is_server_error()
-        || !session.cache.enabled()
-        || !session.cache.can_serve_stale_error()
-        || session.response_written().is_some()
-    {
-        return None;
-    }
-    let allows = ctx
-        .cache
-        .as_ref()
-        .and_then(|c| c.use_stale)
-        .is_some_and(|u| u.allows_status(status.as_u16()));
-    allows.then(|| {
-        pingora::Error::create(
-            pingora::ErrorType::HTTPStatus(status.as_u16()),
-            pingora::ErrorSource::Upstream,
-            None,
-            None,
-        )
-    })
 }
 
 /// Whether an origin response's `Vary` names `*`, checked without building
@@ -2429,145 +2212,47 @@ impl Server {
     }
 }
 
-#[inline]
-fn get_upstream_with_variables(
-    upstream: &str,
-    ctx: &Ctx,
-    upstreams: &dyn UpstreamProvider,
-) -> Option<Arc<Upstream>> {
-    let key = upstream
-        .strip_prefix('$')
-        .and_then(|var_name| ctx.get_variable(var_name))
-        .unwrap_or(upstream);
-    upstreams.get(key)
+struct ProxyPeerResolver<'a> {
+    upstreams: &'a dyn UpstreamProvider,
+    session: &'a Session,
 }
 
-/// A peer of `upstream` for the request, which is then recorded as the
-/// one the request goes to; `None` when it has no backend for it, and
-/// nothing is recorded.
-///
-/// The request is counted as one in processing on an upstream once: on
-/// the first it is given a peer of, and again only on another instance it
-/// goes over to (the fallback, or the upstream a reload put in place of
-/// the one of the first attempt), which takes the count off the one
-/// before. `logging` takes it back from the one recorded last.
-async fn new_peer(
-    session: &Session,
-    ctx: &mut Ctx,
-    upstream: Arc<Upstream>,
-    location: Option<&dyn LocationInstance>,
-) -> Option<HttpPeer> {
-    let switching =
-        ctx.upstream
-            .upstream_instance
-            .as_ref()
-            .is_none_or(|current| {
-                !std::ptr::addr_eq(Arc::as_ptr(current), Arc::as_ptr(&upstream))
-            });
-    // Async: a transparent upstream resolves the request's host here.
-    // A retry goes to another backend than the ones that have just
-    // failed this request, where there is one.
-    let peer = upstream
-        .new_http_peer_for(
-            session,
-            PeerAttempt {
-                client_ip: &mut ctx.conn.client_ip,
-                count_processing: switching,
-                failed: &ctx.upstream.failed_addresses,
-                inflight: Some(&mut ctx.upstream.backend_inflight),
-                sticky_cookie: Some(&mut ctx.upstream.sticky_cookie),
-                // What this location waits for the upstream, where
-                // it says so.
-                location,
-            },
-        )
-        .await?;
-    // Recorded only now that there is a peer: `new_http_peer` counts
-    // the request once it has one, and `logging` takes that count back
-    // for the instance it finds here. Recorded earlier, a request that
-    // found no backend was uncounted without ever being counted.
-    if switching && let Some(previous) = ctx.upstream.upstream_instance.take() {
-        previous.completed();
-    }
-    ctx.upstream.connected_count = upstream.connected();
-    ctx.upstream.name = upstream.name.clone();
-    #[cfg(feature = "tracing")]
-    {
-        finish_otel_upstream_span(ctx, true);
-        if let Some(features) = &ctx.features
-            && let Some(tracer) = &features.otel_tracer
-        {
-            let mut span = tracer.new_upstream_span("");
-            if span.is_recording() {
-                span.update_name(String::from(&*upstream.span_name));
-                span.set_attribute(KeyValue::new(
-                    "upstream.connected",
-                    ctx.upstream.connected_count.unwrap_or_default() as i64,
-                ));
-            }
-            let features = ctx.features.get_or_insert_default();
-            features.upstream_span = Some(span);
-        }
-    }
-    ctx.upstream.address = upstream.address_of(peer.address());
-    ctx.upstream.upstream_instance = Some(upstream);
-    Some(peer)
-}
-
-/// The peer a request is sent to, from the moment the connect starts.
-fn start_connect(ctx: &mut Ctx, peer: HttpPeer) -> HttpPeer {
-    ctx.timing.upstream_connect = Some(get_start_time(&ctx.timing.created_at));
-    peer
-}
-
-/// Notes the backend of the attempt that has just failed, for the next
-/// one to go to another.
-fn remember_failed_backend(ctx: &mut Ctx) {
-    let address = ctx.upstream.address.as_ref();
-    if !address.is_empty()
-        && !ctx
-            .upstream
-            .failed_addresses
-            .iter()
-            .any(|item| item == address)
-    {
-        ctx.upstream.failed_addresses.push(address.to_string());
-    }
-}
-
-/// Enforces `max_retry_window` and `max_retries` on `error_while_proxy`
-/// retries, sharing the `ctx.upstream.retries` budget with `fail_to_connect`
-/// while preserving `connection_only` stale-pool replacement inside the window.
-fn enforce_proxy_retry_budget(
-    ctx: &mut Ctx,
-    e: &mut pingora::Error,
-    connection_only: bool,
-    retrying_status: bool,
-) {
-    if !e.retry() {
-        return;
-    }
-    let within_window = ctx
-        .upstream
-        .max_retry_window
-        .is_none_or(|window| ctx.timing.created_at.elapsed() <= window);
-    if !within_window {
-        e.set_retry(false);
-        return;
-    }
-    if connection_only {
-        return;
-    }
-    let max_retries = if retrying_status {
-        Some(ctx.upstream.max_retries.unwrap_or(1))
-    } else {
-        ctx.upstream.max_retries
-    };
-    if let Some(max_retries) = max_retries {
-        if ctx.upstream.retries < max_retries {
-            ctx.upstream.retries += 1;
-        } else {
-            e.set_retry(false);
+impl UpstreamPeerResolver<HttpPeer> for ProxyPeerResolver<'_> {
+    async fn resolve_peer<'a>(
+        &'a mut self,
+        upstream_name: &'a str,
+        req: AttemptPeerRequest<'a>,
+    ) -> PeerLookup<HttpPeer> {
+        let Some(upstream) = self.upstreams.get(upstream_name) else {
+            return PeerLookup::NotFound;
+        };
+        let switched_upstream = req.is_switching(&upstream);
+        let Some(peer) = upstream
+            .new_http_peer_for(
+                self.session,
+                PeerAttempt {
+                    client_ip: req.client_ip,
+                    count_processing: switched_upstream,
+                    failed: req.failed_addresses,
+                    inflight: Some(req.backend_inflight),
+                    sticky_cookie: Some(req.sticky_cookie),
+                    location: req.location,
+                },
+            )
+            .await
+        else {
+            return PeerLookup::NoBackend {
+                upstream_name: upstream.name.clone(),
+            };
+        };
+        let address = upstream.address_of(peer.address());
+        PeerLookup::Selected {
+            peer,
+            upstream_name: upstream.name.clone(),
+            connected_count: upstream.connected(),
+            address,
+            switched_upstream,
+            instance: upstream,
         }
     }
 }
@@ -3179,131 +2864,14 @@ impl ProxyHttp for Server {
     ) -> pingora::Result<Box<HttpPeer>> {
         debug!(target: LOG_TARGET, "--> upstream peer");
         defer!(debug!(target: LOG_TARGET, "<-- upstream peer"););
-
-        let no_available_upstream = |ctx: &Ctx| {
-            new_internal_error(
-                503,
-                format!("No available upstream for {}", ctx.upstream.location),
-            )
+        let mut resolver = ProxyPeerResolver {
+            upstreams: self.upstream_provider.as_ref(),
+            session,
         };
-        let location = ctx.upstream.location_instance.clone();
-        let fallback = if ctx.upstream.status_retried
-            && !ctx.upstream.fallback
-            && !location
-                .as_deref()
-                .is_some_and(LocationInstance::fallback_on_status)
-        {
-            None
-        } else {
-            location
-                .as_deref()
-                .map(|location| location.fallback_upstream())
-                .filter(|name| !name.is_empty())
-        };
-        // Told by an upstream being recorded already, not by `retries`:
-        // that only counts failed connects, and a retry after a reused
-        // connection went stale came here looking like a first attempt.
-        let first_attempt = ctx.upstream.upstream_instance.is_none();
-        if !first_attempt {
-            // The body kept for the retry is sent through
-            // `request_body_filter` again; counted twice it could pass
-            // `client_max_body_size` on its own.
-            ctx.state.payload_size = 0;
-            // And whoever follows the body starts over with it.
-            if let Some(handlers) = ctx
-                .features
-                .as_mut()
-                .and_then(|features| features.request_body_handlers.as_mut())
-            {
-                for handler in handlers.iter_mut() {
-                    handler.restart();
-                }
-            }
-        }
-        // The upstream that was asked for a backend last, for the log of a
-        // request none had one for.
-        let mut asked = None;
-        // The backend of the upstream that has failed this request already,
-        // passed over for the fallback: better than none, where the
-        // fallback has none either.
-        let mut passed_over = None;
-        if !ctx.upstream.fallback {
-            let upstream = location.as_ref().and_then(|location| {
-                let name = if ctx.upstream.name.is_empty() {
-                    location.upstream()
-                } else {
-                    // override upstream by other plugin
-                    &ctx.upstream.name
-                };
-                get_upstream_with_variables(
-                    name,
-                    ctx,
-                    self.upstream_provider.as_ref(),
-                )
-            });
-            if let Some(upstream) = upstream {
-                asked = Some(upstream.name.clone());
-                if let Some(peer) =
-                    new_peer(session, ctx, upstream, location.as_deref()).await
-                {
-                    // A retry goes to a backend that has not failed this
-                    // request where there is one: one that has is all the
-                    // upstream has left, and the fallback is tried first.
-                    if fallback.is_none()
-                        || !ctx.upstream.failed_addresses.iter().any(|failed| {
-                            failed == ctx.upstream.address.as_ref()
-                        })
-                    {
-                        return Ok(Box::new(start_connect(ctx, peer)));
-                    }
-                    passed_over = Some(peer);
-                }
-            }
-        }
-        if let Some(upstream) = fallback.and_then(|name| {
-            get_upstream_with_variables(
-                name,
-                ctx,
-                self.upstream_provider.as_ref(),
-            )
-        }) {
-            let to = upstream.name.clone();
-            // The upstream of this attempt, or the one of the attempt
-            // that failed to connect, when it is that which sent the
-            // request here.
-            let from =
-                asked.take().unwrap_or_else(|| ctx.upstream.name.clone());
-            asked = Some(to.clone());
-            if let Some(peer) =
-                new_peer(session, ctx, upstream, location.as_deref()).await
-            {
-                ctx.upstream.fallback = true;
-                // Once, when the request goes over: a retry on the
-                // fallback finds its own name here. Nor where a plugin
-                // chose the fallback as the upstream.
-                if ctx.upstream.fallback_from.is_none()
-                    && !from.is_empty()
-                    && from != to
-                {
-                    debug!(
-                        target: LOG_TARGET,
-                        location = &*ctx.upstream.location,
-                        from = &*from,
-                        to = &*to,
-                        "to the fallback upstream"
-                    );
-                    ctx.upstream.fallback_from = Some(from);
-                }
-                return Ok(Box::new(start_connect(ctx, peer)));
-            }
-        }
-        if let Some(peer) = passed_over {
-            return Ok(Box::new(start_connect(ctx, peer)));
-        }
-        if let Some(name) = asked {
-            ctx.upstream.name = name;
-        }
-        Err(no_available_upstream(ctx))
+        ctx.attempt_mut()
+            .select_peer(&mut resolver)
+            .await
+            .map(Box::new)
     }
 
     /// Runs after `logging` when the downstream HTTP/1 connection stays open
@@ -3399,13 +2967,6 @@ impl ProxyHttp for Server {
         Ok(())
     }
     /// An error after the connection to the upstream was established.
-    ///
-    /// The retry decision is pingora's default one. What this adds is the
-    /// report to the backend's statistics: `fail_to_connect` covers a
-    /// backend that cannot be reached, and nothing covered one that accepts
-    /// the connection and then never answers. To the circuit breaker such a
-    /// request had no outcome at all, so the breaker neither tripped on a
-    /// hanging backend nor got an answer to the probes it sent to one.
     fn error_while_proxy(
         &self,
         peer: &HttpPeer,
@@ -3414,128 +2975,20 @@ impl ProxyHttp for Server {
         ctx: &mut Self::CTX,
         client_reused: bool,
     ) -> Box<pingora::Error> {
-        let mut e = e.more_context(format!("Peer: {peer}"));
-        // The cookie of a `sticky` upstream was for the backend of this
-        // attempt. A retry has its own, and a stale response of the
-        // cache that is answered in place of the error is not to keep
-        // the client on the backend that has just failed.
-        ctx.upstream.sticky_cookie = None;
-        let retrying_status =
-            std::mem::replace(&mut ctx.state.retrying_status, false);
-        let retrying_credential =
-            std::mem::replace(&mut ctx.state.retrying_credential, false);
-        // A pooled connection the backend had already closed. That says
-        // nothing about its health, whether the request is retried (a GET)
-        // or not (a POST), so it is read before the retry is decided.
-        let stale_connection =
-            client_reused && matches!(e.retry, pingora::RetryType::ReusedOnly);
-        if (!retrying_credential && !request_method_retryable(session, ctx))
-            || session.as_ref().retry_buffer_truncated()
-        {
-            e.set_retry(false);
-        } else {
-            e.retry.decide_reuse(client_reused);
-        }
-        // Not once a response header arrived either, `on_response` has
-        // counted that request.
-        if !retrying_status
-            && !stale_connection
-            && e.esource() == &pingora::ErrorSource::Upstream
-            && ctx.upstream.status.is_none()
-            && let Some(upstream_instance) = &ctx.upstream.upstream_instance
-        {
-            upstream_instance.on_transport_failure(&ctx.upstream.address);
-        }
-        // The retry goes elsewhere, unless what failed was only the
-        // connection: one that had been kept too long, or an HTTP/2 one
-        // that the backend is retiring (`GOAWAY`, a stream it refuses)
-        // or that has to be HTTP/1.1 after all. The backend is as good
-        // as it was, and by a hash it is where the request belongs.
-        let connection_only = !retrying_status
-            && (stale_connection
-                || matches!(
-                    e.etype(),
-                    pingora::ErrorType::H2Error
-                        | pingora::ErrorType::H2Downgrade
-                        | pingora::ErrorType::InvalidH2
-                ));
-        enforce_proxy_retry_budget(
-            ctx,
-            &mut e,
-            connection_only,
-            retrying_status,
-        );
-        if !e.retry()
-            && should_fallback_in_error_while_proxy(
-                &e,
-                session,
-                ctx,
-                stale_connection,
-                retrying_status,
-            )
-        {
-            ctx.upstream.fallback = true;
-            ctx.upstream.retries = ctx.upstream.retries.saturating_add(1);
-            e.set_retry(true);
-        }
-        if e.retry() {
-            ctx.upstream.status = None;
-            ctx.upstream.header_wait_started_at = None;
-            if !connection_only && !retrying_credential {
-                remember_failed_backend(ctx);
-            }
-        }
-        e
+        ctx.attempt_mut()
+            .on_proxy_error(peer, &*session, e, client_reused)
     }
+
     fn fail_to_connect(
         &self,
         _session: &mut Session,
         _peer: &HttpPeer,
         ctx: &mut Self::CTX,
-        mut e: Box<pingora::Error>,
+        e: Box<pingora::Error>,
     ) -> Box<pingora::Error> {
-        // The peer is the one `upstream_peer` just returned, whose address
-        // it recorded on the context; no need to format it again.
-        if let Some(upstream_instance) = &ctx.upstream.upstream_instance {
-            upstream_instance.on_transport_failure(&ctx.upstream.address);
-        }
-        // As in `error_while_proxy`: no cookie for a backend that could
-        // not be reached.
-        ctx.upstream.sticky_cookie = None;
-        let within_window = ctx
-            .upstream
-            .max_retry_window
-            .is_none_or(|window| ctx.timing.created_at.elapsed() <= window);
-        let may_retry = within_window
-            && ctx
-                .upstream
-                .max_retries
-                .is_some_and(|max_retries| ctx.upstream.retries < max_retries);
-        // With no retry of the upstream left, or none set, the fallback of
-        // the location, once: nothing of the request has been sent yet,
-        // whatever its method.
-        let may_fall_back = within_retry_window(ctx)
-            && !ctx.upstream.fallback
-            && (!ctx.upstream.status_retried
-                || ctx
-                    .upstream
-                    .location_instance
-                    .as_deref()
-                    .is_some_and(LocationInstance::fallback_on_status))
-            && ctx.upstream.location_instance.as_ref().is_some_and(
-                |location| !location.fallback_upstream().is_empty(),
-            );
-        if !may_retry && !may_fall_back {
-            return e;
-        }
-        if !may_retry {
-            ctx.upstream.fallback = true;
-        }
-        ctx.upstream.retries += 1;
-        remember_failed_backend(ctx);
-        e.set_retry(true);
-        e
+        ctx.attempt_mut().on_connect_failure(e)
     }
+
     /// Filters upstream request before sending.
     /// Adds proxy headers and performs any request modifications.
     async fn upstream_request_filter(
@@ -3552,73 +3005,37 @@ impl ProxyHttp for Server {
         // Ahead of the location's headers, which may say otherwise.
         #[cfg(feature = "tracing")]
         inject_trace_context(&self.name, ctx, upstream_response);
-        apply_upstream_host_override(
-            ctx.upstream.upstream_instance.as_deref(),
+        ctx.attempt_mut().prepare_request_with(
             upstream_response,
-        )?;
-        set_append_proxy_headers(session, ctx, upstream_response);
-        close_unreusable_proxy_protocol_upstream(
-            session,
-            upstream_response,
-            ctx,
-        );
-        // A cache that makes its key of a part of the query asks the
-        // upstream with that part, so that what is stored under a key
-        // can not depend on a parameter the key leaves out.
-        if let Some(cache) = &ctx.cache
-            && !cache.ask_with_key_query(upstream_response)
-        {
-            return Err(new_internal_error(
-                400,
-                "the query of the request can not be sent to the upstream",
-            ));
-        }
-        if let Some(spec) = crate::slice::slice_spec(session) {
-            crate::slice::apply_upstream_request_headers(
-                spec,
-                upstream_response,
-            );
-        }
-        ctx.set_attempt_request_body_override(None);
-        let mut attempt_body: Option<Bytes> = None;
-        if let Some(features) = ctx.features.as_mut()
-            && let Some(hooks) = features.upstream_attempt_hooks.as_mut()
-        {
-            let upstream_name = ctx.upstream.name.as_ref();
-            let base_override = features.request_body_override.as_deref();
-            for hook in hooks.iter_mut() {
-                hook.prepare_upstream_request(
-                    upstream_name,
-                    upstream_response,
-                )?;
-                let current_body = attempt_body.as_deref().or(base_override);
-                if let Some(next_body) =
-                    hook.prepare_upstream_body(upstream_name, current_body)
+            |ctx, upstream_req| {
+                set_append_proxy_headers(session, ctx, upstream_req);
+                close_unreusable_proxy_protocol_upstream(
+                    session,
+                    upstream_req,
+                    ctx,
+                );
+                // A cache that makes its key of a part of the query asks the
+                // upstream with that part, so that what is stored under a key
+                // can not depend on a parameter the key leaves out.
+                if let Some(cache) = &ctx.cache
+                    && !cache.ask_with_key_query(upstream_req)
                 {
-                    attempt_body = Some(next_body);
+                    return Err(new_internal_error(
+                        400,
+                        "the query of the request can not be sent to the upstream",
+                    ));
                 }
-            }
-        }
-        if attempt_body.is_some() {
-            ctx.set_attempt_request_body_override(attempt_body);
-        }
-        if let Some(len) =
-            ctx.effective_request_body_override().map(bytes::Bytes::len)
-        {
-            let _ = upstream_response.insert_header(
-                http::header::CONTENT_LENGTH,
-                itoa::Buffer::new().format(len),
-            );
-            upstream_response.remove_header(&http::header::TRANSFER_ENCODING);
-        }
-        ctx.upstream.header_wait_started_at = ctx
-            .upstream
-            .upstream_instance
-            .as_ref()
-            .is_some_and(|u| u.has_slow_threshold())
-            .then(Instant::now);
-        Ok(())
+                if let Some(spec) = crate::slice::slice_spec(session) {
+                    crate::slice::apply_upstream_request_headers(
+                        spec,
+                        upstream_req,
+                    );
+                }
+                Ok(())
+            },
+        )
     }
+
     /// Filters request body chunks before sending upstream.
     /// Tracks payload size and enforces size limits.
     async fn request_body_filter(
@@ -3633,57 +3050,11 @@ impl ProxyHttp for Server {
     {
         debug!(target: LOG_TARGET, "--> request body filter");
         defer!(debug!(target: LOG_TARGET, "<-- request body filter"););
-        if let Some(buf) = body {
-            ctx.state.payload_size += buf.len();
-            // After a 101 this is no request body any more but the
-            // client's half of the tunnel, which pingora still passes
-            // through here. It is counted, as before, and not held to
-            // `client_max_body_size`: a websocket was cut off once its
-            // client had sent that many bytes in total.
-            if session.was_upgraded() {
-                return Ok(());
-            }
-            if let Some(location) = &ctx.upstream.location_instance {
-                let size = location.client_body_size_limit();
-                if size > 0 && ctx.state.payload_size > size {
-                    return Err(new_internal_error(
-                        413,
-                        format!("Request Entity Too Large, max:{size}"),
-                    ));
-                }
-            }
-        }
-        // The plugins that follow the body: a digest to check, a copy to
-        // keep. Not what comes after a 101, which is no body.
-        if session.was_upgraded() {
-            return Ok(());
-        }
-        if ctx.upstream.header_wait_started_at.is_some()
-            && ctx.upstream.status.is_none()
-        {
-            ctx.upstream.header_wait_started_at = Some(Instant::now());
-        }
-        if let Some(handlers) = ctx
-            .features
-            .as_mut()
-            .and_then(|features| features.request_body_handlers.as_mut())
-        {
-            // No chunk is the end as well, as pingora has it.
-            let end_of_stream = end_of_stream || body.is_none();
-            for handler in handlers.iter_mut() {
-                handler.handle(body.as_ref(), end_of_stream)?;
-            }
-        }
-        if let Some(override_body) =
-            ctx.effective_request_body_override().cloned()
-        {
-            if end_of_stream || body.is_none() {
-                *body = Some(override_body);
-            } else {
-                *body = Some(Bytes::new());
-            }
-        }
-        Ok(())
+        ctx.attempt_mut().filter_request_body(
+            body,
+            end_of_stream,
+            session.was_upgraded(),
+        )
     }
     /// Generates cache keys for request caching.
     /// Combines:
@@ -3991,21 +3362,26 @@ impl ProxyHttp for Server {
     ) -> pingora::Result<()> {
         debug!(target: LOG_TARGET, "--> upstream response filter");
         defer!(debug!(target: LOG_TARGET, "<-- upstream response filter"););
-        if is_interim_response(upstream_response.status) {
-            return Ok(());
-        }
-        let header_latency = ctx
-            .upstream
-            .header_wait_started_at
-            .take()
-            .map(|started_at| started_at.elapsed());
-        if let Some(upstream_instance) = &ctx.upstream.upstream_instance {
-            upstream_instance.on_response_with_latency(
-                &ctx.upstream.address,
-                upstream_response.status,
+        let header_latency = match ctx
+            .attempt_mut()
+            .evaluate_status(&*session, upstream_response.status)
+        {
+            UpstreamStatusOutcome::Interim => return Ok(()),
+            UpstreamStatusOutcome::Abort {
                 header_latency,
-            );
-        }
+                error,
+            } => {
+                record_slow_recent_event(
+                    &self.name,
+                    session,
+                    upstream_response.status,
+                    header_latency,
+                    ctx,
+                );
+                return Err(error);
+            },
+            UpstreamStatusOutcome::Accept { header_latency } => header_latency,
+        };
         record_slow_recent_event(
             &self.name,
             session,
@@ -4013,43 +3389,6 @@ impl ProxyHttp for Server {
             header_latency,
             ctx,
         );
-        ctx.upstream.status = Some(upstream_response.status);
-
-        let retry_cred =
-            should_retry_credential(session, ctx, upstream_response.status);
-        if retry_cred
-            || should_retry_upstream_status(
-                session,
-                ctx,
-                upstream_response.status,
-            )
-            || should_fallback_on_status(session, ctx, upstream_response.status)
-        {
-            ctx.state.retrying_credential = retry_cred;
-            ctx.upstream.status_retried = true;
-            ctx.state.retrying_status = true;
-            #[cfg(feature = "tracing")]
-            finish_otel_upstream_span(ctx, true);
-            ctx.timing.upstream_processing = None;
-            ctx.timing.upstream_first_body = None;
-            let mut err = pingora::Error::explain(
-                pingora::ErrorType::HTTPStatus(
-                    upstream_response.status.as_u16(),
-                ),
-                "retryable upstream status",
-            );
-            err.as_up();
-            err.set_retry(true);
-            return Err(err);
-        }
-
-        if let Some(err) =
-            stale_error_for_non_5xx(session, ctx, upstream_response.status)
-        {
-            #[cfg(feature = "tracing")]
-            finish_otel_upstream_span(ctx, true);
-            return Err(err);
-        }
 
         // A plugin may stop the response here, for the proxy to answer
         // in its place (`error_page` with `intercept`). The upstream has
@@ -4602,6 +3941,7 @@ mod tests {
     use pingap_core::{CacheInfo, Ctx, Plugin, UpstreamInfo};
     use pingap_location::Location;
     use pingap_location::LocationStats;
+    use pingap_upstream::Upstream;
     use pingora::http::ResponseHeader;
     use pingora::protocols::tls::SslDigest;
     use pingora::protocols::tls::SslDigestExtension;
@@ -6184,7 +5524,7 @@ value = 'proxy_set_headers = ["name:value"]'
             // backend, and no reason for a stale response of the cache.
             assert_eq!(false, error.retry());
             assert_eq!(0, recorder.failures.load(Ordering::Relaxed));
-            assert_eq!(true, ctx.upstream.failed_addresses.is_empty());
+            assert_eq!(true, ctx.attempt().failed_addresses().is_empty());
             assert_eq!(
                 false,
                 server.should_serve_stale(&mut session, &mut ctx, Some(&error))
@@ -6722,7 +6062,7 @@ value = 'proxy_set_headers = ["name:value"]'
                     &mut ctx,
                     reused,
                 );
-                (e.retry(), ctx.upstream.failed_addresses)
+                (e.retry(), ctx.attempt().failed_addresses().to_vec())
             };
         let remembered = vec!["127.0.0.1:9".to_string()];
         let none: Vec<String> = vec![];
@@ -7052,7 +6392,7 @@ addr = "127.0.0.1:6188"
             (charts.stats().processing, diving.stats().processing)
         );
         assert_eq!(true, failed_connect(&server, &mut session, &mut ctx));
-        assert_eq!(true, ctx.upstream.fallback);
+        assert_eq!(true, ctx.attempt().is_on_fallback());
         assert_eq!(None, ctx.upstream.fallback_from);
         let peer = server.upstream_peer(&mut session, &mut ctx).await.unwrap();
         assert_eq!("127.0.0.1:5001", peer.address().to_string());
@@ -7091,10 +6431,10 @@ addr = "127.0.0.1:6188"
         let (mut session, mut ctx) = new_request(&server).await;
         server.upstream_peer(&mut session, &mut ctx).await.unwrap();
         assert_eq!(true, failed_connect(&server, &mut session, &mut ctx));
-        assert_eq!(false, ctx.upstream.fallback);
+        assert_eq!(false, ctx.attempt().is_on_fallback());
         let peer = server.upstream_peer(&mut session, &mut ctx).await.unwrap();
         assert_eq!("127.0.0.1:5001", peer.address().to_string());
-        assert_eq!(true, ctx.upstream.fallback);
+        assert_eq!(true, ctx.attempt().is_on_fallback());
         assert_eq!(1, ctx.upstream.retries);
 
         // The fallback has no backend either: the retry goes to the
@@ -7124,7 +6464,7 @@ addr = "127.0.0.1:6188"
         assert_eq!("127.0.0.1:5000", peer.address().to_string());
         assert_eq!(
             ("charts", false),
-            (&*ctx.upstream.name, ctx.upstream.fallback)
+            (&*ctx.upstream.name, ctx.attempt().is_on_fallback())
         );
         assert_eq!(
             (1, 0),
@@ -7165,7 +6505,7 @@ addr = "127.0.0.1:6188"
         let (mut session, mut ctx) = new_request(&server).await;
         server.upstream_peer(&mut session, &mut ctx).await.unwrap();
         assert_eq!(false, failed_connect(&server, &mut session, &mut ctx));
-        assert_eq!(false, ctx.upstream.fallback);
+        assert_eq!(false, ctx.attempt().is_on_fallback());
     }
 
     /// Regression: the ids of a request were set on the response in
@@ -8657,7 +7997,7 @@ addr = "127.0.0.1:6188"
         );
         assert_eq!(false, e.retry());
         assert_eq!(0, ctx.upstream.retries);
-        assert_eq!(true, ctx.upstream.failed_addresses.is_empty());
+        assert_eq!(true, ctx.attempt().failed_addresses().is_empty());
 
         // `max_retries = Some(1)` permits one retry and rejects the second.
         let mut ctx = Ctx::default();
@@ -8673,8 +8013,8 @@ addr = "127.0.0.1:6188"
         assert_eq!(true, e1.retry());
         assert_eq!(1, ctx.upstream.retries);
         assert_eq!(
-            vec!["127.0.0.1:5000".to_string()],
-            ctx.upstream.failed_addresses
+            &["127.0.0.1:5000".to_string()][..],
+            ctx.attempt().failed_addresses()
         );
 
         let e2 = server.error_while_proxy(
@@ -8760,6 +8100,7 @@ addr = "127.0.0.1:6188"
     async fn test_otel_upstream_span_retry_and_early_abort() {
         use pingap_core::{Features, OtelTracer};
         use pingap_otel::Context as OtelContext;
+        use pingap_otel::KeyValue;
         use pingap_otel::global::BoxedTracer;
         use pingap_otel::trace::{
             Span, SpanBuilder, SpanContext, SpanId, Status, TraceFlags,
@@ -8858,7 +8199,6 @@ addr = "127.0.0.1:6188"
         }
 
         let server = new_server();
-        let upstream = server.upstream_provider.get("charts").unwrap();
         let mock_io = Builder::new()
             .read(b"GET /trace HTTP/1.1\r\nHost: a\r\n\r\n")
             .build();
@@ -8876,14 +8216,18 @@ addr = "127.0.0.1:6188"
             })),
             ..Ctx::default()
         };
+        ctx.upstream.location_instance = server
+            .location_provider
+            .get("lo")
+            .map(|l| l as Arc<dyn LocationInstance>);
         ctx.upstream.address = "10.0.0.9:80".into();
         ctx.upstream.reused = false;
         ctx.timing.upstream_connect = Some(7);
         ctx.timing.upstream_processing = Some(-10);
 
-        // `new_peer` on retry must finish the prior failed attempt's span
+        // `upstream_peer` on retry must finish the prior failed attempt's span
         // with error status and prior attributes before creating the new span.
-        let peer = new_peer(&session, &mut ctx, upstream, None).await.unwrap();
+        let peer = server.upstream_peer(&mut session, &mut ctx).await.unwrap();
         assert_eq!("127.0.0.1:5000", peer.address().to_string());
         assert_eq!("127.0.0.1:5000", &*ctx.upstream.address);
         assert_eq!(
@@ -8892,7 +8236,7 @@ addr = "127.0.0.1:6188"
         );
         {
             let recorded = spans.lock().unwrap();
-            // [0] req_span, [1] prior_span, [2] retry span created by `new_peer`
+            // [0] req_span, [1] prior_span, [2] retry span created by `upstream_peer`
             assert_eq!(3, recorded.len());
             let state = recorded[1].lock().unwrap();
             assert_eq!(true, state.ended);
@@ -8911,7 +8255,7 @@ addr = "127.0.0.1:6188"
         }
 
         // `logging` on early abort must annotate `upstream.*` attributes, set
-        // error status, and clear/end the retry span created by `new_peer`.
+        // error status, and clear/end the retry span created by `upstream_peer`.
         ctx.upstream.reused = true;
         ctx.timing.upstream_connect = Some(3);
         ctx.timing.upstream_processing = Some(9);
@@ -10165,34 +9509,48 @@ addr = "127.0.0.1:6188"
             ..Default::default()
         };
 
+        let check_retry = |session: &Session,
+                           mut ctx: Ctx,
+                           status: StatusCode,
+                           now: Instant|
+         -> bool {
+            matches!(
+                ctx.attempt_mut().evaluate_status_at(session, status, now),
+                UpstreamStatusOutcome::Abort { error, .. } if error.retry()
+            )
+        };
+
         // Idempotent methods match configured codes within budget; others do not.
         for method in ["GET", "HEAD", "PUT", "DELETE"] {
             let session = make_session(&format!(
                 "{method} /x HTTP/1.1\r\nHost: a\r\n\r\n"
             ))
             .await;
-            let ctx = make_ctx(loc.clone(), 0, Some(2), None);
+            let now = Instant::now();
             assert!(
-                should_retry_upstream_status(
+                check_retry(
                     &session,
-                    &ctx,
-                    StatusCode::BAD_GATEWAY
+                    make_ctx(loc.clone(), 0, Some(2), None),
+                    StatusCode::BAD_GATEWAY,
+                    now,
                 ),
                 "{method} 502"
             );
             assert!(
-                should_retry_upstream_status(
+                check_retry(
                     &session,
-                    &ctx,
-                    StatusCode::SERVICE_UNAVAILABLE
+                    make_ctx(loc.clone(), 0, Some(2), None),
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    now,
                 ),
                 "{method} 503"
             );
             assert!(
-                !should_retry_upstream_status(
+                !check_retry(
                     &session,
-                    &ctx,
-                    StatusCode::INTERNAL_SERVER_ERROR
+                    make_ctx(loc.clone(), 0, Some(2), None),
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    now,
                 ),
                 "{method} 500"
             );
@@ -10203,63 +9561,71 @@ addr = "127.0.0.1:6188"
             "POST /x HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\n\r\n",
         )
         .await;
-        let ctx = make_ctx(loc.clone(), 0, Some(2), None);
-        assert!(!should_retry_upstream_status(
+        assert!(!check_retry(
             &post_session,
-            &ctx,
-            StatusCode::SERVICE_UNAVAILABLE
+            make_ctx(loc.clone(), 0, Some(2), None),
+            StatusCode::SERVICE_UNAVAILABLE,
+            Instant::now(),
         ));
 
         // Budget exhaustion: `max_retries = None` defaults to 1, `Some(0)` disables,
         // `Some(2)` permits retries 0 and 1 and stops at 2.
         let get_session =
             make_session("GET /x HTTP/1.1\r\nHost: a\r\n\r\n").await;
-        assert!(should_retry_upstream_status(
+        let now = Instant::now();
+        assert!(check_retry(
             &get_session,
-            &make_ctx(loc.clone(), 0, None, None),
-            StatusCode::SERVICE_UNAVAILABLE
+            make_ctx(loc.clone(), 0, None, None),
+            StatusCode::SERVICE_UNAVAILABLE,
+            now,
         ));
-        assert!(!should_retry_upstream_status(
+        assert!(!check_retry(
             &get_session,
-            &make_ctx(loc.clone(), 1, None, None),
-            StatusCode::SERVICE_UNAVAILABLE
+            make_ctx(loc.clone(), 1, None, None),
+            StatusCode::SERVICE_UNAVAILABLE,
+            now,
         ));
-        assert!(!should_retry_upstream_status(
+        assert!(!check_retry(
             &get_session,
-            &make_ctx(loc.clone(), 0, Some(0), None),
-            StatusCode::SERVICE_UNAVAILABLE
+            make_ctx(loc.clone(), 0, Some(0), None),
+            StatusCode::SERVICE_UNAVAILABLE,
+            now,
         ));
-        assert!(should_retry_upstream_status(
+        assert!(check_retry(
             &get_session,
-            &make_ctx(loc.clone(), 1, Some(2), None),
-            StatusCode::SERVICE_UNAVAILABLE
+            make_ctx(loc.clone(), 1, Some(2), None),
+            StatusCode::SERVICE_UNAVAILABLE,
+            now,
         ));
-        assert!(!should_retry_upstream_status(
+        assert!(!check_retry(
             &get_session,
-            &make_ctx(loc.clone(), 2, Some(2), None),
-            StatusCode::SERVICE_UNAVAILABLE
+            make_ctx(loc.clone(), 2, Some(2), None),
+            StatusCode::SERVICE_UNAVAILABLE,
+            now,
         ));
 
         // Expired retry window stops retries.
-        let mut expired_ctx =
+        let expired_ctx =
             make_ctx(loc.clone(), 0, Some(2), Some(Duration::from_millis(5)));
-        tokio::time::sleep(Duration::from_millis(15)).await;
-        assert!(!should_retry_upstream_status(
+        let expired_at =
+            expired_ctx.timing.created_at + Duration::from_millis(20);
+        assert!(!check_retry(
             &get_session,
-            &expired_ctx,
-            StatusCode::SERVICE_UNAVAILABLE
+            expired_ctx,
+            StatusCode::SERVICE_UNAVAILABLE,
+            expired_at,
         ));
-        expired_ctx.upstream.max_retry_window = None;
 
         // Subrequests never retry by status.
         let mut sub_session =
             make_session("GET /x HTTP/1.1\r\nHost: a\r\n\r\n").await;
         sub_session.subrequest_ctx =
             Some(Box::new(pingora::proxy::subrequest::Ctx::builder().build()));
-        assert!(!should_retry_upstream_status(
+        assert!(!check_retry(
             &sub_session,
-            &expired_ctx,
-            StatusCode::SERVICE_UNAVAILABLE
+            make_ctx(loc.clone(), 0, Some(2), None),
+            StatusCode::SERVICE_UNAVAILABLE,
+            Instant::now(),
         ));
 
         // Once downstream response headers are written, status retry stops.
@@ -10271,17 +9637,18 @@ addr = "127.0.0.1:6188"
             .write_response_header(Box::new(hdr))
             .await
             .unwrap();
-        assert!(!should_retry_upstream_status(
+        assert!(!check_retry(
             &written_session,
-            &expired_ctx,
-            StatusCode::SERVICE_UNAVAILABLE
+            make_ctx(loc, 0, Some(2), None),
+            StatusCode::SERVICE_UNAVAILABLE,
+            Instant::now(),
         ));
     }
 
     #[tokio::test]
     async fn test_upstream_status_retry_flow_and_no_fallback_spillover() {
         use pingap_core::UpstreamInstance;
-        use pingora::upstreams::peer::{HttpPeer, Peer};
+        use pingora::upstreams::peer::Peer;
 
         #[derive(Default)]
         struct Recorder {
@@ -10359,8 +9726,6 @@ addr = "127.0.0.1:6188"
         assert_eq!(&pingora::ErrorSource::Upstream, err.esource());
         assert_eq!(&pingora::ErrorType::HTTPStatus(503), err.etype());
         assert!(err.retry());
-        assert!(ctx.upstream.status_retried);
-        assert!(ctx.state.retrying_status);
         assert_eq!(Some(StatusCode::SERVICE_UNAVAILABLE), ctx.upstream.status);
         assert_eq!(None, ctx.state.status);
         assert_eq!(None, ctx.timing.upstream_processing);
@@ -10371,7 +9736,7 @@ addr = "127.0.0.1:6188"
             *recorder.responses.lock().unwrap()
         );
 
-        // `error_while_proxy` consumes `retrying_status`, skips `on_transport_failure`,
+        // `error_while_proxy` commits the pending status retry, skips `on_transport_failure`,
         // spends 1 budget slot, and remembers `addr1` as failed.
         let err = server.error_while_proxy(
             &peer1,
@@ -10381,17 +9746,16 @@ addr = "127.0.0.1:6188"
             false,
         );
         assert!(err.retry());
-        assert!(!ctx.state.retrying_status);
         assert_eq!(1, ctx.upstream.retries);
         assert_eq!(0, recorder.failures.load(Ordering::Relaxed));
-        assert_eq!(vec![addr1.clone()], ctx.upstream.failed_addresses);
+        assert_eq!(&[addr1.clone()][..], ctx.attempt().failed_addresses());
 
         // `upstream_peer` must pick the other `charts` backend, NEVER `diving` fallback.
         let peer2 = server.upstream_peer(&mut session, &mut ctx).await.unwrap();
         let addr2 = peer2.address().to_string();
         assert_ne!(addr1, addr2);
         assert_ne!("127.0.0.1:5001", addr2);
-        assert!(!ctx.upstream.fallback);
+        assert!(!ctx.attempt().is_on_fallback());
         assert_eq!("charts", &*ctx.upstream.name);
 
         // Attempt 2 returns 200 -> plugin runs once, final `ctx.state.status` is 200.
@@ -10407,7 +9771,7 @@ addr = "127.0.0.1:6188"
         assert_eq!(2, plugin_calls.load(Ordering::Relaxed));
 
         // Even with a single backend in `charts` + `fallback_upstream = "diving"`,
-        // `status_retried` prevents spillover to `diving`!
+        // locking to primary after a status retry prevents spillover to `diving`!
         let single_toml = TEST_TOML.replace(
             "upstream = \"charts\"",
             "upstream = \"charts\"\nfallback_upstream = \"diving\"\nretry_status_codes = \"503\"",
@@ -10445,7 +9809,7 @@ addr = "127.0.0.1:6188"
             .await
             .unwrap();
         assert_eq!("127.0.0.1:5000", p2.address().to_string());
-        assert!(!ctx_single.upstream.fallback);
+        assert!(!ctx_single.attempt().is_on_fallback());
         assert_eq!("charts", &*ctx_single.upstream.name);
 
         // Attempt 2 also returning 503 exhausts default budget (1) and passes 503 through.
@@ -10458,28 +9822,30 @@ addr = "127.0.0.1:6188"
             ctx_single.state.status
         );
 
-        // Direct `error_while_proxy` budget check when `retrying_status = true` and exhausted.
+        // Exhausted status budget refuses to enter PendingStatusRetry, leaving
+        // failed_addresses empty and keeping non-retryable status errors non-retryable.
         let mut exhausted_ctx = Ctx::default();
+        exhausted_ctx.upstream.location_instance = single_server
+            .location_provider
+            .get("lo")
+            .map(|l| l as Arc<dyn LocationInstance>);
         exhausted_ctx.upstream.address = "127.0.0.1:5000".into();
         exhausted_ctx.upstream.retries = 1;
-        exhausted_ctx.state.retrying_status = true;
-        let mut forced = pingora::Error::explain(
-            pingora::ErrorType::HTTPStatus(503),
-            "retryable upstream status",
+        let mut r503_exhausted = ResponseHeader::build(503, None).unwrap();
+        single_server
+            .upstream_response_filter(
+                &mut s_single,
+                &mut r503_exhausted,
+                &mut exhausted_ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            Some(StatusCode::SERVICE_UNAVAILABLE),
+            exhausted_ctx.upstream.status
         );
-        forced.as_up();
-        forced.set_retry(true);
-        let peer_dummy = HttpPeer::new("127.0.0.1:5000", false, String::new());
-        let out_err = single_server.error_while_proxy(
-            &peer_dummy,
-            &mut s_single,
-            forced,
-            &mut exhausted_ctx,
-            false,
-        );
-        assert!(!out_err.retry());
-        assert!(!exhausted_ctx.state.retrying_status);
-        assert!(exhausted_ctx.upstream.failed_addresses.is_empty());
+        assert!(exhausted_ctx.attempt().failed_addresses().is_empty());
+        assert!(!exhausted_ctx.attempt().is_on_fallback());
     }
 
     #[tokio::test]
@@ -10767,18 +10133,33 @@ addr = "127.0.0.1:6188"
         let mut ctx_b = Ctx::default();
         ctx_b.upstream.retries = 1;
         ctx_b.upstream.max_retries = Some(1);
-        ctx_b.upstream.status = Some(StatusCode::SERVICE_UNAVAILABLE);
-        ctx_b.state.retrying_status = true;
-        let mut forced = pingora::Error::explain(
+        ctx_b.upstream.location_instance = server
+            .location_provider
+            .get("lo")
+            .map(|l| l as Arc<dyn LocationInstance>);
+        let mut resp503_b = ResponseHeader::build(503, None).unwrap();
+        server
+            .upstream_response_filter(
+                &mut session_b,
+                &mut resp503_b,
+                &mut ctx_b,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            Some(StatusCode::SERVICE_UNAVAILABLE),
+            ctx_b.upstream.status
+        );
+        let mut non_retry = pingora::Error::explain(
             pingora::ErrorType::HTTPStatus(503),
             "retryable upstream status",
         );
-        forced.as_up();
-        forced.set_retry(true);
+        non_retry.as_up();
+        non_retry.set_retry(false);
         let err_b = server.error_while_proxy(
             &peer1,
             &mut session_b,
-            forced,
+            non_retry,
             &mut ctx_b,
             false,
         );
@@ -11710,7 +11091,7 @@ locations = ["lo"]
             .upstream_response_filter(&mut session, &mut resp429, &mut ctx)
             .await
             .unwrap_err();
-        assert_eq!(true, ctx.state.retrying_credential);
+        assert_eq!(true, err.retry());
 
         // `error_while_proxy` allows retrying POST and does not blame backend IP.
         let peer = HttpPeer::new(("127.0.0.1", 9000), false, String::new());
@@ -11718,8 +11099,7 @@ locations = ["lo"]
             server.error_while_proxy(&peer, &mut session, err, &mut ctx, false);
         assert_eq!(true, err.retry());
         assert_eq!(1, ctx.upstream.retries);
-        assert_eq!(false, ctx.state.retrying_credential);
-        assert_eq!(true, ctx.upstream.failed_addresses.is_empty());
+        assert_eq!(true, ctx.attempt().failed_addresses().is_empty());
 
         // Attempt 2 header mutation injects `Bearer k2`.
         let mut up_req2 =
@@ -13050,7 +12430,6 @@ locations = ["loc_methods", "loc_only_get", "loc_fallback"]
             .await;
         assert!(res.is_ok(), "truncated POST body must not be replayed");
         assert_eq!(1, cooldowns.load(Ordering::Relaxed));
-        assert_eq!(false, ctx.state.retrying_credential);
         assert_eq!(0, ctx.upstream.retries);
 
         // 2. Body fitting inside the 64 KiB retry buffer records cooldown AND retries.
@@ -13072,7 +12451,6 @@ locations = ["loc_methods", "loc_only_get", "loc_fallback"]
             .unwrap_err();
         assert_eq!(true, err.retry());
         assert_eq!(2, cooldowns.load(Ordering::Relaxed));
-        assert_eq!(true, ctx2.state.retrying_credential);
     }
 
     #[tokio::test]
@@ -13270,7 +12648,7 @@ locations = ["lo"]
         let srv_retry = new_server_from(&toml_retry, None);
         let up_retry = srv_retry.upstream_provider.get("retry_up").unwrap();
 
-        // Direct unit check on `error_while_proxy` clearing `header_wait_started_at`.
+        // Direct unit check on `error_while_proxy` clearing Slow Outlier header wait timer.
         let peer_drop = HttpPeer::new(&slow_drop_addr, false, String::new());
         let mock_io = Builder::new()
             .read(b"GET /reset-timer HTTP/1.1\r\nHost: a\r\n\r\n")
@@ -13280,8 +12658,16 @@ locations = ["lo"]
         let mut ctx_unit = Ctx::default();
         ctx_unit.upstream.address = slow_drop_addr.clone().into();
         ctx_unit.upstream.upstream_instance = Some(up_retry.clone());
-        ctx_unit.upstream.header_wait_started_at =
-            Some(Instant::now() - Duration::from_millis(120));
+        let mut unit_req =
+            RequestHeader::build("GET", b"/reset-timer", None).unwrap();
+        ctx_unit
+            .attempt_mut()
+            .prepare_request_with_at(
+                &mut unit_req,
+                Instant::now() - Duration::from_millis(120),
+                |_, _| Ok(()),
+            )
+            .unwrap();
         let mut err_retry =
             pingora::Error::new_up(pingora::ErrorType::ReadError);
         err_retry.retry = pingora::RetryType::Decided(true);
@@ -13293,7 +12679,15 @@ locations = ["lo"]
             false,
         );
         assert_eq!(true, returned_err.retry());
-        assert_eq!(true, ctx_unit.upstream.header_wait_started_at.is_none());
+        match ctx_unit
+            .attempt_mut()
+            .evaluate_status(&s_unit, StatusCode::OK)
+        {
+            UpstreamStatusOutcome::Accept { header_latency } => {
+                assert_eq!(None, header_latency);
+            },
+            _ => panic!("expected Accept with cleared slow timer"),
+        }
 
         let (addr_retry, task_retry) = spawn_http_proxy_app(srv_retry).await;
         let mut c3 = tokio::net::TcpStream::connect(addr_retry).await.unwrap();
@@ -14569,7 +13963,7 @@ locations = ["lo_override", "lo_set_wins", "lo_plain"]
             .early_request_filter(&mut s1, &mut ctx1)
             .await
             .unwrap();
-        let _ = server.upstream_peer(&mut s1, &mut ctx1).await.unwrap();
+        let peer1 = server.upstream_peer(&mut s1, &mut ctx1).await.unwrap();
         let mut req1 = s1.req_header().clone();
         server
             .upstream_request_filter(&mut s1, &mut req1, &mut ctx1)
@@ -14607,7 +14001,13 @@ locations = ["lo_override", "lo_set_wins", "lo_plain"]
 
         // 3. Switching upstream via fallback or traffic splitting applies the
         //    new target's configured `Host`.
-        ctx1.upstream.fallback = true;
+        let fb_err = server.fail_to_connect(
+            &mut s1,
+            &peer1,
+            &mut ctx1,
+            pingora::Error::new_up(pingora::ErrorType::ConnectRefused),
+        );
+        assert_eq!(true, fb_err.retry());
         let _ = server.upstream_peer(&mut s1, &mut ctx1).await.unwrap();
         assert_eq!("backup", ctx1.upstream.name.as_ref());
         let mut req_backup = s1.req_header().clone();
@@ -14707,7 +14107,6 @@ locations = ["lo"]
             )
             .await
             .unwrap();
-        assert_eq!(false, ctx_default.state.retrying_status);
 
         let peer = HttpPeer::new("127.0.0.1:5000", false, String::new());
         let mut stale_err = Error::new_up(ErrorType::ConnectionClosed);
@@ -14750,7 +14149,7 @@ locations = ["lo"]
             .upstream_response_filter(&mut s_post, &mut resp503, &mut ctx_post)
             .await
             .unwrap_err();
-        assert_eq!(true, ctx_post.state.retrying_status);
+        assert_eq!(true, err_status.retry());
         let out_post = opt_srv.error_while_proxy(
             &peer,
             &mut s_post,
@@ -14790,7 +14189,6 @@ locations = ["lo"]
             )
             .await
             .unwrap();
-        assert_eq!(false, ctx_big.state.retrying_status);
     }
 
     #[tokio::test]
@@ -15721,79 +15119,83 @@ locations = ["lo"]
         // Expired retry window blocks retry, status fallback, and error fallback.
         ctx.timing.created_at =
             std::time::Instant::now() - Duration::from_secs(2);
-        assert_eq!(
+        let expired_eval = ctx
+            .attempt_mut()
+            .evaluate_status(&session, http::StatusCode::SERVICE_UNAVAILABLE);
+        assert!(matches!(expired_eval, UpstreamStatusOutcome::Accept { .. }));
+        ctx.upstream.status = None;
+        let peer_h2 = HttpPeer::new("127.0.0.1:5000", false, String::new());
+        let read_err = srv.error_while_proxy(
+            &peer_h2,
+            &mut session,
+            pingora::Error::new_up(pingora::ErrorType::ReadError),
+            &mut ctx,
             false,
-            should_retry_upstream_status(
-                &session,
-                &ctx,
-                http::StatusCode::SERVICE_UNAVAILABLE
-            )
         );
-        assert_eq!(
-            false,
-            should_fallback_on_status(
-                &session,
-                &ctx,
-                http::StatusCode::SERVICE_UNAVAILABLE
-            )
-        );
-        let read_err = pingora::Error::new_up(pingora::ErrorType::ReadError);
-        assert_eq!(
-            false,
-            should_fallback_in_error_while_proxy(
-                &read_err, &session, &ctx, false, false
-            )
-        );
+        assert_eq!(false, read_err.retry());
+        assert_eq!(false, ctx.attempt().is_on_fallback());
 
         let no_fb_toml = unit_toml
             .replace("fallback_on_status = true", "fallback_on_status = false");
         let srv_no_fb = new_server_from(&no_fb_toml, None);
-        let mut ctx_no_fb = Ctx::default();
-        let mock_no_fb = Builder::new()
-            .read(b"GET /v1 HTTP/1.1\r\nHost: edge.test\r\n\r\n")
-            .build();
-        let mut s_no_fb = Session::new_h1(Box::new(mock_no_fb));
-        s_no_fb.read_request().await.unwrap();
-        srv_no_fb
-            .early_request_filter(&mut s_no_fb, &mut ctx_no_fb)
-            .await
-            .unwrap();
-        let _ = srv_no_fb
-            .upstream_peer(&mut s_no_fb, &mut ctx_no_fb)
-            .await
-            .unwrap();
 
-        // Within retry window: non-retryable pre-header InvalidH2 / H2Error trigger fallback.
-        ctx.timing.created_at = std::time::Instant::now();
+        // Within retry window: non-retryable pre-header InvalidH2 / H2Error trigger fallback
+        // only when `client_reused == false` and location sets `fallback_on_status = true`.
+        async fn run_h2_case(
+            target_srv: &Server,
+            err_type: pingora::ErrorType,
+            retry_type: pingora::RetryType,
+            reused: bool,
+        ) -> (bool, bool) {
+            let io = Builder::new()
+                .read(b"GET /v1 HTTP/1.1\r\nHost: edge.test\r\n\r\n")
+                .build();
+            let mut s = Session::new_h1(Box::new(io));
+            s.read_request().await.unwrap();
+            let mut c = Ctx::default();
+            target_srv
+                .early_request_filter(&mut s, &mut c)
+                .await
+                .unwrap();
+            let p = target_srv.upstream_peer(&mut s, &mut c).await.unwrap();
+            let mut h2_err = pingora::Error::new_up(err_type);
+            h2_err.retry = retry_type;
+            let out = target_srv
+                .error_while_proxy(&p, &mut s, h2_err, &mut c, reused);
+            (out.retry(), c.attempt().is_on_fallback())
+        }
         for err_type in
             [pingora::ErrorType::InvalidH2, pingora::ErrorType::H2Error]
         {
-            let h2_err = pingora::Error::new_up(err_type);
-            assert_eq!(false, h2_err.retry());
             assert_eq!(
-                true,
-                should_fallback_in_error_while_proxy(
-                    &h2_err, &session, &ctx, false, false
+                (true, true),
+                run_h2_case(
+                    &srv,
+                    err_type.clone(),
+                    pingora::RetryType::Decided(false),
+                    false
                 )
+                .await
             );
             assert_eq!(
-                false,
-                should_fallback_in_error_while_proxy(
-                    &h2_err, &session, &ctx, true, false
+                (true, false),
+                run_h2_case(
+                    &srv,
+                    err_type.clone(),
+                    pingora::RetryType::ReusedOnly,
+                    true
                 )
-            );
-            // With `retrying_status = true`: allowed only when location sets `fallback_on_status = true`.
-            assert_eq!(
-                true,
-                should_fallback_in_error_while_proxy(
-                    &h2_err, &session, &ctx, false, true
-                )
+                .await
             );
             assert_eq!(
-                false,
-                should_fallback_in_error_while_proxy(
-                    &h2_err, &s_no_fb, &ctx_no_fb, false, true
+                (false, false),
+                run_h2_case(
+                    &srv_no_fb,
+                    err_type,
+                    pingora::RetryType::Decided(false),
+                    false
                 )
+                .await
             );
         }
 
@@ -15895,12 +15297,11 @@ locations = ["lo"]
                 ctx.set_request_body_override(Bytes::from_static(
                     br#"{"model":"primary-m"}"#,
                 ));
-                let feats = ctx.features.get_or_insert_default();
-                let hooks =
-                    feats.upstream_attempt_hooks.get_or_insert_with(Vec::new);
-                hooks.push(Box::new(RouterAttemptHook));
-                hooks.push(Box::new(AcceptEncodingStripHook));
-                hooks.push(Box::new(ScopedCredHook));
+                ctx.push_upstream_attempt_hook(Box::new(RouterAttemptHook));
+                ctx.push_upstream_attempt_hook(Box::new(
+                    AcceptEncodingStripHook,
+                ));
+                ctx.push_upstream_attempt_hook(Box::new(ScopedCredHook));
                 Ok(RequestPluginResult::Continue)
             }
         }

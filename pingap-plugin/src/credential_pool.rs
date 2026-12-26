@@ -682,6 +682,26 @@ mod tests {
         toml::from_str(toml_str).unwrap()
     }
 
+    fn prepare_attempt(ctx: &mut Ctx, upstream: &str, req: &mut RequestHeader) {
+        ctx.upstream.name = upstream.into();
+        ctx.attempt_mut().prepare_request(req).unwrap();
+    }
+
+    fn eval_status_wants_retry(
+        ctx: &mut Ctx,
+        upstream: &str,
+        status: StatusCode,
+    ) -> bool {
+        ctx.upstream.name = upstream.into();
+        matches!(
+            ctx.attempt_mut().evaluate_status(
+                pingap_core::AttemptRequestFacts::non_idempotent(),
+                status,
+            ),
+            pingap_core::UpstreamStatusOutcome::Abort { error, .. } if error.retry()
+        )
+    }
+
     #[test]
     fn test_credential_pool_config_validation() {
         assert_eq!(
@@ -818,16 +838,7 @@ credentials = ["sk-primary 3", "sk-secondary 1"]"#,
             let mut upstream_req =
                 RequestHeader::build("POST", b"/v1/chat/completions", None)
                     .unwrap();
-            let hooks = ctx
-                .features
-                .as_mut()
-                .unwrap()
-                .upstream_attempt_hooks
-                .as_mut()
-                .unwrap();
-            hooks[0]
-                .prepare_upstream_request("openai", &mut upstream_req)
-                .unwrap();
+            prepare_attempt(&mut ctx, "openai", &mut upstream_req);
             picked.push(
                 upstream_req
                     .headers
@@ -866,14 +877,7 @@ credentials = ["ant-key-1"]"#,
             .unwrap();
         let mut up_req =
             RequestHeader::build("POST", b"/v1/messages", None).unwrap();
-        ctx.features
-            .as_mut()
-            .unwrap()
-            .upstream_attempt_hooks
-            .as_mut()
-            .unwrap()[0]
-            .prepare_upstream_request("anthropic", &mut up_req)
-            .unwrap();
+        prepare_attempt(&mut ctx, "anthropic", &mut up_req);
         assert_eq!(
             "ant-key-1",
             up_req.headers.get("x-api-key").unwrap().to_str().unwrap()
@@ -908,15 +912,7 @@ credentials = ["k1 100", "k2 1"]"#,
             None,
         )
         .unwrap();
-        let hook = &mut ctx
-            .features
-            .as_mut()
-            .unwrap()
-            .upstream_attempt_hooks
-            .as_mut()
-            .unwrap()[0];
-        hook.prepare_upstream_request("gemini", &mut up_req)
-            .unwrap();
+        prepare_attempt(&mut ctx, "gemini", &mut up_req);
         assert_eq!(
             "/models/gemini:generateContent?alt=sse&key=k1",
             up_req.uri.path_and_query().unwrap().as_str()
@@ -924,8 +920,12 @@ credentials = ["k1 100", "k2 1"]"#,
 
         // Attempt 1 hits 429 -> cools k1 down and asks proxy to retry with k2.
         assert_eq!(
-            UpstreamAttemptAction::RetryWithFreshCredential,
-            hook.on_upstream_status("gemini", StatusCode::TOO_MANY_REQUESTS)
+            true,
+            eval_status_wants_retry(
+                &mut ctx,
+                "gemini",
+                StatusCode::TOO_MANY_REQUESTS,
+            )
         );
         // Second attempt selects k2 and replaces k1 cleanly.
         let mut retry_req = RequestHeader::build(
@@ -934,8 +934,7 @@ credentials = ["k1 100", "k2 1"]"#,
             None,
         )
         .unwrap();
-        hook.prepare_upstream_request("gemini", &mut retry_req)
-            .unwrap();
+        prepare_attempt(&mut ctx, "gemini", &mut retry_req);
         assert_eq!(
             "/models/gemini:generateContent?alt=sse&key=k2",
             retry_req.uri.path_and_query().unwrap().as_str()
@@ -943,8 +942,12 @@ credentials = ["k1 100", "k2 1"]"#,
 
         // If k2 also returns 401, no healthy unattempted credentials remain -> stop retrying.
         assert_eq!(
-            UpstreamAttemptAction::None,
-            hook.on_upstream_status("gemini", StatusCode::UNAUTHORIZED)
+            false,
+            eval_status_wants_retry(
+                &mut ctx,
+                "gemini",
+                StatusCode::UNAUTHORIZED
+            )
         );
 
         // Once cooldown expires, k1 becomes healthy again.
@@ -988,17 +991,9 @@ credentials = ["k1", "k2", "k3"]"#,
             .await
             .unwrap();
 
-        let hook = &mut ctx
-            .features
-            .as_mut()
-            .unwrap()
-            .upstream_attempt_hooks
-            .as_mut()
-            .unwrap()[0];
         let mut up_req =
             RequestHeader::build("POST", b"/v1/chat", None).unwrap();
-        hook.prepare_upstream_request("openai", &mut up_req)
-            .unwrap();
+        prepare_attempt(&mut ctx, "openai", &mut up_req);
         assert_eq!(
             "Bearer k2",
             up_req
@@ -1009,8 +1004,12 @@ credentials = ["k1", "k2", "k3"]"#,
                 .unwrap()
         );
         assert_eq!(
-            UpstreamAttemptAction::None,
-            hook.on_upstream_status("openai", StatusCode::TOO_MANY_REQUESTS)
+            false,
+            eval_status_wants_retry(
+                &mut ctx,
+                "openai",
+                StatusCode::TOO_MANY_REQUESTS,
+            )
         );
     }
 
@@ -1038,37 +1037,29 @@ credentials = ["k1", "k2", "k3"]"#,
             .await
             .unwrap();
 
-        let hook = &mut ctx
-            .features
-            .as_mut()
-            .unwrap()
-            .upstream_attempt_hooks
-            .as_mut()
-            .unwrap()[0];
-
         let mut req1 = RequestHeader::build("POST", b"/v1/chat", None).unwrap();
-        hook.prepare_upstream_request("openai", &mut req1).unwrap();
+        prepare_attempt(&mut ctx, "openai", &mut req1);
         assert_eq!(
             "Bearer k2",
             req1.headers.get("authorization").unwrap().to_str().unwrap()
         );
         assert_eq!(
-            UpstreamAttemptAction::RetryWithFreshCredential,
-            hook.on_upstream_status("openai", StatusCode::FORBIDDEN)
+            true,
+            eval_status_wants_retry(&mut ctx, "openai", StatusCode::FORBIDDEN)
         );
         assert!(
             pool.pool.entries[1].cooled_until_ms.load(Ordering::Relaxed) >= now
         );
 
         let mut req2 = RequestHeader::build("POST", b"/v1/chat", None).unwrap();
-        hook.prepare_upstream_request("openai", &mut req2).unwrap();
+        prepare_attempt(&mut ctx, "openai", &mut req2);
         assert_eq!(
             "Bearer k3",
             req2.headers.get("authorization").unwrap().to_str().unwrap()
         );
         assert_eq!(
-            UpstreamAttemptAction::None,
-            hook.on_upstream_status("openai", StatusCode::OK)
+            false,
+            eval_status_wants_retry(&mut ctx, "openai", StatusCode::OK)
         );
         assert_eq!(
             0,
@@ -1127,18 +1118,9 @@ credentials = ["k1 100", "k2 1"]"#,
         };
 
         let mut ctx1 = start_request().await;
-        let hook1 = &mut ctx1
-            .features
-            .as_mut()
-            .unwrap()
-            .upstream_attempt_hooks
-            .as_mut()
-            .unwrap()[0];
         let mut r1_a1 =
             RequestHeader::build("POST", b"/v1/chat", None).unwrap();
-        hook1
-            .prepare_upstream_request("openai", &mut r1_a1)
-            .unwrap();
+        prepare_attempt(&mut ctx1, "openai", &mut r1_a1);
         assert_eq!(
             "Bearer k1",
             r1_a1
@@ -1149,8 +1131,12 @@ credentials = ["k1 100", "k2 1"]"#,
                 .unwrap()
         );
         assert_eq!(
-            UpstreamAttemptAction::RetryWithFreshCredential,
-            hook1.on_upstream_status("openai", StatusCode::TOO_MANY_REQUESTS)
+            true,
+            eval_status_wants_retry(
+                &mut ctx1,
+                "openai",
+                StatusCode::TOO_MANY_REQUESTS,
+            )
         );
         assert_eq!(
             0,
@@ -1160,9 +1146,7 @@ credentials = ["k1 100", "k2 1"]"#,
         );
         let mut r1_a2 =
             RequestHeader::build("POST", b"/v1/chat", None).unwrap();
-        hook1
-            .prepare_upstream_request("openai", &mut r1_a2)
-            .unwrap();
+        prepare_attempt(&mut ctx1, "openai", &mut r1_a2);
         assert_eq!(
             "Bearer k2",
             r1_a2
@@ -1174,18 +1158,9 @@ credentials = ["k1 100", "k2 1"]"#,
         );
 
         let mut ctx2 = start_request().await;
-        let hook2 = &mut ctx2
-            .features
-            .as_mut()
-            .unwrap()
-            .upstream_attempt_hooks
-            .as_mut()
-            .unwrap()[0];
         let mut r2_a1 =
             RequestHeader::build("POST", b"/v1/chat", None).unwrap();
-        hook2
-            .prepare_upstream_request("openai", &mut r2_a1)
-            .unwrap();
+        prepare_attempt(&mut ctx2, "openai", &mut r2_a1);
         assert_eq!(
             "Bearer k1",
             r2_a1
@@ -1218,14 +1193,7 @@ credentials = ["raw-secret-1"]"#,
             .unwrap();
         let mut up_req =
             RequestHeader::build("POST", b"/v1/chat", None).unwrap();
-        ctx.features
-            .as_mut()
-            .unwrap()
-            .upstream_attempt_hooks
-            .as_mut()
-            .unwrap()[0]
-            .prepare_upstream_request("openai", &mut up_req)
-            .unwrap();
+        prepare_attempt(&mut ctx, "openai", &mut up_req);
         assert_eq!(
             "raw-secret-1",
             up_req
@@ -1267,14 +1235,7 @@ credentials = ["k1"]"#,
                 .await
                 .unwrap();
             let mut req = RequestHeader::build("POST", raw_uri, None).unwrap();
-            ctx.features
-                .as_mut()
-                .unwrap()
-                .upstream_attempt_hooks
-                .as_mut()
-                .unwrap()[0]
-                .prepare_upstream_request("gemini", &mut req)
-                .unwrap();
+            prepare_attempt(&mut ctx, "gemini", &mut req);
             assert_eq!(
                 expected_uri,
                 req.uri.path_and_query().unwrap().as_str()
@@ -1304,19 +1265,10 @@ credentials = ["sk-any-1", "sk-any-2"]"#,
         ))
         .unwrap();
         let mut ctx_unscoped = start_request(&unscoped).await;
-        let hook_unscoped = &mut ctx_unscoped
-            .features
-            .as_mut()
-            .unwrap()
-            .upstream_attempt_hooks
-            .as_mut()
-            .unwrap()[0];
         let mut any_req =
             RequestHeader::build("POST", b"/v1/chat/completions", None)
                 .unwrap();
-        hook_unscoped
-            .prepare_upstream_request("openai_fallback", &mut any_req)
-            .unwrap();
+        prepare_attempt(&mut ctx_unscoped, "openai_fallback", &mut any_req);
         assert_eq!(
             "Bearer sk-any-1",
             any_req
@@ -1327,8 +1279,9 @@ credentials = ["sk-any-1", "sk-any-2"]"#,
                 .unwrap()
         );
         assert_eq!(
-            UpstreamAttemptAction::RetryWithFreshCredential,
-            hook_unscoped.on_upstream_status(
+            true,
+            eval_status_wants_retry(
+                &mut ctx_unscoped,
                 "openai_fallback",
                 StatusCode::TOO_MANY_REQUESTS,
             )
@@ -1350,20 +1303,12 @@ credentials = ["sk-primary-1", "sk-primary-2"]"#,
         ))
         .unwrap();
         let mut ctx_scoped = start_request(&scoped).await;
-        let hook = &mut ctx_scoped
-            .features
-            .as_mut()
-            .unwrap()
-            .upstream_attempt_hooks
-            .as_mut()
-            .unwrap()[0];
 
         // Primary upstream matches -> injects sk-primary-1 and 429 cools it down.
         let mut primary_req =
             RequestHeader::build("POST", b"/v1/chat/completions", None)
                 .unwrap();
-        hook.prepare_upstream_request("openai_primary", &mut primary_req)
-            .unwrap();
+        prepare_attempt(&mut ctx_scoped, "openai_primary", &mut primary_req);
         assert_eq!(
             "Bearer sk-primary-1",
             primary_req
@@ -1374,8 +1319,9 @@ credentials = ["sk-primary-1", "sk-primary-2"]"#,
                 .unwrap()
         );
         assert_eq!(
-            UpstreamAttemptAction::RetryWithFreshCredential,
-            hook.on_upstream_status(
+            true,
+            eval_status_wants_retry(
+                &mut ctx_scoped,
                 "openai_primary",
                 StatusCode::TOO_MANY_REQUESTS,
             )
@@ -1400,16 +1346,16 @@ credentials = ["sk-primary-1", "sk-primary-2"]"#,
         let mut fallback_req =
             RequestHeader::build("POST", b"/v1/chat/completions", None)
                 .unwrap();
-        hook.prepare_upstream_request("openai_fallback", &mut fallback_req)
-            .unwrap();
+        prepare_attempt(&mut ctx_scoped, "openai_fallback", &mut fallback_req);
         assert_eq!(None, fallback_req.headers.get("authorization"));
         assert_eq!(
             cursor_before,
             scoped.pool.rr_cursor.load(Ordering::Relaxed)
         );
         assert_eq!(
-            UpstreamAttemptAction::None,
-            hook.on_upstream_status(
+            false,
+            eval_status_wants_retry(
+                &mut ctx_scoped,
                 "openai_fallback",
                 StatusCode::TOO_MANY_REQUESTS,
             )
@@ -1421,7 +1367,7 @@ credentials = ["sk-primary-1", "sk-primary-2"]"#,
                 .load(Ordering::Relaxed)
         );
 
-        // Direct `on_upstream_status` mismatch after primary `prepare` must reset
+        // Direct `evaluate_status` mismatch after primary `prepare` must reset
         // `self.current` and NOT cool down the previously selected primary key.
         let scoped_direct = CredentialPool::new(&parse_conf(
             r#"category = "credential_pool"
@@ -1431,19 +1377,10 @@ credentials = ["sk-primary-1", "sk-primary-2"]"#,
         ))
         .unwrap();
         let mut ctx_direct = start_request(&scoped_direct).await;
-        let hook_direct = &mut ctx_direct
-            .features
-            .as_mut()
-            .unwrap()
-            .upstream_attempt_hooks
-            .as_mut()
-            .unwrap()[0];
         let mut req_p1 =
             RequestHeader::build("POST", b"/v1/chat/completions", None)
                 .unwrap();
-        hook_direct
-            .prepare_upstream_request("openai_primary", &mut req_p1)
-            .unwrap();
+        prepare_attempt(&mut ctx_direct, "openai_primary", &mut req_p1);
         assert_eq!(
             "Bearer sk-primary-1",
             req_p1
@@ -1454,9 +1391,12 @@ credentials = ["sk-primary-1", "sk-primary-2"]"#,
                 .unwrap()
         );
         assert_eq!(
-            UpstreamAttemptAction::None,
-            hook_direct
-                .on_upstream_status("openai_canary", StatusCode::UNAUTHORIZED)
+            false,
+            eval_status_wants_retry(
+                &mut ctx_direct,
+                "openai_canary",
+                StatusCode::UNAUTHORIZED,
+            )
         );
         assert_eq!(
             0,
@@ -1467,9 +1407,12 @@ credentials = ["sk-primary-1", "sk-primary-2"]"#,
         // Subsequent status for primary after mismatch must NOT cool down
         // `sk-primary-1` because `self.current` was reset to `None`.
         assert_eq!(
-            UpstreamAttemptAction::RetryWithFreshCredential,
-            hook_direct
-                .on_upstream_status("openai_primary", StatusCode::UNAUTHORIZED)
+            true,
+            eval_status_wants_retry(
+                &mut ctx_direct,
+                "openai_primary",
+                StatusCode::UNAUTHORIZED,
+            )
         );
         assert_eq!(
             0,
@@ -1488,22 +1431,13 @@ credentials = ["gem-1"]"#,
         ))
         .unwrap();
         let mut ctx_query = start_request(&scoped_query).await;
-        let hook_query = &mut ctx_query
-            .features
-            .as_mut()
-            .unwrap()
-            .upstream_attempt_hooks
-            .as_mut()
-            .unwrap()[0];
         let mut q_fallback = RequestHeader::build(
             "POST",
             b"/models/gemini:generateContent?alt=sse",
             None,
         )
         .unwrap();
-        hook_query
-            .prepare_upstream_request("gemini_fallback", &mut q_fallback)
-            .unwrap();
+        prepare_attempt(&mut ctx_query, "gemini_fallback", &mut q_fallback);
         assert_eq!(
             "/models/gemini:generateContent?alt=sse",
             q_fallback.uri.path_and_query().unwrap().as_str()
@@ -1537,20 +1471,10 @@ credentials = ["key-b"]"#,
             .handle_request(PluginStep::Request, &mut session, &mut ctx_multi)
             .await
             .unwrap();
-        let hooks = ctx_multi
-            .features
-            .as_mut()
-            .unwrap()
-            .upstream_attempt_hooks
-            .as_mut()
-            .unwrap();
         let mut req_fb =
             RequestHeader::build("POST", b"/v1/chat/completions", None)
                 .unwrap();
-        for hook in hooks.iter_mut() {
-            hook.prepare_upstream_request("fallback", &mut req_fb)
-                .unwrap();
-        }
+        prepare_attempt(&mut ctx_multi, "fallback", &mut req_fb);
         assert_eq!(None, req_fb.headers.get("authorization"));
         assert_eq!(
             "key-b",
@@ -1602,19 +1526,15 @@ credentials = ["sk-ex-1", "sk-ex-2"]"#,
             .handle_request(PluginStep::Request, &mut sess1, &mut ctx1)
             .await
             .unwrap();
-        let hook1 = &mut ctx1
-            .features
-            .as_mut()
-            .unwrap()
-            .upstream_attempt_hooks
-            .as_mut()
-            .unwrap()[0];
-
         let mut req1 = RequestHeader::build("POST", b"/v1/chat", None).unwrap();
-        hook1.prepare_upstream_request("openai", &mut req1).unwrap();
+        prepare_attempt(&mut ctx1, "openai", &mut req1);
         assert_eq!(
-            UpstreamAttemptAction::RetryWithFreshCredential,
-            hook1.on_upstream_status("openai", StatusCode::TOO_MANY_REQUESTS)
+            true,
+            eval_status_wants_retry(
+                &mut ctx1,
+                "openai",
+                StatusCode::TOO_MANY_REQUESTS,
+            )
         );
         let mid_snap = pingap_core::credential_pool_health_snapshots()
             .into_iter()
@@ -1629,10 +1549,14 @@ credentials = ["sk-ex-1", "sk-ex-2"]"#,
         );
 
         let mut req2 = RequestHeader::build("POST", b"/v1/chat", None).unwrap();
-        hook1.prepare_upstream_request("openai", &mut req2).unwrap();
+        prepare_attempt(&mut ctx1, "openai", &mut req2);
         assert_eq!(
-            UpstreamAttemptAction::None,
-            hook1.on_upstream_status("openai", StatusCode::TOO_MANY_REQUESTS)
+            false,
+            eval_status_wants_retry(
+                &mut ctx1,
+                "openai",
+                StatusCode::TOO_MANY_REQUESTS,
+            )
         );
 
         let exhausted_snap = pingap_core::credential_pool_health_snapshots()
@@ -1670,18 +1594,15 @@ credentials = ["sk-ex-1", "sk-ex-2"]"#,
             .handle_request(PluginStep::Request, &mut sess2, &mut ctx2)
             .await
             .unwrap();
-        let hook2 = &mut ctx2
-            .features
-            .as_mut()
-            .unwrap()
-            .upstream_attempt_hooks
-            .as_mut()
-            .unwrap()[0];
         let mut req3 = RequestHeader::build("POST", b"/v1/chat", None).unwrap();
-        hook2.prepare_upstream_request("openai", &mut req3).unwrap();
+        prepare_attempt(&mut ctx2, "openai", &mut req3);
         assert_eq!(
-            UpstreamAttemptAction::None,
-            hook2.on_upstream_status("openai", StatusCode::UNAUTHORIZED)
+            false,
+            eval_status_wants_retry(
+                &mut ctx2,
+                "openai",
+                StatusCode::UNAUTHORIZED
+            )
         );
 
         let after_second = pingap_core::recent_events(
@@ -1814,17 +1735,14 @@ credentials = ["sk-ra-1"]"#,
                 .handle_request(PluginStep::Request, &mut s, &mut c)
                 .await
                 .unwrap();
-            let hook = &mut c
-                .features
-                .as_mut()
-                .unwrap()
-                .upstream_attempt_hooks
-                .as_mut()
-                .unwrap()[0];
             let mut r =
                 RequestHeader::build("POST", b"/v1/chat", None).unwrap();
-            hook.prepare_upstream_request("openai", &mut r).unwrap();
-            hook.on_upstream_status("openai", StatusCode::TOO_MANY_REQUESTS);
+            prepare_attempt(&mut c, "openai", &mut r);
+            eval_status_wants_retry(
+                &mut c,
+                "openai",
+                StatusCode::TOO_MANY_REQUESTS,
+            );
         };
 
         fire_once(b"POST /v1/chat HTTP/1.1\r\nHost: a\r\n\r\n").await;
