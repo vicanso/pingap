@@ -29,23 +29,10 @@ use pingap_core::{
 use pingora::http::RequestHeader;
 use pingora::proxy::Session;
 use std::borrow::Cow;
-use std::collections::HashSet;
 use std::sync::Arc;
 use tracing::debug;
 
 type Result<T, E = Error> = std::result::Result<T, E>;
-
-const KNOWN_KEYS: [&str; 9] = [
-    "category",
-    "step",
-    "remark",
-    "model_header",
-    "path_model",
-    "rules",
-    "fallback_models",
-    "default_upstream",
-    "max_body_bytes",
-];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ModelPattern {
@@ -248,18 +235,6 @@ fn rewrite_json_model(body: &[u8], target_model: &str) -> Option<Bytes> {
         serde_json::Value::String(target_model.to_string()),
     );
     serde_json::to_vec(&value).ok().map(Bytes::from)
-}
-
-/// Returns keys configured on `llm_router` that are ignored by the plugin.
-pub(crate) fn unread_keys(value: &PluginConf) -> Vec<String> {
-    let known: HashSet<&str> = KNOWN_KEYS.into_iter().collect();
-    let mut found: Vec<String> = value
-        .keys()
-        .filter(|k| !known.contains(k.as_str()))
-        .map(|k| format!("unknown key \"{k}\""))
-        .collect();
-    found.sort();
-    found
 }
 
 impl TryFrom<&PluginConf> for LlmRouter {
@@ -637,7 +612,7 @@ max_body_bytes = 524288
         .unwrap();
         assert_eq!(MAX_BUFFERED_REQUEST_BODY, clamped.max_body_bytes);
 
-        let clean = parse_conf(
+        let valid_conf = parse_conf(
             r#"
 category = "llm_router"
 step = "request"
@@ -650,21 +625,42 @@ max_body_bytes = 1024
 remark = "router"
 "#,
         );
-        assert_eq!(Vec::<String>::new(), unread_keys(&clean));
+        LlmRouter::new(&valid_conf).unwrap();
 
-        let noisy = parse_conf(
+        let clean = pingap_config::PingapTomlConfig::from_toml(
             r#"
+[plugins.router]
+category = "llm_router"
+model_header = "X-Model"
+path_model = false
+rules = ["* -> openai"]
+fallback_models = ["backup = gpt-4o-mini"]
+default_upstream = "openai"
+max_body_bytes = 1024
+remark = "router"
+"#,
+        )
+        .unwrap();
+        assert_eq!(Vec::<String>::new(), clean.unknown_keys());
+
+        let mut noisy = pingap_config::PingapTomlConfig::from_toml(
+            r#"
+[plugins.router]
 category = "llm_router"
 rule = ["* -> openai"]
 unknown_opt = 1
 "#,
-        );
+        )
+        .unwrap()
+        .unknown_keys();
+        noisy.sort();
         assert_eq!(
             vec![
-                "unknown key \"rule\"".to_string(),
-                "unknown key \"unknown_opt\"".to_string(),
+                r#"plugin(router): unknown key "rule", did you mean "rules"?"#
+                    .to_string(),
+                r#"plugin(router): unknown key "unknown_opt""#.to_string(),
             ],
-            unread_keys(&noisy)
+            noisy
         );
     }
 

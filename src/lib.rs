@@ -84,14 +84,18 @@ use std::sync::Arc;
 pub use async_trait::async_trait;
 pub use bytes::Bytes;
 pub use http;
-pub use pingap_config::PluginConf;
+pub use pingap_config::{
+    PluginConf, PluginFieldSpec, PluginFieldType, PluginSchema,
+    register_custom_plugin_schema,
+};
 pub use pingap_core::{
     Ctx, HttpResponse, Plugin, PluginStep, RequestPluginResult,
     ResponseBodyPluginResult, ResponsePluginResult,
 };
 pub use pingap_plugin::{
-    Error as PluginError, PluginFactory, get_bool_conf, get_hash_key,
-    get_int_conf, get_step_conf, get_str_conf, get_str_slice_conf,
+    Error as PluginError, PluginBuildCtx, PluginEffects, PluginFactory,
+    StagedPlugin, get_bool_conf, get_hash_key, get_int_conf, get_step_conf,
+    get_str_conf, get_str_slice_conf,
 };
 pub use pingora;
 pub use pingora::http::{RequestHeader, ResponseHeader};
@@ -127,6 +131,21 @@ where
         + 'static,
 {
     plugin_factory().register(category, creator)
+}
+
+/// Registers a contextual custom [`Plugin`] builder receiving an explicit
+/// [`PluginBuildCtx`] under `category` on Pingap's global [`PluginFactory`].
+pub fn register_plugin_with_ctx<F>(
+    category: &str,
+    creator: F,
+) -> Result<(), PluginError>
+where
+    F: Fn(&PluginConf, &PluginBuildCtx) -> Result<Arc<dyn Plugin>, PluginError>
+        + Send
+        + Sync
+        + 'static,
+{
+    plugin_factory().register_with_ctx(category, creator)
 }
 
 /// Runs Pingap reading CLI flags and `PINGAP_*` environment variables from the

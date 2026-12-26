@@ -30,7 +30,6 @@ use pingap_core::{
 use pingora::proxy::Session;
 use regex::RegexSet;
 use std::borrow::Cow;
-use std::collections::HashSet;
 use std::str::FromStr;
 use std::sync::Arc;
 use tracing::debug;
@@ -39,20 +38,6 @@ type Result<T, E = Error> = std::result::Result<T, E>;
 
 const CATEGORY: &str = "uri_block";
 const STREAM_BODY_OVERLAP_BYTES: usize = 4096;
-const KNOWN_KEYS: [&str; 12] = [
-    "category",
-    "step",
-    "remark",
-    "presets",
-    "paths",
-    "queries",
-    "methods",
-    "headers",
-    "max_body_bytes",
-    "status",
-    "message",
-    "dry_run",
-];
 
 const SENSITIVE_FILE_PATHS: &[&str] = &[
     r"(?i)(^|/)\.env(\.[^/]*)?$",
@@ -273,17 +258,6 @@ fn parse_max_body_bytes(value: &PluginConf) -> Result<usize> {
             })
         },
     }
-}
-
-pub(crate) fn unread_keys(value: &PluginConf) -> Vec<String> {
-    let known: HashSet<&str> = KNOWN_KEYS.into_iter().collect();
-    let mut found: Vec<String> = value
-        .keys()
-        .filter(|k| !known.contains(k.as_str()))
-        .map(|k| format!("unknown key \"{k}\""))
-        .collect();
-    found.sort();
-    found
 }
 
 /// Turns away requests by what they ask for: a path or a query that
@@ -1200,29 +1174,32 @@ max_body_bytes = -5"#,
             assert_eq!(true, new_plugin(bad).is_err(), "{bad}");
         }
 
-        // Known/unread keys check.
+        // Canonical schema checks unknown keys for uri_block.
         assert_eq!(
             Vec::<String>::new(),
-            unread_keys(
-                &toml::from_str::<PluginConf>(
-                    r#"category = "uri_block"
+            pingap_config::PingapTomlConfig::from_toml(
+                r#"[plugins.waf]
+category = "uri_block"
 presets = ["sqli_xss"]
 headers = ["User-Agent"]
-max_body_bytes = "64KiB""#
-                )
-                .unwrap()
+max_body_bytes = "64KiB""#,
             )
+            .unwrap()
+            .unknown_keys()
         );
         assert_eq!(
-            vec!["unknown key \"header\"".to_string()],
-            unread_keys(
-                &toml::from_str::<PluginConf>(
-                    r#"category = "uri_block"
+            vec![
+                r#"plugin(waf): unknown key "header", did you mean "headers"?"#
+                    .to_string()
+            ],
+            pingap_config::PingapTomlConfig::from_toml(
+                r#"[plugins.waf]
+category = "uri_block"
 presets = ["sqli_xss"]
-header = ["User-Agent"]"#
-                )
-                .unwrap()
+header = ["User-Agent"]"#,
             )
+            .unwrap()
+            .unknown_keys()
         );
 
         let waf = new_plugin(

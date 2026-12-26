@@ -434,6 +434,21 @@ pub fn new_memory_config_manager(
     ConfigManager::new(Arc::new(storage), ConfigMode::Single)
 }
 
+/// Creates a memory-backed [`ConfigManager`] wired into a shared multi-node
+/// [`crate::MemoryEventHub`] (`support_events() == true`) for testing cluster
+/// event synchronization (`Cluster Quota Sync`, cache purge broadcast) without etcd.
+pub fn new_memory_config_manager_with_events(
+    data: &str,
+    path: Option<PathBuf>,
+    hub: crate::MemoryEventHub,
+) -> ConfigManager {
+    let mut storage = MemoryStorage::new(data).with_event_hub(hub);
+    if let Some(path) = path {
+        storage = storage.with_path(path);
+    }
+    ConfigManager::new(Arc::new(storage), ConfigMode::Single)
+}
+
 pub fn new_etcd_config_manager(path: &str) -> Result<ConfigManager> {
     let storage = EtcdStorage::new(path)?;
     Ok(ConfigManager::new(

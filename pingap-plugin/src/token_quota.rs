@@ -32,32 +32,9 @@ use pingap_util::parse_duration;
 use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::proxy::Session;
 use std::borrow::Cow;
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::debug;
-
-const KNOWN_KEYS: [&str; 19] = [
-    "category",
-    "step",
-    "remark",
-    "tag",
-    "key",
-    "max",
-    "interval",
-    "max_keys",
-    "cluster_sync",
-    "sync_interval",
-    "headers",
-    "status",
-    "message",
-    "missing_key",
-    "dry_run",
-    "ensure_stream_usage",
-    "fallback_chars_per_token",
-    "prompt_weight",
-    "completion_weight",
-];
 
 struct StripUpstreamAcceptEncodingHook;
 
@@ -631,9 +608,17 @@ fn inject_stream_usage_json(body: &[u8]) -> Option<Bytes> {
     serde_json::to_vec(&value).ok().map(Bytes::from)
 }
 
-impl TryFrom<&PluginConf> for TokenQuota {
-    type Error = Error;
-    fn try_from(value: &PluginConf) -> Result<Self> {
+impl TokenQuota {
+    /// Creates a new `TokenQuota` plugin instance staging any `Cluster Quota Sync`
+    /// registration inside `ctx` for post-validation commit.
+    pub fn new_with_ctx(
+        value: &PluginConf,
+        ctx: &crate::PluginBuildCtx,
+    ) -> Result<Self> {
+        debug!(
+            params = pingap_config::masked_toml(value),
+            "new token quota plugin"
+        );
         let hash_value = get_hash_key(value);
         let category = PluginCategory::TokenQuota.to_string();
         let step = get_step_conf_in(
@@ -675,14 +660,13 @@ impl TryFrom<&PluginConf> for TokenQuota {
 
         let (cluster_sync, sync_interval) =
             crate::parse_cluster_sync(value, &category, true, "")?;
-        let rate = crate::build_cluster_exact_rate(
+        let rate = ctx.stage_cluster_exact_rate(
             &category,
             &hash_value,
             max_keys,
             interval,
-            cluster_sync,
+            cluster_sync && max > 0,
             sync_interval,
-            max > 0,
         );
 
         let headers = get_bool_conf(value, "headers");
@@ -733,6 +717,13 @@ impl TryFrom<&PluginConf> for TokenQuota {
     }
 }
 
+impl TryFrom<&PluginConf> for TokenQuota {
+    type Error = Error;
+    fn try_from(value: &PluginConf) -> Result<Self> {
+        Self::new(value)
+    }
+}
+
 /// Reports configuration keys ignored by `token_quota`.
 pub(crate) fn unread_keys(value: &PluginConf) -> Vec<String> {
     let mut found = vec![];
@@ -763,25 +754,18 @@ pub(crate) fn unread_keys(value: &PluginConf) -> Vec<String> {
             );
         }
     }
-    let known: HashSet<&str> = KNOWN_KEYS.into_iter().collect();
-    let mut unknown: Vec<String> = value
-        .keys()
-        .filter(|k| !known.contains(k.as_str()))
-        .map(|k| format!("unknown key \"{k}\""))
-        .collect();
-    unknown.sort();
-    found.extend(unknown);
     found
 }
 
 impl TokenQuota {
     /// Creates a new `TokenQuota` plugin instance.
     pub fn new(params: &PluginConf) -> Result<Self> {
-        debug!(
-            params = pingap_config::masked_toml(params),
-            "new token quota plugin"
-        );
-        Self::try_from(params)
+        let ctx = crate::PluginBuildCtx::standalone();
+        let plugin = Self::new_with_ctx(params, &ctx)?;
+        if !ctx.is_dry_run() {
+            ctx.into_effects().commit();
+        }
+        Ok(plugin)
     }
 
     fn key_description(&self) -> String {
@@ -1056,7 +1040,7 @@ impl Plugin for TokenQuota {
     }
 }
 
-register_plugin!("token_quota", TokenQuota);
+register_stateful_plugin!("token_quota", TokenQuota);
 
 #[cfg(test)]
 mod tests {
@@ -2465,14 +2449,71 @@ max = 10"#,
                 .key
         );
 
-        // 5. KNOWN_KEYS unread_keys flags unknown keys like input_weight.
+        // 5. Canonical schema checks flag unknown keys like input_weight under `--strict`.
+        let unknown = pingap_config::PingapTomlConfig::from_toml(
+            r#"[plugins.tq]
+category = "token_quota"
+max = 100
+input_weight = 2.0"#,
+        )
+        .unwrap()
+        .unknown_keys();
         assert_eq!(
-            vec!["unknown key \"input_weight\"".to_string()],
-            unread_keys(&parse_conf(
+            vec![r#"plugin(tq): unknown key "input_weight""#.to_string()],
+            unknown
+        );
+
+        // 6. Failed reload with trailing validation error / wrong type does NOT
+        // mutate live bucket `sync_interval`.
+        let reg = Arc::new(pingap_core::ClusterQuotaRegistry::new());
+        let good = parse_conf(
+            r#"category = "token_quota"
+max = 100
+interval = "1m"
+cluster_sync = true
+sync_interval = "2s""#,
+        );
+        let live = crate::get_plugin_factory()
+            .create_with_ctx(
+                &good,
+                crate::PluginBuildCtx::live("tq_live", reg.clone()),
+            )
+            .unwrap();
+        let (rate, _) = reg.stage(
+            "token_quota:tq_live",
+            Duration::from_secs(2),
+            100_000,
+            Duration::from_secs(60),
+        );
+        rate.add_tokens("tenant-1", 5);
+
+        for bad_extra in ["status = 200", "headers = \"yes\""] {
+            let bad = parse_conf(&format!(
                 r#"category = "token_quota"
 max = 100
-input_weight = 2.0"#
-            ))
+interval = "1m"
+cluster_sync = true
+sync_interval = "100ms"
+{bad_extra}"#
+            ));
+            assert_eq!(
+                true,
+                crate::get_plugin_factory()
+                    .create_with_ctx(
+                        &bad,
+                        crate::PluginBuildCtx::live("tq_live", reg.clone()),
+                    )
+                    .is_err()
+            );
+        }
+
+        std::thread::sleep(Duration::from_millis(130));
+        let (events, next_wait) = reg.drain_due("node-a", 10);
+        assert_eq!(true, events.is_empty());
+        assert_eq!(
+            true,
+            next_wait.is_some_and(|w| w > Duration::from_millis(500))
         );
+        drop(live);
     }
 }

@@ -110,6 +110,26 @@ fn hint(suggestion: Option<&str>) -> String {
         .map_or_else(String::new, |name| format!(", did you mean \"{name}\"?"))
 }
 
+fn unknown_table_keys(
+    owner: &str,
+    table: &Map<String, Value>,
+    known: &[String],
+    found: &mut Vec<String>,
+) {
+    if known.is_empty() {
+        return;
+    }
+    for key in table.keys() {
+        if known.iter().any(|item| item == key) {
+            continue;
+        }
+        found.push(format!(
+            "{owner}: unknown key \"{key}\"{}",
+            hint(closest(key, known))
+        ));
+    }
+}
+
 /// The keys of `entry` that `T` does not have.
 fn unknown_entry_keys<T: Default + Serialize>(
     kind: &str,
@@ -121,23 +141,58 @@ fn unknown_entry_keys<T: Default + Serialize>(
     let Some(table) = entry.as_table() else {
         return;
     };
-    // Nothing to go by: say nothing rather than call every key unknown.
-    if known.is_empty() {
-        return;
-    }
     let owner = if name.is_empty() {
         kind.to_string()
     } else {
         format!("{kind}({name})")
     };
-    for key in table.keys() {
-        if known.iter().any(|item| item == key) {
+    unknown_table_keys(&owner, table, &known, found);
+}
+
+fn unknown_plugin_table_list_keys(
+    plugin_name: &str,
+    field_name: &str,
+    value: &Value,
+    subfields: &[crate::PluginFieldSpec],
+    found: &mut Vec<String>,
+) {
+    let Some(items) = value.as_array() else {
+        return;
+    };
+    let sub_known: Vec<String> =
+        subfields.iter().map(|spec| spec.name.to_string()).collect();
+    for (idx, item) in items.iter().enumerate() {
+        let Some(sub_table) = item.as_table() else {
             continue;
+        };
+        let sub_owner = format!("plugin({plugin_name}).{field_name}[{idx}]");
+        unknown_table_keys(&sub_owner, sub_table, &sub_known, found);
+    }
+}
+
+fn unknown_plugin_keys(name: &str, entry: &Value, found: &mut Vec<String>) {
+    let Some(table) = entry.as_table() else {
+        return;
+    };
+    let Some(category) = table.get("category").and_then(Value::as_str) else {
+        return;
+    };
+    let Some(schema) = crate::plugin_schema(category) else {
+        return;
+    };
+    let known = schema.known_keys();
+    let owner = format!("plugin({name})");
+    unknown_table_keys(&owner, table, &known, found);
+
+    for field in schema.fields {
+        let Some(subfields) = field.field_type.table_fields() else {
+            continue;
+        };
+        if let Some(val) = table.get(field.name) {
+            unknown_plugin_table_list_keys(
+                name, field.name, val, subfields, found,
+            );
         }
-        found.push(format!(
-            "{owner}: unknown key \"{key}\"{}",
-            hint(closest(key, &known))
-        ));
     }
 }
 
@@ -149,7 +204,8 @@ impl PingapTomlConfig {
     ///
     /// The includes of an entry are put in first, so a key that comes
     /// from a storage is checked as part of the entry it ends up in.
-    /// Plugins are left out: what a plugin takes is for the plugin to say.
+    /// Built-in and registered custom plugins are validated against
+    /// [`crate::plugin_schema`].
     pub fn unknown_keys(&self) -> Vec<String> {
         let mut found = vec![];
         for key in self.unknown.keys() {
@@ -228,6 +284,9 @@ impl PingapTomlConfig {
             None,
             &mut found,
         );
+        for (name, value) in self.plugins.iter().flatten() {
+            unknown_plugin_keys(name, value, &mut found);
+        }
         found
     }
 }
@@ -267,6 +326,15 @@ client_max_body_sizes = "1kb"
 category = "mock"
 whatever = 1
 
+[plugins.quota]
+category = "token_quota"
+max = 100
+promt_weight = 2.0
+
+[plugins.custom]
+category = "third_party_custom_plugin"
+custom_setting = true
+
 [certificates.c1]
 domain = "a.test"
 
@@ -286,6 +354,8 @@ else = 1
                 r#"basic: unknown key "trusted_proxy", did you mean "trusted_proxies"?"#,
                 r#"certificate(c1): unknown key "domain", did you mean "domains"?"#,
                 r#"location(l1): unknown key "client_max_body_sizes", did you mean "client_max_body_size"?"#,
+                r#"plugin(any): unknown key "whatever""#,
+                r#"plugin(quota): unknown key "promt_weight", did you mean "prompt_weight"?"#,
                 r#"server(api): unknown key "thread", did you mean "threads"?"#,
                 "unknown section [server], did you mean [servers]?",
                 "unknown section [something]",
@@ -691,6 +761,7 @@ else = 1
             "locations.toml",
             "upstreams.toml",
             "certificates.toml",
+            "plugins.toml",
         ] {
             let Ok(text) = std::fs::read_to_string(dir.join(name)) else {
                 continue;
@@ -735,7 +806,73 @@ else = 1
             assert_eq!(Vec::<String>::new(), config.unknown_keys(), "{name}");
             checked += 1;
         }
-        assert_eq!(6, checked, "a sample config is missing");
+        assert_eq!(7, checked, "a sample config is missing");
+    }
+
+    #[test]
+    fn test_plugin_schemas_cover_admin_ui_fields() {
+        let web =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../web/src");
+        let Ok(fields_ts) =
+            std::fs::read_to_string(web.join("plugin-fields.ts"))
+        else {
+            return;
+        };
+        let Ok(constants_ts) =
+            std::fs::read_to_string(web.join("constants.ts"))
+        else {
+            return;
+        };
+        let mut enum_to_category = HashMap::new();
+        for line in constants_ts.lines() {
+            let trimmed = line.trim();
+            if let Some((k, rest)) = trimmed.split_once(" = \"")
+                && let Some((cat, _)) = rest.split_once('"')
+                && k.chars().all(|c| {
+                    c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'
+                })
+            {
+                enum_to_category.insert(k.to_string(), cat.to_string());
+            }
+        }
+        let mut checked = 0usize;
+        let parts: Vec<&str> =
+            fields_ts.split("[PluginCategory.").skip(1).collect();
+        for part in parts {
+            let Some((enum_name, body)) = part.split_once(']') else {
+                continue;
+            };
+            let Some(category) = enum_to_category.get(enum_name) else {
+                continue;
+            };
+            let schema =
+                crate::builtin_plugin_schema(category).unwrap_or_else(|| {
+                    panic!("missing builtin schema for {category}")
+                });
+            let known = schema.known_keys();
+            let block = body.split("\n  [").next().unwrap_or(body);
+            for line in block.lines() {
+                let trimmed = line.trim();
+                if let Some(rest) = trimmed.strip_prefix("name: \"")
+                    && let Some((field_name, _)) = rest.split_once('"')
+                {
+                    assert_eq!(
+                        true,
+                        known.iter().any(|k| k == field_name),
+                        "UI field {category}.{field_name} missing from builtin_plugin_schema"
+                    );
+                }
+            }
+            if block.contains("dryRunField(") {
+                assert_eq!(
+                    true,
+                    known.iter().any(|k| k == "dry_run"),
+                    "UI dryRunField for {category} missing dry_run in schema"
+                );
+            }
+            checked += 1;
+        }
+        assert_eq!(41, checked, "expected 41 categories in plugin-fields.ts");
     }
 
     /// The check goes by the fields each kind of entry has. With none to

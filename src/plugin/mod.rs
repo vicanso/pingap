@@ -15,8 +15,10 @@
 use crate::process::get_admin_addr;
 use ahash::AHashMap;
 use pingap_config::{PingapConfig, PluginConf};
-use pingap_core::{Plugin, Plugins};
-use pingap_plugin::{PluginFactory, get_plugin_factory};
+use pingap_core::{ClusterQuotaRegistry, Plugin, Plugins};
+use pingap_plugin::{
+    PluginBuildCtx, PluginEffects, PluginFactory, get_plugin_factory,
+};
 // Reuse the canonical plugin-config helpers instead of keeping a second copy.
 // `get_hash_key` in particular MUST stay byte-identical to the one plugins use
 // to compute their config key, otherwise hot-reload change detection breaks.
@@ -47,15 +49,6 @@ mod status_page;
 
 pub(crate) use admin_backup::new_auto_backup_task;
 pub(crate) use admin_security::check_and_record_admin_insecure_http;
-
-/// Returns plugin-specific unread/unknown key warnings for binary plugins.
-pub fn unread_keys(conf: &PluginConf) -> Vec<String> {
-    match get_str_conf(conf, "category").as_str() {
-        "admin" => admin::unread_keys(conf),
-        "status_page" => status_page::unread_keys(conf),
-        _ => vec![],
-    }
-}
 
 /// The factory every plugin of this build is created by. pingap-plugin
 /// fills it with its own plugins the first time it is asked for; the
@@ -533,25 +526,70 @@ fn validate_plugin_features(config: &PingapConfig) -> Result<()> {
     Ok(())
 }
 
-/// Parses plugin configurations and instantiates plugin instances.
-///
-/// # Arguments
-/// * `configs` - Vector of (name, config) tuples for plugins to initialize
-///
-/// # Returns
-/// The plugins that were built, and one error for each that was not.
-pub fn parse_plugins(
+fn handle_staged_plugin_error(
+    name: String,
+    category: String,
+    conf: &PluginConf,
+    err: pingap_plugin::Error,
+    plugins: &mut Plugins,
+    errors: &mut Vec<Error>,
+) {
+    match unavailable_category(&err) {
+        Some(gated) if gated.optional => {
+            warn!(
+                target: LOG_TARGET,
+                name,
+                category,
+                feature = gated.feature,
+                "plugin category is unavailable in this build, the plugin does nothing"
+            );
+            plugins.insert(
+                name,
+                Arc::new(UnavailablePlugin {
+                    hash_value: get_hash_key(conf),
+                }),
+            );
+        },
+        // Not loaded. A location naming it is refused by
+        // `validate_plugin_references`, and rejects its requests if
+        // it gets that far anyway.
+        Some(gated) => {
+            warn!(
+                target: LOG_TARGET,
+                name,
+                category,
+                feature = gated.feature,
+                "plugin category is unavailable in this build, the plugin is not loaded"
+            );
+        },
+        None => {
+            errors.push(Error::Invalid {
+                category,
+                message: format!("create plugin {name} failed, {err}"),
+            });
+        },
+    }
+}
+
+/// Instantiates plugin configurations using an explicit `dry_run` flag and
+/// target [`ClusterQuotaRegistry`], returning built plugins alongside uncommitted
+/// side effects so live reloads can commit them atomically under lock.
+pub fn stage_plugins(
     configs: Vec<(String, PluginConf)>,
-) -> (Plugins, Vec<Error>) {
+    dry_run: bool,
+    quota_registry: &Arc<ClusterQuotaRegistry>,
+) -> (Plugins, PluginEffects, Vec<Error>) {
     let mut plugins: Plugins = AHashMap::new();
+    let mut effects = PluginEffects::default();
     let mut errors: Vec<Error> = vec![];
-    for (name, conf) in configs.iter() {
-        let name = name.to_string();
-        let category = if let Some(value) = conf.get("category") {
-            value.as_str().unwrap_or_default().to_string()
-        } else {
-            "".to_string()
-        };
+    let factory = plugin_factory();
+
+    for (name, conf) in configs {
+        let category = conf
+            .get("category")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
         if category.is_empty() {
             errors.push(Error::Invalid {
                 category: "".to_string(),
@@ -559,50 +597,29 @@ pub fn parse_plugins(
             });
             continue;
         }
-
-        match plugin_factory().create_named(&name, conf) {
-            Ok(plugin) => {
-                plugins.insert(name.clone(), plugin.clone());
+        let ctx = if dry_run {
+            PluginBuildCtx::dry_run(name.as_str(), quota_registry.clone())
+        } else {
+            PluginBuildCtx::live(name.as_str(), quota_registry.clone())
+        };
+        match factory.build_staged(&conf, ctx) {
+            Ok(staged) => {
+                let (plugin, staged_effects) = staged.into_parts();
+                plugins.insert(name, plugin);
+                effects.merge(staged_effects);
             },
-            Err(e) => match unavailable_category(&e) {
-                Some(gated) if gated.optional => {
-                    warn!(
-                        target: LOG_TARGET,
-                        name,
-                        category,
-                        feature = gated.feature,
-                        "plugin category is unavailable in this build, the plugin does nothing"
-                    );
-                    plugins.insert(
-                        name.clone(),
-                        Arc::new(UnavailablePlugin {
-                            hash_value: get_hash_key(conf),
-                        }),
-                    );
-                },
-                // Not loaded. A location naming it is refused by
-                // `validate_plugin_references`, and rejects its requests if
-                // it gets that far anyway.
-                Some(gated) => {
-                    warn!(
-                        target: LOG_TARGET,
-                        name,
-                        category,
-                        feature = gated.feature,
-                        "plugin category is unavailable in this build, the plugin is not loaded"
-                    );
-                },
-                None => {
-                    errors.push(Error::Invalid {
-                        category,
-                        message: format!("create plugin {name} failed, {e}"),
-                    });
-                },
-            },
+            Err(err) => handle_staged_plugin_error(
+                name,
+                category,
+                &conf,
+                err,
+                &mut plugins,
+                &mut errors,
+            ),
         }
     }
 
-    (plugins, errors)
+    (plugins, effects, errors)
 }
 
 #[cfg(test)]
@@ -1223,5 +1240,246 @@ locations = ["chat"]
 
         proxy_task.abort();
         upstream_task.abort();
+    }
+
+    fn minimal_plugin_toml(category: &str, dir: &str) -> &'static str {
+        let _ = dir;
+        match category {
+            "accept_encoding" => "encodings = [\"gzip\"]\n",
+            "admin" => {
+                "path = \"/admin\"\nauthorizations = [\"dXNlcjpwYXNz\"]\n"
+            },
+            "auto_ban" => "ban_duration = \"60s\"\nwindow = \"60s\"\n",
+            "bandwidth_limit" => "rate = \"1MiB\"\n",
+            "basic_auth" => "authorizations = [\"dXNlcjpwYXNz\"]\n",
+            "cache" => "",
+            "combined_auth" => {
+                "[[plugins.probe.authorizations]]\napp_id = \"myapp\"\nsecret = \"mysecret\"\ndeviation = 60\nip_list = [\"127.0.0.1\"]\n"
+            },
+            "compression" => "gzip_level = 6\n",
+            "cors" => "path = \"/\"\n",
+            "credential_pool" => {
+                "target = \"header\"\nheader = \"authorization\"\nprefix = \"Bearer \"\ncredentials = [\"sk-test\"]\n"
+            },
+            "csrf" => {
+                "token_path = \"/csrf\"\nname = \"csrf\"\nkey = \"0123456789abcdef0123456789abcdef\"\n"
+            },
+            "directory" => "",
+            "error_page" => "json = true\n",
+            "forward_auth" => "auth_url = \"http://127.0.0.1:8080/auth\"\n",
+            "geo_restriction" => "type = \"allow\"\ncountry_codes = [\"US\"]\n",
+            "health" => "path = \"/health\"\n",
+            "hmac_auth" => "keys = [\"k1:secret\"]\n",
+            "image_optim" => "output_types = \"webp\"\n",
+            "ip_restriction" => "type = \"allow\"\nip_list = [\"127.0.0.1\"]\n",
+            "ja4_restriction" => {
+                "type = \"allow\"\nja4_list = [\"t13d1516h2_8daaf6152771_b186095e22b6\"]\n"
+            },
+            "jwt" => "header = \"authorization\"\nsecret = \"super-secret\"\n",
+            "key_auth" => "header = \"x-api-key\"\nkeys = [\"secret-key\"]\n",
+            "limit" => {
+                "mode = \"exact\"\nmax = 10\ninterval = \"1m\"\ncluster_sync = true\nsync_interval = \"100ms\"\n"
+            },
+            "llm_router" => "default_upstream = \"up1\"\n",
+            "maintenance" => "enabled = true\n",
+            "mirror" => "target = \"http://127.0.0.1:8080\"\n",
+            "mock" => "data = \"ok\"\n",
+            "oidc" => {
+                "issuer = \"https://accounts.example.com\"\nclient_id = \"cid\"\nclient_secret = \"csecret\"\ncookie_secret = \"0123456789abcdef\"\n"
+            },
+            "ping" => "path = \"/ping\"\n",
+            "redirect" => "prefix = \"/old\"\n",
+            "referer_restriction" => {
+                "type = \"allow\"\nreferer_list = [\"https://example.com\"]\n"
+            },
+            "request_headers" => "add_headers = [\"X-Test:1\"]\n",
+            "request_id" => "algorithm = \"uuid\"\n",
+            "response_headers" => "add_headers = [\"X-Test:1\"]\n",
+            "stats" => "path = \"/stats\"\n",
+            "status_page" => "path = \"/status\"\n",
+            "sub_filter" => "filters = [\"sub_filter 'old' 'new' g\"]\n",
+            "token_quota" => {
+                "max = 100\ninterval = \"1m\"\ncluster_sync = true\nsync_interval = \"100ms\"\n"
+            },
+            "traffic_splitting" => "upstream = \"up1\"\nweight = 10\n",
+            "ua_restriction" => "type = \"allow\"\nua_list = [\"curl\"]\n",
+            "uri_block" => "paths = [\"/admin\"]\n",
+            other => panic!("missing minimal config template for {other}"),
+        }
+    }
+
+    fn build_plugin_toml(category: &str, body: &str, dir: &str) -> String {
+        if category == "combined_auth" {
+            return format!(
+                "[plugins.probe]\ncategory = \"combined_auth\"\n{body}"
+            );
+        }
+        let dir_line = if category == "directory" {
+            format!("path = {:?}\n", dir)
+        } else {
+            String::new()
+        };
+        format!("[plugins.probe]\ncategory = \"{category}\"\n{dir_line}{body}")
+    }
+
+    fn parse_plugin_conf(toml_doc: &str) -> PluginConf {
+        let doc = pingap_config::PingapTomlConfig::from_toml(toml_doc)
+            .unwrap_or_else(|e| panic!("failed parsing:\n{toml_doc}\n{e}"));
+        assert_eq!(Vec::<String>::new(), doc.unknown_keys(), "{toml_doc}");
+        let cfg = pingap_config::PingapConfig::new(toml_doc.as_bytes(), false)
+            .unwrap_or_else(|e| panic!("failed loading:\n{toml_doc}\n{e}"));
+        cfg.plugins.get("probe").unwrap().clone()
+    }
+
+    fn probe_base_conf(category: &str, field: &str, dir: &str) -> PluginConf {
+        let custom_doc = match (category, field) {
+            ("credential_pool", "query_param") => Some(
+                "[plugins.probe]\ncategory = \"credential_pool\"\ntarget = \"query\"\ncredentials = [\"sk-test\"]\n"
+                    .to_string(),
+            ),
+            ("jwt", "jwks_ttl") => Some(
+                "[plugins.probe]\ncategory = \"jwt\"\nheader = \"authorization\"\njwks_url = \"http://127.0.0.1:9/jwks\"\n"
+                    .to_string(),
+            ),
+            _ => None,
+        };
+        if let Some(doc) = custom_doc {
+            return parse_plugin_conf(&doc);
+        }
+        let toml_doc = build_plugin_toml(
+            category,
+            minimal_plugin_toml(category, dir),
+            dir,
+        );
+        parse_plugin_conf(&toml_doc)
+    }
+
+    fn wrong_value_for(
+        field_type: pingap_config::PluginFieldType,
+    ) -> toml::Value {
+        match field_type {
+            pingap_config::PluginFieldType::Bool => toml::Value::Array(vec![]),
+            _ => toml::Value::Boolean(true),
+        }
+    }
+
+    fn is_schema_compiled_in(schema: &pingap_config::PluginSchema) -> bool {
+        match schema.feature {
+            None => true,
+            Some("imageoptim") => cfg!(feature = "imageoptim"),
+            Some("geo") => cfg!(feature = "geo"),
+            Some(other) => panic!("unexpected feature gate: {other}"),
+        }
+    }
+
+    fn assert_schema_factory_parity(supported: &[String]) {
+        assert_eq!(41, pingap_config::BUILTIN_PLUGIN_SCHEMAS.len());
+        for category in supported {
+            assert!(
+                pingap_config::builtin_plugin_schema(category).is_some(),
+                "factory plugin {category:?} missing from BUILTIN_PLUGIN_SCHEMAS"
+            );
+        }
+        for schema in pingap_config::BUILTIN_PLUGIN_SCHEMAS {
+            let expected = is_schema_compiled_in(schema);
+            assert_eq!(
+                expected,
+                supported.iter().any(|name| name == schema.category),
+                "feature parity mismatch for plugin schema {}",
+                schema.category
+            );
+        }
+    }
+
+    fn assert_schema_constructor_and_fields(
+        factory: &PluginFactory,
+        schema: &pingap_config::PluginSchema,
+        rt: &Arc<crate::runtime::ProxyRuntime>,
+        dir: &str,
+    ) {
+        let base_conf = parse_plugin_conf(&build_plugin_toml(
+            schema.category,
+            minimal_plugin_toml(schema.category, dir),
+            dir,
+        ));
+        let staged = rt.with_plugin_scope(|| {
+            factory.build_staged(
+                &base_conf,
+                pingap_plugin::PluginBuildCtx::dry_run(
+                    "probe",
+                    rt.cluster_quota_registry().clone(),
+                ),
+            )
+        });
+        assert!(
+            staged.is_ok(),
+            "minimal valid config failed for {}: {:?}",
+            schema.category,
+            staged.err()
+        );
+
+        for field in schema.fields {
+            let mut bad_conf =
+                probe_base_conf(schema.category, field.name, dir);
+            bad_conf.insert(
+                field.name.to_string(),
+                wrong_value_for(field.field_type),
+            );
+            let err = rt.with_plugin_scope(|| {
+                factory.build_staged(
+                    &bad_conf,
+                    pingap_plugin::PluginBuildCtx::dry_run(
+                        "probe",
+                        rt.cluster_quota_registry().clone(),
+                    ),
+                )
+            });
+            assert!(
+                err.is_err(),
+                "expected wrong-type rejection for {}.{}, base={bad_conf:?}",
+                schema.category,
+                field.name
+            );
+        }
+    }
+
+    #[test]
+    fn test_all_41_plugin_schemas_match_factory_and_constructors() {
+        let factory = plugin_factory();
+        let supported = factory.supported_plugins();
+        assert_schema_factory_parity(&supported);
+
+        let dir = tempfile::tempdir().unwrap();
+        let dir_str = dir.path().to_string_lossy().to_string();
+        let manager =
+            Arc::new(pingap_config::new_memory_config_manager("", None));
+        let (rt, _) = crate::runtime::ProxyRuntime::new_for_test(manager);
+
+        for schema in pingap_config::BUILTIN_PLUGIN_SCHEMAS {
+            if !is_schema_compiled_in(schema) {
+                continue;
+            }
+            assert_schema_constructor_and_fields(
+                factory, schema, &rt, &dir_str,
+            );
+        }
+
+        // Also validate nested TableList column wrong-type rejection on `combined_auth`.
+        let nested_bad = parse_plugin_conf(
+            "[plugins.probe]\ncategory = \"combined_auth\"\n[[plugins.probe.authorizations]]\napp_id = \"myapp\"\nsecret = \"mysecret\"\ndeviation = 60\nip_list = true\n",
+        );
+        let res = rt.with_plugin_scope(|| {
+            factory.build_staged(
+                &nested_bad,
+                pingap_plugin::PluginBuildCtx::dry_run(
+                    "probe",
+                    rt.cluster_quota_registry().clone(),
+                ),
+            )
+        });
+        assert!(
+            res.is_err(),
+            "expected nested combined_auth TableList error"
+        );
     }
 }

@@ -272,10 +272,17 @@ fn parse_limit_status(
         })
 }
 
-/// Converts a plugin configuration into a Limiter instance
-impl TryFrom<&PluginConf> for Limiter {
-    type Error = Error;
-    fn try_from(value: &PluginConf) -> Result<Self> {
+impl Limiter {
+    /// Creates a new `Limiter` plugin instance staging any `Cluster Quota Sync`
+    /// or telemetry registrations into `ctx` for deferred post-validation commit.
+    pub fn new_with_ctx(
+        value: &PluginConf,
+        ctx: &crate::PluginBuildCtx,
+    ) -> Result<Self> {
+        debug!(
+            params = pingap_config::masked_toml(value),
+            "new limit plugin"
+        );
         let hash_value = get_hash_key(value);
         let category = PluginCategory::Limit.to_string();
         let invalid = |message: String| Error::Invalid {
@@ -337,14 +344,13 @@ impl TryFrom<&PluginConf> for Limiter {
             });
         } else {
             rate = Some(if exact_mode {
-                RateBackend::Exact(crate::build_cluster_exact_rate(
+                RateBackend::Exact(ctx.stage_cluster_exact_rate(
                     &category,
                     &hash_value,
                     max_keys,
                     interval,
                     cluster_sync,
                     sync_interval,
-                    true,
                 ))
             } else {
                 RateBackend::Sketch(Rate::new(interval))
@@ -384,6 +390,14 @@ impl TryFrom<&PluginConf> for Limiter {
             reject_missing_key,
             dry_run: DryRun::new(value),
         })
+    }
+}
+
+/// Converts a plugin configuration into a Limiter instance
+impl TryFrom<&PluginConf> for Limiter {
+    type Error = Error;
+    fn try_from(value: &PluginConf) -> Result<Self> {
+        Self::new(value)
     }
 }
 
@@ -459,11 +473,12 @@ impl Limiter {
     /// interval = "60s"      # time window for rate limiting
     /// ```
     pub fn new(params: &PluginConf) -> Result<Self> {
-        debug!(
-            params = pingap_config::masked_toml(params),
-            "new limit plugin"
-        );
-        Self::try_from(params)
+        let ctx = crate::PluginBuildCtx::standalone();
+        let plugin = Self::new_with_ctx(params, &ctx)?;
+        if !ctx.is_dry_run() {
+            ctx.into_effects().commit();
+        }
+        Ok(plugin)
     }
     /// The error of a request that took the count to `value`.
     fn exceeded(&self, value: f64) -> Error {
@@ -773,7 +788,7 @@ impl Plugin for Limiter {
     }
 }
 
-register_plugin!("limit", Limiter);
+register_stateful_plugin!("limit", Limiter);
 
 #[cfg(test)]
 mod tests {
@@ -1968,5 +1983,71 @@ interval = "1s"
             ],
             super::unread_keys(&too_slow_sync)
         );
+    }
+
+    #[test]
+    fn test_limit_failed_reload_preserves_existing_sync_interval() {
+        let reg = Arc::new(pingap_core::ClusterQuotaRegistry::new());
+        let good: PluginConf = toml::from_str(
+            r#"
+category = "limit"
+mode = "exact"
+max = 10
+interval = "1m"
+cluster_sync = true
+sync_interval = "2s"
+"#,
+        )
+        .unwrap();
+        let live = crate::get_plugin_factory()
+            .create_with_ctx(
+                &good,
+                crate::PluginBuildCtx::live("edge_limit", reg.clone()),
+            )
+            .unwrap();
+        assert_eq!(1, reg.active_buckets());
+
+        let (rate, _) = reg.stage(
+            "limit:edge_limit",
+            Duration::from_secs(2),
+            100_000,
+            Duration::from_secs(60),
+        );
+        rate.add_tokens("client-1", 1);
+
+        // Trailing validation (`status = 999` AND wrong-type `headers = "yes"`)
+        // fails AFTER `stage_cluster_exact_rate(..., 100ms)`. Existing `2s` must remain!
+        for bad_extra in ["status = 999", "headers = \"yes\""] {
+            let bad: PluginConf = toml::from_str(&format!(
+                r#"
+category = "limit"
+mode = "exact"
+max = 10
+interval = "1m"
+cluster_sync = true
+sync_interval = "100ms"
+{bad_extra}
+"#
+            ))
+            .unwrap();
+            assert_eq!(
+                true,
+                crate::get_plugin_factory()
+                    .create_with_ctx(
+                        &bad,
+                        crate::PluginBuildCtx::live("edge_limit", reg.clone()),
+                    )
+                    .is_err()
+            );
+        }
+
+        std::thread::sleep(Duration::from_millis(130));
+        let (events, next_wait) = reg.drain_due("node-a", 10);
+        assert_eq!(true, events.is_empty());
+        assert_eq!(
+            true,
+            next_wait.is_some_and(|w| w > Duration::from_millis(500))
+        );
+        drop(live);
     }
 }

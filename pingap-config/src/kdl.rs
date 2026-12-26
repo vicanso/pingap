@@ -21,7 +21,8 @@ use toml::Value as TomlValue;
 use toml::map::Map as TomlMap;
 use tracing::warn;
 
-/// Fields that are always TOML arrays in pingap configs, even with a single value.
+/// Fields that are always TOML arrays in pingap configs, even with a single
+/// value, when no per-category [`crate::PluginSchema`] overrides the scope.
 fn is_always_list(field: &str) -> bool {
     matches!(
         field,
@@ -50,6 +51,69 @@ fn is_always_list(field: &str) -> bool {
             | "readonly_tokens"
             | "authorizations"
             | "readonly_authorizations"
+    )
+}
+
+#[derive(Clone, Copy)]
+enum ListScope {
+    Default,
+    Plugin(Option<crate::PluginSchema>),
+    Subfields(&'static [crate::PluginFieldSpec]),
+}
+
+impl ListScope {
+    fn is_list(self, field: &str) -> bool {
+        match self {
+            Self::Default | Self::Plugin(None) => is_always_list(field),
+            Self::Plugin(Some(schema)) => schema.is_list_field(field),
+            Self::Subfields(fields) => fields
+                .iter()
+                .find(|spec| spec.name == field)
+                .is_some_and(|spec| spec.field_type.is_list()),
+        }
+    }
+
+    fn table_subfields(
+        self,
+        field: &str,
+    ) -> Option<&'static [crate::PluginFieldSpec]> {
+        match self {
+            Self::Plugin(Some(schema)) => schema
+                .field(field)
+                .and_then(|spec| spec.field_type.table_fields()),
+            Self::Subfields(fields) => fields
+                .iter()
+                .find(|spec| spec.name == field)
+                .and_then(|spec| spec.field_type.table_fields()),
+            Self::Default | Self::Plugin(None) => None,
+        }
+    }
+}
+
+fn peek_kdl_plugin_category(node: &KdlNode) -> Option<&str> {
+    if let Some(category) = node
+        .entries()
+        .iter()
+        .find(|e| e.name().is_some_and(|n| n.value() == "category"))
+        .and_then(|e| e.value().as_string())
+    {
+        return Some(category);
+    }
+    node.children()?.nodes().iter().find_map(|child| {
+        if child.name().value() != "category" {
+            return None;
+        }
+        child
+            .entries()
+            .iter()
+            .find(|e| e.name().is_none())
+            .and_then(|e| e.value().as_string())
+    })
+}
+
+fn plugin_list_scope(node: &KdlNode) -> ListScope {
+    ListScope::Plugin(
+        peek_kdl_plugin_category(node).and_then(crate::plugin_schema),
     )
 }
 
@@ -125,11 +189,14 @@ fn get_node_name_arg(node: &KdlNode) -> Result<String> {
 ///
 /// The plain value used to be read as a table too, an empty one, so the
 /// `item "a"` the writer produced came back as `{}`.
-fn item_node_to_toml(node: &KdlNode) -> Result<TomlValue> {
+fn item_node_to_toml_scoped(
+    node: &KdlNode,
+    scope: ListScope,
+) -> Result<TomlValue> {
     let plain = node.children().is_none()
         && node.entries().iter().all(|e| e.name().is_none());
     if !plain {
-        return Ok(TomlValue::Table(node_to_toml_map(node)?));
+        return Ok(TomlValue::Table(node_to_toml_map_scoped(node, scope)?));
     }
     let mut values: Vec<TomlValue> = node
         .entries()
@@ -140,6 +207,35 @@ fn item_node_to_toml(node: &KdlNode) -> Result<TomlValue> {
         0 => TomlValue::Table(TomlMap::new()),
         1 => values.remove(0),
         _ => TomlValue::Array(values),
+    })
+}
+
+fn child_node_to_toml_with_subfields(
+    node: &KdlNode,
+    subfields: Option<&'static [crate::PluginFieldSpec]>,
+) -> Result<TomlValue> {
+    let Some(subfields) = subfields else {
+        return child_node_to_toml(node);
+    };
+    let sub_scope = ListScope::Subfields(subfields);
+    if let Some(children) = node.children() {
+        let nodes = children.nodes();
+        if !nodes.is_empty() && nodes.iter().all(|n| n.name().value() == "item")
+        {
+            let arr: Result<Vec<TomlValue>> = nodes
+                .iter()
+                .map(|n| item_node_to_toml_scoped(n, sub_scope))
+                .collect();
+            return Ok(TomlValue::Array(arr?));
+        }
+        return Ok(TomlValue::Array(vec![TomlValue::Table(
+            node_to_toml_map_scoped(node, sub_scope)?,
+        )]));
+    }
+    let val = child_node_to_toml(node)?;
+    Ok(match val {
+        TomlValue::Table(_) => TomlValue::Array(vec![val]),
+        other => other,
     })
 }
 
@@ -157,11 +253,16 @@ fn child_node_to_toml(node: &KdlNode) -> Result<TomlValue> {
         // (produced by write_kdl_property).
         if !nodes.is_empty() && nodes.iter().all(|n| n.name().value() == "item")
         {
-            let arr: Result<Vec<TomlValue>> =
-                nodes.iter().map(item_node_to_toml).collect();
+            let arr: Result<Vec<TomlValue>> = nodes
+                .iter()
+                .map(|n| item_node_to_toml_scoped(n, ListScope::Default))
+                .collect();
             return Ok(TomlValue::Array(arr?));
         }
-        return Ok(TomlValue::Table(node_to_toml_map(node)?));
+        return Ok(TomlValue::Table(node_to_toml_map_scoped(
+            node,
+            ListScope::Default,
+        )?));
     }
 
     let positional: Vec<TomlValue> = node
@@ -197,14 +298,14 @@ fn child_node_to_toml(node: &KdlNode) -> Result<TomlValue> {
 }
 
 /// Convert a node's inline named properties + child nodes to a TOML map.
-/// Inline positional args (the item name) are ignored; named props are included.
-///
-/// Inline named properties work without a child block:
-/// `upstream "backend" health_check="http://..." sni="api.example.com"`
-///
-/// Known list fields are wrapped in a TOML array even when specified inline:
-/// `location "api" plugins="rate-limit"` → `plugins = ["rate-limit"]`
 fn node_to_toml_map(node: &KdlNode) -> Result<TomlMap<String, TomlValue>> {
+    node_to_toml_map_scoped(node, ListScope::Default)
+}
+
+fn node_to_toml_map_scoped(
+    node: &KdlNode,
+    scope: ListScope,
+) -> Result<TomlMap<String, TomlValue>> {
     let mut map = TomlMap::new();
 
     // Inline named properties (e.g., `upstream "name" health_check="http://..."`)
@@ -212,7 +313,7 @@ fn node_to_toml_map(node: &KdlNode) -> Result<TomlMap<String, TomlValue>> {
     for entry in node.entries() {
         if let Some(key) = entry.name() {
             let key_str = key.value().to_string();
-            let val = if is_always_list(&key_str) {
+            let val = if scope.is_list(&key_str) {
                 TomlValue::Array(vec![kdl_value_to_toml(entry.value())])
             } else {
                 kdl_value_to_toml(entry.value())
@@ -224,9 +325,11 @@ fn node_to_toml_map(node: &KdlNode) -> Result<TomlMap<String, TomlValue>> {
     if let Some(children) = node.children() {
         for child in children.nodes() {
             let key = child.name().value().to_string();
-            // Known array fields always produce a TOML array, even with one value.
-            // map_insert_or_append handles same-name duplicate nodes by appending.
-            let value = if is_always_list(&key) && child.children().is_none() {
+            let subfields = scope.table_subfields(&key);
+            let value = if subfields.is_none()
+                && scope.is_list(&key)
+                && child.children().is_none()
+            {
                 let discarded: Vec<&str> = child
                     .entries()
                     .iter()
@@ -242,7 +345,7 @@ fn node_to_toml_map(node: &KdlNode) -> Result<TomlMap<String, TomlValue>> {
                 }
                 collect_args_as_array(child)
             } else {
-                child_node_to_toml(child)?
+                child_node_to_toml_with_subfields(child, subfields)?
             };
             map_insert_or_append(&mut map, key, value);
         }
@@ -321,7 +424,10 @@ fn process_location_node(node: &KdlNode) -> Result<ParsedLocation> {
                         plugin_names.push(plug_name.clone());
                         plugins.insert(
                             plug_name,
-                            TomlValue::Table(node_to_toml_map(child)?),
+                            TomlValue::Table(node_to_toml_map_scoped(
+                                child,
+                                plugin_list_scope(child),
+                            )?),
                         );
                     } else {
                         // Plugin reference list: `plugins "rate-limit" "auth"`
@@ -448,7 +554,10 @@ fn process_server_node(node: &KdlNode) -> Result<ParsedServer> {
                         let plug_name = get_node_name_arg(child)?;
                         plugins.insert(
                             plug_name,
-                            TomlValue::Table(node_to_toml_map(child)?),
+                            TomlValue::Table(node_to_toml_map_scoped(
+                                child,
+                                plugin_list_scope(child),
+                            )?),
                         );
                     } else {
                         server_map.insert(
@@ -577,7 +686,7 @@ pub fn convert_kdl_to_toml(input: &str) -> Result<String> {
             ),
             "plugin" | "plugins" => ConfigBlock::Plugin(
                 get_node_name_arg(node)?,
-                node_to_toml_map(node)?,
+                node_to_toml_map_scoped(node, plugin_list_scope(node))?,
             ),
             "certificate" | "certificates" => ConfigBlock::Certificate(
                 get_node_name_arg(node)?,
@@ -670,14 +779,19 @@ fn write_kdl_property(
     key: &str,
     value: &TomlValue,
     indent: usize,
+    scope: ListScope,
 ) {
     let pad = kdl_indent(indent);
     let rendered_key = format_kdl_key(key);
+    let always_list = scope.is_list(key);
+    let sub_scope = scope
+        .table_subfields(key)
+        .map_or(ListScope::Default, ListScope::Subfields);
     match value {
         TomlValue::Table(t) => {
             out.push_str(&format!("{pad}{rendered_key} {{\n"));
             for (k, v) in t {
-                write_kdl_property(out, k, v, indent + 1);
+                write_kdl_property(out, k, v, indent + 1, sub_scope);
             }
             out.push_str(&format!("{pad}}}\n"));
         },
@@ -695,7 +809,13 @@ fn write_kdl_property(
                                 kdl_indent(indent + 1)
                             ));
                             for (k, v) in t {
-                                write_kdl_property(out, k, v, indent + 2);
+                                write_kdl_property(
+                                    out,
+                                    k,
+                                    v,
+                                    indent + 2,
+                                    sub_scope,
+                                );
                             }
                             out.push_str(&format!(
                                 "{}}}\n",
@@ -713,16 +833,16 @@ fn write_kdl_property(
                     }
                 }
                 out.push_str(&format!("{pad}}}\n"));
-            } else if arr.is_empty() && !is_always_list(key) {
+            } else if arr.is_empty() && !always_list {
                 // Nothing to write: a node without values reads back as an
                 // empty string, which is not what an empty list is. Left
                 // out, the key is simply unset.
-            } else if arr.len() == 1 && !is_always_list(key) {
+            } else if arr.len() == 1 && !always_list {
                 // One value on the line reads back as that value, not as a
                 // list of one: `ip_list "1.2.3.4"` came back a string, and
                 // the plugin, finding no list, had no addresses to deny.
-                // The `item` form keeps it a list. The fields of
-                // `is_always_list` are lists whatever they look like.
+                // The `item` form keeps it a list. Fields marked as lists in
+                // the active `ListScope` stay lists whatever they look like.
                 out.push_str(&format!("{pad}{rendered_key} {{\n"));
                 for elem in arr {
                     out.push_str(&format!(
@@ -760,8 +880,17 @@ fn write_kdl_section(
 ) {
     out.push_str(&format!("{node_type} {} {{\n", kdl_escape_string(name)));
     if let TomlValue::Table(t) = value {
+        let scope = if node_type == "plugin" {
+            ListScope::Plugin(
+                t.get("category")
+                    .and_then(TomlValue::as_str)
+                    .and_then(crate::plugin_schema),
+            )
+        } else {
+            ListScope::Default
+        };
         for (k, v) in t {
-            write_kdl_property(out, k, v, 1);
+            write_kdl_property(out, k, v, 1, scope);
         }
     }
     out.push_str("}\n\n");
@@ -791,7 +920,7 @@ pub fn convert_toml_to_kdl(input: &str) -> Result<String> {
     if let Some(TomlValue::Table(basic)) = root.get("basic") {
         out.push_str("basic {\n");
         for (k, v) in basic {
-            write_kdl_property(&mut out, k, v, 1);
+            write_kdl_property(&mut out, k, v, 1, ListScope::Default);
         }
         out.push_str("}\n\n");
     }
@@ -1108,6 +1237,10 @@ ip_list = ["1.2.3.4"]
 message = "denied"
 mixed = [{ name = "a" }, "b"]
 type = "deny"
+
+[plugins.custom_3p]
+category = "custom_plugin"
+custom_list = ["only"]
 "#;
         // An empty list is left out, for a known list field or not: it
         // used to be written as a bare node, which reads back as "".
@@ -1115,11 +1248,12 @@ type = "deny"
             convert_toml_to_kdl(&format!("{toml_input}empty = []\n")).unwrap();
         assert_eq!(false, kdl.contains("empty"), "{kdl}");
         let kdl = convert_toml_to_kdl(toml_input).unwrap();
-        // The known list fields stay on one line.
+        // Schematized list fields stay on one line; unschematized fallback lists use `item`.
         assert_eq!(true, kdl.contains("    plugins \"deny\"\n"), "{kdl}");
+        assert_eq!(true, kdl.contains("    ip_list \"1.2.3.4\"\n"), "{kdl}");
         assert_eq!(
             true,
-            kdl.contains("    ip_list {\n        item \"1.2.3.4\"\n    }\n"),
+            kdl.contains("    custom_list {\n        item \"only\"\n    }\n"),
             "{kdl}"
         );
 
@@ -1681,5 +1815,86 @@ plugin "adm" {
             2,
             to_strs(&value["plugins"]["adm"]["readonly_authorizations"]).len()
         );
+    }
+
+    #[test]
+    fn test_kdl_per_category_plugin_schema_lists_and_bool_disambiguation() {
+        // `headers` is a StringList in mock/cache/directory/uri_block (even when
+        // `category` appears after `headers`!), and a Bool in token_quota/limit.
+        // Nested combined_auth `authorizations` uses TableList subfields so
+        // repeated blocks and single-element `ip_list` both round-trip cleanly.
+        let kdl_input = r#"
+plugin "stub" {
+    headers "X-One: 1"
+    headers "X-Two: 2"
+    category "mock"
+    status 200
+}
+plugin "tq" {
+    category "token_quota"
+    max 5000
+    headers #true
+}
+plugin "comb" {
+    category "combined_auth"
+    authorizations {
+        app_id "app-a"
+        secret "sec-a"
+        deviation 60
+        ip_list "127.0.0.1"
+    }
+    authorizations {
+        app_id "app-b"
+        secret "sec-b"
+        deviation 30
+        ip_list "10.0.0.1" "10.0.0.2"
+    }
+}
+plugin "geo" {
+    category "geo_restriction"
+    country_codes "US"
+    country_codes "CA"
+}
+"#;
+        let toml_out = convert_kdl_to_toml(kdl_input).unwrap();
+        let val: TomlValue = toml::from_str(&toml_out).unwrap();
+        let plugins = val["plugins"].as_table().unwrap();
+
+        let stub_headers: Vec<&str> = plugins["stub"]["headers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(vec!["X-One: 1", "X-Two: 2"], stub_headers);
+        assert_eq!(Some(true), plugins["tq"]["headers"].as_bool());
+
+        let auths = plugins["comb"]["authorizations"].as_array().unwrap();
+        assert_eq!(2, auths.len());
+        assert_eq!(
+            vec!["127.0.0.1"],
+            auths[0]["ip_list"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(2, auths[1]["ip_list"].as_array().unwrap().len());
+
+        assert_eq!(
+            vec!["US", "CA"],
+            plugins["geo"]["country_codes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect::<Vec<_>>()
+        );
+
+        let rt_kdl = convert_toml_to_kdl(&toml_out).unwrap();
+        let rt_toml: TomlValue =
+            toml::from_str(&convert_kdl_to_toml(&rt_kdl).unwrap()).unwrap();
+        assert_eq!(val, rt_toml);
     }
 }

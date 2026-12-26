@@ -417,7 +417,6 @@ fn unread_plugin_keys(config: &PingapConfig) -> Vec<String> {
             let plugin = &config.plugins[name];
             pingap_plugin::unread_keys(plugin)
                 .into_iter()
-                .chain(crate::plugin::unread_keys(plugin))
                 .map(move |message| format!("plugin({name}): {message}"))
         })
         .collect()
@@ -457,8 +456,14 @@ pub fn validate_plugins(config: &PingapConfig) -> Result<(), Box<dyn Error>> {
     let ephemeral = crate::runtime::ProxyRuntime::ephemeral();
     ephemeral.with_plugin_scope_if_unset(|| {
         for (name, conf) in config.plugins.iter() {
-            match factory.create(conf) {
-                Ok(_) => {},
+            let ctx = pingap_plugin::PluginBuildCtx::dry_run(
+                name.as_str(),
+                ephemeral.cluster_quota_registry().clone(),
+            );
+            match factory.build_staged(conf, ctx) {
+                Ok(staged) => {
+                    let _ = staged.discard_effects();
+                },
                 Err(e) if plugin::is_unavailable_in_build(&e) => {
                     warn!(
                         target: LOG_TARGET,
@@ -1183,7 +1188,7 @@ access_log = "{method} {uri} {:ja4}"
     /// What a plugin does not read, by its own account, said by name.
     #[test]
     fn test_unread_plugin_keys() {
-        let config = toml_config(
+        let doc = toml_config(
             r#"
 [plugins.byIp]
 category = "limit"
@@ -1200,16 +1205,24 @@ max = 10
 category = "status_page"
 bogus = 1
 "#,
-        )
-        .to_running_config(MissingReference::Refuse)
-        .unwrap();
+        );
+        let config = doc
+            .clone()
+            .to_running_config(MissingReference::Refuse)
+            .unwrap();
         assert_eq!(
             vec![
-                "plugin(byIp): key is only read with a header, cookie or query tag, not with tag ip",
-                "plugin(statusBad): unknown key \"bogus\""
+                "plugin(byIp): key is only read with a header, cookie or query tag, not with tag ip"
             ],
             unread_plugin_keys(&config)
         );
+        // Misspelled/unknown plugin keys are caught by PingapTomlConfig::unknown_keys
+        // and rejected when `--strict` is active.
+        assert_eq!(
+            vec![r#"plugin(statusBad): unknown key "bogus""#],
+            doc.unknown_keys()
+        );
+        assert_eq!(true, validate_stored_as(&doc, true).is_err());
     }
 
     /// What only building a server finds, and that building one for a

@@ -221,33 +221,6 @@ impl AdminServe {
     }
 }
 
-const ADMIN_KNOWN_KEYS: [&str; 12] = [
-    "category",
-    "step",
-    "remark",
-    "path",
-    "max_age",
-    "ip_fail_limit",
-    "enable_mcp",
-    "authorizations",
-    "readonly_authorizations",
-    "tokens",
-    "readonly_tokens",
-    "totp_secret",
-];
-
-/// Returns unrecognized keys configured on an `admin` plugin.
-pub(super) fn unread_keys(value: &PluginConf) -> Vec<String> {
-    let known: HashSet<&str> = ADMIN_KNOWN_KEYS.into_iter().collect();
-    let mut found: Vec<String> = value
-        .keys()
-        .filter(|key| !known.contains(key.as_str()))
-        .map(|key| format!("unknown key \"{key}\""))
-        .collect();
-    found.sort();
-    found
-}
-
 /// A token of the API, as the configuration keeps it: by a name to tell
 /// it by, and the SHA-256 of the token itself. Whoever reads the
 /// configuration can not use it, and it is revoked by taking its line
@@ -3285,6 +3258,10 @@ impl Plugin for AdminServe {
 /// Puts the `admin` plugin into the plugin factory: see
 /// [`super::plugin_factory`].
 pub(super) fn register() {
+    debug_assert!(
+        pingap_config::builtin_plugin_schema("admin").is_some(),
+        "missing static plugin schema for admin"
+    );
     if let Err(err) = get_plugin_factory()
         .register("admin", |params| Ok(Arc::new(AdminServe::new(params)?)))
     {

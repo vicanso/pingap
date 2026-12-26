@@ -135,6 +135,14 @@ What is on `main` and in no release yet.
     `upgrade_sock` (syncs into the running snapshot without triggering a false
     restart; the replacement handshake still uses the startup socket until a
     cold stop/start).
+  - `[plugins.*]`: all 41 first-party plugin categories now share a canonical
+    static `PluginSchema` registry (`pingap-config`): unknown keys inside
+    `[plugins.*]` are flagged on `--strict` / `unknown_keys()` with
+    edit-distance hints, KDL parses/serializes list fields accurately per
+    plugin category (including `combined_auth.authorizations` table lists),
+    and live hot reloads of `cache`, `limit`/`token_quota` (`cluster_sync`),
+    and `credential_pool` plugins now initialize live cache backends and
+    staged `PluginEffects` properly instead of executing inside `dry_run`.
   - `[servers.*]`: `locations`, `strict_sni`, `enable_server_timing`,
     `downstream_read_timeout`, `downstream_write_timeout`, `h1_pipelining`,
     `allow_ips`, `deny_ips`, `min_send_rate`, `total_drain_timeout`,
@@ -273,6 +281,12 @@ What is on `main` and in no release yet.
   categories — `slow` (`Slow Outlier` response-header threshold breaches) and
   `stream_error` (Layer 4 stream routing/connect/relay failures) — are captured
   and filterable across the API, MCP tool, and Web Admin Diagnostics view.
+- **Admin MCP serves typed plugin configuration schemas.** Read-only
+  credentials can query `pingap://schema/plugin` (all built-in + custom
+  registered plugin schemas with `default_step`, `allowed_steps`, optional
+  Cargo `feature`, runtime `available` status, sorted `keys`, and typed
+  `fields` including `secret` flags and nested `table_list` columns) and
+  `pingap://schema/plugin/{category}`.
 
 ### For users of the crates
 
@@ -282,7 +296,14 @@ What is on `main` and in no release yet.
   ([cloudflare/pingora#1059](https://github.com/cloudflare/pingora/issues/1059)).
   A project that pins tokio below 1.54 can move to 1.54.1.
 - **pingap-config**: `PingapConfig` adds `streams: HashMap<String, StreamConf>`,
-  alongside `StreamConf`, `UpstreamConf.slow_start`,
+  alongside `StreamConf`, canonical static plugin schemas (`PluginFieldType`,
+  `PluginFieldSpec`, `COMMON_PLUGIN_FIELDS`, `PluginSchema`,
+  `BUILTIN_PLUGIN_SCHEMAS`, `builtin_plugin_schema`, `plugin_schema`,
+  `all_plugin_schemas`, `register_custom_plugin_schema`) powering schema-aware
+  `kdl.rs` list/table-list parsing and `--strict` plugin `unknown_keys()`, and
+  the sealed `EventObserver` seam (`MemoryEventHub`,
+  `MemoryStorage::with_event_hub`, `new_memory_config_manager_with_events`),
+  plus `UpstreamConf.slow_start`,
   `UpstreamConf.backend_slow_threshold`, `UpstreamConf.h2_ping_interval`,
   `UpstreamConf::policy_hash_key`, `LocationConf.match_methods`,
   `LocationConf::predicate_count`, `LocationConf::priority_key`,
@@ -337,14 +358,20 @@ What is on `main` and in no release yet.
   process-wide registry helpers (`global_cluster_quota_registry`,
   `register_cluster_quota`, `drain_due_cluster_quota_events`,
   `apply_cluster_quota_event`), `ClusterQuotaEvent::event_id`,
-  `ClusterQuotaRegistry::register_or_get`, and `requeue_events`,
+  `ClusterQuotaRegistry::register_or_get`, `requeue_events`,
+  `StagedClusterQuota`, `ClusterQuotaRegistry::stage`,
+  `StagedCredentialPoolMetrics`, and `stage_credential_pool_metrics`,
   `get_identity` now returns `Arc<Identity>` (backed by atomic `ArcSwap`
   updates via `set_identity`), `ConnectionInfo` adds `requests_on_connection: u32`, and
   `RequestState` /
   `CacheInfo` add `internal_subrequest`, `CacheSliceConfig`, `slice`, and
   `plain_base_keys` for segmented range caching.
-  (`PluginCategory` in `pingap-config` adds `TokenQuota` and `CredentialPool`,
-  and `PluginFactory` in `pingap-plugin` adds `create_named`.)
+  (`PluginCategory` in `pingap-config` adds `TokenQuota` and `CredentialPool`.)
+- **pingap-plugin**: `PluginFactory` adds `create_named`, `register_with_ctx`,
+  `build_staged`, and `create_with_ctx` alongside `PluginBuildCtx`,
+  `PluginEffects`, and `StagedPlugin` for explicit dependency injection and
+  deferred commit of stateful plugin side effects (`PluginFactory::register` and
+  `create` remain source-compatible).
 - **pingap-cache**: adds `SLICE_META_SLOT`, `format_slice_slot`,
   `is_slice_of_base`, `HttpCache::record_slice_cached`, and
   `HttpCache::purge_slices_for_base` for linked slice invalidation across
@@ -374,7 +401,10 @@ What is on `main` and in no release yet.
   for live per-server exporter / identity attribute hot reload and graceful
   flushing.
 - **pingap** (root crate library entry point `src/lib.rs`): exposes
-  `register_plugin`, `plugin_factory`, `run`, `run_with_args`, and re-exported
+  `register_plugin`, `register_plugin_with_ctx`, `register_custom_plugin_schema`,
+  `PluginFieldSpec`, `PluginFieldType`, `PluginSchema`, `PluginBuildCtx`,
+  `PluginEffects`, `StagedPlugin`, `plugin_factory`, `run`, `run_with_args`, and
+  re-exported
   plugin authoring types (`Plugin`, `PluginConf`, `Ctx`, `HttpResponse`,
   `Session`, `Bytes`, `http`, `RequestHeader`, `ResponseHeader`,
   `ResponseBodyPluginResult`, `BError`, `PingoraError`, `PingoraResult`,

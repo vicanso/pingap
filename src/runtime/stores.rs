@@ -14,7 +14,7 @@
 
 use crate::plugin::{
     ADMIN_SERVER_PLUGIN, get_builtin_proxy_plugins, get_hash_key,
-    get_step_conf, parse_admin_plugin, parse_plugins,
+    get_step_conf, parse_admin_plugin, stage_plugins,
 };
 use ahash::AHashMap;
 use arc_swap::ArcSwap;
@@ -28,8 +28,8 @@ use pingap_config::{
     ServerConf as PingapServerConf, StreamConf, UpstreamConf,
 };
 use pingap_core::{
-    Error as CoreError, NotificationSender, Plugin, PluginProvider, PluginStep,
-    Plugins,
+    ClusterQuotaRegistry, Error as CoreError, NotificationSender, Plugin,
+    PluginProvider, PluginStep, Plugins,
 };
 use pingap_location::{
     Location, LocationProvider, LocationStats, Locations, ServerLocationRoute,
@@ -955,17 +955,20 @@ impl StreamProvider for StreamStore {
     }
 }
 
-/// Pre-built plugin map ready for atomic commit.
+/// Pre-built plugin map ready for atomic commit alongside uncommitted side effects.
 pub struct PreparedPlugins {
     plugins: Plugins,
     updated: Vec<String>,
     errors: Vec<crate::plugin::Error>,
+    staged_effects: pingap_plugin::PluginEffects,
 }
 
-/// Instance-owned plugin store with monotonic invalidation counter.
+/// Instance-owned plugin store with monotonic invalidation counter and
+/// dedicated `Cluster Quota Sync` registry.
 pub struct PluginStore {
     plugins: ArcSwap<Plugins>,
     version: AtomicU64,
+    quota_registry: Arc<ClusterQuotaRegistry>,
 }
 
 impl Default for PluginStore {
@@ -981,18 +984,21 @@ impl PluginStore {
         Self {
             plugins: ArcSwap::from_pointee(AHashMap::new()),
             version: AtomicU64::new(0),
+            quota_registry: Arc::new(ClusterQuotaRegistry::new()),
         }
     }
 
-    /// Instantiates all changed or new plugins off-lock while preserving
-    /// unchanged instances. Must be called inside `ProxyRuntime`'s plugin
-    /// scope when binary plugins (`admin`, `health`, `status_page`) are
-    /// included.
+    /// Returns this store's isolated `Cluster Quota Sync` registry.
     #[must_use]
-    pub fn prepare(
+    pub fn quota_registry(&self) -> &Arc<ClusterQuotaRegistry> {
+        &self.quota_registry
+    }
+
+    fn build_prepared(
         &self,
         configs: &HashMap<String, PluginConf>,
         admin_addr: Option<&str>,
+        dry_run: bool,
     ) -> PreparedPlugins {
         let mut plugin_configs: Vec<(String, PluginConf)> = configs
             .iter()
@@ -1018,7 +1024,8 @@ impl PluginStore {
             &mut pending_names,
         );
 
-        let (mut new_plugins, build_errors) = parse_plugins(to_build);
+        let (mut new_plugins, staged_effects, build_errors) =
+            stage_plugins(to_build, dry_run, &self.quota_registry);
         errors.extend(build_errors);
         let mut updated = Vec::new();
         for name in pending_names {
@@ -1039,17 +1046,45 @@ impl PluginStore {
             plugins,
             updated,
             errors,
+            staged_effects,
         }
     }
 
-    /// Strict pre-flight preparation used by hot reload: rejects any non-gated
-    /// plugin construction error before mutating live stores.
+    /// Instantiates all changed or new plugins off-lock while preserving
+    /// unchanged instances. Must be called inside `ProxyRuntime`'s plugin
+    /// scope when binary plugins (`admin`, `health`, `status_page`) are
+    /// included.
+    #[must_use]
+    pub fn prepare(
+        &self,
+        configs: &HashMap<String, PluginConf>,
+        admin_addr: Option<&str>,
+    ) -> PreparedPlugins {
+        self.build_prepared(configs, admin_addr, pingap_cache::is_dry_run())
+    }
+
+    /// Strict pre-flight preparation used by hot reload: dry-runs all changed
+    /// plugins first so invalid trailing entries cannot mutate cache backends,
+    /// then stages live plugins without committing side effects until lock-held
+    /// [`Self::commit_prepared`].
     pub fn prepare_strict(
         &self,
         configs: &HashMap<String, PluginConf>,
         admin_addr: Option<&str>,
     ) -> Result<PreparedPlugins, String> {
-        let prepared = self.prepare(configs, admin_addr);
+        let preflight = self.build_prepared(configs, admin_addr, true);
+        if !preflight.errors.is_empty() {
+            let message = preflight
+                .errors
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(";");
+            return Err(message);
+        }
+        drop(preflight);
+
+        let prepared = self.build_prepared(configs, admin_addr, false);
         if prepared.errors.is_empty() {
             return Ok(prepared);
         }
@@ -1108,6 +1143,7 @@ impl PluginStore {
                 .entry(name.clone())
                 .or_insert_with(|| plugin.clone());
         }
+        prepared.staged_effects.commit();
         self.store_and_invalidate(prepared.plugins, location_store);
         let error = prepared
             .errors

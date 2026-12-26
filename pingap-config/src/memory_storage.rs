@@ -13,10 +13,11 @@
 // limitations under the License.
 
 use crate::storage::Storage;
-use crate::{Error, Result};
+use crate::{Error, EventObserver, MemoryEventHub, Result};
 use async_trait::async_trait;
 use std::path::PathBuf;
 use std::sync::RwLock;
+use std::time::Duration;
 use tokio::fs;
 
 /// Configuration held in memory instead of in a file or in etcd.
@@ -35,6 +36,7 @@ use tokio::fs;
 pub struct MemoryStorage {
     data: RwLock<String>,
     path: Option<PathBuf>,
+    event_hub: Option<MemoryEventHub>,
 }
 
 impl MemoryStorage {
@@ -42,6 +44,7 @@ impl MemoryStorage {
         Self {
             data: RwLock::new(data.to_string()),
             path: None,
+            event_hub: None,
         }
     }
     /// Mirrors every write to `path`. The file holds the private key of the
@@ -49,6 +52,15 @@ impl MemoryStorage {
     #[must_use]
     pub fn with_path(mut self, path: PathBuf) -> Self {
         self.path = Some(path);
+        self
+    }
+
+    /// Attaches an in-memory multi-node [`MemoryEventHub`] so `support_events()`
+    /// becomes `true` and [`Storage::publish_event`] / [`Storage::subscribe_events`]
+    /// route across all nodes sharing `hub`.
+    #[must_use]
+    pub fn with_event_hub(mut self, hub: MemoryEventHub) -> Self {
+        self.event_hub = Some(hub);
         self
     }
     fn io_error(file: &std::path::Path, source: std::io::Error) -> Error {
@@ -101,6 +113,32 @@ impl Storage for MemoryStorage {
         Err(Error::Invalid {
             message: "delete is not supported by memory storage".to_string(),
         })
+    }
+
+    fn support_events(&self) -> bool {
+        self.event_hub.is_some()
+    }
+
+    async fn publish_event(
+        &self,
+        channel: &str,
+        payload: &str,
+        ttl: Duration,
+    ) -> Result<()> {
+        match &self.event_hub {
+            Some(hub) => hub.publish(channel, payload, ttl),
+            None => Ok(()),
+        }
+    }
+
+    async fn subscribe_events(
+        &self,
+        channel: &str,
+    ) -> Result<Option<EventObserver>> {
+        match &self.event_hub {
+            Some(hub) => hub.subscribe(channel),
+            None => Ok(None),
+        }
     }
 }
 

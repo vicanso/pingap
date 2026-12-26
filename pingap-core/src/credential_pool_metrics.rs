@@ -36,14 +36,46 @@ static CREDENTIAL_POOLS: LazyLock<
     Mutex<HashMap<String, Weak<dyn CredentialPoolMetricsSource>>>,
 > = LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// Uncommitted `Credential Pool` telemetry registration token produced by
+/// [`stage_credential_pool_metrics`].
+///
+/// Dropping this token without calling [`Self::commit`] leaves the active
+/// `Credential Pool` health snapshot registry untouched.
+#[must_use = "staged credential pool metrics registration does nothing unless committed"]
+pub struct StagedCredentialPoolMetrics {
+    pool_id: String,
+    source: Weak<dyn CredentialPoolMetricsSource>,
+}
+
+impl StagedCredentialPoolMetrics {
+    /// Publishes this weak metrics source into the live telemetry table.
+    pub fn commit(self) {
+        let mut pools =
+            CREDENTIAL_POOLS.lock().unwrap_or_else(|e| e.into_inner());
+        pools.insert(self.pool_id, self.source);
+    }
+}
+
+/// Stages a credential pool metrics source under `pool_id` without mutating
+/// [`credential_pool_health_snapshots`] until [`StagedCredentialPoolMetrics::commit`]
+/// is invoked.
+pub fn stage_credential_pool_metrics(
+    pool_id: impl Into<String>,
+    source: Weak<dyn CredentialPoolMetricsSource>,
+) -> StagedCredentialPoolMetrics {
+    StagedCredentialPoolMetrics {
+        pool_id: pool_id.into(),
+        source,
+    }
+}
+
 /// Registers a credential pool metrics source under `pool_id` using a weak
 /// reference so dropped or replaced pools are pruned automatically on refresh.
 pub fn register_credential_pool_metrics(
     pool_id: impl Into<String>,
     source: Weak<dyn CredentialPoolMetricsSource>,
 ) {
-    let mut pools = CREDENTIAL_POOLS.lock().unwrap_or_else(|e| e.into_inner());
-    pools.insert(pool_id.into(), source);
+    stage_credential_pool_metrics(pool_id, source).commit();
 }
 
 /// Collects `(pool_id, health_snapshot)` for all live registered credential
@@ -157,5 +189,43 @@ mod tests {
         assert_eq!(None, snap2.iter().find(|(id, _)| id == &gone_id));
         let pools = CREDENTIAL_POOLS.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(false, pools.contains_key(&gone_id));
+    }
+
+    #[test]
+    fn test_stage_credential_pool_metrics_only_publishes_on_commit() {
+        let pool_id = format!("test_pool_staged_{}", std::process::id());
+        let src = Arc::new(TestPoolSource {
+            healthy: AtomicU64::new(4),
+            cooled: AtomicU64::new(1),
+        });
+        let staged = stage_credential_pool_metrics(
+            pool_id.clone(),
+            Arc::downgrade(&src) as Weak<dyn CredentialPoolMetricsSource>,
+        );
+        drop(staged);
+        assert_eq!(
+            None,
+            credential_pool_health_snapshots()
+                .into_iter()
+                .find(|(id, _)| id == &pool_id)
+        );
+
+        stage_credential_pool_metrics(
+            pool_id.clone(),
+            Arc::downgrade(&src) as Weak<dyn CredentialPoolMetricsSource>,
+        )
+        .commit();
+        assert_eq!(
+            Some((
+                pool_id.clone(),
+                CredentialPoolHealthSnapshot {
+                    healthy: 4,
+                    cooled: 1,
+                }
+            )),
+            credential_pool_health_snapshots()
+                .into_iter()
+                .find(|(id, _)| id == &pool_id)
+        );
     }
 }

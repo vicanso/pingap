@@ -1935,7 +1935,10 @@ fn run_with_parsed_args(args: Args) -> Result<(), Box<dyn Error>> {
         ));
         my_server.add_service(background_service(
             "cluster_quota",
-            process::new_cluster_quota_service(config_manager.clone()),
+            process::ClusterQuotaService::with_registry(
+                config_manager.clone(),
+                runtime.cluster_quota_registry().clone(),
+            ),
         ));
     }
 

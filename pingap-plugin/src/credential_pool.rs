@@ -29,7 +29,6 @@ use pingora::proxy::Session;
 use rand::{RngExt, rng};
 use smallvec::SmallVec;
 use std::borrow::Cow;
-use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -39,20 +38,6 @@ type Result<T, E = Error> = std::result::Result<T, E>;
 
 const DEFAULT_COOLDOWN: Duration = Duration::from_secs(30);
 const DEFAULT_COOLDOWN_STATUSES: [u16; 3] = [429, 401, 403];
-const KNOWN_KEYS: [&str; 12] = [
-    "category",
-    "step",
-    "remark",
-    "credentials",
-    "upstreams",
-    "mode",
-    "target",
-    "header",
-    "prefix",
-    "query_param",
-    "cooldown",
-    "cooldown_status_codes",
-];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RotationMode {
@@ -302,9 +287,17 @@ fn build_entries(
     Ok(entries)
 }
 
-impl TryFrom<&PluginConf> for CredentialPool {
-    type Error = Error;
-    fn try_from(value: &PluginConf) -> Result<Self> {
+impl CredentialPool {
+    /// Creates a new `CredentialPool` plugin instance staging any metrics
+    /// registration inside `ctx` for post-validation commit.
+    pub fn new_with_ctx(
+        value: &PluginConf,
+        ctx: &crate::PluginBuildCtx,
+    ) -> Result<Self> {
+        debug!(
+            params = pingap_config::masked_toml(value),
+            "new credential pool plugin"
+        );
         let hash_value = get_hash_key(value);
         let category = PluginCategory::CredentialPool.to_string();
         let plugin_step = get_step_conf_in(
@@ -320,8 +313,7 @@ impl TryFrom<&PluginConf> for CredentialPool {
         let cooldown_statuses = parse_cooldown_statuses(value)?;
         let raw_creds = get_str_slice_conf(value, "credentials");
         let entries = build_entries(raw_creds, &target, &prefix)?;
-        let pool_id = crate::plugin::current_plugin_name()
-            .unwrap_or_else(|| format!("{category}:{hash_value}"));
+        let pool_id = ctx.instance_id(&category, &hash_value);
         let pool = Arc::new(PoolState {
             id: pool_id,
             entries,
@@ -333,20 +325,23 @@ impl TryFrom<&PluginConf> for CredentialPool {
             rr_cursor: AtomicUsize::new(0),
             last_exhausted_alert_ms: AtomicU64::new(0),
         });
-        if !pingap_cache::is_dry_run()
-            && crate::wrong_types_error(&category).is_none()
-        {
-            pingap_core::register_credential_pool_metrics(
-                pool.id.clone(),
-                Arc::downgrade(&pool) as Weak<dyn CredentialPoolMetricsSource>,
-            );
-        }
+        ctx.stage_credential_pool_metrics(
+            pool.id.clone(),
+            Arc::downgrade(&pool) as Weak<dyn CredentialPoolMetricsSource>,
+        );
 
         Ok(Self {
             plugin_step,
             hash_value,
             pool,
         })
+    }
+}
+
+impl TryFrom<&PluginConf> for CredentialPool {
+    type Error = Error;
+    fn try_from(value: &PluginConf) -> Result<Self> {
+        Self::new(value)
     }
 }
 
@@ -373,14 +368,6 @@ pub(crate) fn unread_keys(value: &PluginConf) -> Vec<String> {
         },
         _ => {},
     }
-    let known: HashSet<&str> = KNOWN_KEYS.into_iter().collect();
-    let mut unknown: Vec<String> = value
-        .keys()
-        .filter(|k| !known.contains(k.as_str()))
-        .map(|k| format!("unknown key \"{k}\""))
-        .collect();
-    unknown.sort();
-    found.extend(unknown);
     found
 }
 
@@ -629,11 +616,12 @@ impl UpstreamAttemptHook for CredentialAttemptHook {
 impl CredentialPool {
     /// Creates a new `CredentialPool` plugin instance.
     pub fn new(params: &PluginConf) -> Result<Self> {
-        debug!(
-            params = pingap_config::masked_toml(params),
-            "new credential pool plugin"
-        );
-        Self::try_from(params)
+        let ctx = crate::PluginBuildCtx::standalone();
+        let plugin = Self::new_with_ctx(params, &ctx)?;
+        if !ctx.is_dry_run() {
+            ctx.into_effects().commit();
+        }
+        Ok(plugin)
     }
 }
 
@@ -668,7 +656,7 @@ impl Plugin for CredentialPool {
     }
 }
 
-register_plugin!("credential_pool", CredentialPool);
+register_stateful_plugin!("credential_pool", CredentialPool);
 
 #[cfg(test)]
 mod tests {
@@ -1668,14 +1656,21 @@ cooldown_status_codes = ["429, 401 503"]"#,
         );
         assert_eq!(vec![429, 401, 503], spaced_pool.pool.cooldown_statuses);
 
-        // unread_keys flags singular `upstream` typo via KNOWN_KEYS.
-        assert_eq!(
-            vec!["unknown key \"upstream\"".to_string()],
-            unread_keys(&parse_conf(
-                r#"category = "credential_pool"
+        // Canonical schema checks flag singular `upstream` typo with edit-distance hint.
+        let unknown = pingap_config::PingapTomlConfig::from_toml(
+            r#"[plugins.cp]
+category = "credential_pool"
 upstream = "openai_primary"
-credentials = ["sk-1"]"#
-            ))
+credentials = ["sk-1"]"#,
+        )
+        .unwrap()
+        .unknown_keys();
+        assert_eq!(
+            vec![
+                r#"plugin(cp): unknown key "upstream", did you mean "upstreams"?"#
+                    .to_string()
+            ],
+            unknown
         );
 
         // 2. dry_run suppresses global metric registration.

@@ -344,6 +344,13 @@ impl ProxyRuntime {
     }
 
     #[must_use]
+    pub fn cluster_quota_registry(
+        &self,
+    ) -> &Arc<pingap_core::ClusterQuotaRegistry> {
+        self.plugins.quota_registry()
+    }
+
+    #[must_use]
     pub fn listeners(&self) -> &ListenerRegistry {
         &self.listeners
     }
@@ -773,21 +780,6 @@ impl ProxyRuntime {
         self: &Arc<Self>,
         plan: &HotReloadPlan,
     ) -> Result<PreparedSyncArtifacts, String> {
-        let plugins = if plan.reload_plugins {
-            let admin_addr = self.admin_addr();
-            let prepared = self.with_plugin_scope(|| {
-                pingap_cache::dry_run(|| {
-                    self.plugins.prepare_strict(
-                        &plan.projected.plugins,
-                        admin_addr.as_deref(),
-                    )
-                })
-            })?;
-            Some(prepared)
-        } else {
-            None
-        };
-
         let locations = if plan.reload_locations {
             Some(
                 self.locations
@@ -836,6 +828,19 @@ impl ProxyRuntime {
                     .prepare(&plan.projected.streams)
                     .map_err(|e| e.to_string())?,
             )
+        } else {
+            None
+        };
+
+        let plugins = if plan.reload_plugins {
+            let admin_addr = self.admin_addr();
+            let prepared = self.with_plugin_scope(|| {
+                self.plugins.prepare_strict(
+                    &plan.projected.plugins,
+                    admin_addr.as_deref(),
+                )
+            })?;
+            Some(prepared)
         } else {
             None
         };

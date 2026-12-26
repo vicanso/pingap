@@ -676,6 +676,10 @@ impl Plugin for ImageOptim {
 /// first used; a program of its own that uses this crate calls it before it
 /// creates the plugin.
 pub fn register() {
+    debug_assert!(
+        pingap_config::builtin_plugin_schema("image_optim").is_some(),
+        "missing builtin PluginSchema for image_optim"
+    );
     if let Err(err) = get_plugin_factory().register("image_optim", |params| {
         Ok(Arc::new(ImageOptim::new(params)?))
     }) {

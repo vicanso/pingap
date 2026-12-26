@@ -31,7 +31,6 @@ use pingap_util::IpRules;
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
 use std::borrow::Cow;
-use std::collections::HashSet;
 use std::time::Duration;
 use tracing::{debug, warn};
 
@@ -44,33 +43,6 @@ const DEFAULT_MAX_ERRORS: u32 = 20;
 const DEFAULT_BLOCK_PATH_THRESHOLD: u32 = 1;
 const DEFAULT_ERROR_STATUSES: &str = "401,403,404";
 const DEFAULT_MESSAGE: &[u8] = b"Forbidden, IP banned";
-
-const KNOWN_KEYS: [&str; 13] = [
-    "category",
-    "step",
-    "remark",
-    "ban_duration",
-    "window",
-    "max_errors",
-    "error_statuses",
-    "block_paths",
-    "block_path_threshold",
-    "whitelist",
-    "status",
-    "message",
-    "dry_run",
-];
-
-pub(crate) fn unread_keys(value: &PluginConf) -> Vec<String> {
-    let known: HashSet<&str> = KNOWN_KEYS.into_iter().collect();
-    let mut found: Vec<String> = value
-        .keys()
-        .filter(|key| !known.contains(key.as_str()))
-        .map(|key| format!("unknown key \"{key}\""))
-        .collect();
-    found.sort();
-    found
-}
 
 #[derive(Debug, Default, Clone)]
 struct ErrorStatusMatcher {
@@ -686,19 +658,22 @@ message = "Too Many Errors"
             );
         }
 
-        let clean = toml::from_str::<PluginConf>(
-            "category = \"auto_ban\"\nmax_errors = 10\n",
+        let clean = pingap_config::PingapTomlConfig::from_toml(
+            "[plugins.ban]\ncategory = \"auto_ban\"\nmax_errors = 10\n",
         )
         .unwrap();
-        assert_eq!(Vec::<String>::new(), unread_keys(&clean));
+        assert_eq!(Vec::<String>::new(), clean.unknown_keys());
 
-        let noisy = toml::from_str::<PluginConf>(
-            "category = \"auto_ban\"\nmax_error = 10\n",
+        let noisy = pingap_config::PingapTomlConfig::from_toml(
+            "[plugins.ban]\ncategory = \"auto_ban\"\nmax_error = 10\n",
         )
         .unwrap();
         assert_eq!(
-            vec!["unknown key \"max_error\"".to_string()],
-            unread_keys(&noisy)
+            vec![
+                r#"plugin(ban): unknown key "max_error", did you mean "max_errors"?"#
+                    .to_string()
+            ],
+            noisy.unknown_keys()
         );
     }
 

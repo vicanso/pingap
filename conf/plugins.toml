@@ -8,7 +8,7 @@ category = "stats"
 
 # The endpoint path where statistics will be exposed
 # Metrics can be accessed by sending GET request to this path (e.g. http://your-server/stats)
-value = "/stats"
+path = "/stats"
 
 # Specifies when the plugin should execute: "request" or "proxy_upstream"
 # Default `request`

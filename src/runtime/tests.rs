@@ -227,11 +227,7 @@ fn new_ca_pem(cn: &str) -> String {
 #[tokio::test]
 async fn test_runtime_rejects_invalid_server_observability_and_dual_cert_atomically()
  {
-    let (cert_a, key_a) = new_cert_pair("a.test");
-    let ca_one_pem = new_ca_pem("CA One");
-    let ca_two_pem = new_ca_pem("CA Two");
-
-    let mut base = test_config(
+    let plain_base = test_config(
         r#"
 [upstreams.api]
 addrs = ["127.0.0.1:9000"]
@@ -240,47 +236,11 @@ addrs = ["127.0.0.1:9000"]
 addr = "127.0.0.1:18080"
 "#,
     );
-    base.certificates.insert(
-        "leaf".to_string(),
-        CertificateConf {
-            domains: Some("a.test".to_string()),
-            tls_cert: Some(cert_a),
-            tls_key: Some(key_a),
-            tls_client_ca: Some(ca_one_pem),
-            ..Default::default()
-        },
-    );
-    let (rt, _) = test_runtime_with(&base);
-
-    let (cert_b, key_b) = new_cert_pair("a.test");
-    let mut bad_dual = base.clone();
-    bad_dual.certificates.insert(
-        "dual".to_string(),
-        CertificateConf {
-            domains: Some("a.test".to_string()),
-            tls_cert: Some(cert_b),
-            tls_key: Some(key_b),
-            tls_client_ca: Some(ca_two_pem),
-            ..Default::default()
-        },
-    );
-    let err = rt
-        .apply_config(&bad_dual, ReloadMode::HotReloadOnly)
-        .await
-        .unwrap_err();
-    assert_eq!(
-        true,
-        err.contains("client") || err.contains("a.test"),
-        "{err}"
-    );
-    assert_eq!(
-        1,
-        rt.config_manager().get_current_config().certificates.len()
-    );
 
     #[cfg(feature = "tracing")]
     {
-        let mut bad_prom = base.clone();
+        let (rt, _) = test_runtime_with(&plain_base);
+        let mut bad_prom = plain_base.clone();
         bad_prom.servers.get_mut("web").unwrap().prometheus_metrics =
             Some("ftp://prom.test/push".to_string());
         let err = rt
@@ -296,6 +256,69 @@ addr = "127.0.0.1:18080"
             None,
             rt.config_manager().get_current_config().servers["web"]
                 .prometheus_metrics
+        );
+    }
+
+    let (cert_a, key_a) = new_cert_pair("a.test");
+    let ca_one_pem = new_ca_pem("CA One");
+    let mut with_leaf = plain_base.clone();
+    with_leaf.certificates.insert(
+        "leaf".to_string(),
+        CertificateConf {
+            domains: Some("a.test".to_string()),
+            tls_cert: Some(cert_a),
+            tls_key: Some(key_a),
+            tls_client_ca: Some(ca_one_pem),
+            ..Default::default()
+        },
+    );
+
+    #[cfg(feature = "openssl")]
+    {
+        let (rt, _) = test_runtime_with(&with_leaf);
+        let (cert_b, key_b) = new_cert_pair("a.test");
+        let ca_two_pem = new_ca_pem("CA Two");
+        let mut bad_dual = with_leaf.clone();
+        bad_dual.certificates.insert(
+            "dual".to_string(),
+            CertificateConf {
+                domains: Some("a.test".to_string()),
+                tls_cert: Some(cert_b),
+                tls_key: Some(key_b),
+                tls_client_ca: Some(ca_two_pem),
+                ..Default::default()
+            },
+        );
+        let err = rt
+            .apply_config(&bad_dual, ReloadMode::HotReloadOnly)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            true,
+            err.contains("client") || err.contains("a.test"),
+            "{err}"
+        );
+        assert_eq!(
+            1,
+            rt.config_manager().get_current_config().certificates.len()
+        );
+    }
+
+    #[cfg(feature = "tls-rustls")]
+    {
+        let (rt, _) = test_runtime_with(&plain_base);
+        let err = rt
+            .apply_config(&with_leaf, ReloadMode::HotReloadOnly)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            true,
+            err.contains("rustls backend does not support"),
+            "{err}"
+        );
+        assert_eq!(
+            0,
+            rt.config_manager().get_current_config().certificates.len()
         );
     }
 }
@@ -684,4 +707,156 @@ addr = "127.0.0.1:18080"
     std::fs::write(&key_path, key_v2).unwrap();
     let poll = rt.poll_tls_files().await;
     assert_eq!(vec!["file_cert".to_string()], poll.updated_certificates);
+}
+
+#[tokio::test]
+async fn test_hot_reload_live_commits_and_rollback_preserves_cluster_quota_registry()
+ {
+    let base = test_config(
+        r#"
+[basic]
+log_level = "info"
+
+[upstreams.static_up]
+addrs = ["127.0.0.1:9000"]
+
+[servers.web]
+addr = "127.0.0.1:18080"
+locations = ["root"]
+
+[locations.root]
+upstream = "static_up"
+"#,
+    );
+
+    let (rt, _) = test_runtime_with(&base);
+    assert_eq!(0, rt.cluster_quota_registry().active_buckets());
+
+    // Live reload enabling `cluster_sync = true` plugins must register them
+    // into this runtime's own ClusterQuotaRegistry (not be swallowed by dry_run).
+    let with_quotas = test_config(
+        r#"
+[basic]
+log_level = "info"
+
+[upstreams.static_up]
+addrs = ["127.0.0.1:9000"]
+
+[servers.web]
+addr = "127.0.0.1:18080"
+locations = ["root"]
+
+[locations.root]
+upstream = "static_up"
+plugins = ["edge_limit", "llm_quota"]
+
+[plugins.edge_limit]
+category = "limit"
+mode = "exact"
+tag = "header"
+key = "x-client-id"
+max = 10
+interval = "1m"
+cluster_sync = true
+sync_interval = "2s"
+
+[plugins.llm_quota]
+category = "token_quota"
+tag = "header"
+key = "x-tenant-id"
+max = 100
+interval = "1m"
+cluster_sync = true
+sync_interval = "2s"
+"#,
+    );
+
+    let outcome = rt
+        .apply_config(&with_quotas, ReloadMode::HotReloadOnly)
+        .await
+        .unwrap();
+    assert_eq!(true, outcome.applied_whole);
+    assert_eq!(2, rt.cluster_quota_registry().active_buckets());
+
+    let (live_rate, _) = rt.cluster_quota_registry().stage(
+        "limit:edge_limit",
+        Duration::from_secs(2),
+        100_000,
+        Duration::from_secs(60),
+    );
+    live_rate.add_tokens("c1", 2);
+
+    // Failed reload that tries to shorten `edge_limit.sync_interval = "100ms"`
+    // and add another bucket must roll back without mutating `active_buckets()`
+    // or the live `sync_interval = "2s"`.
+    let broken_cfg = PingapConfig::new(
+        br#"
+[basic]
+log_level = "info"
+
+[upstreams.static_up]
+addrs = ["127.0.0.1:9000"]
+
+[servers.web]
+addr = "127.0.0.1:18080"
+locations = ["root"]
+
+[locations.root]
+upstream = "static_up"
+plugins = ["edge_limit", "llm_quota", "bad_quota"]
+
+[plugins.edge_limit]
+category = "limit"
+mode = "exact"
+tag = "header"
+key = "x-client-id"
+max = 10
+interval = "1m"
+cluster_sync = true
+sync_interval = "100ms"
+
+[plugins.llm_quota]
+category = "token_quota"
+tag = "header"
+key = "x-tenant-id"
+max = 100
+interval = "1m"
+cluster_sync = true
+sync_interval = "2s"
+
+[plugins.bad_quota]
+category = "limit"
+mode = "exact"
+max = 10
+interval = "1m"
+cluster_sync = true
+sync_interval = "100ms"
+status = 999
+"#,
+        false,
+    )
+    .unwrap();
+
+    assert_eq!(
+        true,
+        rt.apply_config(&broken_cfg, ReloadMode::HotReloadOnly)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        true,
+        rt.plugin_store()
+            .prepare_strict(&broken_cfg.plugins, None)
+            .is_err()
+    );
+    assert_eq!(2, rt.cluster_quota_registry().active_buckets());
+
+    tokio::time::sleep(Duration::from_millis(130)).await;
+    let (events, min_wait) =
+        rt.cluster_quota_registry().drain_due("node-a", 64);
+    assert_eq!(Vec::<pingap_core::ClusterQuotaEvent>::new(), events);
+    assert!(
+        min_wait.unwrap_or_default() > Duration::from_millis(500),
+        "sync_interval was unexpectedly shortened: {min_wait:?}"
+    );
 }

@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::event::EventStream;
 use crate::storage::{
     CasCommitOutcome, ConfigSnapshot, History, Storage, StorageDeltaOp,
     StorageLock, StorageRevisionGuard, StoredEntry,
@@ -22,7 +23,7 @@ use async_trait::async_trait;
 use etcd_client::{
     Certificate, Client, Compare, CompareOp, ConnectOptions, GetOptions,
     Identity, KeyValue, KvClient, PutOptions, SortOrder, SortTarget,
-    TlsOptions, Txn, TxnOp, WatchOptions,
+    TlsOptions, Txn, TxnOp, WatchOptions, WatchStream,
 };
 use pingap_core::{now_ms, now_sec};
 use pingap_util::path_join;
@@ -248,6 +249,47 @@ impl TryFrom<&str> for EtcdStorageParams {
     type Error = Error;
     fn try_from(value: &str) -> Result<Self> {
         <Self as std::str::FromStr>::from_str(value)
+    }
+}
+
+struct EtcdEventStream {
+    etcd_watch_stream: WatchStream,
+    _etcd_client: Client,
+}
+
+#[async_trait]
+impl EventStream for EtcdEventStream {
+    async fn next_events(&mut self) -> Result<Vec<String>> {
+        let resp = self.etcd_watch_stream.message().await.map_err(|e| {
+            Error::Etcd {
+                source: Box::new(e),
+            }
+        })?;
+        let Some(resp) = resp else {
+            return Err(Error::Invalid {
+                message: "etcd event watch stream is closed".to_string(),
+            });
+        };
+        if resp.canceled() {
+            return Err(Error::Invalid {
+                message: format!(
+                    "etcd event watch is canceled: {}",
+                    resp.cancel_reason()
+                ),
+            });
+        }
+        let payloads = resp
+            .events()
+            .iter()
+            .filter(|event| event.event_type() == etcd_client::EventType::Put)
+            .filter_map(|event| {
+                event
+                    .kv()
+                    .and_then(|kv| kv.value_str().ok())
+                    .map(str::to_string)
+            })
+            .collect();
+        Ok(payloads)
     }
 }
 
@@ -1015,10 +1057,10 @@ impl Storage for EtcdStorage {
             .watch(prefix, Some(WatchOptions::default().with_prefix()))
             .await
             .map_err(etcd_error)?;
-        Ok(Some(EventObserver {
+        Ok(Some(EventObserver::new(Box::new(EtcdEventStream {
             etcd_watch_stream: stream,
             _etcd_client: client,
-        }))
+        }))))
     }
 
     fn support_snapshots(&self) -> bool {

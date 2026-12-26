@@ -14,9 +14,9 @@
 
 use async_trait::async_trait;
 use pingap_config::{ConfigManager, EventObserver};
-use pingap_core::{
-    ClusterQuotaEvent, ClusterQuotaRegistry, global_cluster_quota_registry,
-};
+#[cfg(test)]
+use pingap_core::global_cluster_quota_registry;
+use pingap_core::{ClusterQuotaEvent, ClusterQuotaRegistry};
 use pingora::server::ShutdownWatch;
 use pingora::services::background::BackgroundService;
 use std::sync::Arc;
@@ -41,6 +41,7 @@ pub struct ClusterQuotaService {
 
 /// Creates a new [`ClusterQuotaService`] bound to `config_manager` and the
 /// process-wide quota registry.
+#[cfg(test)]
 pub fn new_cluster_quota_service(
     config_manager: Arc<ConfigManager>,
 ) -> ClusterQuotaService {
@@ -52,7 +53,7 @@ pub fn new_cluster_quota_service(
 
 impl ClusterQuotaService {
     /// Creates a [`ClusterQuotaService`] backed by an explicit registry.
-    pub(crate) fn with_registry(
+    pub fn with_registry(
         config_manager: Arc<ConfigManager>,
         registry: Arc<ClusterQuotaRegistry>,
     ) -> Self {
@@ -538,6 +539,346 @@ mod tests {
 
         let _ = shutdown_tx_a.send(true);
         let _ = shutdown_tx_b.send(true);
+        let (res_a, res_b) = tokio::join!(task_a, task_b);
+        res_a.unwrap();
+        res_b.unwrap();
+    }
+
+    async fn new_test_h1_session(header_line: &str) -> pingora::proxy::Session {
+        use tokio_test::io::Builder;
+        let raw = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: api.example\r\n{header_line}\r\n\r\n"
+        );
+        let io = Builder::new().read(raw.as_bytes()).build();
+        let mut session = pingora::proxy::Session::new_h1(Box::new(io));
+        session.read_request().await.unwrap();
+        session
+    }
+
+    async fn run_limit_req(
+        plugin: &dyn pingap_core::Plugin,
+        client: &str,
+    ) -> pingap_core::RequestPluginResult {
+        let mut session =
+            new_test_h1_session(&format!("x-client-id: {client}")).await;
+        let mut ctx = pingap_core::Ctx::default();
+        plugin
+            .handle_request(plugin.step(), &mut session, &mut ctx)
+            .await
+            .unwrap()
+    }
+
+    async fn run_token_quota_req(
+        plugin: &dyn pingap_core::Plugin,
+        tenant: &str,
+    ) -> pingap_core::RequestPluginResult {
+        let mut session =
+            new_test_h1_session(&format!("x-tenant-id: {tenant}")).await;
+        let mut ctx = pingap_core::Ctx::default();
+        plugin
+            .handle_request(plugin.step(), &mut session, &mut ctx)
+            .await
+            .unwrap()
+    }
+
+    async fn run_token_quota_usage(
+        plugin: &dyn pingap_core::Plugin,
+        tenant: &str,
+        content_type: &str,
+        body: &'static [u8],
+    ) {
+        let mut session =
+            new_test_h1_session(&format!("x-tenant-id: {tenant}")).await;
+        let mut ctx = pingap_core::Ctx::default();
+        let req_res = plugin
+            .handle_request(plugin.step(), &mut session, &mut ctx)
+            .await
+            .unwrap();
+        assert_eq!(pingap_core::RequestPluginResult::Continue, req_res);
+        let mut resp = pingora::http::ResponseHeader::build(200, None).unwrap();
+        resp.insert_header("content-type", content_type).unwrap();
+        plugin
+            .handle_response(&mut session, &mut ctx, &mut resp)
+            .await
+            .unwrap();
+        let mut opt = Some(bytes::Bytes::from_static(body));
+        assert_eq!(
+            pingap_core::ResponseBodyPluginResult::Unchanged,
+            plugin
+                .handle_response_body(&mut session, &mut ctx, &mut opt, true)
+                .unwrap()
+        );
+    }
+
+    fn lookup_quota_rate(
+        rt: &crate::runtime::ProxyRuntime,
+        bucket: &str,
+    ) -> Arc<pingap_core::ExactRate> {
+        let (rate, staged) = rt.cluster_quota_registry().stage(
+            bucket,
+            Duration::from_secs(1),
+            10_000,
+            Duration::from_secs(60),
+        );
+        drop(staged);
+        rate
+    }
+
+    async fn wait_rate_at_least(
+        rate: &pingap_core::ExactRate,
+        key: &str,
+        target: f64,
+    ) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline
+            && rate.current_rate(key).0 < target
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            rate.current_rate(key).0 >= target,
+            "timed out waiting for key {key:?} >= {target}, got {}",
+            rate.current_rate(key).0
+        );
+    }
+
+    fn assert_quota_rejected(result: pingap_core::RequestPluginResult) {
+        match result {
+            pingap_core::RequestPluginResult::Respond(resp) => {
+                assert_eq!(http::StatusCode::TOO_MANY_REQUESTS, resp.status);
+            },
+            other => panic!("expected 429 Respond, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_two_node_in_memory_proxy_runtime_cluster_quota_sync() {
+        let hub = pingap_config::MemoryEventHub::new();
+        let mgr_a =
+            Arc::new(pingap_config::new_memory_config_manager_with_events(
+                "",
+                None,
+                hub.for_peer("node-a"),
+            ));
+        let mgr_b =
+            Arc::new(pingap_config::new_memory_config_manager_with_events(
+                "",
+                None,
+                hub.for_peer("node-b"),
+            ));
+        let cfg = pingap_config::PingapConfig::new(
+            br#"
+[plugins.edge_limit]
+category = "limit"
+mode = "exact"
+tag = "header"
+key = "x-client-id"
+max = 3
+max_keys = 10000
+interval = "1m"
+cluster_sync = true
+sync_interval = "100ms"
+
+[plugins.llm_quota]
+category = "token_quota"
+tag = "header"
+key = "x-tenant-id"
+max = 100
+max_keys = 10000
+interval = "1m"
+cluster_sync = true
+sync_interval = "100ms"
+"#,
+            false,
+        )
+        .unwrap();
+        cfg.validate().unwrap();
+
+        let (rt_a, _) =
+            crate::runtime::ProxyRuntime::new_for_test(mgr_a.clone());
+        let (rt_b, _) =
+            crate::runtime::ProxyRuntime::new_for_test(mgr_b.clone());
+        assert_eq!("", rt_a.initialize_from_config(&cfg, true).unwrap());
+        assert_eq!("", rt_b.initialize_from_config(&cfg, true).unwrap());
+        assert_eq!(2, rt_a.cluster_quota_registry().active_buckets());
+        assert_eq!(2, rt_b.cluster_quota_registry().active_buckets());
+        assert!(!Arc::ptr_eq(
+            rt_a.cluster_quota_registry(),
+            rt_b.cluster_quota_registry()
+        ));
+
+        let (tx_a, rx_a) = watch::channel(false);
+        let (tx_b, rx_b) = watch::channel(false);
+        let svc_a = ClusterQuotaService::with_registry(
+            mgr_a,
+            rt_a.cluster_quota_registry().clone(),
+        );
+        let svc_b = ClusterQuotaService::with_registry(
+            mgr_b,
+            rt_b.cluster_quota_registry().clone(),
+        );
+        let task_a = tokio::spawn(async move { svc_a.start(rx_a).await });
+        let task_b = tokio::spawn(async move { svc_b.start(rx_b).await });
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            hub.wait_for_subscribers(CLUSTER_QUOTA_CHANNEL, 2),
+        )
+        .await
+        .expect("timed out waiting for subscribers");
+
+        let edge_a = rt_a.plugin_provider().get("edge_limit").unwrap();
+        let edge_b = rt_b.plugin_provider().get("edge_limit").unwrap();
+        let rate_limit_a = lookup_quota_rate(&rt_a, "limit:edge_limit");
+        let rate_limit_b = lookup_quota_rate(&rt_b, "limit:edge_limit");
+
+        assert_eq!(
+            pingap_core::RequestPluginResult::Continue,
+            run_limit_req(&*edge_a, "client-1").await
+        );
+        assert_eq!(
+            pingap_core::RequestPluginResult::Continue,
+            run_limit_req(&*edge_a, "client-1").await
+        );
+        wait_rate_at_least(&rate_limit_b, "client-1", 2.0).await;
+
+        assert_eq!(
+            pingap_core::RequestPluginResult::Continue,
+            run_limit_req(&*edge_b, "client-1").await
+        );
+        assert_quota_rejected(run_limit_req(&*edge_b, "client-1").await);
+        wait_rate_at_least(&rate_limit_a, "client-1", 3.0).await;
+        assert_quota_rejected(run_limit_req(&*edge_a, "client-1").await);
+        assert_eq!(3.0, rate_limit_a.current_rate("client-1").0);
+        assert_eq!(3.0, rate_limit_b.current_rate("client-1").0);
+        assert_eq!(
+            pingap_core::RequestPluginResult::Continue,
+            run_limit_req(&*edge_a, "client-other").await
+        );
+
+        let llm_a = rt_a.plugin_provider().get("llm_quota").unwrap();
+        let llm_b = rt_b.plugin_provider().get("llm_quota").unwrap();
+        let rate_llm_b = lookup_quota_rate(&rt_b, "token_quota:llm_quota");
+
+        run_token_quota_usage(
+            &*llm_a,
+            "tenant-a",
+            "application/json",
+            br#"{"usage":{"prompt_tokens":30,"completion_tokens":30,"total_tokens":60}}"#,
+        )
+        .await;
+        run_token_quota_usage(
+            &*llm_a,
+            "tenant-a",
+            "text/event-stream",
+            b"data: {\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":25,\"total_tokens\":45}}\n\ndata: [DONE]\n\n",
+        )
+        .await;
+        wait_rate_at_least(&rate_llm_b, "tenant-a", 105.0).await;
+
+        assert_quota_rejected(run_token_quota_req(&*llm_b, "tenant-a").await);
+        assert_eq!(
+            pingap_core::RequestPluginResult::Continue,
+            run_token_quota_req(&*llm_b, "tenant-b").await
+        );
+
+        let _ = tx_a.send(true);
+        let _ = tx_b.send(true);
+        let (res_a, res_b) = tokio::join!(task_a, task_b);
+        res_a.unwrap();
+        res_b.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_two_node_in_memory_partition_requeue_and_reconnect_recovery()
+    {
+        let hub = pingap_config::MemoryEventHub::new();
+        let hub_a = hub.for_peer("node-a");
+        let hub_b = hub.for_peer("node-b");
+        let mgr_a =
+            Arc::new(pingap_config::new_memory_config_manager_with_events(
+                "",
+                None,
+                hub_a.clone(),
+            ));
+        let mgr_b =
+            Arc::new(pingap_config::new_memory_config_manager_with_events(
+                "",
+                None,
+                hub_b.clone(),
+            ));
+        let cfg = pingap_config::PingapConfig::new(
+            br#"
+[plugins.edge_limit]
+category = "limit"
+mode = "exact"
+tag = "header"
+key = "x-client-id"
+max = 3
+max_keys = 10000
+interval = "1m"
+cluster_sync = true
+sync_interval = "100ms"
+"#,
+            false,
+        )
+        .unwrap();
+        cfg.validate().unwrap();
+
+        let (rt_a, _) =
+            crate::runtime::ProxyRuntime::new_for_test(mgr_a.clone());
+        let (rt_b, _) =
+            crate::runtime::ProxyRuntime::new_for_test(mgr_b.clone());
+        assert_eq!("", rt_a.initialize_from_config(&cfg, true).unwrap());
+        assert_eq!("", rt_b.initialize_from_config(&cfg, true).unwrap());
+
+        let (tx_a, rx_a) = watch::channel(false);
+        let (tx_b, rx_b) = watch::channel(false);
+        let svc_a = ClusterQuotaService::with_registry(
+            mgr_a,
+            rt_a.cluster_quota_registry().clone(),
+        );
+        let svc_b = ClusterQuotaService::with_registry(
+            mgr_b,
+            rt_b.cluster_quota_registry().clone(),
+        );
+        let task_a = tokio::spawn(async move { svc_a.start(rx_a).await });
+        let task_b = tokio::spawn(async move { svc_b.start(rx_b).await });
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            hub.wait_for_subscribers(CLUSTER_QUOTA_CHANNEL, 2),
+        )
+        .await
+        .expect("timed out waiting for initial subscribers");
+
+        let edge_a = rt_a.plugin_provider().get("edge_limit").unwrap();
+        let edge_b = rt_b.plugin_provider().get("edge_limit").unwrap();
+        let rate_b = lookup_quota_rate(&rt_b, "limit:edge_limit");
+
+        hub_a.set_offline(true);
+        hub_a.fail_next_publishes(1);
+        for _ in 0..3 {
+            assert_eq!(
+                pingap_core::RequestPluginResult::Continue,
+                run_limit_req(&*edge_a, "part-1").await
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        assert_eq!(0.0, rate_b.current_rate("part-1").0);
+
+        hub_b.disconnect_subscribers();
+        hub_a.set_offline(false);
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            hub.wait_for_subscribers(CLUSTER_QUOTA_CHANNEL, 2),
+        )
+        .await
+        .expect("timed out waiting for subscriber reconnect");
+
+        wait_rate_at_least(&rate_b, "part-1", 3.0).await;
+        assert_quota_rejected(run_limit_req(&*edge_b, "part-1").await);
+
+        let _ = tx_a.send(true);
+        let _ = tx_b.send(true);
         let (res_a, res_b) = tokio::join!(task_a, task_b);
         res_a.unwrap();
         res_b.unwrap();

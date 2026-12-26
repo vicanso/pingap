@@ -205,6 +205,10 @@ impl Plugin for Stats {
 /// Puts the `stats` plugin into the plugin factory: see
 /// [`super::plugin_factory`].
 pub(super) fn register() {
+    debug_assert!(
+        pingap_config::builtin_plugin_schema("stats").is_some(),
+        "missing builtin PluginSchema for stats"
+    );
     if let Err(err) = get_plugin_factory()
         .register("stats", |params| Ok(Arc::new(Stats::new(params)?)))
     {

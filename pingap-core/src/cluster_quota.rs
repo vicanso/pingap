@@ -129,6 +129,38 @@ fn merge_delta_vec(target: &mut Vec<QuotaDelta>, incoming: &[QuotaDelta]) {
     }
 }
 
+/// Uncommitted `Cluster Quota Sync` reservation produced by
+/// [`ClusterQuotaRegistry::stage`].
+///
+/// Dropping this token without calling [`Self::commit`] leaves the registry
+/// untouched: existing `sync_interval` settings stay unchanged, newly allocated
+/// [`ExactRate`] trackers are never attached, and `wakeup` is not notified.
+#[must_use = "staged cluster quota registration does nothing unless committed"]
+pub struct StagedClusterQuota {
+    registry: Arc<ClusterQuotaRegistry>,
+    bucket: String,
+    sync_interval: Duration,
+    rate: Arc<ExactRate>,
+}
+
+impl StagedClusterQuota {
+    /// Atomically attaches `rate` (if unattached) and inserts or updates the
+    /// live bucket entry's `sync_interval` inside [`ClusterQuotaRegistry`],
+    /// waking background flushers when a new entry is added or an existing
+    /// `sync_interval` is shortened.
+    pub fn commit(self) {
+        self.rate.attach_registry(&self.registry);
+        let notify = self.registry.upsert_staged_quota(
+            self.bucket,
+            self.sync_interval,
+            &self.rate,
+        );
+        if notify {
+            self.registry.wakeup.notify_one();
+        }
+    }
+}
+
 /// Process-local registry tracking cluster-synced [`ExactRate`] instances for
 /// periodic delta draining and incoming peer delta merging.
 pub struct ClusterQuotaRegistry {
@@ -197,6 +229,92 @@ impl ClusterQuotaRegistry {
         self.wakeup.notify_one();
     }
 
+    fn find_compatible_rate(
+        &self,
+        bucket: &str,
+        target_interval_ms: u64,
+        target_cap: usize,
+    ) -> Option<Arc<ExactRate>> {
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let list = guard.get_mut(bucket)?;
+        list.retain(|entry| entry.rate.strong_count() > 0);
+        for entry in list.iter() {
+            if entry.interval_ms == target_interval_ms
+                && let Some(existing) = entry.rate.upgrade()
+                && existing.max_keys() == target_cap
+            {
+                return Some(existing);
+            }
+        }
+        None
+    }
+
+    fn upsert_staged_quota(
+        &self,
+        bucket: String,
+        sync_interval: Duration,
+        rate: &Arc<ExactRate>,
+    ) -> bool {
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let list = guard.entry(bucket).or_default();
+        list.retain(|entry| entry.rate.strong_count() > 0);
+        for entry in list.iter_mut() {
+            if let Some(existing) = entry.rate.upgrade()
+                && Arc::ptr_eq(&existing, rate)
+            {
+                let shortened = sync_interval < entry.sync_interval;
+                entry.sync_interval = sync_interval;
+                return shortened;
+            }
+        }
+        list.push(RegisteredQuota {
+            interval_ms: rate.interval_ms(),
+            sync_interval,
+            rate: Arc::downgrade(rate),
+            last_flushed: Instant::now(),
+        });
+        true
+    }
+
+    /// Stages reuse of a compatible live [`ExactRate`] under `bucket` (when
+    /// `interval` and `max_keys` match) or allocation of a fresh unattached
+    /// clustered [`ExactRate`] candidate without mutating live registry state.
+    ///
+    /// Returns `(rate, staged)`. Registry mutations (`attach_registry`, bucket
+    /// registration, `sync_interval` updates, and `wakeup` notifications) occur
+    /// only when [`StagedClusterQuota::commit`] is called.
+    pub fn stage(
+        self: &Arc<Self>,
+        bucket: impl Into<String>,
+        sync_interval: Duration,
+        max_keys: usize,
+        interval: Duration,
+    ) -> (Arc<ExactRate>, StagedClusterQuota) {
+        let bucket = bucket.into();
+        let sync_interval = sync_interval.max(Duration::from_millis(10));
+        let target_interval_ms = u64::try_from(interval.as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        let target_cap = max_keys.max(1);
+
+        let rate = self
+            .find_compatible_rate(&bucket, target_interval_ms, target_cap)
+            .unwrap_or_else(|| {
+                Arc::new(ExactRate::new_clustered(
+                    max_keys,
+                    interval,
+                    bucket.clone(),
+                ))
+            });
+        let staged = StagedClusterQuota {
+            registry: Arc::clone(self),
+            bucket,
+            sync_interval,
+            rate: Arc::clone(&rate),
+        };
+        (rate, staged)
+    }
+
     /// Reuses an existing live [`ExactRate`] registered under `bucket` when
     /// `interval` and `max_keys` match, or creates, attaches, and registers a
     /// new clustered [`ExactRate`].
@@ -210,37 +328,9 @@ impl ClusterQuotaRegistry {
         max_keys: usize,
         interval: Duration,
     ) -> Arc<ExactRate> {
-        let bucket = bucket.into();
-        let sync_interval = sync_interval.max(Duration::from_millis(10));
-        let target_interval_ms = u64::try_from(interval.as_millis())
-            .unwrap_or(u64::MAX)
-            .max(1);
-        let target_cap = max_keys.max(1);
-
-        {
-            let mut guard =
-                self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(list) = guard.get_mut(&bucket) {
-                list.retain(|entry| entry.rate.strong_count() > 0);
-                for entry in list.iter_mut() {
-                    if entry.interval_ms == target_interval_ms
-                        && let Some(existing) = entry.rate.upgrade()
-                        && existing.max_keys() == target_cap
-                    {
-                        entry.sync_interval = sync_interval;
-                        return existing;
-                    }
-                }
-            }
-        }
-
-        let rate = Arc::new(ExactRate::new_clustered(
-            max_keys,
-            interval,
-            bucket.clone(),
-        ));
-        rate.attach_registry(self);
-        self.register(bucket, sync_interval, &rate);
+        let (rate, staged) =
+            self.stage(bucket, sync_interval, max_keys, interval);
+        staged.commit();
         rate
     }
 
@@ -818,5 +908,68 @@ mod tests {
 
         let (empty, _) = reg.drain_due("node-a", 10);
         assert_eq!(true, empty.is_empty());
+    }
+
+    #[test]
+    fn test_stage_without_commit_leaves_registry_and_sync_interval_untouched() {
+        let reg = Arc::new(ClusterQuotaRegistry::new());
+
+        // 1. Dropping an uncommitted newly staged bucket leaves `active_buckets == 0`
+        // and dropping the candidate `ExactRate` does not populate `retired`.
+        let (uncommitted_rate, uncommitted_token) = reg.stage(
+            "token_quota:chat",
+            Duration::from_millis(50),
+            64,
+            Duration::from_secs(60),
+        );
+        uncommitted_rate.add_tokens("tenant-uncommitted", 25);
+        drop(uncommitted_token);
+        drop(uncommitted_rate);
+        assert_eq!(0, reg.active_buckets());
+        let (drained, _) = reg.drain_due("node-a", 10);
+        assert_eq!(true, drained.is_empty());
+
+        // 2. Commit registers the live bucket with sync_interval = 500ms.
+        let (live_rate, commit_token) = reg.stage(
+            "token_quota:chat",
+            Duration::from_millis(500),
+            64,
+            Duration::from_secs(60),
+        );
+        commit_token.commit();
+        assert_eq!(1, reg.active_buckets());
+
+        // 3. Re-staging the compatible live bucket with a shorter sync_interval
+        // and dropping without commit preserves the existing 500ms interval.
+        let (reused, aborted_token) = reg.stage(
+            "token_quota:chat",
+            Duration::from_millis(20),
+            64,
+            Duration::from_secs(60),
+        );
+        assert_eq!(true, Arc::ptr_eq(&live_rate, &reused));
+        drop(aborted_token);
+
+        std::thread::sleep(Duration::from_millis(40));
+        live_rate.add_tokens("tenant-live", 9);
+        let (events, next_wait) = reg.drain_due("node-a", 10);
+        assert_eq!(true, events.is_empty());
+        assert_eq!(
+            true,
+            next_wait.is_some_and(|w| w > Duration::from_millis(50))
+        );
+
+        // 4. Committing the shortened sync_interval updates the live entry.
+        let (_, shortened_token) = reg.stage(
+            "token_quota:chat",
+            Duration::from_millis(15),
+            64,
+            Duration::from_secs(60),
+        );
+        shortened_token.commit();
+        std::thread::sleep(Duration::from_millis(25));
+        let (shortened_events, _) = reg.drain_due("node-a", 10);
+        assert_eq!(1, shortened_events.len());
+        assert_eq!(9, shortened_events[0].deltas[0].delta);
     }
 }

@@ -763,7 +763,13 @@ fn resource_templates() -> Value {
         {
             "uriTemplate": "pingap://schema/{category}",
             "name": "Configuration Schema Keys",
-            "description": "Known configuration field names for basic, server, stream, location, upstream, certificate, or storage.",
+            "description": "Known configuration field names for basic, server, stream, location, upstream, certificate, storage, or plugin.",
+            "mimeType": "application/json",
+        },
+        {
+            "uriTemplate": "pingap://schema/plugin/{category}",
+            "name": "Plugin Configuration Schema",
+            "description": "Typed field schema, allowed steps, and feature availability for a built-in or registered plugin category.",
             "mimeType": "application/json",
         }
     ])
@@ -1954,6 +1960,84 @@ async fn handle_resources_read(
     }))
 }
 
+fn field_schema_json(spec: &pingap_config::PluginFieldSpec) -> Value {
+    let mut obj = json!({
+        "name": spec.name,
+        "type": spec.field_type.type_name(),
+        "is_list": spec.field_type.is_list(),
+        "secret": spec.is_secret(),
+    });
+    if let Some(table_fields) = spec.field_type.table_fields() {
+        let nested: Vec<Value> =
+            table_fields.iter().map(field_schema_json).collect();
+        obj["fields"] = json!(nested);
+    }
+    obj
+}
+
+fn plugin_schema_json(
+    schema: &pingap_config::PluginSchema,
+    supported: &[String],
+) -> Value {
+    let fields: Vec<Value> =
+        schema.all_fields().map(field_schema_json).collect();
+    let allowed_steps: Vec<String> = schema
+        .allowed_steps
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    let available = supported.iter().any(|name| name == schema.category);
+    json!({
+        "category": schema.category,
+        "default_step": schema.default_step.to_string(),
+        "allowed_steps": allowed_steps,
+        "feature": schema.feature,
+        "available": available,
+        "keys": schema.known_keys(),
+        "fields": fields,
+    })
+}
+
+fn read_plugin_schema_resource(
+    uri: &str,
+    plugin_category: Option<&str>,
+    id: &Value,
+) -> std::result::Result<Value, JsonRpcFailure> {
+    let supported = super::plugin_factory().supported_plugins();
+    let body = match plugin_category {
+        None => {
+            let schemas: Vec<Value> = pingap_config::all_plugin_schemas()
+                .iter()
+                .map(|schema| plugin_schema_json(schema, &supported))
+                .collect();
+            json!({
+                "category": "plugin",
+                "count": schemas.len(),
+                "plugins": schemas,
+            })
+        },
+        Some(subpath) => {
+            let normalized = subpath.trim().to_ascii_lowercase();
+            let Some(schema) = pingap_config::plugin_schema(&normalized) else {
+                return Err(JsonRpcFailure::ok(
+                    id.clone(),
+                    -32002,
+                    format!("Unknown plugin schema category: {subpath}"),
+                ));
+            };
+            plugin_schema_json(&schema, &supported)
+        },
+    };
+    let text = serde_json::to_string_pretty(&body).unwrap_or_default();
+    Ok(json!({
+        "contents": [{
+            "uri": uri,
+            "mimeType": "application/json",
+            "text": text,
+        }]
+    }))
+}
+
 fn read_schema_resource(
     uri: &str,
     id: &Value,
@@ -1965,6 +2049,14 @@ fn read_schema_resource(
             format!("Resource not found: {uri}"),
         ));
     };
+    if category.eq_ignore_ascii_case("plugin") {
+        return read_plugin_schema_resource(uri, None, id);
+    }
+    if let Some((prefix, plugin_cat)) = category.split_once('/')
+        && prefix.eq_ignore_ascii_case("plugin")
+    {
+        return read_plugin_schema_resource(uri, Some(plugin_cat), id);
+    }
     let Some(keys) = pingap_config::known_keys_for_category(category) else {
         return Err(JsonRpcFailure::ok(
             id.clone(),
@@ -2446,7 +2538,87 @@ enable_mcp = true
             r#"{"jsonrpc":"2.0","id":7,"method":"resources/read","params":{"uri":"pingap://schema/plugin"}}"#,
         )
         .await;
-        assert_eq!(-32002, schema_plugin["error"]["code"]);
+        assert!(schema_plugin["error"].is_null(), "{schema_plugin}");
+        let plugin_catalog: serde_json::Value = serde_json::from_str(
+            schema_plugin["result"]["contents"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!("plugin", plugin_catalog["category"]);
+        assert!(
+            plugin_catalog["count"].as_u64().unwrap_or(0) >= 41,
+            "{plugin_catalog}"
+        );
+        let plugins = plugin_catalog["plugins"].as_array().unwrap();
+        assert!(plugins.iter().any(|item| item["category"] == "mock"));
+        assert!(plugins.iter().any(|item| item["category"] == "token_quota"));
+
+        let (_, schema_quota) = mcp_call(
+            &admin,
+            Some(ro),
+            r#"{"jsonrpc":"2.0","id":8,"method":"resources/read","params":{"uri":"pingap://schema/plugin/token_quota"}}"#,
+        )
+        .await;
+        let quota_schema: serde_json::Value = serde_json::from_str(
+            schema_quota["result"]["contents"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!("token_quota", quota_schema["category"]);
+        assert_eq!("request", quota_schema["default_step"]);
+        assert_eq!(true, quota_schema["available"]);
+        assert!(
+            quota_schema["fields"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["name"] == "max" && f["type"] == "int")
+        );
+
+        let (_, schema_combined) = mcp_call(
+            &admin,
+            Some(ro),
+            r#"{"jsonrpc":"2.0","id":9,"method":"resources/read","params":{"uri":"pingap://schema/plugin/combined_auth"}}"#,
+        )
+        .await;
+        let combined_schema: serde_json::Value = serde_json::from_str(
+            schema_combined["result"]["contents"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        let auth_field = combined_schema["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["name"] == "authorizations")
+            .unwrap();
+        assert_eq!("table_list", auth_field["type"]);
+        assert!(
+            auth_field["fields"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["name"] == "ip_list" && f["type"] == "string_list")
+        );
+
+        let (_, schema_plugin_missing) = mcp_call(
+            &admin,
+            Some(ro),
+            r#"{"jsonrpc":"2.0","id":10,"method":"resources/read","params":{"uri":"pingap://schema/plugin/nope"}}"#,
+        )
+        .await;
+        assert_eq!(-32002, schema_plugin_missing["error"]["code"]);
+
+        let (_, schema_missing) = mcp_call(
+            &admin,
+            Some(ro),
+            r#"{"jsonrpc":"2.0","id":11,"method":"resources/read","params":{"uri":"pingap://schema/nope"}}"#,
+        )
+        .await;
+        assert_eq!(-32002, schema_missing["error"]["code"]);
 
         let (_, traffic_res) = mcp_call(
             &admin,

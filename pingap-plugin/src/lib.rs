@@ -529,12 +529,9 @@ impl DryRun {
 /// of a configuration, which says it once.
 pub fn unread_keys(conf: &PluginConf) -> Vec<String> {
     match get_str_conf(conf, "category").as_str() {
-        "auto_ban" => auto_ban::unread_keys(conf),
         "credential_pool" => credential_pool::unread_keys(conf),
         "limit" => limit::unread_keys(conf),
-        "llm_router" => llm_router::unread_keys(conf),
         "token_quota" => token_quota::unread_keys(conf),
-        "uri_block" => uri_block::unread_keys(conf),
         _ => vec![],
     }
 }
@@ -616,37 +613,6 @@ pub(crate) fn check_cluster_sync_interval_unread(
             "sync_interval should be shorter than interval when cluster_sync = true, or most remote deltas expire before arriving".to_string(),
         );
     }
-}
-
-pub(crate) fn build_cluster_exact_rate(
-    category: &str,
-    hash_value: &str,
-    max_keys: usize,
-    interval: Duration,
-    cluster_sync: bool,
-    sync_interval: Duration,
-    register_when_cluster: bool,
-) -> std::sync::Arc<pingap_core::ExactRate> {
-    if !register_when_cluster || !cluster_sync {
-        return std::sync::Arc::new(pingap_core::ExactRate::new(
-            max_keys, interval,
-        ));
-    }
-    let bucket = plugin::current_plugin_name().map_or_else(
-        || format!("{category}:{hash_value}"),
-        |name| format!("{category}:{name}"),
-    );
-    if !pingap_cache::is_dry_run() && wrong_types_error(category).is_none() {
-        return pingap_core::global_cluster_quota_registry().register_or_get(
-            bucket,
-            sync_interval,
-            max_keys,
-            interval,
-        );
-    }
-    std::sync::Arc::new(pingap_core::ExactRate::new_clustered(
-        max_keys, interval, bucket,
-    ))
 }
 
 /// Whether the response is a part of a body and not the body: a `206`, or
@@ -759,9 +725,31 @@ pub fn get_hash_key(conf: &PluginConf) -> String {
 macro_rules! register_plugin {
     ($category:literal, $ty:ty) => {
         pub(crate) fn register(factory: &crate::plugin::PluginFactory) {
+            debug_assert!(
+                pingap_config::builtin_plugin_schema($category).is_some(),
+                "missing builtin PluginSchema for {}",
+                $category
+            );
             factory
                 .register($category, |params| {
                     Ok(::std::sync::Arc::new(<$ty>::new(params)?))
+                })
+                .expect("plugin category is registered once");
+        }
+    };
+}
+
+macro_rules! register_stateful_plugin {
+    ($category:literal, $ty:ty) => {
+        pub(crate) fn register(factory: &crate::plugin::PluginFactory) {
+            debug_assert!(
+                pingap_config::builtin_plugin_schema($category).is_some(),
+                "missing builtin PluginSchema for {}",
+                $category
+            );
+            factory
+                .register_with_ctx($category, |params, ctx| {
+                    Ok(::std::sync::Arc::new(<$ty>::new_with_ctx(params, ctx)?))
                 })
                 .expect("plugin category is registered once");
         }
@@ -841,7 +829,10 @@ mod uri_block;
 
 mod plugin;
 
-pub use plugin::{PluginFactory, get_plugin_factory};
+pub use plugin::{
+    PluginBuildCtx, PluginEffects, PluginFactory, StagedPlugin,
+    get_plugin_factory,
+};
 
 /// Puts the plugins of this crate into `factory`. The factory of
 /// [`get_plugin_factory`] is filled with them the first time it is asked

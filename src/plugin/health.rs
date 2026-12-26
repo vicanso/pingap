@@ -256,6 +256,10 @@ impl Plugin for Health {
 /// Puts the `health` plugin into the plugin factory: see
 /// [`super::plugin_factory`].
 pub(super) fn register() {
+    debug_assert!(
+        pingap_config::builtin_plugin_schema("health").is_some(),
+        "missing builtin PluginSchema for health"
+    );
     if let Err(err) = get_plugin_factory()
         .register("health", |params| Ok(Arc::new(Health::new(params)?)))
     {

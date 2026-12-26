@@ -36,7 +36,7 @@ use pingap_util::parse_duration;
 use pingora::proxy::Session;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -48,31 +48,7 @@ const DEFAULT_PATH: &str = "/status";
 const DEFAULT_TITLE: &str = "Service Status";
 const DEFAULT_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 
-const KNOWN_KEYS: [&str; 9] = [
-    "category",
-    "step",
-    "remark",
-    "path",
-    "refresh_interval",
-    "title",
-    "description",
-    "show_health",
-    "show_availability",
-];
-
 type Result<T> = std::result::Result<T, Error>;
-
-/// Returns unrecognized keys configured on a `status_page` plugin.
-pub(crate) fn unread_keys(value: &PluginConf) -> Vec<String> {
-    let known: HashSet<&str> = KNOWN_KEYS.into_iter().collect();
-    let mut found: Vec<String> = value
-        .keys()
-        .filter(|key| !known.contains(key.as_str()))
-        .map(|key| format!("unknown key \"{key}\""))
-        .collect();
-    found.sort();
-    found
-}
 
 /// Service entry shared by `/api/portal` and the public `status_page` renderer.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -724,6 +700,10 @@ impl Plugin for StatusPage {
 
 /// Registers the built-in `status_page` plugin into the global factory.
 pub(super) fn register() {
+    debug_assert!(
+        pingap_config::builtin_plugin_schema(CATEGORY).is_some(),
+        "missing builtin PluginSchema for {CATEGORY}"
+    );
     if let Err(err) = get_plugin_factory()
         .register(CATEGORY, |params| Ok(Arc::new(StatusPage::new(params)?)))
     {
@@ -829,15 +809,17 @@ mod tests {
         );
         assert!(bad_step.is_err());
 
-        let conf = toml::from_str::<PluginConf>(
+        let unknown = pingap_config::PingapTomlConfig::from_toml(
             r#"
+            [plugins.sp]
             category = "status_page"
             path = "/status"
             bogus_option = true
             "#,
         )
-        .unwrap();
-        assert_eq!(vec!["unknown key \"bogus_option\""], unread_keys(&conf));
+        .unwrap()
+        .unknown_keys();
+        assert_eq!(vec![r#"plugin(sp): unknown key "bogus_option""#], unknown);
     }
 
     #[test]
