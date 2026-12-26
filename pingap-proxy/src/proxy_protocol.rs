@@ -36,18 +36,18 @@ use super::ja4::Ja4Collector;
 use ahash::AHashMap;
 use async_trait::async_trait;
 use parking_lot::RwLock;
-use pingap_core::{ProxyProtocolTlvs, parse_v2_tlvs};
+use pingap_core::{
+    ParsedProxyHeader, ProxyHeaderAddress, ProxyProtocolTimeouts,
+    ProxyProtocolTlvs, read_proxy_header,
+};
 use pingora::apps::ServerApp;
 use pingora::listeners::PreTlsProcess;
 use pingora::protocols::l4::socket::SocketAddr as PingoraSocketAddr;
 use pingora::protocols::l4::stream::Stream as L4Stream;
 use pingora::protocols::{GetSocketDigest, SocketDigest, Stream};
 use pingora::server::ShutdownWatch;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Weak};
-use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::time::{Instant, timeout_at};
 use tracing::debug;
 
 const TLV_SHARDS: usize = 16;
@@ -135,274 +135,10 @@ impl ProxyProtocolTlvStore {
     }
 }
 
-/// How long the connection of a trusted proxy may say nothing at all, and
-/// how long the rest of a header may take once its start is there.
-///
-/// The first is long: some balancers send the header only together with
-/// the first bytes of the client, and a client may open a connection well
-/// before it has a request for it. Taken for a connection without a
-/// header in the meantime, the header that comes later would be read as
-/// a broken request. So a connection is not judged before something has
-/// arrived on it, and one that stays silent is closed.
-#[derive(Clone, Copy)]
-pub(crate) struct Timeouts {
-    first_byte: Duration,
-    rest: Duration,
-}
-
-pub(crate) const TIMEOUTS: Timeouts = Timeouts {
-    first_byte: Duration::from_secs(60),
-    rest: Duration::from_secs(5),
-};
-/// The longest version 1 header there is, `\r\n` included.
-const V1_MAX_LEN: usize = 107;
-const V1_PREFIX: &[u8] = b"PROXY ";
-const V2_SIGNATURE: &[u8] = b"\r\n\r\n\0\r\nQUIT\n";
-/// The signature, the version and command, the family, the length.
-const V2_FIXED_LEN: usize = 16;
-
-/// What a header says of the connection.
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
-enum Header {
-    /// A client's connection, passed on: where it comes from.
-    Proxied(SocketAddr),
-    /// The proxy's own (a health check), or of a kind that has no
-    /// address to take: the connection keeps the address it has.
-    Local,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum Parsed {
-    /// It may still become a header.
-    Incomplete,
-    /// It is something else: a request, a ClientHello.
-    Absent,
-    /// A header of `len` bytes, with optional decoded PROXY v2 TLVs.
-    Header {
-        header: Header,
-        len: usize,
-        tlvs: Option<Arc<ProxyProtocolTlvs>>,
-    },
-    /// It starts as a header and is none.
-    Invalid,
-    /// Nothing arrived in the time a connection is given.
-    Silent,
-}
-
-/// Reads `buf` as the start of a connection.
-fn parse(buf: &[u8]) -> Parsed {
-    let starts = |signature: &[u8]| {
-        let len = buf.len().min(signature.len());
-        buf[..len] == signature[..len]
-    };
-    if starts(V2_SIGNATURE) {
-        if buf.len() < V2_SIGNATURE.len() {
-            return Parsed::Incomplete;
-        }
-        return parse_v2(buf);
-    }
-    if starts(V1_PREFIX) {
-        if buf.len() < V1_PREFIX.len() {
-            return Parsed::Incomplete;
-        }
-        return parse_v1(buf);
-    }
-    Parsed::Absent
-}
-
-/// `PROXY TCP4 192.0.2.1 198.51.100.1 56324 443\r\n`
-fn parse_v1(buf: &[u8]) -> Parsed {
-    let window = &buf[..buf.len().min(V1_MAX_LEN)];
-    let Some(end) = window.windows(2).position(|pair| pair == b"\r\n") else {
-        return if buf.len() >= V1_MAX_LEN {
-            Parsed::Invalid
-        } else {
-            Parsed::Incomplete
-        };
-    };
-    let len = end + 2;
-    let Ok(line) = std::str::from_utf8(&buf[V1_PREFIX.len()..end]) else {
-        return Parsed::Invalid;
-    };
-    let mut parts = line.split(' ');
-    let family = parts.next().unwrap_or_default();
-    // Whatever follows is to be ignored, the specification says.
-    if family == "UNKNOWN" {
-        return Parsed::Header {
-            header: Header::Local,
-            len,
-            tlvs: None,
-        };
-    }
-    // A decimal number without a sign or zeros in front, as it is
-    // specified: `parse` alone takes `+443` and `0443`.
-    let port = |text: &str| {
-        let plain = text.bytes().all(|byte| byte.is_ascii_digit())
-            && (text.len() == 1 || !text.starts_with('0'));
-        plain.then(|| text.parse::<u16>().ok()).flatten()
-    };
-    let source = parts.next().and_then(|ip| ip.parse::<IpAddr>().ok());
-    let destination = parts.next().and_then(|ip| ip.parse::<IpAddr>().ok());
-    let source_port = parts.next().and_then(port);
-    let destination_port = parts.next().and_then(port);
-    let (Some(source), Some(destination), Some(port), Some(_), None) = (
-        source,
-        destination,
-        source_port,
-        destination_port,
-        parts.next(),
-    ) else {
-        return Parsed::Invalid;
-    };
-    let matches_family = match family {
-        "TCP4" => source.is_ipv4() && destination.is_ipv4(),
-        "TCP6" => source.is_ipv6() && destination.is_ipv6(),
-        _ => false,
-    };
-    if !matches_family {
-        return Parsed::Invalid;
-    }
-    Parsed::Header {
-        header: Header::Proxied(SocketAddr::new(source, port)),
-        len,
-        tlvs: None,
-    }
-}
-
-fn opt_tlvs(tlv_bytes: &[u8]) -> Option<Option<Arc<ProxyProtocolTlvs>>> {
-    let parsed = parse_v2_tlvs(tlv_bytes)?;
-    Some((!parsed.is_empty()).then(|| Arc::new(parsed)))
-}
-
-fn parse_v2_tcp4(
-    addresses: &[u8],
-) -> Option<(Header, Option<Arc<ProxyProtocolTlvs>>)> {
-    let block = addresses.get(..12)?;
-    let ip = Ipv4Addr::new(block[0], block[1], block[2], block[3]);
-    let port = u16::from_be_bytes([block[8], block[9]]);
-    let tlvs = opt_tlvs(&addresses[12..])?;
-    Some((Header::Proxied(SocketAddr::new(IpAddr::V4(ip), port)), tlvs))
-}
-
-fn parse_v2_tcp6(
-    addresses: &[u8],
-) -> Option<(Header, Option<Arc<ProxyProtocolTlvs>>)> {
-    let block = addresses.get(..36)?;
-    let mut ip = [0u8; 16];
-    ip.copy_from_slice(&block[..16]);
-    let port = u16::from_be_bytes([block[32], block[33]]);
-    let tlvs = opt_tlvs(&addresses[36..])?;
-    Some((
-        Header::Proxied(SocketAddr::new(IpAddr::V6(Ipv6Addr::from(ip)), port)),
-        tlvs,
-    ))
-}
-
-fn parse_v2_unix(
-    addresses: &[u8],
-) -> Option<(Header, Option<Arc<ProxyProtocolTlvs>>)> {
-    let tlvs = if let Some(tlv_bytes) = addresses.get(216..) {
-        opt_tlvs(tlv_bytes)?
-    } else if addresses.is_empty() {
-        None
-    } else {
-        return None;
-    };
-    Some((Header::Local, tlvs))
-}
-
-fn parse_v2_local(
-    family: u8,
-    addresses: &[u8],
-) -> Option<(Header, Option<Arc<ProxyProtocolTlvs>>)> {
-    if addresses.is_empty() {
-        return Some((Header::Local, None));
-    }
-    let addr_len = match family {
-        1 => 12,
-        2 => 36,
-        3 => 216,
-        _ => 0,
-    };
-    let tlv_bytes = addresses.get(addr_len..)?;
-    Some((Header::Local, opt_tlvs(tlv_bytes)?))
-}
-
-fn parse_v2_payload(
-    command: u8,
-    family: u8,
-    addresses: &[u8],
-) -> Option<(Header, Option<Arc<ProxyProtocolTlvs>>)> {
-    match (command, family) {
-        // LOCAL: the proxy speaks for itself; skip any dummy address block
-        // corresponding to `family` before reading optional trailing TLVs.
-        (0, family) => parse_v2_local(family, addresses),
-        // AF_INET: two addresses of four bytes, two ports.
-        (1, 1) => parse_v2_tcp4(addresses),
-        // AF_INET6: two addresses of sixteen bytes, two ports.
-        (1, 2) => parse_v2_tcp6(addresses),
-        // AF_UNSPEC: no address block; only TLVs may be present.
-        (1, 0) => Some((Header::Local, opt_tlvs(addresses)?)),
-        // AF_UNIX: optional 216-byte address block followed by TLVs.
-        (1, 3) => parse_v2_unix(addresses),
-        _ => None,
-    }
-}
-
-/// The binary form: the signature, a byte of version and command, a byte
-/// of address family and transport, the length of what follows, the
-/// addresses, and whatever else the proxy has to say (TLVs).
-fn parse_v2(buf: &[u8]) -> Parsed {
-    if buf.len() < V2_FIXED_LEN {
-        return Parsed::Incomplete;
-    }
-    let version = buf[12] >> 4;
-    let command = buf[12] & 0x0f;
-    let family = buf[13] >> 4;
-    let len = V2_FIXED_LEN + u16::from_be_bytes([buf[14], buf[15]]) as usize;
-    if version != 2 || command > 1 {
-        return Parsed::Invalid;
-    }
-    if buf.len() < len {
-        return Parsed::Incomplete;
-    }
-    let addresses = &buf[V2_FIXED_LEN..len];
-    let Some((header, tlvs)) = parse_v2_payload(command, family, addresses)
-    else {
-        return Parsed::Invalid;
-    };
-    Parsed::Header { header, len, tlvs }
-}
-
-/// Reads from the start of a connection until it is known whether a
-/// header stands there. Returns every byte read and what was found:
-/// `Silent` for a connection on which nothing arrived in time, and
-/// `Incomplete` for one that was closed, or went quiet in the middle of
-/// what may have become a header.
-async fn read_header<R: AsyncRead + Unpin>(
-    reader: &mut R,
-    timeouts: Timeouts,
-) -> (Vec<u8>, Parsed) {
-    let mut buf = Vec::with_capacity(256);
-    let mut chunk = [0u8; 2048];
-    let mut deadline = Instant::now() + timeouts.first_byte;
-    loop {
-        match parse(&buf) {
-            Parsed::Incomplete => {},
-            parsed => return (buf, parsed),
-        }
-        match timeout_at(deadline, reader.read(&mut chunk)).await {
-            Ok(Ok(n)) if n > 0 => {
-                if buf.is_empty() {
-                    deadline = Instant::now() + timeouts.rest;
-                }
-                buf.extend_from_slice(&chunk[..n]);
-            },
-            Err(_) if buf.is_empty() => return (buf, Parsed::Silent),
-            _ => return (buf, Parsed::Incomplete),
-        }
-    }
-}
+/// Default listener PROXY protocol read deadlines (`first_byte = 60s`,
+/// `rest = 5s`).
+pub(crate) const TIMEOUTS: ProxyProtocolTimeouts =
+    ProxyProtocolTimeouts::DEFAULT;
 
 fn digest_peer_ip(digest: Option<&Arc<SocketDigest>>) -> Option<IpAddr> {
     digest.and_then(|digest| {
@@ -441,7 +177,7 @@ fn digest_with_peer(stream: &L4Stream, source: SocketAddr) -> SocketDigest {
 /// TLVs.
 pub(crate) async fn accept_with_tlvs(
     stream: &mut L4Stream,
-    timeouts: Timeouts,
+    timeouts: ProxyProtocolTimeouts,
     is_trusted: impl Fn(IpAddr) -> bool,
 ) -> pingora::Result<Option<Arc<ProxyProtocolTlvs>>> {
     let Some(peer) = peer_ip(stream) else {
@@ -450,14 +186,14 @@ pub(crate) async fn accept_with_tlvs(
     if !is_trusted(peer) {
         return Ok(None);
     }
-    let (read, parsed) = read_header(stream, timeouts).await;
+    let (read, parsed) = read_proxy_header(stream, timeouts).await;
     match parsed {
-        Parsed::Header { header, len, tlvs } => {
+        ParsedProxyHeader::Header { address, len, tlvs } => {
             // What came with the header belongs to the client. Once, and
             // all of it: pingora replays put-back chunks last in, first
             // out.
             stream.rewind(&read[len..]);
-            if let Header::Proxied(source) = header {
+            if let ProxyHeaderAddress::Proxied(source) = address {
                 debug!(
                     target: LOG_TARGET,
                     proxy = peer.to_string(),
@@ -469,15 +205,15 @@ pub(crate) async fn accept_with_tlvs(
             }
             Ok(tlvs)
         },
-        Parsed::Invalid => Err(pingora::Error::explain(
+        ParsedProxyHeader::Invalid => Err(pingora::Error::explain(
             pingora::ErrorType::InvalidHTTPHeader,
             format!("invalid proxy protocol header from {peer}"),
         )),
-        Parsed::Silent => Err(pingora::Error::explain(
+        ParsedProxyHeader::Silent => Err(pingora::Error::explain(
             pingora::ErrorType::ReadTimedout,
             format!("nothing on the connection of proxy {peer}"),
         )),
-        Parsed::Absent | Parsed::Incomplete => {
+        ParsedProxyHeader::Absent | ParsedProxyHeader::Incomplete => {
             stream.rewind(&read);
             Ok(None)
         },
@@ -489,7 +225,7 @@ pub(crate) async fn accept_with_tlvs(
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn accept(
     stream: &mut L4Stream,
-    timeouts: Timeouts,
+    timeouts: ProxyProtocolTimeouts,
     is_trusted: impl Fn(IpAddr) -> bool,
 ) -> pingora::Result<()> {
     accept_with_tlvs(stream, timeouts, is_trusted)
@@ -562,7 +298,7 @@ impl PreTlsProcess for PreTls {
 /// connection is never handed back to pingora.
 pub struct ProxyProtocolApp<A> {
     inner: Arc<A>,
-    timeouts: Timeouts,
+    timeouts: ProxyProtocolTimeouts,
     is_trusted: fn(IpAddr) -> bool,
     proxy_protocol: bool,
     tlvs: Option<Arc<ProxyProtocolTlvStore>>,
@@ -665,8 +401,11 @@ where
 mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
-    use tokio::io::AsyncWriteExt;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
+
+    const V2_SIGNATURE: &[u8] = b"\r\n\r\n\0\r\nQUIT\n";
 
     fn v2(command: u8, family: u8, addresses: &[u8]) -> Vec<u8> {
         let mut header = V2_SIGNATURE.to_vec();
@@ -684,204 +423,6 @@ mod tests {
         // a TLV behind the addresses
         addresses.extend_from_slice(&[0x04, 0x00, 0x02, 0xaa, 0xbb]);
         v2(1, 0x11, &addresses)
-    }
-
-    fn proxied(addr: &str) -> Header {
-        Header::Proxied(addr.parse().unwrap())
-    }
-
-    #[test]
-    fn test_parse_v1() {
-        let header = b"PROXY TCP4 192.0.2.1 198.51.100.1 56324 443\r\n";
-        let mut buf = header.to_vec();
-        buf.extend_from_slice(b"GET / HTTP/1.1\r\n\r\n");
-        assert_eq!(
-            Parsed::Header {
-                header: proxied("192.0.2.1:56324"),
-                len: header.len(),
-                tlvs: None,
-            },
-            parse(&buf)
-        );
-        let header = b"PROXY TCP6 2001:db8::1 2001:db8::2 4000 443\r\n";
-        let mut buf = header.to_vec();
-        buf.extend_from_slice(b"rest");
-        assert_eq!(
-            Parsed::Header {
-                header: proxied("[2001:db8::1]:4000"),
-                len: header.len(),
-                tlvs: None,
-            },
-            parse(&buf)
-        );
-        let header = b"PROXY TCP4 192.0.2.1 198.51.100.1 56324 443\r\n";
-        // the proxy's own connection, with or without what may follow
-        for line in
-            ["PROXY UNKNOWN\r\n", "PROXY UNKNOWN ffff::1 ffff::2 1 2\r\n"]
-        {
-            assert_eq!(
-                Parsed::Header {
-                    header: Header::Local,
-                    len: line.len(),
-                    tlvs: None,
-                },
-                parse(line.as_bytes())
-            );
-        }
-
-        // every start of a header may become one
-        for len in 0..header.len() {
-            assert_eq!(Parsed::Incomplete, parse(&header[..len]), "{len}");
-        }
-        // and something else is something else from its first byte on
-        for other in [
-            &b"GET / HTTP/1.1\r\n"[..],
-            b"PROXIED / HTTP/1.1\r\n",
-            b"P0",
-            b"\x16\x03\x01\x02\x00",
-            b"\r\n\r\nGET",
-        ] {
-            assert_eq!(Parsed::Absent, parse(other), "{other:?}");
-        }
-
-        for broken in [
-            "PROXY TCP4 192.0.2.1 198.51.100.1 56324\r\n",
-            "PROXY TCP4 192.0.2.1 198.51.100.1 56324 443 1\r\n",
-            "PROXY TCP4 192.0.2.1 198.51.100.1 99999 443\r\n",
-            "PROXY TCP4 2001:db8::1 2001:db8::2 4000 443\r\n",
-            "PROXY TCP6 192.0.2.1 198.51.100.1 56324 443\r\n",
-            "PROXY UDP4 192.0.2.1 198.51.100.1 56324 443\r\n",
-            "PROXY TCP4 host 198.51.100.1 56324 443\r\n",
-            "PROXY  TCP4 192.0.2.1 198.51.100.1 56324 443\r\n",
-            // a port is a plain number
-            "PROXY TCP4 192.0.2.1 198.51.100.1 +56324 443\r\n",
-            "PROXY TCP4 192.0.2.1 198.51.100.1 056324 443\r\n",
-            "PROXY TCP4 192.0.2.1 198.51.100.1 56324 \r\n",
-        ] {
-            assert_eq!(Parsed::Invalid, parse(broken.as_bytes()), "{broken}");
-        }
-        // no end of the line within the length a header may have
-        let endless = format!("PROXY TCP4 {}", "1".repeat(200));
-        assert_eq!(Parsed::Invalid, parse(endless.as_bytes()));
-    }
-
-    #[test]
-    fn test_parse_v2() {
-        let header = v2_tcp4();
-        let mut buf = header.clone();
-        buf.extend_from_slice(b"\x16\x03\x01");
-        assert_eq!(
-            Parsed::Header {
-                header: proxied("192.0.2.1:56324"),
-                len: header.len(),
-                tlvs: None,
-            },
-            parse(&buf)
-        );
-        for len in 0..header.len() {
-            assert_eq!(Parsed::Incomplete, parse(&header[..len]), "{len}");
-        }
-
-        let mut addresses = vec![0u8; 36];
-        addresses[..16].copy_from_slice(
-            &"2001:db8::1".parse::<Ipv6Addr>().unwrap().octets(),
-        );
-        addresses[32..34].copy_from_slice(&4000u16.to_be_bytes());
-        assert_eq!(
-            Parsed::Header {
-                header: proxied("[2001:db8::1]:4000"),
-                len: 52,
-                tlvs: None,
-            },
-            parse(&v2(1, 0x21, &addresses))
-        );
-
-        // LOCAL, and the families that have no address to take
-        for (command, family, addresses) in
-            [(0, 0x00, 0), (0, 0x11, 12), (1, 0x00, 0), (1, 0x31, 216)]
-        {
-            let header = v2(command, family, &vec![0u8; addresses]);
-            assert_eq!(
-                Parsed::Header {
-                    header: Header::Local,
-                    len: header.len(),
-                    tlvs: None,
-                },
-                parse(&header),
-                "{command} {family}"
-            );
-        }
-
-        // a version that is not 2, a command there is none of, a family
-        // there is none of, addresses that are too short
-        let mut wrong_version = v2_tcp4();
-        wrong_version[12] = 0x11;
-        assert_eq!(Parsed::Invalid, parse(&wrong_version));
-        assert_eq!(Parsed::Invalid, parse(&v2(2, 0x11, &[0u8; 12])));
-        assert_eq!(Parsed::Invalid, parse(&v2(1, 0x41, &[0u8; 12])));
-        assert_eq!(Parsed::Invalid, parse(&v2(1, 0x11, &[0u8; 11])));
-        assert_eq!(Parsed::Invalid, parse(&v2(1, 0x21, &[0u8; 35])));
-        assert_eq!(Parsed::Invalid, parse(&v2(1, 0x31, &[0u8; 10])));
-    }
-
-    /// What the connecting side writes (`send_proxy_protocol` of an
-    /// upstream) is what this side reads: one pingap behind another is
-    /// told of the client.
-    #[test]
-    fn test_parse_what_an_upstream_sends() {
-        use pingap_core::{ProxyProtocolVersion, new_proxy_protocol_header};
-        for version in [ProxyProtocolVersion::V1, ProxyProtocolVersion::V2] {
-            for (source, destination, expected) in [
-                ("192.0.2.1:56324", "198.51.100.1:443", "192.0.2.1:56324"),
-                (
-                    "[2001:db8::1]:4000",
-                    "[2001:db8::2]:443",
-                    "[2001:db8::1]:4000",
-                ),
-                // the IPv4 client of a dual-stack listener
-                (
-                    "[::ffff:192.0.2.1]:56324",
-                    "[::ffff:198.51.100.1]:443",
-                    "192.0.2.1:56324",
-                ),
-                // one end of each family
-                (
-                    "192.0.2.1:56324",
-                    "[2001:db8::2]:443",
-                    "[::ffff:192.0.2.1]:56324",
-                ),
-            ] {
-                let header = new_proxy_protocol_header(
-                    version,
-                    Some((
-                        source.parse().unwrap(),
-                        destination.parse().unwrap(),
-                    )),
-                );
-                let mut buf = header.to_vec();
-                buf.extend_from_slice(b"GET / HTTP/1.1\r\n\r\n");
-                assert_eq!(
-                    Parsed::Header {
-                        header: proxied(expected),
-                        len: header.len(),
-                        tlvs: None,
-                    },
-                    parse(&buf),
-                    "{version:?} {source} {destination}"
-                );
-            }
-            // a connection of the proxy's own
-            let header = new_proxy_protocol_header(version, None);
-            assert_eq!(
-                Parsed::Header {
-                    header: Header::Local,
-                    len: header.len(),
-                    tlvs: None,
-                },
-                parse(&header),
-                "{version:?}"
-            );
-        }
     }
 
     /// A connected pingora stream, and the client end of it.
@@ -964,7 +505,7 @@ mod tests {
         // bytes of the client, on a connection the client opened ahead
         // of its request. Judged after five seconds of silence, it was a
         // connection without a header, and the header a broken request.
-        let patient = Timeouts {
+        let patient = ProxyProtocolTimeouts {
             first_byte: Duration::from_secs(30),
             rest: Duration::from_millis(200),
         };
@@ -985,7 +526,7 @@ mod tests {
 
         // One that says nothing at all in the time it is given is closed,
         // not handed on as a connection without a header.
-        let impatient = Timeouts {
+        let impatient = ProxyProtocolTimeouts {
             first_byte: Duration::from_millis(50),
             rest: Duration::from_millis(50),
         };
@@ -1111,75 +652,6 @@ mod tests {
         addresses.extend_from_slice(&443u16.to_be_bytes());
         addresses.extend_from_slice(tlv_bytes);
         v2(1, 0x11, &addresses)
-    }
-
-    #[test]
-    fn test_parse_v2_tlvs_across_families() {
-        let tlvs = sample_v2_tlvs();
-        let expected = Arc::new(ProxyProtocolTlvs {
-            alpn: Some("h2".to_string()),
-            authority: Some("api.example.com".to_string()),
-            unique_id: Some("req-xyz".to_string()),
-            aws_vpce_id: Some("vpce-999".to_string()),
-            ..Default::default()
-        });
-
-        let tcp4 = v2_tcp4_with_tlvs(&tlvs);
-        assert_eq!(
-            Parsed::Header {
-                header: proxied("192.0.2.10:44444"),
-                len: tcp4.len(),
-                tlvs: Some(expected.clone()),
-            },
-            parse(&tcp4)
-        );
-
-        let mut tcp6_payload = vec![0u8; 36];
-        tcp6_payload[..16].copy_from_slice(
-            &"2001:db8::2".parse::<Ipv6Addr>().unwrap().octets(),
-        );
-        tcp6_payload[32..34].copy_from_slice(&5000u16.to_be_bytes());
-        tcp6_payload.extend_from_slice(&tlv_entry(
-            pingap_core::PP2_TYPE_NETNS,
-            b"netns-a",
-        ));
-        let tcp6 = v2(1, 0x21, &tcp6_payload);
-        assert_eq!(
-            Parsed::Header {
-                header: proxied("[2001:db8::2]:5000"),
-                len: tcp6.len(),
-                tlvs: Some(Arc::new(ProxyProtocolTlvs {
-                    netns: Some("netns-a".to_string()),
-                    ..Default::default()
-                })),
-            },
-            parse(&tcp6)
-        );
-
-        for (command, family, prefix_len) in
-            [(0, 0x00, 0), (1, 0x00, 0), (1, 0x31, 216)]
-        {
-            let mut body = vec![0u8; prefix_len];
-            body.extend_from_slice(&tlvs);
-            let hdr = v2(command, family, &body);
-            assert_eq!(
-                Parsed::Header {
-                    header: Header::Local,
-                    len: hdr.len(),
-                    tlvs: Some(expected.clone()),
-                },
-                parse(&hdr)
-            );
-        }
-
-        // Malformed truncated TLV turns header invalid.
-        let bad = v2_tcp4_with_tlvs(&[
-            pingap_core::PP2_TYPE_AUTHORITY,
-            0x00,
-            0x05,
-            b'a',
-        ]);
-        assert_eq!(Parsed::Invalid, parse(&bad));
     }
 
     #[cfg(unix)]

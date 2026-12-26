@@ -21,10 +21,10 @@
 //! `SO_REUSEPORT` on Unix by default (`ADR-0004`) so replacement processes can
 //! bind concurrently during restarts while in-flight reply tasks drain.
 
+use super::l4_dial::{L4SessionLease, UdpDialRequest, dial_udp_session};
 use super::stream::{
-    ActiveConnectionGuard, MAX_CONNECT_ATTEMPTS, StreamProvider, StreamRuntime,
-    StreamSessionLog, UpstreamProcessingGuard, finish_stream_session,
-    try_acquire_connection,
+    ActiveConnectionGuard, StreamProvider, StreamRuntime, StreamSessionLog,
+    finish_stream_session, try_acquire_connection,
 };
 use super::{ActiveAccessLogger, Error, LOG_TARGET};
 use ahash::AHashMap;
@@ -35,12 +35,12 @@ use bytes::BytesMut;
 use parking_lot::Mutex;
 use pingap_config::StreamConf;
 use pingap_core::{
-    AddrStr, ProxyProtocolHeader, ProxyProtocolVersion,
-    new_udp_proxy_protocol_v2_header, unix_socket_path,
+    ProxyProtocolHeader, ProxyProtocolVersion, unix_socket_path,
 };
 use pingap_performance::stream_connection_open;
-use pingap_upstream::{TcpPeer, Upstream, UpstreamProvider};
-use pingora::protocols::l4::socket::SocketAddr as BackendAddr;
+#[cfg(test)]
+use pingap_upstream::Upstream;
+use pingap_upstream::UpstreamProvider;
 use pingora::server::ShutdownWatch;
 use pingora::services::ServiceWithDependents;
 use pingora::services::background::{BackgroundService, background_service};
@@ -130,15 +130,15 @@ fn monotonic_ms() -> u64 {
     BASE_MS.saturating_add(elapsed)
 }
 
-fn max_udp_payload(addr: SocketAddr) -> usize {
-    if canonicalize_mapped_addr(addr).is_ipv4() {
+pub(super) fn max_udp_payload(addr: SocketAddr) -> usize {
+    if addr.ip().to_canonical().is_ipv4() {
         MAX_UDP_IPV4_PAYLOAD
     } else {
         MAX_UDP_IPV6_PAYLOAD
     }
 }
 
-fn is_emsgsize(err: &std::io::Error) -> bool {
+pub(super) fn is_emsgsize(err: &std::io::Error) -> bool {
     #[cfg(unix)]
     {
         err.raw_os_error() == Some(libc::EMSGSIZE)
@@ -482,7 +482,7 @@ async fn send_draining_udp_reply(
     sock.send_to(payload, client_addr).await
 }
 
-async fn bind_ephemeral_udp_socket(
+pub(super) async fn bind_ephemeral_udp_socket(
     backend: SocketAddr,
 ) -> std::io::Result<UdpSocket> {
     let bind_addr = if backend.is_ipv4() {
@@ -689,15 +689,6 @@ struct UdpListenerState {
     drain_notify: Arc<Notify>,
 }
 
-struct SelectedUdpBackend {
-    upstream_sock: Arc<UdpSocket>,
-    peer: TcpPeer,
-    backend_addr: SocketAddr,
-    proxy_header: Option<ProxyProtocolHeader>,
-    connect_time_ms: u64,
-    _processing: UpstreamProcessingGuard,
-}
-
 #[cfg(unix)]
 fn try_send_udp_vectored(
     sock: &UdpSocket,
@@ -719,7 +710,7 @@ fn try_send_udp_vectored(
     .map_err(std::io::Error::from)
 }
 
-async fn send_udp_payload(
+pub(super) async fn send_udp_payload(
     sock: &UdpSocket,
     backend_addr: SocketAddr,
     proxy_header: Option<&ProxyProtocolHeader>,
@@ -763,126 +754,6 @@ async fn send_udp_payload(
     }
 }
 
-fn canonicalize_mapped_addr(addr: SocketAddr) -> SocketAddr {
-    match addr {
-        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
-            Some(v4) => SocketAddr::new(IpAddr::V4(v4), v6.port()),
-            None => SocketAddr::V6(v6),
-        },
-        v4 => v4,
-    }
-}
-
-fn build_outbound_udp_proxy_header(
-    runtime: &StreamRuntime,
-    peer: &TcpPeer,
-    client_addr: SocketAddr,
-    listener_local: Option<SocketAddr>,
-) -> std::result::Result<Option<ProxyProtocolHeader>, &'static str> {
-    let Some(version) =
-        runtime.send_proxy_protocol.or(peer.send_proxy_protocol)
-    else {
-        return Ok(None);
-    };
-    match version {
-        ProxyProtocolVersion::V1 => Err("proxy_protocol_unsupported"),
-        ProxyProtocolVersion::V2 => {
-            let addrs = listener_local.map(|local| {
-                let c = canonicalize_mapped_addr(client_addr);
-                let l = canonicalize_mapped_addr(local);
-                if c.is_ipv4() == l.is_ipv4() {
-                    (c, l)
-                } else {
-                    (client_addr, local)
-                }
-            });
-            Ok(Some(new_udp_proxy_protocol_v2_header(addrs)))
-        },
-    }
-}
-
-async fn connect_and_send_initial_udp(
-    backend_addr: SocketAddr,
-    proxy_header: Option<&ProxyProtocolHeader>,
-    payload: &[u8],
-) -> std::io::Result<UdpSocket> {
-    let sock = bind_ephemeral_udp_socket(backend_addr).await?;
-    sock.connect(backend_addr).await?;
-    send_udp_payload(&sock, backend_addr, proxy_header, payload).await?;
-    Ok(sock)
-}
-
-async fn select_and_send_initial_udp(
-    upstream: &Arc<Upstream>,
-    runtime: &StreamRuntime,
-    client_addr: SocketAddr,
-    listener_local: Option<SocketAddr>,
-    payload: &[u8],
-) -> std::result::Result<SelectedUdpBackend, &'static str> {
-    let client_ip = AddrStr::from(client_addr.ip());
-    let attempts = upstream.backend_count().clamp(1, MAX_CONNECT_ATTEMPTS);
-    let mut failed = Vec::with_capacity(attempts);
-    let mut processing = UpstreamProcessingGuard::new();
-
-    for attempt in 0..attempts {
-        let bump = processing.upstream.is_none() && attempt == 0;
-        let Some(peer) =
-            upstream.select_udp_peer(Some(&client_ip), &failed, bump)
-        else {
-            return Err(if failed.is_empty() {
-                "no_healthy_backend"
-            } else {
-                "connect_failed"
-            });
-        };
-        if bump {
-            processing.arm(upstream.clone());
-        }
-        let BackendAddr::Inet(backend_addr) = peer.addr else {
-            failed.push(peer.addr_str.to_string());
-            continue;
-        };
-        let proxy_header = build_outbound_udp_proxy_header(
-            runtime,
-            &peer,
-            client_addr,
-            listener_local,
-        )?;
-        let header_len = proxy_header.as_ref().map_or(0, |h| h.len());
-        if header_len + payload.len() > max_udp_payload(backend_addr) {
-            return Err("datagram_too_large");
-        }
-        let started = Instant::now();
-        let sock = match connect_and_send_initial_udp(
-            backend_addr,
-            proxy_header.as_ref(),
-            payload,
-        )
-        .await
-        {
-            Ok(sock) => sock,
-            Err(err) if is_emsgsize(&err) => {
-                return Err("datagram_too_large");
-            },
-            Err(_) => {
-                upstream.record_tcp_connect_result(&peer.addr_str, false);
-                failed.push(peer.addr_str.to_string());
-                continue;
-            },
-        };
-        upstream.record_tcp_connect_result(&peer.addr_str, true);
-        return Ok(SelectedUdpBackend {
-            upstream_sock: Arc::new(sock),
-            peer,
-            backend_addr,
-            proxy_header,
-            connect_time_ms: started.elapsed().as_millis() as u64,
-            _processing: processing,
-        });
-    }
-    Err("connect_failed")
-}
-
 struct SessionReplyArgs {
     state: UdpListenerState,
     listener: Weak<UdpSocket>,
@@ -890,11 +761,9 @@ struct SessionReplyArgs {
     draining_bind_addr: Option<SocketAddr>,
     client_addr: SocketAddr,
     session: Arc<UdpSessionHandle>,
-    peer: TcpPeer,
-    connect_time_ms: u64,
+    lease: L4SessionLease,
     initial_runtime: Arc<StreamRuntime>,
     _active_guard: ActiveConnectionGuard,
-    _processing: UpstreamProcessingGuard,
     shutdown: ShutdownWatch,
 }
 
@@ -973,7 +842,7 @@ fn record_upstream_recv_error(
     debug!(
         target: LOG_TARGET,
         stream = args.state.name,
-        backend = %args.peer.addr_str,
+        backend = %args.lease.peer.addr_str,
         error = %err,
         "udp upstream recv error"
     );
@@ -982,7 +851,7 @@ fn record_upstream_recv_error(
         .upstream_provider
         .get(&args.session.upstream_name)
     {
-        up.record_tcp_connect_result(&args.peer.addr_str, false);
+        up.record_tcp_connect_result(&args.lease.peer.addr_str, false);
     }
     "upstream_error"
 }
@@ -1258,8 +1127,8 @@ async fn run_udp_session_replies(mut args: SessionReplyArgs) {
             client_addr: Some(args.client_addr),
             sni: None,
             upstream: &args.session.upstream_name,
-            backend: &args.peer.addr_str,
-            connect_time_ms: Some(args.connect_time_ms),
+            backend: &args.lease.peer.addr_str,
+            connect_time_ms: Some(args.lease.connect_time_ms),
             tx_bytes: args.session.tx_bytes.load(Ordering::Relaxed),
             rx_bytes,
             result,
@@ -1387,57 +1256,6 @@ impl UdpListenerState {
         true
     }
 
-    async fn dial_udp_with_fallback(
-        &self,
-        runtime: &StreamRuntime,
-        target_name: &mut String,
-        client_addr: SocketAddr,
-        listener_local: Option<SocketAddr>,
-        payload: &[u8],
-    ) -> std::result::Result<SelectedUdpBackend, &'static str> {
-        let primary_err = match self.upstream_provider.get(target_name) {
-            Some(upstream) => {
-                match select_and_send_initial_udp(
-                    &upstream,
-                    runtime,
-                    client_addr,
-                    listener_local,
-                    payload,
-                )
-                .await
-                {
-                    Ok(selected) => return Ok(selected),
-                    Err(reason) => reason,
-                }
-            },
-            None => "upstream_not_found",
-        };
-        if matches!(
-            primary_err,
-            "shutdown" | "datagram_too_large" | "proxy_protocol_unsupported"
-        ) {
-            return Err(primary_err);
-        }
-        if runtime.fallback_upstream.is_empty()
-            || runtime.fallback_upstream == *target_name
-        {
-            return Err(primary_err);
-        }
-        target_name.clear();
-        target_name.push_str(&runtime.fallback_upstream);
-        let Some(fallback) = self.upstream_provider.get(target_name) else {
-            return Err("upstream_not_found");
-        };
-        select_and_send_initial_udp(
-            &fallback,
-            runtime,
-            client_addr,
-            listener_local,
-            payload,
-        )
-        .await
-    }
-
     async fn handle_new_session(
         &self,
         pkt: UdpInboundPacket<'_>,
@@ -1480,41 +1298,45 @@ impl UdpListenerState {
             });
             return;
         };
-        let mut target_name = target.to_string();
-        let selected = match self
-            .dial_udp_with_fallback(
-                &runtime,
-                &mut target_name,
+        let outcome = match dial_udp_session(
+            &*self.upstream_provider,
+            UdpDialRequest {
+                runtime: &runtime,
+                primary_upstream: target,
                 client_addr,
-                local_dst.or(listener_local),
-                payload,
-            )
-            .await
+                local_addr: local_dst.or(listener_local),
+                initial_datagram: payload,
+                shutdown,
+            },
+        )
+        .await
         {
-            Ok(selected) => selected,
-            Err(reason) => {
+            Ok(outcome) => outcome,
+            Err(failure) => {
                 self.record_immediate_session(ImmediateSession {
                     runtime: Some(&runtime),
                     started,
                     client_addr,
-                    upstream: &target_name,
+                    upstream: failure.upstream_name,
                     backend: "",
                     connect_time_ms: None,
                     tx_bytes: 0,
-                    result: reason,
+                    result: failure.as_tag(),
                 });
                 return;
             },
         };
+        let (connected, proxy_header, target_name, lease) =
+            outcome.into_parts();
         let initial_bytes = payload.len() as u64;
         if runtime.udp_responses == Some(0) {
             self.record_immediate_session(ImmediateSession {
                 runtime: Some(&runtime),
                 started,
                 client_addr,
-                upstream: &target_name,
-                backend: &selected.peer.addr_str,
-                connect_time_ms: Some(selected.connect_time_ms),
+                upstream: target_name,
+                backend: &lease.peer.addr_str,
+                connect_time_ms: Some(lease.connect_time_ms),
                 tx_bytes: initial_bytes,
                 result: "ok",
             });
@@ -1531,11 +1353,11 @@ impl UdpListenerState {
             .or(listener_local);
         let handle = Arc::new(UdpSessionHandle {
             id: session_id,
-            upstream_sock: selected.upstream_sock,
-            backend_addr: selected.backend_addr,
-            backend_str: selected.peer.addr_str.clone(),
-            upstream_name: target_name,
-            proxy_header: selected.proxy_header,
+            upstream_sock: connected.socket,
+            backend_addr: connected.backend_addr,
+            backend_str: lease.peer.addr_str.clone(),
+            upstream_name: target_name.to_string(),
+            proxy_header,
             tx_bytes: AtomicU64::new(initial_bytes),
             last_activity_ms: AtomicU64::new(monotonic_ms()),
             gate: UdpSessionGate::new(1),
@@ -1555,11 +1377,9 @@ impl UdpListenerState {
             draining_bind_addr,
             client_addr,
             session: handle,
-            peer: selected.peer,
-            connect_time_ms: selected.connect_time_ms,
+            lease,
             initial_runtime: runtime,
             _active_guard: active_guard,
-            _processing: selected._processing,
             shutdown: shutdown.clone(),
         }));
     }
@@ -2803,12 +2623,10 @@ mod tests {
             draining_bind_addr: None,
             client_addr,
             session: handle.clone(),
-            peer,
-            connect_time_ms: 1,
+            lease: L4SessionLease::for_test(peer, 1),
             initial_runtime: runtime,
             _active_guard: try_acquire_connection(&state.active_sessions, None)
                 .unwrap(),
-            _processing: UpstreamProcessingGuard::new(),
             shutdown,
         };
 
@@ -4017,19 +3835,23 @@ mod tests {
             drain_notify: Arc::new(Notify::new()),
         };
 
-        let mut target = "p_v1".to_string();
+        let (_, shutdown_rx) = tokio::sync::watch::channel(false);
         assert_eq!(
             Err("proxy_protocol_unsupported"),
-            state
-                .dial_udp_with_fallback(
-                    &rt_v1,
-                    &mut target,
+            dial_udp_session(
+                &*state.upstream_provider,
+                UdpDialRequest {
+                    runtime: &rt_v1,
+                    primary_upstream: "p_v1",
                     client_addr,
-                    Some(listener_local),
-                    b"hello",
-                )
-                .await
-                .map(|_| ())
+                    local_addr: Some(listener_local),
+                    initial_datagram: b"hello",
+                    shutdown: &shutdown_rx,
+                },
+            )
+            .await
+            .map(|_| ())
+            .map_err(|err| err.as_tag())
         );
 
         let conf_v2 = StreamConf {
@@ -4040,20 +3862,23 @@ mod tests {
             ..Default::default()
         };
         let rt_v2 = StreamRuntime::try_from_conf("udp-v2", &conf_v2).unwrap();
-        let mut target2 = "p_v2".to_string();
         let huge = vec![b'x'; 65_500];
         assert_eq!(
             Err("datagram_too_large"),
-            state
-                .dial_udp_with_fallback(
-                    &rt_v2,
-                    &mut target2,
+            dial_udp_session(
+                &*state.upstream_provider,
+                UdpDialRequest {
+                    runtime: &rt_v2,
+                    primary_upstream: "p_v2",
                     client_addr,
-                    Some(listener_local),
-                    &huge,
-                )
-                .await
-                .map(|_| ())
+                    local_addr: Some(listener_local),
+                    initial_datagram: &huge,
+                    shutdown: &shutdown_rx,
+                },
+            )
+            .await
+            .map(|_| ())
+            .map_err(|err| err.as_tag())
         );
         assert_eq!(true, fb_rx.try_recv().is_err());
 

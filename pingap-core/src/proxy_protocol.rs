@@ -12,41 +12,47 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The PROXY protocol on the connecting side, versions 1 and 2.
+//! Outbound and inbound PROXY protocol v1/v2 wire codecs plus shared Layer 4
+//! TCP and Unix socket-option connectors.
 //!
 //! A backend that reads the header (`listen ... proxy_protocol` of nginx,
 //! `accept-proxy` of HAProxy) is told by it which client a connection is
 //! made for, at the level of the connection: there is no HTTP header to
-//! trust or to forge. The header is the first thing on a connection,
-//! ahead of a TLS handshake where there is one, and it is said once: the
-//! connection belongs to that client from then on.
+//! trust or to forge. On HTTP upstreams pingora lets a peer bring its own
+//! [`Connect`] (`PeerOptions::custom_l4`), which [`ProxyProtocolConnector`]
+//! implements by delegating to [`connect_l4_stream`].
 //!
-//! pingora has no setting for it. It lets a peer bring its own way of
-//! connecting ([`Connect`], `PeerOptions::custom_l4`), and that is what
-//! [`ProxyProtocolConnector`] is: it connects as pingora does and writes
-//! the header before it hands the connection over.
-//!
-//! The listening side, which reads such a header, is in `pingap-proxy`.
+//! Pure inbound header wire parsing ([`parse_proxy_header`] and
+//! [`read_proxy_header`]) lives here alongside outbound encoding so both
+//! directions share constants and round-trip tests, while Pingora listener
+//! hooks (`PreTls`, `ProxyProtocolApp`, `ProxyProtocolTlvStore`) remain in
+//! `pingap-proxy`.
 
 use async_trait::async_trait;
 use pingora::connectors::l4::Connect;
 #[cfg(unix)]
 use pingora::protocols::l4::ext::connect_uds;
-use pingora::protocols::l4::ext::{set_recv_buf, set_tcp_fastopen_connect};
+use pingora::protocols::l4::ext::{
+    TcpKeepalive, set_recv_buf, set_tcp_fastopen_connect, set_tcp_keepalive,
+};
 use pingora::protocols::l4::socket::SocketAddr as PeerAddr;
 use pingora::protocols::l4::stream::Stream;
 use pingora::{Error, ErrorType, OrErr, Result};
 use std::borrow::Cow;
 use std::fmt::Write as _;
-use std::io::ErrorKind;
-use std::net::{IpAddr, SocketAddr};
+use std::io::{ErrorKind, IoSlice};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 #[cfg(unix)]
 use std::os::unix::io::AsRawFd;
 #[cfg(windows)]
 use std::os::windows::io::AsRawSocket;
+use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
-use tokio::net::TcpSocket;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+#[cfg(unix)]
+use tokio::net::UnixStream;
+use tokio::net::{TcpSocket, TcpStream};
+use tokio::time::{Instant, timeout_at};
 
 /// The names a configuration has for the versions, in lower case.
 pub const PROXY_PROTOCOL_VERSIONS: [&str; 2] = ["v1", "v2"];
@@ -55,7 +61,9 @@ pub const PROXY_PROTOCOL_VERSIONS: [&str; 2] = ["v1", "v2"];
 /// written by [`new_proxy_protocol_header`].
 pub const MAX_PROXY_PROTOCOL_HEADER_LEN: usize = 107;
 
+const V1_PREFIX: &[u8] = b"PROXY ";
 const V2_SIGNATURE: &[u8] = b"\r\n\r\n\0\r\nQUIT\n";
+const V2_FIXED_LEN: usize = 16;
 /// Version 2 and the command: `LOCAL` for a connection of the proxy's
 /// own, `PROXY` for one that is passed on.
 const V2_LOCAL: u8 = 0x20;
@@ -592,6 +600,329 @@ pub fn downstream_will_reuse(session: &pingora::proxy::Session) -> bool {
     }
 }
 
+/// Deadlines for reading an inbound PROXY protocol header prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProxyProtocolTimeouts {
+    /// Maximum wait for the first byte from a trusted proxy (default: 60s).
+    pub first_byte: Duration,
+    /// Maximum wait for the rest of the header once bytes have arrived (default: 5s).
+    pub rest: Duration,
+}
+
+impl ProxyProtocolTimeouts {
+    /// Default listener timeouts (`first_byte = 60s`, `rest = 5s`).
+    pub const DEFAULT: Self = Self {
+        first_byte: Duration::from_secs(60),
+        rest: Duration::from_secs(5),
+    };
+}
+
+impl Default for ProxyProtocolTimeouts {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// Client address attribution decoded from an inbound PROXY protocol v1 or v2 header.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum ProxyHeaderAddress {
+    /// Forwarded client source address (`TCP4`/`TCP6` or v2 `PROXY` `AF_INET`/`AF_INET6`).
+    Proxied(SocketAddr),
+    /// Proxy-local connection (`UNKNOWN`, v2 `LOCAL`, `AF_UNSPEC`, or `AF_UNIX`);
+    /// listeners retain the underlying socket's peer address.
+    Local,
+}
+
+/// Outcome of parsing an inbound PROXY protocol v1 or v2 connection prefix.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ParsedProxyHeader {
+    /// Prefix matches v1 or v2 so far; more bytes are required.
+    Incomplete,
+    /// Connection does not begin with a PROXY v1 or v2 signature.
+    Absent,
+    /// Complete header of `len` bytes with decoded addressing and optional TLVs.
+    Header {
+        /// Resolved client address semantics.
+        address: ProxyHeaderAddress,
+        /// Exact header byte length consumed from the input buffer.
+        len: usize,
+        /// Decoded PROXY v2 TLVs when non-empty (`None` for v1 or empty TLVs).
+        tlvs: Option<Arc<ProxyProtocolTlvs>>,
+    },
+    /// Matches a PROXY prefix/signature but violates wire syntax or length rules.
+    Invalid,
+    /// Timed out before any byte arrived on the connection.
+    Silent,
+}
+
+fn parse_v1_port(text: &str) -> Option<u16> {
+    let plain = text.bytes().all(|byte| byte.is_ascii_digit())
+        && (text.len() == 1 || !text.starts_with('0'));
+    plain.then(|| text.parse::<u16>().ok()).flatten()
+}
+
+fn v1_family_matches(
+    family: &str,
+    source: IpAddr,
+    destination: IpAddr,
+) -> bool {
+    match family {
+        "TCP4" => source.is_ipv4() && destination.is_ipv4(),
+        "TCP6" => source.is_ipv6() && destination.is_ipv6(),
+        _ => false,
+    }
+}
+
+/// `PROXY TCP4 192.0.2.1 198.51.100.1 56324 443\r\n`
+fn parse_v1(buf: &[u8]) -> ParsedProxyHeader {
+    let window = &buf[..buf.len().min(MAX_PROXY_PROTOCOL_HEADER_LEN)];
+    let Some(end) = window.windows(2).position(|pair| pair == b"\r\n") else {
+        return if buf.len() >= MAX_PROXY_PROTOCOL_HEADER_LEN {
+            ParsedProxyHeader::Invalid
+        } else {
+            ParsedProxyHeader::Incomplete
+        };
+    };
+    let len = end + 2;
+    let Ok(line) = std::str::from_utf8(&buf[V1_PREFIX.len()..end]) else {
+        return ParsedProxyHeader::Invalid;
+    };
+    let mut parts = line.split(' ');
+    let family = parts.next().unwrap_or_default();
+    if family == "UNKNOWN" {
+        return ParsedProxyHeader::Header {
+            address: ProxyHeaderAddress::Local,
+            len,
+            tlvs: None,
+        };
+    }
+    let source = parts.next().and_then(|ip| ip.parse::<IpAddr>().ok());
+    let destination = parts.next().and_then(|ip| ip.parse::<IpAddr>().ok());
+    let source_port = parts.next().and_then(parse_v1_port);
+    let destination_port = parts.next().and_then(parse_v1_port);
+    let (Some(source), Some(destination), Some(port), Some(_), None) = (
+        source,
+        destination,
+        source_port,
+        destination_port,
+        parts.next(),
+    ) else {
+        return ParsedProxyHeader::Invalid;
+    };
+    if !v1_family_matches(family, source, destination) {
+        return ParsedProxyHeader::Invalid;
+    }
+    ParsedProxyHeader::Header {
+        address: ProxyHeaderAddress::Proxied(SocketAddr::new(source, port)),
+        len,
+        tlvs: None,
+    }
+}
+
+fn opt_tlvs(tlv_bytes: &[u8]) -> Option<Option<Arc<ProxyProtocolTlvs>>> {
+    let parsed = parse_v2_tlvs(tlv_bytes)?;
+    Some((!parsed.is_empty()).then(|| Arc::new(parsed)))
+}
+
+fn parse_v2_tcp4(
+    addresses: &[u8],
+) -> Option<(ProxyHeaderAddress, Option<Arc<ProxyProtocolTlvs>>)> {
+    let block = addresses.get(..12)?;
+    let ip = Ipv4Addr::new(block[0], block[1], block[2], block[3]);
+    let port = u16::from_be_bytes([block[8], block[9]]);
+    let tlvs = opt_tlvs(&addresses[12..])?;
+    Some((
+        ProxyHeaderAddress::Proxied(SocketAddr::new(IpAddr::V4(ip), port)),
+        tlvs,
+    ))
+}
+
+fn parse_v2_tcp6(
+    addresses: &[u8],
+) -> Option<(ProxyHeaderAddress, Option<Arc<ProxyProtocolTlvs>>)> {
+    let block = addresses.get(..36)?;
+    let mut ip = [0u8; 16];
+    ip.copy_from_slice(&block[..16]);
+    let port = u16::from_be_bytes([block[32], block[33]]);
+    let tlvs = opt_tlvs(&addresses[36..])?;
+    Some((
+        ProxyHeaderAddress::Proxied(SocketAddr::new(
+            IpAddr::V6(Ipv6Addr::from(ip)),
+            port,
+        )),
+        tlvs,
+    ))
+}
+
+fn parse_v2_unix(
+    addresses: &[u8],
+) -> Option<(ProxyHeaderAddress, Option<Arc<ProxyProtocolTlvs>>)> {
+    let tlvs = if let Some(tlv_bytes) = addresses.get(216..) {
+        opt_tlvs(tlv_bytes)?
+    } else if addresses.is_empty() {
+        None
+    } else {
+        return None;
+    };
+    Some((ProxyHeaderAddress::Local, tlvs))
+}
+
+fn parse_v2_local(
+    family: u8,
+    addresses: &[u8],
+) -> Option<(ProxyHeaderAddress, Option<Arc<ProxyProtocolTlvs>>)> {
+    if addresses.is_empty() {
+        return Some((ProxyHeaderAddress::Local, None));
+    }
+    let addr_len = match family {
+        1 => 12,
+        2 => 36,
+        3 => 216,
+        _ => 0,
+    };
+    let tlv_bytes = addresses.get(addr_len..)?;
+    Some((ProxyHeaderAddress::Local, opt_tlvs(tlv_bytes)?))
+}
+
+fn parse_v2_payload(
+    command: u8,
+    family: u8,
+    addresses: &[u8],
+) -> Option<(ProxyHeaderAddress, Option<Arc<ProxyProtocolTlvs>>)> {
+    match (command, family) {
+        (0, family) => parse_v2_local(family, addresses),
+        (1, 1) => parse_v2_tcp4(addresses),
+        (1, 2) => parse_v2_tcp6(addresses),
+        (1, 0) => Some((ProxyHeaderAddress::Local, opt_tlvs(addresses)?)),
+        (1, 3) => parse_v2_unix(addresses),
+        _ => None,
+    }
+}
+
+fn parse_v2(buf: &[u8]) -> ParsedProxyHeader {
+    if buf.len() < V2_FIXED_LEN {
+        return ParsedProxyHeader::Incomplete;
+    }
+    let version = buf[12] >> 4;
+    let command = buf[12] & 0x0f;
+    let family = buf[13] >> 4;
+    let len = V2_FIXED_LEN + u16::from_be_bytes([buf[14], buf[15]]) as usize;
+    if version != 2 || command > 1 {
+        return ParsedProxyHeader::Invalid;
+    }
+    if buf.len() < len {
+        return ParsedProxyHeader::Incomplete;
+    }
+    let addresses = &buf[V2_FIXED_LEN..len];
+    let Some((address, tlvs)) = parse_v2_payload(command, family, addresses)
+    else {
+        return ParsedProxyHeader::Invalid;
+    };
+    ParsedProxyHeader::Header { address, len, tlvs }
+}
+
+fn starts_with_prefix(buf: &[u8], signature: &[u8]) -> bool {
+    let len = buf.len().min(signature.len());
+    buf[..len] == signature[..len]
+}
+
+/// Parses `buf` synchronously as the leading bytes of an inbound connection.
+#[must_use]
+pub fn parse_proxy_header(buf: &[u8]) -> ParsedProxyHeader {
+    if starts_with_prefix(buf, V2_SIGNATURE) {
+        if buf.len() < V2_SIGNATURE.len() {
+            return ParsedProxyHeader::Incomplete;
+        }
+        return parse_v2(buf);
+    }
+    if starts_with_prefix(buf, V1_PREFIX) {
+        if buf.len() < V1_PREFIX.len() {
+            return ParsedProxyHeader::Incomplete;
+        }
+        return parse_v1(buf);
+    }
+    ParsedProxyHeader::Absent
+}
+
+/// Reads from `reader` under `timeouts` until [`parse_proxy_header`] reaches a
+/// decision, returning all raw bytes read together with the parsed outcome so
+/// trailing payload bytes (`&read[len..]`) can be rewound onto the stream.
+pub async fn read_proxy_header<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    timeouts: ProxyProtocolTimeouts,
+) -> (Vec<u8>, ParsedProxyHeader) {
+    let mut buf = Vec::with_capacity(256);
+    let mut chunk = [0u8; 2048];
+    let mut deadline = Instant::now() + timeouts.first_byte;
+    loop {
+        match parse_proxy_header(&buf) {
+            ParsedProxyHeader::Incomplete => {},
+            parsed => return (buf, parsed),
+        }
+        match timeout_at(deadline, reader.read(&mut chunk)).await {
+            Ok(Ok(n)) if n > 0 => {
+                if buf.is_empty() {
+                    deadline = Instant::now() + timeouts.rest;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            },
+            Err(_) if buf.is_empty() => {
+                return (buf, ParsedProxyHeader::Silent);
+            },
+            _ => return (buf, ParsedProxyHeader::Incomplete),
+        }
+    }
+}
+
+/// Connected TCP or Unix domain stream returned by [`connect_l4_stream`],
+/// preserving native `into_split()` for Layer 4 relays as well as conversion to
+/// Pingora's [`Stream`].
+#[derive(Debug)]
+pub enum ConnectedL4Stream {
+    /// Connected IPv4/IPv6 TCP stream with configured socket options applied.
+    Tcp(TcpStream),
+    /// Connected pathname Unix domain stream socket.
+    #[cfg(unix)]
+    Unix(UnixStream),
+}
+
+impl From<ConnectedL4Stream> for Stream {
+    fn from(value: ConnectedL4Stream) -> Self {
+        match value {
+            ConnectedL4Stream::Tcp(stream) => stream.into(),
+            #[cfg(unix)]
+            ConnectedL4Stream::Unix(stream) => stream.into(),
+        }
+    }
+}
+
+/// Pre-connect and post-connect socket options for [`connect_l4_stream`].
+#[derive(Debug, Default, Clone, Copy)]
+pub struct L4ConnectOptions<'a> {
+    /// Total deadline covering connect, option configuration, and initial writes.
+    pub connection_timeout: Option<Duration>,
+    /// Pre-connect receive buffer size (`SO_RCVBUF`) on `TcpSocket`.
+    pub tcp_recv_buf: Option<usize>,
+    /// Pre-connect TCP Fast Open (`TCP_FASTOPEN_CONNECT`) when initial bytes are written.
+    pub tcp_fast_open: bool,
+    /// Post-connect `TCP_NODELAY` setting on the connected `TcpStream`.
+    pub tcp_nodelay: bool,
+    /// Post-connect TCP keepalive parameters (`set_tcp_keepalive`) on `TcpStream`.
+    pub tcp_keepalive: Option<&'a TcpKeepalive>,
+}
+
+impl From<ProxyProtocolConnectOptions> for L4ConnectOptions<'static> {
+    fn from(value: ProxyProtocolConnectOptions) -> Self {
+        Self {
+            connection_timeout: value.connection_timeout,
+            tcp_recv_buf: value.tcp_recv_buf,
+            tcp_fast_open: value.tcp_fast_open,
+            tcp_nodelay: false,
+            tcp_keepalive: None,
+        }
+    }
+}
+
 /// What pingora's own connector takes from the peer for the socket it
 /// opens. A connector that stands in for it is given the address and
 /// nothing else, so these come with it.
@@ -632,6 +963,167 @@ fn new_connect_error(e: std::io::Error, addr: &PeerAddr) -> Box<Error> {
     Error::because(etype, format!("Fail to connect to {addr}"), e)
 }
 
+fn apply_pre_connect_tcp_options(
+    socket: &TcpSocket,
+    options: L4ConnectOptions<'_>,
+    has_initial_bytes: bool,
+) -> Result<()> {
+    #[cfg(unix)]
+    let raw = socket.as_raw_fd();
+    #[cfg(windows)]
+    let raw = socket.as_raw_socket();
+    // On Linux `TCP_FASTOPEN_CONNECT` defers the SYN until the first `write()`.
+    // Enabling it with an empty initial write would return early from `connect()`
+    // on dead backends and stall server-speaks-first protocols.
+    if options.tcp_fast_open && has_initial_bytes {
+        set_tcp_fastopen_connect(raw)?;
+    }
+    if let Some(size) = options.tcp_recv_buf {
+        set_recv_buf(raw, size)?;
+    }
+    Ok(())
+}
+
+fn apply_post_connect_tcp_options(
+    stream: &TcpStream,
+    options: L4ConnectOptions<'_>,
+    addr: &PeerAddr,
+) -> Result<()> {
+    if options.tcp_nodelay {
+        stream.set_nodelay(true).map_err(|e| {
+            Error::because(
+                ErrorType::ConnectError,
+                format!("Fail to set nodelay on {addr}"),
+                e,
+            )
+        })?;
+    }
+    if let Some(ka) = options.tcp_keepalive {
+        set_tcp_keepalive(stream, ka).map_err(|e| {
+            e.more_context(format!("Fail to set tcp keepalive on {addr}"))
+        })?;
+    }
+    Ok(())
+}
+
+async fn write_all_vectored<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    segments: &[&[u8]],
+) -> std::io::Result<()> {
+    let mut idx = 0usize;
+    while idx < segments.len() {
+        let mut count = 0usize;
+        let mut iov = [IoSlice::new(&[]); 4];
+        while idx < segments.len() && count < iov.len() {
+            if !segments[idx].is_empty() {
+                iov[count] = IoSlice::new(segments[idx]);
+                count += 1;
+            }
+            idx += 1;
+        }
+        let mut pending = &mut iov[..count];
+        while !pending.is_empty() {
+            let written = writer.write_vectored(pending).await?;
+            if written == 0 {
+                return Err(std::io::Error::new(
+                    ErrorKind::WriteZero,
+                    "failed to write whole vectored buffer",
+                ));
+            }
+            IoSlice::advance_slices(&mut pending, written);
+        }
+    }
+    Ok(())
+}
+
+async fn connect_tcp_l4(
+    inet: SocketAddr,
+    addr: &PeerAddr,
+    options: L4ConnectOptions<'_>,
+    has_initial_bytes: bool,
+) -> Result<TcpStream> {
+    let socket = if inet.is_ipv4() {
+        TcpSocket::new_v4()
+    } else {
+        TcpSocket::new_v6()
+    }
+    .or_err(ErrorType::SocketError, "failed to create socket")
+    .map_err(|e| {
+        Error::because(
+            ErrorType::InternalError,
+            format!("Fail to connect to {addr}"),
+            e,
+        )
+    })?;
+    apply_pre_connect_tcp_options(&socket, options, has_initial_bytes)
+        .map_err(|e| e.more_context(format!("Fail to connect to {addr}")))?;
+    let stream = socket
+        .connect(inet)
+        .await
+        .map_err(|e| new_connect_error(e, addr))?;
+    apply_post_connect_tcp_options(&stream, options, addr)?;
+    Ok(stream)
+}
+
+async fn connect_and_write_inner(
+    addr: &PeerAddr,
+    options: L4ConnectOptions<'_>,
+    initial_writes: &[&[u8]],
+) -> Result<ConnectedL4Stream> {
+    let has_initial_bytes = initial_writes.iter().any(|s| !s.is_empty());
+    let not_sent = |e: std::io::Error| {
+        Error::because(
+            ErrorType::ConnectError,
+            format!("Fail to send initial bytes to {addr}"),
+            e,
+        )
+    };
+    match addr {
+        PeerAddr::Inet(inet) => {
+            let mut stream =
+                connect_tcp_l4(*inet, addr, options, has_initial_bytes).await?;
+            if has_initial_bytes {
+                write_all_vectored(&mut stream, initial_writes)
+                    .await
+                    .map_err(not_sent)?;
+            }
+            Ok(ConnectedL4Stream::Tcp(stream))
+        },
+        #[cfg(unix)]
+        PeerAddr::Unix(unix) => {
+            let Some(path) = unix.as_pathname() else {
+                return Error::e_explain(
+                    ErrorType::InternalError,
+                    format!("{addr} is not the path of a socket"),
+                );
+            };
+            let mut stream = connect_uds(path).await?;
+            if has_initial_bytes {
+                write_all_vectored(&mut stream, initial_writes)
+                    .await
+                    .map_err(not_sent)?;
+            }
+            Ok(ConnectedL4Stream::Unix(stream))
+        },
+    }
+}
+
+/// Connects a TCP or Unix stream to `addr`, applies `options` before and after
+/// `connect`, and writes all non-empty slices in `initial_writes` using vectored
+/// I/O within `options.connection_timeout`.
+pub async fn connect_l4_stream(
+    addr: &PeerAddr,
+    options: L4ConnectOptions<'_>,
+    initial_writes: &[&[u8]],
+) -> Result<ConnectedL4Stream> {
+    within(
+        options.connection_timeout,
+        addr,
+        connect_and_write_inner(addr, options, initial_writes),
+    )
+    .await
+}
+
 impl ProxyProtocolConnector {
     /// A connector that starts every connection with `header`.
     pub fn new(
@@ -644,72 +1136,6 @@ impl ProxyProtocolConnector {
     /// The header every connection of this connector starts with.
     pub fn header(&self) -> &[u8] {
         self.header.as_slice()
-    }
-
-    fn set_socket(&self, socket: &TcpSocket) -> Result<()> {
-        #[cfg(unix)]
-        let raw = socket.as_raw_fd();
-        #[cfg(windows)]
-        let raw = socket.as_raw_socket();
-        if self.options.tcp_fast_open {
-            set_tcp_fastopen_connect(raw)?;
-        }
-        if let Some(size) = self.options.tcp_recv_buf {
-            set_recv_buf(raw, size)?;
-        }
-        Ok(())
-    }
-
-    async fn connect_and_send(&self, addr: &PeerAddr) -> Result<Stream> {
-        // Nothing of a request is on its way yet: a header that cannot be
-        // sent is a connection that was not made.
-        let not_sent = |e: std::io::Error| {
-            Error::because(
-                ErrorType::ConnectError,
-                format!("Fail to send the PROXY protocol header to {addr}"),
-                e,
-            )
-        };
-        match addr {
-            PeerAddr::Inet(inet) => {
-                let socket = if inet.is_ipv4() {
-                    TcpSocket::new_v4()
-                } else {
-                    TcpSocket::new_v6()
-                }
-                .or_err(ErrorType::SocketError, "failed to create socket")
-                .map_err(|e| {
-                    Error::because(
-                        ErrorType::InternalError,
-                        format!("Fail to connect to {addr}"),
-                        e,
-                    )
-                })?;
-                // An option the kernel refuses is a connection that was
-                // not made, as it is for pingora's own connector.
-                self.set_socket(&socket).map_err(|e| {
-                    e.more_context(format!("Fail to connect to {addr}"))
-                })?;
-                let mut stream = socket
-                    .connect(*inet)
-                    .await
-                    .map_err(|e| new_connect_error(e, addr))?;
-                stream.write_all(&self.header).await.map_err(not_sent)?;
-                Ok(stream.into())
-            },
-            #[cfg(unix)]
-            PeerAddr::Unix(unix) => {
-                let Some(path) = unix.as_pathname() else {
-                    return Error::e_explain(
-                        ErrorType::InternalError,
-                        format!("{addr} is not the path of a socket"),
-                    );
-                };
-                let mut stream = connect_uds(path).await?;
-                stream.write_all(&self.header).await.map_err(not_sent)?;
-                Ok(stream.into())
-            },
-        }
     }
 }
 
@@ -734,12 +1160,13 @@ async fn within<T>(
 #[async_trait]
 impl Connect for ProxyProtocolConnector {
     async fn connect(&self, addr: &PeerAddr) -> Result<Stream> {
-        within(
-            self.options.connection_timeout,
+        connect_l4_stream(
             addr,
-            self.connect_and_send(addr),
+            L4ConnectOptions::from(self.options),
+            &[self.header.as_slice()],
         )
         .await
+        .map(Stream::from)
     }
 }
 
@@ -1249,5 +1676,413 @@ mod tests {
                 &[0x01, 0, 0, 0, 0, PP2_SUBTYPE_SSL_VERSION, 0x00, 0x05, b'1']
             ))
         );
+    }
+
+    fn v2_raw(command: u8, family: u8, addresses: &[u8]) -> Vec<u8> {
+        let mut header = V2_SIGNATURE.to_vec();
+        header.push(0x20 | command);
+        header.push(family);
+        header.extend_from_slice(&(addresses.len() as u16).to_be_bytes());
+        header.extend_from_slice(addresses);
+        header
+    }
+
+    fn v2_tcp4_with_tlv() -> Vec<u8> {
+        let mut addresses = vec![192, 0, 2, 1, 198, 51, 100, 1];
+        addresses.extend_from_slice(&56324u16.to_be_bytes());
+        addresses.extend_from_slice(&443u16.to_be_bytes());
+        addresses.extend_from_slice(&[0x04, 0x00, 0x02, 0xaa, 0xbb]);
+        v2_raw(1, 0x11, &addresses)
+    }
+
+    fn proxied_addr(value: &str) -> ProxyHeaderAddress {
+        ProxyHeaderAddress::Proxied(addr(value))
+    }
+
+    #[test]
+    fn test_parse_v1() {
+        let header = b"PROXY TCP4 192.0.2.1 198.51.100.1 56324 443\r\n";
+        let mut buf = header.to_vec();
+        buf.extend_from_slice(b"GET / HTTP/1.1\r\n\r\n");
+        assert_eq!(
+            ParsedProxyHeader::Header {
+                address: proxied_addr("192.0.2.1:56324"),
+                len: header.len(),
+                tlvs: None,
+            },
+            parse_proxy_header(&buf)
+        );
+        let header6 = b"PROXY TCP6 2001:db8::1 2001:db8::2 4000 443\r\n";
+        let mut buf6 = header6.to_vec();
+        buf6.extend_from_slice(b"rest");
+        assert_eq!(
+            ParsedProxyHeader::Header {
+                address: proxied_addr("[2001:db8::1]:4000"),
+                len: header6.len(),
+                tlvs: None,
+            },
+            parse_proxy_header(&buf6)
+        );
+        for line in
+            ["PROXY UNKNOWN\r\n", "PROXY UNKNOWN ffff::1 ffff::2 1 2\r\n"]
+        {
+            assert_eq!(
+                ParsedProxyHeader::Header {
+                    address: ProxyHeaderAddress::Local,
+                    len: line.len(),
+                    tlvs: None,
+                },
+                parse_proxy_header(line.as_bytes())
+            );
+        }
+
+        for len in 0..header.len() {
+            assert_eq!(
+                ParsedProxyHeader::Incomplete,
+                parse_proxy_header(&header[..len]),
+                "{len}"
+            );
+        }
+        for other in [
+            &b"GET / HTTP/1.1\r\n"[..],
+            b"PROXIED / HTTP/1.1\r\n",
+            b"P0",
+            b"\x16\x03\x01\x02\x00",
+            b"\r\n\r\nGET",
+        ] {
+            assert_eq!(
+                ParsedProxyHeader::Absent,
+                parse_proxy_header(other),
+                "{other:?}"
+            );
+        }
+
+        for broken in [
+            "PROXY TCP4 192.0.2.1 198.51.100.1 56324\r\n",
+            "PROXY TCP4 192.0.2.1 198.51.100.1 56324 443 1\r\n",
+            "PROXY TCP4 192.0.2.1 198.51.100.1 99999 443\r\n",
+            "PROXY TCP4 2001:db8::1 2001:db8::2 4000 443\r\n",
+            "PROXY TCP6 192.0.2.1 198.51.100.1 56324 443\r\n",
+            "PROXY UDP4 192.0.2.1 198.51.100.1 56324 443\r\n",
+            "PROXY TCP4 host 198.51.100.1 56324 443\r\n",
+            "PROXY  TCP4 192.0.2.1 198.51.100.1 56324 443\r\n",
+            "PROXY TCP4 192.0.2.1 198.51.100.1 +56324 443\r\n",
+            "PROXY TCP4 192.0.2.1 198.51.100.1 056324 443\r\n",
+            "PROXY TCP4 192.0.2.1 198.51.100.1 56324 \r\n",
+        ] {
+            assert_eq!(
+                ParsedProxyHeader::Invalid,
+                parse_proxy_header(broken.as_bytes()),
+                "{broken}"
+            );
+        }
+        let endless = format!("PROXY TCP4 {}", "1".repeat(200));
+        assert_eq!(
+            ParsedProxyHeader::Invalid,
+            parse_proxy_header(endless.as_bytes())
+        );
+    }
+
+    #[test]
+    fn test_parse_v2() {
+        let header = v2_tcp4_with_tlv();
+        let mut buf = header.clone();
+        buf.extend_from_slice(b"\x16\x03\x01");
+        assert_eq!(
+            ParsedProxyHeader::Header {
+                address: proxied_addr("192.0.2.1:56324"),
+                len: header.len(),
+                tlvs: None,
+            },
+            parse_proxy_header(&buf)
+        );
+        for len in 0..header.len() {
+            assert_eq!(
+                ParsedProxyHeader::Incomplete,
+                parse_proxy_header(&header[..len]),
+                "{len}"
+            );
+        }
+
+        let mut addresses = vec![0u8; 36];
+        addresses[..16].copy_from_slice(
+            &"2001:db8::1".parse::<Ipv6Addr>().unwrap().octets(),
+        );
+        addresses[32..34].copy_from_slice(&4000u16.to_be_bytes());
+        assert_eq!(
+            ParsedProxyHeader::Header {
+                address: proxied_addr("[2001:db8::1]:4000"),
+                len: 52,
+                tlvs: None,
+            },
+            parse_proxy_header(&v2_raw(1, 0x21, &addresses))
+        );
+
+        for (command, family, addr_len) in
+            [(0, 0x00, 0), (0, 0x11, 12), (1, 0x00, 0), (1, 0x31, 216)]
+        {
+            let h = v2_raw(command, family, &vec![0u8; addr_len]);
+            assert_eq!(
+                ParsedProxyHeader::Header {
+                    address: ProxyHeaderAddress::Local,
+                    len: h.len(),
+                    tlvs: None,
+                },
+                parse_proxy_header(&h),
+                "{command} {family}"
+            );
+        }
+
+        let mut wrong_version = v2_tcp4_with_tlv();
+        wrong_version[12] = 0x11;
+        assert_eq!(
+            ParsedProxyHeader::Invalid,
+            parse_proxy_header(&wrong_version)
+        );
+        assert_eq!(
+            ParsedProxyHeader::Invalid,
+            parse_proxy_header(&v2_raw(2, 0x11, &[0u8; 12]))
+        );
+        assert_eq!(
+            ParsedProxyHeader::Invalid,
+            parse_proxy_header(&v2_raw(1, 0x41, &[0u8; 12]))
+        );
+        assert_eq!(
+            ParsedProxyHeader::Invalid,
+            parse_proxy_header(&v2_raw(1, 0x11, &[0u8; 11]))
+        );
+        assert_eq!(
+            ParsedProxyHeader::Invalid,
+            parse_proxy_header(&v2_raw(1, 0x21, &[0u8; 35]))
+        );
+        assert_eq!(
+            ParsedProxyHeader::Invalid,
+            parse_proxy_header(&v2_raw(1, 0x31, &[0u8; 10]))
+        );
+    }
+
+    #[test]
+    fn test_parse_what_an_upstream_sends() {
+        for version in [ProxyProtocolVersion::V1, ProxyProtocolVersion::V2] {
+            for (source, destination, expected) in [
+                ("192.0.2.1:56324", "198.51.100.1:443", "192.0.2.1:56324"),
+                (
+                    "[2001:db8::1]:4000",
+                    "[2001:db8::2]:443",
+                    "[2001:db8::1]:4000",
+                ),
+                (
+                    "[::ffff:192.0.2.1]:56324",
+                    "[::ffff:198.51.100.1]:443",
+                    "192.0.2.1:56324",
+                ),
+                (
+                    "192.0.2.1:56324",
+                    "[2001:db8::2]:443",
+                    "[::ffff:192.0.2.1]:56324",
+                ),
+            ] {
+                let header = new_proxy_protocol_header(
+                    version,
+                    Some((addr(source), addr(destination))),
+                );
+                let mut buf = header.to_vec();
+                buf.extend_from_slice(b"GET / HTTP/1.1\r\n\r\n");
+                assert_eq!(
+                    ParsedProxyHeader::Header {
+                        address: proxied_addr(expected),
+                        len: header.len(),
+                        tlvs: None,
+                    },
+                    parse_proxy_header(&buf),
+                    "{version:?} {source} {destination}"
+                );
+            }
+            let header = new_proxy_protocol_header(version, None);
+            assert_eq!(
+                ParsedProxyHeader::Header {
+                    address: ProxyHeaderAddress::Local,
+                    len: header.len(),
+                    tlvs: None,
+                },
+                parse_proxy_header(&header),
+                "{version:?}"
+            );
+        }
+
+        // UDP v2 DGRAM header also decodes cleanly.
+        let udp_hdr = new_udp_proxy_protocol_v2_header(Some((
+            addr("192.0.2.10:5000"),
+            addr("198.51.100.2:53"),
+        )));
+        assert_eq!(
+            ParsedProxyHeader::Header {
+                address: proxied_addr("192.0.2.10:5000"),
+                len: udp_hdr.len(),
+                tlvs: None,
+            },
+            parse_proxy_header(&udp_hdr)
+        );
+    }
+
+    #[test]
+    fn test_parse_v2_tlvs_across_families() {
+        let mut raw_tlvs = Vec::new();
+        raw_tlvs.extend_from_slice(&tlv(PP2_TYPE_ALPN, b"h2"));
+        raw_tlvs
+            .extend_from_slice(&tlv(PP2_TYPE_AUTHORITY, b"api.example.com"));
+        raw_tlvs.extend_from_slice(&tlv(PP2_TYPE_UNIQUE_ID, b"req-xyz"));
+        raw_tlvs.extend_from_slice(&tlv(
+            PP2_TYPE_AWS,
+            &[
+                PP2_SUBTYPE_AWS_VPCE_ID,
+                b'v',
+                b'p',
+                b'c',
+                b'e',
+                b'-',
+                b'9',
+                b'9',
+                b'9',
+            ],
+        ));
+        let expected = Arc::new(ProxyProtocolTlvs {
+            alpn: Some("h2".to_string()),
+            authority: Some("api.example.com".to_string()),
+            unique_id: Some("req-xyz".to_string()),
+            aws_vpce_id: Some("vpce-999".to_string()),
+            ..Default::default()
+        });
+
+        let mut tcp4_payload = vec![192, 0, 2, 10, 198, 51, 100, 1];
+        tcp4_payload.extend_from_slice(&44444u16.to_be_bytes());
+        tcp4_payload.extend_from_slice(&443u16.to_be_bytes());
+        tcp4_payload.extend_from_slice(&raw_tlvs);
+        let tcp4 = v2_raw(1, 0x11, &tcp4_payload);
+        assert_eq!(
+            ParsedProxyHeader::Header {
+                address: proxied_addr("192.0.2.10:44444"),
+                len: tcp4.len(),
+                tlvs: Some(expected.clone()),
+            },
+            parse_proxy_header(&tcp4)
+        );
+
+        let mut tcp6_payload = vec![0u8; 36];
+        tcp6_payload[..16].copy_from_slice(
+            &"2001:db8::2".parse::<Ipv6Addr>().unwrap().octets(),
+        );
+        tcp6_payload[32..34].copy_from_slice(&5000u16.to_be_bytes());
+        tcp6_payload.extend_from_slice(&tlv(PP2_TYPE_NETNS, b"netns-a"));
+        let tcp6 = v2_raw(1, 0x21, &tcp6_payload);
+        assert_eq!(
+            ParsedProxyHeader::Header {
+                address: proxied_addr("[2001:db8::2]:5000"),
+                len: tcp6.len(),
+                tlvs: Some(Arc::new(ProxyProtocolTlvs {
+                    netns: Some("netns-a".to_string()),
+                    ..Default::default()
+                })),
+            },
+            parse_proxy_header(&tcp6)
+        );
+
+        for (command, family, prefix_len) in
+            [(0, 0x00, 0), (1, 0x00, 0), (1, 0x31, 216)]
+        {
+            let mut body = vec![0u8; prefix_len];
+            body.extend_from_slice(&raw_tlvs);
+            let hdr = v2_raw(command, family, &body);
+            assert_eq!(
+                ParsedProxyHeader::Header {
+                    address: ProxyHeaderAddress::Local,
+                    len: hdr.len(),
+                    tlvs: Some(expected.clone()),
+                },
+                parse_proxy_header(&hdr)
+            );
+        }
+
+        let mut bad_payload = vec![192, 0, 2, 10, 198, 51, 100, 1];
+        bad_payload.extend_from_slice(&44444u16.to_be_bytes());
+        bad_payload.extend_from_slice(&443u16.to_be_bytes());
+        bad_payload.extend_from_slice(&[PP2_TYPE_AUTHORITY, 0x00, 0x05, b'a']);
+        assert_eq!(
+            ParsedProxyHeader::Invalid,
+            parse_proxy_header(&v2_raw(1, 0x11, &bad_payload))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_connect_l4_stream_applies_socket_options_and_vectored_writes()
+    {
+        use crate::new_tcp_keepalive;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local = listener.local_addr().unwrap();
+        let keepalive = new_tcp_keepalive(
+            Some(Duration::from_secs(30)),
+            Some(Duration::from_secs(10)),
+            Some(4),
+            None,
+        );
+        let options = L4ConnectOptions {
+            connection_timeout: Some(Duration::from_secs(5)),
+            tcp_recv_buf: Some(32 * 1024),
+            tcp_fast_open: true,
+            tcp_nodelay: true,
+            tcp_keepalive: keepalive.as_ref(),
+        };
+
+        let header = new_proxy_protocol_header(
+            ProxyProtocolVersion::V2,
+            Some((addr("192.0.2.1:56324"), addr("198.51.100.1:443"))),
+        );
+        let peeked = b"\x16\x03\x01hello";
+        let conn = match connect_l4_stream(
+            &PeerAddr::Inet(local),
+            options,
+            &[header.as_slice(), peeked],
+        )
+        .await
+        {
+            Ok(conn) => conn,
+            Err(e) if e.to_string().contains("TCP_FASTOPEN_CONNECT") => {
+                let mut fallback_opts = options;
+                fallback_opts.tcp_fast_open = false;
+                connect_l4_stream(
+                    &PeerAddr::Inet(local),
+                    fallback_opts,
+                    &[header.as_slice(), peeked],
+                )
+                .await
+                .unwrap()
+            },
+            Err(e) => panic!("{e}"),
+        };
+        let ConnectedL4Stream::Tcp(tcp) = conn else {
+            panic!("expected TCP stream");
+        };
+        assert_eq!(true, tcp.nodelay().unwrap());
+        drop(tcp);
+
+        let (mut accepted, _) = listener.accept().await.unwrap();
+        let mut received = Vec::new();
+        accepted.read_to_end(&mut received).await.unwrap();
+        let mut expected = header.to_vec();
+        expected.extend_from_slice(peeked);
+        assert_eq!(expected, received);
+
+        // With empty `initial_writes`, even `tcp_fast_open: true` must perform a
+        // real handshake instead of deferring SYN and fail against a closed port.
+        let closed_port = {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap()
+        };
+        let err = connect_l4_stream(&PeerAddr::Inet(closed_port), options, &[])
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(ErrorType::ConnectRefused, err.etype);
     }
 }

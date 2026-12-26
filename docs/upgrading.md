@@ -101,7 +101,12 @@ What is on `main` and in no release yet.
     `{pp_*}`, etc.), `proxy_protocol` (TCP), and `send_proxy_protocol` (`v1`/`v2`
     on TCP; `v2` `DGRAM` header `0x12`/`0x22` on UDP). Under `tls-rustls`, stream `tls_cipher_list` / `tls_ciphersuites` /
     `tls_min_version` / `tls_max_version` are rejected at config validation,
-    matching `[servers.*]`. See [pingap-proxy](../pingap-proxy/README.md).
+    matching `[servers.*]`. TCP stream upstreams also honor the target
+    upstream's `tcp_recv_buf`, `tcp_fast_open`, and `tcp_keepalive`
+    (`tcp_idle` / `tcp_interval` / `tcp_probe_count`) options, and record
+    circuit-breaker connect success only after outbound PROXY protocol headers
+    and initial peeked/datagram bytes are sent (while UDP retry/failover now
+    checks shutdown watch state consistently). See [pingap-proxy](../pingap-proxy/README.md).
   - `[servers.*]` adds `tls_client_crl` (mTLS CRL verification across OpenSSL
     and rustls), pre-TLS `allow_ips` / `deny_ips`, `min_send_rate`,
     `total_drain_timeout`, and `keepalive_request_limit`.
@@ -327,8 +332,9 @@ What is on `main` and in no release yet.
   opt-out.
 - **pingap-upstream**: adds `prepare_upstreams` and `PreparedUpstreams` for
   two-phase live upstream reloads (in-place Endpoint Refresh and
-  state-migrating Upstream Rebuild), adds `Upstream::select_udp_peer`, adds
-  `BackendStats::with_slow_threshold`,
+  state-migrating Upstream Rebuild), adds `TcpPeer.tcp_fast_open` (`Option<bool>`,
+  populated by `Upstream::select_tcp_peer` / `select_udp_peer`), adds
+  `Upstream::select_udp_peer`, adds `BackendStats::with_slow_threshold`,
   `BackendStats::slow_threshold`, `BackendStats::on_response_with_latency`,
   and a `slow_threshold` parameter to `BackendStats::matches_config`, and
   replaces the public `Upstream.key` field with `Upstream::key(&self) -> String`.
@@ -337,7 +343,12 @@ What is on `main` and in no release yet.
   `Option<AddrStr>` (stack-inlined up to 45 bytes with
   `Deref<Target = str>`), `get_remote_addr_str` is available alongside
   `get_remote_addr` to avoid per-request `String` allocations,
-  `new_udp_proxy_protocol_v2_header` is added,
+  `new_udp_proxy_protocol_v2_header` and unified inbound/outbound PROXY
+  protocol v1/v2 parsing and vectored Layer 4 connection helpers are added
+  (`MAX_PROXY_PROTOCOL_HEADER_LEN`, `ProxyProtocolTimeouts`,
+  `ProxyHeaderAddress`, `ParsedProxyHeader`, `parse_proxy_header`,
+  `read_proxy_header`, `ConnectedL4Stream`, `L4ConnectOptions`, and
+  `connect_l4_stream`),
   `UpstreamInfo.address` is `Arc<str>` (like `location` and `name`),
   `UpstreamInfo` adds `header_wait_started_at: Option<Instant>`,
   `UpstreamInstance` adds default `on_response_with_latency`, `slow_threshold`,

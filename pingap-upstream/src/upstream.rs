@@ -524,6 +524,7 @@ pub struct TcpPeer {
     pub connection_timeout: Option<Duration>,
     pub tcp_keepalive: Option<TcpKeepalive>,
     pub tcp_recv_buf: Option<usize>,
+    pub tcp_fast_open: Option<bool>,
     pub send_proxy_protocol: Option<ProxyProtocolVersion>,
     #[debug(skip)]
     pub inflight: Option<InflightGuard>,
@@ -3039,6 +3040,7 @@ impl Upstream {
             connection_timeout: self.connection_timeout,
             tcp_keepalive: self.tcp_keepalive.clone(),
             tcp_recv_buf: self.tcp_recv_buf,
+            tcp_fast_open: self.tcp_fast_open,
             send_proxy_protocol: self.send_proxy_protocol,
             inflight: counted.map(InflightGuard::new),
         })
@@ -3667,6 +3669,7 @@ mod tests {
                 tcp_probe_count: Some(100),
                 tcp_interval: Some(Duration::from_secs(60)),
                 tcp_recv_buf: Some(bytesize::ByteSize(1024)),
+                tcp_fast_open: Some(true),
                 ..Default::default()
             },
             None,
@@ -3691,6 +3694,10 @@ mod tests {
             format!("{:?}", up.tcp_keepalive)
         );
         assert_eq!("Some(1024)", format!("{:?}", up.tcp_recv_buf));
+        let peer = up.select_tcp_peer(None, &[], false).unwrap();
+        assert_eq!(Some(true), peer.tcp_fast_open);
+        assert_eq!(Some(1024), peer.tcp_recv_buf);
+        assert!(peer.tcp_keepalive.is_some());
     }
 
     #[tokio::test]

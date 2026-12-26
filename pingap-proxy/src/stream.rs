@@ -21,6 +21,7 @@
 //! the SNI hostname without terminating TLS, selects the target upstream, and
 //! replays all peeked ClientHello bytes verbatim after connecting.
 
+use super::l4_dial::{L4SessionLease, TcpDialRequest, dial_tcp_stream};
 use super::proxy_protocol::{
     self, IpAllowCheck, PreTls, ProxyProtocolTlvStore,
 };
@@ -42,21 +43,22 @@ use pingap_core::ja4::{
     ClientHelloRef, MAX_CLIENT_HELLO_SIZE, extract_sni, read_client_hello_ref,
 };
 use pingap_core::{
-    AddrStr, ProxyProtocolTlvs, ProxyProtocolVersion, RecentEvent,
-    RecentEventKind, TlsClientCert, TlsHandshakeInfo, TlsHandshakeState,
-    UpstreamInstance, is_trusted_proxy, new_proxy_protocol_header,
-    new_tcp_keepalive, now_ms, record_recent_event, unix_socket_path,
+    AddrStr, ConnectedL4Stream, ProxyProtocolTlvs, ProxyProtocolVersion,
+    RecentEvent, RecentEventKind, TlsClientCert, TlsHandshakeInfo,
+    TlsHandshakeState, is_trusted_proxy, new_tcp_keepalive, now_ms,
+    record_recent_event, unix_socket_path,
 };
 use pingap_logger::{
     StreamLogContext, StreamLogger, parse_access_log_directive,
 };
 use pingap_performance::{stream_connection_close, stream_connection_open};
-use pingap_upstream::{TcpPeer, Upstream, UpstreamProvider};
+#[cfg(test)]
+use pingap_upstream::Upstream;
+use pingap_upstream::UpstreamProvider;
 use pingap_util::IpRules;
 use pingora::apps::ServerApp;
 use pingora::listeners::{ListenerConfig, TcpSocketOptions};
 use pingora::protocols::l4::ext::TcpKeepalive;
-use pingora::protocols::l4::socket::SocketAddr as BackendAddr;
 use pingora::protocols::l4::stream::{L4BufferSettings, Stream as L4Stream};
 use pingora::protocols::{GetSocketDigest, IO, Stream};
 use pingora::server::ShutdownWatch;
@@ -69,17 +71,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+#[cfg(test)]
 use tokio::net::TcpStream;
-#[cfg(unix)]
-use tokio::net::UnixStream;
 use tokio::sync::mpsc::Sender;
-use tokio::time::{Instant as TokioInstant, timeout, timeout_at};
+#[cfg(test)]
+use tokio::time::timeout;
+use tokio::time::{Instant as TokioInstant, timeout_at};
 use tracing::{debug, info, warn};
 
 static STREAM_ACCESS_TARGET: &str = "pingap::stream_access";
-const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_SNI_READ_TIMEOUT: Duration = Duration::from_secs(5);
-pub(crate) const MAX_CONNECT_ATTEMPTS: usize = 3;
 const MAX_PEEK_BYTES: usize = MAX_CLIENT_HELLO_SIZE + 2048;
 const INITIAL_RELAY_BUF_SIZE: usize = 2 * 1024;
 const RELAY_BUF_SIZE: usize = 16 * 1024;
@@ -333,32 +334,6 @@ pub(crate) fn try_acquire_connection(
     }
 }
 
-/// Ensures `upstream.completed()` runs once when a dial attempt incremented
-/// `Upstream::processing`.
-pub(crate) struct UpstreamProcessingGuard {
-    pub(crate) upstream: Option<Arc<Upstream>>,
-}
-
-impl UpstreamProcessingGuard {
-    pub(crate) fn new() -> Self {
-        Self { upstream: None }
-    }
-
-    pub(crate) fn arm(&mut self, upstream: Arc<Upstream>) {
-        if self.upstream.is_none() {
-            self.upstream = Some(upstream);
-        }
-    }
-}
-
-impl Drop for UpstreamProcessingGuard {
-    fn drop(&mut self) {
-        if let Some(upstream) = self.upstream.take() {
-            upstream.completed();
-        }
-    }
-}
-
 #[derive(Default)]
 struct StreamPeek {
     sni: Option<String>,
@@ -420,75 +395,6 @@ async fn peek_client_hello<R: AsyncRead + Unpin>(
     }
 }
 
-enum ConnectedUpstream {
-    Tcp(TcpStream),
-    #[cfg(unix)]
-    Unix(UnixStream),
-}
-
-impl ConnectedUpstream {
-    async fn connect(
-        addr: &BackendAddr,
-        dur: Duration,
-    ) -> std::io::Result<Self> {
-        match addr {
-            BackendAddr::Inet(socket_addr) => {
-                let tcp = timeout(dur, TcpStream::connect(socket_addr))
-                    .await
-                    .map_err(|_| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::TimedOut,
-                            "upstream tcp connect timeout",
-                        )
-                    })??;
-                let _ = tcp.set_nodelay(true);
-                Ok(Self::Tcp(tcp))
-            },
-            #[cfg(unix)]
-            BackendAddr::Unix(unix_addr) => {
-                let path = unix_addr.as_pathname().ok_or_else(|| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "unnamed unix socket",
-                    )
-                })?;
-                let unix = timeout(dur, UnixStream::connect(path))
-                    .await
-                    .map_err(|_| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::TimedOut,
-                            "upstream unix connect timeout",
-                        )
-                    })??;
-                Ok(Self::Unix(unix))
-            },
-        }
-    }
-
-    async fn write_all_timed(
-        &mut self,
-        data: &[u8],
-        dur: Duration,
-    ) -> std::io::Result<()> {
-        if data.is_empty() {
-            return Ok(());
-        }
-        let fut = async {
-            match self {
-                Self::Tcp(s) => s.write_all(data).await,
-                #[cfg(unix)]
-                Self::Unix(s) => s.write_all(data).await,
-            }
-        };
-        timeout(dur, fut).await.map_err(|_| {
-            std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "upstream initial write timeout",
-            )
-        })?
-    }
-}
-
 fn stream_addrs<S: GetSocketDigest + ?Sized>(
     stream: &S,
 ) -> (Option<SocketAddr>, Option<SocketAddr>) {
@@ -498,136 +404,6 @@ fn stream_addrs<S: GetSocketDigest + ?Sized>(
     let peer = digest.peer_addr().and_then(|addr| addr.as_inet()).copied();
     let local = digest.local_addr().and_then(|addr| addr.as_inet()).copied();
     (peer, local)
-}
-
-enum DialStep {
-    Connected(ConnectedUpstream),
-    RetryBackend,
-}
-
-async fn connect_and_prepare_peer(
-    upstream: &Arc<Upstream>,
-    runtime: &StreamRuntime,
-    peer: &TcpPeer,
-    client_addr: Option<SocketAddr>,
-    local_addr: Option<SocketAddr>,
-    peeked_bytes: &[u8],
-) -> DialStep {
-    let dur = runtime
-        .connect_timeout
-        .or(peer.connection_timeout)
-        .unwrap_or(DEFAULT_CONNECT_TIMEOUT);
-
-    let mut conn = match ConnectedUpstream::connect(&peer.addr, dur).await {
-        Ok(conn) => {
-            upstream.record_tcp_connect_result(&peer.addr_str, true);
-            conn
-        },
-        Err(err) => {
-            debug!(
-                target: LOG_TARGET,
-                stream = runtime.name,
-                backend = %peer.addr_str,
-                error = %err,
-                "l4 upstream connect failed"
-            );
-            upstream.record_tcp_connect_result(&peer.addr_str, false);
-            return DialStep::RetryBackend;
-        },
-    };
-
-    if let Some(ver) = runtime.send_proxy_protocol.or(peer.send_proxy_protocol)
-    {
-        let header =
-            new_proxy_protocol_header(ver, client_addr.zip(local_addr));
-        if let Err(err) = conn.write_all_timed(header.as_slice(), dur).await {
-            debug!(
-                target: LOG_TARGET,
-                stream = runtime.name,
-                backend = %peer.addr_str,
-                error = %err,
-                "send outbound proxy protocol fail"
-            );
-            upstream.record_tcp_connect_result(&peer.addr_str, false);
-            return DialStep::RetryBackend;
-        }
-    }
-
-    if let Err(err) = conn.write_all_timed(peeked_bytes, dur).await {
-        debug!(
-            target: LOG_TARGET,
-            stream = runtime.name,
-            backend = %peer.addr_str,
-            error = %err,
-            "replay peeked client bytes fail"
-        );
-        upstream.record_tcp_connect_result(&peer.addr_str, false);
-        return DialStep::RetryBackend;
-    }
-    DialStep::Connected(conn)
-}
-
-struct DialSuccess {
-    stream: ConnectedUpstream,
-    peer: TcpPeer,
-    connect_time_ms: u64,
-    _processing: UpstreamProcessingGuard,
-}
-
-async fn dial_upstream(
-    upstream: &Arc<Upstream>,
-    runtime: &StreamRuntime,
-    client_addr: Option<SocketAddr>,
-    local_addr: Option<SocketAddr>,
-    peeked_bytes: &[u8],
-    shutdown: &ShutdownWatch,
-) -> std::result::Result<DialSuccess, &'static str> {
-    let client_ip = client_addr.map(|addr| AddrStr::from(addr.ip()));
-    let attempts = upstream.backend_count().clamp(1, MAX_CONNECT_ATTEMPTS);
-    let mut failed = Vec::with_capacity(attempts);
-    let mut processing = UpstreamProcessingGuard::new();
-
-    for attempt in 0..attempts {
-        if *shutdown.borrow() {
-            return Err("shutdown");
-        }
-        let bump = processing.upstream.is_none() && attempt == 0;
-        let Some(peer) =
-            upstream.select_tcp_peer(client_ip.as_deref(), &failed, bump)
-        else {
-            return Err(if failed.is_empty() {
-                "no_healthy_backend"
-            } else {
-                "connect_failed"
-            });
-        };
-        if bump {
-            processing.arm(upstream.clone());
-        }
-        let connect_started = Instant::now();
-        match connect_and_prepare_peer(
-            upstream,
-            runtime,
-            &peer,
-            client_addr,
-            local_addr,
-            peeked_bytes,
-        )
-        .await
-        {
-            DialStep::Connected(conn) => {
-                return Ok(DialSuccess {
-                    stream: conn,
-                    peer,
-                    connect_time_ms: connect_started.elapsed().as_millis()
-                        as u64,
-                    _processing: processing,
-                });
-            },
-            DialStep::RetryBackend => failed.push(peer.addr_str.to_string()),
-        }
-    }
-    Err("connect_failed")
 }
 
 struct ByteCounterGuard<'a> {
@@ -1022,19 +798,19 @@ pub struct StreamApp {
 
 async fn relay_to_connected<D: AsyncRead + AsyncWrite + Unpin>(
     down: D,
-    conn: ConnectedUpstream,
+    conn: ConnectedL4Stream,
     options: RelayOptions,
     tx_bytes: &AtomicU64,
     rx_bytes: &AtomicU64,
 ) -> &'static str {
     match conn {
-        ConnectedUpstream::Tcp(up) => {
+        ConnectedL4Stream::Tcp(up) => {
             let (up_r, up_w) = up.into_split();
             relay_split_streams(down, up_r, up_w, options, tx_bytes, rx_bytes)
                 .await
         },
         #[cfg(unix)]
-        ConnectedUpstream::Unix(up) => {
+        ConnectedL4Stream::Unix(up) => {
             let (up_r, up_w) = up.into_split();
             relay_split_streams(down, up_r, up_w, options, tx_bytes, rx_bytes)
                 .await
@@ -1197,55 +973,6 @@ impl StreamApp {
         Ok(peek)
     }
 
-    async fn dial_with_fallback(
-        &self,
-        runtime: &StreamRuntime,
-        target: &str,
-        params: &RelayParams<'_>,
-        shutdown: &ShutdownWatch,
-        state: &mut StreamRunState,
-    ) -> std::result::Result<DialSuccess, &'static str> {
-        let primary_err = match self.upstream_provider.get(target) {
-            Some(upstream) => {
-                match dial_upstream(
-                    &upstream,
-                    runtime,
-                    params.client_addr,
-                    params.local_addr,
-                    params.peeked_bytes,
-                    shutdown,
-                )
-                .await
-                {
-                    Ok(dial) => return Ok(dial),
-                    Err(reason) => reason,
-                }
-            },
-            None => "upstream_not_found",
-        };
-        if primary_err == "shutdown" {
-            return Err(primary_err);
-        }
-        let fallback = runtime.fallback_upstream.as_str();
-        if fallback.is_empty() || fallback == target {
-            return Err(primary_err);
-        }
-        fallback.clone_into(&mut state.upstream);
-        let Some(fallback_upstream) = self.upstream_provider.get(fallback)
-        else {
-            return Err("upstream_not_found");
-        };
-        dial_upstream(
-            &fallback_upstream,
-            runtime,
-            params.client_addr,
-            params.local_addr,
-            params.peeked_bytes,
-            shutdown,
-        )
-        .await
-    }
-
     async fn connect_and_relay<D: AsyncRead + AsyncWrite + Unpin>(
         &self,
         down: D,
@@ -1258,28 +985,35 @@ impl StreamApp {
         else {
             return "no_route";
         };
-        target.clone_into(&mut state.upstream);
-
-        let dial = match self
-            .dial_with_fallback(runtime, target, &params, shutdown, state)
-            .await
+        let outcome = match dial_tcp_stream(
+            self.upstream_provider.as_ref(),
+            TcpDialRequest {
+                runtime,
+                primary_upstream: target,
+                client_addr: params.client_addr,
+                local_addr: params.local_addr,
+                initial_payload: params.peeked_bytes,
+                shutdown,
+            },
+        )
+        .await
         {
-            Ok(dial) => dial,
-            Err(reason) => return reason,
+            Ok(outcome) => outcome,
+            Err(fail) => {
+                fail.upstream_name.clone_into(&mut state.upstream);
+                return fail.as_tag();
+            },
         };
+
+        let (conn, _, resolved_upstream, lease) = outcome.into_parts();
+        resolved_upstream.clone_into(&mut state.upstream);
         state
             .tx_bytes
             .fetch_add(params.peeked_bytes.len() as u64, Ordering::Relaxed);
-        state.backend.push_str(&dial.peer.addr_str);
-        state.connect_time_ms = Some(dial.connect_time_ms);
+        state.backend.push_str(&lease.peer.addr_str);
+        state.connect_time_ms = Some(lease.connect_time_ms);
 
-        let DialSuccess {
-            stream: conn,
-            peer: _peer,
-            connect_time_ms: _,
-            _processing,
-        } = dial;
-        relay_to_connected(
+        let result = relay_to_connected(
             down,
             conn,
             RelayOptions {
@@ -1290,7 +1024,9 @@ impl StreamApp {
             &state.tx_bytes,
             &state.rx_bytes,
         )
-        .await
+        .await;
+        let _: L4SessionLease = lease;
+        result
     }
 
     async fn relay_stream(
@@ -2663,37 +2399,68 @@ mod tests {
         )
         .unwrap();
 
-        // Direct check: replay failure on the bad peer yields `RetryBackend`.
+        // Direct check: replay failure on the bad backend aborts with ConnectFailed
+        // after dialing it.
+        let (_tx, shutdown) = tokio::sync::watch::channel(false);
         let bad_upstream =
             make_upstream("peek_replay_bad", &[bad_addr.to_string()], None);
-        let bad_peer = bad_upstream
-            .select_tcp_peer(None, &[], false)
-            .expect("bad_peer");
+        let bad_provider = StaticUpstreams(AHashMap::from([(
+            "bad".to_string(),
+            bad_upstream,
+        )]));
+        let bad_runtime = StreamRuntime::try_from_conf(
+            "peek_replay_bad",
+            &StreamConf {
+                addr: "127.0.0.1:0".to_string(),
+                upstream: Some("bad".to_string()),
+                connect_timeout: Some(Duration::from_secs(2)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert_eq!(
             true,
-            matches!(
-                connect_and_prepare_peer(
-                    &upstream, &runtime, &bad_peer, None, None, &payload,
-                )
-                .await,
-                DialStep::RetryBackend
+            dial_tcp_stream(
+                &bad_provider,
+                TcpDialRequest {
+                    runtime: &bad_runtime,
+                    primary_upstream: "bad",
+                    client_addr: None,
+                    local_addr: None,
+                    initial_payload: &payload,
+                    shutdown: &shutdown,
+                },
             )
+            .await
+            .is_err()
         );
         assert_eq!(true, bad_accepts.load(Ordering::Relaxed) >= 1);
 
-        // Failover check: `dial_upstream` fails over past the bad peer and
+        // Failover check: `dial_tcp_stream` fails over past the bad peer and
         // delivers `peeked_bytes` to the healthy backend.
-        let (_tx, shutdown) = tokio::sync::watch::channel(false);
         let prev_bad_accepts = bad_accepts.load(Ordering::Relaxed);
+        let up_provider = StaticUpstreams(AHashMap::from([(
+            "up".to_string(),
+            upstream.clone(),
+        )]));
         for _ in 0..8 {
-            let dial = dial_upstream(
-                &upstream, &runtime, None, None, &payload, &shutdown,
+            let dial = dial_tcp_stream(
+                &up_provider,
+                TcpDialRequest {
+                    runtime: &runtime,
+                    primary_upstream: "up",
+                    client_addr: None,
+                    local_addr: None,
+                    initial_payload: &payload,
+                    shutdown: &shutdown,
+                },
             )
             .await
-            .expect("dial_upstream should fail over to healthy backend");
-            assert_eq!(good_addr.to_string(), &*dial.peer.addr_str);
+            .expect("dial_tcp_stream should fail over to healthy backend");
+            assert_eq!(good_addr.to_string(), &*dial.peer().addr_str);
             let mut reply = Vec::new();
-            let ConnectedUpstream::Tcp(mut conn) = dial.stream else {
+            let (conn, _, _, _lease) = dial.into_parts();
+            let ConnectedL4Stream::Tcp(mut conn) = conn else {
                 panic!("expected tcp upstream");
             };
             conn.read_to_end(&mut reply).await.unwrap();
@@ -3193,7 +2960,7 @@ mod tests {
         });
 
         let unix = loop {
-            match UnixStream::connect(&sock_path).await {
+            match tokio::net::UnixStream::connect(&sock_path).await {
                 Ok(stream) => break stream,
                 Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
             }
@@ -4634,24 +4401,22 @@ mod tests {
             terminated_tls: false,
         };
         let (_, shutdown_live) = tokio::sync::watch::channel(false);
-        let mut state_both_fail = StreamRunState {
-            upstream: "sni_primary".to_string(),
-            ..Default::default()
-        };
-        assert_eq!(
-            Err("connect_failed"),
-            app_dead
-                .dial_with_fallback(
-                    &runtime,
-                    "sni_primary",
-                    &params,
-                    &shutdown_live,
-                    &mut state_both_fail,
-                )
-                .await
-                .map(|_| ())
-        );
-        assert_eq!("sni_backup", state_both_fail.upstream);
+        let err_both_fail = dial_tcp_stream(
+            &*app_dead.upstream_provider,
+            TcpDialRequest {
+                runtime: &runtime,
+                primary_upstream: "sni_primary",
+                client_addr: params.client_addr,
+                local_addr: params.local_addr,
+                initial_payload: params.peeked_bytes,
+                shutdown: &shutdown_live,
+            },
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!("connect_failed", err_both_fail.as_tag());
+        assert_eq!("sni_backup", err_both_fail.upstream_name);
 
         // Shutdown abort must NOT fail over to `sni_backup`.
         let (fb2_addr, fb2_task) = spawn_tagged_tcp_echo(b"FB2:").await;
@@ -4670,23 +4435,22 @@ mod tests {
             Arc::new(StaticUpstreams(up_map2)),
         );
         let (sd_tx, sd_rx) = tokio::sync::watch::channel(true);
-        let mut state_sd = StreamRunState {
-            upstream: "sni_primary".to_string(),
-            ..Default::default()
-        };
-        assert_eq!(
-            Err("shutdown"),
-            app2.dial_with_fallback(
-                &runtime,
-                "sni_primary",
-                &params,
-                &sd_rx,
-                &mut state_sd,
-            )
-            .await
-            .map(|_| ())
-        );
-        assert_eq!("sni_primary", state_sd.upstream);
+        let err_sd = dial_tcp_stream(
+            &*app2.upstream_provider,
+            TcpDialRequest {
+                runtime: &runtime,
+                primary_upstream: "sni_primary",
+                client_addr: params.client_addr,
+                local_addr: params.local_addr,
+                initial_payload: params.peeked_bytes,
+                shutdown: &sd_rx,
+            },
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!("shutdown", err_sd.as_tag());
+        assert_eq!("sni_primary", err_sd.upstream_name);
         drop(sd_tx);
         fb2_task.abort();
     }

@@ -44,6 +44,7 @@ libc = { workspace = true }
 nix = { workspace = true }
 
 [dev-dependencies]
+bytesize = { workspace = true }
 pretty_assertions = { workspace = true }
 tempfile = { workspace = true }
 tokio-test = { workspace = true }

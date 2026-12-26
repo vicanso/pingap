@@ -4416,6 +4416,7 @@ dependencies = [
  "async-trait",
  "bstr",
  "bytes",
+ "bytesize",
  "criterion",
  "http",
  "itoa",

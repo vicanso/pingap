@@ -20,6 +20,7 @@ mod cache;
 mod error_template;
 mod headers;
 mod ja4;
+mod l4_dial;
 mod proxy_protocol;
 mod registry;
 mod server;
