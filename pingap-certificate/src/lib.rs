@@ -275,10 +275,9 @@ impl Certificate {
     }
 }
 
-#[cfg(feature = "tls-rustls")]
-pub use client_auth::DynamicRustlsClientVerifier;
 pub use client_auth::{
-    ClientAuthMode, ClientAuthPolicy, CompiledClientAuth, ListenerClientAuth,
+    ClientAuthPolicy, ListenerClientAuth, ListenerClientAuthConf,
+    PreparedClientAuth, TlsAccessError,
 };
 pub use dynamic_certificate::*;
 pub use loaded_certificate::LoadedCertificate;
@@ -291,10 +290,7 @@ pub use rcgen;
 pub use self_signed::new_self_signed_certificate_validity_service;
 #[cfg(feature = "tls-rustls")]
 pub use tls_backend::default_crypto_provider;
-pub use tls_backend::{
-    install_default_crypto_provider, validate_certificates_tls_for_backend,
-    validate_servers_tls_for_backend, validate_streams_tls_for_backend,
-};
+pub use tls_backend::{install_default_crypto_provider, validate_tls_config};
 pub use tls_certificate::TlsCertificate;
 pub use validity_checker::new_certificate_validity_service;
 
@@ -528,14 +524,16 @@ pub trait CertificateProvider: Send + Sync {
     /// Returns whether any loaded certificate carries a per-certificate client
     /// authentication override (`tls_client_ca` or `tls_client_auth = "none"`).
     fn has_client_auth_overrides(&self) -> bool {
-        self.list().values().any(|cert| cert.client_auth.is_some())
+        self.list()
+            .values()
+            .any(|cert| cert.has_client_auth_override())
     }
 }
 
 /// Resolves the effective [`ClientAuthPolicy`] for `host_or_sni` (normalized
 /// lowercase, empty/missing maps to `"*"`) by checking per-certificate overrides
 /// in `provider` first and falling back to `listener_policy`.
-pub fn resolve_host_client_auth(
+pub(crate) fn resolve_host_client_auth(
     provider: &dyn CertificateProvider,
     listener_policy: &ClientAuthPolicy,
     host_or_sni: Option<&str>,
@@ -601,7 +599,7 @@ fn certificate_domain_keys(
 /// Ensures certificates sharing any domain (or the default `*` slot, such as an
 /// ECDSA + RSA dual-certificate pair) declare identical client authentication
 /// overrides (`tls_client_ca`, `tls_client_auth`, `tls_client_crl`).
-pub fn validate_dual_certificate_client_auth(
+pub(crate) fn validate_dual_certificate_client_auth(
     certificates: &std::collections::HashMap<
         String,
         pingap_config::CertificateConf,
@@ -611,19 +609,21 @@ pub fn validate_dual_certificate_client_auth(
         certificates.iter().collect();
     entries.sort_by_key(|(a, _)| *a);
 
-    let mut seen: std::collections::HashMap<String, (&str, Option<u128>)> =
-        std::collections::HashMap::new();
+    let mut seen: std::collections::HashMap<
+        String,
+        (&str, Option<pingap_core::TlsHandshakeState>),
+    > = std::collections::HashMap::new();
     for (name, conf) in entries {
-        let override_id =
-            client_auth::certificate_client_auth_override_id(name, conf)?;
+        let override_token =
+            client_auth::certificate_client_auth_override_token(name, conf)?;
         for domain in certificate_domain_keys(conf) {
             match seen.entry(domain) {
                 std::collections::hash_map::Entry::Vacant(slot) => {
-                    slot.insert((name.as_str(), override_id));
+                    slot.insert((name.as_str(), override_token));
                 },
                 std::collections::hash_map::Entry::Occupied(slot) => {
-                    let (other_name, other_id) = *slot.get();
-                    if other_id != override_id {
+                    let (other_name, other_token) = *slot.get();
+                    if other_token != override_token {
                         let domain = slot.key();
                         return Err(Error::Invalid {
                             category: "client_auth".to_string(),

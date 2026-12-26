@@ -15,7 +15,7 @@ A bounded, ephemeral association between a client socket address and a selected 
 _Avoid_: UDP connection, persistent NAT entry
 
 **Client Auth Policy**:
-The client-certificate verification rule (required, optional, or disabled, together with its trust anchors and revocation list) bound to a TLS handshake from the SNI-matched certificate or the listener's default, and enforced against cross-domain HTTP/2 connection reuse.
+The client-certificate verification rule (required, optional, or disabled, together with its trust anchors and revocation list) bound to a TLS handshake from the SNI-matched certificate or the listener's default, isolated from ACME TLS-ALPN validation handshakes, and enforced across reused HTTPS connections and terminated-TLS `Stream` sessions.
 _Avoid_: Server mTLS flag, global client CA
 
 **Route Predicate**:

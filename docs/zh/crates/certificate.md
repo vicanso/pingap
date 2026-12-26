@@ -26,10 +26,10 @@
 | 同一域名的两张证书 | 两张都装上，各带各的证书链；OpenSSL 按客户端的签名算法选择，TLS 1.3 以下还要看协商出的加密套件 | 按 ClientHello 选择：客户端只给出了适用于 RSA 那张的签名算法和加密套件时用 RSA 的，其余情况用 ECDSA 的 |
 | `tls_min_version` / `tls_max_version` | 生效 | 配置校验拒绝（固定 TLS 1.2 + 1.3） |
 | `tls_cipher_list` / `tls_ciphersuites` | 生效 | 配置校验拒绝（rustls 默认套件） |
-| 单证书 `tls_client_*` | 按 SNI 生效（在 `ClientHello` 阶段、TLS 1.3 PSK 评估之前切换，保证会话票据按策略严格隔离） | 配置校验拒绝（`validate_certificates_tls_for_backend`；`[servers.*]`/`[streams.*]` 监听器级 mTLS 仍支持且可热更新） |
+| 单证书 `tls_client_*` | 按 SNI 生效（在 `ClientHello` 阶段、TLS 1.3 PSK 评估之前切换，保证会话票据按策略严格隔离） | 配置校验拒绝（`validate_tls_config`；`[servers.*]`/`[streams.*]` 监听器级 mTLS 仍支持且可热更新） |
 | 密码学库 | OpenSSL | aws-lc-rs，由 `install_default_crypto_provider()` 在 `main` 早期安装 |
 
-`LoadedCertificate` 以当前后端的形式保存证书，`TLS_BACKEND` 在运行时给出后端名称（`--version` 长格式、启动日志、admin `/basic` features）。rustls 下若任一不支持的 TLS 字段被设置，`validate_servers_tls_for_backend`、`validate_streams_tls_for_backend` 与 `validate_certificates_tls_for_backend` 会让启动 / `--test` / auto-restart 失败。
+`LoadedCertificate` 以当前后端的形式保存证书，`TLS_BACKEND` 在运行时给出后端名称（`--version` 长格式、启动日志、admin `/basic` features）。rustls 下若任一不支持的 TLS 字段被设置，`validate_tls_config` 会让启动 / `--test` / auto-restart 失败。
 
 ## 工作原理
 
@@ -90,9 +90,9 @@ tls_client_auth = "none" # 在开启 mTLS 的监听器上关闭当前域名客�
 
 - **三级策略解析**：针对匹配到当前 SNI 的证书（精确匹配 → 通配符 → 默认 `*`），`tls_client_auth = "none"` 会关闭客户端校验；配置了 `tls_client_ca`（`tls_client_auth` 默认 `"require"` 或显式 `"optional"`，可附加 `tls_client_crl`）则改用该证书自己的 CA/CRL；三项全未设置时继承监听器（`[servers.*]` / `[streams.*]`）当前的 `ClientAuthPolicy`。
 - **ACME `acme-tls/1` 自动豁免**：当 TLS-ALPN-01 质询激活且客户端给出 `acme-tls/1` ALPN 时，握手自动跳过客户端证书校验（`SslVerifyMode::NONE`），确保 ACME 服务端即使在严格 mTLS 监听器上也能完成域控验证。
-- **同一域名的双证书一致性**：共享任意域名（或同为 `is_default = true`）的 ECDSA 与 RSA 证书必须声明完全一致的 `tls_client_ca`、`tls_client_auth` 与 `tls_client_crl` 策略；不一致时 `validate_dual_certificate_client_auth` 会在启动、`--test` 与重载阶段拒绝配置。
+- **同一域名的双证书一致性**：共享任意域名（或同为 `is_default = true`）的 ECDSA 与 RSA 证书必须声明完全一致的 `tls_client_ca`、`tls_client_auth` 与 `tls_client_crl` 策略；不一致时 `validate_tls_config` 会在启动、`--test` 与重载阶段拒绝配置。
 - **热更新、文件监听与 TLS 1.3 会话票据隔离**：配置变更以及磁盘上的 `tls_client_ca` / `tls_client_crl` 文件更新都会在不重启监听器的情况下平滑热更新。OpenSSL 下会在 `set_client_hello_callback` 中（TLS 1.3 PSK 票据评估之前）切换到按策略指纹隔离 `session_id_context` 的缓存 `SSL_CTX`，从而防止跨 SNI 复用会话票据并在 CA/CRL 更新后令旧票据自动失效。
-- **`tls-rustls` 支持边界**：`[servers.*]` 与 `[streams.*]` 监听器级的双向 TLS 可通过 `DynamicRustlsClientVerifier` 正常校验并就地热更新；单证书级 `tls_client_*` 字段会在配置校验阶段被 `validate_certificates_tls_for_backend` 拒绝。
+- **`tls-rustls` 支持边界**：`[servers.*]` 与 `[streams.*]` 监听器级的双向 TLS 可通过 `ListenerClientAuth` 封装的 `DynamicRustlsClientVerifier` 正常校验并就地热更新；单证书级 `tls_client_*` 字段会在配置校验阶段被 `validate_tls_config` 拒绝。
 
 ### OCSP stapling
 
@@ -137,10 +137,10 @@ OpenSSL 后端下，被 OpenSSL 拒绝的 `tls_cipher_list`、`tls_ciphersuites`
 crate 按职责分为多个模块：
 
 - `lib.rs`：crate 入口。定义主 `Certificate` 数据结构与解析 PEM 证书/密钥的工具函数。
-- `client_auth.rs`：实现 `ClientAuthMode`、`ClientAuthPolicy`、`ListenerClientAuth`、`DynamicRustlsClientVerifier`（`tls-rustls`），以及监听器与按 SNI 双向 TLS 的策略解析与指纹计算。
+- `client_auth.rs`：实现 `ClientAuthPolicy`、`ListenerClientAuth`（原子热更新、文件哈希监听与统一握手后校验 `verify_handshake`）、`ListenerClientAuthConf`、`PreparedClientAuth`、`TlsAccessError` 及内部密封的 OpenSSL/rustls 验证器（含 `tls-rustls` 下的 `DynamicRustlsClientVerifier`）。
 - `dynamic_certificate.rs`：动态证书管理与基于 SNI 选择的核心逻辑。定义 `GlobalCertificate` 并管理全局证书存储。
 - `local_ca.rs`：本地开发根 CA 生命周期管理（`ensure_local_ca`、`export_local_ca_cert`、`default_local_ca_dir`、`local_ca_trust_instructions`）及本地域名/IP 白名单校验（`is_local_dev_host`、`validate_local_dev_domains`）。
-- `tls_backend.rs`：`TLS_BACKEND`、`install_default_crypto_provider`、`validate_servers_tls_for_backend`、`validate_streams_tls_for_backend` 与 `validate_certificates_tls_for_backend`。
+- `tls_backend.rs`：`TLS_BACKEND`、`install_default_crypto_provider` 与 `validate_tls_config`。
 - `tls_certificate.rs`：定义封装证书、私钥与元数据的 `TlsCertificate`，以及由 CA 签发新证书的逻辑。
 - `ocsp.rs`：OCSP stapling：构造查询请求、校验响应服务的应答，以及定期刷新应答的后台任务。
 - `self_signed.rs`：管理动态生成自签证书的生命周期，含创建、缓存与陈旧证书清理。

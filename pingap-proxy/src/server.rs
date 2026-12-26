@@ -35,8 +35,8 @@ use bytes::BytesMut;
 use http::StatusCode;
 use pingap_acme::{handle_lets_encrypt, is_http_challenge_path};
 use pingap_certificate::{
-    CertificateProvider, ClientAuthPolicy, GlobalCertificate,
-    ListenerClientAuth, TlsSettingParams,
+    CertificateProvider, GlobalCertificate, ListenerClientAuth,
+    PreparedClientAuth, TlsAccessError, TlsSettingParams,
 };
 use pingap_config::ConfigManager;
 #[cfg(feature = "tracing")]
@@ -188,7 +188,7 @@ type MatchedLocation = (Arc<Location>, Option<AHashMap<String, String>>);
 struct KeepaliveReuseState {
     ja4: Option<Arc<pingap_core::Ja4Fingerprint>>,
     proxy_protocol_tlvs: Option<Arc<ProxyProtocolTlvs>>,
-    tls_client_auth_policy_id: u128,
+    tls_handshake_state: pingap_core::TlsHandshakeState,
     requests_on_connection: u32,
 }
 
@@ -408,7 +408,7 @@ pub(crate) struct ServerReloadEntry {
     pub(crate) runtime: Arc<ArcSwap<ServerRuntime>>,
     pub(crate) access_logger: Arc<ArcSwap<ActiveAccessLogger>>,
     pub(crate) global_certificates: bool,
-    pub(crate) tls: Arc<crate::ListenerTlsEntry>,
+    pub(crate) tls: ListenerClientAuth,
     #[cfg(feature = "tracing")]
     pub(crate) prometheus: Arc<OnceLock<Arc<Prometheus>>>,
     #[cfg(feature = "tracing")]
@@ -423,7 +423,7 @@ pub(crate) struct ServerReloadEntry {
 pub struct PreparedServerRuntime {
     name: String,
     runtime: Arc<ServerRuntime>,
-    client_auth: Option<(ClientAuthPolicy, Option<u64>)>,
+    client_auth: Option<PreparedClientAuth>,
     access_log: Option<String>,
     #[cfg(feature = "tracing")]
     otlp_exporter: Option<String>,
@@ -434,14 +434,13 @@ impl PreparedServerRuntime {
     /// without opening files or mutating OTel/Prometheus state.
     pub fn try_from_conf(conf: &ServerConf) -> Result<Self> {
         let runtime = Arc::new(ServerRuntime::try_from_conf(conf)?);
-        let client_auth = compile_server_client_auth(conf)?.map(|policy| {
-            let hash = pingap_config::listener_tls_files_hash(
-                Some(conf.global_certificates),
-                conf.tls_client_ca.as_deref(),
-                conf.tls_client_crl.as_deref(),
-            );
-            (policy, hash)
-        });
+        let client_auth =
+            conf.client_auth_conf()
+                .prepare()
+                .map_err(|e| Error::Common {
+                    category: "tls".to_string(),
+                    message: e.to_string(),
+                })?;
         Ok(Self {
             name: conf.name.clone(),
             runtime,
@@ -474,25 +473,6 @@ pub fn can_hot_reload_server_access_log(
     _new_access_log: Option<&String>,
 ) -> bool {
     true
-}
-
-fn compile_server_client_auth(
-    conf: &ServerConf,
-) -> Result<Option<ClientAuthPolicy>> {
-    if !conf.global_certificates {
-        return Ok(None);
-    }
-    ClientAuthPolicy::from_listener(
-        &conf.name,
-        conf.tls_client_ca.as_deref(),
-        conf.tls_client_auth_optional,
-        conf.tls_client_crl.as_deref(),
-    )
-    .map(Some)
-    .map_err(|e| Error::Common {
-        category: "tls".to_string(),
-        message: e.to_string(),
-    })
 }
 
 pub(crate) fn commit_server_entry<F>(
@@ -537,10 +517,10 @@ where
     entry.runtime.store(prepared.runtime);
     #[cfg(feature = "tracing")]
     entry.prometheus_push.update(next_push);
-    if let Some((policy, files_hash)) = prepared.client_auth
+    if let Some(client_auth) = prepared.client_auth
         && entry.global_certificates
     {
-        entry.tls.store_policy(policy, files_hash);
+        entry.tls.apply(client_auth);
     }
     Ok(())
 }
@@ -575,16 +555,6 @@ pub struct Server {
 
     /// Maximum TLS protocol version to accept
     tls_max_version: Option<String>,
-
-    /// The CA that clients' certificates are verified against, `None`
-    /// when clients are not asked for one.
-    tls_client_ca: Option<String>,
-
-    /// Whether a client without a certificate is let in all the same.
-    tls_client_auth_optional: bool,
-
-    /// PEM path or inline CRL checked against client certificates.
-    tls_client_crl: Option<String>,
 
     /// Live listener client authentication policy swapped on hot/file reload.
     listener_client_auth: ListenerClientAuth,
@@ -1052,10 +1022,13 @@ impl Server {
         } else {
             None
         };
-        let listener_client_auth = match compile_server_client_auth(conf)? {
-            Some(policy) => ListenerClientAuth::new(policy),
-            None => ListenerClientAuth::disabled(),
-        };
+        let listener_client_auth = conf
+            .client_auth_conf()
+            .build_listener()
+            .map_err(|e| Error::Common {
+                category: "tls".to_string(),
+                message: e.to_string(),
+            })?;
         let s = Server {
             name: conf.name.clone(),
             admin: conf.admin,
@@ -1066,9 +1039,6 @@ impl Server {
             tls_ciphersuites: conf.tls_ciphersuites.clone(),
             tls_min_version: conf.tls_min_version.clone(),
             tls_max_version: conf.tls_max_version.clone(),
-            tls_client_ca: conf.tls_client_ca.clone(),
-            tls_client_auth_optional: conf.tls_client_auth_optional,
-            tls_client_crl: conf.tls_client_crl.clone(),
             listener_client_auth,
             threads: conf.threads,
             lets_encrypt_enabled: false,
@@ -1176,19 +1146,11 @@ impl Server {
         conf: Arc<configuration::ServerConf>,
     ) -> Result<ServerServices> {
         let name = self.name.clone();
-        let initial_files_hash = pingap_config::listener_tls_files_hash(
-            Some(self.global_certificates),
-            self.tls_client_ca.as_deref(),
-            self.tls_client_crl.as_deref(),
-        );
         let entry = ServerReloadEntry {
             runtime: self.runtime.clone(),
             access_logger: self.access_logger.clone(),
             global_certificates: self.global_certificates,
-            tls: Arc::new(crate::ListenerTlsEntry::new(
-                self.listener_client_auth.clone(),
-                initial_files_hash,
-            )),
+            tls: self.listener_client_auth.clone(),
             #[cfg(feature = "tracing")]
             prometheus: self.prometheus.clone(),
             #[cfg(feature = "tracing")]
@@ -1271,9 +1233,6 @@ impl Server {
                 cipher_suites: self.tls_ciphersuites.clone(),
                 tls_min_version: self.tls_min_version.clone(),
                 tls_max_version: self.tls_max_version.clone(),
-                client_ca: self.tls_client_ca.clone(),
-                client_crl: self.tls_client_crl.clone(),
-                client_auth_optional: self.tls_client_auth_optional,
             },
             ja4: self.ja4.clone(),
             ja4_enabled: Some(Arc::new(move || {
@@ -1442,11 +1401,11 @@ impl Server {
                 ctx.conn.tls_version = digest_detail.tls_version;
                 ctx.conn.tls_server_name = digest_detail.tls_server_name;
                 ctx.conn.tls_client_cert = digest_detail.tls_client_cert;
-                if digest_detail.tls_client_auth_policy_id != 0
+                if !digest_detail.tls_handshake_state.is_empty()
                     || !ctx.conn.reused
                 {
-                    ctx.conn.tls_client_auth_policy_id =
-                        digest_detail.tls_client_auth_policy_id;
+                    ctx.conn.tls_handshake_state =
+                        digest_detail.tls_handshake_state;
                 }
                 // The fingerprint was filed under this connection's socket
                 // digest before its handshake. On reused HTTP/1 TLS connections
@@ -2602,40 +2561,22 @@ impl Server {
         if ctx.conn.tls_version.is_none() {
             return Ok(());
         }
-        if session
-            .digest()
-            .and_then(|d| d.ssl_digest.as_ref())
-            .and_then(|s| s.extension.get::<pingap_core::TlsHandshakeInfo>())
-            .is_some_and(|h| h.acme_alpn)
-        {
-            return Err(new_internal_error(
-                421,
-                "acme-tls/1 handshake cannot serve application traffic",
-            ));
-        }
-        let listener_policy = self.listener_client_auth.load();
-        if ctx.conn.tls_client_auth_policy_id == 0
-            && listener_policy.policy_id() == 0
-            && !self.certificate_provider.has_client_auth_overrides()
-        {
-            return Ok(());
-        }
-        let host =
-            pingap_core::get_host(session.req_header()).unwrap_or_default();
-        let expected = pingap_certificate::resolve_host_client_auth(
-            self.certificate_provider.as_ref(),
-            &listener_policy,
-            (!host.is_empty()).then_some(host),
-        );
-        if expected.policy_id() != ctx.conn.tls_client_auth_policy_id
-            || (expected.is_require() && ctx.conn.tls_client_cert.is_none())
-        {
-            return Err(new_internal_error(
-                421,
-                "request host requires a different TLS client certificate policy",
-            ));
-        }
-        Ok(())
+        self.listener_client_auth
+            .verify_handshake(
+                self.certificate_provider.as_ref(),
+                ctx.conn.tls_handshake_state,
+                || pingap_core::get_host(session.req_header()),
+            )
+            .map_err(|err| match err {
+                TlsAccessError::AcmeAlpn => new_internal_error(
+                    421,
+                    "acme-tls/1 handshake cannot serve application traffic",
+                ),
+                TlsAccessError::ClientAuthRejected => new_internal_error(
+                    421,
+                    "request host requires a different TLS client certificate policy",
+                ),
+            })
     }
 }
 
@@ -2874,12 +2815,12 @@ impl ProxyHttp for Server {
         let requests_on_connection = ctx.conn.requests_on_connection.max(1);
         if ctx.conn.ja4.is_some()
             || ctx.conn.proxy_protocol_tlvs.is_some()
-            || ctx.conn.tls_client_auth_policy_id != 0
+            || !ctx.conn.tls_handshake_state.is_empty()
         {
             return Some(Box::new(KeepaliveReuseState {
                 ja4: ctx.conn.ja4.clone(),
                 proxy_protocol_tlvs: ctx.conn.proxy_protocol_tlvs.clone(),
-                tls_client_auth_policy_id: ctx.conn.tls_client_auth_policy_id,
+                tls_handshake_state: ctx.conn.tls_handshake_state,
                 requests_on_connection,
             }));
         }
@@ -2908,8 +2849,7 @@ impl ProxyHttp for Server {
             Ok(state) => {
                 ctx.conn.ja4 = state.ja4;
                 ctx.conn.proxy_protocol_tlvs = state.proxy_protocol_tlvs;
-                ctx.conn.tls_client_auth_policy_id =
-                    state.tls_client_auth_policy_id;
+                ctx.conn.tls_handshake_state = state.tls_handshake_state;
                 ctx.conn.requests_on_connection =
                     state.requests_on_connection.saturating_add(1);
             },
@@ -10106,7 +10046,6 @@ addr = "127.0.0.1:6188"
     async fn test_client_auth_per_sni_coalescing_421_guard() {
         use pingap_certificate::parse_certificates;
         use pingap_config::CertificateConf;
-        use pingap_core::TlsClientCert;
 
         struct MapCerts(Arc<DynamicCertificates>);
         impl CertificateProvider for MapCerts {
@@ -10199,27 +10138,33 @@ addr = "127.0.0.1:6188"
         ]);
         let (parsed, errors) = parse_certificates(&configs);
         assert_eq!(true, errors.is_empty(), "{errors:?}");
-        let p_a = parsed["mtls-a.test"].client_auth_override_id().unwrap();
-        let p_opt = parsed["opt.test"].client_auth_override_id().unwrap();
-        let p_wild = parsed["*.wild.test"].client_auth_override_id().unwrap();
-        assert_eq!(p_a, p_wild);
-
         let mut server = new_server();
         server.certificate_provider = Arc::new(MapCerts(Arc::new(parsed)));
         server.update_runtime_for_test(|rt| rt.strict_sni = false);
 
-        let dummy_client_cert = Some(Arc::new(TlsClientCert {
-            subject: "CN=cli".to_string(),
-            serial: "01".to_string(),
-            fingerprint: "abcd".to_string(),
-        }));
+        let p_a = server.listener_client_auth.handshake_state_for(
+            server.certificate_provider.as_ref(),
+            Some("mtls-a.test"),
+            true,
+        );
+        let p_opt = server.listener_client_auth.handshake_state_for(
+            server.certificate_provider.as_ref(),
+            Some("opt.test"),
+            false,
+        );
+        let p_wild = server.listener_client_auth.handshake_state_for(
+            server.certificate_provider.as_ref(),
+            Some("a.wild.test"),
+            true,
+        );
+        assert_ne!(pingap_core::TlsHandshakeState::NONE, p_a);
+        assert_eq!(p_a, p_wild);
 
         let run_req =
             async |server: &Server,
                    sni: Option<&str>,
                    host: &str,
-                   policy_id: u128,
-                   client_cert: Option<Arc<TlsClientCert>>| {
+                   state: pingap_core::TlsHandshakeState| {
                 let req = format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n");
                 let mock_io = Builder::new().read(req.as_bytes()).build();
                 let mut session = Session::new_h1(Box::new(mock_io));
@@ -10227,68 +10172,74 @@ addr = "127.0.0.1:6188"
                 let mut ctx = Ctx::default();
                 ctx.conn.tls_version = Some("TLSv1.3".into());
                 ctx.conn.tls_server_name = sni.map(Arc::from);
-                ctx.conn.tls_client_auth_policy_id = policy_id;
-                ctx.conn.tls_client_cert = client_cert;
+                ctx.conn.tls_handshake_state = state;
                 server.early_request_filter(&mut session, &mut ctx).await
             };
 
-        // 1. strict_sni = false: public (`0`) -> Host mtls-a.test (`require`) => 421.
-        let err = run_req(&server, Some("public.test"), "mtls-a.test", 0, None)
-            .await
-            .unwrap_err();
-        assert_eq!(pingora::ErrorType::HTTPStatus(421), *err.etype());
-
-        // 2. mtls-a.test (CA-A) -> Host mtls-b.test (CA-B) => 421.
+        // 1. strict_sni = false: public (`NONE`) -> Host mtls-a.test (`require`) => 421.
         let err = run_req(
             &server,
-            Some("mtls-a.test"),
-            "mtls-b.test",
-            p_a,
-            dummy_client_cert.clone(),
+            Some("public.test"),
+            "mtls-a.test",
+            pingap_core::TlsHandshakeState::NONE,
         )
         .await
         .unwrap_err();
         assert_eq!(pingora::ErrorType::HTTPStatus(421), *err.etype());
 
-        // 3. opt.test (`optional`, no client cert) -> Host mtls-a.test (`require`) => 421.
-        let err =
-            run_req(&server, Some("opt.test"), "mtls-a.test", p_opt, None)
-                .await
-                .unwrap_err();
-        assert_eq!(pingora::ErrorType::HTTPStatus(421), *err.etype());
-        // Even if policy_id matched somehow without a client cert, Require rejects.
-        let err = run_req(&server, Some("opt.test"), "mtls-a.test", p_a, None)
+        // 2. mtls-a.test (CA-A) -> Host mtls-b.test (CA-B) => 421.
+        let err = run_req(&server, Some("mtls-a.test"), "mtls-b.test", p_a)
             .await
             .unwrap_err();
         assert_eq!(pingora::ErrorType::HTTPStatus(421), *err.etype());
 
-        // 4. Omitted SNI (`None`, `"*"` policy `0`) -> Host mtls-a.test => 421.
-        let err = run_req(&server, None, "mtls-a.test", 0, None)
+        // 3. opt.test (`optional`, no client cert) -> Host mtls-a.test (`require`) => 421.
+        let err = run_req(&server, Some("opt.test"), "mtls-a.test", p_opt)
             .await
             .unwrap_err();
+        assert_eq!(pingora::ErrorType::HTTPStatus(421), *err.etype());
+        // Even with matching commitment without a verified client cert, Require rejects.
+        let err = run_req(
+            &server,
+            Some("opt.test"),
+            "mtls-a.test",
+            p_a.with_client_cert_verified(false),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(pingora::ErrorType::HTTPStatus(421), *err.etype());
+
+        // 4. Omitted SNI (`None`, `"*"` policy `NONE`) -> Host mtls-a.test => 421.
+        let err = run_req(
+            &server,
+            None,
+            "mtls-a.test",
+            pingap_core::TlsHandshakeState::NONE,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(pingora::ErrorType::HTTPStatus(421), *err.etype());
 
         // 5. Same wildcard policy across coalesced hosts => allowed.
         assert_eq!(
             true,
+            run_req(&server, Some("a.wild.test"), "b.wild.test:8443", p_wild)
+                .await
+                .is_ok()
+        );
+        assert_eq!(
+            true,
             run_req(
                 &server,
-                Some("a.wild.test"),
-                "b.wild.test:8443",
-                p_wild,
-                dummy_client_cert.clone(),
+                Some("public.test"),
+                "public.test",
+                pingap_core::TlsHandshakeState::NONE,
             )
             .await
             .is_ok()
         );
-        assert_eq!(
-            true,
-            run_req(&server, Some("public.test"), "public.test", 0, None)
-                .await
-                .is_ok()
-        );
 
-        // 6. Keepalive reuse carries `tls_client_auth_policy_id` onto request 2.
+        // 6. Keepalive reuse carries `tls_handshake_state` onto request 2 (both policy and ACME ALPN).
         let req1 = "GET / HTTP/1.1\r\nHost: mtls-a.test\r\n\r\n";
         let mut s1 = Session::new_h1(Box::new(
             Builder::new().read(req1.as_bytes()).build(),
@@ -10296,8 +10247,7 @@ addr = "127.0.0.1:6188"
         s1.read_request().await.unwrap();
         let mut ctx1 = Ctx::default();
         ctx1.conn.tls_version = Some("TLSv1.3".into());
-        ctx1.conn.tls_client_auth_policy_id = p_a;
-        ctx1.conn.tls_client_cert = dummy_client_cert.clone();
+        ctx1.conn.tls_handshake_state = p_a;
         let carried = server.persist_connection_context(&s1, &ctx1).unwrap();
 
         let req2 = "GET / HTTP/1.1\r\nHost: mtls-b.test\r\n\r\n";
@@ -10307,9 +10257,8 @@ addr = "127.0.0.1:6188"
         s2.read_request().await.unwrap();
         let mut ctx2 = Ctx::default();
         server.on_connection_reuse(&mut s2, &mut ctx2, carried);
-        assert_eq!(p_a, ctx2.conn.tls_client_auth_policy_id);
+        assert_eq!(p_a, ctx2.conn.tls_handshake_state);
         ctx2.conn.tls_version = Some("TLSv1.3".into());
-        ctx2.conn.tls_client_cert = dummy_client_cert;
         let err = server
             .early_request_filter(&mut s2, &mut ctx2)
             .await
@@ -10376,27 +10325,45 @@ tls_client_crl = "{}"
             .unwrap();
 
         let mut server = server_probe;
-        server.listener_client_auth = listeners
-            .server_entry(SERVER_NAME)
-            .unwrap()
-            .tls
-            .auth
-            .clone();
-        let p_initial = server.listener_client_auth.load().policy_id();
-        assert_ne!(0, p_initial);
-        assert_eq!(true, server.listener_client_auth.load().is_require());
+        server.listener_client_auth =
+            listeners.server_entry(SERVER_NAME).unwrap().tls;
+        let p_initial = server.listener_client_auth.policy_token();
+        assert_ne!(pingap_core::TlsHandshakeState::NONE, p_initial);
+        assert_eq!(
+            Err(TlsAccessError::ClientAuthRejected),
+            server.listener_client_auth.verify_handshake(
+                server.certificate_provider.as_ref(),
+                p_initial.with_client_cert_verified(false),
+                || None,
+            )
+        );
+        assert_eq!(
+            Ok(()),
+            server.listener_client_auth.verify_handshake(
+                server.certificate_provider.as_ref(),
+                p_initial.with_client_cert_verified(true),
+                || None,
+            )
+        );
 
         // 1. Hot-reload runtime from `require` -> `optional`.
-        live_conf.tls_client_auth_optional = true;
+        live_conf.tls_client_auth = Some("optional".to_string());
         assert_eq!(
             true,
             listeners
                 .try_reload_server_runtime(SERVER_NAME, &live_conf)
                 .unwrap()
         );
-        let p_opt = server.listener_client_auth.load().policy_id();
+        let p_opt = server.listener_client_auth.policy_token();
         assert_ne!(p_initial, p_opt);
-        assert_eq!(false, server.listener_client_auth.load().is_require());
+        assert_eq!(
+            Ok(()),
+            server.listener_client_auth.verify_handshake(
+                server.certificate_provider.as_ref(),
+                p_opt,
+                || None,
+            )
+        );
 
         // Invalid CA refuses runtime reload without touching live policy.
         let mut bad_conf = live_conf;
@@ -10408,7 +10375,7 @@ tls_client_crl = "{}"
                 .try_reload_server_runtime(SERVER_NAME, &bad_conf)
                 .is_err()
         );
-        assert_eq!(p_opt, server.listener_client_auth.load().policy_id());
+        assert_eq!(p_opt, server.listener_client_auth.policy_token());
 
         // 2. File-watch reload picks up CRL update on disk and retries cleanly on transient invalid PEM.
         std::fs::write(&crl_path, "corrupt crl").unwrap();
@@ -10416,14 +10383,14 @@ tls_client_crl = "{}"
             listeners.reload_server_tls_files(&base_pingap_conf.servers);
         assert_eq!(true, updated.is_empty());
         assert_eq!(1, errors.len());
-        assert_eq!(p_opt, server.listener_client_auth.load().policy_id());
+        assert_eq!(p_opt, server.listener_client_auth.policy_token());
 
         std::fs::write(&crl_path, &crl2_pem).unwrap();
         let (updated, errors) =
             listeners.reload_server_tls_files(&base_pingap_conf.servers);
         assert_eq!(vec![SERVER_NAME.to_string()], updated);
         assert_eq!(true, errors.is_empty());
-        let p_reloaded = server.listener_client_auth.load().policy_id();
+        let p_reloaded = server.listener_client_auth.policy_token();
         assert_ne!(p_opt, p_reloaded);
 
         // Unchanged second pass is a no-op.
@@ -10440,7 +10407,7 @@ tls_client_crl = "{}"
         session.read_request().await.unwrap();
         let mut ctx = Ctx::default();
         ctx.conn.tls_version = Some("TLSv1.3".into());
-        ctx.conn.tls_client_auth_policy_id = 0;
+        ctx.conn.tls_handshake_state = pingap_core::TlsHandshakeState::NONE;
         let err = server
             .early_request_filter(&mut session, &mut ctx)
             .await
@@ -11620,7 +11587,7 @@ global_certificates = true
                 // Enable listener mTLS requirement live; existing connection policy (0)
                 // now mismatches expected listener policy -> 421 Misdirected Request.
                 live_conf.tls_client_ca = Some(ca_path_c);
-                live_conf.tls_client_auth_optional = false;
+                live_conf.tls_client_auth = None;
                 assert_eq!(
                     true,
                     listeners_c
@@ -11733,7 +11700,7 @@ global_certificates = true
 
             live_conf.tls_client_ca =
                 Some(ca_path.to_string_lossy().into_owned());
-            live_conf.tls_client_auth_optional = false;
+            live_conf.tls_client_auth = None;
             assert_eq!(
                 true,
                 listeners
@@ -11875,7 +11842,7 @@ global_certificates = true
             }
             fn store(&self, _data: DynamicCertificates) {}
             fn has_client_auth_overrides(&self) -> bool {
-                self.0.values().any(|c| c.client_auth.is_some())
+                self.0.values().any(|c| c.has_client_auth_override())
             }
         }
 
@@ -12094,7 +12061,11 @@ global_certificates = true
             let mut session = Session::new_h1(Box::new(tls_stream));
             session.read_request().await.unwrap();
             let mut ctx = Ctx::new();
-            ctx.conn.tls_version = Some("TLSv1.3".into());
+            guard_srv.initialize_context(&mut session, &mut ctx);
+            assert_eq!(
+                pingap_core::TlsHandshakeState::ACME_ALPN,
+                ctx.conn.tls_handshake_state
+            );
             let err = guard_srv
                 .check_client_auth_coalescing(&session, &ctx)
                 .unwrap_err();

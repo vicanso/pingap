@@ -225,7 +225,7 @@ What is on `main` and in no release yet.
   are rejected at config validation under `tls-rustls`, where listener-level
   mTLS hot reload still applies). Dual ECDSA/RSA certificates sharing any
   domain or `is_default = true` must declare identical client-auth policies
-  (`validate_dual_certificate_client_auth`), active ACME `acme-tls/1`
+  (`validate_tls_config`), active ACME `acme-tls/1`
   challenge handshakes automatically skip client verification, and any TLS
   HTTP request whose `Host` resolves to a different client-auth policy than
   the connection's handshake (or resolves to `require` without a verified
@@ -325,8 +325,9 @@ What is on `main` and in no release yet.
   200-entry ring buffers,
   `OtelTracer::new_upstream_span` takes `impl Into<Cow<'static, str>>`,
   `ConnectionInfo` adds `proxy_protocol_tlvs: Option<Arc<ProxyProtocolTlvs>>`,
-  `ConnInfo` and `DigestDetail` add `tls_client_auth_policy_id: u128`,
-  `TlsHandshakeInfo` adds `client_auth_policy_id: u128` and `acme_alpn: bool`,
+  `ConnInfo` and `DigestDetail` add `tls_handshake_state: TlsHandshakeState`,
+  `TlsHandshakeInfo` adds `state: TlsHandshakeState` (a bit-packed
+  `acme-tls/1` ALPN and `Client Auth Policy` witness),
   `CtxLogField` adds `ProxyProtocol*` and `LlmPromptTokens` /
   `LlmCompletionTokens` / `LlmTotalTokens`,
   `LlmTokenUsage`, `UpstreamAttemptAction`, and `UpstreamAttemptHook` are
@@ -356,16 +357,17 @@ What is on `main` and in no release yet.
   `is_file_log_target` and `new_dynamic_log_compress_service` are added
   alongside `StreamLogContext`, `StreamLogParser`, and `StreamLogger`, and
   `{$name}` / `{$label:<key>}` resolve dynamically from `get_identity()`.
-- **pingap-certificate**: `TlsSettingParams` adds `client_crl: Option<String>`,
-  `tls_handshake_info` takes `client_auth_policy_id: u128` and `acme_alpn: bool`,
-  `validate_streams_tls_for_backend` and
-  `validate_certificates_tls_for_backend` are exported alongside
-  `validate_servers_tls_for_backend`, and per-SNI / live-reload client auth
-  helpers (`ClientAuthMode`, `ClientAuthPolicy`, `CompiledClientAuth`,
-  `ListenerClientAuth`, `DynamicRustlsClientVerifier` on `tls-rustls`,
-  `GlobalCertificate::with_listener_auth`,
-  `CertificateProvider::has_client_auth_overrides`, `resolve_host_client_auth`,
-  `validate_dual_certificate_client_auth`) are added.
+- **pingap-certificate**: `TlsSettingParams` delegates listener client auth
+  to `GlobalCertificate::with_listener_auth`, `tls_handshake_info` takes
+  `TlsHandshakeState`, `validate_tls_config(&PingapConfig)` unifies
+  `servers` / `streams` / `certificates` TLS backend checks and
+  dual-certificate `Client Auth Policy` validation (replacing
+  `validate_servers_tls_for_backend`), and per-SNI / live-reload client auth
+  types (`ClientAuthPolicy`, `ListenerClientAuth` with `verify_handshake`,
+  `reload_if_hash_changed`, and `handshake_state_for`, `ListenerClientAuthConf`,
+  `PreparedClientAuth`, `TlsAccessError`,
+  `TlsCertificate::has_client_auth_override`,
+  `CertificateProvider::has_client_auth_overrides`) are added.
 - **pingap-otel**: adds `OtelService`, `set_resource_attributes`,
   `current_resource_attributes`, `reload_resource_attributes`,
   `reload_server_tracer`, `remove_server_tracer`, and `shutdown_all_providers`

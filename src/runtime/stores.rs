@@ -295,7 +295,7 @@ struct CertificateSnapshot {
 impl CertificateSnapshot {
     fn new(data: DynamicCertificates) -> Self {
         let has_client_auth_overrides =
-            data.values().any(|cert| cert.client_auth.is_some());
+            data.values().any(|cert| cert.has_client_auth_override());
         Self {
             map: Arc::new(data),
             has_client_auth_overrides,

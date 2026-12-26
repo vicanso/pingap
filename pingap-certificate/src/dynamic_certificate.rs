@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use super::client_auth::{
-    ClientAuthMode, ClientAuthPolicy, ListenerClientAuth,
+    ClientAuthMode, ClientAuthPolicy, ClientAuthPolicyInner, ListenerClientAuth,
 };
 use super::local_ca::parse_ip_literal;
 use super::{
@@ -25,7 +25,7 @@ use ahash::AHashMap;
 use async_trait::async_trait;
 use pingap_config::CertificateConf;
 use pingap_config::Hashable;
-use pingap_core::{TlsClientCert, TlsHandshakeInfo};
+use pingap_core::{TlsClientCert, TlsHandshakeInfo, TlsHandshakeState};
 use pingora::listeners::tls::TlsSettings;
 #[cfg(feature = "openssl")]
 use pingora::tls::ssl::{
@@ -133,10 +133,9 @@ fn mark_acme_alpn_session(ssl: &mut SslRef) {
     set_applied_policy(
         ssl,
         AppliedPolicy {
-            policy_id: 0,
+            policy_token: TlsHandshakeState::ACME_ALPN,
             is_require: false,
             evaluated_sni_digest: None,
-            acme_alpn: true,
         },
     );
 }
@@ -424,10 +423,10 @@ pub fn parse_certificates(
     (certs, errors)
 }
 
-/// Parameters for configuring TLS settings
+/// Parameters for configuring listener TLS protocol versions and cipher suites.
 ///
-/// Contains all the necessary configuration options for setting up TLS,
-/// including protocol versions, cipher suites, and HTTP/2 support.
+/// Listener `Client Auth Policy` is attached via
+/// [`GlobalCertificate::with_listener_auth`].
 #[derive(Debug, Default)]
 pub struct TlsSettingParams {
     pub server_name: String,
@@ -436,20 +435,12 @@ pub struct TlsSettingParams {
     pub cipher_suites: Option<String>, // Modern cipher suites
     pub tls_min_version: Option<String>, // Minimum TLS version
     pub tls_max_version: Option<String>, // Maximum TLS version
-    /// The CA the certificate of a client has to come from: a PEM file
-    /// path, base64-encoded PEM or raw PEM, with one or more
-    /// certificates. `None` asks clients for no certificate.
-    pub client_ca: Option<String>,
-    /// Optional X.509 CRL(s) (PEM text, file path, or base64-encoded PEM)
-    /// checked during mTLS client verification. Needs `client_ca`.
-    pub client_crl: Option<String>,
-    /// With `client_ca`: a client that shows no certificate is let in
-    /// all the same. One that shows a certificate which does not verify
-    /// is not, in either case.
-    pub client_auth_optional: bool,
 }
 
-fn format_owner_error(owner: &str, message: impl fmt::Display) -> String {
+pub(crate) fn format_owner_error(
+    owner: &str,
+    message: impl fmt::Display,
+) -> String {
     if owner.starts_with("certificate ") || owner.starts_with("server ") {
         format!("{owner}: {message}")
     } else {
@@ -654,28 +645,22 @@ fn tls_client_cert(
 }
 
 /// The extension value stored on the connection's [`SslDigest`] once its
-/// handshake finishes: the SNI and the client certificate, if any.
+/// handshake finishes: the SNI, client certificate, and handshake security state.
 fn tls_handshake_info(
     server_name: Option<&str>,
     client_cert: Option<Arc<TlsClientCert>>,
-    client_auth_policy_id: u128,
-    acme_alpn: bool,
+    state: TlsHandshakeState,
 ) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
     let server_name = server_name
         .filter(|name| !name.is_empty())
         .map(Arc::<str>::from);
-    if server_name.is_none()
-        && client_cert.is_none()
-        && client_auth_policy_id == 0
-        && !acme_alpn
-    {
+    if server_name.is_none() && client_cert.is_none() && state.is_empty() {
         return None;
     }
     Some(Arc::new(TlsHandshakeInfo {
         server_name,
         client_cert,
-        client_auth_policy_id,
-        acme_alpn,
+        state,
     }))
 }
 
@@ -835,10 +820,9 @@ fn convert_tls_version(version: Option<&str>) -> Result<Option<SslVersion>> {
 #[cfg(feature = "openssl")]
 #[derive(Clone, Copy)]
 struct AppliedPolicy {
-    policy_id: u128,
+    policy_token: TlsHandshakeState,
     is_require: bool,
     evaluated_sni_digest: Option<[u8; 32]>,
-    acme_alpn: bool,
 }
 
 #[cfg(feature = "openssl")]
@@ -936,7 +920,7 @@ struct PolicyContextCache {
     provider: Arc<dyn CertificateProvider>,
     listener_auth: ListenerClientAuth,
     self_weak: std::sync::Weak<Self>,
-    contexts: arc_swap::ArcSwap<AHashMap<u128, SslContext>>,
+    contexts: arc_swap::ArcSwap<AHashMap<TlsHandshakeState, SslContext>>,
     disabled_context: std::sync::OnceLock<SslContext>,
     acme_context: std::sync::OnceLock<SslContext>,
     build_lock: parking_lot::Mutex<()>,
@@ -1033,7 +1017,7 @@ impl PolicyContextCache {
 
     fn get_or_try_build_verify(
         &self,
-        key: u128,
+        key: TlsHandshakeState,
         sid_ctx: &[u8],
     ) -> Result<SslContext> {
         if let Some(existing) = self.contexts.load().get(&key) {
@@ -1059,16 +1043,17 @@ impl PolicyContextCache {
         &self,
         policy: &ClientAuthPolicy,
     ) -> Result<SslContext> {
-        match policy {
-            ClientAuthPolicy::Disabled => self.get_or_try_build_singleton(
+        match &policy.0 {
+            ClientAuthPolicyInner::Disabled => self.get_or_try_build_singleton(
                 &self.disabled_context,
                 b"pingap:none",
                 false,
             ),
-            ClientAuthPolicy::Verify(auth) => self.get_or_try_build_verify(
-                auth.policy_id,
-                &auth.session_id_context,
-            ),
+            ClientAuthPolicyInner::Verify(auth) => self
+                .get_or_try_build_verify(
+                    auth.policy_token,
+                    &auth.session_id_context,
+                ),
         }
     }
 
@@ -1087,20 +1072,19 @@ fn apply_ssl_verify_policy(
     policy: &ClientAuthPolicy,
     evaluated_sni_digest: Option<[u8; 32]>,
 ) -> std::result::Result<(), pingora::tls::error::ErrorStack> {
-    match policy {
-        ClientAuthPolicy::Disabled => {
+    match &policy.0 {
+        ClientAuthPolicyInner::Disabled => {
             ssl.set_verify(SslVerifyMode::NONE);
             set_applied_policy(
                 ssl,
                 AppliedPolicy {
-                    policy_id: 0,
+                    policy_token: TlsHandshakeState::NONE,
                     is_require: false,
                     evaluated_sni_digest: None,
-                    acme_alpn: false,
                 },
             );
         },
-        ClientAuthPolicy::Verify(auth) => {
+        ClientAuthPolicyInner::Verify(auth) => {
             pingora::tls::ext::ssl_set_verify_cert_store(ssl, &auth.store)?;
             for ca in &auth.ca_certs {
                 ssl.add_client_ca(ca)?;
@@ -1109,10 +1093,9 @@ fn apply_ssl_verify_policy(
             set_applied_policy(
                 ssl,
                 AppliedPolicy {
-                    policy_id: auth.policy_id,
+                    policy_token: auth.policy_token,
                     is_require: auth.mode == ClientAuthMode::Require,
                     evaluated_sni_digest,
-                    acme_alpn: false,
                 },
             );
         },
@@ -1236,12 +1219,11 @@ fn apply_resolved_client_auth(
     let sni = client_hello_sni(ssl);
     let policy =
         crate::resolve_host_client_auth(provider, listener_policy, sni);
-    if matches!(policy, ClientAuthPolicy::Disabled)
-        && can_skip_client_auth_switch(ssl)
-    {
+    if policy.is_disabled() && can_skip_client_auth_switch(ssl) {
         return true;
     }
-    let evaluated_sni_digest = matches!(policy, ClientAuthPolicy::Verify(_))
+    let evaluated_sni_digest = policy
+        .is_verify()
         .then(|| normalize_sni_digest(sni))
         .flatten();
     let policy_ctx = match cache.get_or_try_build(&policy) {
@@ -1279,7 +1261,7 @@ fn apply_sni_client_auth(
         return apply_acme_alpn_context(provider, cache, ssl);
     }
     let listener_policy = listener_auth.load();
-    if matches!(&**listener_policy, ClientAuthPolicy::Disabled)
+    if listener_policy.is_disabled()
         && !provider.has_client_auth_overrides()
         && can_skip_client_auth_switch(ssl)
     {
@@ -1405,23 +1387,8 @@ impl GlobalCertificate {
         self
     }
 
-    fn resolve_listener_auth(
-        &self,
-        params: &TlsSettingParams,
-    ) -> Result<ListenerClientAuth> {
-        let initial = ClientAuthPolicy::from_listener(
-            &params.server_name,
-            params.client_ca.as_deref(),
-            params.client_auth_optional,
-            params.client_crl.as_deref(),
-        )?;
-        match &self.listener_auth {
-            Some(existing) => {
-                existing.store(initial);
-                Ok(existing.clone())
-            },
-            None => Ok(ListenerClientAuth::new(initial)),
-        }
+    fn resolve_listener_auth(&self) -> ListenerClientAuth {
+        self.listener_auth.clone().unwrap_or_default()
     }
 }
 
@@ -1440,7 +1407,7 @@ impl GlobalCertificate {
             category: "new_tls_settings".to_string(),
             message: format!("server {name}: {what} fail: {e}"),
         };
-        let listener_auth = self.resolve_listener_auth(params)?;
+        let listener_auth = self.resolve_listener_auth();
         let mut cb_cert = self.clone();
         cb_cert.listener_auth = Some(listener_auth.clone());
         let mut tls_settings = TlsSettings::with_callbacks(Box::new(cb_cert))
@@ -1522,7 +1489,7 @@ impl GlobalCertificate {
     ) -> Result<TlsSettings> {
         let name = params.server_name.clone();
         crate::install_default_crypto_provider();
-        let listener_auth = self.resolve_listener_auth(params)?;
+        let listener_auth = self.resolve_listener_auth();
         let mut cb_cert = self.clone();
         cb_cert.listener_auth = Some(listener_auth.clone());
         let mut tls_settings = TlsSettings::with_callbacks(Box::new(cb_cert))
@@ -1580,28 +1547,24 @@ impl pingora::listeners::TlsAccept for GlobalCertificate {
             tls_client_cert(&der, &fingerprint)
         });
         let applied = get_applied_policy(ssl);
-        let acme_alpn = applied.as_ref().is_some_and(|a| a.acme_alpn);
-        let effective_policy_id = if acme_alpn {
-            0
-        } else if let Some(applied) = applied {
-            if applied.policy_id == 0
+        let state = if let Some(applied) = applied {
+            if applied.policy_token.is_acme_alpn() {
+                TlsHandshakeState::ACME_ALPN
+            } else if !applied.policy_token.has_client_auth_policy()
                 || (applied.is_require && client_cert.is_none())
                 || applied.evaluated_sni_digest
                     != normalize_sni_digest(server_name)
             {
-                0
+                TlsHandshakeState::NONE
             } else {
-                applied.policy_id
+                applied
+                    .policy_token
+                    .with_client_cert_verified(client_cert.is_some())
             }
         } else {
-            0
+            TlsHandshakeState::NONE
         };
-        tls_handshake_info(
-            server_name,
-            client_cert,
-            effective_policy_id,
-            acme_alpn,
-        )
+        tls_handshake_info(server_name, client_cert, state)
     }
 }
 
@@ -1609,18 +1572,18 @@ impl pingora::listeners::TlsAccept for GlobalCertificate {
 fn evaluate_rustls_client_auth(
     policy: &ClientAuthPolicy,
     chain: Option<&[pingora::tls::CertificateDer<'static>]>,
-) -> (Option<Arc<TlsClientCert>>, u128) {
-    let ClientAuthPolicy::Verify(compiled) = policy else {
-        return (None, 0);
+) -> (Option<Arc<TlsClientCert>>, TlsHandshakeState) {
+    let ClientAuthPolicyInner::Verify(compiled) = &policy.0 else {
+        return (None, TlsHandshakeState::NONE);
     };
     let Some((end_entity, intermediates)) =
         chain.and_then(|certs| certs.split_first())
     else {
-        let policy_id = match compiled.mode {
-            ClientAuthMode::Require => 0,
-            ClientAuthMode::Optional => compiled.policy_id,
+        let state = match compiled.mode {
+            ClientAuthMode::Require => TlsHandshakeState::NONE,
+            ClientAuthMode::Optional => compiled.policy_token,
         };
-        return (None, policy_id);
+        return (None, state);
     };
     if compiled
         .verifier
@@ -1631,14 +1594,14 @@ fn evaluate_rustls_client_auth(
         )
         .is_err()
     {
-        return (None, 0);
+        return (None, TlsHandshakeState::NONE);
     }
     let fingerprint = pingora::tls::hash_certificate(end_entity);
     let cert = tls_client_cert(end_entity.as_ref(), &fingerprint);
     if cert.is_none() {
-        return (None, 0);
+        return (None, TlsHandshakeState::NONE);
     }
-    (cert, compiled.policy_id)
+    (cert, compiled.policy_token.with_client_cert_verified(true))
 }
 
 /// With rustls the certificates come from the resolver below; what is
@@ -1661,11 +1624,11 @@ impl pingora::listeners::TlsAccept for GlobalCertificate {
                     server_name,
                 )
             },
-            None => ClientAuthPolicy::Disabled,
+            None => ClientAuthPolicy::disabled(),
         };
-        let (client_cert, policy_id) =
+        let (client_cert, state) =
             evaluate_rustls_client_auth(&policy, tls.peer_cert_chain_der());
-        tls_handshake_info(server_name, client_cert, policy_id, false)
+        tls_handshake_info(server_name, client_cert, state)
     }
 }
 
@@ -1828,12 +1791,17 @@ aqcrKJfS+xaKWxXPiNlpBMG5
     /// from one that does not.
     #[test]
     fn test_tls_settings_with_client_ca() {
-        let certificates = GlobalCertificate::new(Arc::new(NoCertificates));
         let settings = |client_ca: Option<&str>, optional: bool| {
+            let policy = ClientAuthPolicy::from_listener(
+                "web",
+                client_ca,
+                optional.then_some("optional"),
+                None,
+            )?;
+            let certificates = GlobalCertificate::new(Arc::new(NoCertificates))
+                .with_listener_auth(ListenerClientAuth::new(policy));
             certificates.new_tls_settings(&TlsSettingParams {
                 server_name: "web".to_string(),
-                client_ca: client_ca.map(str::to_string),
-                client_auth_optional: optional,
                 ..Default::default()
             })
         };
@@ -1872,39 +1840,42 @@ aqcrKJfS+xaKWxXPiNlpBMG5
         // What is no certificate gives nothing.
         assert_eq!(true, tls_client_cert(b"junk", &[1]).is_none());
 
-        assert_eq!(true, tls_handshake_info(None, None, 0, false).is_none());
         assert_eq!(
             true,
-            tls_handshake_info(Some(""), None, 0, false).is_none()
+            tls_handshake_info(None, None, TlsHandshakeState::NONE).is_none()
         );
-        let acme_only = tls_handshake_info(None, None, 0, true).unwrap();
         assert_eq!(
             true,
-            acme_only
-                .downcast_ref::<TlsHandshakeInfo>()
-                .unwrap()
-                .acme_alpn
+            tls_handshake_info(Some(""), None, TlsHandshakeState::NONE)
+                .is_none()
         );
-        let policy_only = tls_handshake_info(None, None, 42, false).unwrap();
+        let acme_only =
+            tls_handshake_info(None, None, TlsHandshakeState::ACME_ALPN)
+                .unwrap();
         assert_eq!(
-            42,
+            TlsHandshakeState::ACME_ALPN,
+            acme_only.downcast_ref::<TlsHandshakeInfo>().unwrap().state
+        );
+        let sample_token = TlsHandshakeState::from_policy_sha256([7; 32], true);
+        let policy_only = tls_handshake_info(None, None, sample_token).unwrap();
+        assert_eq!(
+            sample_token,
             policy_only
                 .downcast_ref::<TlsHandshakeInfo>()
                 .unwrap()
-                .client_auth_policy_id
+                .state
         );
         let extension = tls_handshake_info(
             Some("a.example.com"),
             Some(cert.clone()),
-            7,
-            false,
+            sample_token,
         )
         .unwrap();
         let info = extension.downcast_ref::<TlsHandshakeInfo>().unwrap();
         assert_eq!(Some("a.example.com"), info.server_name.as_deref());
         assert_eq!(Some(&cert), info.client_cert.as_ref());
-        assert_eq!(7, info.client_auth_policy_id);
-        assert_eq!(false, info.acme_alpn);
+        assert_eq!(sample_token, info.state);
+        assert_eq!(false, info.state.is_acme_alpn());
 
         // A value can not pass for more parts of the name than it is, nor
         // for the start of another line.
@@ -3296,12 +3267,12 @@ aqcrKJfS+xaKWxXPiNlpBMG5
     #[test]
     fn test_tls_settings_with_client_crl_validation() {
         let fixture = build_mtls_crl_fixture();
-        let certificates = GlobalCertificate::new(Arc::new(NoCertificates));
         let make = |ca: Option<&str>, crl: Option<&str>| {
+            let policy = ClientAuthPolicy::from_listener("web", ca, None, crl)?;
+            let certificates = GlobalCertificate::new(Arc::new(NoCertificates))
+                .with_listener_auth(ListenerClientAuth::new(policy));
             certificates.new_tls_settings(&TlsSettingParams {
                 server_name: "web".to_string(),
-                client_ca: ca.map(str::to_string),
-                client_crl: crl.map(str::to_string),
                 ..Default::default()
             })
         };
@@ -3372,18 +3343,27 @@ aqcrKJfS+xaKWxXPiNlpBMG5
         )]);
         let (certs, errors) = parse_certificates(&configs);
         assert_eq!(true, errors.is_empty(), "{errors:?}");
-        let certificates = GlobalCertificate::new(Arc::new(Store(certs)));
+        let store_provider = Arc::new(Store(certs));
 
         let run_handshake = |with_crl: bool,
                              optional: bool,
                              client_auth: Option<(&str, &str)>|
          -> bool {
+            let policy = ClientAuthPolicy::from_listener(
+                "web",
+                Some(&fixture.ca_pem),
+                optional.then_some("optional"),
+                with_crl.then_some(fixture.crl_pem.as_str()),
+            )
+            .unwrap();
+            let certificates = GlobalCertificate::new(Arc::clone(
+                &store_provider,
+            )
+                as Arc<dyn CertificateProvider>)
+            .with_listener_auth(ListenerClientAuth::new(policy));
             let mut tls_settings = certificates
                 .new_tls_settings(&TlsSettingParams {
                     server_name: "web".to_string(),
-                    client_ca: Some(fixture.ca_pem.clone()),
-                    client_crl: with_crl.then(|| fixture.crl_pem.clone()),
-                    client_auth_optional: optional,
                     ..Default::default()
                 })
                 .unwrap();
@@ -3514,19 +3494,27 @@ aqcrKJfS+xaKWxXPiNlpBMG5
         )]);
         let (certs, errors) = parse_certificates(&configs);
         assert_eq!(true, errors.is_empty(), "{errors:?}");
-        let certificates = GlobalCertificate::new(Arc::new(Store(certs)));
+        let store_provider = Arc::new(Store(certs));
 
         let run_handshake = |with_crl: bool,
                              optional: bool,
                              client_auth: Option<(&str, &str)>|
          -> bool {
             tokio_test::block_on(async {
+                let policy = ClientAuthPolicy::from_listener(
+                    "web",
+                    Some(&fixture.ca_pem),
+                    optional.then_some("optional"),
+                    with_crl.then_some(fixture.crl_pem.as_str()),
+                )
+                .unwrap();
+                let certificates =
+                    GlobalCertificate::new(Arc::clone(&store_provider)
+                        as Arc<dyn CertificateProvider>)
+                    .with_listener_auth(ListenerClientAuth::new(policy));
                 let tls_settings = certificates
                     .new_tls_settings(&TlsSettingParams {
                         server_name: "web".to_string(),
-                        client_ca: Some(fixture.ca_pem.clone()),
-                        client_crl: with_crl.then(|| fixture.crl_pem.clone()),
-                        client_auth_optional: optional,
                         ..Default::default()
                     })
                     .unwrap();
@@ -3797,33 +3785,33 @@ aqcrKJfS+xaKWxXPiNlpBMG5
         let (initial_certs, errors) = parse_certificates(&configs);
         assert_eq!(true, errors.is_empty(), "{errors:?}");
         let p_a = initial_certs["mtls-a.test"]
-            .client_auth_override_id()
+            .client_auth_override_token()
             .unwrap();
         let p_b = initial_certs["mtls-b.test"]
-            .client_auth_override_id()
+            .client_auth_override_token()
             .unwrap();
-        let p_opt =
-            initial_certs["opt.test"].client_auth_override_id().unwrap();
-        assert_ne!(0, p_a);
-        assert_ne!(0, p_b);
+        let p_opt = initial_certs["opt.test"]
+            .client_auth_override_token()
+            .unwrap();
+        assert_ne!(TlsHandshakeState::NONE, p_a);
+        assert_ne!(TlsHandshakeState::NONE, p_b);
         assert_ne!(p_a, p_b);
         assert_ne!(p_a, p_opt);
 
         let provider =
             Arc::new(LiveStore(ArcSwap::from_pointee(initial_certs)));
         let listener_auth = ListenerClientAuth::new(
-            ClientAuthPolicy::from_listener("web", Some(&ca_a), false, None)
+            ClientAuthPolicy::from_listener("web", Some(&ca_a), None, None)
                 .unwrap(),
         );
-        let p_listener = listener_auth.load().policy_id();
-        assert_ne!(0, p_listener);
+        let p_listener = listener_auth.policy_token();
+        assert_ne!(TlsHandshakeState::NONE, p_listener);
 
         let certificates = GlobalCertificate::new(provider.clone())
             .with_listener_auth(listener_auth.clone());
         let mut tls_settings = certificates
             .new_tls_settings(&TlsSettingParams {
                 server_name: "web".to_string(),
-                client_ca: Some(ca_a.clone()),
                 ..Default::default()
             })
             .unwrap();
@@ -3961,7 +3949,9 @@ aqcrKJfS+xaKWxXPiNlpBMG5
                 connect(Some("mtls-a.test".into()), None, &ca_a_client, None)
                     .await;
             assert_eq!(true, ok);
-            assert_eq!(p_a, info.unwrap().client_auth_policy_id);
+            let info = info.unwrap();
+            assert_eq!(p_a, info.state.policy_commitment());
+            assert_eq!(true, info.state.client_cert_verified());
             let (ok, _, _, _) =
                 connect(Some("mtls-a.test".into()), None, &ca_b_client, None)
                     .await;
@@ -3979,7 +3969,7 @@ aqcrKJfS+xaKWxXPiNlpBMG5
                 connect(Some("mtls-b.test".into()), None, &ca_b_client, None)
                     .await;
             assert_eq!(true, ok);
-            assert_eq!(p_b, info.unwrap().client_auth_policy_id);
+            assert_eq!(p_b, info.unwrap().state.policy_commitment());
             let (ok, _, _, _) =
                 connect(Some("mtls-b.test".into()), None, &ca_a_client, None)
                     .await;
@@ -3991,14 +3981,16 @@ aqcrKJfS+xaKWxXPiNlpBMG5
                     .await;
             assert_eq!(true, ok);
             let info = info.unwrap();
-            assert_eq!(p_opt, info.client_auth_policy_id);
+            assert_eq!(p_opt, info.state.policy_commitment());
+            assert_eq!(false, info.state.client_cert_verified());
             assert_eq!(true, info.client_cert.is_none());
             let (ok, info, _, _) =
                 connect(Some("opt.test".into()), None, &ca_a_client, None)
                     .await;
             assert_eq!(true, ok);
             let info = info.unwrap();
-            assert_eq!(p_opt, info.client_auth_policy_id);
+            assert_eq!(p_opt, info.state.policy_commitment());
+            assert_eq!(true, info.state.client_cert_verified());
             assert_eq!(true, info.client_cert.is_some());
             let (ok, _, _, _) =
                 connect(Some("opt.test".into()), None, &ca_b_client, None)
@@ -4014,7 +4006,10 @@ aqcrKJfS+xaKWxXPiNlpBMG5
             )
             .await;
             assert_eq!(true, ok);
-            assert_eq!(0, info.map_or(0, |i| i.client_auth_policy_id));
+            assert_eq!(
+                TlsHandshakeState::NONE,
+                info.map_or(TlsHandshakeState::NONE, |i| i.state)
+            );
             let public_ticket = public_ticket.expect("public TLS 1.3 ticket");
             let (pub_ok, _, _, pub_reused) = connect(
                 Some("public.test".into()),
@@ -4028,14 +4023,17 @@ aqcrKJfS+xaKWxXPiNlpBMG5
             let (ok, info, _, _) =
                 connect(None, None, &no_cert_client, None).await;
             assert_eq!(true, ok);
-            assert_eq!(0, info.map_or(0, |i| i.client_auth_policy_id));
+            assert_eq!(
+                TlsHandshakeState::NONE,
+                info.map_or(TlsHandshakeState::NONE, |i| i.state)
+            );
 
             // `inherit.test` inherits listener CA-A.
             let (ok, info, _, _) =
                 connect(Some("inherit.test".into()), None, &ca_a_client, None)
                     .await;
             assert_eq!(true, ok);
-            assert_eq!(p_listener, info.unwrap().client_auth_policy_id);
+            assert_eq!(p_listener, info.unwrap().state.policy_commitment());
             let (ok, _, _, _) =
                 connect(Some("inherit.test".into()), None, &ca_b_client, None)
                     .await;
@@ -4106,13 +4104,20 @@ aqcrKJfS+xaKWxXPiNlpBMG5
             .await;
             remove_acme_alpn_cert("mtls-a.test");
             assert_eq!(true, ok);
-            assert_eq!(0, info.map_or(0, |i| i.client_auth_policy_id));
+            assert_eq!(
+                TlsHandshakeState::ACME_ALPN,
+                info.map_or(TlsHandshakeState::NONE, |i| i.state)
+            );
 
             // 4. Live listener hot reload (`Require` -> `Optional` -> `CRL` -> `Disabled`).
-            let opt_policy =
-                ClientAuthPolicy::from_listener("web", Some(&ca_a), true, None)
-                    .unwrap();
-            let opt_id = opt_policy.policy_id();
+            let opt_policy = ClientAuthPolicy::from_listener(
+                "web",
+                Some(&ca_a),
+                Some("optional"),
+                None,
+            )
+            .unwrap();
+            let opt_token = opt_policy.policy_token();
             listener_auth.store(opt_policy);
             let (ok, info, _, _) = connect(
                 Some("inherit.test".into()),
@@ -4122,12 +4127,12 @@ aqcrKJfS+xaKWxXPiNlpBMG5
             )
             .await;
             assert_eq!(true, ok);
-            assert_eq!(opt_id, info.unwrap().client_auth_policy_id);
+            assert_eq!(opt_token, info.unwrap().state);
 
             let crl_policy = ClientAuthPolicy::from_listener(
                 "web",
                 Some(&ca_a),
-                false,
+                None,
                 Some(&crl_a),
             )
             .unwrap();
@@ -4137,7 +4142,7 @@ aqcrKJfS+xaKWxXPiNlpBMG5
                     .await;
             assert_eq!(false, ok);
 
-            listener_auth.store(ClientAuthPolicy::Disabled);
+            listener_auth.store(ClientAuthPolicy::disabled());
             let (ok, info, _, _) = connect(
                 Some("inherit.test".into()),
                 None,
@@ -4146,7 +4151,10 @@ aqcrKJfS+xaKWxXPiNlpBMG5
             )
             .await;
             assert_eq!(true, ok);
-            assert_eq!(0, info.map_or(0, |i| i.client_auth_policy_id));
+            assert_eq!(
+                TlsHandshakeState::NONE,
+                info.map_or(TlsHandshakeState::NONE, |i| i.state)
+            );
         });
     }
 
@@ -4184,81 +4192,79 @@ aqcrKJfS+xaKWxXPiNlpBMG5
         let acceptor = Arc::new(tls_settings.build());
 
         tokio_test::block_on(async {
-            let connect =
-                async |client_auth: Option<(String, String)>| -> (bool, u128) {
-                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            let connect = async |client_auth: Option<(String, String)>|
+                   -> (bool, TlsHandshakeState) {
+                let listener =
+                    tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let acceptor = Arc::clone(&acceptor);
+                let server = tokio::spawn(async move {
+                    let (tcp_stream, _) = listener.accept().await.unwrap();
+                    match acceptor
+                        .tls_handshake(L4Stream::from(tcp_stream))
                         .await
-                        .unwrap();
-                    let addr = listener.local_addr().unwrap();
-                    let acceptor = Arc::clone(&acceptor);
-                    let server = tokio::spawn(async move {
-                        let (tcp_stream, _) = listener.accept().await.unwrap();
-                        match acceptor
-                            .tls_handshake(L4Stream::from(tcp_stream))
-                            .await
-                        {
-                            Ok(mut tls) => {
-                                let policy_id =
-                                    tls.ssl_digest().map_or(0, |d| {
-                                        d.extension
-                                            .get::<TlsHandshakeInfo>()
-                                            .map_or(0, |i| {
-                                                i.client_auth_policy_id
-                                            })
-                                    });
-                                let _ = tls.write_all(b"ok").await;
-                                let _ = tls.flush().await;
-                                (true, policy_id)
-                            },
-                            Err(_) => (false, 0),
-                        }
-                    });
-
-                    let mut roots = RootCertStore::empty();
-                    for cert in CertificateDer::pem_slice_iter(
-                        fixture.ca_pem.as_bytes(),
-                    ) {
-                        roots.add(cert.unwrap()).unwrap();
+                    {
+                        Ok(mut tls) => {
+                            let state = tls.ssl_digest().map_or(
+                                TlsHandshakeState::NONE,
+                                |d| {
+                                    d.extension
+                                        .get::<TlsHandshakeInfo>()
+                                        .map_or(TlsHandshakeState::NONE, |i| {
+                                            i.state
+                                        })
+                                },
+                            );
+                            let _ = tls.write_all(b"ok").await;
+                            let _ = tls.flush().await;
+                            (true, state)
+                        },
+                        Err(_) => (false, TlsHandshakeState::NONE),
                     }
-                    let builder = ClientConfig::builder_with_provider(
-                        crate::default_crypto_provider(),
-                    )
-                    .with_safe_default_protocol_versions()
-                    .unwrap()
-                    .with_root_certificates(roots);
-                    let client_config = match client_auth {
-                        Some((cert_pem, key_pem)) => {
-                            let certs: Vec<CertificateDer<'static>> =
-                                CertificateDer::pem_slice_iter(
-                                    cert_pem.as_bytes(),
-                                )
+                });
+
+                let mut roots = RootCertStore::empty();
+                for cert in
+                    CertificateDer::pem_slice_iter(fixture.ca_pem.as_bytes())
+                {
+                    roots.add(cert.unwrap()).unwrap();
+                }
+                let builder = ClientConfig::builder_with_provider(
+                    crate::default_crypto_provider(),
+                )
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots);
+                let client_config = match client_auth {
+                    Some((cert_pem, key_pem)) => {
+                        let certs: Vec<CertificateDer<'static>> =
+                            CertificateDer::pem_slice_iter(cert_pem.as_bytes())
                                 .map(|c| c.unwrap())
                                 .collect();
-                            let key = PrivateKeyDer::from_pem_slice(
-                                key_pem.as_bytes(),
-                            )
-                            .unwrap();
-                            builder.with_client_auth_cert(certs, key).unwrap()
-                        },
-                        None => builder.with_no_client_auth(),
-                    };
-                    let connector = TlsConnector::from(Arc::new(client_config));
-                    let stream =
-                        tokio::net::TcpStream::connect(addr).await.unwrap();
-                    let server_name =
-                        ServerName::try_from("server.test").unwrap();
-                    let client_ok =
-                        match connector.connect(server_name, stream).await {
-                            Ok(mut tls) => {
-                                let mut buf = [0u8; 2];
-                                tls.read_exact(&mut buf).await.is_ok()
-                                    && &buf == b"ok"
-                            },
-                            Err(_) => false,
-                        };
-                    let (srv_ok, policy_id) = server.await.unwrap();
-                    (client_ok && srv_ok, policy_id)
+                        let key = PrivateKeyDer::from_pem_slice(
+                            key_pem.as_bytes(),
+                        )
+                        .unwrap();
+                        builder.with_client_auth_cert(certs, key).unwrap()
+                    },
+                    None => builder.with_no_client_auth(),
                 };
+                let connector = TlsConnector::from(Arc::new(client_config));
+                let stream =
+                    tokio::net::TcpStream::connect(addr).await.unwrap();
+                let server_name = ServerName::try_from("server.test").unwrap();
+                let client_ok =
+                    match connector.connect(server_name, stream).await {
+                        Ok(mut tls) => {
+                            let mut buf = [0u8; 2];
+                            tls.read_exact(&mut buf).await.is_ok()
+                                && &buf == b"ok"
+                        },
+                        Err(_) => false,
+                    };
+                let (srv_ok, state) = server.await.unwrap();
+                (client_ok && srv_ok, state)
+            };
 
             let valid = Some((
                 fixture.valid_cert_pem.clone(),
@@ -4269,52 +4275,61 @@ aqcrKJfS+xaKWxXPiNlpBMG5
                 fixture.revoked_key_pem.clone(),
             ));
 
-            // 1. Starts Disabled -> allows unauthenticated client, policy_id = 0.
-            let (ok, pid) = connect(None).await;
-            assert_eq!((true, 0), (ok, pid));
+            // 1. Starts Disabled -> allows unauthenticated client, NONE state.
+            let (ok, state) = connect(None).await;
+            assert_eq!((true, TlsHandshakeState::NONE), (ok, state));
 
             // 2. Reload -> Require(CA).
             let req_policy = ClientAuthPolicy::from_listener(
                 "web",
                 Some(&fixture.ca_pem),
-                false,
+                None,
                 None,
             )
             .unwrap();
-            let req_pid = req_policy.policy_id();
+            let req_token = req_policy.policy_token();
             listener_auth.store(req_policy);
             assert_eq!(false, connect(None).await.0);
-            assert_eq!((true, req_pid), connect(valid.clone()).await);
+            assert_eq!(
+                (true, req_token.with_client_cert_verified(true)),
+                connect(valid.clone()).await
+            );
 
             // 3. Reload -> Optional(CA).
             let opt_policy = ClientAuthPolicy::from_listener(
                 "web",
                 Some(&fixture.ca_pem),
-                true,
+                Some("optional"),
                 None,
             )
             .unwrap();
-            let opt_pid = opt_policy.policy_id();
+            let opt_token = opt_policy.policy_token();
             listener_auth.store(opt_policy);
-            assert_eq!((true, opt_pid), connect(None).await);
-            assert_eq!((true, opt_pid), connect(valid.clone()).await);
+            assert_eq!((true, opt_token), connect(None).await);
+            assert_eq!(
+                (true, opt_token.with_client_cert_verified(true)),
+                connect(valid.clone()).await
+            );
 
             // 4. Reload -> Require(CA + CRL).
             let crl_policy = ClientAuthPolicy::from_listener(
                 "web",
                 Some(&fixture.ca_pem),
-                false,
+                None,
                 Some(&fixture.crl_pem),
             )
             .unwrap();
-            let crl_pid = crl_policy.policy_id();
+            let crl_token = crl_policy.policy_token();
             listener_auth.store(crl_policy);
             assert_eq!(false, connect(revoked).await.0);
-            assert_eq!((true, crl_pid), connect(valid).await);
+            assert_eq!(
+                (true, crl_token.with_client_cert_verified(true)),
+                connect(valid).await
+            );
 
             // 5. Reload -> Disabled.
-            listener_auth.store(ClientAuthPolicy::Disabled);
-            assert_eq!((true, 0), connect(None).await);
+            listener_auth.store(ClientAuthPolicy::disabled());
+            assert_eq!((true, TlsHandshakeState::NONE), connect(None).await);
         });
     }
 
@@ -4554,7 +4569,7 @@ aqcrKJfS+xaKWxXPiNlpBMG5
         let connector = TlsConnector::from(client_config);
 
         tokio_test::block_on(async {
-            let connect = async || -> (bool, u128) {
+            let connect = async || -> (bool, TlsHandshakeState) {
                 let listener =
                     tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let addr = listener.local_addr().unwrap();
@@ -4566,16 +4581,21 @@ aqcrKJfS+xaKWxXPiNlpBMG5
                         .await
                     {
                         Ok(mut tls) => {
-                            let policy_id = tls.ssl_digest().map_or(0, |d| {
-                                d.extension
-                                    .get::<TlsHandshakeInfo>()
-                                    .map_or(0, |i| i.client_auth_policy_id)
-                            });
+                            let state = tls.ssl_digest().map_or(
+                                TlsHandshakeState::NONE,
+                                |d| {
+                                    d.extension
+                                        .get::<TlsHandshakeInfo>()
+                                        .map_or(TlsHandshakeState::NONE, |i| {
+                                            i.state
+                                        })
+                                },
+                            );
                             let _ = tls.write_all(b"ok").await;
                             let _ = tls.flush().await;
-                            (true, policy_id)
+                            (true, state)
                         },
-                        Err(_) => (false, 0),
+                        Err(_) => (false, TlsHandshakeState::NONE),
                     }
                 });
 
@@ -4591,32 +4611,35 @@ aqcrKJfS+xaKWxXPiNlpBMG5
                         },
                         Err(_) => false,
                     };
-                let (srv_ok, policy_id) = server.await.unwrap();
-                (client_ok && srv_ok, policy_id)
+                let (srv_ok, state) = server.await.unwrap();
+                (client_ok && srv_ok, state)
             };
 
             let req_policy = ClientAuthPolicy::from_listener(
                 "web",
                 Some(&fixture.ca_pem),
-                false,
+                None,
                 None,
             )
             .unwrap();
-            let req_pid = req_policy.policy_id();
+            let req_token = req_policy.policy_token();
             listener_auth.store(req_policy);
-            assert_eq!((true, req_pid), connect().await);
+            assert_eq!(
+                (true, req_token.with_client_cert_verified(true)),
+                connect().await
+            );
 
             let crl_policy = ClientAuthPolicy::from_listener(
                 "web",
                 Some(&fixture.ca_pem),
-                false,
+                None,
                 Some(&fixture.crl_pem),
             )
             .unwrap();
-            let crl_pid = crl_policy.policy_id();
+            let crl_token = crl_policy.policy_token();
             listener_auth.store(crl_policy);
             assert_ne!(
-                (true, crl_pid),
+                (true, crl_token.with_client_cert_verified(true)),
                 connect().await,
                 "resumed rustls session bypassed CRL reload"
             );
@@ -4746,13 +4769,13 @@ aqcrKJfS+xaKWxXPiNlpBMG5
         let (initial_certs, errors) = parse_certificates(&configs);
         assert_eq!(true, errors.is_empty(), "{errors:?}");
         let p_wild = initial_certs["*.example.com"]
-            .client_auth_override_id()
+            .client_auth_override_token()
             .unwrap();
         let p_admin = initial_certs["admin.example.com"]
-            .client_auth_override_id()
+            .client_auth_override_token()
             .unwrap();
-        assert_ne!(0, p_wild);
-        assert_ne!(0, p_admin);
+        assert_ne!(TlsHandshakeState::NONE, p_wild);
+        assert_ne!(TlsHandshakeState::NONE, p_admin);
         assert_ne!(p_wild, p_admin);
 
         let provider =
@@ -4887,7 +4910,7 @@ aqcrKJfS+xaKWxXPiNlpBMG5
             let (ok, info, wild_ticket, _) =
                 connect("app.example.com", &wild_client, None).await;
             assert_eq!(true, ok);
-            assert_eq!(p_wild, info.unwrap().client_auth_policy_id);
+            assert_eq!(p_wild, info.unwrap().state.policy_commitment());
             let wild_ticket = wild_ticket.expect("TLS 1.3 wildcard ticket");
 
             let (ok, _, _, _) =
@@ -4900,7 +4923,7 @@ aqcrKJfS+xaKWxXPiNlpBMG5
             let (ok, info, admin_ticket, _) =
                 connect("admin.example.com", &admin_client, None).await;
             assert_eq!(true, ok);
-            assert_eq!(p_admin, info.unwrap().client_auth_policy_id);
+            assert_eq!(p_admin, info.unwrap().state.policy_commitment());
             let admin_ticket = admin_ticket.expect("TLS 1.3 admin ticket");
 
             let (ok, _, _, _) =
@@ -4931,21 +4954,22 @@ aqcrKJfS+xaKWxXPiNlpBMG5
             )
             .await;
             assert_eq!((true, false), (ok, reused));
-            assert_eq!(p_admin, info.unwrap().client_auth_policy_id);
+            assert_eq!(p_admin, info.unwrap().state.policy_commitment());
 
             let (ok, info, _, reused) =
                 connect("app.example.com", &wild_client, Some(admin_ticket))
                     .await;
             assert_eq!((true, false), (ok, reused));
-            assert_eq!(p_wild, info.unwrap().client_auth_policy_id);
+            assert_eq!(p_wild, info.unwrap().state.policy_commitment());
 
             // 3. Overwrite CRL file on disk to revoke client 1001 and reload store:
             //    fresh handshakes AND stale wildcard tickets fail while admin stays healthy.
             std::fs::write(&crl_path, make_crl(2, vec![1001])).unwrap();
             let (reloaded, reload_errs) = parse_certificates(&configs);
             assert_eq!(true, reload_errs.is_empty(), "{reload_errs:?}");
-            let p_wild_reloaded =
-                reloaded["*.example.com"].client_auth_override_id().unwrap();
+            let p_wild_reloaded = reloaded["*.example.com"]
+                .client_auth_override_token()
+                .unwrap();
             assert_ne!(p_wild, p_wild_reloaded);
             provider.store(reloaded);
 
@@ -4960,7 +4984,7 @@ aqcrKJfS+xaKWxXPiNlpBMG5
             let (ok, info, _, _) =
                 connect("admin.example.com", &admin_client, None).await;
             assert_eq!(true, ok);
-            assert_eq!(p_admin, info.unwrap().client_auth_policy_id);
+            assert_eq!(p_admin, info.unwrap().state.policy_commitment());
         });
     }
 
@@ -5224,15 +5248,19 @@ aqcrKJfS+xaKWxXPiNlpBMG5
         };
 
         let req_policy =
-            ClientAuthPolicy::from_listener("web", Some(&ca_pem), false, None)
+            ClientAuthPolicy::from_listener("web", Some(&ca_pem), None, None)
                 .unwrap();
-        let req_id = req_policy.policy_id();
-        let opt_policy =
-            ClientAuthPolicy::from_listener("web", Some(&ca_pem), true, None)
-                .unwrap();
-        let opt_id = opt_policy.policy_id();
-        assert_ne!(0, req_id);
-        assert_ne!(0, opt_id);
+        let req_token = req_policy.policy_token();
+        let opt_policy = ClientAuthPolicy::from_listener(
+            "web",
+            Some(&ca_pem),
+            Some("optional"),
+            None,
+        )
+        .unwrap();
+        let opt_token = opt_policy.policy_token();
+        assert_ne!(TlsHandshakeState::NONE, req_token);
+        assert_ne!(TlsHandshakeState::NONE, opt_token);
 
         tokio_test::block_on(async {
             // 1. TLS 1.3 fast path: skips set_applied_policy/set_ssl_context,
@@ -5252,8 +5280,7 @@ aqcrKJfS+xaKWxXPiNlpBMG5
             assert_eq!(Some(b"h2".to_vec()), out.alpn);
             let info = out.info.unwrap();
             assert_eq!(Some(FAST_DOMAIN), info.server_name.as_deref());
-            assert_eq!(0, info.client_auth_policy_id);
-            assert_eq!(false, info.acme_alpn);
+            assert_eq!(TlsHandshakeState::NONE, info.state);
             let tls13_ticket = out.session.expect("fast path TLS 1.3 ticket");
 
             let resumed = run_handshake(
@@ -5269,7 +5296,7 @@ aqcrKJfS+xaKWxXPiNlpBMG5
                 (true, true, false),
                 (resumed.ok, resumed.reused, resumed.applied_present)
             );
-            assert_eq!(0, resumed.info.unwrap().client_auth_policy_id);
+            assert_eq!(TlsHandshakeState::NONE, resumed.info.unwrap().state);
 
             let alt = run_handshake(
                 &acceptor,
@@ -5297,7 +5324,10 @@ aqcrKJfS+xaKWxXPiNlpBMG5
             assert_eq!(true, tls12_first.ok);
             assert_eq!(false, tls12_first.applied_present);
             assert_eq!(fast_der, tls12_first.peer_cert_der);
-            assert_eq!(0, tls12_first.info.unwrap().client_auth_policy_id);
+            assert_eq!(
+                TlsHandshakeState::NONE,
+                tls12_first.info.unwrap().state
+            );
             let tls12_sess =
                 tls12_first.session.expect("fast path TLS 1.2 session");
             let tls12_resumed = run_handshake(
@@ -5318,8 +5348,10 @@ aqcrKJfS+xaKWxXPiNlpBMG5
                 )
             );
             assert_eq!(
-                0,
-                tls12_resumed.info.map_or(0, |i| i.client_auth_policy_id)
+                TlsHandshakeState::NONE,
+                tls12_resumed
+                    .info
+                    .map_or(TlsHandshakeState::NONE, |i| i.state)
             );
 
             // 3. `acme-tls/1` works on a non-mTLS listener without breaking normal ALPN.
@@ -5344,8 +5376,7 @@ aqcrKJfS+xaKWxXPiNlpBMG5
             assert_eq!(acme_der, acme_out.peer_cert_der);
             assert_eq!(Some(ACME_TLS_ALPN_PROTOCOL.to_vec()), acme_out.alpn);
             let acme_info = acme_out.info.unwrap();
-            assert_eq!(true, acme_info.acme_alpn);
-            assert_eq!(0, acme_info.client_auth_policy_id);
+            assert_eq!(TlsHandshakeState::ACME_ALPN, acme_info.state);
 
             // 4. TLS 1.3 HelloRetryRequest (client offers X25519 key_share, server
             //    only enables P-256) keeps fast-path and certificate selection intact.
@@ -5374,7 +5405,7 @@ aqcrKJfS+xaKWxXPiNlpBMG5
             assert_eq!(true, hrr_ok.ok);
             assert_eq!(false, hrr_ok.applied_present);
             assert_eq!(fast_der, hrr_ok.peer_cert_der);
-            assert_eq!(0, hrr_ok.info.unwrap().client_auth_policy_id);
+            assert_eq!(TlsHandshakeState::NONE, hrr_ok.info.unwrap().state);
 
             // HRR when listener_auth reloads from Disabled -> Require after ClientHello #1
             // must enforce Require on ClientHello #2 rather than staying bypassed.
@@ -5412,7 +5443,7 @@ aqcrKJfS+xaKWxXPiNlpBMG5
             )
             .await;
             assert_eq!(false, hrr_flipped.ok);
-            assert_eq!(req_id, hrr_auth.load().policy_id());
+            assert_eq!(req_token, hrr_auth.policy_token());
 
             // 5. Hot reload Disabled -> Require -> Optional -> Disabled on the live Acceptor:
             //    old Disabled tickets cannot resume under Require, and Reload back to Disabled
@@ -5441,7 +5472,10 @@ aqcrKJfS+xaKWxXPiNlpBMG5
             assert_eq!(true, mtls_ok.ok);
             assert_eq!(true, mtls_ok.applied_present);
             let mtls_info = mtls_ok.info.unwrap();
-            assert_eq!(req_id, mtls_info.client_auth_policy_id);
+            assert_eq!(
+                req_token.with_client_cert_verified(true),
+                mtls_info.state
+            );
             assert_eq!(true, mtls_info.client_cert.is_some());
             let mtls_ticket = mtls_ok.session.expect("mTLS TLS 1.3 ticket");
 
@@ -5457,9 +5491,9 @@ aqcrKJfS+xaKWxXPiNlpBMG5
             .await;
             assert_eq!(true, opt_out.ok);
             assert_eq!(true, opt_out.applied_present);
-            assert_eq!(opt_id, opt_out.info.unwrap().client_auth_policy_id);
+            assert_eq!(opt_token, opt_out.info.unwrap().state);
 
-            listener_auth.store(ClientAuthPolicy::Disabled);
+            listener_auth.store(ClientAuthPolicy::disabled());
             let back_fast = run_handshake(
                 &acceptor,
                 &certificates,
@@ -5473,7 +5507,7 @@ aqcrKJfS+xaKWxXPiNlpBMG5
                 (true, false, false),
                 (back_fast.ok, back_fast.reused, back_fast.applied_present)
             );
-            assert_eq!(0, back_fast.info.unwrap().client_auth_policy_id);
+            assert_eq!(TlsHandshakeState::NONE, back_fast.info.unwrap().state);
         });
     }
 
@@ -5497,10 +5531,12 @@ aqcrKJfS+xaKWxXPiNlpBMG5
             ListenerClientAuth::disabled(),
         );
 
-        let disabled_1 =
-            cache.get_or_try_build(&ClientAuthPolicy::Disabled).unwrap();
-        let disabled_2 =
-            cache.get_or_try_build(&ClientAuthPolicy::Disabled).unwrap();
+        let disabled_1 = cache
+            .get_or_try_build(&ClientAuthPolicy::disabled())
+            .unwrap();
+        let disabled_2 = cache
+            .get_or_try_build(&ClientAuthPolicy::disabled())
+            .unwrap();
         let disabled_ptr = std::ptr::from_ref(&*disabled_1) as usize;
         assert_eq!(disabled_ptr, std::ptr::from_ref(&*disabled_2) as usize);
 
@@ -5516,7 +5552,7 @@ aqcrKJfS+xaKWxXPiNlpBMG5
                 ClientAuthPolicy::from_listener(
                     "cache-test",
                     Some(&ca_pem),
-                    false,
+                    None,
                     None,
                 )
                 .unwrap()
@@ -5563,7 +5599,9 @@ aqcrKJfS+xaKWxXPiNlpBMG5
         // Fill up to `MAX_POLICY_CONTEXTS` and verify eviction bounds the map
         // without clearing the `Disabled` or ACME singletons.
         for i in 0..=(MAX_POLICY_CONTEXTS * 2) {
-            let key = 10_000_u128 + i as u128;
+            let mut digest = [0_u8; 32];
+            digest[..8].copy_from_slice(&(10_000_u64 + i as u64).to_be_bytes());
+            let key = TlsHandshakeState::from_policy_sha256(digest, false);
             let mut sid_ctx = [0u8; 32];
             sid_ctx[..8].copy_from_slice(&i.to_be_bytes());
             let _ = cache.get_or_try_build_verify(key, &sid_ctx).unwrap();
@@ -5573,7 +5611,9 @@ aqcrKJfS+xaKWxXPiNlpBMG5
         assert_eq!(
             disabled_ptr,
             std::ptr::from_ref(
-                &*cache.get_or_try_build(&ClientAuthPolicy::Disabled).unwrap()
+                &*cache
+                    .get_or_try_build(&ClientAuthPolicy::disabled())
+                    .unwrap()
             ) as usize
         );
         assert_eq!(

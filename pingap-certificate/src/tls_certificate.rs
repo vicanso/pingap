@@ -386,10 +386,20 @@ impl TlsCertificate {
             ..Default::default()
         })
     }
-    /// Returns the per-certificate client authentication override ID (`None` if
-    /// unset/inheriting listener, `Some(0)` for `"none"`, or `Some(id)`).
-    pub fn client_auth_override_id(&self) -> Option<u128> {
-        self.client_auth.as_ref().map(ClientAuthPolicy::policy_id)
+    /// Returns whether this certificate defines a per-SNI `Client Auth Policy` override.
+    #[inline]
+    #[must_use]
+    pub fn has_client_auth_override(&self) -> bool {
+        self.client_auth.is_some()
+    }
+
+    #[cfg(all(test, feature = "openssl"))]
+    pub(crate) fn client_auth_override_token(
+        &self,
+    ) -> Option<pingap_core::TlsHandshakeState> {
+        self.client_auth
+            .as_ref()
+            .map(ClientAuthPolicy::policy_token)
     }
 
     /// Whether what this serves has an RSA key. A domain can have one

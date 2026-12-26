@@ -25,11 +25,7 @@
 
 use crate::plugin;
 use async_trait::async_trait;
-use pingap_certificate::{
-    TlsCertificate, validate_certificates_tls_for_backend,
-    validate_dual_certificate_client_auth, validate_servers_tls_for_backend,
-    validate_streams_tls_for_backend,
-};
+use pingap_certificate::{TlsCertificate, validate_tls_config};
 use pingap_config::{
     ConfigManager, MissingReference, PingapConfig, PingapTomlConfig, PluginConf,
 };
@@ -497,7 +493,6 @@ pub fn validate_certificates(
         TlsCertificate::try_from(conf)
             .map_err(|e| format!("certificate \"{name}\" is invalid: {e}"))?;
     }
-    validate_dual_certificate_client_auth(&config.certificates)?;
     Ok(())
 }
 
@@ -553,6 +548,7 @@ pub fn validate_streams(config: &PingapConfig) -> Result<(), Box<dyn Error>> {
 
 /// Everything that is found by building the entries of a configuration.
 pub fn validate_built(config: &PingapConfig) -> Result<(), Box<dyn Error>> {
+    validate_tls_config(config)?;
     validate_upstreams(config)?;
     validate_locations(config)?;
     validate_plugins(config)?;
@@ -601,9 +597,6 @@ fn validate_stored_as(
     // Here it is this build that runs what is stored.
     refuse_build_keys(&keys_of_other_builds(&config, BUILD_FEATURES), strict)?;
     plugin::validate_plugin_references(&config)?;
-    validate_servers_tls_for_backend(&config.servers)?;
-    validate_streams_tls_for_backend(&config.streams)?;
-    validate_certificates_tls_for_backend(&config.certificates)?;
     pingap_cache::dry_run(|| validate_built(&config))
 }
 
@@ -1246,7 +1239,7 @@ bogus = 1
 
         // The TLS settings are made by the server, and only the OpenSSL
         // backend takes these: with rustls they are refused before, by
-        // `validate_servers_tls_for_backend`.
+        // `validate_tls_config`.
         #[cfg(feature = "openssl")]
         for (extra, part) in [
             (
@@ -1529,5 +1522,30 @@ max = 0
             Vec::<String>::new(),
             plugins_cluster_sync_without_event_bus_for(&cfg, true)
         );
+    }
+
+    #[test]
+    fn test_validate_built_enforces_validate_tls_config() {
+        let cfg = toml_config(
+            r#"
+[certificates.a]
+is_default = true
+tls_client_auth = "none"
+
+[certificates.b]
+is_default = true
+"#,
+        )
+        .to_pingap_config(false)
+        .unwrap();
+        let err = validate_built(&cfg).unwrap_err().to_string();
+        if pingap_certificate::TLS_BACKEND == "rustls" {
+            assert!(err.contains("rustls backend does not support"), "{err}");
+        } else {
+            assert!(
+                err.contains("different client authentication policies"),
+                "{err}"
+            );
+        }
     }
 }

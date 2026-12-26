@@ -60,9 +60,9 @@ pub struct ServerConf {
     /// with one asks every client for a certificate.
     pub tls_client_ca: Option<String>,
 
-    /// With `tls_client_ca`: whether a client without a certificate is
-    /// let in (`tls_client_auth = "optional"`).
-    pub tls_client_auth_optional: bool,
+    /// Raw `tls_client_auth` directive (`None`, `"require"`, or `"optional"`)
+    /// paired with `tls_client_ca`.
+    pub tls_client_auth: Option<String>,
 
     /// CRL file checked against client certificates.
     pub tls_client_crl: Option<String>,
@@ -231,10 +231,13 @@ impl fmt::Display for ServerConf {
         writeln!(
             f,
             "    Client Certificates: {}",
-            match (&self.tls_client_ca, self.tls_client_auth_optional) {
+            match (
+                self.tls_client_ca.as_deref(),
+                self.tls_client_auth.as_deref(),
+            ) {
                 (None, _) => "not asked for",
-                (Some(_), false) => "required",
-                (Some(_), true) => "optional",
+                (Some(_), Some("optional")) => "optional",
+                (Some(_), _) => "required",
             }
         )?;
         writeln!(
@@ -325,10 +328,12 @@ pub fn parse_from_conf(conf: PingapConfig) -> Vec<ServerConf> {
                 .tls_client_ca
                 .clone()
                 .filter(|value| !value.trim().is_empty()),
-            tls_client_auth_optional: item
+            tls_client_auth: item
                 .tls_client_auth
                 .as_deref()
-                .is_some_and(|mode| mode.trim() == "optional"),
+                .map(str::trim)
+                .filter(|mode| !mode.is_empty())
+                .map(str::to_string),
             tls_client_crl: item
                 .tls_client_crl
                 .clone()
@@ -380,6 +385,23 @@ pub fn parse_from_conf(conf: PingapConfig) -> Vec<ServerConf> {
     }
 
     servers
+}
+
+impl ServerConf {
+    /// Returns the declarative listener `Client Auth Policy` specification.
+    #[inline]
+    #[must_use]
+    pub fn client_auth_conf(
+        &self,
+    ) -> pingap_certificate::ListenerClientAuthConf<'_> {
+        pingap_certificate::ListenerClientAuthConf {
+            owner: &self.name,
+            tls_enabled: self.global_certificates,
+            client_ca: self.tls_client_ca.as_deref(),
+            client_auth: self.tls_client_auth.as_deref(),
+            client_crl: self.tls_client_crl.as_deref(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -518,7 +540,7 @@ mod tests {
         assert_eq!(vec!["api".to_string()], srv.locations);
         assert_eq!(ERROR_TEMPLATE, srv.error_template);
         assert_eq!(None, srv.tls_client_ca);
-        assert_eq!(true, srv.tls_client_auth_optional);
+        assert_eq!(Some("optional"), srv.tls_client_auth.as_deref());
         assert_eq!(None, srv.tls_client_crl);
         assert_eq!(None, srv.otlp_exporter);
         assert_eq!(true, srv.tcp_keepalive.is_some());
@@ -544,7 +566,7 @@ mod tests {
             Some("/etc/ca.pem"),
             parsed_custom[0].tls_client_ca.as_deref()
         );
-        assert_eq!(false, parsed_custom[0].tls_client_auth_optional);
+        assert_eq!(None, parsed_custom[0].tls_client_auth);
         assert_eq!(
             Some("http://127.0.0.1:4317"),
             parsed_custom[0].otlp_exporter.as_deref()

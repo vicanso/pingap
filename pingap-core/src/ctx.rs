@@ -36,7 +36,7 @@ use pingora::proxy::Session;
 use pingora_limits::inflight::Guard;
 use std::any::Any;
 use std::borrow::Cow;
-use std::fmt::Write;
+use std::fmt::{self, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant, SystemTime};
@@ -405,10 +405,9 @@ pub struct ConnectionInfo {
     /// against that CA: a certificate that does not verify ends the
     /// handshake. Shared by every request on the connection.
     pub tls_client_cert: Option<Arc<TlsClientCert>>,
-    /// Identifier of the client-certificate authentication policy negotiated
-    /// during the TLS handshake (`0` when client auth was disabled). Shared by
-    /// every request on the connection.
-    pub tls_client_auth_policy_id: u128,
+    /// Post-handshake TLS `Client Auth Policy` and `acme-tls/1` state captured
+    /// once per connection and shared by every request on the connection.
+    pub tls_handshake_state: TlsHandshakeState,
     /// TLVs extracted from an inbound PROXY protocol v2 header, if any.
     /// Shared by every request on the connection.
     pub proxy_protocol_tlvs: Option<Arc<ProxyProtocolTlvs>>,
@@ -434,7 +433,7 @@ impl Default for ConnectionInfo {
             tls_server_name: None,
             ja4: None,
             tls_client_cert: None,
-            tls_client_auth_policy_id: 0,
+            tls_handshake_state: TlsHandshakeState::NONE,
             proxy_protocol_tlvs: None,
             reused: false,
             requests_on_connection: 1,
@@ -456,6 +455,126 @@ pub struct TlsClientCert {
     pub serial: String,
 }
 
+/// Opaque, bit-packed post-handshake `acme-tls/1` ALPN and `Client Auth Policy`
+/// witness carried across HTTPS requests and terminated-TLS `Stream` sessions.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct TlsHandshakeState([u64; 2]);
+
+impl TlsHandshakeState {
+    const ACME_BIT: u64 = 1 << 63;
+    const CERT_BIT: u64 = 1 << 62;
+    const POLICY_HI_MASK: u64 = !(Self::ACME_BIT | Self::CERT_BIT);
+
+    /// Plain connection or TLS handshake with neither `acme-tls/1` ALPN nor an
+    /// active `Client Auth Policy`.
+    pub const NONE: Self = Self([0, 0]);
+
+    /// Handshake selected the `acme-tls/1` challenge ALPN protocol.
+    pub const ACME_ALPN: Self = Self([Self::ACME_BIT, 0]);
+
+    /// Encodes a `Client Auth Policy` SHA-256 digest together with whether a
+    /// verified client certificate was presented during the handshake.
+    #[inline]
+    #[must_use]
+    pub const fn from_policy_sha256(
+        digest: [u8; 32],
+        client_cert_verified: bool,
+    ) -> Self {
+        let mut hi = u64::from_be_bytes([
+            digest[0], digest[1], digest[2], digest[3], digest[4], digest[5],
+            digest[6], digest[7],
+        ]) & Self::POLICY_HI_MASK;
+        let mut lo = u64::from_be_bytes([
+            digest[8], digest[9], digest[10], digest[11], digest[12],
+            digest[13], digest[14], digest[15],
+        ]);
+        if (hi | lo) == 0 {
+            lo = 1;
+        }
+        if client_cert_verified {
+            hi |= Self::CERT_BIT;
+        }
+        Self([hi, lo])
+    }
+
+    /// Returns a copy of this witness with the client-certificate-verified
+    /// bit updated when a `Client Auth Policy` is bound (no-op otherwise).
+    #[inline]
+    #[must_use]
+    pub const fn with_client_cert_verified(self, verified: bool) -> Self {
+        if !self.has_client_auth_policy() {
+            return self;
+        }
+        let hi = if verified {
+            self.0[0] | Self::CERT_BIT
+        } else {
+            self.0[0] & !Self::CERT_BIT
+        };
+        Self([hi, self.0[1]])
+    }
+
+    /// Strips the client-certificate-verified bit while preserving any
+    /// `acme-tls/1` marker or `Client Auth Policy` commitment.
+    #[inline]
+    #[must_use]
+    pub const fn policy_commitment(self) -> Self {
+        Self([self.0[0] & !Self::CERT_BIT, self.0[1]])
+    }
+
+    /// True when neither `acme-tls/1` nor a `Client Auth Policy` is recorded.
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        (self.0[0] | self.0[1]) == 0
+    }
+
+    /// True when this handshake negotiated `acme-tls/1` ALPN.
+    #[inline]
+    #[must_use]
+    pub const fn is_acme_alpn(self) -> bool {
+        (self.0[0] & Self::ACME_BIT) != 0
+    }
+
+    /// True when a `Client Auth Policy` is bound to this handshake.
+    #[inline]
+    #[must_use]
+    pub const fn has_client_auth_policy(self) -> bool {
+        ((self.0[0] & Self::POLICY_HI_MASK) | self.0[1]) != 0
+    }
+
+    /// True when a verified client certificate was witnessed for the policy.
+    #[inline]
+    #[must_use]
+    pub const fn client_cert_verified(self) -> bool {
+        (self.0[0] & Self::CERT_BIT) != 0
+    }
+
+    /// Returns the raw two-word bit-packed representation.
+    #[inline]
+    #[must_use]
+    pub const fn words(self) -> [u64; 2] {
+        self.0
+    }
+}
+
+impl fmt::Debug for TlsHandshakeState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.is_empty() {
+            f.write_str("TlsHandshakeState::NONE")
+        } else if self.is_acme_alpn() {
+            f.write_str("TlsHandshakeState::ACME_ALPN")
+        } else {
+            write!(
+                f,
+                "TlsHandshakeState::Policy({:016x}{:016x}, cert={})",
+                self.0[0] & Self::POLICY_HI_MASK,
+                self.0[1],
+                self.client_cert_verified()
+            )
+        }
+    }
+}
+
 /// What [`get_digest_detail`] reads from [`SslDigest::extension`]: the
 /// server name (SNI) and the client certificate from the TLS handshake,
 /// built once when the handshake finishes and shared across every
@@ -466,11 +585,8 @@ pub struct TlsHandshakeInfo {
     pub server_name: Option<Arc<str>>,
     /// The verified client certificate, on a server with `tls_client_ca`.
     pub client_cert: Option<Arc<TlsClientCert>>,
-    /// Identifier of the client authentication policy negotiated during the
-    /// TLS handshake (`0` when client auth was disabled).
-    pub client_auth_policy_id: u128,
-    /// True when this handshake selected the `acme-tls/1` ALPN protocol.
-    pub acme_alpn: bool,
+    /// Bit-packed `acme-tls/1` ALPN and `Client Auth Policy` witness.
+    pub state: TlsHandshakeState,
 }
 
 /// All timing-related metrics for the request lifecycle.
@@ -1713,9 +1829,9 @@ pub struct DigestDetail {
     /// The certificate of the peer, where the listener's handshake kept
     /// one for the connection.
     pub tls_client_cert: Option<Arc<TlsClientCert>>,
-    /// Identifier of the client authentication policy negotiated during the
-    /// TLS handshake (`0` when client auth was disabled).
-    pub tls_client_auth_policy_id: u128,
+    /// Post-handshake `Client Auth Policy` and `acme-tls/1` witness extracted
+    /// from [`TlsHandshakeInfo`].
+    pub tls_handshake_state: TlsHandshakeState,
 }
 
 #[inline]
@@ -1789,8 +1905,8 @@ pub fn get_digest_detail_for(
         tls_client_cert: handshake.and_then(|h| h.client_cert.clone()).or_else(
             || ssl_digest.extension.get::<Arc<TlsClientCert>>().cloned(),
         ),
-        tls_client_auth_policy_id: handshake
-            .map_or(0, |h| h.client_auth_policy_id),
+        tls_handshake_state: handshake
+            .map_or(TlsHandshakeState::NONE, |h| h.state),
     }
 }
 
@@ -4088,5 +4204,57 @@ mod tests {
             Some(Arc::from("gpt-4o-mini"));
         ctx.append_log_value(&mut buf, "llm_model");
         assert_eq!(b"gpt-4o-mini", buf.as_ref());
+    }
+
+    #[test]
+    fn test_tls_handshake_state_layout_and_digest_propagation() {
+        assert_eq!(16, std::mem::size_of::<TlsHandshakeState>());
+        assert_eq!(8, std::mem::align_of::<TlsHandshakeState>());
+
+        assert_eq!(true, TlsHandshakeState::NONE.is_empty());
+        assert_eq!(false, TlsHandshakeState::NONE.is_acme_alpn());
+        assert_eq!(false, TlsHandshakeState::NONE.has_client_auth_policy());
+        assert_eq!(false, TlsHandshakeState::NONE.client_cert_verified());
+
+        assert_eq!(false, TlsHandshakeState::ACME_ALPN.is_empty());
+        assert_eq!(true, TlsHandshakeState::ACME_ALPN.is_acme_alpn());
+        assert_eq!(
+            false,
+            TlsHandshakeState::ACME_ALPN.has_client_auth_policy()
+        );
+        assert_eq!(
+            TlsHandshakeState::ACME_ALPN,
+            TlsHandshakeState::ACME_ALPN.with_client_cert_verified(true)
+        );
+
+        let zero_without_cert =
+            TlsHandshakeState::from_policy_sha256([0_u8; 32], false);
+        let zero_with_cert =
+            TlsHandshakeState::from_policy_sha256([0_u8; 32], true);
+        assert_ne!(TlsHandshakeState::NONE, zero_without_cert);
+        assert_ne!(TlsHandshakeState::ACME_ALPN, zero_without_cert);
+        assert_eq!(true, zero_without_cert.has_client_auth_policy());
+        assert_eq!(false, zero_without_cert.client_cert_verified());
+        assert_eq!(true, zero_with_cert.client_cert_verified());
+        assert_eq!(zero_without_cert, zero_with_cert.policy_commitment());
+        assert_eq!(
+            zero_with_cert,
+            zero_without_cert.with_client_cert_verified(true)
+        );
+
+        let digest = Digest {
+            ssl_digest: Some(Arc::new(SslDigest {
+                version: "TLSv1.3".into(),
+                cipher: "TLS_AES_128_GCM_SHA256".into(),
+                organization: None,
+                serial_number: None,
+                cert_digest: vec![],
+                extension: SslDigestExtension::default(),
+            })),
+            ..Default::default()
+        };
+        let detail = get_digest_detail_for(&digest, false);
+        assert_eq!(TlsHandshakeState::NONE, detail.tls_handshake_state);
+        assert_eq!(None, detail.tls_server_name);
     }
 }

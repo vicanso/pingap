@@ -27,9 +27,7 @@ use pingap_cache::new_storage_clear_service;
 use pingap_certificate::{
     install_default_crypto_provider, new_certificate_validity_service,
     new_ocsp_stapling_service, new_self_signed_certificate_validity_service,
-    validate_certificates_tls_for_backend,
-    validate_dual_certificate_client_auth, validate_servers_tls_for_backend,
-    validate_streams_tls_for_backend,
+    validate_tls_config,
 };
 use pingap_config::{
     ConfigManager, ETCD_PROTOCOL, PingapConfig, new_config_manager,
@@ -1356,12 +1354,10 @@ fn run_with_parsed_args(args: Args) -> Result<(), Box<dyn Error>> {
     // so set the current conf first
     // pingap_config::set_current_config(&conf);
     config.validate()?;
-    // Reject per-server TLS version/cipher settings the active backend cannot
-    // apply (rustls fixes 1.2/1.3 + default suites). Must run for `--test` too.
-    validate_servers_tls_for_backend(&config.servers)?;
-    validate_streams_tls_for_backend(&config.streams)?;
-    validate_certificates_tls_for_backend(&config.certificates)?;
-    validate_dual_certificate_client_auth(&config.certificates)?;
+    // Reject TLS version/cipher/per-cert settings the active backend cannot
+    // apply and mismatched dual-certificate client-auth overrides. Must run
+    // for `--test` too.
+    validate_tls_config(&config)?;
     plugin::validate_plugin_references(&config)?;
     // Install aws-lc-rs before ACME / any other rustls user can race to install
     // a different CryptoProvider. No-op for the OpenSSL backend.

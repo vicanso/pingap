@@ -33,8 +33,9 @@ use async_trait::async_trait;
 use bstr::ByteSlice;
 use bytes::BytesMut;
 use pingap_certificate::{
-    CertificateProvider, ClientAuthPolicy, GlobalCertificate,
-    ListenerClientAuth, TlsSettingParams,
+    CertificateProvider, GlobalCertificate, ListenerClientAuth,
+    ListenerClientAuthConf, PreparedClientAuth, TlsAccessError,
+    TlsSettingParams,
 };
 use pingap_config::StreamConf;
 use pingap_core::ja4::{
@@ -42,9 +43,9 @@ use pingap_core::ja4::{
 };
 use pingap_core::{
     AddrStr, ProxyProtocolTlvs, ProxyProtocolVersion, RecentEvent,
-    RecentEventKind, TlsClientCert, TlsHandshakeInfo, UpstreamInstance,
-    is_trusted_proxy, new_proxy_protocol_header, new_tcp_keepalive, now_ms,
-    record_recent_event, unix_socket_path,
+    RecentEventKind, TlsClientCert, TlsHandshakeInfo, TlsHandshakeState,
+    UpstreamInstance, is_trusted_proxy, new_proxy_protocol_header,
+    new_tcp_keepalive, now_ms, record_recent_event, unix_socket_path,
 };
 use pingap_logger::{
     StreamLogContext, StreamLogger, parse_access_log_directive,
@@ -1138,8 +1139,7 @@ impl StreamApp {
             if let Some(info) = ssl.extension.get::<TlsHandshakeInfo>() {
                 state.sni = info.server_name.as_deref().map(str::to_string);
                 state.tls_client_cert = info.client_cert.clone();
-                state.tls_client_auth_policy_id = info.client_auth_policy_id;
-                state.acme_alpn = info.acme_alpn;
+                state.tls_handshake_state = info.state;
             }
         }
         if state.sni.is_none() {
@@ -1454,8 +1454,7 @@ struct StreamRunState {
     tls_version: Option<String>,
     tls_cipher: Option<String>,
     tls_client_cert: Option<Arc<TlsClientCert>>,
-    tls_client_auth_policy_id: u128,
-    acme_alpn: bool,
+    tls_handshake_state: TlsHandshakeState,
     pp_tlvs: Option<Arc<ProxyProtocolTlvs>>,
 }
 
@@ -1464,30 +1463,23 @@ impl StreamApp {
         &self,
         state: &StreamRunState,
     ) -> std::result::Result<(), &'static str> {
-        if state.acme_alpn {
-            return Err("acme_challenge");
-        }
         let Some((provider, listener_auth)) = &self.tls_client_auth else {
-            return Ok(());
+            return if state.tls_handshake_state.is_acme_alpn() {
+                Err("acme_challenge")
+            } else {
+                Ok(())
+            };
         };
-        let listener_policy = listener_auth.load();
-        if state.tls_client_auth_policy_id == 0
-            && listener_policy.policy_id() == 0
-            && !provider.has_client_auth_overrides()
-        {
-            return Ok(());
-        }
-        let expected = pingap_certificate::resolve_host_client_auth(
-            provider.as_ref(),
-            &listener_policy,
-            state.sni.as_deref(),
-        );
-        if expected.policy_id() != state.tls_client_auth_policy_id
-            || (expected.is_require() && state.tls_client_cert.is_none())
-        {
-            return Err("client_auth_rejected");
-        }
-        Ok(())
+        listener_auth
+            .verify_handshake(
+                provider.as_ref(),
+                state.tls_handshake_state,
+                || state.sni.as_deref(),
+            )
+            .map_err(|err| match err {
+                TlsAccessError::AcmeAlpn => "acme_challenge",
+                TlsAccessError::ClientAuthRejected => "client_auth_rejected",
+            })
     }
 }
 
@@ -1601,10 +1593,7 @@ fn add_stream_endpoint(
 }
 
 /// Precompiled `Stream` listener `Client Auth Policy` ready to commit atomically.
-pub struct PreparedStreamTls {
-    pub(crate) policy: ClientAuthPolicy,
-    pub(crate) files_hash: Option<u64>,
-}
+pub struct PreparedStreamTls(pub(crate) PreparedClientAuth);
 
 impl PreparedStreamTls {
     /// Validates and prepares a `Stream` listener's `Client Auth Policy` without
@@ -1614,27 +1603,13 @@ impl PreparedStreamTls {
         name: &str,
         conf: &StreamConf,
     ) -> Result<Option<Self>> {
-        if !conf.global_certificates.unwrap_or_default() {
-            return Ok(None);
-        }
-        let optional = conf
-            .tls_client_auth
-            .as_deref()
-            .is_some_and(|mode| mode.trim() == "optional");
-        let policy = ClientAuthPolicy::from_listener(
-            name,
-            conf.tls_client_ca.as_deref(),
-            optional,
-            conf.tls_client_crl.as_deref(),
-        )
-        .map_err(|e| Error::Common {
-            category: "tls".to_string(),
-            message: e.to_string(),
-        })?;
-        Ok(Some(Self {
-            policy,
-            files_hash: conf.tls_files_hash(),
-        }))
+        ListenerClientAuthConf::from_stream_conf(name, conf)
+            .prepare()
+            .map(|opt| opt.map(Self))
+            .map_err(|e| Error::Common {
+                category: "tls".to_string(),
+                message: e.to_string(),
+            })
     }
 }
 
@@ -1727,7 +1702,20 @@ impl StreamServer {
         let socket_opts = stream_socket_options(&self.conf);
         let terminated_tls = self.app.terminated_tls;
         let proxy_protocol = self.conf.proxy_protocol.unwrap_or(false);
-        let listener_auth = terminated_tls.then(ListenerClientAuth::disabled);
+        let listener_auth = if terminated_tls {
+            Some(
+                ListenerClientAuthConf::from_stream_conf(
+                    &self.name, &self.conf,
+                )
+                .build_listener()
+                .map_err(|e| Error::Common {
+                    category: "tls".to_string(),
+                    message: e.to_string(),
+                })?,
+            )
+        } else {
+            None
+        };
         let tls = listener_auth.as_ref().map(|auth| {
             let dynamic_cert =
                 GlobalCertificate::new(self.certificate_provider.clone())
@@ -1739,13 +1727,6 @@ impl StreamServer {
                 cipher_suites: self.conf.tls_ciphersuites.clone(),
                 tls_min_version: self.conf.tls_min_version.clone(),
                 tls_max_version: self.conf.tls_max_version.clone(),
-                client_ca: self.conf.tls_client_ca.clone(),
-                client_crl: self.conf.tls_client_crl.clone(),
-                client_auth_optional: self
-                    .conf
-                    .tls_client_auth
-                    .as_deref()
-                    .is_some_and(|mode| mode.trim() == "optional"),
             };
             (dynamic_cert, params)
         });
@@ -1807,11 +1788,7 @@ impl StreamServer {
                 .insert_stream_logger(self.name.clone(), logger_handle);
         }
         if announce && let Some(auth) = listener_auth {
-            let entry = Arc::new(crate::ListenerTlsEntry::new(
-                auth,
-                self.conf.tls_files_hash(),
-            ));
-            self.listeners.insert_stream_tls(self.name, entry);
+            self.listeners.insert_stream_tls(self.name, auth);
         }
         Ok(service)
     }
@@ -3343,10 +3320,26 @@ mod tests {
                 .build_service()
                 .unwrap();
 
+        let certs = EmptyCerts;
         let entry = listeners.stream_tls_entry(STREAM_NAME).unwrap();
-        let p_initial = entry.auth.load().policy_id();
-        assert_ne!(0, p_initial);
-        assert_eq!(true, entry.auth.load().is_require());
+        let p_initial = entry.policy_token();
+        assert_ne!(TlsHandshakeState::NONE, p_initial);
+        assert_eq!(
+            Err(TlsAccessError::ClientAuthRejected),
+            entry.verify_handshake(
+                &certs,
+                p_initial.with_client_cert_verified(false),
+                || None
+            )
+        );
+        assert_eq!(
+            Ok(()),
+            entry.verify_handshake(
+                &certs,
+                p_initial.with_client_cert_verified(true),
+                || None
+            )
+        );
 
         // Hot-reload `require` -> `optional`.
         conf.tls_client_auth = Some("optional".to_string());
@@ -3354,9 +3347,9 @@ mod tests {
             true,
             listeners.try_reload_stream_tls(STREAM_NAME, &conf).unwrap()
         );
-        let p_opt = entry.auth.load().policy_id();
+        let p_opt = entry.policy_token();
         assert_ne!(p_initial, p_opt);
-        assert_eq!(false, entry.auth.load().is_require());
+        assert_eq!(Ok(()), entry.verify_handshake(&certs, p_opt, || None));
 
         // On-disk CRL update reloads via file watcher; invalid write returns error and keeps prior policy.
         let streams = HashMap::from([(STREAM_NAME.to_string(), conf.clone())]);
@@ -3364,13 +3357,13 @@ mod tests {
         let (updated, errors) = listeners.reload_stream_tls_files(&streams);
         assert_eq!(true, updated.is_empty());
         assert_eq!(1, errors.len());
-        assert_eq!(p_opt, entry.auth.load().policy_id());
+        assert_eq!(p_opt, entry.policy_token());
 
         std::fs::write(&crl_path, mk_crl(2)).unwrap();
         let (updated, errors) = listeners.reload_stream_tls_files(&streams);
         assert_eq!(vec![STREAM_NAME.to_string()], updated);
         assert_eq!(true, errors.is_empty());
-        assert_ne!(p_opt, entry.auth.load().policy_id());
+        assert_ne!(p_opt, entry.policy_token());
     }
 
     #[test]
@@ -3554,7 +3547,7 @@ mod tests {
 
     #[test]
     fn test_check_terminated_tls_access_enforces_acme_and_client_auth() {
-        use pingap_certificate::rcgen;
+        use pingap_certificate::{ClientAuthPolicy, rcgen};
 
         struct EmptyCerts;
         impl CertificateProvider for EmptyCerts {
@@ -3581,12 +3574,13 @@ mod tests {
         let policy = ClientAuthPolicy::from_listener(
             "tls-stream",
             Some(&ca_pem),
-            false,
+            None,
             None,
         )
         .unwrap();
-        let pid = policy.policy_id();
         let auth = ListenerClientAuth::new(policy);
+        let verified_token =
+            auth.handshake_state_for(provider.as_ref(), None, true);
         let app = StreamApp::new(
             "tls-stream".to_string(),
             Arc::new(StaticStreams(RwLock::new(AHashMap::new()))),
@@ -3596,7 +3590,7 @@ mod tests {
         .with_tls_client_auth(Some((provider, auth)));
 
         let acme_state = StreamRunState {
-            acme_alpn: true,
+            tls_handshake_state: TlsHandshakeState::ACME_ALPN,
             ..Default::default()
         };
         assert_eq!(
@@ -3605,7 +3599,8 @@ mod tests {
         );
 
         let missing_cert = StreamRunState {
-            tls_client_auth_policy_id: pid,
+            tls_handshake_state: verified_token
+                .with_client_cert_verified(false),
             tls_client_cert: None,
             ..Default::default()
         };
@@ -3615,7 +3610,7 @@ mod tests {
         );
 
         let wrong_policy = StreamRunState {
-            tls_client_auth_policy_id: 0,
+            tls_handshake_state: TlsHandshakeState::NONE,
             tls_client_cert: None,
             ..Default::default()
         };
@@ -3625,7 +3620,7 @@ mod tests {
         );
 
         let valid = StreamRunState {
-            tls_client_auth_policy_id: pid,
+            tls_handshake_state: verified_token,
             tls_client_cert: Some(Arc::new(TlsClientCert {
                 subject: "CN=ok".to_string(),
                 serial: "01".to_string(),

@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::{Error, Result, TLS_BACKEND};
-use pingap_config::{CertificateConf, ServerConf, StreamConf};
+use pingap_config::{CertificateConf, PingapConfig, ServerConf, StreamConf};
 use std::collections::HashMap;
 #[cfg(feature = "tls-rustls")]
 use std::sync::Once;
@@ -124,7 +124,7 @@ where
 /// the fields set used to only warn at listen time, which made
 /// misconfiguration easy to miss. Config validation (startup, `--test`,
 /// auto-restart) now fails instead.
-pub fn validate_servers_tls_for_backend(
+pub(crate) fn validate_servers_tls_for_backend(
     servers: &HashMap<String, ServerConf>,
 ) -> Result<()> {
     validate_tls_fields_for_backend(
@@ -147,7 +147,7 @@ pub fn validate_servers_tls_for_backend(
 /// cannot honour.
 ///
 /// Shares the same rustls limitation as [`validate_servers_tls_for_backend`].
-pub fn validate_streams_tls_for_backend(
+pub(crate) fn validate_streams_tls_for_backend(
     streams: &HashMap<String, StreamConf>,
 ) -> Result<()> {
     validate_tls_fields_for_backend(
@@ -172,7 +172,7 @@ pub fn validate_streams_tls_for_backend(
 /// and HTTP/1.1 via OpenSSL's ALPN select callback. Pingora's rustls listener
 /// only exposes single-protocol custom ALPN, so `tls_alpn_challenge` is
 /// rejected at validation time when built with `tls-rustls`.
-pub fn validate_certificates_tls_for_backend(
+pub(crate) fn validate_certificates_tls_for_backend(
     certificates: &HashMap<String, CertificateConf>,
 ) -> Result<()> {
     if TLS_BACKEND != "rustls" {
@@ -217,14 +217,27 @@ pub fn validate_certificates_tls_for_backend(
     }
 }
 
+/// Validates TLS backend restrictions across `[servers.*]`, `[streams.*]`,
+/// and `[certificates.*]` together with dual-certificate (ECDSA/RSA)
+/// `Client Auth Policy` equivalence across `config`.
+pub fn validate_tls_config(config: &PingapConfig) -> Result<()> {
+    validate_servers_tls_for_backend(&config.servers)?;
+    validate_streams_tls_for_backend(&config.streams)?;
+    validate_certificates_tls_for_backend(&config.certificates)?;
+    crate::validate_dual_certificate_client_auth(&config.certificates)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         install_default_crypto_provider, validate_certificates_tls_for_backend,
         validate_servers_tls_for_backend, validate_streams_tls_for_backend,
+        validate_tls_config,
     };
     use crate::TLS_BACKEND;
-    use pingap_config::{CertificateConf, ServerConf, StreamConf};
+    use pingap_config::{
+        CertificateConf, PingapConfig, ServerConf, StreamConf,
+    };
     use pretty_assertions::assert_eq;
     use std::collections::HashMap;
 
@@ -357,6 +370,35 @@ mod tests {
             assert!(message.contains("tls_ciphersuites"), "{message}");
         } else {
             assert_eq!(true, result.is_ok());
+        }
+    }
+
+    #[test]
+    fn validate_tls_config_combines_backend_and_dual_cert_checks() {
+        let mut config = PingapConfig::default();
+        config.certificates.insert(
+            "a".to_string(),
+            CertificateConf {
+                is_default: Some(true),
+                tls_client_auth: Some("none".to_string()),
+                ..Default::default()
+            },
+        );
+        config.certificates.insert(
+            "b".to_string(),
+            CertificateConf {
+                is_default: Some(true),
+                ..Default::default()
+            },
+        );
+        let err = validate_tls_config(&config).unwrap_err().to_string();
+        if TLS_BACKEND == "rustls" {
+            assert!(err.contains("rustls backend does not support"), "{err}");
+        } else {
+            assert!(
+                err.contains("different client authentication policies"),
+                "{err}"
+            );
         }
     }
 }

@@ -15,12 +15,12 @@
 use crate::server::{PreparedServerRuntime, ServerReloadEntry};
 use crate::stream::PreparedStreamTls;
 use crate::{
-    ActiveAccessLogger, Error, ListenerTlsEntry, ServerConf,
-    prepare_access_logger_reload,
+    ActiveAccessLogger, Error, ServerConf, prepare_access_logger_reload,
 };
 use ahash::AHashMap;
 use arc_swap::ArcSwap;
 use parking_lot::RwLock;
+use pingap_certificate::{ListenerClientAuth, ListenerClientAuthConf};
 use pingap_config::StreamConf;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -30,7 +30,7 @@ type Result<T, E = Error> = std::result::Result<T, E>;
 #[derive(Default)]
 struct ListenerRegistryInner {
     servers: RwLock<AHashMap<String, ServerReloadEntry>>,
-    stream_tls: RwLock<AHashMap<String, Arc<ListenerTlsEntry>>>,
+    stream_tls: RwLock<AHashMap<String, ListenerClientAuth>>,
     stream_loggers: RwLock<AHashMap<String, Arc<ArcSwap<ActiveAccessLogger>>>>,
 }
 
@@ -54,15 +54,15 @@ pub struct ListenerRegistry {
     inner: Arc<ListenerRegistryInner>,
 }
 
-fn poll_tls_entries<C, Lookup, Fields>(
-    configs: &HashMap<String, C>,
+fn poll_tls_entries<'a, C, Lookup, Spec>(
+    configs: &'a HashMap<String, C>,
     lookup: Lookup,
     label_prefix: &str,
-    fields: Fields,
+    to_spec: Spec,
 ) -> (Vec<String>, Vec<String>)
 where
-    Lookup: Fn(&str) -> Option<Arc<ListenerTlsEntry>>,
-    Fields: Fn(&C) -> (bool, Option<&str>, bool, Option<&str>, Option<u64>),
+    Lookup: Fn(&str) -> Option<ListenerClientAuth>,
+    Spec: Fn(&'a str, &'a C) -> ListenerClientAuthConf<'a>,
 {
     let mut updated = Vec::new();
     let mut errors = Vec::new();
@@ -72,18 +72,15 @@ where
         let Some(conf) = configs.get(name) else {
             continue;
         };
-        let (global_certs, client_ca, optional, client_crl, files_hash) =
-            fields(conf);
-        if !global_certs {
+        let spec = to_spec(name.as_str(), conf);
+        if !spec.tls_enabled {
             continue;
         }
         let Some(entry) = lookup(name.as_str()) else {
             continue;
         };
         let owner = format!("{label_prefix}({name})");
-        match entry.reload_if_hash_changed(
-            &owner, client_ca, optional, client_crl, files_hash,
-        ) {
+        match entry.reload_if_hash_changed(spec.with_owner(&owner)) {
             Ok(true) => updated.push(name.clone()),
             Ok(false) => {},
             Err(err) => errors.push(err),
@@ -114,7 +111,7 @@ impl ListenerRegistry {
     pub(crate) fn insert_stream_tls(
         &self,
         name: String,
-        entry: Arc<ListenerTlsEntry>,
+        entry: ListenerClientAuth,
     ) {
         self.inner.stream_tls.write().insert(name, entry);
     }
@@ -196,7 +193,7 @@ impl ListenerRegistry {
             prepared.apply(handle);
         }
         if let (Some(entry), Some(tls)) = (tls_entry, tls) {
-            entry.store_policy(tls.policy, tls.files_hash);
+            entry.apply(tls.0);
         }
         Ok(true)
     }
@@ -216,7 +213,7 @@ impl ListenerRegistry {
         else {
             return Ok(false);
         };
-        entry.store_policy(prepared.policy, prepared.files_hash);
+        entry.apply(prepared.0);
         Ok(true)
     }
 
@@ -257,22 +254,10 @@ impl ListenerRegistry {
                     .read()
                     .get(name)
                     .filter(|e| e.global_certificates)
-                    .map(|e| Arc::clone(&e.tls))
+                    .map(|e| e.tls.clone())
             },
             "server",
-            |conf| {
-                let optional = conf
-                    .tls_client_auth
-                    .as_deref()
-                    .is_some_and(|mode| mode.trim() == "optional");
-                (
-                    conf.global_certificates.unwrap_or_default(),
-                    conf.tls_client_ca.as_deref(),
-                    optional,
-                    conf.tls_client_crl.as_deref(),
-                    conf.tls_files_hash(),
-                )
-            },
+            ListenerClientAuthConf::from_server_conf,
         )
     }
 
@@ -286,19 +271,7 @@ impl ListenerRegistry {
             streams,
             |name| self.inner.stream_tls.read().get(name).cloned(),
             "stream",
-            |conf| {
-                let optional = conf
-                    .tls_client_auth
-                    .as_deref()
-                    .is_some_and(|mode| mode.trim() == "optional");
-                (
-                    conf.global_certificates.unwrap_or_default(),
-                    conf.tls_client_ca.as_deref(),
-                    optional,
-                    conf.tls_client_crl.as_deref(),
-                    conf.tls_files_hash(),
-                )
-            },
+            ListenerClientAuthConf::from_stream_conf,
         )
     }
 
@@ -335,7 +308,7 @@ impl ListenerRegistry {
     pub(crate) fn stream_tls_entry(
         &self,
         name: &str,
-    ) -> Option<Arc<ListenerTlsEntry>> {
+    ) -> Option<ListenerClientAuth> {
         self.inner.stream_tls.read().get(name).cloned()
     }
 }
@@ -343,7 +316,8 @@ impl ListenerRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pingap_certificate::{ClientAuthPolicy, ListenerClientAuth};
+    use pingap_certificate::{ClientAuthPolicy, ListenerClientAuth, rcgen};
+    use pingap_core::TlsHandshakeState;
     use pretty_assertions::assert_eq;
 
     #[test]
@@ -364,13 +338,20 @@ mod tests {
             reg.reload_stream_access_logger("missing", None).unwrap()
         );
 
-        let tls_entry = Arc::new(ListenerTlsEntry::new(
-            ListenerClientAuth::new(
-                ClientAuthPolicy::from_listener("s", None, false, None)
-                    .unwrap(),
-            ),
-            Some(1),
-        ));
+        let mut ca_params =
+            rcgen::CertificateParams::new(vec!["ca.test".to_string()]).unwrap();
+        ca_params.is_ca =
+            rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let ca_pem = ca_params.self_signed(&ca_key).unwrap().pem();
+
+        let tls_entry = ListenerClientAuth::new(
+            ClientAuthPolicy::from_listener("s", Some(&ca_pem), None, None)
+                .unwrap(),
+        );
+        let initial_token = tls_entry.policy_token();
+        assert_ne!(TlsHandshakeState::NONE, initial_token);
+
         let logger_handle =
             Arc::new(ArcSwap::from_pointee(ActiveAccessLogger::default()));
         reg.insert_stream_tls("s".to_string(), tls_entry.clone());
@@ -384,7 +365,6 @@ mod tests {
             "s",
             &StreamConf {
                 global_certificates: Some(true),
-                tls_client_auth: Some("optional".to_string()),
                 ..Default::default()
             },
         )
@@ -395,6 +375,6 @@ mod tests {
                 .is_err()
         );
         // Logger open failure must prevent the TLS policy from being swapped.
-        assert_eq!(Some(1), *tls_entry.files_hash.lock());
+        assert_eq!(initial_token, tls_entry.policy_token());
     }
 }

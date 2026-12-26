@@ -24,11 +24,7 @@ use super::stores::{
 use arc_swap::ArcSwap;
 use bytes::BytesMut;
 use parking_lot::{Mutex, RwLock};
-use pingap_certificate::{
-    CertificateProvider, validate_certificates_tls_for_backend,
-    validate_dual_certificate_client_auth, validate_servers_tls_for_backend,
-    validate_streams_tls_for_backend,
-};
+use pingap_certificate::{CertificateProvider, validate_tls_config};
 use pingap_config::{
     ConfigManager, PingapConfig, UpstreamConf, new_memory_config_manager,
 };
@@ -716,14 +712,7 @@ impl ProxyRuntime {
         let effects = self.effects.clone();
         tokio::task::spawn_blocking(move || {
             checked.validate().map_err(|e| e.to_string())?;
-            validate_servers_tls_for_backend(&checked.servers)
-                .map_err(|e| e.to_string())?;
-            validate_streams_tls_for_backend(&checked.streams)
-                .map_err(|e| e.to_string())?;
-            validate_certificates_tls_for_backend(&checked.certificates)
-                .map_err(|e| e.to_string())?;
-            validate_dual_certificate_client_auth(&checked.certificates)
-                .map_err(|e| e.to_string())?;
+            validate_tls_config(&checked).map_err(|e| e.to_string())?;
             for (name, server) in &checked.servers {
                 effects.validate_server_observability(name, server)?;
             }
