@@ -41,7 +41,20 @@ export function sanitizeContainerSiteName(rawName: string): string {
   return cleaned;
 }
 
-export function deriveContainerUpstream(container: LocalDockerContainer): string {
+function isWildcardDockerBindIp(ip: string): boolean {
+  return !ip || ip === "0.0.0.0" || ip === "::" || ip === "[::]";
+}
+
+function formatHostForPort(host: string): string {
+  if (host.includes(":") && !host.startsWith("[")) {
+    return `[${host}]`;
+  }
+  return host;
+}
+
+export function deriveContainerUpstream(
+  container: LocalDockerContainer,
+): string {
   const suggested = container.suggested_upstream?.trim();
   if (suggested) {
     return suggested;
@@ -50,18 +63,21 @@ export function deriveContainerUpstream(container: LocalDockerContainer): string
   for (const port of container.ports) {
     if (typeof port.public_port === "number" && port.public_port > 0) {
       const rawIp = port.ip?.trim() || "";
-      const host =
-        !rawIp || rawIp === "0.0.0.0" || rawIp === "::" ? "127.0.0.1" : rawIp;
+      const host = isWildcardDockerBindIp(rawIp)
+        ? "127.0.0.1"
+        : formatHostForPort(rawIp);
       return `${host}:${port.public_port}`;
     }
   }
 
-  const firstIp = container.network_ips.find((ip) => ip.trim().length > 0)?.trim();
+  const firstIp = container.network_ips
+    .find((ip) => ip.trim().length > 0)
+    ?.trim();
   const firstPrivatePort = container.ports.find(
     (port) => port.private_port > 0,
   )?.private_port;
   if (firstIp && firstPrivatePort) {
-    return `${firstIp}:${firstPrivatePort}`;
+    return `${formatHostForPort(firstIp)}:${firstPrivatePort}`;
   }
 
   return "";
@@ -74,10 +90,11 @@ export function deriveContainerDockerLabelSelector(
   if (!label) {
     return "";
   }
+  const selector = label.includes("=") ? label : `pingap.label=${label}`;
   const firstPort = container.ports.find(
     (port) => port.private_port > 0,
   )?.private_port;
-  return firstPort ? `${label}:${firstPort}` : label;
+  return firstPort ? `${selector}:${firstPort}` : selector;
 }
 
 export function deriveContainerExposePlan(
@@ -101,8 +118,9 @@ export function formatDockerPorts(ports: LocalDockerPort[]): string[] {
     const proto = port.type || "tcp";
     if (typeof port.public_port === "number" && port.public_port > 0) {
       const rawIp = port.ip?.trim() || "";
-      const prefix =
-        rawIp && rawIp !== "0.0.0.0" && rawIp !== "::" ? `${rawIp}:` : "";
+      const prefix = !isWildcardDockerBindIp(rawIp)
+        ? `${formatHostForPort(rawIp)}:`
+        : "";
       return `${prefix}${port.public_port} -> ${port.private_port}/${proto}`;
     }
     return `${port.private_port}/${proto}`;

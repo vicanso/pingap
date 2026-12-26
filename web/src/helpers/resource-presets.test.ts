@@ -103,6 +103,62 @@ test("diffResourcePreset reports exact field changes and hot-reload vs restart f
   ]);
 });
 
+test("diffResourcePreset matches canonical spaced and unspaced log_buffered_size forms", () => {
+  const lowPreset = getResourcePresetValues("low_memory", 1);
+  assert.equal(lowPreset.log_buffered_size, "32 KB");
+  assert.deepEqual(diffResourcePreset(lowPreset, "low_memory", 1), []);
+  assert.deepEqual(
+    diffResourcePreset(
+      { ...lowPreset, log_buffered_size: "32KB" },
+      "low_memory",
+      1,
+    ),
+    [],
+  );
+  assert.deepEqual(
+    diffResourcePreset(
+      { ...lowPreset, log_buffered_size: "32kb" },
+      "low_memory",
+      1,
+    ),
+    [],
+  );
+
+  const balancedPreset = getResourcePresetValues("balanced", 4);
+  assert.equal(balancedPreset.log_buffered_size, "64 KB");
+  assert.deepEqual(diffResourcePreset(balancedPreset, "balanced", 4), []);
+  assert.deepEqual(
+    diffResourcePreset(
+      { ...balancedPreset, log_buffered_size: "64KB" },
+      "balanced",
+      4,
+    ),
+    [],
+  );
+  assert.deepEqual(
+    diffResourcePreset(
+      { ...balancedPreset, log_buffered_size: " 64kb " },
+      "balanced",
+      4,
+    ),
+    [],
+  );
+
+  const iecDiff = diffResourcePreset(
+    { ...lowPreset, log_buffered_size: "32 KiB" },
+    "low_memory",
+    1,
+  );
+  assert.deepEqual(iecDiff, [
+    {
+      field: "log_buffered_size",
+      currentValue: "32 KiB",
+      targetValue: "32 KB",
+      restartRequired: true,
+    },
+  ]);
+});
+
 test("buildBasicWithResourcePreset preserves unrelated basic fields and clears tuning keys on default", () => {
   const existing: Basic = {
     name: "edge-vps-01",
@@ -127,12 +183,9 @@ test("buildBasicWithResourcePreset preserves unrelated basic fields and clears t
   assert.equal(balanced.auto_backup_passphrase, "crc32:deadbeef");
   assert.equal(balanced.threads, 4);
   assert.equal(balanced.max_blocking_threads, 64);
+  assert.equal(balanced.log_buffered_size, "64 KB");
 
-  const cleared = buildBasicWithResourcePreset(
-    balanced as Basic,
-    "default",
-    8,
-  );
+  const cleared = buildBasicWithResourcePreset(balanced as Basic, "default", 8);
   assert.equal(cleared.name, "edge-vps-01");
   assert.deepEqual(cleared.labels, ["region=sg"]);
   assert.equal(cleared.webhook, "https://hooks.example.com/pingap");

@@ -5,6 +5,11 @@ import { cn } from "@/lib/utils";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { random } from "@/helpers/util";
+import {
+  emitKvValues,
+  getKvRowStatus,
+  parseKvEntries,
+} from "@/helpers/kv-inputs";
 
 interface KvInputsProps extends React.HTMLAttributes<HTMLDivElement> {
   defaultValue?: string[];
@@ -16,6 +21,7 @@ interface KvInputsProps extends React.HTMLAttributes<HTMLDivElement> {
   cols?: number[];
   disabled?: boolean;
   emitIncomplete?: boolean;
+  optionalValue?: boolean;
 }
 
 interface KvRow {
@@ -25,17 +31,11 @@ interface KvRow {
 }
 
 function buildKvRows(defaultValue: string[], separator: string): KvRow[] {
-  const arr = defaultValue.map((item) => {
-    // Split at the first separator only. A value may contain the separator
-    // itself (a header value such as http://host), and cutting it there
-    // would drop the rest of the value the next time the list is saved.
-    const index = item.indexOf(separator);
-    return {
-      id: random(),
-      key: index === -1 ? item : item.slice(0, index),
-      value: index === -1 ? "" : item.slice(index + separator.length),
-    };
-  });
+  const arr = parseKvEntries(defaultValue, separator).map((entry) => ({
+    id: random(),
+    key: entry.key,
+    value: entry.value,
+  }));
   if (arr.length === 0) {
     arr.push({ id: random(), key: "", value: "" });
   }
@@ -54,6 +54,7 @@ export const KvInputs = React.forwardRef<HTMLDivElement, KvInputsProps>(
       cols = [2, 2],
       disabled = false,
       emitIncomplete = false,
+      optionalValue = false,
       ...props
     },
     ref,
@@ -85,15 +86,9 @@ export const KvInputs = React.forwardRef<HTMLDivElement, KvInputsProps>(
     }, [inputs]);
 
     const emit = (rows: KvRow[]) => {
-      const values: string[] = [];
-      rows.forEach((item) => {
-        const k = item.key.trim();
-        const v = item.value.trim();
-        if (emitIncomplete ? k || v : k && v) {
-          values.push(`${k}${separator}${v}`.trim());
-        }
-      });
-      onValueChange(values);
+      onValueChange(
+        emitKvValues(rows, separator, { emitIncomplete, optionalValue }),
+      );
     };
 
     const updateKeyValue = (
@@ -146,19 +141,17 @@ export const KvInputs = React.forwardRef<HTMLDivElement, KvInputsProps>(
 
     const wideKey = (cols[0] ?? 2) > (cols[1] ?? 2);
     const trimmedSep = separator.trim();
-    const hasIncomplete = inputs.some((row) => {
-      const k = row.key.trim();
-      const v = row.value.trim();
-      return Boolean((k && !v) || (!k && v));
-    });
+    const hasIncomplete = inputs.some(
+      (row) => getKvRowStatus(row, optionalValue).incomplete,
+    );
 
     return (
       <div className={cn("space-y-2", className)} ref={ref} {...props}>
         {inputs.map((item, index) => {
-          const kTrim = item.key.trim();
-          const vTrim = item.value.trim();
-          const missingKey = !kTrim && Boolean(vTrim);
-          const missingVal = Boolean(kTrim) && !vTrim;
+          const { missingKey, missingVal } = getKvRowStatus(
+            item,
+            optionalValue,
+          );
           return (
             <div key={item.id} className="flex items-center gap-2">
               <div className={wideKey ? "min-w-0 flex-[3]" : "min-w-0 flex-1"}>

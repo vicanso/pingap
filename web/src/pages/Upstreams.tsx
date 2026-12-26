@@ -399,6 +399,7 @@ export default function Upstreams() {
       category: ExFormItemCategory.KV_LIST,
       separator: " ",
       cols: [3, 1],
+      optionalValue: true,
     },
     {
       name: "discovery",

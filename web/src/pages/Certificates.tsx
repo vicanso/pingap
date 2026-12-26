@@ -17,12 +17,12 @@ import {
   newStringOptions,
   newBooleanOptions,
 } from "@/constants";
+import { copyToClipboard, daysUntil, formatError } from "@/helpers/util";
 import {
-  copyToClipboard,
-  daysUntil,
-  formatError,
-  omitEmptyArrayString,
-} from "@/helpers/util";
+  type CertSourceFilter,
+  detectCertSourceFilter,
+  normalizeCertificateSaveData,
+} from "@/helpers/certificate-form";
 import { findCertificateMatchedDomains } from "@/helpers/config-relations";
 import { cn } from "@/lib/utils";
 import { useSearchParams } from "react-router-dom";
@@ -163,8 +163,6 @@ function getCertificateConfig(
   return (certificates[name] || {}) as Certificate;
 }
 
-type CertSourceFilter = "all" | "acme" | "local_ca" | "custom";
-
 const CERT_COMMON_KEYS = new Set(["name", "domains", "is_default", "remark"]);
 const CERT_ACME_KEYS = new Set([
   "acme",
@@ -194,19 +192,6 @@ const CERT_CLIENT_TLS_KEYS = new Set([
   "tls_client_ca",
   "tls_client_crl",
 ]);
-
-function detectCertSourceFilter(cert: Certificate): CertSourceFilter {
-  if (cert.local_ca) {
-    return "local_ca";
-  }
-  if (cert.acme) {
-    return "acme";
-  }
-  if (cert.tls_cert || cert.tls_key) {
-    return "custom";
-  }
-  return "all";
-}
 
 function formatExpiry(notAfter: number) {
   const date = new Date(notAfter * 1000);
@@ -879,6 +864,7 @@ export default function Certificates() {
     if (basicInfo.read_only) {
       return;
     }
+    setSourceFilterState({ formKey: certFormKey, filter: "local_ca" });
     exFormRef.current?.applyValues({
       acme: "",
       dns_challenge: null,
@@ -1029,7 +1015,9 @@ export default function Certificates() {
             loading={preflightLoading}
             onRunCheck={() => void handleRunPreflight()}
             recommendLocalCaActions={
-              !basicInfo.read_only && liveCert.acme === "lets_encrypt" ? (
+              !basicInfo.read_only &&
+              liveCert.acme === "lets_encrypt" &&
+              !liveCert.local_ca ? (
                 <Button
                   type="button"
                   size="sm"
@@ -1110,17 +1098,19 @@ export default function Certificates() {
             : currentCertificate;
           // The form only carries the fields it shows, and the server replaces
           // the whole entry with what it receives. Start from the loaded entry
-          // so fields the form has no item for survive a save. Merged before
-          // empty values are dropped, so a field cleared in the form is still
-          // removed.
-          const data: Record<string, unknown> = {
-            ...(config.certificates || {})[currentCertificate],
-            ...value,
-          };
+          // so fields the form has no item for survive a save, while stripping
+          // mutually exclusive source fields so switching between ACME, Local CA,
+          // and Custom PEM never leaves stale hidden fields behind.
+          const data = normalizeCertificateSaveData(
+            isCreate
+              ? undefined
+              : (config.certificates || {})[currentCertificate],
+            value,
+            sourceFilter,
+          );
           if (isCreate) {
             delete data.name;
           }
-          omitEmptyArrayString(data);
           await update("certificate", name, data);
           handleSelectCertificate(name);
         }}

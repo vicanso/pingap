@@ -47,11 +47,11 @@ export function clampBalancedThreads(cpus: number): number {
   return Math.min(4, Math.max(2, Math.trunc(cpus)));
 }
 
-export function parseMemoryMiB(totalMemory: string): number | null {
-  if (typeof totalMemory !== "string") {
+function parseByteSizeBytes(value: string): number | null {
+  if (typeof value !== "string") {
     return null;
   }
-  const match = totalMemory
+  const match = value
     .trim()
     .match(/^([\d,]+(?:\.\d+)?)\s*(tib|tb|gib|gb|mib|mb|kib|kb|b)$/i);
   if (!match) {
@@ -65,7 +65,12 @@ export function parseMemoryMiB(totalMemory: string): number | null {
   if (!unitFactor) {
     return null;
   }
-  return (numeric * unitFactor) / (1024 * 1024);
+  return numeric * unitFactor;
+}
+
+export function parseMemoryMiB(totalMemory: string): number | null {
+  const bytes = parseByteSizeBytes(totalMemory);
+  return bytes === null ? null : bytes / (1024 * 1024);
 }
 
 export function isLowMemoryHost(totalMemory: string, cpus: number): boolean {
@@ -87,7 +92,7 @@ export function getResourcePresetValues(
         work_stealing: false,
         max_blocking_threads: 16,
         upstream_keepalive_pool_size: 32,
-        log_buffered_size: "32KB",
+        log_buffered_size: "32 KB",
         log_compress_algorithm: "zstd",
         log_compress_days_ago: 1,
         grace_period: "30s",
@@ -99,7 +104,7 @@ export function getResourcePresetValues(
         work_stealing: true,
         max_blocking_threads: 64,
         upstream_keepalive_pool_size: 128,
-        log_buffered_size: "64KB",
+        log_buffered_size: "64 KB",
         log_compress_algorithm: "zstd",
         log_compress_days_ago: 3,
         grace_period: "1m",
@@ -124,6 +129,35 @@ function normalizeFieldValue(val: unknown): ResourceTuningScalar | null {
   return val as ResourceTuningScalar;
 }
 
+function normalizeByteSizeForCompare(value: string): string {
+  const bytes = parseByteSizeBytes(value);
+  if (bytes !== null) {
+    return String(bytes);
+  }
+  return value.replace(/\s+/g, "").toLowerCase();
+}
+
+function areTuningValuesEqual(
+  field: ResourceTuningKey,
+  currentValue: ResourceTuningScalar | null,
+  targetValue: ResourceTuningScalar | null,
+): boolean {
+  if (currentValue === targetValue) {
+    return true;
+  }
+  if (
+    field === "log_buffered_size" &&
+    typeof currentValue === "string" &&
+    typeof targetValue === "string"
+  ) {
+    return (
+      normalizeByteSizeForCompare(currentValue) ===
+      normalizeByteSizeForCompare(targetValue)
+    );
+  }
+  return false;
+}
+
 export function diffResourcePreset(
   currentBasic: Basic | undefined | null,
   presetId: ResourcePresetId,
@@ -135,7 +169,7 @@ export function diffResourcePreset(
   for (const field of RESOURCE_TUNING_KEYS) {
     const currentValue = normalizeFieldValue(currentBasic?.[field]);
     const targetValue = normalizeFieldValue(targetValues[field]);
-    if (currentValue !== targetValue) {
+    if (!areTuningValuesEqual(field, currentValue, targetValue)) {
       diffs.push({
         field,
         currentValue,

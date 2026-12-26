@@ -132,6 +132,8 @@ export interface ExFormItem {
   restartRequired?: boolean;
   /** Forward half-filled KV_LIST rows instead of omitting them so Zod can validate. */
   emitIncomplete?: boolean;
+  /** Allow KV_LIST rows with a non-empty key and empty value to be treated as complete. */
+  optionalValue?: boolean;
   defaultValue: string[] | string | number | boolean | null | undefined;
 }
 
@@ -1174,6 +1176,7 @@ export function ExForm({
                       <KvInputs
                         disabled={fieldReadOnly}
                         emitIncomplete={item.emitIncomplete}
+                        optionalValue={item.optionalValue}
                         cols={item.cols}
                         separator={item.separator}
                         defaultValue={(effectiveDefaultValue || []) as string[]}

@@ -1343,7 +1343,8 @@ export default function Config() {
   const [
     configData,
     configVersion,
-    fetchConfig,
+    reloadLatest,
+    getCertificateInfos,
     fetchFullConfig,
     importToml,
     previewImportDiff,
@@ -1357,7 +1358,8 @@ export default function Config() {
     useShallow((state) => [
       state.data,
       state.version,
-      state.fetch,
+      state.reloadLatest,
+      state.getCertificateInfos,
       state.fetchFullConfig,
       state.importToml,
       state.previewImportDiff,
@@ -1383,6 +1385,13 @@ export default function Config() {
       setLoadingSnapshots(false);
     }
   }, [getSnapshots, t]);
+
+  const refreshAfterRestore = async () => {
+    await reloadLatest();
+    await getCertificateInfos().catch(() => undefined);
+    await fetchFullConfig();
+    await loadSnapshots();
+  };
 
   useAsync(async () => {
     try {
@@ -1800,9 +1809,7 @@ export default function Config() {
         backup: restorePayload,
         passphrase: restorePassphrase || undefined,
       });
-      await fetchConfig();
-      await fetchFullConfig();
-      await loadSnapshots();
+      await refreshAfterRestore();
       setRestoreDiff(null);
       setRestorePayload(null);
       setRestoreFileName("");
@@ -2307,11 +2314,7 @@ export default function Config() {
                   readOnly={readOnly}
                   restorePassphrase={restorePassphrase}
                   onConfigUpdated={() => fetchFullConfig()}
-                  onRestored={async () => {
-                    await fetchConfig();
-                    await fetchFullConfig();
-                    await loadSnapshots();
-                  }}
+                  onRestored={refreshAfterRestore}
                 />
               </div>
 

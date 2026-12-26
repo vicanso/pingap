@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  deriveContainerDockerLabelSelector,
   deriveContainerExposePlan,
   deriveContainerUpstream,
   formatDockerPorts,
@@ -65,7 +66,9 @@ test("deriveContainerUpstream prefers suggested_upstream then published port the
     deriveContainerUpstream(
       makeContainer({
         suggested_upstream: null,
-        ports: [{ ip: null, private_port: 8080, public_port: null, type: "tcp" }],
+        ports: [
+          { ip: null, private_port: 8080, public_port: null, type: "tcp" },
+        ],
         network_ips: ["172.18.0.5"],
       }),
     ),
@@ -76,8 +79,128 @@ test("deriveContainerUpstream prefers suggested_upstream then published port the
     deriveContainerUpstream(
       makeContainer({
         suggested_upstream: null,
+        ports: [{ ip: "::", private_port: 80, public_port: 8080, type: "tcp" }],
+      }),
+    ),
+    "127.0.0.1:8080",
+  );
+
+  assert.equal(
+    deriveContainerUpstream(
+      makeContainer({
+        suggested_upstream: null,
+        ports: [
+          { ip: "[::]", private_port: 80, public_port: 8080, type: "tcp" },
+        ],
+      }),
+    ),
+    "127.0.0.1:8080",
+  );
+
+  assert.equal(
+    deriveContainerUpstream(
+      makeContainer({
+        suggested_upstream: null,
+        ports: [
+          { ip: "::1", private_port: 80, public_port: 8080, type: "tcp" },
+        ],
+      }),
+    ),
+    "[::1]:8080",
+  );
+
+  assert.equal(
+    deriveContainerUpstream(
+      makeContainer({
+        suggested_upstream: null,
+        ports: [
+          { ip: "[::1]", private_port: 80, public_port: 8080, type: "tcp" },
+        ],
+      }),
+    ),
+    "[::1]:8080",
+  );
+
+  assert.equal(
+    deriveContainerUpstream(
+      makeContainer({
+        suggested_upstream: null,
+        ports: [{ ip: null, private_port: 80, public_port: null, type: "tcp" }],
+        network_ips: ["fd00::2"],
+      }),
+    ),
+    "[fd00::2]:80",
+  );
+
+  assert.equal(
+    deriveContainerUpstream(
+      makeContainer({
+        suggested_upstream: null,
+        ports: [{ ip: null, private_port: 80, public_port: null, type: "tcp" }],
+        network_ips: ["[fd00::2]"],
+      }),
+    ),
+    "[fd00::2]:80",
+  );
+
+  assert.equal(
+    deriveContainerUpstream(
+      makeContainer({
+        suggested_upstream: null,
         ports: [],
         network_ips: [],
+      }),
+    ),
+    "",
+  );
+});
+
+test("deriveContainerDockerLabelSelector qualifies bare labels with pingap.label= and keeps key=value labels", () => {
+  assert.equal(
+    deriveContainerDockerLabelSelector(
+      makeContainer({
+        labels: { "pingap.label": "monitoring" },
+      }),
+    ),
+    "pingap.label=monitoring:80",
+  );
+
+  assert.equal(
+    deriveContainerDockerLabelSelector(
+      makeContainer({
+        labels: { "pingap.label": "monitoring" },
+        ports: [],
+      }),
+    ),
+    "pingap.label=monitoring",
+  );
+
+  assert.equal(
+    deriveContainerDockerLabelSelector(
+      makeContainer({
+        labels: { "pingap.label": "app=web" },
+        ports: [
+          { ip: null, private_port: 8080, public_port: null, type: "tcp" },
+        ],
+      }),
+    ),
+    "app=web:8080",
+  );
+
+  assert.equal(
+    deriveContainerDockerLabelSelector(
+      makeContainer({
+        labels: { "pingap.label": "app=web" },
+        ports: [],
+      }),
+    ),
+    "app=web",
+  );
+
+  assert.equal(
+    deriveContainerDockerLabelSelector(
+      makeContainer({
+        labels: { "pingap.label": "   " },
       }),
     ),
     "",
@@ -98,7 +221,7 @@ test("deriveContainerExposePlan extracts name, upstream, domains, dockerLabelSel
     name: "grafana-prod",
     upstream: "127.0.0.1:8080",
     domains: "grafana.internal",
-    dockerLabelSelector: "monitoring:80",
+    dockerLabelSelector: "pingap.label=monitoring:80",
     canExpose: true,
   });
 
@@ -119,10 +242,24 @@ test("formatDockerPorts and isContainerExposed format and detect matches cleanly
   assert.deepEqual(
     formatDockerPorts([
       { ip: "0.0.0.0", private_port: 80, public_port: 8080, type: "tcp" },
+      { ip: "::", private_port: 80, public_port: 8081, type: "tcp" },
+      { ip: "[::]", private_port: 80, public_port: 8082, type: "tcp" },
       { ip: "127.0.0.1", private_port: 443, public_port: 8443, type: "tcp" },
+      { ip: "::1", private_port: 8080, public_port: 18080, type: "tcp" },
+      { ip: "[::1]", private_port: 8081, public_port: 18081, type: "tcp" },
+      { ip: "fd00::2", private_port: 9000, public_port: 19000, type: "tcp" },
       { ip: null, private_port: 9090, public_port: null, type: "tcp" },
     ]),
-    ["8080 -> 80/tcp", "127.0.0.1:8443 -> 443/tcp", "9090/tcp"],
+    [
+      "8080 -> 80/tcp",
+      "8081 -> 80/tcp",
+      "8082 -> 80/tcp",
+      "127.0.0.1:8443 -> 443/tcp",
+      "[::1]:18080 -> 8080/tcp",
+      "[::1]:18081 -> 8081/tcp",
+      "[fd00::2]:19000 -> 9000/tcp",
+      "9090/tcp",
+    ],
   );
 
   assert.equal(isContainerExposed(makeContainer()), false);

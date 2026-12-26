@@ -445,6 +445,28 @@ export function QuickSiteWizard({
       setEnableCompression(false);
       setEnableProxyHeaders(true);
     } else if (prevId === "local_dev") {
+      const domainUntouched = domainsInput.trim() === "app.localhost";
+      if (domainUntouched) {
+        setDomainsInput(initialDomains ?? "");
+      }
+      if (
+        !nameTouched &&
+        name.trim() === "app" &&
+        (domainUntouched || !domainsInput.trim())
+      ) {
+        setName(initialName ?? "");
+      }
+      if (upstreamsInput.trim() === "127.0.0.1:5173") {
+        setUpstreamsInput(initialUpstreams ?? "");
+      }
+      if (addr.trim() === "127.0.0.1:8443") {
+        setAddr("");
+      }
+      if (tlsMode === "local_ca") {
+        setTlsMode("none");
+        setPreflightResult(null);
+        setPreflightError("");
+      }
       setEnableCompression(true);
     }
   };
