@@ -502,40 +502,58 @@ mod tests {
         assert_eq!(true, limit_a.observe_and_check("ip-1", 3.0).0 <= 3.0);
         assert_eq!(true, limit_a.observe_and_check("ip-1", 3.0).0 <= 3.0);
 
+        // Account for 1m sliding-window rollover decay (`[0.9 * target, target]`)
+        // while keeping `<= target` strict so echo amplification stays caught.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while tokio::time::Instant::now() < deadline
-            && limit_b.current_rate("ip-1").0 < 2.0
+            && limit_b.current_rate("ip-1").0 < 1.8
         {
             tokio::time::sleep(Duration::from_millis(30)).await;
         }
-        assert_eq!(2.0, limit_b.current_rate("ip-1").0);
+        let synced_b = limit_b.current_rate("ip-1").0;
+        assert!(
+            (1.8..=2.0).contains(&synced_b),
+            "expected synced rate in [1.8, 2.0], got {synced_b}"
+        );
 
         // Node B admits the 3rd shared request, then rejects the 4th immediately.
         assert_eq!(true, limit_b.observe_and_check("ip-1", 3.0).0 <= 3.0);
         assert_eq!(true, limit_b.observe_and_check("ip-1", 3.0).0 > 3.0);
 
-        // Node B's admitted 3rd request syncs back to Node A without echo amplification (total == 3).
+        // Node B's admitted 3rd request syncs back to Node A without echo amplification (<= 3.0).
         let back_deadline =
             tokio::time::Instant::now() + Duration::from_secs(5);
         while tokio::time::Instant::now() < back_deadline
-            && limit_a.current_rate("ip-1").0 < 3.0
+            && limit_a.current_rate("ip-1").0 < 2.7
         {
             tokio::time::sleep(Duration::from_millis(30)).await;
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
-        assert_eq!(3.0, limit_a.current_rate("ip-1").0);
-        assert_eq!(3.0, limit_b.current_rate("ip-1").0);
+        let synced_a = limit_a.current_rate("ip-1").0;
+        let synced_b_total = limit_b.current_rate("ip-1").0;
+        assert!(
+            (2.7..=3.0).contains(&synced_a),
+            "expected synced_a in [2.7, 3.0], got {synced_a}"
+        );
+        assert!(
+            (2.7..=3.0).contains(&synced_b_total),
+            "expected synced_b_total in [2.7, 3.0], got {synced_b_total}"
+        );
 
-        // 2. `token_quota`: Node A debits 100 tokens post-stream -> Node B rejects pre-flight (max=100).
+        // 2. `token_quota`: Node A debits 100 tokens post-stream -> Node B receives ~100.
         token_a.add_tokens("tenant-llm", 100);
         let token_deadline =
             tokio::time::Instant::now() + Duration::from_secs(5);
         while tokio::time::Instant::now() < token_deadline
-            && token_b.current_rate("tenant-llm").0 < 100.0
+            && token_b.current_rate("tenant-llm").0 < 90.0
         {
             tokio::time::sleep(Duration::from_millis(30)).await;
         }
-        assert_eq!(100.0, token_b.current_rate("tenant-llm").0);
+        let token_synced = token_b.current_rate("tenant-llm").0;
+        assert!(
+            (90.0..=100.0).contains(&token_synced),
+            "expected token_synced in [90.0, 100.0], got {token_synced}"
+        );
 
         let _ = shutdown_tx_a.send(true);
         let _ = shutdown_tx_b.send(true);
@@ -629,16 +647,17 @@ mod tests {
         key: &str,
         target: f64,
     ) {
+        let min_expected = target * 0.9;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while tokio::time::Instant::now() < deadline
-            && rate.current_rate(key).0 < target
+            && rate.current_rate(key).0 < min_expected
         {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
+        let got = rate.current_rate(key).0;
         assert!(
-            rate.current_rate(key).0 >= target,
-            "timed out waiting for key {key:?} >= {target}, got {}",
-            rate.current_rate(key).0
+            got >= min_expected,
+            "timed out waiting for key {key:?} >= {min_expected} (target {target}), got {got}",
         );
     }
 
@@ -748,8 +767,16 @@ sync_interval = "100ms"
         assert_quota_rejected(run_limit_req(&*edge_b, "client-1").await);
         wait_rate_at_least(&rate_limit_a, "client-1", 3.0).await;
         assert_quota_rejected(run_limit_req(&*edge_a, "client-1").await);
-        assert_eq!(3.0, rate_limit_a.current_rate("client-1").0);
-        assert_eq!(3.0, rate_limit_b.current_rate("client-1").0);
+        let rate_a_val = rate_limit_a.current_rate("client-1").0;
+        let rate_b_val = rate_limit_b.current_rate("client-1").0;
+        assert!(
+            (2.7..=3.0).contains(&rate_a_val),
+            "expected rate_a in [2.7, 3.0], got {rate_a_val}"
+        );
+        assert!(
+            (2.7..=3.0).contains(&rate_b_val),
+            "expected rate_b in [2.7, 3.0], got {rate_b_val}"
+        );
         assert_eq!(
             pingap_core::RequestPluginResult::Continue,
             run_limit_req(&*edge_a, "client-other").await
@@ -1067,7 +1094,7 @@ sync_interval = "100ms"
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         while tokio::time::Instant::now() < deadline
-            && rate_b.current_rate("t").0 < 7.0
+            && rate_b.current_rate("t").0 < 6.3
         {
             tokio::time::sleep(Duration::from_millis(30)).await;
         }
@@ -1076,7 +1103,10 @@ sync_interval = "100ms"
         let _ = shutdown_tx_a.send(true);
         let _ = shutdown_tx_b.send(true);
         let _ = tokio::join!(task_a, task_b);
-        assert_eq!(7.0, observed);
+        assert!(
+            (6.3..=7.0).contains(&observed),
+            "expected observed rate in [6.3, 7.0], got {observed}"
+        );
     }
 
     #[test]

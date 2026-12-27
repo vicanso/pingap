@@ -67,6 +67,41 @@ const DEFAULT_UDP_MAX_SESSIONS: usize = 65_536;
 const UDP_SHUTDOWN_DRAIN_CAP: Duration = Duration::from_secs(10);
 const MAX_SHUTDOWN_RECV_DRAIN: usize = 1024;
 const MAX_SYNC_REPLY_BATCH: usize = 64;
+/// Connected upstream UDP sockets must wait on and clear both `READABLE` and
+/// `ERROR`: on Linux `epoll`, ICMP Port/Host Unreachable (`ECONNREFUSED`,
+/// `EHOSTUNREACH`) raises `EPOLLERR` (`Ready::ERROR`) without `EPOLLIN`, so
+/// `UdpSocket::readable()` and `UdpSocket::try_recv()` (`Interest::READABLE`
+/// only) never wake or drain `SO_ERROR`.
+const UPSTREAM_RECV_INTEREST: Interest =
+    Interest::READABLE.add(Interest::ERROR);
+
+fn try_recv_connected_udp(
+    sock: &UdpSocket,
+    buf: &mut [u8],
+) -> std::io::Result<usize> {
+    match sock.try_recv(buf) {
+        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+            #[cfg(unix)]
+            {
+                use nix::sys::socket::{MsgFlags, recv};
+                use std::os::fd::AsRawFd;
+                // Tokio's `ScheduledIo::ready_event` (`try_io`) maps combined
+                // `Interest` flags to `Ready::EMPTY`, so probe single-bit
+                // `Interest::ERROR` separately for Linux `EPOLLERR` when
+                // `Interest::READABLE` is unset.
+                sock.try_io(Interest::ERROR, || {
+                    recv(sock.as_raw_fd(), buf, MsgFlags::empty())
+                        .map_err(std::io::Error::from)
+                })
+            }
+            #[cfg(not(unix))]
+            {
+                Err(err)
+            }
+        },
+        res => res,
+    }
+}
 const UDP_SESSION_SHARDS: usize = 16;
 const GATE_CLOSED_BIT: u64 = 1u64 << 63;
 const GATE_COUNT_MASK: u64 = !GATE_CLOSED_BIT;
@@ -913,7 +948,7 @@ fn drain_upstream_replies_sync(
     let max_payload = max_udp_payload(args.client_addr);
     for _ in 0..MAX_SYNC_REPLY_BATCH {
         let buf = scratch.buf_mut();
-        let n = match args.session.upstream_sock.try_recv(buf) {
+        let n = match try_recv_connected_udp(&args.session.upstream_sock, buf) {
             Ok(n) => n,
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                 return SyncRecvAction::WaitMore;
@@ -1100,13 +1135,13 @@ async fn run_udp_session_replies(mut args: SessionReplyArgs) {
                     sleep.as_mut().reset(drain_deadline);
                 }
             },
-            ready_res = args.session.upstream_sock.readable() => {
+            ready_res = args.session.upstream_sock.ready(UPSTREAM_RECV_INTEREST) => {
                 let mut counters = ReplyCounters {
                     responses_received: &mut responses_received,
                     rx_bytes: &mut rx_bytes,
                     expected_responses,
                 };
-                match handle_readable_replies(&args, ready_res, &mut counters).await {
+                match handle_readable_replies(&args, ready_res.map(|_| ()), &mut counters).await {
                     ReplyWaitOutcome::Continue => {
                         let last = args.session.last_activity_ms.load(Ordering::Acquire);
                         let deadline = next_sleep_deadline(last, idle_timeout, shutting_down)
@@ -4520,5 +4555,55 @@ mod tests {
         assert_eq!(50.0, stat_after.failure_rate_percent);
 
         echo_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_try_recv_connected_udp_wakes_and_drains_icmp_error_and_payload()
+     {
+        // 1. Live reply datagram drains cleanly and subsequent drain clears readiness.
+        let (echo_addr, _rx, echo_task) = spawn_tagged_udp_echo(b"OK:").await;
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        sock.connect(echo_addr).await.unwrap();
+        sock.send(b"ping").await.unwrap();
+
+        let ready = tokio::time::timeout(
+            Duration::from_secs(1),
+            sock.ready(UPSTREAM_RECV_INTEREST),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(true, ready.is_readable());
+
+        let mut buf = [0u8; 64];
+        let n = try_recv_connected_udp(&sock, &mut buf).unwrap();
+        assert_eq!(b"OK:ping", &buf[..n]);
+        assert_eq!(
+            std::io::ErrorKind::WouldBlock,
+            try_recv_connected_udp(&sock, &mut buf).unwrap_err().kind()
+        );
+        echo_task.abort();
+
+        // 2. Dead loopback peer raises ICMP Port Unreachable (EPOLLERR / EV_EOF):
+        //    `ready(UPSTREAM_RECV_INTEREST)` must wake promptly and
+        //    `try_recv_connected_udp` must surface `ConnectionRefused` without blocking.
+        let dead_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_sock.local_addr().unwrap();
+        drop(dead_sock);
+
+        let err_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        err_sock.connect(dead_addr).await.unwrap();
+        err_sock.send(b"probe").await.unwrap();
+
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            err_sock.ready(UPSTREAM_RECV_INTEREST),
+        )
+        .await
+        .expect("connected UDP socket should wake promptly on ICMP error")
+        .unwrap();
+
+        let err = try_recv_connected_udp(&err_sock, &mut buf).unwrap_err();
+        assert_eq!(std::io::ErrorKind::ConnectionRefused, err.kind());
     }
 }
