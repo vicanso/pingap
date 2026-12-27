@@ -1637,3 +1637,127 @@ locations = ["static_loc"]
             .as_deref()
     );
 }
+
+#[tokio::test]
+async fn test_runtime_removal_and_listener_tls_poll_notifications() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca_path = dir.path().join("client_ca.pem");
+    std::fs::write(&ca_path, new_ca_pem("Client CA v1")).unwrap();
+
+    let alloc_port = || {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let srv_port = alloc_port();
+    let stream_port = alloc_port();
+
+    let base = test_config(&format!(
+        r#"
+[upstreams.api]
+addrs = ["127.0.0.1:9000"]
+
+[upstreams.unused]
+addrs = ["127.0.0.1:9001"]
+
+[locations.root]
+path = "/"
+upstream = "api"
+
+[locations.extra]
+path = "/extra"
+upstream = "unused"
+
+[servers.web]
+addr = "127.0.0.1:{srv_port}"
+locations = ["root", "extra"]
+global_certificates = true
+tls_client_ca = "{ca}"
+
+[streams.tcp_tls]
+addr = "127.0.0.1:{stream_port}"
+upstream = "api"
+global_certificates = true
+tls_client_ca = "{ca}"
+"#,
+        ca = ca_path.display()
+    ));
+
+    let (rt, effects) = test_runtime_with(&base);
+    let pingora_conf =
+        Arc::new(pingora::server::configuration::ServerConf::default());
+    for sconf in parse_from_conf(base.clone()) {
+        let srv = Server::new(&sconf, rt.app_context(None)).unwrap();
+        let _services = srv.run(pingora_conf.clone()).unwrap();
+    }
+    for (name, stconf) in &base.streams {
+        let st = StreamServer::new(
+            name.clone(),
+            stconf.clone(),
+            rt.stream_context(pingora_conf.clone(), None),
+        )
+        .unwrap();
+        let _service = st.build_service().unwrap();
+    }
+
+    // 1. Removing an upstream + location still notifies `"Upstream is removed"`
+    //    and `"Location is removed"`.
+    let mut trimmed = base.clone();
+    trimmed.upstreams.remove("unused");
+    trimmed.locations.remove("extra");
+    trimmed.servers.get_mut("web").unwrap().locations =
+        Some(vec!["root".to_string()]);
+    effects.notifications.lock().clear();
+
+    let outcome = rt
+        .apply_config(&trimmed, ReloadMode::HotReloadOnly)
+        .await
+        .unwrap();
+    assert_eq!(true, outcome.applied_whole);
+    {
+        let msgs: Vec<String> = effects
+            .notifications
+            .lock()
+            .iter()
+            .filter(|n| n.category == "reload_config")
+            .map(|n| n.message.clone())
+            .collect();
+        assert!(
+            msgs.contains(&"Upstream is removed".to_string()),
+            "{msgs:?}"
+        );
+        assert!(
+            msgs.contains(&"Location is removed".to_string()),
+            "{msgs:?}"
+        );
+        assert!(
+            msgs.contains(&"Server Location(web) is modified".to_string()),
+            "{msgs:?}"
+        );
+    }
+
+    // 2. Rotating an on-disk server & stream `tls_client_ca` file triggers
+    //    both updates and emits `reload_config` notifications.
+    std::fs::write(&ca_path, new_ca_pem("Client CA v2")).unwrap();
+    effects.notifications.lock().clear();
+    let poll = rt.poll_tls_files().await;
+    assert_eq!(vec!["web".to_string()], poll.updated_servers);
+    assert_eq!(vec!["tcp_tls".to_string()], poll.updated_streams);
+    assert_eq!(Vec::<String>::new(), poll.errors);
+    {
+        let msgs: Vec<String> = effects
+            .notifications
+            .lock()
+            .iter()
+            .filter(|n| n.category == "reload_config")
+            .map(|n| n.message.clone())
+            .collect();
+        assert!(
+            msgs.contains(&"Server(web) is modified".to_string()),
+            "{msgs:?}"
+        );
+        assert!(
+            msgs.contains(&"Stream(tcp_tls) is modified".to_string()),
+            "{msgs:?}"
+        );
+    }
+}

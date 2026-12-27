@@ -45,7 +45,7 @@ use pingap_upstream::{
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 static LOG_TARGET: &str = "main::runtime_stores";
 
@@ -1029,6 +1029,7 @@ impl PluginStore {
             plugin_configs,
             &mut plugins,
             &mut pending_names,
+            dry_run,
         );
 
         let (mut new_plugins, staged_effects, build_errors) =
@@ -1040,11 +1041,13 @@ impl PluginStore {
                 plugins.insert(name.clone(), plugin);
                 updated.push(name);
             } else if let Some(prev) = self.get(&name) {
-                warn!(
-                    target: LOG_TARGET,
-                    name,
-                    "plugin reload failed, the previous instance stays in use"
-                );
+                if !dry_run {
+                    warn!(
+                        target: LOG_TARGET,
+                        name,
+                        "plugin reload failed, the previous instance stays in use"
+                    );
+                }
                 plugins.insert(name, prev);
             }
         }
@@ -1109,6 +1112,7 @@ impl PluginStore {
         plugin_configs: Vec<(String, PluginConf)>,
         plugins: &mut Plugins,
         pending_names: &mut Vec<String>,
+        dry_run: bool,
     ) -> Vec<(String, PluginConf)> {
         plugin_configs
             .into_iter()
@@ -1121,15 +1125,18 @@ impl PluginStore {
                     plugins.insert(name.clone(), plugin.clone());
                     return false;
                 }
-                let step = get_step_conf(conf, PluginStep::Request).to_string();
-                let category = conf
-                    .get("category")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default();
-                if existing.is_some() {
-                    info!(target: LOG_TARGET, name, step, category, "plugin will be reloaded");
-                } else {
-                    info!(target: LOG_TARGET, name, step, category, "plugin will be created");
+                if !dry_run {
+                    let step =
+                        get_step_conf(conf, PluginStep::Request).to_string();
+                    let category = conf
+                        .get("category")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    if existing.is_some() {
+                        info!(target: LOG_TARGET, name, step, category, "plugin will be reloaded");
+                    } else {
+                        info!(target: LOG_TARGET, name, step, category, "plugin will be created");
+                    }
                 }
                 pending_names.push(name.clone());
                 true
@@ -1158,6 +1165,9 @@ impl PluginStore {
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join(";");
+        if !error.is_empty() {
+            error!(target: LOG_TARGET, error, "parse plugins failed");
+        }
         (prepared.updated, error)
     }
 

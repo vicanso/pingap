@@ -45,7 +45,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::Sender;
-use tracing::{error, warn};
+use tracing::{error, info, warn};
 
 static LOG_TARGET: &str = "main::runtime";
 const RETRY_FAILED_AFTER: Duration = Duration::from_secs(60);
@@ -848,6 +848,7 @@ impl ProxyRuntime {
         report.updated_servers = listener_poll.updated_servers;
         report.updated_streams = listener_poll.updated_streams;
         report.updated_upstreams = up_updated;
+        log_tls_file_errors(&cert_errors, &listener_poll.errors, &up_errors);
         if !cert_errors.is_empty() {
             report.errors.push(cert_errors);
         }
@@ -860,29 +861,39 @@ impl ProxyRuntime {
 
     async fn notify_tls_file_report(&self, report: &TlsFilesReloadReport) {
         if !report.updated_certificates.is_empty() {
-            self.effects
-                .notify(NotificationData {
-                    category: "reload_config".to_string(),
-                    level: NotificationLevel::Info,
-                    message: format_reload_message(
-                        "Certificate",
-                        &report.updated_certificates,
-                    ),
-                    ..Default::default()
-                })
+            info!(
+                target: LOG_TARGET,
+                certificates = report.updated_certificates.join(","),
+                "reload certificate success"
+            );
+            self.notify_category("Certificate", &report.updated_certificates)
+                .await;
+        }
+        if !report.updated_servers.is_empty() {
+            info!(
+                target: LOG_TARGET,
+                servers = report.updated_servers.join(","),
+                "reload server TLS client auth files success"
+            );
+            self.notify_category("Server", &report.updated_servers)
+                .await;
+        }
+        if !report.updated_streams.is_empty() {
+            info!(
+                target: LOG_TARGET,
+                streams = report.updated_streams.join(","),
+                "reload stream TLS client auth files success"
+            );
+            self.notify_category("Stream", &report.updated_streams)
                 .await;
         }
         if !report.updated_upstreams.is_empty() {
-            self.effects
-                .notify(NotificationData {
-                    category: "reload_config".to_string(),
-                    level: NotificationLevel::Info,
-                    message: format_reload_message(
-                        "Upstream",
-                        &report.updated_upstreams,
-                    ),
-                    ..Default::default()
-                })
+            info!(
+                target: LOG_TARGET,
+                upstreams = report.updated_upstreams.join(","),
+                "reload upstream TLS files success"
+            );
+            self.notify_category("Upstream", &report.updated_upstreams)
                 .await;
         }
         for error in &report.errors {
@@ -1137,26 +1148,20 @@ impl ProxyRuntime {
         let mut handed_to_acme = plan.certificates.handed.clone();
         let mut rollback = Tier2Rollback::default();
 
-        if plan.reload_identity
-            && let Err(err) = self.effects.apply_identity(
-                running_config.basic.name.as_deref(),
-                running_config.basic.labels.as_deref(),
-            )
-        {
-            fail_messages.push(format!("identity reload fail: {err}"));
-            running_config.basic.name.clone_from(&current.basic.name);
-            running_config
-                .basic
-                .labels
-                .clone_from(&current.basic.labels);
-            rollback.identity = true;
-        }
+        self.apply_identity_delta(
+            current,
+            plan,
+            &mut running_config,
+            &mut fail_messages,
+            &mut rollback,
+        );
 
         let mut wb_baseline = current.basic.clone();
         if self
             .effects
             .reload_webhook(&mut wb_baseline, &plan.projected.basic)
         {
+            info!(target: LOG_TARGET, "reload webhook success");
             self.effects
                 .notify(NotificationData {
                     category: "reload_config".to_string(),
@@ -1179,6 +1184,8 @@ impl ProxyRuntime {
                 .clone_from(&current.basic.log_level);
             rollback.log_level = true;
         }
+
+        warn_cold_start_upgrade_sock(current, &running_config);
 
         self.commit_store_deltas(
             current,
@@ -1241,6 +1248,35 @@ impl ProxyRuntime {
             applied_whole: !failed_any,
             restart_requested,
             left_for_restart: plan.left_for_restart.clone(),
+        }
+    }
+
+    fn apply_identity_delta(
+        &self,
+        current: &PingapConfig,
+        plan: &HotReloadPlan,
+        running_config: &mut PingapConfig,
+        fail_messages: &mut Vec<String>,
+        rollback: &mut Tier2Rollback,
+    ) {
+        if !plan.reload_identity {
+            return;
+        }
+        match self.effects.apply_identity(
+            running_config.basic.name.as_deref(),
+            running_config.basic.labels.as_deref(),
+        ) {
+            Ok(()) => info!(target: LOG_TARGET, "reload identity success"),
+            Err(err) => {
+                error!(target: LOG_TARGET, error = err, "reload identity fail");
+                fail_messages.push(format!("identity reload fail: {err}"));
+                running_config.basic.name.clone_from(&current.basic.name);
+                running_config
+                    .basic
+                    .labels
+                    .clone_from(&current.basic.labels);
+                rollback.identity = true;
+            },
         }
     }
 
@@ -1357,9 +1393,8 @@ impl ProxyRuntime {
         if let Some(prepared_upstreams) = prepared.upstreams.take() {
             let (upstreams, updated_ups) = prepared_upstreams.activate().await;
             self.upstreams.commit_activated(upstreams, &updated_ups);
-            if !updated_ups.is_empty() {
-                self.notify_category("Upstream", &updated_ups).await;
-            }
+            info!(target: LOG_TARGET, "reload upstream success");
+            self.notify_category("Upstream", &updated_ups).await;
         }
 
         // Commit locations and server route tables synchronously back-to-back
@@ -1455,13 +1490,20 @@ impl ProxyRuntime {
         updated_locs: &[String],
         updated_srv_locs: &[String],
     ) {
+        if plan.reload_plugins {
+            info!(target: LOG_TARGET, "reload plugin success");
+        }
         if !updated_plugins.is_empty() {
             self.notify_category("Plugin", updated_plugins).await;
         }
-        if !updated_locs.is_empty() {
+        if plan.reload_locations {
+            info!(target: LOG_TARGET, "reload location success");
             self.notify_category("Location", updated_locs).await;
         }
-        if plan.reload_server_locations && !updated_srv_locs.is_empty() {
+        if plan.reload_locations || plan.reload_server_locations {
+            info!(target: LOG_TARGET, "reload server location success");
+        }
+        if plan.reload_server_locations {
             self.notify_category("Server Location", updated_srv_locs)
                 .await;
         }
@@ -1493,6 +1535,11 @@ impl ProxyRuntime {
             );
             failed_certs.extend(report.failed_names.iter().cloned());
             fail_messages.push(report.error_messages.clone());
+            error!(
+                target: LOG_TARGET,
+                error = report.error_messages,
+                "parse certificate fail"
+            );
             self.effects
                 .notify(NotificationData {
                     category: "parse_certificate_fail".to_string(),
@@ -1510,13 +1557,18 @@ impl ProxyRuntime {
             .cloned()
             .collect();
         if !live_handed.is_empty() {
+            let names = live_handed.join(",");
+            info!(
+                target: LOG_TARGET,
+                certificates = names,
+                "reload certificate of acme success"
+            );
             self.effects
                 .notify(NotificationData {
                     category: "reload_config".to_string(),
                     level: NotificationLevel::Info,
                     message: format!(
-                        "Certificate({}) of acme is modified",
-                        live_handed.join(",")
+                        "Certificate({names}) of acme is modified"
                     ),
                     ..Default::default()
                 })
@@ -1531,6 +1583,7 @@ impl ProxyRuntime {
             || (report.failed_names.is_empty()
                 && plan.certificates.changed_other)
         {
+            info!(target: LOG_TARGET, "reload certificate success");
             self.notify_category("Certificate", &updated_other).await;
         }
     }
@@ -1558,8 +1611,15 @@ impl ProxyRuntime {
                 Ok(true) => reloaded.push(name),
                 Ok(false) => {},
                 Err(err) => {
+                    let error = err.to_string();
+                    error!(
+                        target: LOG_TARGET,
+                        name,
+                        error,
+                        "reload server runtime fail"
+                    );
                     fail_messages
-                        .push(format!("server({name}) reload fail: {err}"));
+                        .push(format!("server({name}) reload fail: {error}"));
                     failed_servers.insert(name);
                 },
             }
@@ -1580,6 +1640,11 @@ impl ProxyRuntime {
         }
         if !reloaded.is_empty() {
             reloaded.sort();
+            info!(
+                target: LOG_TARGET,
+                servers = reloaded.join(","),
+                "reload server runtime success"
+            );
             self.notify_category("Server", &reloaded).await;
         }
     }
@@ -1609,8 +1674,11 @@ impl ProxyRuntime {
             self.notify_category("Stream", &report.updated).await;
         }
         if report.error_messages.is_empty() {
+            info!(target: LOG_TARGET, "reload stream success");
             return false;
         }
+        let err = report.error_messages.join(";");
+        error!(target: LOG_TARGET, error = err, "reload stream fail");
         fail_messages.extend(report.error_messages);
         true
     }
@@ -1789,4 +1857,41 @@ fn format_reload_message(name: &str, list: &[String]) -> String {
         return format!("{name}s({}) are modified", list.join(","));
     }
     format!("{name}({}) is modified", list.join(","))
+}
+
+fn log_tls_file_errors(
+    cert_errors: &str,
+    listener_errors: &[String],
+    up_errors: &[String],
+) {
+    if !cert_errors.is_empty() {
+        error!(target: LOG_TARGET, error = cert_errors, "parse certificate fail");
+    }
+    if !listener_errors.is_empty() {
+        error!(
+            target: LOG_TARGET,
+            error = listener_errors.join(";"),
+            "reload listener TLS client auth fail"
+        );
+    }
+    if !up_errors.is_empty() {
+        error!(
+            target: LOG_TARGET,
+            error = up_errors.join(";"),
+            "reload upstream TLS files fail"
+        );
+    }
+}
+
+fn warn_cold_start_upgrade_sock(
+    current: &PingapConfig,
+    running: &PingapConfig,
+) {
+    if current.basic.upgrade_sock != running.basic.upgrade_sock {
+        warn!(
+            target: LOG_TARGET,
+            configured = ?running.basic.upgrade_sock,
+            "basic.upgrade_sock only takes effect on a cold start; stop and start pingap to apply the new socket"
+        );
+    }
 }
