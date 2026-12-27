@@ -1,5 +1,81 @@
 # Changelog
 
+## [0.19.0](https://github.com/vicanso/pingap/compare/v0.18.0..v0.19.0) - 2026-12-27
+
+### ⛰️  Features
+
+- *(admin,config,web)* Add scheduled automatic local backups with retention pruning - ([b18af30](https://github.com/vicanso/pingap/commit/b18af308dc9b616074edc2e5c84e4c361ec5b967))
+- *(admin,plugin,web)* Add atomic batch config API, auto-backup restore, and UX/a11y fixes - ([cd97ecb](https://github.com/vicanso/pingap/commit/cd97ecb45d3e8e17612a9fc2694b826565f43a4e))
+- *(admin,plugin,web)* Add live request tail, local CA, auto-ban, Top-N analytics, status portal, TOTP, and full backup - ([55d301f](https://github.com/vicanso/pingap/commit/55d301fb7ae2edd996d15493737dbe4798f56d64))
+- *(admin,web)* Support local_ca in quick-site API and add Local Dev *.localhost wizard scenario - ([3a71674](https://github.com/vicanso/pingap/commit/3a71674da274c1237a9db8e43ccf8b08264cfd46))
+- *(admin,web)* Add HTTPS ACME pre-flight diagnostics for domains, DNS, challenges, and listeners - ([84ede3b](https://github.com/vicanso/pingap/commit/84ede3bd43cba5405dd99aef32a55c5e0dbbde9a))
+- *(ai-gateway,perf)* Add LLM token telemetry, credential pool health alerts, and token_quota stream/weight options - ([46a393b](https://github.com/vicanso/pingap/commit/46a393b11d7063f906f6b78d3e6d5b238a3ed474))
+- *(cache,admin,web)* Add cache management console, lookup probe, and full backend clear - ([529b9f3](https://github.com/vicanso/pingap/commit/529b9f312735a7a87701ce27e6c08a2d1e299ca8))
+- *(config,admin,plugin)* Persist config snapshots, add admin cache purge and upstreams status, extend uri_block - ([dbf946d](https://github.com/vicanso/pingap/commit/dbf946d8310e4db46c01ea84cb3f37d829251c1d))
+- *(discovery,admin,web)* Add local Docker container discovery API and one-click site exposure - ([8c0d6a2](https://github.com/vicanso/pingap/commit/8c0d6a209dddba77d6674c2431200bc05c0e0b21))
+- *(discovery,upstream,config)* Add native HTTP, Consul, and Kubernetes EndpointSlice discovery - ([f6bb31b](https://github.com/vicanso/pingap/commit/f6bb31b34bf92986af4292bb40875187a59d8bab))
+- *(performance,admin,web)* Add multi-window traffic stats console, snapshot persistence, and live backend status - ([9ec396e](https://github.com/vicanso/pingap/commit/9ec396eb8239dc99b5ef6620b83b513b46d43e59))
+- *(plugin,core,logger,proxy)* Add llm_router plugin, virtual model rewriting, and llm_model logging - ([3ad779b](https://github.com/vicanso/pingap/commit/3ad779b7e4594a2757a12945b65b03800f8989d0))
+- *(stream,plugin,prom)* Add L4 fallback_upstream, error_page mtime reload, and hot-reloadable push metrics - ([5633a0e](https://github.com/vicanso/pingap/commit/5633a0ea90faacb60dba6f7eee7877c070a5d9bf))
+- *(upstream,location,proxy)* Add per-upstream Host override and opt-in non-idempotent retry/status fallback - ([293c6e3](https://github.com/vicanso/pingap/commit/293c6e3c1532b04e0fd4ae4bd476f0d96dbdc96f))
+- *(upstream,reload)* Hot-reload on-disk upstream TLS files - ([f68c46d](https://github.com/vicanso/pingap/commit/f68c46d3d033fb408db965d8c58bf66a22133410))
+- *(web)* Add opt-in low-memory VPS and balanced hardware tuning presets on Basic page - ([8737279](https://github.com/vicanso/pingap/commit/873727992f730adfb8340e93616890dec8264ceb))
+- *(web)* Add global Simple and Pro UI mode for sidebar, forms, and plugin picker - ([9636b36](https://github.com/vicanso/pingap/commit/9636b36e8db36baf092309229cb8e358e7034cef))
+- *(web)* Add unified domain-centric Sites view for one-screen site management - ([2e9f2cd](https://github.com/vicanso/pingap/commit/2e9f2cd7bfbe6a4674a8b61aeae8ed17ce80a50d))
+- *(web)* Refine Admin UI micro-interactions, guided onboarding, and config relation guards - ([fe77e70](https://github.com/vicanso/pingap/commit/fe77e70b73124e54332bca3d10782f33327e1ef3))
+- *(web,admin)* Add interactive first-run setup and security checklist on Home - ([b1f04aa](https://github.com/vicanso/pingap/commit/b1f04aa14425359d2ad65d25bd46ec2cb824e4c1))
+
+### 🐛 Bug Fixes
+
+- *(admin,plugin,certificate,web)* Harden local CA, TOTP, auto-ban, live SSE, backup restore, and add e2e coverage - ([57036a1](https://github.com/vicanso/pingap/commit/57036a1d2dd663bc4e6e684ab8f1a3d9b7ac802c))
+- *(cache)* Cap memory cache raw bytes and discard oversized misses early - ([61c630c](https://github.com/vicanso/pingap/commit/61c630c0a9e7716eb4c5ca6b113eba32fb6db138))
+- *(config,admin)* Harden secret masking, MultiByItem repair, preset unmasking, preflight, and KDL TableList - ([ab3b29e](https://github.com/vicanso/pingap/commit/ab3b29e2f14322b884ea5c8cc920a3721601e03f))
+- *(core,cache,plugin,proxy)* Fix CacheKey parsing, cluster purge broadcast, and Cache Slice subrequest lifecycle - ([e9c210e](https://github.com/vicanso/pingap/commit/e9c210e5fafc1c61c52aaca53217633d77c4a613))
+- *(discovery,lint)* Use cross-platform bollard local connector and implement FromStr for Rust 1.101 clippy - ([b2a7cac](https://github.com/vicanso/pingap/commit/b2a7cac09711b3032199b43d768fc047430453c3))
+- *(performance)* Prune removed stream series and reset seen counts on recreation - ([5e7d07a](https://github.com/vicanso/pingap/commit/5e7d07a3254cea7d6817b6495b95afaa776c9b60))
+- *(plugin)* Bound mirror body buffering with inflight permits and memory budget - ([cc6c624](https://github.com/vicanso/pingap/commit/cc6c6248fb093da32abd013d6325f7ed536b59ec))
+- *(plugin,proxy)* Scope credential_pool to configured upstreams - ([2ee62eb](https://github.com/vicanso/pingap/commit/2ee62eb9f24e7e73f99fe1dc522ad4590787a8a1))
+- *(proxy,config,plugin,test)* Fix post-0.18.0 edge-case regressions and complete unit/e2e test coverage - ([cf1e3aa](https://github.com/vicanso/pingap/commit/cf1e3aac9b1b332ac5b8b28e0d49d867c9b7ea7d))
+- *(proxy,performance)* Stabilize Top-N heavy-hitter assertions under parallel test execution - ([4d958d2](https://github.com/vicanso/pingap/commit/4d958d274eaf59063f4b2e7fb3dfc38ef55ea8de))
+- *(proxy,test)* Wake and drain Linux EPOLLERR on connected UDP sockets and harden cluster_quota boundary assertions - ([e3f97a0](https://github.com/vicanso/pingap/commit/e3f97a0134cf34da36dfa2e2d155cc2ef10b4f6b))
+- *(runtime)* Restore hot-reload structured logs, upgrade_sock cold-start warning, and TLS file notifications - ([d40b1c2](https://github.com/vicanso/pingap/commit/d40b1c294310cc7d53ab0c0b468cbe87de67fe9f))
+- *(runtime,certificate,proxy)* Fix CertificateStore lookup, Host dot 421 guard, UDP circuit breaker, and reload atomicity - ([bf54481](https://github.com/vicanso/pingap/commit/bf54481018689eb89fad521a30b40aa5ecba3992))
+- *(web)* Fix weightless upstream addrs, Docker label/IPv6 formatting, cert source switching, presets, and backup restore refresh - ([03bcc7b](https://github.com/vicanso/pingap/commit/03bcc7b243cb49b72a8e1d2d0a94bda1e003de92))
+- *(web)* Unify pointer cursor across interactive controls and base UI primitives - ([619cf02](https://github.com/vicanso/pingap/commit/619cf02c05575931138bf84282c5da88a3805471))
+- *(web,config)* Refine card plate padding, surface hierarchy, and design guardrails - ([f8f913f](https://github.com/vicanso/pingap/commit/f8f913fb3b4955138c82c225915ab5961e02d15a))
+
+### 🚜 Refactor
+
+- *(certificate,core,proxy)* Seal Client Auth Policy verification and unify TLS config validation - ([ee2da47](https://github.com/vicanso/pingap/commit/ee2da472029dea111912fb0313afec318fe7f49a))
+- *(config,admin)* Unify transactional config mutations, delta CAS, and crc32 secret unmasking - ([9618e21](https://github.com/vicanso/pingap/commit/9618e21807fb9260a3a73e512fe0b188c5b7f4e5))
+- *(core,cache,proxy)* Consolidate Cache Keyspace addressing, variants, and Cache Slice invalidation - ([3b397f2](https://github.com/vicanso/pingap/commit/3b397f2dd2533e9c73a96d32ed008e4f9025fce8))
+- *(core,proxy)* Deepen UpstreamAttempt state machine for retries, failover, and Slow Outlier - ([b7e2e90](https://github.com/vicanso/pingap/commit/b7e2e90532e651f70fa12780d4d825ed1bc12620))
+- *(core,upstream,proxy)* Unify L4 dialing, failover, and PROXY protocol codecs - ([ad04489](https://github.com/vicanso/pingap/commit/ad04489179ff279235800ff4ddddc9ab82e18a85))
+- *(plugin,config,runtime)* Inject PluginBuildCtx, static PluginSchema, and Cluster Quota Sync event seam - ([3529c21](https://github.com/vicanso/pingap/commit/3529c2152c40dbe80ea4ea2bee8de42d98cb71aa))
+- *(runtime,proxy)* Unify hot-reload projection and instance-owned ProxyRuntime - ([34d99f6](https://github.com/vicanso/pingap/commit/34d99f6b5643dd12a7751c80ec4335eab545e6a4))
+
+### 📚 Documentation
+
+- *(guide)* Add bilingual solo developer handbook for VPS, homelab Docker, Nginx migration, and Cloudflare - ([909c058](https://github.com/vicanso/pingap/commit/909c0586e1d89021e0428424c49e9d853cf1ba55))
+
+### ⚡ Performance
+
+- *(allocator)* Enable mimalloc across Linux and macOS builds - ([9112cc2](https://github.com/vicanso/pingap/commit/9112cc2744d5721435a54cadc377fc9909a7b668))
+- *(cache)* Single-pass cold hits, pread readahead, and touch queue cap - ([8395d45](https://github.com/vicanso/pingap/commit/8395d451794257768e0d4610596361a7aa102837))
+- *(certificate)* Fast-path non-mTLS ClientHello and lock-free PolicyContextCache - ([f357cc8](https://github.com/vicanso/pingap/commit/f357cc89bcb42d4fcc30ce8374474548d8cc832c))
+- *(core,logger,location,proxy)* Cut Arc contention, add ZST keepalive, and precompute plugin flags - ([41ecb02](https://github.com/vicanso/pingap/commit/41ecb0257c4413f56e782c32ce4805c7f8ef3946))
+- *(core,logger,proxy,upstream)* Zero-alloc client_ip/headers, aligned shards, and larger log buffer - ([d28ab01](https://github.com/vicanso/pingap/commit/d28ab01292e50e5f40b3213c886b9afaa4451d42))
+- *(imageoptim)* Cap buffer prealloc, bound global pixels, and add webp_quality - ([c91d03c](https://github.com/vicanso/pingap/commit/c91d03cdc3eb63714394913fd85ae69cfeefd45f))
+- *(otel,proxy)* Cache provider tracer and avoid unsampled heap allocations - ([8703be4](https://github.com/vicanso/pingap/commit/8703be44bf4b19b457f90e51c629351fb3c13dc2))
+- *(plugin,proxy)* Avoid plugin/stream hot-path allocations and bound auth body buffers - ([f511f31](https://github.com/vicanso/pingap/commit/f511f31c2be0cdb2d2653533f5f9ed28d81f936d))
+- *(proxy)* Optimize UDP session idle memory and packet hot path - ([48fc772](https://github.com/vicanso/pingap/commit/48fc7727a8ae1572959ecdf4e418691f7bcfaf5d))
+
+### 🧪 Testing
+
+- *(ci,e2e)* Run web unit tests in CI and cover new admin APIs in v020 e2e - ([83342ca](https://github.com/vicanso/pingap/commit/83342ca2d854841eb38ab34dfd1d6bcf0320ef2b))
+- *(process)* Gate prometheus push reload test on tracing feature - ([f0bca71](https://github.com/vicanso/pingap/commit/f0bca71c94cd0d71d137b1faa348724f82f5d823))
+- *(proxy,admin)* Isolate parallel live-tail broadcast and global settings assertions - ([5f1fbd9](https://github.com/vicanso/pingap/commit/5f1fbd95a1c5126cbca4f3c6a971fe0fbe195b54))
+
 ## [0.18.0](https://github.com/vicanso/pingap/compare/v0.17.0..v0.18.0) - 2026-12-20
 
 ### ⛰️  Features
