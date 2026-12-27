@@ -57,6 +57,9 @@ jobs:
       - name: Lint web admin
         if: matrix.toolchain == 'stable'
         run: cd web && npm run lint
+      - name: Test web admin
+        if: matrix.toolchain == 'stable'
+        run: cd web && npm test
       - name: Install build dependencies
         run: |
           sudo apt update

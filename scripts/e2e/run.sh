@@ -5131,7 +5131,7 @@ case_v020() {
   admin_b64=$(printf 'v20rw:rwpass123' | python3 -c 'import base64,sys; print(base64.b64encode(sys.stdin.buffer.read()).decode())')
   ro_b64=$(printf 'v20ro:ropass123' | python3 -c 'import base64,sys; print(base64.b64encode(sys.stdin.buffer.read()).decode())')
 
-  mkdir -p "$DIR/home" "$DIR/local-ca" "$DIR/acme" "$DIR/state" "$DIR/c"
+  mkdir -p "$DIR/home" "$DIR/local-ca" "$DIR/acme" "$DIR/state" "$DIR/c" "$DIR/auto-backups"
   mkdir -p "$DIR/dst_home" "$DIR/dst-local-ca" "$DIR/dst-acme" "$DIR/dst_c"
   printf 'X-Test-Ref: v20-file-header\n' >"$DIR/wh_header.txt"
 
@@ -5179,6 +5179,9 @@ webhook_notifications = ["auto_ban"]
 webhook_batch_window = "0s"
 webhook_secret = "stored-secret-should-clear"
 webhook_headers = ["\$FILE:$DIR/wh_header.txt"]
+auto_backup_dir = "$DIR/auto-backups"
+auto_backup_max_count = 2
+auto_backup_passphrase = "v20-auto-pass"
 CONF
 
   cat >"$DIR/c/upstreams.toml" <<CONF
@@ -5268,17 +5271,18 @@ CONF
     PINGAP_HOME="$DIR/home" \
     PINGAP_LOCAL_CA_DIR="$DIR/local-ca" \
     PINGAP_ACME_DIR="$DIR/acme" \
+    DOCKER_HOST="unix://$DIR/mock_docker.sock" \
     V020_WH_URL="http://127.0.0.1:$wh_mock/hook" \
     "$BIN" --autoreload -c "$DIR/c"
   local v20_pid=$LAST_PID
   wait_port "$https_proxy" || fail "v020 https proxy listens on $https_proxy"
   wait_port "$http_proxy" || fail "v020 http proxy listens on $http_proxy"
 
-  expect "Local CA HTTPS, GET /certificates/local-ca, auto_ban, live SSE, TOTP, status_page, and webhook test" ok "$(
-    python3 - "$https_proxy" "$http_proxy" "$wh_mock" "$rw_tok" "$ro_tok" "$totp_secret" "$DIR" "$DIR/state/webhooks.jsonl" <<'PY'
-import base64, hashlib, hmac, json, os, socket, ssl, struct, sys, time, urllib.error, urllib.request
+  expect "Local CA HTTPS, GET /certificates/local-ca, auto_ban, live SSE, TOTP, status_page, webhook test, preflight, docker, quick-site, batch, and auto-backups" ok "$(
+    python3 - "$https_proxy" "$http_proxy" "$wh_mock" "$rw_tok" "$ro_tok" "$totp_secret" "$DIR" "$DIR/state/webhooks.jsonl" "$up" <<'PY'
+import base64, hashlib, hmac, json, os, socket, ssl, struct, sys, threading, time, urllib.error, urllib.request
 
-https_p, http_p, wh_p, rw_tok, ro_tok, totp_b32, workdir, wh_log = sys.argv[1:9]
+https_p, http_p, wh_p, rw_tok, ro_tok, totp_b32, workdir, wh_log, up_p = sys.argv[1:10]
 base_http = f"http://127.0.0.1:{http_p}"
 
 def req_json(url, method="GET", headers=None, data=None):
@@ -5511,6 +5515,324 @@ assert st_wh == 200 and wh_doc["ok"] is True, (st_wh, wh_doc)
 wh_lines = [json.loads(l) for l in open(wh_log) if l.strip()]
 manual_wh = next((l for l in wh_lines if l["path"] == "/manual-test"), None)
 assert manual_wh is not None and manual_wh["headers"].get("x-test-ref") == "v20-file-header", manual_wh
+
+# 6a. POST /admin/api/certificates/preflight
+st_pf1, _, pf1_doc = req_json(
+    f"{base_http}/admin/api/certificates/preflight",
+    method="POST",
+    headers={"Authorization": f"Bearer {ro_tok}"},
+    data={"domains": ["dev.localhost", "127.0.0.1"], "challenge": "http-01"},
+)
+assert st_pf1 == 200 and pf1_doc["recommend_local_ca"] is True and len(pf1_doc["checks"]) >= 1, (st_pf1, pf1_doc)
+
+st_pf2, _, pf2_doc = req_json(
+    f"{base_http}/admin/api/certificates/preflight",
+    method="POST",
+    headers={"Authorization": f"Bearer {ro_tok}"},
+    data={"domains": ["*.example.com"], "challenge": "http-01"},
+)
+assert st_pf2 == 200 and pf2_doc["ok"] is False, (st_pf2, pf2_doc)
+
+# 6b. GET /admin/api/docker/containers (unavailable then mocked AF_UNIX daemon)
+st_dk0, _, dk0_doc = req_json(
+    f"{base_http}/admin/api/docker/containers",
+    headers={"Authorization": f"Bearer {rw_tok}"},
+)
+assert st_dk0 == 200 and dk0_doc["available"] is False and dk0_doc["containers"] == [], (st_dk0, dk0_doc)
+
+docker_sock_path = os.path.join(workdir, "mock_docker.sock")
+if os.path.exists(docker_sock_path):
+    os.unlink(docker_sock_path)
+docker_stop = threading.Event()
+docker_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+docker_srv.bind(docker_sock_path)
+docker_srv.listen(8)
+docker_srv.settimeout(0.2)
+docker_payload = json.dumps([
+    {
+        "Id": "c1234567890abcdef",
+        "Names": ["/v20-web"],
+        "Image": "nginx:alpine",
+        "State": "running",
+        "Status": "Up 2 minutes",
+        "Ports": [{"IP": "0.0.0.0", "PrivatePort": 8080, "PublicPort": int(up_p), "Type": "tcp"}],
+        "Labels": {"app": "v20-demo", "SECRET_API_KEY": "must-not-expose"},
+        "NetworkSettings": {"Networks": {"bridge": {"IPAddress": "172.18.0.5"}}},
+    }
+]).encode()
+
+def serve_mock_docker():
+    while not docker_stop.is_set():
+        try:
+            conn, _ = docker_srv.accept()
+        except TimeoutError:
+            continue
+        except OSError:
+            break
+        with conn:
+            conn.settimeout(2.0)
+            req_buf = b""
+            while b"\r\n\r\n" not in req_buf:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    break
+                req_buf += chunk
+            resp = (
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Type: application/json\r\n"
+                + f"Content-Length: {len(docker_payload)}\r\n".encode()
+                + b"Connection: close\r\n\r\n"
+                + docker_payload
+            )
+            conn.sendall(resp)
+
+docker_thread = threading.Thread(target=serve_mock_docker, daemon=True)
+docker_thread.start()
+try:
+    st_dk_rw, _, dk_rw = req_json(
+        f"{base_http}/admin/api/docker/containers",
+        headers={"Authorization": f"Bearer {rw_tok}"},
+    )
+    assert st_dk_rw == 200 and dk_rw["available"] is True and len(dk_rw["containers"]) == 1, (st_dk_rw, dk_rw)
+    c0 = dk_rw["containers"][0]
+    assert "app_up" in c0["matched_upstreams"], c0
+    assert c0["labels"]["app"] == "v20-demo" and "SECRET_API_KEY" not in c0["labels"], c0
+
+    st_dk_ro, _, dk_ro = req_json(
+        f"{base_http}/admin/api/docker/containers",
+        headers={"Authorization": f"Bearer {ro_tok}"},
+    )
+    assert st_dk_ro == 200 and dk_ro["available"] is True and dk_ro["containers"][0].get("labels") is None, (st_dk_ro, dk_ro)
+finally:
+    docker_stop.set()
+    docker_srv.close()
+    docker_thread.join(timeout=2.0)
+    if os.path.exists(docker_sock_path):
+        os.unlink(docker_sock_path)
+
+# 6c. POST /admin/api/configs/quick-site (tls_mode = "local_ca")
+st_qs_ro, _, _ = req_json(
+    f"{base_http}/admin/api/configs/quick-site",
+    method="POST",
+    headers={"Authorization": f"Bearer {ro_tok}"},
+    data={},
+)
+assert st_qs_ro == 403, st_qs_ro
+
+st_qs, _, qs_doc = req_json(
+    f"{base_http}/admin/api/configs/quick-site",
+    method="POST",
+    headers={"Authorization": f"Bearer {rw_tok}"},
+    data={
+        "name": "qs_dev",
+        "domains": ["qs.localhost"],
+        "upstreams": [f"127.0.0.1:{up_p}"],
+        "existing_server": "https_srv",
+        "tls_mode": "local_ca",
+        "enable_compression": True,
+        "enable_security_headers": True,
+    },
+)
+assert st_qs == 201 and qs_doc["server"] == "https_srv" and qs_doc["server_created"] is False and qs_doc.get("certificate"), (st_qs, qs_doc)
+
+qs_ok = False
+qs_deadline = time.time() + 6.0
+while time.time() < qs_deadline:
+    try:
+        with socket.create_connection(("127.0.0.1", int(https_p)), timeout=2) as raw:
+            with ctx_sni.wrap_socket(raw, server_hostname="qs.localhost") as ssock:
+                cert = ssock.getpeercert()
+                sans = cert.get("subjectAltName", ())
+                if ("DNS", "qs.localhost") in sans:
+                    ssock.sendall(b"GET / HTTP/1.1\r\nHost: qs.localhost\r\nConnection: close\r\n\r\n")
+                    resp = ssock.recv(8192).decode(errors="replace")
+                    if "200 OK" in resp and "x-content-type-options: nosniff" in resp.lower():
+                        qs_ok = True
+                        break
+    except (OSError, ssl.SSLError):
+        pass
+    time.sleep(0.2)
+assert qs_ok, "expected qs.localhost Local CA HTTPS route with security headers to go live"
+
+# Clean up quick-site entities atomically before batch/backup checks
+st_hs, _, hs_doc = req_json(
+    f"{base_http}/admin/api/configs/server/https_srv",
+    headers={"Authorization": f"Bearer {rw_tok}"},
+)
+assert st_hs == 200, st_hs
+hs_doc["locations"] = [loc for loc in hs_doc.get("locations", []) if loc != "qs_dev"]
+st_qs_clean, _, _ = req_json(
+    f"{base_http}/admin/api/configs/batch",
+    method="POST",
+    headers={"Authorization": f"Bearer {rw_tok}"},
+    data={
+        "upserts": [{"category": "server", "name": "https_srv", "config": hs_doc}],
+        "deletes": [
+            {"category": "location", "name": "qs_dev"},
+            {"category": "upstream", "name": "qs_dev"},
+            {"category": "certificate", "name": "qs_dev"},
+            {"category": "plugin", "name": "qs_dev-compression"},
+            {"category": "plugin", "name": "qs_dev-security-headers"},
+        ],
+    },
+)
+assert st_qs_clean == 200, st_qs_clean
+
+# 6d. POST /admin/api/configs/batch (?dry_run=1, CAS 409 rollback, atomic upsert & delete)
+st_bdry, _, _ = req_json(
+    f"{base_http}/admin/api/configs/batch?dry_run=1",
+    method="POST",
+    headers={"Authorization": f"Bearer {rw_tok}"},
+    data={
+        "upserts": [
+            {"category": "upstream", "name": "batch_up", "config": {"addrs": [f"127.0.0.1:{up_p}"]}},
+            {"category": "location", "name": "batch_loc", "config": {"path": "/batch", "upstream": "batch_up"}},
+        ],
+    },
+)
+assert st_bdry == 200, st_bdry
+st_bmiss, _, _ = req_json(
+    f"{base_http}/admin/api/configs/upstream/batch_up",
+    headers={"Authorization": f"Bearer {rw_tok}"},
+)
+assert st_bmiss == 404, st_bmiss
+
+st_bcas, _, _ = req_json(
+    f"{base_http}/admin/api/configs/batch",
+    method="POST",
+    headers={"Authorization": f"Bearer {rw_tok}"},
+    data={
+        "upserts": [
+            {"category": "upstream", "name": "batch_up", "config": {"addrs": [f"127.0.0.1:{up_p}"]}},
+            {
+                "category": "location",
+                "name": "ban_app",
+                "expected_digest": "00000000",
+                "config": {"path": "/app", "upstream": "app_up"},
+            },
+        ],
+    },
+)
+assert st_bcas == 409, st_bcas
+st_brollback, _, _ = req_json(
+    f"{base_http}/admin/api/configs/upstream/batch_up",
+    headers={"Authorization": f"Bearer {rw_tok}"},
+)
+assert st_brollback == 404, st_brollback
+
+st_bok, _, _ = req_json(
+    f"{base_http}/admin/api/configs/batch",
+    method="POST",
+    headers={"Authorization": f"Bearer {rw_tok}"},
+    data={
+        "upserts": [
+            {"category": "upstream", "name": "batch_up", "config": {"addrs": [f"127.0.0.1:{up_p}"]}},
+            {"category": "location", "name": "batch_loc", "config": {"path": "/batch", "upstream": "batch_up"}},
+        ],
+    },
+)
+assert st_bok == 200, st_bok
+st_bget, bget_hdrs, _ = req_json(
+    f"{base_http}/admin/api/configs/upstream/batch_up",
+    headers={"Authorization": f"Bearer {rw_tok}"},
+)
+batch_etag = next((v for k, v in bget_hdrs.items() if k.lower() == "etag"), "").strip().strip('"')
+assert st_bget == 200 and batch_etag, (st_bget, bget_hdrs)
+
+st_bdel, _, _ = req_json(
+    f"{base_http}/admin/api/configs/batch",
+    method="POST",
+    headers={"Authorization": f"Bearer {rw_tok}"},
+    data={
+        "deletes": [
+            {"category": "location", "name": "batch_loc"},
+            {"category": "upstream", "name": "batch_up", "expected_digest": batch_etag},
+        ],
+    },
+)
+assert st_bdel == 200, st_bdel
+st_bgone, _, _ = req_json(
+    f"{base_http}/admin/api/configs/upstream/batch_up",
+    headers={"Authorization": f"Bearer {rw_tok}"},
+)
+assert st_bgone == 404, st_bgone
+
+# 6e. /admin/api/backup/auto* (status, run x3 retention pruning, download, restore dry_run & live)
+st_ab, _, ab_doc = req_json(
+    f"{base_http}/admin/api/backup/auto",
+    headers={"Authorization": f"Bearer {ro_tok}"},
+)
+assert st_ab == 200 and ab_doc["encrypted"] is True and ab_doc["max_count"] == 2 and "v20-auto-pass" not in json.dumps(ab_doc), (st_ab, ab_doc)
+
+st_ab_ro, _, _ = req_json(
+    f"{base_http}/admin/api/backup/auto/run",
+    method="POST",
+    headers={"Authorization": f"Bearer {ro_tok}"},
+)
+assert st_ab_ro == 403, st_ab_ro
+
+run_doc = None
+for _ in range(3):
+    st_ab_run, _, run_doc = req_json(
+        f"{base_http}/admin/api/backup/auto/run",
+        method="POST",
+        headers={"Authorization": f"Bearer {rw_tok}"},
+    )
+    assert st_ab_run == 200, (st_ab_run, run_doc)
+latest_file = run_doc.get("last_backup_file")
+assert len(run_doc["files"]) == 2 and latest_file, run_doc
+
+st_dl_ro, _, _ = req_json(
+    f"{base_http}/admin/api/backup/auto/download?file={latest_file}",
+    headers={"Authorization": f"Bearer {ro_tok}"},
+)
+assert st_dl_ro == 403, st_dl_ro
+st_dl_trav, _, _ = req_json(
+    f"{base_http}/admin/api/backup/auto/download?file=../basic.toml",
+    headers={"Authorization": f"Bearer {rw_tok}"},
+)
+assert st_dl_trav == 400, st_dl_trav
+st_dl_ok, _, dl_doc = req_json(
+    f"{base_http}/admin/api/backup/auto/download?file={latest_file}",
+    headers={"Authorization": f"Bearer {rw_tok}"},
+)
+assert st_dl_ok == 200 and dl_doc.get("encrypted") is True, (st_dl_ok, dl_doc)
+
+st_ab_badpw, _, _ = req_json(
+    f"{base_http}/admin/api/backup/auto/restore?dry_run=1",
+    method="POST",
+    headers={"Authorization": f"Bearer {rw_tok}"},
+    data={"file": latest_file, "passphrase": "wrong"},
+)
+assert st_ab_badpw == 400, st_ab_badpw
+st_ab_dry, _, ab_dry = req_json(
+    f"{base_http}/admin/api/backup/auto/restore?dry_run=1",
+    method="POST",
+    headers={"Authorization": f"Bearer {rw_tok}"},
+    data={"file": latest_file, "passphrase": "v20-auto-pass"},
+)
+assert st_ab_dry == 200 and ab_dry["dry_run"] is True, (st_ab_dry, ab_dry)
+
+st_drift, _, _ = req_json(
+    f"{base_http}/admin/api/configs/upstream/auto_bk_drift",
+    method="POST",
+    headers={"Authorization": f"Bearer {rw_tok}"},
+    data={"addrs": [f"127.0.0.1:{up_p}"]},
+)
+assert st_drift == 204, st_drift
+
+st_ab_res, _, ab_res = req_json(
+    f"{base_http}/admin/api/backup/auto/restore",
+    method="POST",
+    headers={"Authorization": f"Bearer {rw_tok}"},
+    data={"file": latest_file, "passphrase": "v20-auto-pass"},
+)
+assert st_ab_res == 200 and ab_res["applied"] is True and ab_res["items_removed"] >= 1, (st_ab_res, ab_res)
+st_drift_gone, _, _ = req_json(
+    f"{base_http}/admin/api/configs/upstream/auto_bk_drift",
+    headers={"Authorization": f"Bearer {rw_tok}"},
+)
+assert st_drift_gone == 404, st_drift_gone
 
 # 7. Export passphrase-encrypted backup bundle for clean restore test
 st_bk, _, bk_bundle = req_json(
