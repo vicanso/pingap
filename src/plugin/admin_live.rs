@@ -40,6 +40,10 @@ const DEFAULT_LIVE_LIMIT: usize = 100;
 const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 const SSE_MAX_LIFETIME: Duration = Duration::from_secs(30 * 60);
 
+#[cfg(test)]
+pub(super) static LIVE_TAIL_TEST_LOCK: tokio::sync::Mutex<()> =
+    tokio::sync::Mutex::const_new(());
+
 #[derive(Serialize)]
 struct LiveRequestsResponse {
     active: bool,

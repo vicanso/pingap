@@ -7658,7 +7658,9 @@ addr = "127.0.0.1:6188"
     async fn test_logging_records_recent_5xx_event() {
         let server = new_server();
         let mock_io = Builder::new()
-            .read(b"GET /boom HTTP/1.1\r\nHost: api.test\r\n\r\n")
+            .read(
+                b"GET /boom-recent-5xx-unit HTTP/1.1\r\nHost: api.test\r\n\r\n",
+            )
             .build();
         let mut session = Session::new_h1(Box::new(mock_io));
         session.read_request().await.unwrap();
@@ -7670,13 +7672,13 @@ addr = "127.0.0.1:6188"
 
         let events = pingap_core::recent_events(
             Some(pingap_core::RecentEventKind::Status5xx),
-            10,
+            pingap_core::MAX_RECENT_EVENTS,
         );
         assert_eq!(
             true,
             events.iter().any(|ev| {
                 ev.status == Some(502)
-                    && ev.uri.as_deref() == Some("/boom")
+                    && ev.uri.as_deref() == Some("/boom-recent-5xx-unit")
                     && ev.location.as_deref() == Some("api")
                     && ev.message.contains("ConnectRefused")
             })
@@ -7722,7 +7724,7 @@ addr = "127.0.0.1:6188"
             + 32;
         for _ in 0..burst {
             let (mut inactive_session, _client) = new_duplex_session(
-                "GET /inactive/live-tail-top-n-probe?token=1 HTTP/1.1\r\nHost: inactive.test\r\nUser-Agent: curl/8.0\r\nReferer: https://ref.example/page\r\nX-Forwarded-For: 198.51.100.10\r\n\r\n",
+                "GET /inactive/live-tail-top-n-probe?token=1 HTTP/1.1\r\nHost: inactive-live-tail-unit.test\r\nUser-Agent: curl/8.0\r\nReferer: https://ref.example/page\r\nX-Forwarded-For: 198.51.100.10\r\n\r\n",
             )
             .await;
             let mut inactive_ctx = Ctx::default();
@@ -7734,6 +7736,7 @@ addr = "127.0.0.1:6188"
         assert_eq!(
             true,
             pingap_core::query_live_requests(&pingap_core::LiveRequestFilter {
+                host: Some("inactive-live-tail-unit.test".to_string()),
                 limit: 50,
                 ..Default::default()
             })
@@ -7763,7 +7766,7 @@ addr = "127.0.0.1:6188"
         assert_eq!(true, pingap_core::is_live_tail_active());
 
         let (mut active_session, _client) = new_duplex_session(
-            "POST /rewritten HTTP/1.1\r\nHost: live.test\r\nUser-Agent: Mozilla/5.0\r\nX-Forwarded-For: 203.0.113.88\r\n\r\n",
+            "POST /rewritten HTTP/1.1\r\nHost: live-tail-sampling-unit.test\r\nUser-Agent: Mozilla/5.0\r\nX-Forwarded-For: 203.0.113.88\r\n\r\n",
         )
         .await;
         let mut active_ctx = Ctx::default();
@@ -7784,7 +7787,7 @@ addr = "127.0.0.1:6188"
 
         // Admin request must NOT be recorded.
         let (mut admin_session, _client) = new_duplex_session(
-            "GET /api/basic HTTP/1.1\r\nHost: live.test\r\n\r\n",
+            "GET /api/basic HTTP/1.1\r\nHost: live-tail-sampling-unit.test\r\n\r\n",
         )
         .await;
         let mut admin_ctx = Ctx::default();
@@ -7796,7 +7799,7 @@ addr = "127.0.0.1:6188"
 
         // Subrequest must NOT be recorded.
         let (mut sub_session, _client) = new_duplex_session(
-            "GET /slice/0 HTTP/1.1\r\nHost: live.test\r\n\r\n",
+            "GET /slice/0 HTTP/1.1\r\nHost: live-tail-sampling-unit.test\r\n\r\n",
         )
         .await;
         sub_session.subrequest_ctx =
@@ -7807,7 +7810,7 @@ addr = "127.0.0.1:6188"
 
         let entries =
             pingap_core::query_live_requests(&pingap_core::LiveRequestFilter {
-                host: Some("live.test".to_string()),
+                host: Some("live-tail-sampling-unit.test".to_string()),
                 limit: 10,
                 ..Default::default()
             });
@@ -7815,7 +7818,7 @@ addr = "127.0.0.1:6188"
         let entry = &entries[0];
         assert_eq!("test", entry.server);
         assert_eq!("https", entry.scheme);
-        assert_eq!("live.test", entry.host);
+        assert_eq!("live-tail-sampling-unit.test", entry.host);
         assert_eq!("POST", entry.method);
         assert_eq!("/v1/items?page=2", entry.uri);
         assert_eq!("/v1/items", entry.path);
@@ -7830,9 +7833,13 @@ addr = "127.0.0.1:6188"
         assert_eq!("HTTP/1.1", entry.proto);
         assert_eq!(Some("TLSv1.3".to_string()), entry.tls_version);
 
-        let streamed = rx.try_recv().unwrap();
-        assert_eq!(entry, &streamed);
-        assert!(rx.try_recv().is_err());
+        let mut streamed_for_host = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if ev.host == "live-tail-sampling-unit.test" {
+                streamed_for_host.push(ev);
+            }
+        }
+        assert_eq!(vec![entry.clone()], streamed_for_host);
 
         drop(_sub_guard);
         pingap_core::touch_live_tail_lease(0);

@@ -8626,130 +8626,141 @@ readonly_tokens = ["ro:{ro_hash}"]
         assert_eq!(true, unban_json["removed"]);
 
         // 5. GET /api/debug/requests + SSE stream over duplex IO dropping subscriber guard on close.
-        let ro_live_snapshot = call_with_headers(
-            &admin,
-            "GET",
-            "/api/debug/requests?limit=10&sample_rate=50&lease_secs=5",
-            &[("Authorization", &ro_auth)],
-            "",
-        )
-        .await;
-        assert_eq!(200, ro_live_snapshot.status.as_u16());
-        let ro_live_json: serde_json::Value =
-            serde_json::from_slice(&ro_live_snapshot.body).unwrap();
-        assert_eq!(100, ro_live_json["sample_rate"]);
+        {
+            let _live_lock =
+                crate::plugin::admin_live::LIVE_TAIL_TEST_LOCK.lock().await;
+            pingap_core::set_live_tail_sample_rate(100);
+            pingap_core::touch_live_tail_lease(0);
 
-        let rw_live_snapshot = call_with_headers(
-            &admin,
-            "GET",
-            "/api/debug/requests?limit=10&sample_rate=50&lease_secs=5",
-            &[("Authorization", &rw_auth)],
-            "",
-        )
-        .await;
-        assert_eq!(200, rw_live_snapshot.status.as_u16());
-        let rw_live_json: serde_json::Value =
-            serde_json::from_slice(&rw_live_snapshot.body).unwrap();
-        assert_eq!(50, rw_live_json["sample_rate"]);
-        pingap_core::set_live_tail_sample_rate(100);
-        pingap_core::touch_live_tail_lease(0);
+            let ro_live_snapshot = call_with_headers(
+                &admin,
+                "GET",
+                "/api/debug/requests?limit=10&sample_rate=50&lease_secs=5",
+                &[("Authorization", &ro_auth)],
+                "",
+            )
+            .await;
+            assert_eq!(200, ro_live_snapshot.status.as_u16());
+            let ro_live_json: serde_json::Value =
+                serde_json::from_slice(&ro_live_snapshot.body).unwrap();
+            assert_eq!(100, ro_live_json["sample_rate"]);
 
-        let before_subs = pingap_core::live_tail_subscriber_count();
-        let (client_io, server_io) = tokio::io::duplex(8192);
-        let req_bytes = format!(
-            "GET /api/debug/requests/stream?host=sse.example HTTP/1.1\r\nHost: 127.0.0.1:3018\r\nAuthorization: {ro_auth}\r\n\r\n"
-        );
-        let (mut client_read, mut client_write) = tokio::io::split(client_io);
-        tokio::spawn(async move {
-            use tokio::io::AsyncWriteExt;
-            let _ = client_write.write_all(req_bytes.as_bytes()).await;
-            let _ = client_write.flush().await;
-            tokio::time::sleep(Duration::from_millis(80)).await;
-            // Keep write open briefly until read finishes below.
-            drop(client_write);
-        });
+            let rw_live_snapshot = call_with_headers(
+                &admin,
+                "GET",
+                "/api/debug/requests?limit=10&sample_rate=50&lease_secs=5",
+                &[("Authorization", &rw_auth)],
+                "",
+            )
+            .await;
+            assert_eq!(200, rw_live_snapshot.status.as_u16());
+            let rw_live_json: serde_json::Value =
+                serde_json::from_slice(&rw_live_snapshot.body).unwrap();
+            assert_eq!(50, rw_live_json["sample_rate"]);
+            pingap_core::set_live_tail_sample_rate(100);
+            pingap_core::touch_live_tail_lease(0);
 
-        let mut sse_session = Session::new_h1(Box::new(server_io));
-        sse_session.read_request().await.unwrap();
-        let admin_arc = Arc::new(admin);
-        let sse_admin = admin_arc.clone();
-        let sse_task = tokio::spawn(async move {
-            let res = sse_admin
-                .handle_request(
-                    PluginStep::Request,
-                    &mut sse_session,
-                    &mut Ctx::default(),
+            let before_subs = pingap_core::live_tail_subscriber_count();
+            let (client_io, server_io) = tokio::io::duplex(8192);
+            let req_bytes = format!(
+                "GET /api/debug/requests/stream?host=sse.example HTTP/1.1\r\nHost: 127.0.0.1:3018\r\nAuthorization: {ro_auth}\r\n\r\n"
+            );
+            let (mut client_read, mut client_write) =
+                tokio::io::split(client_io);
+            tokio::spawn(async move {
+                use tokio::io::AsyncWriteExt;
+                let _ = client_write.write_all(req_bytes.as_bytes()).await;
+                let _ = client_write.flush().await;
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                // Keep write open briefly until read finishes below.
+                drop(client_write);
+            });
+
+            let mut sse_session = Session::new_h1(Box::new(server_io));
+            sse_session.read_request().await.unwrap();
+            let admin_arc = Arc::new(admin);
+            let sse_admin = admin_arc.clone();
+            let sse_task = tokio::spawn(async move {
+                let res = sse_admin
+                    .handle_request(
+                        PluginStep::Request,
+                        &mut sse_session,
+                        &mut Ctx::default(),
+                    )
+                    .await
+                    .unwrap();
+                match res {
+                    pingap_core::RequestPluginResult::Respond(resp) => {
+                        assert_eq!(999, resp.status.as_u16());
+                    },
+                    other => panic!("expected Respond(999), got {other:?}"),
+                }
+            });
+
+            // Wait until SSE header + `: connected` arrives, emit a matching live request,
+            // then drop the client reader to verify clean teardown decrements subscriber count.
+            use tokio::io::AsyncReadExt;
+            let mut received = Vec::new();
+            let mut buf = [0u8; 2048];
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            let mut emitted = false;
+            while tokio::time::Instant::now() < deadline {
+                match tokio::time::timeout(
+                    Duration::from_millis(200),
+                    client_read.read(&mut buf),
                 )
                 .await
-                .unwrap();
-            match res {
-                pingap_core::RequestPluginResult::Respond(resp) => {
-                    assert_eq!(999, resp.status.as_u16());
-                },
-                other => panic!("expected Respond(999), got {other:?}"),
+                {
+                    Ok(Ok(0)) | Err(_) => break,
+                    Ok(Ok(n)) => {
+                        received.extend_from_slice(&buf[..n]);
+                        let text = String::from_utf8_lossy(&received);
+                        if !emitted && text.contains(": connected") {
+                            emitted = true;
+                            pingap_core::record_live_request(
+                                pingap_core::LiveRequestEntry {
+                                    id: 0,
+                                    timestamp: 1_700_000_000_000,
+                                    server: "web".to_string(),
+                                    scheme: "https".to_string(),
+                                    host: "sse.example".to_string(),
+                                    method: "GET".to_string(),
+                                    uri: "/ping".to_string(),
+                                    path: "/ping".to_string(),
+                                    location: "pub_loc".to_string(),
+                                    upstream: "u1".to_string(),
+                                    upstream_addr: "127.0.0.1:4000".to_string(),
+                                    client_ip: "127.0.0.1".to_string(),
+                                    status: 200,
+                                    latency_ms: 2,
+                                    upstream_latency_ms: Some(1),
+                                    req_bytes: 0,
+                                    resp_bytes: 4,
+                                    request_id: None,
+                                    proto: "HTTP/1.1".to_string(),
+                                    tls_version: None,
+                                },
+                            );
+                        }
+                        if text.contains("sse.example") {
+                            break;
+                        }
+                    },
+                    Ok(Err(_)) => break,
+                }
             }
-        });
+            let sse_text = String::from_utf8_lossy(&received).to_string();
+            assert!(sse_text.contains("text/event-stream"), "{sse_text}");
+            assert!(sse_text.contains(": connected"), "{sse_text}");
+            assert!(sse_text.contains("sse.example"), "{sse_text}");
+            drop(client_read);
 
-        // Wait until SSE header + `: connected` arrives, emit a matching live request,
-        // then drop the client reader to verify clean teardown decrements subscriber count.
-        use tokio::io::AsyncReadExt;
-        let mut received = Vec::new();
-        let mut buf = [0u8; 2048];
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        let mut emitted = false;
-        while tokio::time::Instant::now() < deadline {
-            match tokio::time::timeout(
-                Duration::from_millis(200),
-                client_read.read(&mut buf),
-            )
-            .await
-            {
-                Ok(Ok(0)) | Err(_) => break,
-                Ok(Ok(n)) => {
-                    received.extend_from_slice(&buf[..n]);
-                    let text = String::from_utf8_lossy(&received);
-                    if !emitted && text.contains(": connected") {
-                        emitted = true;
-                        pingap_core::record_live_request(
-                            pingap_core::LiveRequestEntry {
-                                id: 0,
-                                timestamp: 1_700_000_000_000,
-                                server: "web".to_string(),
-                                scheme: "https".to_string(),
-                                host: "sse.example".to_string(),
-                                method: "GET".to_string(),
-                                uri: "/ping".to_string(),
-                                path: "/ping".to_string(),
-                                location: "pub_loc".to_string(),
-                                upstream: "u1".to_string(),
-                                upstream_addr: "127.0.0.1:4000".to_string(),
-                                client_ip: "127.0.0.1".to_string(),
-                                status: 200,
-                                latency_ms: 2,
-                                upstream_latency_ms: Some(1),
-                                req_bytes: 0,
-                                resp_bytes: 4,
-                                request_id: None,
-                                proto: "HTTP/1.1".to_string(),
-                                tls_version: None,
-                            },
-                        );
-                    }
-                    if text.contains("sse.example") {
-                        break;
-                    }
-                },
-                Ok(Err(_)) => break,
-            }
+            let _ =
+                tokio::time::timeout(Duration::from_secs(2), sse_task).await;
+            assert_eq!(before_subs, pingap_core::live_tail_subscriber_count());
+            pingap_core::set_live_tail_sample_rate(100);
+            pingap_core::touch_live_tail_lease(0);
         }
-        let sse_text = String::from_utf8_lossy(&received).to_string();
-        assert!(sse_text.contains("text/event-stream"), "{sse_text}");
-        assert!(sse_text.contains(": connected"), "{sse_text}");
-        assert!(sse_text.contains("sse.example"), "{sse_text}");
-        drop(client_read);
-
-        let _ = tokio::time::timeout(Duration::from_secs(2), sse_task).await;
-        assert_eq!(before_subs, pingap_core::live_tail_subscriber_count());
     }
 
     #[tokio::test]
@@ -8976,44 +8987,51 @@ readonly_tokens = ["ro:{}"]
         let rw_auth = format!("Bearer {rw_tok}");
 
         // RO live requests mask query secrets and cannot mutate global sample_rate.
-        pingap_core::set_live_tail_sample_rate(100);
-        pingap_core::record_live_request(pingap_core::LiveRequestEntry {
-            id: 0,
-            timestamp: 1_700_000_000_010,
-            server: "web".to_string(),
-            scheme: "https".to_string(),
-            host: "ro-mask.example".to_string(),
-            method: "GET".to_string(),
-            uri: "/auth?access_token=topsecret999&safe=ok".to_string(),
-            path: "/auth".to_string(),
-            location: "l1".to_string(),
-            upstream: "u1".to_string(),
-            upstream_addr: "127.0.0.1:4000".to_string(),
-            client_ip: "127.0.0.1".to_string(),
-            status: 200,
-            latency_ms: 1,
-            upstream_latency_ms: Some(1),
-            req_bytes: 0,
-            resp_bytes: 2,
-            request_id: None,
-            proto: "HTTP/1.1".to_string(),
-            tls_version: None,
-        });
-        let ro_live = call_with_headers(
-            &admin,
-            "GET",
-            "/api/debug/requests?host=ro-mask.example&sample_rate=10",
-            &[("Authorization", &ro_auth)],
-            "",
-        )
-        .await;
-        assert_eq!(200, ro_live.status.as_u16());
-        let ro_json: serde_json::Value =
-            serde_json::from_slice(&ro_live.body).unwrap();
-        assert_eq!(100, ro_json["sample_rate"]);
-        let masked_uri = ro_json["requests"][0]["uri"].as_str().unwrap();
-        assert!(masked_uri.contains("safe=ok"), "{masked_uri}");
-        assert!(!masked_uri.contains("topsecret999"), "{masked_uri}");
+        {
+            let _live_lock =
+                crate::plugin::admin_live::LIVE_TAIL_TEST_LOCK.lock().await;
+            pingap_core::set_live_tail_sample_rate(100);
+            pingap_core::touch_live_tail_lease(0);
+            pingap_core::record_live_request(pingap_core::LiveRequestEntry {
+                id: 0,
+                timestamp: 1_700_000_000_010,
+                server: "web".to_string(),
+                scheme: "https".to_string(),
+                host: "ro-mask.example".to_string(),
+                method: "GET".to_string(),
+                uri: "/auth?access_token=topsecret999&safe=ok".to_string(),
+                path: "/auth".to_string(),
+                location: "l1".to_string(),
+                upstream: "u1".to_string(),
+                upstream_addr: "127.0.0.1:4000".to_string(),
+                client_ip: "127.0.0.1".to_string(),
+                status: 200,
+                latency_ms: 1,
+                upstream_latency_ms: Some(1),
+                req_bytes: 0,
+                resp_bytes: 2,
+                request_id: None,
+                proto: "HTTP/1.1".to_string(),
+                tls_version: None,
+            });
+            let ro_live = call_with_headers(
+                &admin,
+                "GET",
+                "/api/debug/requests?host=ro-mask.example&sample_rate=10",
+                &[("Authorization", &ro_auth)],
+                "",
+            )
+            .await;
+            assert_eq!(200, ro_live.status.as_u16());
+            let ro_json: serde_json::Value =
+                serde_json::from_slice(&ro_live.body).unwrap();
+            assert_eq!(100, ro_json["sample_rate"]);
+            let masked_uri = ro_json["requests"][0]["uri"].as_str().unwrap();
+            assert!(masked_uri.contains("safe=ok"), "{masked_uri}");
+            assert!(!masked_uri.contains("topsecret999"), "{masked_uri}");
+            pingap_core::set_live_tail_sample_rate(100);
+            pingap_core::touch_live_tail_lease(0);
+        }
 
         // local_ca_cert_response emits PEM + instructions and never private key.
         let ca_dir = tempfile::tempdir().unwrap();

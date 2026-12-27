@@ -3896,51 +3896,56 @@ ignore_query = ["fbclid"]
         );
         let ro = "Bearer tok-ro";
 
-        pingap_core::touch_live_tail_lease(0);
-        pingap_core::record_live_request(pingap_core::LiveRequestEntry {
-            id: 0,
-            timestamp: 1_700_000_000_000,
-            server: "web".to_string(),
-            scheme: "https".to_string(),
-            host: "mcp-live.example".to_string(),
-            method: "GET".to_string(),
-            uri: "/v1/health?ok=1&token=super-secret-val".to_string(),
-            path: "/v1/health".to_string(),
-            location: "l1".to_string(),
-            upstream: "u1".to_string(),
-            upstream_addr: "127.0.0.1:4000".to_string(),
-            client_ip: "198.51.100.10".to_string(),
-            status: 200,
-            latency_ms: 4,
-            upstream_latency_ms: Some(3),
-            req_bytes: 0,
-            resp_bytes: 128,
-            request_id: None,
-            proto: "HTTP/1.1".to_string(),
-            tls_version: None,
-        });
+        {
+            let _live_lock =
+                crate::plugin::admin_live::LIVE_TAIL_TEST_LOCK.lock().await;
+            pingap_core::set_live_tail_sample_rate(100);
+            pingap_core::touch_live_tail_lease(0);
+            pingap_core::record_live_request(pingap_core::LiveRequestEntry {
+                id: 0,
+                timestamp: 1_700_000_000_000,
+                server: "web".to_string(),
+                scheme: "https".to_string(),
+                host: "mcp-live.example".to_string(),
+                method: "GET".to_string(),
+                uri: "/v1/health?ok=1&token=super-secret-val".to_string(),
+                path: "/v1/health".to_string(),
+                location: "l1".to_string(),
+                upstream: "u1".to_string(),
+                upstream_addr: "127.0.0.1:4000".to_string(),
+                client_ip: "198.51.100.10".to_string(),
+                status: 200,
+                latency_ms: 4,
+                upstream_latency_ms: Some(3),
+                req_bytes: 0,
+                resp_bytes: 128,
+                request_id: None,
+                proto: "HTTP/1.1".to_string(),
+                tls_version: None,
+            });
 
-        let live = parse_tool_json(
-            &tool_call(
-                &admin,
-                ro,
-                "get_recent_requests",
-                json!({
-                    "host": "mcp-live.example",
-                    "limit": 5,
-                    "lease_secs": 20
-                }),
-            )
-            .await,
-        );
-        assert_eq!(true, live["active"]);
-        let reqs = live["requests"].as_array().unwrap();
-        assert_eq!(1, reqs.len());
-        assert_eq!("/v1/health", reqs[0]["path"]);
-        let uri = reqs[0]["uri"].as_str().unwrap();
-        assert!(uri.contains("ok=1"), "{uri}");
-        assert!(!uri.contains("super-secret-val"), "{uri}");
-        pingap_core::touch_live_tail_lease(0);
+            let live = parse_tool_json(
+                &tool_call(
+                    &admin,
+                    ro,
+                    "get_recent_requests",
+                    json!({
+                        "host": "mcp-live.example",
+                        "limit": 5,
+                        "lease_secs": 20
+                    }),
+                )
+                .await,
+            );
+            assert_eq!(true, live["active"]);
+            let reqs = live["requests"].as_array().unwrap();
+            assert_eq!(1, reqs.len());
+            assert_eq!("/v1/health", reqs[0]["path"]);
+            let uri = reqs[0]["uri"].as_str().unwrap();
+            assert!(uri.contains("ok=1"), "{uri}");
+            assert!(!uri.contains("super-secret-val"), "{uri}");
+            pingap_core::touch_live_tail_lease(0);
+        }
 
         let ban_ip = "203.0.113.77";
         pingap_core::ban_ip_manual(ban_ip, 60, "mcp ro check").unwrap();
