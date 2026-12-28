@@ -58,8 +58,12 @@ export default function Login() {
   const [showPassword, setShowPassword] = React.useState(false);
   const [loading, setLoading] = React.useState(false);
   const totpInputRef = React.useRef<HTMLInputElement | null>(null);
-  const [fetchBasicInfo, totpEnabled] = useBasicState(
-    useShallow((state) => [state.fetch, state.data.totp_enabled]),
+  const [fetchBasicInfo, totpEnabled, basicVersion] = useBasicState(
+    useShallow((state) => [
+      state.fetch,
+      state.data.totp_enabled,
+      state.data.version,
+    ]),
   );
   const [fetchConfig] = useConfigState(useShallow((state) => [state.fetch]));
   const showTotp = Boolean(totpEnabled || totpRequired);
@@ -118,17 +122,28 @@ export default function Login() {
   // without the app shell, so the 96px gap that used to line the card up under
   // the header is now the padding itself and the card lands in the same place.
   return (
-    <div className="min-h-svh overflow-auto overscroll-contain bg-background">
+    <div className="bg-login-grid min-h-svh overflow-auto overscroll-contain bg-background">
       <div className="mx-auto w-full max-w-[400px] pt-[max(6rem,calc(2rem+env(safe-area-inset-top)))] pr-[max(1rem,env(safe-area-inset-right))] pb-[max(2.5rem,env(safe-area-inset-bottom))] pl-[max(1rem,env(safe-area-inset-left))]">
         <div className="mb-5 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2.5">
-            <span className="flex size-8 items-center justify-center rounded-md border border-border bg-card">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <span className="flex size-8 shrink-0 items-center justify-center rounded-md border border-border bg-card">
               <img src={Logo} alt="" className="size-5 rounded-sm" />
             </span>
-            <span className="text-[15px] font-semibold tracking-tight">
+            <span className="shrink-0 text-[15px] font-semibold tracking-tight">
               Pingap
             </span>
-            <span className="region-label ml-0.5">admin</span>
+            <span
+              className="machine ml-0.5 truncate rounded border border-border bg-card px-1.5 py-0.5 text-[10px] font-medium tracking-wider text-muted-foreground"
+              title={
+                basicVersion
+                  ? `${loginI18n("consoleBadge")} v${basicVersion}`
+                  : loginI18n("consoleBadge")
+              }
+            >
+              {basicVersion
+                ? `${loginI18n("consoleBadge")} v${basicVersion}`
+                : loginI18n("consoleBadge")}
+            </span>
           </div>
           <div className="flex items-center gap-1.5">
             <div className="inline-flex items-center rounded-md border border-border bg-muted/75 p-0.5 text-[11px] dark:bg-canvas">
@@ -216,7 +231,7 @@ export default function Login() {
                   spellCheck={false}
                   enterKeyHint="next"
                   autoComplete="username"
-                  className="h-10"
+                  className="machine h-10"
                   value={account}
                   onChange={(e) => {
                     setAccount(e.target.value);
@@ -234,7 +249,7 @@ export default function Login() {
                     spellCheck={false}
                     enterKeyHint={showTotp ? "next" : "go"}
                     autoComplete="current-password"
-                    className="h-10 pr-9"
+                    className="machine h-10 pr-9"
                     value={password}
                     onChange={(e) => {
                       setPassword(e.target.value);
@@ -262,7 +277,7 @@ export default function Login() {
               {showTotp && (
                 <div className="space-y-2">
                   <Label htmlFor="totp" className="flex items-center gap-1.5">
-                    <KeyRound className="size-3.5 text-primary" />
+                    <KeyRound className="size-3.5 text-signal" />
                     <span>{loginI18n("totp")}</span>
                   </Label>
                   <Input
@@ -278,7 +293,7 @@ export default function Login() {
                     pattern="[0-9]*"
                     enterKeyHint="go"
                     placeholder="000000"
-                    className="machine h-10 tracking-widest"
+                    className="machine h-11 border-signal/70 text-lg tracking-[0.28em] focus-visible:border-signal"
                     value={totp}
                     onChange={(e) => {
                       setTotp(e.target.value.replace(/\D/g, "").slice(0, 6));
@@ -309,6 +324,25 @@ export default function Login() {
             </CardFooter>
           </form>
         </Card>
+        <footer className="machine mt-4 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 px-1 text-[11px] text-muted-foreground">
+          <span className="truncate">
+            {showTotp
+              ? `${loginI18n("securityFooter")} · ${loginI18n("securityFooterTotp")}`
+              : loginI18n("securityFooter")}
+          </span>
+          <span
+            className="truncate"
+            title={
+              typeof window !== "undefined"
+                ? window.location.hostname || "127.0.0.1"
+                : "127.0.0.1"
+            }
+          >
+            {typeof window !== "undefined"
+              ? window.location.hostname || "127.0.0.1"
+              : "127.0.0.1"}
+          </span>
+        </footer>
       </div>
     </div>
   );

@@ -17,6 +17,8 @@ import {
   Search,
   LayoutDashboard,
   X,
+  Layers,
+  SlidersHorizontal,
 } from "lucide-react";
 import {
   HOME,
@@ -80,6 +82,7 @@ interface NavChildItem {
   path: string;
   variant: "default" | "ghost";
   tone?: "down" | "warn";
+  meta?: string;
 }
 
 interface NavLink {
@@ -94,15 +97,44 @@ interface NavLink {
   children?: NavChildItem[];
 }
 
-function badgeToneClasses(tone?: BadgeTone) {
-  switch (tone) {
-    case "down":
-      return "border border-down/30 bg-down/15 text-down";
-    case "warn":
-      return "border border-warn/30 bg-warn/15 text-warn";
-    default:
-      return "bg-sidebar-accent text-muted-foreground";
+function NavBadge({
+  label,
+  tone,
+  title,
+}: {
+  label?: string;
+  tone?: BadgeTone;
+  title?: string;
+}) {
+  if (!label) {
+    return null;
   }
+  if (tone === "down" || tone === "warn") {
+    return (
+      <span
+        className="ml-auto inline-flex shrink-0 items-center gap-1.5"
+        title={title}
+      >
+        <span
+          className={cn(
+            "size-1.5 shrink-0 rounded-full",
+            tone === "down" ? "bg-down" : "bg-warn",
+          )}
+        />
+        <span className="machine text-[11px] font-medium text-foreground">
+          {label}
+        </span>
+      </span>
+    );
+  }
+  return (
+    <span
+      className="machine ml-auto inline-flex h-5 min-w-5 shrink-0 items-center justify-center rounded bg-sidebar-accent px-1.5 text-[11px] font-medium text-muted-foreground dark:bg-transparent dark:px-1"
+      title={title}
+    >
+      {label}
+    </span>
+  );
 }
 
 /** Highlight the first case-insensitive match of `keyword` inside `text`. */
@@ -168,7 +200,7 @@ const CollapsedIconLink = React.forwardRef<
         "hover:bg-sidebar-accent hover:text-sidebar-accent-foreground",
         "focus-visible:ring-2 focus-visible:ring-sidebar-ring",
         isActive &&
-          "bg-sidebar-accent font-medium text-sidebar-accent-foreground before:absolute before:left-0 before:top-1.5 before:bottom-1.5 before:w-[3px] before:rounded-full before:bg-primary",
+          "bg-card font-medium text-sidebar-primary before:absolute before:left-0 before:top-1.5 before:bottom-1.5 before:w-[2.5px] before:rounded-full before:bg-sidebar-primary [&>svg]:text-sidebar-primary dark:bg-sidebar-accent dark:text-sidebar-accent-foreground",
         className,
       )}
     >
@@ -321,17 +353,11 @@ function CollapsedNavFlyout({
         >
           {Icon && <Icon className="size-4 shrink-0" />}
           <span className="truncate">{item.title}</span>
-          {item.label && (
-            <span
-              className={cn(
-                "figure ml-auto inline-flex h-5 min-w-5 shrink-0 items-center justify-center rounded-full px-1.5 text-[11px] font-medium",
-                badgeToneClasses(item.badgeTone),
-              )}
-              title={item.badgeTitle}
-            >
-              {item.label}
-            </span>
-          )}
+          <NavBadge
+            label={item.label}
+            tone={item.badgeTone}
+            title={item.badgeTitle}
+          />
         </Link>
         <div className="max-h-72 space-y-0.5 overflow-y-auto overscroll-contain border-t border-border pt-1">
           {item.children!.map((child) => {
@@ -348,7 +374,23 @@ function CollapsedNavFlyout({
                 )}
                 onClick={() => setOpen(false)}
               >
-                <span className="min-w-0 flex-1 truncate">{child.title}</span>
+                <span className="machine min-w-0 flex-1 truncate text-xs">
+                  {child.title}
+                </span>
+                {child.meta && (
+                  <span
+                    className={cn(
+                      "machine shrink-0 text-[11px]",
+                      child.tone === "down"
+                        ? "text-down"
+                        : child.tone === "warn"
+                          ? "text-warn"
+                          : "text-ok",
+                    )}
+                  >
+                    {child.meta}
+                  </span>
+                )}
                 {child.tone && (
                   <span
                     className={cn(
@@ -573,9 +615,11 @@ export function MainSidebar({
       }
       const path = `${baseUrl}?name=${encodeURIComponent(item)}`;
       let tone: "down" | "warn" | undefined;
+      let meta: string | undefined;
       if (baseUrl === UPSTREAMS) {
         const status = basicInfo.upstream_healthy_status?.[item];
         if (status) {
+          meta = `${status.healthy}/${status.total}`;
           tone =
             status.healthy === 0
               ? "down"
@@ -596,6 +640,7 @@ export function MainSidebar({
           pathname === baseUrl && currentName === item ? "default" : "ghost",
         path,
         tone,
+        meta,
       });
     });
     return arr;
@@ -699,6 +744,13 @@ export function MainSidebar({
       children: generateChildren(CERTIFICATES, certificates),
     },
     {
+      title: navI18n("stats"),
+      icon: BarChart3,
+      variant: getVariant(STATS),
+      path: STATS,
+      group: "system",
+    },
+    {
       title: navI18n("basic"),
       icon: AppWindow,
       variant: getVariant(BASIC),
@@ -783,9 +835,23 @@ export function MainSidebar({
                   onClick={closeMobileNav}
                   aria-current={isSelected ? "page" : undefined}
                 >
-                  <span className="min-w-0 flex-1 truncate">
+                  <span className="machine min-w-0 flex-1 truncate text-xs">
                     <HighlightMatch text={item.title} keyword={activeKeyword} />
                   </span>
+                  {item.meta && (
+                    <span
+                      className={cn(
+                        "machine shrink-0 text-[11px]",
+                        item.tone === "down"
+                          ? "text-down"
+                          : item.tone === "warn"
+                            ? "text-warn"
+                            : "text-ok",
+                      )}
+                    >
+                      {item.meta}
+                    </span>
+                  )}
                   {item.tone && (
                     <span
                       className={cn(
@@ -904,36 +970,6 @@ export function MainSidebar({
                     />
                   )}
                 </SidebarMenuItem>
-                <SidebarMenuItem>
-                  {expanded ? (
-                    <SidebarMenuButton
-                      className="h-9 gap-2.5 px-3"
-                      isActive={pathname === STATS}
-                      asChild
-                    >
-                      <Link
-                        to={STATS}
-                        onClick={closeMobileNav}
-                        aria-current={pathname === STATS ? "page" : undefined}
-                      >
-                        <BarChart3 />
-                        <span>{navI18n("stats")}</span>
-                      </Link>
-                    </SidebarMenuButton>
-                  ) : (
-                    <CollapsedNavFlyout
-                      item={{
-                        title: navI18n("stats"),
-                        icon: BarChart3,
-                        path: STATS,
-                        variant: pathname === STATS ? "default" : "ghost",
-                        group: "path",
-                      }}
-                      isActive={pathname === STATS}
-                      currentName={currentName}
-                    />
-                  )}
-                </SidebarMenuItem>
               </SidebarMenu>
             </SidebarGroupContent>
           )}
@@ -985,17 +1021,11 @@ export function MainSidebar({
                                     keyword={activeKeyword}
                                   />
                                 </span>
-                                {item.label && (
-                                  <span
-                                    className={cn(
-                                      "figure ml-auto inline-flex h-5 min-w-5 shrink-0 items-center justify-center rounded-full px-1.5 text-[11.5px] font-medium",
-                                      badgeToneClasses(item.badgeTone),
-                                    )}
-                                    title={item.badgeTitle}
-                                  >
-                                    {item.label}
-                                  </span>
-                                )}
+                                <NavBadge
+                                  label={item.label}
+                                  tone={item.badgeTone}
+                                  title={item.badgeTitle}
+                                />
                               </Link>
                             </SidebarMenuButton>
                             {renderMenuSub(item.children)}
@@ -1026,6 +1056,7 @@ export function MainSidebar({
             >
               {(["simple", "pro"] as const).map((modeOption) => {
                 const active = uiMode === modeOption;
+                const Icon = modeOption === "simple" ? Layers : SlidersHorizontal;
                 return (
                   <button
                     key={modeOption}
@@ -1033,15 +1064,18 @@ export function MainSidebar({
                     aria-pressed={active}
                     onClick={() => setUiMode(modeOption)}
                     className={cn(
-                      "cursor-pointer rounded-md px-2 py-1 text-xs font-medium transition-[color,background-color,transform] duration-150 ease-out active:scale-[0.98]",
+                      "flex cursor-pointer items-center justify-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium transition-[color,background-color,transform] duration-150 ease-out active:scale-[0.98]",
                       active
                         ? "bg-card text-foreground shadow-2xs dark:bg-surface-subtle"
                         : "text-muted-foreground hover:text-foreground",
                     )}
                   >
-                    {modeOption === "simple"
-                      ? navI18n("uiModeSimple")
-                      : navI18n("uiModePro")}
+                    <Icon className="size-3.5 shrink-0" />
+                    <span>
+                      {modeOption === "simple"
+                        ? navI18n("uiModeSimple")
+                        : navI18n("uiModePro")}
+                    </span>
                   </button>
                 );
               })}

@@ -34,9 +34,15 @@ import { Button } from "@/components/ui/button";
 import {
   Card,
   CardContent,
-  CardFooter,
   CardHeader,
 } from "@/components/ui/card";
+import {
+  Sheet,
+  SheetContent,
+  SheetDescription,
+  SheetHeader,
+  SheetTitle,
+} from "@/components/ui/sheet";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -122,23 +128,24 @@ interface ConflictPromptState {
   retry: () => Promise<void>;
 }
 
+function subscribeXlDesktop(onStoreChange: () => void) {
+  const mql = window.matchMedia("(min-width: 1280px)");
+  mql.addEventListener("change", onStoreChange);
+  return () => mql.removeEventListener("change", onStoreChange);
+}
+
+function useIsXlDesktop(): boolean {
+  return React.useSyncExternalStore(
+    subscribeXlDesktop,
+    () => window.matchMedia("(min-width: 1280px)").matches,
+    () => false,
+  );
+}
+
 function formatDate(tsSeconds: number): string {
   const date = new Date(tsSeconds * 1000);
   const pad = (n: number) => n.toString().padStart(2, "0");
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
-}
-
-function healthBadgeStyle(tone: SiteHealthTone): string {
-  switch (tone) {
-    case "healthy":
-      return "border-ok/30 bg-ok/12 text-ok";
-    case "degraded":
-      return "border-warn/30 bg-warn/12 text-warn";
-    case "down":
-      return "border-down/30 bg-down/12 text-down";
-    case "static":
-      return "border-border bg-muted text-muted-foreground";
-  }
 }
 
 function healthDotStyle(tone: SiteHealthTone): string {
@@ -456,22 +463,59 @@ function EditSiteDialogContent({
     ? site.id
     : site.domains.join(", ") || site.id;
 
+  const tlsOptions: {
+    value: SiteTlsMode;
+    label: string;
+    detail?: string;
+  }[] = [
+    {
+      value: "acme",
+      label: sitesI18n("editTlsAcme"),
+      detail: site.certificate
+        ? sitesI18n("editTlsAcmeLinked", { name: site.certificate.name })
+        : undefined,
+    },
+    { value: "none", label: sitesI18n("editTlsNone") },
+    { value: "local_ca", label: sitesI18n("editTlsLocalCa") },
+    { value: "existing", label: sitesI18n("editTlsExisting") },
+    { value: "custom", label: sitesI18n("editTlsCustom") },
+  ];
+
   return (
     <form
       onSubmit={handleSubmit}
       className="flex min-h-0 flex-1 flex-col overflow-hidden"
     >
-      <DialogHeader className="shrink-0 border-b border-border bg-surface-subtle px-5 py-4 pr-12 text-left sm:px-6">
-        <DialogTitle className="flex flex-wrap items-center gap-2">
-          <span>{sitesI18n("editTitle")}</span>
-          <Badge variant="outline" className="machine font-normal">
-            {titleSite}
-          </Badge>
-        </DialogTitle>
-        <DialogDescription>{sitesI18n("editDescription")}</DialogDescription>
-      </DialogHeader>
+      <div className="flex shrink-0 items-start justify-between gap-3 border-b border-border bg-surface-subtle px-5 py-3.5">
+        <div className="min-w-0 space-y-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <h2 className="text-sm font-semibold text-foreground">
+              {sitesI18n("editTitle")}
+            </h2>
+            <span
+              title={titleSite}
+              className="machine max-w-[200px] truncate rounded border border-border bg-card px-1.5 py-0.5 text-[11px] text-muted-foreground dark:bg-input-surface"
+            >
+              {titleSite}
+            </span>
+          </div>
+          <p className="text-xs leading-relaxed text-muted-foreground">
+            {sitesI18n("editDescription")}
+          </p>
+        </div>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon-xs"
+          aria-label={commonI18n("cancel")}
+          onClick={onRequestClose}
+          className="shrink-0 text-muted-foreground hover:text-foreground"
+        >
+          <X className="size-4" />
+        </Button>
+      </div>
 
-      <div className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain px-5 py-4 sm:px-6">
+      <div className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain px-5 py-4">
         {site.locations.length > 1 && (
           <div className="space-y-1.5">
             <Label htmlFor="site-edit-location">
@@ -492,35 +536,44 @@ function EditSiteDialogContent({
           </div>
         )}
 
-        <div className="grid gap-3 sm:grid-cols-3">
-          <div className="space-y-1.5 sm:col-span-2">
-            <Label htmlFor="site-edit-domains">
-              {sitesI18n("editDomainsLabel")}
-            </Label>
-            <Input
-              id="site-edit-domains"
-              autoCapitalize="none"
-              autoCorrect="off"
-              spellCheck={false}
-              className="machine"
-              value={domainsInput}
-              onChange={(e) => setDomainsInput(e.target.value)}
-              placeholder={sitesI18n("editDomainsPlaceholder")}
-            />
-          </div>
-          <div className="space-y-1.5">
+        <div className="space-y-1.5">
+          <Label htmlFor="site-edit-domains">
+            {sitesI18n("editDomainsLabel")}
+          </Label>
+          <Input
+            id="site-edit-domains"
+            autoCapitalize="none"
+            autoCorrect="off"
+            spellCheck={false}
+            className="machine"
+            value={domainsInput}
+            onChange={(e) => setDomainsInput(e.target.value)}
+            placeholder={sitesI18n("editDomainsPlaceholder")}
+          />
+        </div>
+
+        <div className="space-y-1.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <Label htmlFor="site-edit-path">{sitesI18n("editPathLabel")}</Label>
-            <Input
-              id="site-edit-path"
-              autoCapitalize="none"
-              autoCorrect="off"
-              spellCheck={false}
-              className="machine"
-              value={path}
-              onChange={(e) => setPath(e.target.value)}
-              placeholder={sitesI18n("editPathPlaceholder")}
-            />
+            {targetLocation && (
+              <span
+                title={targetLocation}
+                className="machine max-w-[180px] truncate rounded border border-border bg-surface-subtle px-1.5 py-0.5 text-[11px] text-muted-foreground dark:bg-input-surface"
+              >
+                {targetLocation}
+              </span>
+            )}
           </div>
+          <Input
+            id="site-edit-path"
+            autoCapitalize="none"
+            autoCorrect="off"
+            spellCheck={false}
+            className="machine"
+            value={path}
+            onChange={(e) => setPath(e.target.value)}
+            placeholder={sitesI18n("editPathPlaceholder")}
+          />
         </div>
 
         {activeUpstreamName ? (
@@ -546,7 +599,7 @@ function EditSiteDialogContent({
               placeholder={sitesI18n("editUpstreamsPlaceholder")}
             />
             {cleanedUrls && (
-              <p className="text-[11.5px] text-primary">
+              <p className="text-[11.5px] text-signal">
                 {sitesI18n("editCleanedUrlsNotice")}
               </p>
             )}
@@ -559,36 +612,62 @@ function EditSiteDialogContent({
 
         <Separator />
 
-        <div className="space-y-3">
-          <div className="space-y-1.5">
-            <Label htmlFor="site-edit-tls">
-              {sitesI18n("editTlsModeLabel")}
-            </Label>
-            <Select
-              value={tlsMode}
-              onValueChange={(v) => setTlsMode(v as SiteTlsMode)}
-            >
-              <SelectTrigger id="site-edit-tls" className="w-full">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="none">{sitesI18n("editTlsNone")}</SelectItem>
-                <SelectItem value="acme">{sitesI18n("editTlsAcme")}</SelectItem>
-                <SelectItem value="local_ca">
-                  {sitesI18n("editTlsLocalCa")}
-                </SelectItem>
-                <SelectItem value="existing">
-                  {sitesI18n("editTlsExisting")}
-                </SelectItem>
-                <SelectItem value="custom">
-                  {sitesI18n("editTlsCustom")}
-                </SelectItem>
-              </SelectContent>
-            </Select>
+        <div className="space-y-2.5">
+          <Label>{sitesI18n("editTlsModeLabel")}</Label>
+          <div className="space-y-1.5" role="radiogroup">
+            {tlsOptions.map((opt) => {
+              const selected = tlsMode === opt.value;
+              return (
+                <label
+                  key={opt.value}
+                  className={cn(
+                    "flex cursor-pointer items-start gap-2.5 rounded-lg border px-3 py-2 transition-colors",
+                    selected
+                      ? "border-signal bg-signal/[0.08]"
+                      : "border-border bg-card hover:border-foreground/25 dark:bg-input-surface/60",
+                  )}
+                >
+                  <input
+                    type="radio"
+                    name="site_edit_tls_mode"
+                    value={opt.value}
+                    checked={selected}
+                    onChange={() => setTlsMode(opt.value)}
+                    className="sr-only"
+                  />
+                  <span
+                    aria-hidden="true"
+                    className={cn(
+                      "mt-0.5 flex size-3.5 shrink-0 items-center justify-center rounded-full border",
+                      selected ? "border-signal" : "border-muted-foreground/60",
+                    )}
+                  >
+                    {selected && (
+                      <span className="size-2 rounded-full bg-signal" />
+                    )}
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <div
+                      className={cn(
+                        "text-xs font-medium",
+                        selected ? "text-foreground" : "text-secondary-foreground",
+                      )}
+                    >
+                      {opt.label}
+                    </div>
+                    {opt.detail && selected && (
+                      <div className="machine mt-0.5 truncate text-[11px] text-muted-foreground">
+                        {opt.detail}
+                      </div>
+                    )}
+                  </div>
+                </label>
+              );
+            })}
           </div>
 
           {tlsMode === "existing" && (
-            <div className="space-y-1.5">
+            <div className="space-y-1.5 pt-1">
               <Label htmlFor="site-edit-existing-cert">
                 {sitesI18n("editExistingCertLabel")}
               </Label>
@@ -624,7 +703,7 @@ function EditSiteDialogContent({
           )}
 
           {tlsMode === "custom" && (
-            <div className="grid gap-3 sm:grid-cols-2">
+            <div className="grid gap-3 pt-1 sm:grid-cols-2">
               <div className="space-y-1.5">
                 <Label htmlFor="site-edit-cert">
                   {sitesI18n("editTlsCertLabel")}
@@ -675,64 +754,64 @@ function EditSiteDialogContent({
 
         <Separator />
 
-        <div className="space-y-3">
+        <div className="space-y-2.5">
           <p className="region-label">{sitesI18n("editPluginsTitle")}</p>
 
-          <div className="flex items-center justify-between gap-3">
+          <div className="flex items-start justify-between gap-3 rounded-lg border border-border bg-surface-subtle/40 px-3 py-2.5 dark:bg-input-surface/60">
             <div className="min-w-0">
               <Label
                 htmlFor="site-edit-compression"
-                className="cursor-pointer text-sm font-medium"
+                className="cursor-pointer text-xs font-medium text-foreground"
               >
                 {sitesI18n("editCompressionLabel")}
               </Label>
-              <p className="text-xs text-muted-foreground">
+              <p className="mt-0.5 text-[11.5px] text-muted-foreground">
                 {sitesI18n("editCompressionHint")}
               </p>
             </div>
             <Switch
               id="site-edit-compression"
-              className="shrink-0"
+              className="mt-0.5 shrink-0"
               checked={enableCompression}
               onCheckedChange={setEnableCompression}
             />
           </div>
 
-          <div className="flex items-center justify-between gap-3">
+          <div className="flex items-start justify-between gap-3 rounded-lg border border-border bg-surface-subtle/40 px-3 py-2.5 dark:bg-input-surface/60">
             <div className="min-w-0">
               <Label
                 htmlFor="site-edit-security-headers"
-                className="cursor-pointer text-sm font-medium"
+                className="cursor-pointer text-xs font-medium text-foreground"
               >
                 {sitesI18n("editSecurityHeadersLabel")}
               </Label>
-              <p className="text-xs text-muted-foreground">
+              <p className="mt-0.5 text-[11.5px] text-muted-foreground">
                 {sitesI18n("editSecurityHeadersHint")}
               </p>
             </div>
             <Switch
               id="site-edit-security-headers"
-              className="shrink-0"
+              className="mt-0.5 shrink-0"
               checked={enableSecurityHeaders}
               onCheckedChange={setEnableSecurityHeaders}
             />
           </div>
 
-          <div className="flex items-center justify-between gap-3">
+          <div className="flex items-start justify-between gap-3 rounded-lg border border-border bg-surface-subtle/40 px-3 py-2.5 dark:bg-input-surface/60">
             <div className="min-w-0">
               <Label
                 htmlFor="site-edit-auto-ban"
-                className="cursor-pointer text-sm font-medium"
+                className="cursor-pointer text-xs font-medium text-foreground"
               >
                 {sitesI18n("editAutoBanLabel")}
               </Label>
-              <p className="text-xs text-muted-foreground">
+              <p className="mt-0.5 text-[11.5px] text-muted-foreground">
                 {sitesI18n("editAutoBanHint")}
               </p>
             </div>
             <Switch
               id="site-edit-auto-ban"
-              className="shrink-0"
+              className="mt-0.5 shrink-0"
               checked={enableAutoBan}
               onCheckedChange={setEnableAutoBan}
             />
@@ -740,7 +819,7 @@ function EditSiteDialogContent({
         </div>
       </div>
 
-      <DialogFooter className="shrink-0 border-t border-border bg-surface-subtle px-5 py-3.5 sm:px-6">
+      <div className="flex shrink-0 items-center justify-between gap-2 border-t border-border bg-surface-subtle px-5 py-3">
         <Button
           type="button"
           variant="outline"
@@ -753,7 +832,7 @@ function EditSiteDialogContent({
           {saving && <LoaderCircle className="size-4 animate-spin" />}
           {sitesI18n("editSave")}
         </Button>
-      </DialogFooter>
+      </div>
     </form>
   );
 }
@@ -1024,6 +1103,8 @@ function SiteCard({
   site,
   config,
   readOnly,
+  isEditing = false,
+  compactGrid = false,
   onEdit,
   onPresets,
   onDelete,
@@ -1031,6 +1112,8 @@ function SiteCard({
   site: DerivedSite;
   config: ConfigData;
   readOnly: boolean;
+  isEditing?: boolean;
+  compactGrid?: boolean;
   onEdit: (site: DerivedSite) => void;
   onPresets: (site: DerivedSite) => void;
   onDelete: (site: DerivedSite) => void;
@@ -1122,19 +1205,41 @@ function SiteCard({
     Boolean(config.servers?.[s.name]?.tls_cert?.trim()),
   );
 
+  const showPluginsCol =
+    !compactGrid && uniquePlugins.length > 0 && uniquePlugins.length <= 4;
+
   return (
-    <Card className="gap-0">
-      <CardHeader className="border-b px-4 py-3 sm:px-5">
+    <Card
+      className={cn(
+        "gap-0 transition-colors",
+        isEditing
+          ? "border-signal ring-1 ring-signal/25"
+          : "hover:border-foreground/25",
+      )}
+    >
+      <CardHeader className="border-b border-border/70 px-4 py-3.5 sm:px-5">
         <div className="flex flex-wrap items-start justify-between gap-2.5">
-          <div className="min-w-0 flex-1 space-y-1">
+          <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-2">
-              <Badge
-                variant="outline"
+              {site.isCatchAll ? (
+                <h2 className="machine min-w-0 break-all text-base font-semibold text-foreground">
+                  {site.id}
+                </h2>
+              ) : (
+                <h2
+                  className="machine min-w-0 break-all text-base font-semibold text-foreground"
+                  title={site.domains.join(", ")}
+                >
+                  {site.domains.join(", ")}
+                </h2>
+              )}
+
+              <span
                 className={cn(
-                  "gap-1 text-[11px] font-medium",
+                  "inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] font-medium",
                   hasTls
-                    ? "border-ok/35 bg-ok/10 text-ok"
-                    : "border-border bg-card text-muted-foreground",
+                    ? "border-ok/30 bg-ok/10 text-ok dark:border-border dark:bg-input-surface dark:text-foreground"
+                    : "border-border bg-surface-subtle text-muted-foreground dark:bg-input-surface",
                 )}
               >
                 {hasTls ? (
@@ -1142,328 +1247,357 @@ function SiteCard({
                 ) : (
                   <Globe className="size-3" />
                 )}
-                {protocolLabel}
-              </Badge>
+                <span>{protocolLabel}</span>
+              </span>
 
               {site.isCatchAll && (
-                <Badge variant="secondary" className="text-[11px] font-normal">
+                <span className="rounded border border-border bg-surface-subtle px-2 py-0.5 text-[11px] text-muted-foreground dark:bg-input-surface">
                   {sitesI18n("catchAllBadge")}
-                </Badge>
+                </span>
               )}
 
-              <Badge
-                variant="outline"
-                className={cn(
-                  "gap-1.5 text-[11px] font-medium",
-                  healthBadgeStyle(site.healthTone),
-                )}
-              >
+              <span className="inline-flex items-center gap-1.5 text-xs text-foreground">
                 <span
                   className={cn(
-                    "size-1.5 rounded-full",
+                    "size-1.5 shrink-0 rounded-full",
                     healthDotStyle(site.healthTone),
                   )}
                 />
-                {sitesI18n(healthLabelKey)}
-              </Badge>
-            </div>
+                <span>{sitesI18n(healthLabelKey)}</span>
+              </span>
 
-            {site.isCatchAll ? (
-              <h2 className="machine break-all text-base font-semibold text-foreground">
-                {site.id}
-              </h2>
-            ) : (
-              <h2
-                className="machine break-all text-base font-semibold text-foreground"
-                title={site.domains.join(", ")}
-              >
-                {site.domains.join(", ")}
-              </h2>
-            )}
+              {isEditing && (
+                <span className="text-[11.5px] font-medium text-signal">
+                  {sitesI18n("editingBadge")}
+                </span>
+              )}
+            </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-1.5">
-            {site.servers.map((srv) => (
-              <Link
-                key={srv.name}
-                to={`${SERVERS}?name=${encodeURIComponent(srv.name)}`}
-                title={`${srv.name} (${srv.addr})`}
-                className="machine inline-flex max-w-full items-center gap-1.5 rounded-md border border-border bg-card px-2 py-1 text-xs text-secondary-foreground transition-colors hover:border-primary/50 hover:text-primary"
-              >
-                <ServerIcon className="size-3 shrink-0 text-muted-foreground" />
-                <span className="truncate font-medium">{srv.name}</span>
-                {srv.addr && (
-                  <span className="truncate text-muted-foreground">
-                    {srv.addr}
-                  </span>
-                )}
-                {srv.tls && <Lock className="size-3 shrink-0 text-ok" />}
+          <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+            {!readOnly && (
+              <>
+                <Button
+                  type="button"
+                  variant={isEditing ? "default" : "outline"}
+                  size="xs"
+                  className="h-7 cursor-pointer gap-1 px-2.5 text-xs"
+                  onClick={() => onEdit(site)}
+                >
+                  <Pencil className="size-3" />
+                  <span>{sitesI18n("actionEdit")}</span>
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  className="h-7 cursor-pointer gap-1 px-2.5 text-xs"
+                  onClick={() => onPresets(site)}
+                >
+                  <Layers className="size-3" />
+                  <span>{sitesI18n("actionPresets")}</span>
+                </Button>
+              </>
+            )}
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              className="h-7 cursor-pointer gap-1 px-2.5 text-xs"
+              asChild
+            >
+              <Link to={testRouteUrl}>
+                <Play className="size-3" />
+                <span>{sitesI18n("actionTestRoute")}</span>
               </Link>
-            ))}
+            </Button>
+            {!readOnly && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                className="h-7 cursor-pointer gap-1 px-2 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive"
+                onClick={() => onDelete(site)}
+              >
+                <Trash2 className="size-3" />
+                <span>{sitesI18n("actionDelete")}</span>
+              </Button>
+            )}
           </div>
         </div>
       </CardHeader>
 
       <CardContent className="space-y-3.5 px-4 py-3.5 sm:px-5">
-        <div className="space-y-1.5">
-          <p className="text-[11.5px] font-medium uppercase tracking-wider text-muted-foreground">
-            {sitesI18n("routesLabel")}
-          </p>
-          <div className="divide-y divide-border-subtle rounded-md border border-border bg-surface-subtle/35">
-            {site.locations.map((loc) => {
-              const upstream = loc.upstream
-                ? upstreamMap[loc.upstream]
-                : undefined;
-              const upHealthy = upstream?.healthy;
-              const upTotal = upstream?.total;
-              const upDotTone: SiteHealthTone = !loc.upstream
-                ? "static"
-                : typeof upTotal === "number" && upTotal > 0
-                  ? upHealthy === 0
-                    ? "down"
-                    : (upHealthy ?? 0) < upTotal
-                      ? "degraded"
-                      : "healthy"
-                  : "healthy";
-
-              const staticDirPlugin = loc.plugins
-                .map((p) => config.plugins?.[p])
-                .find((p) => p?.category === "directory");
-              const staticDirPath =
-                typeof staticDirPlugin?.path === "string"
-                  ? staticDirPlugin.path
-                  : "";
-
-              return (
-                <div
-                  key={loc.name}
-                  className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 px-3 py-2 text-xs"
+        <div
+          className={cn(
+            "grid grid-cols-1 gap-4 md:grid-cols-3",
+            showPluginsCol && "xl:grid-cols-4",
+          )}
+        >
+          {/* Col 1: Servers */}
+          <div className="min-w-0 space-y-1.5">
+            <p className="text-[11px] font-medium text-muted-foreground">
+              {sitesI18n("serversLabel")}
+            </p>
+            <div className="space-y-1">
+              {site.servers.map((srv) => (
+                <Link
+                  key={srv.name}
+                  to={`${SERVERS}?name=${encodeURIComponent(srv.name)}`}
+                  title={`${srv.name} (${srv.addr})`}
+                  className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs text-foreground hover:text-signal"
                 >
-                  <Link
-                    to={`${LOCATIONS}?name=${encodeURIComponent(loc.name)}`}
-                    className="machine inline-flex items-center gap-1.5 font-medium text-foreground hover:text-primary hover:underline"
-                    title={loc.name}
-                  >
-                    <span className="rounded border border-border bg-card px-1.5 py-0.5 text-[11px]">
-                      {loc.path}
-                    </span>
-                    <span className="text-muted-foreground">({loc.name})</span>
-                  </Link>
-
-                  <span className="figure text-[11px] text-muted-foreground">
-                    w:{loc.weight}
+                  <ServerIcon className="size-3 shrink-0 text-muted-foreground" />
+                  <span className="machine truncate font-medium">
+                    {srv.name}
                   </span>
-
-                  <ArrowRight className="size-3.5 shrink-0 text-muted-foreground" />
-
-                  {loc.upstream ? (
-                    <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
-                      <Link
-                        to={`${UPSTREAMS}?name=${encodeURIComponent(loc.upstream)}`}
-                        className="machine inline-flex items-center gap-1.5 font-medium text-primary hover:underline"
-                      >
-                        <span
-                          className={cn(
-                            "size-1.5 shrink-0 rounded-full",
-                            healthDotStyle(upDotTone),
-                          )}
-                        />
-                        <span>{loc.upstream}</span>
-                      </Link>
-                      {typeof upHealthy === "number" &&
-                      typeof upTotal === "number" ? (
-                        <span className="figure text-[11px] text-muted-foreground">
-                          {sitesI18n("healthRatio", {
-                            healthy: upHealthy,
-                            total: upTotal,
-                          })}
-                        </span>
-                      ) : (
-                        <span className="figure text-[11px] text-muted-foreground">
-                          {sitesI18n("backendsCount", {
-                            count: upstream?.addrs.length ?? 0,
-                          })}
-                        </span>
-                      )}
-                      {upstream && upstream.addrs.length > 0 && (
-                        <span
-                          className="machine min-w-0 truncate text-[11.5px] text-secondary-foreground"
-                          title={upstream.addrs.join(", ")}
-                        >
-                          {upstream.addrs
-                            .map((a) => a.split(" ")[0])
-                            .slice(0, 3)
-                            .join(", ")}
-                          {upstream.addrs.length > 3
-                            ? ` +${upstream.addrs.length - 3}`
-                            : ""}
-                        </span>
-                      )}
-                    </div>
-                  ) : (
-                    <div className="flex min-w-0 flex-1 items-center gap-1.5 text-muted-foreground">
-                      <FolderOpen className="size-3.5 shrink-0" />
-                      <span>{sitesI18n("staticTarget")}</span>
-                      {staticDirPath && (
-                        <span className="machine truncate text-secondary-foreground">
-                          {staticDirPath}
-                        </span>
-                      )}
-                    </div>
+                  {srv.addr && (
+                    <span className="machine truncate rounded border border-border bg-surface-subtle px-1.5 py-0.5 text-[11px] text-muted-foreground dark:bg-input-surface">
+                      {srv.addr}
+                    </span>
                   )}
-                </div>
-              );
-            })}
+                  {srv.tls && <Lock className="size-3 shrink-0 text-ok" />}
+                </Link>
+              ))}
+              <p className="text-[11.5px] text-muted-foreground">
+                {protocolLabel}
+              </p>
+            </div>
           </div>
-        </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="text-muted-foreground">
-              {sitesI18n("tlsLabel")}:
-            </span>
+          {/* Col 2: Routes & Upstreams */}
+          <div className="min-w-0 space-y-1.5">
+            <p className="text-[11px] font-medium text-muted-foreground">
+              {sitesI18n("routesLabel")}
+            </p>
+            <div className="space-y-1.5">
+              {site.locations.map((loc) => {
+                const upstream = loc.upstream
+                  ? upstreamMap[loc.upstream]
+                  : undefined;
+                const upHealthy = upstream?.healthy;
+                const upTotal = upstream?.total;
+                const upDotTone: SiteHealthTone = !loc.upstream
+                  ? "static"
+                  : typeof upTotal === "number" && upTotal > 0
+                    ? upHealthy === 0
+                      ? "down"
+                      : (upHealthy ?? 0) < upTotal
+                        ? "degraded"
+                        : "healthy"
+                    : "healthy";
+
+                const staticDirPlugin = loc.plugins
+                  .map((p) => config.plugins?.[p])
+                  .find((p) => p?.category === "directory");
+                const staticDirPath =
+                  typeof staticDirPlugin?.path === "string"
+                    ? staticDirPlugin.path
+                    : "";
+
+                return (
+                  <div key={loc.name} className="min-w-0 space-y-0.5 text-xs">
+                    <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                      <Link
+                        to={`${LOCATIONS}?name=${encodeURIComponent(loc.name)}`}
+                        className="machine inline-flex max-w-full items-center gap-1 font-medium text-foreground hover:text-signal hover:underline"
+                        title={`${loc.path} (${loc.name})`}
+                      >
+                        <span className="truncate">{loc.path}</span>
+                      </Link>
+                      <span className="text-muted-foreground">→</span>
+                      {loc.upstream ? (
+                        <Link
+                          to={`${UPSTREAMS}?name=${encodeURIComponent(loc.upstream)}`}
+                          className="machine inline-flex max-w-full items-center gap-1 font-medium text-signal hover:underline"
+                          title={loc.upstream}
+                        >
+                          <span
+                            className={cn(
+                              "size-1.5 shrink-0 rounded-full",
+                              healthDotStyle(upDotTone),
+                            )}
+                          />
+                          <span className="truncate">{loc.upstream}</span>
+                        </Link>
+                      ) : (
+                        <span className="inline-flex min-w-0 items-center gap-1 text-muted-foreground">
+                          <FolderOpen className="size-3 shrink-0" />
+                          <span className="truncate">
+                            {staticDirPath || sitesI18n("staticTarget")}
+                          </span>
+                        </span>
+                      )}
+                      {typeof upHealthy === "number" &&
+                        typeof upTotal === "number" && (
+                          <span className="figure text-[11px] text-muted-foreground">
+                            {upHealthy}/{upTotal}
+                          </span>
+                        )}
+                    </div>
+                    {upstream && upstream.addrs.length > 0 && (
+                      <p
+                        className="machine truncate text-[11.5px] text-muted-foreground"
+                        title={upstream.addrs.join(", ")}
+                      >
+                        {upstream.addrs
+                          .map((a) => a.split(" ")[0])
+                          .slice(0, 3)
+                          .join(", ")}
+                        {upstream.addrs.length > 3
+                          ? ` +${upstream.addrs.length - 3}`
+                          : ""}
+                      </p>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Col 3: HTTPS Certificate */}
+          <div className="min-w-0 space-y-1.5">
+            <p className="text-[11px] font-medium text-muted-foreground">
+              {sitesI18n("tlsLabel")}
+            </p>
             {cert ? (
-              <div className="flex flex-wrap items-center gap-1.5">
+              <div className="space-y-1 text-xs">
                 <Link
                   to={`${CERTIFICATES}?name=${encodeURIComponent(cert.name)}`}
-                  className="inline-flex items-center gap-1 rounded border border-border bg-surface-subtle px-2 py-0.5 font-medium text-foreground hover:border-primary/50 hover:text-primary"
+                  className="inline-flex max-w-full items-center gap-1 font-medium text-foreground hover:text-signal hover:underline"
+                  title={`${cert.name} · ${certModeLabel}`}
                 >
-                  <ShieldCheck className="size-3 text-primary" />
-                  <span className="machine">{cert.name}</span>
-                  <span className="text-muted-foreground">
-                    · {certModeLabel}
+                  <ShieldCheck className="size-3.5 shrink-0 text-signal" />
+                  <span className="truncate">{certModeLabel}</span>
+                  <span className="machine truncate text-muted-foreground">
+                    ({cert.name})
                   </span>
                 </Link>
-                <span
-                  className={cn(
-                    "figure inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium",
-                    certExpiryTone === "down" &&
-                      "border-down/30 bg-down/12 text-down",
-                    certExpiryTone === "warn" &&
-                      "border-warn/30 bg-warn/12 text-warn",
-                    certExpiryTone === "ok" && "border-ok/30 bg-ok/12 text-ok",
-                  )}
-                >
-                  {certExpiryText}
-                </span>
-                {!hasTls && (
-                  <span className="inline-flex items-center gap-1 text-[11px] text-warn">
-                    <AlertTriangle className="size-3 shrink-0" />
-                    {sitesI18n("certUnusedListenerHint")}
+                <div className="flex items-center gap-1.5 text-[11.5px]">
+                  <span
+                    className={cn(
+                      "size-1.5 shrink-0 rounded-full",
+                      certExpiryTone === "down"
+                        ? "bg-down"
+                        : certExpiryTone === "warn"
+                          ? "bg-warn"
+                          : "bg-ok",
+                    )}
+                  />
+                  <span
+                    className={cn(
+                      "figure truncate",
+                      certExpiryTone === "down"
+                        ? "text-down"
+                        : certExpiryTone === "warn"
+                          ? "text-warn"
+                          : "text-muted-foreground",
+                    )}
+                  >
+                    {certExpiryText}
                   </span>
+                </div>
+                {!hasTls && (
+                  <p className="inline-flex items-center gap-1 text-[11px] text-warn">
+                    <AlertTriangle className="size-3 shrink-0" />
+                    <span>{sitesI18n("certUnusedListenerHint")}</span>
+                  </p>
                 )}
               </div>
             ) : hasTls ? (
               hasInlineServerTls ? (
-                <Badge variant="outline" className="gap-1 text-[11px]">
-                  <ShieldCheck className="size-3 text-ok" />
-                  {sitesI18n("certInlineTls")}
-                </Badge>
+                <div className="inline-flex items-center gap-1.5 text-xs text-foreground">
+                  <ShieldCheck className="size-3.5 shrink-0 text-ok" />
+                  <span>{sitesI18n("certInlineTls")}</span>
+                </div>
               ) : (
-                <span className="inline-flex items-center gap-1 text-warn">
+                <div className="inline-flex items-center gap-1.5 text-xs text-warn">
                   <ShieldAlert className="size-3.5 shrink-0" />
-                  {sitesI18n("certMissingWarning")}
-                </span>
+                  <span>{sitesI18n("certMissingWarning")}</span>
+                </div>
               )
             ) : (
-              <span className="text-muted-foreground">
+              <p className="text-xs text-muted-foreground">
                 {sitesI18n("httpOnly")}
-              </span>
+              </p>
             )}
           </div>
 
-          {uniquePlugins.length > 0 && (
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-muted-foreground">
-                {sitesI18n("pluginsLabel")}:
-              </span>
-              {uniquePlugins.map((pluginName) => {
-                const pluginConf = config.plugins?.[pluginName];
-                const cat =
-                  pluginConf && typeof pluginConf.category === "string"
-                    ? pluginConf.category
-                    : undefined;
-                if (pluginConf) {
+          {showPluginsCol && (
+            <div className="min-w-0 space-y-1.5">
+              <p className="text-[11px] font-medium text-muted-foreground">
+                {sitesI18n("pluginsLabel")}
+              </p>
+              <div className="flex flex-wrap gap-1.5">
+                {uniquePlugins.map((pluginName) => {
+                  const pluginConf = config.plugins?.[pluginName];
+                  const cat =
+                    pluginConf && typeof pluginConf.category === "string"
+                      ? pluginConf.category
+                      : undefined;
+                  if (pluginConf) {
+                    return (
+                      <Link
+                        key={pluginName}
+                        to={`${PLUGINS}?name=${encodeURIComponent(pluginName)}`}
+                        title={cat ? `${pluginName} (${cat})` : pluginName}
+                        className="machine inline-flex items-center gap-1 rounded border border-border bg-surface-subtle px-1.5 py-0.5 text-[11px] text-foreground transition-colors hover:border-signal/60 hover:text-signal dark:bg-input-surface"
+                      >
+                        <PlugZap className="size-2.5 shrink-0 text-muted-foreground" />
+                        <span>{pluginName}</span>
+                      </Link>
+                    );
+                  }
                   return (
-                    <Link
+                    <span
                       key={pluginName}
-                      to={`${PLUGINS}?name=${encodeURIComponent(pluginName)}`}
-                      title={cat ? `${pluginName} (${cat})` : pluginName}
-                      className="machine inline-flex items-center gap-1 rounded border border-border bg-surface-subtle px-1.5 py-0.5 text-[11px] text-secondary-foreground transition-colors hover:border-primary/50 hover:text-primary"
+                      className="machine rounded border border-border bg-surface-subtle px-1.5 py-0.5 text-[11px] text-muted-foreground dark:bg-input-surface"
                     >
-                      <PlugZap className="size-2.5 shrink-0 text-muted-foreground" />
-                      <span>{pluginName}</span>
-                    </Link>
+                      {pluginName}
+                    </span>
                   );
-                }
-                return (
-                  <Badge
-                    key={pluginName}
-                    variant="secondary"
-                    className="machine text-[11px] font-normal"
-                  >
-                    {pluginName}
-                  </Badge>
-                );
-              })}
+                })}
+              </div>
             </div>
           )}
         </div>
-      </CardContent>
 
-      <CardFooter className="flex flex-wrap items-center justify-between gap-2 border-t bg-surface-subtle/40 px-4 py-2.5 sm:px-5">
-        <div className="flex flex-wrap items-center gap-2">
-          {!readOnly && (
-            <>
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                className="cursor-pointer gap-1.5"
-                onClick={() => onEdit(site)}
-              >
-                <Pencil className="size-3.5" />
-                {sitesI18n("actionEdit")}
-              </Button>
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                className="cursor-pointer gap-1.5"
-                onClick={() => onPresets(site)}
-              >
-                <Layers className="size-3.5" />
-                {sitesI18n("actionPresets")}
-              </Button>
-            </>
-          )}
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            className="cursor-pointer gap-1.5"
-            asChild
-          >
-            <Link to={testRouteUrl}>
-              <Play className="size-3.5" />
-              {sitesI18n("actionTestRoute")}
-            </Link>
-          </Button>
-        </div>
-
-        {!readOnly && (
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            className="cursor-pointer gap-1.5 text-destructive hover:bg-destructive/10 hover:text-destructive"
-            onClick={() => onDelete(site)}
-          >
-            <Trash2 className="size-3.5" />
-            {sitesI18n("actionDelete")}
-          </Button>
+        {!showPluginsCol && uniquePlugins.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1.5 border-t border-border-subtle pt-3 text-xs">
+            <span className="mr-1 text-[11px] font-medium text-muted-foreground">
+              {sitesI18n("pluginsLabel")}
+            </span>
+            {uniquePlugins.map((pluginName) => {
+              const pluginConf = config.plugins?.[pluginName];
+              const cat =
+                pluginConf && typeof pluginConf.category === "string"
+                  ? pluginConf.category
+                  : undefined;
+              if (pluginConf) {
+                return (
+                  <Link
+                    key={pluginName}
+                    to={`${PLUGINS}?name=${encodeURIComponent(pluginName)}`}
+                    title={cat ? `${pluginName} (${cat})` : pluginName}
+                    className="machine inline-flex items-center gap-1 rounded border border-border bg-surface-subtle px-1.5 py-0.5 text-[11px] text-foreground transition-colors hover:border-signal/60 hover:text-signal dark:bg-input-surface"
+                  >
+                    <PlugZap className="size-2.5 shrink-0 text-muted-foreground" />
+                    <span>{pluginName}</span>
+                  </Link>
+                );
+              }
+              return (
+                <span
+                  key={pluginName}
+                  className="machine rounded border border-border bg-surface-subtle px-1.5 py-0.5 text-[11px] text-muted-foreground dark:bg-input-surface"
+                >
+                  {pluginName}
+                </span>
+              );
+            })}
+          </div>
         )}
-      </CardFooter>
+      </CardContent>
     </Card>
   );
 }
@@ -1471,6 +1605,7 @@ function SiteCard({
 export default function Sites() {
   const sitesI18n = useI18n("sites");
   const commonI18n = useI18n();
+  const isXlDesktop = useIsXlDesktop();
   const [searchParams, setSearchParams] = useSearchParams();
   const [
     config,
@@ -1627,6 +1762,167 @@ export default function Sites() {
     );
   };
 
+  const sitesListContent =
+    sites.length === 0 ? (
+      <div className="flex flex-col items-start gap-3 rounded-lg border border-dashed border-border bg-card px-5 py-7">
+        <div className="space-y-1">
+          <h2 className="text-sm font-semibold text-foreground">
+            {sitesI18n("emptyTitle")}
+          </h2>
+          <p className="max-w-xl text-xs leading-relaxed text-muted-foreground">
+            {sitesI18n("emptyDescription")}
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2 pt-1">
+          {!basicInfo.read_only && (
+            <>
+              <QuickSiteWizard size="sm" />
+              <Button variant="outline" size="sm" asChild>
+                <Link to={`${CONFIG}?tab=import&format=nginx`}>
+                  <FileUp className="size-3.5" />
+                  {sitesI18n("importCta")}
+                </Link>
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="cursor-pointer gap-1.5"
+                onClick={handleOpenDockerDialog}
+              >
+                <Container className="size-3.5" />
+                {sitesI18n("discoverDockerBtn")}
+              </Button>
+            </>
+          )}
+        </div>
+      </div>
+    ) : (
+      <div className="space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
+          <div className="relative w-full max-w-md">
+            <Input
+              type="text"
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
+              enterKeyHint="search"
+              value={filterText}
+              onChange={(e) => setFilterText(e.target.value)}
+              placeholder={sitesI18n("filterPlaceholder")}
+              className="h-9 pl-8 pr-8"
+            />
+            <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground opacity-70" />
+            {filterText && (
+              <button
+                type="button"
+                onClick={() => setFilterText("")}
+                aria-label="Clear filter"
+                className="absolute right-2 top-1/2 -translate-y-1/2 cursor-pointer rounded-sm p-0.5 text-muted-foreground hover:text-foreground"
+              >
+                <X className="size-3.5" />
+              </button>
+            )}
+          </div>
+
+          <div
+            role="group"
+            aria-label={sitesI18n("filterAll")}
+            className="inline-flex flex-wrap items-center gap-1 rounded-lg border border-border bg-muted/75 p-1 dark:bg-input-surface"
+          >
+            {(
+              [
+                ["all", sitesI18n("filterAll"), sites.length],
+                ["tls", sitesI18n("filterTls"), tlsCount],
+                ["attention", sitesI18n("filterAttention"), attentionCount],
+                ["catchAll", sitesI18n("filterCatchAll"), catchAllCount],
+              ] as const
+            ).map(([key, label, count]) => {
+              const active = filterMode === key;
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => setFilterMode(key)}
+                  className={cn(
+                    "inline-flex cursor-pointer items-center gap-1.5 rounded-[calc(var(--radius-md)-2px)] border px-2.5 py-1 text-xs transition-colors",
+                    active
+                      ? "border-border/80 bg-card font-medium text-foreground shadow-2xs dark:border-border dark:bg-surface-subtle"
+                      : "border-transparent text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  <span>{label}</span>
+                  <span className="figure text-[11px] opacity-80">{count}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {focusedName && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-signal/40 bg-signal/5 px-3 py-2 text-xs">
+            <span className="machine font-medium text-foreground">
+              {sitesI18n("focusedFilter", { name: focusedName })}
+            </span>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="h-7 cursor-pointer text-xs"
+              onClick={clearFocusedName}
+            >
+              {sitesI18n("clearFilter")}
+            </Button>
+          </div>
+        )}
+
+        {filteredSites.length === 0 ? (
+          <div className="rounded-lg border border-dashed border-border bg-card px-6 py-10 text-center text-sm text-muted-foreground">
+            {sitesI18n("filterEmpty")}
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 gap-4">
+            {filteredSites.map((site) => (
+              <SiteCard
+                key={site.id}
+                site={site}
+                config={config}
+                readOnly={basicInfo.read_only}
+                isEditing={editingSite?.id === site.id}
+                compactGrid={Boolean(isXlDesktop && editingSite)}
+                onEdit={(target) => {
+                  editDirtyRef.current = false;
+                  setEditingSiteId(target.id);
+                  setEditSeq((n) => n + 1);
+                }}
+                onPresets={(target) => {
+                  if (!isXlDesktop && editingSiteId && !editDirtyRef.current) {
+                    setEditingSiteId(null);
+                  }
+                  setPresetTargetSiteId(target.id);
+                }}
+                onDelete={(target) => {
+                  if (!isXlDesktop && editingSiteId && !editDirtyRef.current) {
+                    setEditingSiteId(null);
+                  }
+                  setDeletingSiteId(target.id);
+                }}
+              />
+            ))}
+          </div>
+        )}
+      </div>
+    );
+
+  const requestCloseEdit = () => {
+    if (editDirtyRef.current) {
+      setDiscardEditOpen(true);
+    } else {
+      setEditingSiteId(null);
+    }
+  };
+
   return (
     <PageShell
       title={sitesI18n("title")}
@@ -1673,172 +1969,55 @@ export default function Sites() {
         </div>
       )}
 
-      {sites.length === 0 ? (
-        <div className="flex flex-col items-start gap-3 rounded-lg border border-dashed border-border bg-card px-5 py-7">
-          <div className="space-y-1">
-            <h2 className="text-sm font-semibold text-foreground">
-              {sitesI18n("emptyTitle")}
-            </h2>
-            <p className="max-w-xl text-xs leading-relaxed text-muted-foreground">
-              {sitesI18n("emptyDescription")}
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center gap-2 pt-1">
-            {!basicInfo.read_only && (
-              <>
-                <QuickSiteWizard size="sm" />
-                <Button variant="outline" size="sm" asChild>
-                  <Link to={`${CONFIG}?tab=import&format=nginx`}>
-                    <FileUp className="size-3.5" />
-                    {sitesI18n("importCta")}
-                  </Link>
-                </Button>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  className="cursor-pointer gap-1.5"
-                  onClick={handleOpenDockerDialog}
-                >
-                  <Container className="size-3.5" />
-                  {sitesI18n("discoverDockerBtn")}
-                </Button>
-              </>
-            )}
-          </div>
-        </div>
-      ) : (
-        <div className="space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-2.5">
-            <div className="relative w-full max-w-md">
-              <Input
-                type="text"
-                autoCapitalize="none"
-                autoCorrect="off"
-                spellCheck={false}
-                enterKeyHint="search"
-                value={filterText}
-                onChange={(e) => setFilterText(e.target.value)}
-                placeholder={sitesI18n("filterPlaceholder")}
-                className="h-9 pl-8 pr-8"
-              />
-              <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground opacity-70" />
-              {filterText && (
-                <button
-                  type="button"
-                  onClick={() => setFilterText("")}
-                  aria-label="Clear filter"
-                  className="absolute right-2 top-1/2 -translate-y-1/2 cursor-pointer rounded-sm p-0.5 text-muted-foreground hover:text-foreground"
-                >
-                  <X className="size-3.5" />
-                </button>
-              )}
-            </div>
-
-            <div className="flex flex-wrap items-center gap-1.5">
-              {(
-                [
-                  ["all", sitesI18n("filterAll"), sites.length],
-                  ["tls", sitesI18n("filterTls"), tlsCount],
-                  ["attention", sitesI18n("filterAttention"), attentionCount],
-                  ["catchAll", sitesI18n("filterCatchAll"), catchAllCount],
-                ] as const
-              )
-                .filter(([key, , count]) => key === "all" || count > 0)
-                .map(([key, label, count]) => {
-                  const active = filterMode === key;
-                  return (
-                    <button
-                      key={key}
-                      type="button"
-                      onClick={() => setFilterMode(key)}
-                      className={cn(
-                        "inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors",
-                        active
-                          ? "border-primary bg-primary/10 text-primary"
-                          : "border-border bg-card text-muted-foreground hover:text-foreground",
-                      )}
-                    >
-                      <span>{label}</span>
-                      <span className="figure text-[11px] opacity-80">
-                        {count}
-                      </span>
-                    </button>
-                  );
-                })}
-            </div>
-          </div>
-
-          {focusedName && (
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-primary/30 bg-primary/5 px-3 py-2 text-xs">
-              <span className="machine font-medium text-foreground">
-                {sitesI18n("focusedFilter", { name: focusedName })}
-              </span>
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                className="h-7 cursor-pointer text-xs"
-                onClick={clearFocusedName}
-              >
-                {sitesI18n("clearFilter")}
-              </Button>
-            </div>
-          )}
-
-          {filteredSites.length === 0 ? (
-            <div className="rounded-lg border border-dashed border-border bg-card px-6 py-10 text-center text-sm text-muted-foreground">
-              {sitesI18n("filterEmpty")}
-            </div>
-          ) : (
-            <div className="grid grid-cols-1 gap-4">
-              {filteredSites.map((site) => (
-                <SiteCard
-                  key={site.id}
-                  site={site}
-                  config={config}
-                  readOnly={basicInfo.read_only}
-                  onEdit={(target) => {
-                    editDirtyRef.current = false;
-                    setEditingSiteId(target.id);
-                    setEditSeq((n) => n + 1);
-                  }}
-                  onPresets={(target) => setPresetTargetSiteId(target.id)}
-                  onDelete={(target) => setDeletingSiteId(target.id)}
-                />
-              ))}
-            </div>
-          )}
-        </div>
-      )}
-
-      <Dialog
-        open={Boolean(editingSite)}
-        onOpenChange={(open) => {
-          if (!open) {
-            if (editDirtyRef.current) {
-              setDiscardEditOpen(true);
-            } else {
-              setEditingSiteId(null);
-            }
-          }
-        }}
-      >
-        <DialogContent className="flex max-h-[90dvh] flex-col gap-0 overflow-hidden p-0 sm:max-w-xl">
-          {editingSite && (
+      {isXlDesktop && editingSite ? (
+        <div className="flex items-start gap-4">
+          <div className="min-w-0 flex-1">{sitesListContent}</div>
+          <aside className="sticky top-0 flex max-h-[calc(100dvh-9rem)] w-[420px] shrink-0 flex-col overflow-hidden rounded-xl border border-border bg-card">
             <EditSiteDialogContent
               key={`${editingSite.id}-${editSeq}`}
               site={editingSite}
               config={config}
               certificateInfos={certificateInfos}
               dirtyRef={editDirtyRef}
-              onRequestClose={() => {
-                if (editDirtyRef.current) {
-                  setDiscardEditOpen(true);
-                } else {
-                  setEditingSiteId(null);
-                }
+              onRequestClose={requestCloseEdit}
+              onSavedClose={() => {
+                editDirtyRef.current = false;
+                setDiscardEditOpen(false);
+                setEditingSiteId(null);
               }}
+              onConflict={(nextConflict) => setConflictState(nextConflict)}
+            />
+          </aside>
+        </div>
+      ) : (
+        sitesListContent
+      )}
+
+      <Sheet
+        open={Boolean(editingSite) && !isXlDesktop}
+        onOpenChange={(open) => {
+          if (!open) {
+            requestCloseEdit();
+          }
+        }}
+      >
+        <SheetContent
+          side="right"
+          showCloseButton={false}
+          className="flex w-[min(94vw,440px)] flex-col gap-0 overflow-hidden p-0 sm:max-w-[440px]"
+        >
+          <SheetHeader className="sr-only">
+            <SheetTitle>{sitesI18n("editTitle")}</SheetTitle>
+            <SheetDescription>{sitesI18n("editDescription")}</SheetDescription>
+          </SheetHeader>
+          {editingSite && !isXlDesktop && (
+            <EditSiteDialogContent
+              key={`${editingSite.id}-${editSeq}`}
+              site={editingSite}
+              config={config}
+              certificateInfos={certificateInfos}
+              dirtyRef={editDirtyRef}
+              onRequestClose={requestCloseEdit}
               onSavedClose={() => {
                 editDirtyRef.current = false;
                 setDiscardEditOpen(false);
@@ -1847,8 +2026,8 @@ export default function Sites() {
               onConflict={(nextConflict) => setConflictState(nextConflict)}
             />
           )}
-        </DialogContent>
-      </Dialog>
+        </SheetContent>
+      </Sheet>
 
       <AlertDialog open={discardEditOpen} onOpenChange={setDiscardEditOpen}>
         <AlertDialogContent>

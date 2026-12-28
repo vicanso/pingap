@@ -239,18 +239,57 @@ export function MainHeader({
   // still up and still taking traffic.
   const uptime = formatUptime(basicInfo.start_time);
   const liveReadout = initialized && basicInfo.start_time > 0 && (
-    <div className="figure flex min-w-0 items-center gap-2 text-[13px] text-muted-foreground">
-      {/* Still: a state, not an alarm that pulses on every page. */}
+    <div className="figure flex min-w-0 items-center gap-2 overflow-hidden rounded-full border border-border/75 bg-card/85 px-2.5 py-1 text-[12px] text-muted-foreground dark:rounded-md dark:border-transparent dark:bg-transparent dark:px-1">
       <span className="inline-flex size-1.5 shrink-0 rounded-full bg-ok" />
-      <span className="shrink-0 whitespace-nowrap font-medium text-foreground">
+      <span className="shrink-0 whitespace-nowrap font-medium text-ok dark:text-foreground">
         {t("header.live")}
       </span>
-      <span className="hidden text-border sm:inline">/</span>
-      <span className="hidden sm:inline">{uptime}</span>
-      <span className="hidden text-border md:inline">/</span>
-      <span className="hidden truncate md:inline">
-        {basicInfo.processing.toLocaleString()} {t("header.active")}
+      {basicInfo.pid && (
+        <>
+          <span className="hidden text-border md:inline">·</span>
+          <span
+            className="machine hidden max-w-[140px] truncate md:inline"
+            title={`PID ${basicInfo.pid}`}
+          >
+            PID <span className="text-foreground">{basicInfo.pid}</span>
+          </span>
+        </>
+      )}
+      <span className="hidden text-border sm:inline">·</span>
+      <span className="hidden shrink-0 whitespace-nowrap sm:inline">
+        {t("header.concurrency")}{" "}
+        <strong className="machine font-medium text-foreground">
+          {basicInfo.processing.toLocaleString()}
+        </strong>
       </span>
+      {basicInfo.memory && (
+        <>
+          <span className="hidden text-border lg:inline">·</span>
+          <span
+            className="hidden max-w-[140px] truncate lg:inline"
+            title={basicInfo.memory}
+          >
+            {t("header.memory")}{" "}
+            <strong className="machine font-medium text-foreground">
+              {basicInfo.memory}
+            </strong>
+          </span>
+        </>
+      )}
+      {uptime && (
+        <>
+          <span className="hidden text-border xl:inline">·</span>
+          <span
+            className="hidden max-w-[120px] truncate xl:inline"
+            title={uptime}
+          >
+            {t("header.uptime")}{" "}
+            <strong className="machine font-medium text-foreground">
+              {uptime}
+            </strong>
+          </span>
+        </>
+      )}
     </div>
   );
 

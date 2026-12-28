@@ -1,6 +1,12 @@
 import { Fragment } from "react";
 import { Link } from "react-router-dom";
-import { ChevronRight } from "lucide-react";
+import {
+  ArrowRight,
+  Database,
+  GitFork,
+  Server,
+  TrendingUpDown,
+} from "lucide-react";
 import { cn } from "@/lib/utils";
 
 export interface PathStage {
@@ -27,10 +33,32 @@ const MAX_TICKS = 28;
 
 const toneClass = {
   muted: "text-muted-foreground",
-  ok: "text-ok",
+  ok: "text-ok dark:text-foreground",
   warn: "text-warn",
   down: "text-down",
 } as const;
+
+const dotClass = {
+  ok: "bg-ok",
+  warn: "bg-warn",
+  down: "bg-down",
+} as const;
+
+function StageIcon({ stageKey }: { stageKey: string }) {
+  const iconClass = "size-4 shrink-0 text-primary dark:text-muted-foreground";
+  switch (stageKey) {
+    case "listen":
+      return <Server className={iconClass} strokeWidth={1.8} />;
+    case "route":
+      return <GitFork className={iconClass} strokeWidth={1.8} />;
+    case "pool":
+      return <TrendingUpDown className={iconClass} strokeWidth={1.8} />;
+    case "origin":
+      return <Database className={iconClass} strokeWidth={1.8} />;
+    default:
+      return <Server className={iconClass} strokeWidth={1.8} />;
+  }
+}
 
 function HealthStrip({ health }: { health: PathHealth }) {
   if (health.total === 0) {
@@ -87,43 +115,57 @@ function HealthStrip({ health }: { health: PathHealth }) {
   );
 }
 
-function Stage({ stage, health }: { stage: PathStage; health?: PathHealth }) {
+function StageCard({
+  stage,
+  health,
+}: {
+  stage: PathStage;
+  health?: PathHealth;
+}) {
   return (
     <Link
       to={stage.to}
-      className="group -mx-1 flex min-w-0 flex-col gap-1.5 rounded-md px-2.5 py-2 outline-none transition-colors hover:bg-accent/50 focus-visible:ring-2 focus-visible:ring-ring sm:px-3 lg:mx-0 lg:flex-1 lg:px-4"
+      className="group flex h-full min-w-0 flex-col justify-between gap-2.5 rounded-lg border border-border bg-card p-3.5 outline-none transition-colors hover:border-signal/60 focus-visible:ring-2 focus-visible:ring-ring"
     >
-      <span className="region-label group-hover:text-foreground">
-        {stage.label}
-      </span>
-      <span className="flex min-w-0 flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
-        <span className="figure text-[28px] leading-none font-normal">
+      <div className="flex min-w-0 items-center justify-between gap-2">
+        <span className="truncate text-xs font-medium text-muted-foreground group-hover:text-foreground">
+          {stage.label}
+        </span>
+        <StageIcon stageKey={stage.key} />
+      </div>
+
+      <div className="flex min-w-0 flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
+        <span className="figure text-xl leading-tight font-semibold text-foreground">
           {stage.value}
         </span>
         <span
-          className="min-w-0 text-[11.5px] leading-tight text-muted-foreground sm:text-[12.5px]"
+          className="min-w-0 truncate text-xs text-muted-foreground"
           title={stage.unit}
         >
           {stage.unit}
         </span>
-      </span>
-      {/*
-        The strip sits on the detail line rather than above it: every stage
-        then has exactly three rows, so the four numbers share a baseline and
-        the connectors between them land level.
-      */}
-      <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 sm:flex-nowrap">
+      </div>
+
+      <div className="flex min-w-0 flex-wrap items-center gap-2">
         {health && <HealthStrip health={health} />}
+        {stage.detailTone && stage.detailTone !== "muted" && (
+          <span
+            className={cn(
+              "size-1.5 shrink-0 rounded-full",
+              dotClass[stage.detailTone],
+            )}
+          />
+        )}
         <span
           className={cn(
-            "min-w-0 break-words text-[11.5px] leading-snug sm:truncate sm:text-[12px]",
+            "machine inline-block min-w-0 max-w-full truncate rounded border border-border-subtle bg-surface-subtle px-2 py-0.5 text-[11.5px] dark:bg-input-surface",
             toneClass[stage.detailTone ?? "muted"],
           )}
           title={stage.detail}
         >
           {stage.detail}
         </span>
-      </span>
+      </div>
     </Link>
   );
 }
@@ -150,31 +192,27 @@ export function TrafficPath({
   meters: { label: string; value: string; muted?: boolean; title?: string }[];
 }) {
   return (
-    <section className="overflow-hidden rounded-lg border border-border bg-card">
-      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 border-b border-border bg-surface-subtle px-4 py-2.5 sm:px-5">
+    <section className="space-y-3">
+      <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
         <h2 className="region-label">{title}</h2>
-        <p className="figure text-[12px] text-muted-foreground">{meta}</p>
+        {meta && (
+          <span className="machine text-xs text-muted-foreground">{meta}</span>
+        )}
       </div>
 
-      {/*
-        Phones: two by two, in the order of the path; a strip that scrolled
-        sideways cut the third stage off at the screen's edge.
-        Desktop: one row with the connectors, filling the card width.
-      */}
-      <div className="grid grid-cols-2 gap-y-3 px-3 py-4 sm:px-4 lg:flex lg:items-stretch lg:gap-0 lg:py-6">
+      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:flex lg:items-stretch lg:gap-2">
         {stages.map((stage, index) => (
           <Fragment key={stage.key}>
             {index > 0 && (
               <div
-                className="hidden shrink-0 items-center lg:flex"
+                className="hidden shrink-0 items-center justify-center lg:flex"
                 aria-hidden="true"
               >
-                <span className="h-px w-4 bg-border lg:w-8" />
-                <ChevronRight className="-ml-1.5 size-3.5 text-muted-foreground" />
+                <ArrowRight className="size-4 text-muted-foreground/75" />
               </div>
             )}
             <div className="min-w-0 lg:flex-1">
-              <Stage
+              <StageCard
                 stage={stage}
                 health={index === stages.length - 1 ? health : undefined}
               />
@@ -183,22 +221,25 @@ export function TrafficPath({
         ))}
       </div>
 
-      <div className="grid grid-cols-2 gap-px border-t border-border bg-border-subtle sm:grid-cols-4">
+      <div className="grid grid-cols-2 gap-2.5 lg:grid-cols-4">
         {meters.map((meter) => (
           <div
             key={meter.label}
-            className="bg-card px-4 py-3 sm:px-5"
-            title={meter.title}
+            className="flex min-w-0 items-center justify-between gap-2 rounded-lg border border-border bg-surface-subtle/75 px-3.5 py-2.5 dark:bg-card"
+            title={meter.title || meter.value}
           >
-            <p className="region-label">{meter.label}</p>
-            <p
+            <span className="min-w-0 shrink-0 text-xs text-muted-foreground">
+              {meter.label}
+            </span>
+            <span
               className={cn(
-                "figure mt-1 truncate text-[16px] font-medium",
+                "machine min-w-0 flex-1 truncate text-right text-sm font-medium text-foreground",
                 meter.muted && "text-muted-foreground",
               )}
+              title={meter.value}
             >
               {meter.value}
-            </p>
+            </span>
           </div>
         ))}
       </div>

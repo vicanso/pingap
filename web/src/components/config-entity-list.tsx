@@ -280,7 +280,7 @@ export function ConfigEntityList<T>({
                           to={entityUrl(name)}
                           title={name}
                           onClick={(e) => e.stopPropagation()}
-                          className="min-w-0 flex-1 truncate font-medium text-card-foreground outline-none hover:text-primary hover:underline focus-visible:underline"
+                          className="machine min-w-0 flex-1 truncate font-medium text-card-foreground outline-none hover:text-signal hover:underline focus-visible:underline"
                         >
                           {name}
                         </Link>
@@ -307,7 +307,7 @@ export function ConfigEntityList<T>({
               ) : (
                 <div className="overflow-x-auto">
                   <Table>
-                    <TableHeader>
+                    <TableHeader className="bg-surface-subtle/75 dark:bg-surface-subtle/40">
                       <TableRow className="hover:bg-transparent">
                         <TableHead
                           aria-sort={
@@ -378,7 +378,7 @@ export function ConfigEntityList<T>({
                             <Link
                               to={entityUrl(name)}
                               title={name}
-                              className="block truncate outline-none hover:text-primary hover:underline focus-visible:underline"
+                              className="machine block truncate outline-none hover:text-signal hover:underline focus-visible:underline"
                               onClick={(e) => e.stopPropagation()}
                             >
                               {name}

@@ -43,10 +43,10 @@ export function ThemeProvider({
       root.classList.add(resolved);
       root.style.colorScheme = resolved;
       if (theme === "system") {
-        lightMeta?.setAttribute("content", "#eceff4");
-        darkMeta?.setAttribute("content", "#0a0d12");
+        lightMeta?.setAttribute("content", "#e8eef5");
+        darkMeta?.setAttribute("content", "#0a0a0b");
       } else {
-        const hex = resolved === "dark" ? "#0a0d12" : "#eceff4";
+        const hex = resolved === "dark" ? "#0a0a0b" : "#e8eef5";
         lightMeta?.setAttribute("content", hex);
         darkMeta?.setAttribute("content", hex);
       }

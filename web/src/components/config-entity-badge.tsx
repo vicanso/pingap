@@ -15,7 +15,7 @@ export function EntityBadge({ name, isNew }: EntityBadgeProps) {
     return (
       <Badge
         variant="outline"
-        className="machine rounded-full border-primary/30 bg-primary/10 px-2 py-0 text-[11px] font-medium text-primary"
+        className="machine rounded border-signal/40 bg-signal/10 px-2 py-0.5 text-[11px] font-medium text-signal"
       >
         {t("newBadge", { defaultValue: "new" })}
       </Badge>
@@ -26,9 +26,9 @@ export function EntityBadge({ name, isNew }: EntityBadgeProps) {
   }
   return (
     <Badge
-      variant="secondary"
+      variant="outline"
       title={name}
-      className="machine max-w-[min(260px,68vw)] justify-start rounded-full px-2 py-0 text-[11px] font-normal sm:max-w-[360px]"
+      className="machine max-w-[min(260px,68vw)] justify-start rounded border-border bg-surface-subtle px-2 py-0.5 text-[11px] font-normal text-foreground dark:bg-input-surface sm:max-w-[360px]"
     >
       <span className="min-w-0 truncate">{name}</span>
     </Badge>

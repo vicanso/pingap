@@ -3,13 +3,14 @@ import {
   CheckCircle2,
   ChevronRight,
   Circle,
+  Cpu,
   ExternalLink,
+  FileCode2,
   FileUp,
   FolderOpen,
   Globe,
   LayoutGrid,
   ListChecks,
-  Plus,
   ShieldCheck,
   Sparkles,
   X,
@@ -28,9 +29,10 @@ import {
   STORAGES,
   STREAMS,
   UPSTREAMS,
+  goToLogin,
 } from "@/routers";
 import { LoadingPage } from "@/components/loading";
-import useBasicState from "@/states/basic";
+import useBasicState, { getBuiltinProxyPlugins } from "@/states/basic";
 import { useI18n } from "@/i18n";
 import { listify } from "radash";
 import { useAsync } from "react-async-hook";
@@ -39,8 +41,8 @@ import { useShallow } from "zustand/react/shallow";
 import { PageShell } from "@/components/page-shell";
 import { getLoginToken } from "@/states/token";
 import useUiModeState, { resolveEffectiveUiMode } from "@/states/ui-mode";
-import { goToLogin } from "@/routers";
 import { daysUntil, formatUptime } from "@/helpers/util";
+import { getLocationMountedServers } from "@/helpers/config-relations";
 import {
   TrafficPath,
   type PathHealth,
@@ -49,6 +51,15 @@ import {
 import { TrafficPanel } from "@/components/traffic-panel";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardHeader } from "@/components/ui/card";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
 import { QuickSiteWizard } from "@/components/quick-site-wizard";
 import {
   evaluateOnboardingChecklist,
@@ -63,22 +74,8 @@ interface Summary {
   value: string;
   link: string;
   nameClass?: string;
-  /**
-   * Marks the value itself as a health state. A certificate row shows an
-   * expiry date, and a bare date says nothing about whether it has passed —
-   * reading it correctly means knowing today's date. The tone says it.
-   */
   valueTone?: "warn" | "down";
-  /** Spelled out, because a colour on its own is not a message. */
   valueTitle?: string;
-}
-
-interface EntityCard {
-  title: string;
-  path: string;
-  count: number;
-  unit: string;
-  summary: Summary[];
 }
 
 interface Alert {
@@ -112,6 +109,18 @@ interface PortalSite {
   availability_percent?: number | null;
 }
 
+type EntityStatusTone = "ok" | "warn" | "down" | "neutral";
+
+interface CoreEntityRow {
+  key: string;
+  name: string;
+  type: string;
+  summary: string;
+  statusText: string;
+  statusTone: EntityStatusTone;
+  link: string;
+}
+
 function isSafePortalUrl(raw: string): boolean {
   const trimmed = raw.trim();
   return (
@@ -121,16 +130,29 @@ function isSafePortalUrl(raw: string): boolean {
   );
 }
 
-function portalHealthClasses(health: string): string {
+function portalDotClass(health: string): string {
   switch (health) {
     case "healthy":
-      return "bg-ok/12 text-ok border-ok/30";
+      return "bg-ok";
     case "degraded":
-      return "bg-warn/12 text-warn border-warn/30";
+      return "bg-warn";
     case "down":
-      return "bg-down/12 text-down border-down/30";
+      return "bg-down";
     default:
-      return "bg-muted text-muted-foreground border-border";
+      return "bg-muted-foreground/60";
+  }
+}
+
+function statusDotClass(tone: EntityStatusTone): string {
+  switch (tone) {
+    case "ok":
+      return "bg-ok";
+    case "warn":
+      return "bg-warn";
+    case "down":
+      return "bg-down";
+    default:
+      return "bg-muted-foreground/60";
   }
 }
 
@@ -140,6 +162,7 @@ export default function Home() {
   const [wizardScenario, setWizardScenario] = React.useState<
     "proxy" | "static"
   >("proxy");
+  const [showAllEntities, setShowAllEntities] = React.useState(false);
   const [config, initialized, certificateInfos, getCertificateInfos] =
     useConfigState(
       useShallow((state) => [
@@ -272,6 +295,7 @@ export default function Home() {
       // a toast on every visit to the dashboard.
     }
   }, []);
+
   if (!initialized) {
     return <LoadingPage />;
   }
@@ -338,7 +362,7 @@ export default function Home() {
         name,
         nameClass,
         link: `${UPSTREAMS}?name=${encodeURIComponent(name)}`,
-        value: value.addrs.map((addr) => addr.split(" ")[0]).join(" "),
+        value: value.addrs.map((addr) => addr.split(" ")[0]).join(", "),
       });
     });
   }
@@ -405,9 +429,6 @@ export default function Home() {
   }
   storageSummary.sort((a, b) => a.name.localeCompare(b.name));
 
-  // Health is reported per upstream, and only for upstreams that actually run a
-  // check. Anything not reported stays out of the ratio rather than being
-  // counted as up — a green bar that means "nobody asked" is worse than none.
   const statuses = Object.entries(basicInfo.upstream_healthy_status || {}).sort(
     ([a], [b]) => a.localeCompare(b),
   );
@@ -432,8 +453,6 @@ export default function Home() {
       )
     : 0;
 
-  // Every port the process is bound to, in listen order — the first concrete
-  // fact anyone checks when a request is not arriving.
   const ports = Array.from(
     new Set(
       [...serverSummary, ...streamSummary].flatMap((listener) =>
@@ -450,9 +469,6 @@ export default function Home() {
     ),
   );
 
-  // Every distinct host the routes answer for. Falls back to the
-  // highest-weight matcher when no location pins a host, since that is then
-  // the first rule an incoming request is tested against.
   const hosts = Array.from(
     new Set(
       Object.values(config.locations || {}).flatMap((location) =>
@@ -506,7 +522,12 @@ export default function Home() {
           : hasHealthChecks
             ? homeI18n("poolsHealthy")
             : homeI18n("noHealthChecks"),
-      detailTone: degradedPools > 0 ? "warn" : "muted",
+      detailTone:
+        degradedPools > 0
+          ? "warn"
+          : upstreamSummary.length > 0 && hasHealthChecks
+            ? "ok"
+            : "muted",
       to: UPSTREAMS,
     },
     {
@@ -523,10 +544,23 @@ export default function Home() {
         : backendsDown > 0
           ? homeI18n("backendsDown", { count: backendsDown })
           : homeI18n("stageOriginAllUp"),
-      detailTone: backendsDown > 0 ? "down" : "muted",
+      detailTone:
+        backendsDown > 0 ? "down" : hasHealthChecks ? "ok" : "muted",
       to: UPSTREAMS,
     },
   ];
+
+  const hostResourceValue = [
+    basicInfo.cpus > 0
+      ? homeI18n("coresUnit", { count: basicInfo.cpus })
+      : "",
+    basicInfo.arch || "",
+    basicInfo.used_memory && basicInfo.total_memory
+      ? `${basicInfo.used_memory}/${basicInfo.total_memory}`
+      : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
 
   const meters = [
     {
@@ -542,24 +576,25 @@ export default function Home() {
       value: basicInfo.memory || "—",
       muted: !basicInfo.memory,
     },
-    {
-      label: homeI18n("threads"),
-      // Thread count comes from the OS; -1 means unavailable (e.g. non-Linux).
-      value:
-        basicInfo.threads == null || basicInfo.threads < 0
-          ? "—"
-          : basicInfo.threads.toLocaleString(),
-      muted: basicInfo.threads == null || basicInfo.threads < 0,
-      title:
-        basicInfo.threads == null || basicInfo.threads < 0
-          ? homeI18n("threadsUnavailable")
-          : undefined,
-    },
+    hostResourceValue
+      ? {
+          label: homeI18n("hostResources"),
+          value: hostResourceValue,
+        }
+      : {
+          label: homeI18n("threads"),
+          value:
+            basicInfo.threads == null || basicInfo.threads < 0
+              ? "—"
+              : basicInfo.threads.toLocaleString(),
+          muted: basicInfo.threads == null || basicInfo.threads < 0,
+          title:
+            basicInfo.threads == null || basicInfo.threads < 0
+              ? homeI18n("threadsUnavailable")
+              : undefined,
+        },
   ];
 
-  // Anything an operator would want to act on today, in one list, ordered by
-  // how bad it is. Both of these were previously only visible as small print
-  // inside a card that is mostly about counting things.
   const alerts: Alert[] = [];
   statuses.forEach(([name, status]) => {
     if (status.healthy >= status.total) {
@@ -596,12 +631,10 @@ export default function Home() {
       to: `${CERTIFICATES}?name=${encodeURIComponent(name)}`,
     });
   });
-  // The run before this one did not end: it crashed, panicked or was
-  // killed, and was started again. Said for as long as this one runs.
+
   const abnormalExit = basicInfo.abnormal_exit;
   if (abnormalExit) {
     const started = new Date(abnormalExit.started * 1000).toLocaleString();
-    // A mark that could not be read says nothing of the run: no pid.
     const message = !abnormalExit.pid
       ? homeI18n("abnormalExitUnknown")
       : abnormalExit.panic
@@ -623,139 +656,172 @@ export default function Home() {
   alerts.sort((a, b) => (a.tone === b.tone ? 0 : a.tone === "down" ? -1 : 1));
   const hasMonitoredEntities =
     upstreamSummary.length > 0 || certificateSummary.length > 0;
+  const onlyAbnormalExit =
+    alerts.length === 1 &&
+    alerts[0].key === "abnormal-exit" &&
+    hasMonitoredEntities;
 
-  const entityCards: EntityCard[] = [
-    {
-      title: homeI18n("server"),
-      path: SERVERS,
-      count: serverSummary.length,
-      unit: homeI18n("serverUnit"),
-      summary: serverSummary,
-    },
+  const coreEntities: CoreEntityRow[] = [
+    ...serverSummary.map((entry) => ({
+      key: `server:${entry.name}`,
+      name: entry.name,
+      type: "Server",
+      summary: entry.value || "—",
+      statusText: homeI18n("entityStatusListening"),
+      statusTone: "ok" as EntityStatusTone,
+      link: entry.link,
+    })),
     ...(uiMode === "pro" || streamSummary.length > 0
-      ? [
-          {
-            title: homeI18n("stream"),
-            path: STREAMS,
-            count: streamSummary.length,
-            unit: homeI18n("streamUnit"),
-            summary: streamSummary,
-          },
-        ]
+      ? streamSummary.map((entry) => ({
+          key: `stream:${entry.name}`,
+          name: entry.name,
+          type: "Stream",
+          summary: entry.value || "—",
+          statusText: homeI18n("entityStatusListening"),
+          statusTone: "ok" as EntityStatusTone,
+          link: entry.link,
+        }))
       : []),
-    {
-      title: homeI18n("location"),
-      path: LOCATIONS,
-      count: locationSummary.length,
-      unit: homeI18n("locationUnit"),
-      summary: locationSummary,
-    },
-    {
-      title: homeI18n("upstream"),
-      path: UPSTREAMS,
-      count: upstreamSummary.length,
-      unit: homeI18n("upstreamUnit"),
-      summary: upstreamSummary,
-    },
-    {
-      title: homeI18n("plugin"),
-      path: PLUGINS,
-      count: pluginSummary.length,
-      unit: homeI18n("pluginUnit"),
-      summary: pluginSummary,
-    },
-    {
-      title: homeI18n("certificate"),
-      path: CERTIFICATES,
-      count: certificateSummary.length,
-      unit: homeI18n("certificateUnit"),
-      summary: certificateSummary,
-    },
+    ...locationSummary.map((entry) => {
+      const mounted = getLocationMountedServers(config, entry.name);
+      return {
+        key: `location:${entry.name}`,
+        name: entry.name,
+        type: "Location",
+        summary: entry.value || "/",
+        statusText:
+          mounted.length > 0
+            ? homeI18n("entityStatusEnabled")
+            : homeI18n("entityStatusUnmounted"),
+        statusTone: (mounted.length > 0 ? "ok" : "warn") as EntityStatusTone,
+        link: entry.link,
+      };
+    }),
+    ...upstreamSummary.map((entry) => {
+      const st = basicInfo.upstream_healthy_status?.[entry.name];
+      const statusText = st
+        ? homeI18n("entityStatusHealthy", {
+            healthy: st.healthy,
+            total: st.total,
+          })
+        : homeI18n("entityStatusEnabled");
+      const statusTone: EntityStatusTone = !st
+        ? "neutral"
+        : st.healthy === 0
+          ? "down"
+          : st.healthy < st.total
+            ? "warn"
+            : "ok";
+      return {
+        key: `upstream:${entry.name}`,
+        name: entry.name,
+        type: "Upstream",
+        summary: entry.value || "—",
+        statusText,
+        statusTone,
+        link: entry.link,
+      };
+    }),
+    ...pluginSummary.map((entry) => ({
+      key: `plugin:${entry.name}`,
+      name: entry.name,
+      type: "Plugin",
+      summary: entry.value || "—",
+      statusText: homeI18n("entityStatusEnabled"),
+      statusTone: "neutral" as EntityStatusTone,
+      link: entry.link,
+    })),
+    ...certificateSummary.map((entry) => ({
+      key: `certificate:${entry.name}`,
+      name: entry.name,
+      type: "Certificate",
+      summary: entry.value || "—",
+      statusText: entry.valueTitle || homeI18n("entityStatusValid"),
+      statusTone: (entry.valueTone ?? "ok") as EntityStatusTone,
+      link: entry.link,
+    })),
     ...(uiMode === "pro" || storageSummary.length > 0
-      ? [
-          {
-            title: homeI18n("storage"),
-            path: STORAGES,
-            count: storageSummary.length,
-            unit: homeI18n("storageUnit"),
-            summary: storageSummary,
-          },
-        ]
+      ? storageSummary.map((entry) => ({
+          key: `storage:${entry.name}`,
+          name: entry.name,
+          type: "Storage",
+          summary: entry.value || "—",
+          statusText: homeI18n("entityStatusReady"),
+          statusTone: "neutral" as EntityStatusTone,
+          link: entry.link,
+        }))
       : []),
   ];
+
+  const visibleCoreEntities = showAllEntities
+    ? coreEntities
+    : coreEntities.slice(0, 10);
 
   const shortGitHash =
     basicInfo.git_hash && basicInfo.git_hash.length > 7
       ? basicInfo.git_hash.slice(0, 7)
       : basicInfo.git_hash || "";
 
-  const buildTags = [
-    basicInfo.features?.includes("rustls")
-      ? "rustls"
-      : basicInfo.features?.includes("openssl")
-        ? "openssl"
-        : "",
-    basicInfo.features?.includes("tracing") ? "tracing" : "",
-    basicInfo.features?.includes("full") ? "full" : "",
-    shortGitHash,
-  ].filter(Boolean);
-
   const dash = (v: string | number | undefined | null) =>
     v === undefined || v === null || v === "" ? "—" : String(v);
 
-  const runtime = [
-    { name: "uptime", value: formatUptime(basicInfo.start_time) || "—" },
+  const runtimeRows: {
+    key: string;
+    label: string;
+    value: string;
+    codeTag?: boolean;
+  }[] = [
+    { key: "pid", label: homeI18n("pid"), value: dash(basicInfo.pid), codeTag: true },
     {
-      name: "startTime",
-      value: basicInfo.start_time
-        ? new Date(basicInfo.start_time * 1000).toLocaleString()
-        : "—",
-    },
-    { name: "pid", value: dash(basicInfo.pid) },
-    { name: "user", value: dash(basicInfo.user) },
-    { name: "group", value: dash(basicInfo.group) },
-    { name: "arch", value: dash(basicInfo.arch) },
-    { name: "kernel", value: dash(basicInfo.kernel) },
-    { name: "rustc", value: dash(basicInfo.rustc_version) },
-    {
-      name: "machineCpu",
-      value:
-        basicInfo.cpus > 0
-          ? `${basicInfo.cpus} / ${basicInfo.physical_cpus}`
-          : "—",
+      key: "configHash",
+      label: homeI18n("configHash"),
+      value: dash(basicInfo.config_hash),
+      codeTag: true,
     },
     {
-      name: "machineMemory",
-      value:
-        basicInfo.used_memory && basicInfo.total_memory
-          ? `${basicInfo.used_memory} / ${basicInfo.total_memory}`
-          : "—",
-    },
-    { name: "tcpCount", value: basicInfo.tcp_count.toLocaleString() },
-    { name: "tcp6Count", value: basicInfo.tcp6_count.toLocaleString() },
-    { name: "fdCount", value: basicInfo.fd_count.toLocaleString() },
-    {
-      name: "enabledTracing",
-      value: basicInfo.features.includes("tracing")
-        ? homeI18n("yes")
-        : homeI18n("no"),
+      key: "uptime",
+      label: homeI18n("uptime"),
+      value: formatUptime(basicInfo.start_time) || "—",
     },
     {
-      name: "enabledFull",
-      value: basicInfo.features.includes("full")
-        ? homeI18n("yes")
-        : homeI18n("no"),
+      key: "archKernel",
+      label: `${homeI18n("arch")} / ${homeI18n("kernel")}`,
+      value: [basicInfo.arch, basicInfo.kernel].filter(Boolean).join(" · ") || "—",
     },
-    { name: "configHash", value: dash(basicInfo.config_hash) },
-  ];
-
-  // Drop empty placeholders and zeroed counters so the grid stays dense.
-  const runtimeVisible = runtime.filter((item) => {
+    {
+      key: "rustc",
+      label: homeI18n("rustc"),
+      value: dash(basicInfo.rustc_version),
+    },
+    {
+      key: "git",
+      label: homeI18n("git"),
+      value: shortGitHash || "—",
+      codeTag: true,
+    },
+    { key: "user", label: homeI18n("user"), value: dash(basicInfo.user) },
+    { key: "group", label: homeI18n("group"), value: dash(basicInfo.group) },
+    {
+      key: "tcpCount",
+      label: homeI18n("tcpCount"),
+      value: basicInfo.tcp_count.toLocaleString(),
+    },
+    {
+      key: "tcp6Count",
+      label: homeI18n("tcp6Count"),
+      value: basicInfo.tcp6_count.toLocaleString(),
+    },
+    {
+      key: "fdCount",
+      label: homeI18n("fdCount"),
+      value: basicInfo.fd_count.toLocaleString(),
+    },
+  ].filter((item) => {
     if (item.value === "—") {
       return false;
     }
     if (
-      ["tcpCount", "tcp6Count", "fdCount"].includes(item.name) &&
+      ["tcpCount", "tcp6Count", "fdCount"].includes(item.key) &&
       item.value === "0"
     ) {
       return false;
@@ -763,9 +829,7 @@ export default function Home() {
     return true;
   });
 
-  // Uptime is already in the top bar on every page, so this line carries the
-  // two facts that are not shown anywhere else at a glance: which build is
-  // running and which process it is.
+  const builtinPlugins = getBuiltinProxyPlugins(basicInfo);
   const pathMeta = [
     basicInfo.version && `v${basicInfo.version}`,
     basicInfo.pid && `pid ${basicInfo.pid}`,
@@ -819,146 +883,128 @@ export default function Home() {
       ? Math.round((onboarding.completedCount / onboarding.totalCount) * 100)
       : 0;
 
+  const listenerBadges = [...serverSummary, ...streamSummary]
+    .map((item) => item.value)
+    .filter((v) => v && v !== "—")
+    .slice(0, 2);
+
   return (
     <PageShell
       title={homeI18n("dashboard")}
       description={config.basic?.name || undefined}
-      actions={
-        (buildTags.length > 0 ||
-          !basicInfo.read_only ||
-          onboardingDismissed) && (
-          <div className="flex flex-wrap items-center gap-2">
-            {onboardingDismissed && (
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                className="cursor-pointer gap-1.5"
-                onClick={() => {
-                  setOnboardingDismissed(false);
-                  writeOnboardingDismissed(false);
-                }}
+      badge={
+        listenerBadges.length > 0 ? (
+          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+            {listenerBadges.map((addr) => (
+              <span
+                key={addr}
+                title={addr}
+                className="machine max-w-[220px] truncate rounded border border-border bg-surface-subtle px-2 py-0.5 text-[11px] font-medium text-muted-foreground dark:bg-input-surface"
               >
-                <ListChecks className="size-3.5 text-primary" />
-                <span className="figure">
-                  {homeI18n("onboardingReopen", {
-                    done: onboarding.completedCount,
-                    total: onboarding.totalCount,
-                  })}
-                </span>
-              </Button>
-            )}
-            {buildTags.length > 0 && (
-              <div className="hidden flex-wrap items-center gap-1.5 sm:flex">
-                {buildTags.map((tag) => (
-                  <span
-                    key={tag}
-                    className="machine hidden items-center rounded-md border border-border bg-card px-2 py-0.5 text-[11.5px] font-medium text-secondary-foreground sm:inline-flex"
-                  >
-                    {tag}
-                  </span>
-                ))}
-              </div>
-            )}
-            {!basicInfo.read_only && <QuickSiteWizard />}
+                {addr}
+              </span>
+            ))}
           </div>
-        )
+        ) : undefined
+      }
+      actions={
+        <div className="flex flex-wrap items-center gap-2">
+          {onboardingDismissed && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="cursor-pointer gap-1.5"
+              onClick={() => {
+                setOnboardingDismissed(false);
+                writeOnboardingDismissed(false);
+              }}
+            >
+              <ListChecks className="size-3.5 text-signal" />
+              <span className="figure">
+                {homeI18n("onboardingReopen", {
+                  done: onboarding.completedCount,
+                  total: onboarding.totalCount,
+                })}
+              </span>
+            </Button>
+          )}
+          <Button variant="outline" size="sm" asChild>
+            <Link to={CONFIG}>
+              <FileCode2 className="size-3.5" />
+              {homeI18n("openTomlConfig")}
+            </Link>
+          </Button>
+          {!basicInfo.read_only && <QuickSiteWizard />}
+        </div>
       }
     >
-      {!basicInfo.read_only &&
-        (serverSummary.length === 0 || locationSummary.length === 0) &&
-        streamSummary.length === 0 && (
-          <section className="mb-4 overflow-hidden rounded-lg border border-border bg-card">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-surface-subtle px-4 py-3 sm:px-5">
-              <div>
-                <h2 className="text-sm font-medium text-foreground">
-                  {homeI18n("quickStartTitle")}
-                </h2>
-                <p className="mt-0.5 text-xs text-muted-foreground">
-                  {homeI18n("quickStartDesc")}
-                </p>
-              </div>
-              <Sparkles className="size-4 shrink-0 text-primary" />
+      {/* Compact System Status Bar */}
+      <section className="mb-4 overflow-hidden rounded-lg border border-border bg-surface-subtle/75 dark:bg-card">
+        {alerts.length === 0 ? (
+          <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 text-xs">
+            <div className="flex min-w-0 items-center gap-2">
+              <span
+                aria-hidden="true"
+                className={cn(
+                  "size-1.5 shrink-0 rounded-full",
+                  hasMonitoredEntities ? "bg-ok" : "bg-muted-foreground/50",
+                )}
+              />
+              <span className="min-w-0 break-words text-foreground">
+                {hasMonitoredEntities
+                  ? homeI18n("allClear")
+                  : homeI18n("allClearEmpty")}
+              </span>
             </div>
-            <div className="grid grid-cols-1 divide-y divide-border md:grid-cols-3 md:divide-x md:divide-y-0">
-              <div className="flex flex-col justify-between gap-3 p-4 sm:p-5">
-                <div className="space-y-1">
-                  <div className="flex items-center gap-2 text-sm font-medium text-foreground">
-                    <Globe className="size-4 text-primary" />
-                    <span>{homeI18n("quickStartProxyTitle")}</span>
-                  </div>
-                  <p className="text-xs leading-relaxed text-muted-foreground">
-                    {homeI18n("quickStartProxyDesc")}
-                  </p>
-                </div>
-                <div>
-                  <Button
-                    type="button"
-                    size="sm"
-                    className="cursor-pointer"
-                    onClick={() => {
-                      setWizardScenario("proxy");
-                      setWizardOpen(true);
-                    }}
+          </div>
+        ) : (
+          <ul className="divide-y divide-border-subtle">
+            {alerts.map((alert, idx) => (
+              <li key={alert.key}>
+                <Link
+                  to={alert.to}
+                  className={cn(
+                    "flex items-center gap-2.5 px-3.5 py-2 text-xs transition-colors hover:bg-accent/60",
+                    alert.tone === "down" && "bg-down/[0.05]",
+                  )}
+                >
+                  <span
+                    className={cn(
+                      "size-1.5 shrink-0 rounded-full",
+                      alert.tone === "down" ? "bg-down" : "bg-warn",
+                    )}
+                  />
+                  <span
+                    className="machine max-w-[35%] shrink-0 truncate font-medium text-foreground sm:max-w-[220px]"
+                    title={alert.name}
                   >
-                    {homeI18n("quickStartProxyCta")}
-                  </Button>
-                </div>
-              </div>
-
-              <div className="flex flex-col justify-between gap-3 p-4 sm:p-5">
-                <div className="space-y-1">
-                  <div className="flex items-center gap-2 text-sm font-medium text-foreground">
-                    <FolderOpen className="size-4 text-primary" />
-                    <span>{homeI18n("quickStartStaticTitle")}</span>
-                  </div>
-                  <p className="text-xs leading-relaxed text-muted-foreground">
-                    {homeI18n("quickStartStaticDesc")}
-                  </p>
-                </div>
-                <div>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    className="cursor-pointer"
-                    onClick={() => {
-                      setWizardScenario("static");
-                      setWizardOpen(true);
-                    }}
+                    {alert.name}
+                  </span>
+                  <span
+                    className={cn(
+                      "min-w-0 flex-1 text-secondary-foreground",
+                      alert.key === "abnormal-exit"
+                        ? "break-words"
+                        : "truncate",
+                    )}
+                    title={alert.title || alert.message}
                   >
-                    {homeI18n("quickStartStaticCta")}
-                  </Button>
-                </div>
-              </div>
-
-              <div className="flex flex-col justify-between gap-3 p-4 sm:p-5">
-                <div className="space-y-1">
-                  <div className="flex items-center gap-2 text-sm font-medium text-foreground">
-                    <FileUp className="size-4 text-primary" />
-                    <span>{homeI18n("quickStartImportTitle")}</span>
-                  </div>
-                  <p className="text-xs leading-relaxed text-muted-foreground">
-                    {homeI18n("quickStartImportDesc")}
-                  </p>
-                </div>
-                <div>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    className="cursor-pointer"
-                    asChild
-                  >
-                    <Link to={`${CONFIG}?tab=import&format=nginx`}>
-                      {homeI18n("quickStartImportCta")}
-                    </Link>
-                  </Button>
-                </div>
-              </div>
-            </div>
-          </section>
+                    {alert.message}
+                  </span>
+                  {onlyAbnormalExit && idx === 0 && (
+                    <span className="hidden shrink-0 items-center gap-1.5 rounded-full border border-ok/25 bg-ok/10 px-2.5 py-0.5 text-[11px] text-ok dark:border-border dark:bg-surface-subtle dark:text-foreground lg:inline-flex">
+                      <span className="size-1.5 shrink-0 rounded-full bg-ok" />
+                      <span>{homeI18n("allClear")}</span>
+                    </span>
+                  )}
+                  <ChevronRight className="ml-auto size-3.5 shrink-0 text-muted-foreground/75" />
+                </Link>
+              </li>
+            ))}
+          </ul>
         )}
+      </section>
 
       <QuickSiteWizard
         hideTrigger
@@ -967,19 +1013,29 @@ export default function Home() {
         defaultScenario={wizardScenario}
       />
 
+      <TrafficPath
+        title={homeI18n("pathPipelineTitle")}
+        meta={pathMeta}
+        stages={stages}
+        health={health}
+        meters={meters}
+      />
+
+      <TrafficPanel />
+
       {!onboardingDismissed && (
-        <section className="mb-4 overflow-hidden rounded-lg border border-border bg-card">
+        <section className="mt-4 overflow-hidden rounded-lg border border-border bg-card">
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border bg-surface-subtle px-4 py-3 sm:px-5">
             <div className="min-w-0 flex-1">
               <div className="flex flex-wrap items-center gap-2">
-                <ListChecks className="size-4 shrink-0 text-primary" />
+                <ListChecks className="size-4 shrink-0 text-signal" />
                 <h2 className="region-label">{homeI18n("onboardingTitle")}</h2>
                 <Badge
                   variant="outline"
                   className={cn(
                     "figure text-[11px] font-medium",
                     onboarding.allDone
-                      ? "border-ok/30 bg-ok/12 text-ok"
+                      ? "border-ok/35 bg-ok/10 text-ok dark:border-border dark:bg-input-surface dark:text-foreground"
                       : "border-border bg-card text-foreground",
                   )}
                 >
@@ -1004,7 +1060,7 @@ export default function Home() {
                 <div
                   className={cn(
                     "h-full transition-[width] duration-300",
-                    onboarding.allDone ? "bg-ok" : "bg-primary",
+                    onboarding.allDone ? "bg-ok" : "bg-signal",
                   )}
                   style={{ width: `${progressPercent}%` }}
                 />
@@ -1054,27 +1110,26 @@ export default function Home() {
                         >
                           {meta.title}
                         </span>
-                        <Badge
-                          variant="outline"
-                          className={cn(
-                            "text-[11px] font-normal",
-                            step.done
-                              ? "border-ok/30 bg-ok/10 text-ok"
-                              : "border-border bg-muted/60 text-muted-foreground",
-                          )}
-                        >
-                          {step.done
-                            ? homeI18n("onboardingStepDone")
-                            : homeI18n("onboardingStepPending")}
-                        </Badge>
+                        <span className="inline-flex items-center gap-1.5 rounded border border-border bg-surface-subtle px-1.5 py-0.5 text-[11px] text-foreground dark:bg-input-surface">
+                          <span
+                            className={cn(
+                              "size-1.5 shrink-0 rounded-full",
+                              step.done
+                                ? "bg-ok"
+                                : "bg-muted-foreground/60",
+                            )}
+                          />
+                          <span>
+                            {step.done
+                              ? homeI18n("onboardingStepDone")
+                              : homeI18n("onboardingStepPending")}
+                          </span>
+                        </span>
                         {step.id === "admin_auth" && step.totpActive && (
-                          <Badge
-                            variant="outline"
-                            className="gap-1 border-ok/30 bg-ok/10 text-[11px] font-medium text-ok"
-                          >
-                            <ShieldCheck className="size-3" />
+                          <span className="inline-flex items-center gap-1 rounded border border-ok/35 bg-surface-subtle px-1.5 py-0.5 text-[11px] font-medium text-ok dark:border-border dark:bg-input-surface dark:text-foreground">
+                            <ShieldCheck className="size-3 text-ok" />
                             {homeI18n("onboardingTotpBadge")}
-                          </Badge>
+                          </span>
                         )}
                       </div>
                       <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
@@ -1127,84 +1182,11 @@ export default function Home() {
         </section>
       )}
 
-      <TrafficPath
-        title={homeI18n("pathTitle")}
-        meta={pathMeta}
-        stages={stages}
-        health={health}
-        meters={meters}
-      />
-
-      {/* What needs doing comes before what is only read. */}
-      <section className="mt-4 overflow-hidden rounded-lg border border-border bg-card">
-        <div className="border-b border-border bg-surface-subtle px-4 py-2.5 sm:px-5">
-          <h2 className="region-label">{homeI18n("attention")}</h2>
-        </div>
-        {alerts.length === 0 ? (
-          hasMonitoredEntities ? (
-            <p className="flex items-center gap-2.5 px-4 py-3.5 text-[14px] text-secondary-foreground sm:px-5">
-              <CheckCircle2
-                className="size-4 shrink-0 text-ok"
-                strokeWidth={2}
-              />
-              {homeI18n("allClear")}
-            </p>
-          ) : (
-            <p className="flex items-center gap-2.5 px-4 py-3.5 text-[14px] text-muted-foreground sm:px-5">
-              <span
-                aria-hidden="true"
-                className="size-2 shrink-0 rounded-full bg-muted-foreground/50"
-              />
-              {homeI18n("allClearEmpty")}
-            </p>
-          )
-        ) : (
-          <ul className="divide-y divide-border-subtle">
-            {alerts.map((alert) => (
-              <li key={alert.key}>
-                <Link
-                  to={alert.to}
-                  className={cn(
-                    "flex items-center gap-3 px-4 py-2.5 transition-colors hover:bg-accent/60 sm:px-5",
-                    alert.tone === "down" && "bg-down/[0.06]",
-                  )}
-                >
-                  <span
-                    className={cn(
-                      "size-1.5 shrink-0 rounded-full",
-                      alert.tone === "down" ? "bg-down" : "bg-warn",
-                    )}
-                  />
-                  <span
-                    className="max-w-[40%] shrink-0 truncate text-[14px] font-medium text-card-foreground sm:max-w-[260px]"
-                    title={alert.name}
-                  >
-                    {alert.name}
-                  </span>
-                  <span
-                    className={cn(
-                      "min-w-0 flex-1 text-[14px] text-secondary-foreground",
-                      alert.key === "abnormal-exit"
-                        ? "break-words"
-                        : "truncate",
-                    )}
-                    title={alert.title || alert.message}
-                  >
-                    {alert.message}
-                  </span>
-                  <ChevronRight className="ml-auto size-3.5 shrink-0 text-muted-foreground/75" />
-                </Link>
-              </li>
-            ))}
-          </ul>
-        )}
-      </section>
-
       {portalSites.length > 0 && (
         <section className="mt-4 overflow-hidden rounded-lg border border-border bg-card">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-surface-subtle px-4 py-2.5 sm:px-5">
             <div className="flex items-center gap-2">
-              <LayoutGrid className="size-3.5 text-primary" />
+              <LayoutGrid className="size-3.5 text-signal" />
               <h2 className="region-label">{homeI18n("portalTitle")}</h2>
             </div>
             <span className="figure text-xs text-muted-foreground">
@@ -1246,7 +1228,7 @@ export default function Home() {
               return (
                 <div
                   key={`${locName}-${idx}`}
-                  className="flex min-w-0 flex-col justify-between gap-2.5 rounded-lg border border-border bg-surface-subtle/40 p-3.5 transition-colors hover:border-primary/45"
+                  className="flex min-w-0 flex-col justify-between gap-2.5 rounded-lg border border-border bg-surface-subtle/40 p-3.5 transition-colors hover:border-signal/50 dark:bg-input-surface/50"
                 >
                   <div className="flex min-w-0 items-start justify-between gap-2">
                     <div className="flex min-w-0 flex-1 items-center gap-2">
@@ -1273,18 +1255,19 @@ export default function Home() {
                       <Link
                         to={`${LOCATIONS}?name=${encodeURIComponent(locName)}`}
                         title={displayName}
-                        className="min-w-0 flex-1 truncate text-sm font-medium text-foreground hover:text-primary hover:underline"
+                        className="machine min-w-0 flex-1 truncate text-sm font-medium text-foreground hover:text-signal hover:underline"
                       >
                         {displayName}
                       </Link>
                     </div>
-                    <span
-                      className={cn(
-                        "inline-flex shrink-0 items-center rounded-full border px-2 py-0.5 text-[11px] font-medium",
-                        portalHealthClasses(healthState),
-                      )}
-                    >
-                      {homeI18n(healthLabelKey)}
+                    <span className="inline-flex shrink-0 items-center gap-1.5 rounded border border-border bg-card px-2 py-0.5 text-[11px] font-medium text-foreground dark:bg-input-surface">
+                      <span
+                        className={cn(
+                          "size-1.5 shrink-0 rounded-full",
+                          portalDotClass(healthState),
+                        )}
+                      />
+                      <span>{homeI18n(healthLabelKey)}</span>
                     </span>
                   </div>
 
@@ -1327,7 +1310,7 @@ export default function Home() {
                       target="_blank"
                       rel="noopener noreferrer"
                       title={safeUrl}
-                      className="machine inline-flex min-w-0 items-center gap-1.5 text-xs text-primary hover:underline"
+                      className="machine inline-flex min-w-0 items-center gap-1.5 text-xs text-signal hover:underline"
                     >
                       <span className="min-w-0 truncate">{safeUrl}</span>
                       <ExternalLink className="size-3 shrink-0" />
@@ -1340,151 +1323,329 @@ export default function Home() {
         </section>
       )}
 
-      <TrafficPanel />
-
-      <div className="mt-4 grid items-start gap-4 md:grid-cols-2 xl:grid-cols-3">
-        {entityCards.map((item) => (
-          <div
-            key={item.title}
-            className="flex flex-col overflow-hidden rounded-lg border border-border bg-card transition-colors hover:border-primary/45"
-          >
-            <div className="flex items-center justify-between gap-2 border-b border-border bg-surface-subtle px-4 py-2.5">
-              <Link
-                to={item.path}
-                className="region-label transition-colors hover:text-foreground"
-              >
-                {item.title}
-              </Link>
-              <div className="flex items-center gap-2">
-                <span className="figure text-[13px] text-muted-foreground">
-                  <span className="font-medium text-foreground">
-                    {item.count.toLocaleString()}
-                  </span>{" "}
-                  {item.unit}
-                </span>
-                {!basicInfo.read_only && (
-                  <Link
-                    to={`${item.path}?name=*`}
-                    aria-label={`+ ${item.title}`}
-                    className="inline-flex size-6 items-center justify-center rounded border border-border bg-card text-muted-foreground transition-colors hover:border-primary/50 hover:text-foreground"
+      {/* Bottom 12-Column Asymmetric Split (8 Left / 4 Right) */}
+      <section className="mt-4 grid grid-cols-1 items-start gap-4 xl:grid-cols-12">
+        {/* Left Column (8 cols): Quick Start + Configured Core Entities */}
+        <div className="min-w-0 space-y-4 xl:col-span-8">
+          {!basicInfo.read_only && (
+            <Card className="border-border">
+              <CardHeader className="flex flex-row items-center justify-between border-b bg-surface-subtle px-4 py-3 sm:px-5">
+                <div className="min-w-0">
+                  <h2 className="region-label">
+                    {homeI18n("quickStartTitle")}
+                  </h2>
+                  <p className="mt-0.5 text-xs text-muted-foreground">
+                    {homeI18n("quickStartDesc")}
+                  </p>
+                </div>
+                <Sparkles className="size-4 shrink-0 text-signal" />
+              </CardHeader>
+              <CardContent className="grid grid-cols-1 gap-3 p-4 sm:p-5 md:grid-cols-3">
+                <div className="flex min-w-0 flex-col justify-between gap-3 rounded-lg border border-border bg-surface-subtle/60 p-3.5 dark:bg-input-surface/70">
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-2 text-sm font-medium text-foreground">
+                      <Globe className="size-4 shrink-0 text-signal" />
+                      <span className="truncate">
+                        {homeI18n("quickStartProxyTitle")}
+                      </span>
+                    </div>
+                    <p className="text-xs leading-relaxed text-muted-foreground">
+                      {homeI18n("quickStartProxyDesc")}
+                    </p>
+                  </div>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="w-full cursor-pointer"
+                    onClick={() => {
+                      setWizardScenario("proxy");
+                      setWizardOpen(true);
+                    }}
                   >
-                    <Plus className="size-3.5" />
-                  </Link>
+                    {homeI18n("quickStartProxyCta")}
+                  </Button>
+                </div>
+
+                <div className="flex min-w-0 flex-col justify-between gap-3 rounded-lg border border-border bg-surface-subtle/60 p-3.5 dark:bg-input-surface/70">
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-2 text-sm font-medium text-foreground">
+                      <FolderOpen className="size-4 shrink-0 text-signal" />
+                      <span className="truncate">
+                        {homeI18n("quickStartStaticTitle")}
+                      </span>
+                    </div>
+                    <p className="text-xs leading-relaxed text-muted-foreground">
+                      {homeI18n("quickStartStaticDesc")}
+                    </p>
+                  </div>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="w-full cursor-pointer"
+                    onClick={() => {
+                      setWizardScenario("static");
+                      setWizardOpen(true);
+                    }}
+                  >
+                    {homeI18n("quickStartStaticCta")}
+                  </Button>
+                </div>
+
+                <div className="flex min-w-0 flex-col justify-between gap-3 rounded-lg border border-border bg-surface-subtle/60 p-3.5 dark:bg-input-surface/70">
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-2 text-sm font-medium text-foreground">
+                      <FileUp className="size-4 shrink-0 text-signal" />
+                      <span className="truncate">
+                        {homeI18n("quickStartImportTitle")}
+                      </span>
+                    </div>
+                    <p className="text-xs leading-relaxed text-muted-foreground">
+                      {homeI18n("quickStartImportDesc")}
+                    </p>
+                  </div>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="w-full cursor-pointer"
+                    asChild
+                  >
+                    <Link to={`${CONFIG}?tab=import&format=nginx`}>
+                      {homeI18n("quickStartImportCta")}
+                    </Link>
+                  </Button>
+                </div>
+              </CardContent>
+            </Card>
+          )}
+
+          {/* Configured Core Entities Table Card */}
+          <Card className="overflow-hidden border-border">
+            <CardHeader className="flex flex-row items-center justify-between gap-2 border-b bg-surface-subtle px-4 py-3 sm:px-5">
+              <h2 className="region-label">{homeI18n("coreEntitiesTitle")}</h2>
+              <div className="flex items-center gap-2.5">
+                <span className="machine text-xs text-muted-foreground">
+                  {homeI18n("coreEntitiesLoaded", {
+                    count: coreEntities.length,
+                  })}
+                </span>
+                {coreEntities.length > 10 && (
+                  <button
+                    type="button"
+                    onClick={() => setShowAllEntities((prev) => !prev)}
+                    className="cursor-pointer text-xs font-medium text-signal hover:underline"
+                  >
+                    {showAllEntities
+                      ? homeI18n("entityShowLess")
+                      : homeI18n("entityShowAll", {
+                          count: coreEntities.length,
+                        })}
+                  </button>
                 )}
               </div>
-            </div>
-            {item.summary.length > 0 ? (
-              <ul className="flex-1 divide-y divide-border-subtle px-4">
-                {item.summary.slice(0, 4).map((entry) => (
-                  <li key={entry.name}>
-                    <Link
-                      to={entry.link}
-                      className="-mx-4 flex items-center justify-between gap-2 px-4 py-2 text-[13px] transition-colors hover:bg-accent/60"
-                    >
-                      <span
-                        className={cn(
-                          "max-w-[50%] shrink-0 truncate font-medium text-foreground",
-                          entry.nameClass,
-                        )}
-                        title={entry.name}
+            </CardHeader>
+            <CardContent className="p-0">
+              {coreEntities.length === 0 ? (
+                <div className="px-4 py-6 text-sm text-muted-foreground sm:px-5">
+                  <Link
+                    to={SERVERS}
+                    className="underline-offset-2 hover:text-signal hover:underline"
+                  >
+                    {homeI18n("configureHint")}
+                  </Link>
+                </div>
+              ) : (
+                <>
+                  <div className="divide-y divide-border-subtle sm:hidden">
+                    {visibleCoreEntities.map((row) => (
+                      <Link
+                        key={row.key}
+                        to={row.link}
+                        className="flex min-w-0 flex-col gap-1 px-4 py-3 transition-colors hover:bg-accent/50"
                       >
-                        {entry.name}
-                      </span>
-                      <span
-                        className={cn(
-                          "machine flex min-w-0 items-center gap-1.5",
-                          entry.valueTone === "down"
-                            ? "font-medium text-down"
-                            : entry.valueTone === "warn"
-                              ? "font-medium text-warn"
-                              : "text-secondary-foreground",
-                        )}
-                        title={entry.valueTitle || entry.value}
-                      >
-                        {entry.valueTone && (
+                        <div className="flex min-w-0 items-center justify-between gap-2">
                           <span
-                            className={cn(
-                              "size-1.5 shrink-0 rounded-full",
-                              entry.valueTone === "down"
-                                ? "bg-down"
-                                : "bg-warn",
-                            )}
-                          />
-                        )}
-                        <span className="truncate">{entry.value}</span>
+                            title={row.name}
+                            className="machine min-w-0 flex-1 truncate text-sm font-medium text-foreground"
+                          >
+                            {row.name}
+                          </span>
+                          <span className="inline-flex shrink-0 items-center gap-1.5 text-xs text-foreground">
+                            <span
+                              className={cn(
+                                "size-1.5 shrink-0 rounded-full",
+                                statusDotClass(row.statusTone),
+                              )}
+                            />
+                            <span>{row.statusText}</span>
+                          </span>
+                        </div>
+                        <div className="flex min-w-0 items-center justify-between gap-2 text-xs text-muted-foreground">
+                          <span className="shrink-0">{row.type}</span>
+                          <span
+                            title={row.summary}
+                            className="machine min-w-0 truncate text-right"
+                          >
+                            {row.summary}
+                          </span>
+                        </div>
+                      </Link>
+                    ))}
+                  </div>
+
+                  <div className="hidden overflow-x-auto sm:block">
+                    <Table className="table-fixed">
+                      <colgroup>
+                        <col className="w-[28%]" />
+                        <col className="w-[16%]" />
+                        <col className="w-[36%]" />
+                        <col className="w-[20%]" />
+                      </colgroup>
+                      <TableHeader className="bg-surface-subtle/75 dark:bg-surface-subtle/40">
+                        <TableRow className="hover:bg-transparent">
+                          <TableHead className="px-4 sm:px-5">
+                            {homeI18n("entityColName")}
+                          </TableHead>
+                          <TableHead className="px-3">
+                            {homeI18n("entityColType")}
+                          </TableHead>
+                          <TableHead className="px-3">
+                            {homeI18n("entityColSummary")}
+                          </TableHead>
+                          <TableHead className="px-4 text-right sm:px-5">
+                            {homeI18n("entityColStatus")}
+                          </TableHead>
+                        </TableRow>
+                      </TableHeader>
+                      <TableBody>
+                        {visibleCoreEntities.map((row) => (
+                          <TableRow
+                            key={row.key}
+                            className="transition-colors hover:bg-accent/50"
+                          >
+                            <TableCell className="px-4 py-2.5 sm:px-5">
+                              <Link
+                                to={row.link}
+                                title={row.name}
+                                className="machine block w-full truncate text-[13px] font-medium text-foreground hover:text-signal hover:underline"
+                              >
+                                {row.name}
+                              </Link>
+                            </TableCell>
+                            <TableCell className="px-3 py-2.5 text-xs text-muted-foreground">
+                              {row.type}
+                            </TableCell>
+                            <TableCell
+                              title={row.summary}
+                              className="machine truncate px-3 py-2.5 text-xs text-secondary-foreground"
+                            >
+                              {row.summary}
+                            </TableCell>
+                            <TableCell className="px-4 py-2.5 text-right sm:px-5">
+                              <span
+                                title={row.statusText}
+                                className="inline-flex max-w-full items-center justify-end gap-1.5 text-xs text-foreground"
+                              >
+                                <span
+                                  className={cn(
+                                    "size-1.5 shrink-0 rounded-full",
+                                    statusDotClass(row.statusTone),
+                                  )}
+                                />
+                                <span className="truncate">
+                                  {row.statusText}
+                                </span>
+                              </span>
+                            </TableCell>
+                          </TableRow>
+                        ))}
+                      </TableBody>
+                    </Table>
+                  </div>
+                </>
+              )}
+            </CardContent>
+          </Card>
+        </div>
+
+        {/* Right Column (4 cols): Runtime & Build Metadata */}
+        <Card className="min-w-0 border-border xl:col-span-4">
+          <CardHeader className="flex flex-row items-center justify-between gap-2 border-b bg-surface-subtle px-4 py-3 sm:px-5">
+            <h2 className="region-label">{homeI18n("runtimeBuildTitle")}</h2>
+            <Cpu className="size-4 shrink-0 text-muted-foreground" />
+          </CardHeader>
+          <CardContent className="space-y-4 p-4 sm:p-5">
+            {runtimeRows.length > 0 && (
+              <div className="divide-y divide-border-subtle text-[13px]">
+                {runtimeRows.map((item) => (
+                  <div
+                    key={item.key}
+                    className="flex min-w-0 items-center justify-between gap-3 py-2 first:pt-0 last:pb-0"
+                  >
+                    <span className="shrink-0 text-xs text-muted-foreground">
+                      {item.label}
+                    </span>
+                    {item.codeTag ? (
+                      <span
+                        title={item.value}
+                        className="machine min-w-0 truncate rounded border border-border bg-surface-subtle px-2 py-0.5 text-xs font-medium text-foreground dark:bg-input-surface"
+                      >
+                        {item.value}
                       </span>
-                    </Link>
-                  </li>
+                    ) : (
+                      <span
+                        title={item.value}
+                        className="machine min-w-0 truncate text-right text-xs font-medium text-card-foreground"
+                      >
+                        {item.value}
+                      </span>
+                    )}
+                  </div>
                 ))}
-                {item.summary.length > 4 && (
-                  <li>
-                    <Link
-                      to={item.path}
-                      className="figure -mx-4 block px-4 py-2 text-[13px] text-muted-foreground transition-colors hover:bg-accent/60 hover:text-primary"
-                    >
-                      +{item.summary.length - 4}
-                    </Link>
-                  </li>
-                )}
-              </ul>
-            ) : (
-              <div className="flex flex-1 items-center px-4 py-4">
-                <Link
-                  to={item.path}
-                  className="text-[13px] text-muted-foreground underline-offset-2 hover:text-primary hover:underline"
-                >
-                  {homeI18n("configureHint")}
-                </Link>
               </div>
             )}
-          </div>
-        ))}
-      </div>
 
-      {runtimeVisible.length > 0 && (
-        <section className="mt-4 overflow-hidden rounded-lg border border-border bg-card">
-          <div className="border-b border-border bg-surface-subtle px-4 py-2.5 sm:px-5">
-            <h2 className="region-label">{homeI18n("runtime")}</h2>
-          </div>
-          <div className="grid grid-cols-1 gap-px bg-border-subtle text-[13px] sm:grid-cols-2 lg:grid-cols-3">
-            {runtimeVisible.map((item, idx) => {
-              const isLast = idx === runtimeVisible.length - 1;
-              const spanClass = isLast
-                ? cn(
-                    runtimeVisible.length % 2 === 1 && "sm:col-span-2",
-                    runtimeVisible.length % 3 === 1
-                      ? "lg:col-span-3"
-                      : runtimeVisible.length % 3 === 2
-                        ? "lg:col-span-2"
-                        : "lg:col-span-1",
-                  )
-                : undefined;
-              return (
-                <div
-                  key={item.name}
-                  className={cn(
-                    "flex min-w-0 items-center justify-between gap-3 bg-card px-4 py-2 sm:px-5",
-                    spanClass,
-                  )}
-                >
-                  <span className="shrink-0 text-muted-foreground">
-                    {homeI18n(item.name)}
-                  </span>
-                  <span
-                    className={cn(
-                      "figure min-w-0 truncate text-right font-medium text-card-foreground",
-                      item.value === "—" && "font-normal text-muted-foreground",
-                    )}
-                    title={item.value !== "—" ? item.value : undefined}
-                  >
-                    {item.value}
-                  </span>
+            {basicInfo.features.length > 0 && (
+              <div className="space-y-2 border-t border-border pt-3">
+                <div className="text-xs font-medium text-muted-foreground">
+                  {homeI18n("buildFeaturesLabel")}
                 </div>
-              );
-            })}
-          </div>
-        </section>
-      )}
+                <div className="flex flex-wrap gap-1.5">
+                  {basicInfo.features.map((feat) => (
+                    <span
+                      key={feat}
+                      className="machine rounded border border-border bg-surface-subtle px-2 py-0.5 text-[11px] font-medium text-foreground dark:bg-input-surface"
+                    >
+                      {feat}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {builtinPlugins.length > 0 && (
+              <div className="space-y-2 border-t border-border pt-3">
+                <div className="text-xs font-medium text-muted-foreground">
+                  {homeI18n("builtinPluginsLabel")}
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {builtinPlugins.map((plugin) => (
+                    <span
+                      key={plugin.name}
+                      title={`${plugin.category} (${plugin.step})`}
+                      className="machine rounded border border-signal/35 bg-signal/10 px-2 py-0.5 text-[11px] font-medium text-foreground"
+                    >
+                      {plugin.name}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+          </CardContent>
+        </Card>
+      </section>
     </PageShell>
   );
 }

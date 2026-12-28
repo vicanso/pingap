@@ -40,6 +40,9 @@
   --color-popover: hsl(var(--popover));
   --color-popover-foreground: hsl(var(--popover-foreground));
 
+  --color-signal: hsl(var(--signal));
+  --color-signal-foreground: hsl(var(--signal-foreground));
+
   --color-primary: hsl(var(--primary));
   --color-primary-foreground: hsl(var(--primary-foreground));
 
@@ -123,90 +126,95 @@
    * health keeps its own green, amber and red.
    */
   :root {
-    --background: 212 26% 94%;
-    --canvas: 210 25% 98%;
+    /* Light theme (pingap-admin): cool slate-blue outer frame -> crisp white inset sheet & cards. */
+    --background: 212 35% 93.5%;
+    --canvas: 210 33% 99%;
     --card: 0 0% 100%;
-    --surface-subtle: 210 24% 96.5%;
-    --input-surface: 210 25% 97.6%;
-    --foreground: 220 26% 10%;
-    --card-foreground: 220 26% 10%;
+    --surface-subtle: 212 52% 95.9%;
+    --input-surface: 212 45% 96.8%;
+    --foreground: 207 20% 11%;
+    --card-foreground: 207 20% 11%;
     --popover: 0 0% 100%;
-    --popover-foreground: 220 26% 10%;
+    --popover-foreground: 207 20% 11%;
     --primary: 193 82% 31%;
     --primary-foreground: 0 0% 100%;
-    --secondary: 212 22% 93%;
-    --secondary-foreground: 220 22% 18%;
-    --muted: 212 22% 94.5%;
-    --muted-foreground: 215 15% 40%;
-    --accent: 210 22% 92.5%;
-    --accent-foreground: 220 26% 10%;
-    --destructive: 356 72% 46%;
+    --signal: 193 82% 31%;
+    --signal-foreground: 0 0% 100%;
+    --secondary: 212 28% 91.5%;
+    --secondary-foreground: 205 15% 24%;
+    --muted: 212 32% 93.5%;
+    --muted-foreground: 202 10% 38%;
+    --accent: 212 28% 91%;
+    --accent-foreground: 207 20% 11%;
+    --destructive: 0 75% 42%;
     --destructive-foreground: 0 0% 100%;
-    --border: 214 20% 85%;
-    --border-subtle: 214 20% 90%;
-    --input: 214 20% 62%;
+    --border: 210 18% 82%;
+    --border-subtle: 212 24% 89%;
+    --input: 206 15% 74%;
     --ring: 193 82% 31%;
-    --ok: 152 68% 27%;
-    --warn: 32 92% 28%;
-    --down: 356 72% 46%;
-    --chart-1: 193 82% 34%;
-    --chart-2: 214 70% 48%;
-    --chart-3: 38 87% 36%;
-    --chart-4: 26 83% 34%;
-    --chart-5: 356 72% 46%;
-    /* 8px cards and controls; the sheet itself takes 16px. */
+    --ok: 156 89% 23%;
+    --warn: 26 96% 35%;
+    --down: 0 75% 42%;
+    --chart-1: 193 82% 31%;
+    --chart-2: 210 24% 44%;
+    --chart-3: 24 95% 34%;
+    --chart-4: 214 70% 48%;
+    --chart-5: 0 75% 42%;
+    /* 8px cards and controls; the sheet itself takes 12px-16px. */
     --radius: 0.5rem;
-    --sidebar-background: 212 26% 94%;
-    --sidebar-foreground: 216 18% 30%;
+    --sidebar-background: 212 35% 93.5%;
+    --sidebar-foreground: 202 12% 28%;
     --sidebar-primary: 193 82% 31%;
     --sidebar-primary-foreground: 0 0% 100%;
-    --sidebar-accent: 212 24% 89%;
-    --sidebar-accent-foreground: 220 26% 10%;
-    --sidebar-border: 214 20% 85%;
+    --sidebar-accent: 212 28% 90%;
+    --sidebar-accent-foreground: 207 20% 11%;
+    --sidebar-border: 210 18% 83%;
     --sidebar-ring: 193 82% 31%;
   }
 
   .dark {
-    /* Three-tier cool-graphite palette: frame -> sheet canvas -> elevated card. */
-    --background: 222 26% 5.5%;
-    --canvas: 220 23% 8.5%;
-    --card: 218 22% 11.8%;
-    --surface-subtle: 218 22% 14.2%;
-    --input-surface: 221 25% 7.5%;
-    --foreground: 210 25% 96.5%;
-    --card-foreground: 210 25% 96.5%;
-    --popover: 218 24% 12.8%;
-    --popover-foreground: 210 25% 96.5%;
-    --primary: 191 84% 54%;
-    --primary-foreground: 222 35% 7%;
-    --secondary: 218 20% 16.5%;
-    --secondary-foreground: 210 22% 92%;
-    --muted: 218 20% 15%;
-    --muted-foreground: 215 15% 70%;
-    --accent: 218 20% 17.5%;
-    --accent-foreground: 210 25% 96.5%;
-    --destructive: 352 78% 62%;
+    /* Carbon Telemetry Console: pure neutral carbon-blacks + cold white CTAs + Rust signal orange. */
+    --background: 240 5% 4.1%;
+    --canvas: 240 6% 7.1%;
+    --card: 240 6% 10%;
+    --surface-subtle: 240 5% 12.8%;
+    --input-surface: 240 6% 6.9%;
+    --foreground: 240 5% 95.9%;
+    --card-foreground: 240 5% 95.9%;
+    --popover: 240 6% 11.4%;
+    --popover-foreground: 240 5% 95.9%;
+    --primary: 240 5% 95.9%;
+    --primary-foreground: 240 6% 4.1%;
+    --signal: 27 79% 52%;
+    --signal-foreground: 0 0% 100%;
+    --secondary: 240 5% 14.9%;
+    --secondary-foreground: 240 5% 83.9%;
+    --muted: 240 5% 13.5%;
+    --muted-foreground: 240 4% 58%;
+    --accent: 240 5% 15.5%;
+    --accent-foreground: 240 5% 95.9%;
+    --destructive: 0 84% 60%;
     --destructive-foreground: 0 0% 100%;
-    --border: 217 19% 21%;
-    --border-subtle: 218 19% 17%;
-    --input: 217 22% 32%;
-    --ring: 191 84% 54%;
-    --ok: 152 62% 52%;
-    --warn: 38 90% 60%;
-    --down: 352 80% 66%;
-    --chart-1: 191 84% 54%;
-    --chart-2: 213 78% 64%;
-    --chart-3: 43 92% 62%;
-    --chart-4: 22 90% 62%;
-    --chart-5: 352 80% 66%;
-    --sidebar-background: 222 26% 5.5%;
-    --sidebar-foreground: 215 16% 72%;
-    --sidebar-primary: 191 84% 54%;
-    --sidebar-primary-foreground: 222 35% 7%;
-    --sidebar-accent: 218 22% 14.5%;
-    --sidebar-accent-foreground: 210 25% 97%;
-    --sidebar-border: 217 19% 19%;
-    --sidebar-ring: 191 84% 54%;
+    --border: 240 5% 16.5%;
+    --border-subtle: 240 5% 13.7%;
+    --input: 240 5% 21%;
+    --ring: 240 4% 58%;
+    --ok: 142 71% 45%;
+    --warn: 38 92% 50%;
+    --down: 0 84% 60%;
+    --chart-1: 27 79% 52%;
+    --chart-2: 210 6% 78%;
+    --chart-3: 38 92% 55%;
+    --chart-4: 27 79% 52%;
+    --chart-5: 0 84% 60%;
+    --sidebar-background: 240 5% 4.1%;
+    --sidebar-foreground: 240 4% 64%;
+    --sidebar-primary: 27 79% 52%;
+    --sidebar-primary-foreground: 0 0% 100%;
+    --sidebar-accent: 240 6% 10.5%;
+    --sidebar-accent-foreground: 240 5% 95.9%;
+    --sidebar-border: 240 5% 14.5%;
+    --sidebar-ring: 240 4% 58%;
   }
 }
 
@@ -346,6 +354,20 @@
      line up. */
   .figure {
     font-variant-numeric: tabular-nums;
+  }
+
+  /* Subtle 32px technical grid backdrop for the login route. */
+  .bg-login-grid {
+    background-image:
+      linear-gradient(to right, hsl(var(--border) / 0.35) 1px, transparent 1px),
+      linear-gradient(to bottom, hsl(var(--border) / 0.35) 1px, transparent 1px);
+    background-size: 32px 32px;
+  }
+
+  .dark .bg-login-grid {
+    background-image:
+      linear-gradient(to right, hsl(var(--border) / 0.28) 1px, transparent 1px),
+      linear-gradient(to bottom, hsl(var(--border) / 0.28) 1px, transparent 1px);
   }
 }
 

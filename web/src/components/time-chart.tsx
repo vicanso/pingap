@@ -9,10 +9,14 @@ export interface ChartSeries {
   className: string;
   /** Filled under the line, faintly. */
   area?: boolean;
+  /** Dashed stroke for secondary/percentile overlays. */
+  dashed?: boolean;
 }
 
 interface TimeChartProps {
   title: string;
+  /** Hide the top title row when the surrounding card supplies its own header. */
+  hideTitle?: boolean;
   /** The start of each point, in seconds since the epoch. */
   times: number[];
   series: ChartSeries[];
@@ -86,6 +90,7 @@ function formatPointTime(
  */
 export function TimeChart({
   title,
+  hideTitle = false,
   times,
   series,
   format,
@@ -201,26 +206,37 @@ export function TimeChart({
 
   return (
     <div className="flex flex-col gap-2">
-      <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
-        <h3 className="region-label">{title}</h3>
-        <span className="figure text-[12px] text-muted-foreground">{time}</span>
-      </div>
-      <div className="flex flex-wrap gap-x-4 gap-y-1 text-[12px]">
-        {series.map((item, idx) => {
-          const displayValue =
-            hovered !== null
-              ? (item.values[hovered] ?? 0)
-              : (defaultValues?.[idx] ?? item.values[lastIndex] ?? 0);
-          return (
-            <span key={item.key} className="flex items-center gap-1.5">
-              <span
-                className={cn("size-2 rounded-full bg-current", item.className)}
-              />
-              <span className="text-muted-foreground">{item.label}</span>
-              <span className="figure font-medium">{format(displayValue)}</span>
-            </span>
-          );
-        })}
+      {!hideTitle && (
+        <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
+          <h3 className="region-label">{title}</h3>
+          <span className="figure text-[12px] text-muted-foreground">{time}</span>
+        </div>
+      )}
+      <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 text-[12px]">
+        <div className="flex flex-wrap gap-x-4 gap-y-1">
+          {series.map((item, idx) => {
+            const displayValue =
+              hovered !== null
+                ? (item.values[hovered] ?? 0)
+                : (defaultValues?.[idx] ?? item.values[lastIndex] ?? 0);
+            return (
+              <span key={item.key} className="flex items-center gap-1.5">
+                <span
+                  className={cn("size-2 rounded-full bg-current", item.className)}
+                />
+                <span className="text-muted-foreground">{item.label}</span>
+                <span className="figure font-medium">
+                  {format(displayValue)}
+                </span>
+              </span>
+            );
+          })}
+        </div>
+        {hideTitle && time && (
+          <span className="figure text-[11.5px] text-muted-foreground">
+            {time}
+          </span>
+        )}
       </div>
       <div>
         {/* The top of the scale in a lane of its own: laid over the plot,
@@ -281,6 +297,7 @@ export function TimeChart({
                   fill="none"
                   stroke="currentColor"
                   strokeWidth={1.5}
+                  strokeDasharray={item.dashed ? "4 3" : undefined}
                   strokeLinejoin="round"
                   vectorEffect="non-scaling-stroke"
                 />

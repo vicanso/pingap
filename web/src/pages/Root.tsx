@@ -30,7 +30,6 @@ const DevBreakUiBar = import.meta.env.DEV
   ? lazy(() => import("@/dev/break-ui-bar"))
   : null;
 
-/** Brand row lives under SidebarProvider so it can close the mobile sheet. */
 function BrandHeader({
   showBrand,
   initialized,
@@ -47,10 +46,12 @@ function BrandHeader({
     }
     goToHome();
   };
-  // The dashboard has no nav entry — it is reached through this row — so
-  // without this the console showed no "you are here" at all on its own
-  // landing page.
   const onDashboard = useLocation().pathname === HOME;
+  const formattedVersion = version
+    ? version.startsWith("v")
+      ? version
+      : `v${version}`
+    : "";
 
   return (
     <SidebarHeader
@@ -62,7 +63,7 @@ function BrandHeader({
       <div
         className={
           showBrand
-            ? "flex h-full items-center gap-1.5 px-3"
+            ? "flex h-full items-center gap-2 px-3"
             : "flex h-full w-full items-center justify-center"
         }
       >
@@ -71,45 +72,40 @@ function BrandHeader({
           variant="ghost"
           aria-current={onDashboard ? "page" : undefined}
           className={cn(
-            "size-8 shrink-0 cursor-pointer rounded-md",
-            onDashboard && "bg-sidebar-primary/12 hover:bg-sidebar-primary/18",
+            "size-7 shrink-0 cursor-pointer rounded-lg border border-sidebar-border bg-card p-0 hover:bg-sidebar-accent dark:bg-surface-subtle",
+            onDashboard && "border-sidebar-primary/45",
           )}
           onClick={goHome}
         >
           <img
-            width={20}
-            height={20}
+            width={18}
+            height={18}
             src={Logo}
             alt="Pingap"
-            className="rounded-md"
+            className="rounded-sm"
           />
         </Button>
         {showBrand && (
           <button
             type="button"
-            className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left"
+            className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left"
             onClick={(e) => {
               e.preventDefault();
               goHome();
             }}
           >
-            <span
-              className={cn(
-                "shrink-0 text-base font-semibold tracking-tight",
-                onDashboard ? "text-sidebar-primary" : "text-foreground",
-              )}
-            >
+            <span className="shrink-0 text-base font-semibold tracking-tight text-foreground">
               Pingap
             </span>
             {!initialized && (
               <LoaderCircle className="h-3.5 w-3.5 shrink-0 animate-spin text-muted-foreground" />
             )}
-            {version && (
+            {formattedVersion && (
               <span
-                className="machine min-w-0 max-w-[104px] truncate rounded-full bg-sidebar-accent px-2 py-0.5 text-[11px] font-medium text-muted-foreground"
-                title={version}
+                className="machine ml-auto min-w-0 max-w-[104px] truncate rounded border border-sidebar-border bg-card px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground dark:bg-surface-subtle"
+                title={formattedVersion}
               >
-                {version}
+                {formattedVersion}
               </span>
             )}
           </button>
@@ -200,10 +196,10 @@ export default function Root() {
             ) : undefined
           }
         />
-        {/* The sheet: inset 8px from the window's right and bottom edges,
-            a 1px edge, 16px corners, no shadow. On a phone or a tablet the
+        {/* The sheet: inset from the window's right and bottom edges,
+            a 1px edge, rounded corners, no shadow. On a phone or a tablet the
             frame goes and the sheet is the screen. */}
-        <div className="flex min-h-0 flex-1 flex-col overflow-hidden border-t border-border bg-canvas lg:mx-2 lg:mb-2 lg:rounded-2xl lg:border">
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden border-t border-border bg-canvas lg:mr-3 lg:mb-3 lg:ml-0.5 lg:rounded-xl lg:border">
           {basicInfo.admin_insecure_http && !insecureBannerDismissed && (
             <div
               role="alert"

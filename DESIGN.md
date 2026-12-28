@@ -9,8 +9,8 @@ This document captures the visual language, layout resilience rules, mobile-nati
 ## Surfaces
 
 - **Framed sheet over three luminance tiers, flat at rest.**
-  The sidebar and top bar share one low-chroma frame (`--background`), every page sits on an inset sheet (`--canvas`, `lg:rounded-2xl lg:border` in `web/src/pages/Root.tsx`), and data groups lift onto cards (`--card`). *Inferred:* an operations console is scanned for hours; depth comes from one tone step and hairline borders rather than drop shadows or glass effects at rest.
-  <!-- 2026-11-28: existing design comment in web/src/index.css + web/src/pages/Root.tsx -->
+  The sidebar and top bar share one low-chroma frame (`--background`), every page sits on an inset sheet (`--canvas`, `lg:rounded-xl lg:border` in `web/src/pages/Root.tsx`), and data groups lift onto cards (`--card`). *Inferred:* an operations console is scanned for hours; depth comes from one tone step and hairline borders rather than drop shadows or glass effects at rest.
+  <!-- 2026-12-28: aligned with Carbon Telemetry Console / pingap-admin dual theme sheet geometry -->
 
 - **Inputs stay recessed until focused, never white-on-white at rest in dark mode.**
   Fields use `bg-input-surface` and `focus-visible:bg-card` (`web/src/components/ui/input.tsx`, `textarea.tsx`, `select.tsx`). *Inferred:* dense forms need clear field boundaries without thick outlines.
@@ -40,13 +40,15 @@ This document captures the visual language, layout resilience rules, mobile-nati
 
 ## Color
 
-- **Chrome stays neutral; color belongs to telemetry and health states.**
-  Primary focus and charts use the teal accent (`--chart-1`, `--primary`), while operational health uses strictly separated tokens (`--ok` green, `--warn` amber, `--down` red) so chart series are never mistaken for health status (`web/src/index.css`).
-  <!-- 2026-11-28: existing comment in web/src/index.css -->
+- **Dual-theme telemetry polarity: Light (`pingap-admin`) & Dark (`Carbon Telemetry Console`).**
+  - **Light theme** pairs a cool slate-blue outer frame (`--background: 212 35% 93.5%`, `#e8eef5`) and subtle slate surfaces (`--surface-subtle: 212 52% 95.9%`) with crisp off-white canvas (`--canvas`), pure white cards (`--card`), and cyan-teal primary & signal accent (`--primary` / `--signal: 193 82% 31%`, `#0e7490`).
+  - **Dark theme** uses pure neutral carbon layers (`--background: 240 5% 4.1%`, `#0a0a0b` frame; `--canvas: 240 6% 7.1%`; `--card: 240 6% 10%`), high-contrast cold-white primary CTAs (`--primary: 240 5% 95.9%` on `--primary-foreground: 240 6% 4.1%`), and Rust signal orange (`--signal: 27 79% 52%`) reserved for active section indicators, toggle tracks (`Switch`), sidebar active rails, and high-attention focus chrome.
+  - **Status punctuation**: health and operational status use `6px` (`size-1.5`) semantic dots (`--ok` green, `--warn` amber, `--down` red) paired with plain text rather than pastel background pills, keeping chart series hue (`--chart-1`) independent from health state (`web/src/index.css`).
+  <!-- 2026-12-28: dual-theme Stitch Carbon Telemetry Console + pingap-admin tokens -->
 
 - **Pre-paint `theme-color` and `background-color` stay synced with `--background`.**
-  `web/index.html` and `web/src/components/theme-provider.tsx` maintain matching light (`#eceff4` / `hsl(212, 26%, 94%)`) and dark (`#0a0d12` / `hsl(222, 26%, 5.5%)`) values on both `<html>` and `<meta name="theme-color">`, including live updates when manual theme toggles override `system`. *Inferred:* browser chrome seams and first-paint flashes break the native app frame feel on mobile and desktop.
-  <!-- 2026-11-28: mobile-native pass in web/index.html + theme-provider.tsx -->
+  `web/index.html` and `web/src/components/theme-provider.tsx` maintain matching light (`#e8eef5` / `hsl(212, 35%, 93.5%)`) and dark (`#0a0a0b` / `hsl(240, 5%, 4.1%)`) values on both `<html>` and `<meta name="theme-color">`, including live updates when manual theme toggles override `system`. *Inferred:* browser chrome seams and first-paint flashes break the native app frame feel on mobile and desktop.
+  <!-- 2026-12-28: updated pre-paint theme-color and surface hexes in web/index.html + theme-provider.tsx -->
 
 ---
 
@@ -97,6 +99,11 @@ This document captures the visual language, layout resilience rules, mobile-nati
 - **Fold multi-column tables into 2-line mobile rows (`ConfigEntityList`, `TrafficPanel`) or stacked cards (`Diagnostics` `Recent Events`).**
   Keep desktop `<Table>` inside `hidden sm:block` / `hidden md:block` and render compact `sm:hidden` 2-line rows or `md:hidden` stacked cards on small viewports, align parallel desktop tables with `table-fixed` + shared `<colgroup>` widths (`traffic-panel.tsx`), right-align numeric columns (`.figure text-right`), and set `whitespace-normal break-words` on unwrapped log/error message cells (`Diagnostics.tsx`). Why: 6–8 column tables clipped mid-character at `320px`/`390px` (and `Streams` / `Recent Events` overflowed at `1440px`).
   <!-- 2026-11-28: responsive table pass in config-entity-list.tsx, traffic-panel.tsx, Diagnostics.tsx -->
+
+- **Responsive split workspaces adapt without duplicating dialog trees (`Sites`, `Locations`).**
+  - In `web/src/pages/Sites.tsx`, site editing renders a single mounted `EditSiteDialogContent` instance inside a sticky right `<aside>` on `xl+` viewports (`useIsXlDesktop`) and inside a `<Sheet>` drawer below `xl`, closing the `<Sheet>` before opening secondary dialogs (`PluginPresetDialog`, delete confirmation).
+  - In `web/src/pages/Locations.tsx`, desktop (`lg+`, `!useIsCompact()`) pairs an Associated Listeners strip (`Servers & Streams` filter cards) with a 12-column Priority Route List + Route Inspector / `ExForm` master-detail split, while compact viewports (`< 1024px`) retain list-to-detail URL navigation (`?name=...` with `backTo`).
+  <!-- 2026-12-28: Sites docked inspector + Locations desktop master-detail layout -->
 
 - **`ExForm` sections sum cleanly to multiples of the 6-column desktop grid (`span` 2 / 3 / 6), without blank filler cells.**
   Balance field `span`s inside every form `section` to complete 6-column rows, and adapt trailing `col-span` in `ConfigEntitySummary` and `Home` runtime cards rather than rendering empty bordered filler cells, so sections never end with orphan half-rows.

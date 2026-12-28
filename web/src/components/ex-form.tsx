@@ -1461,7 +1461,13 @@ export function ExForm({
             >
               {group.title && (
                 <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-surface-subtle px-5 py-3">
-                  <h3 className="region-label">{group.title}</h3>
+                  <div className="flex items-center gap-2">
+                    <span
+                      className="h-3.5 w-1 shrink-0 rounded-full bg-signal"
+                      aria-hidden="true"
+                    />
+                    <h3 className="region-label">{group.title}</h3>
+                  </div>
                   {sectionActions?.[group.title]}
                 </div>
               )}
@@ -1480,15 +1486,18 @@ export function ExForm({
         {(onSave || onRemove || showButton) && (
           <div
             className={cn(
-              "sticky bottom-2 z-10 mt-4 flex flex-wrap items-center gap-2 rounded-lg border border-border bg-card/90 px-3 py-2.5 backdrop-blur-md sm:gap-3 sm:px-4 sm:py-3",
+              "sticky bottom-2 z-10 mt-4 flex flex-wrap items-center gap-2 rounded-lg border border-border bg-card px-3 py-2.5 sm:gap-3 sm:px-4 sm:py-3",
               // Keep the bar clear of the home indicator on notched phones.
               "pb-[max(0.625rem,env(safe-area-inset-bottom))] sm:pb-[max(0.75rem,env(safe-area-inset-bottom))]",
-              dirty && "border-primary/45 shadow-sm ring-1 ring-primary/20",
+              dirty && "border-signal/50 ring-1 ring-signal/25",
             )}
           >
             {dirty && (
-              <div className="machine hidden items-center rounded-full border border-primary/30 bg-primary/12 px-2.5 py-0.5 text-[11.5px] font-medium text-primary sm:inline-flex">
-                {updatedCount} {t("modified") || "modified"}
+              <div className="machine hidden items-center gap-1.5 rounded border border-signal/50 bg-surface-subtle px-2.5 py-0.5 text-[11.5px] font-medium text-foreground dark:bg-input-surface sm:inline-flex">
+                <span className="size-1.5 shrink-0 rounded-full bg-signal" />
+                <span>
+                  {updatedCount} {t("modified") || "modified"}
+                </span>
               </div>
             )}
             {readOnly && (onSave || onRemove) && (
