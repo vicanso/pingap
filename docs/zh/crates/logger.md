@@ -55,7 +55,7 @@ fn main() {
 
 有两点需要留意：
 
-- `log::max_level` 保持在 `Trace`，`EnvFilter` 是唯一的过滤点。因此通过 reload handle 在运行时修改日志级别，会立即对桥接过来的记录生效。
+- `log::max_level` 会在初始化与 `reload_log_filter` 运行时重载时与 `EnvFilter` 的最大级别保持同步，使未启用的 `log` 日志调用免去参数格式化开销，并在级别热更新时立即生效；同时在 pingora 0.9.1 的 HTTP/1.1 客户端仍会在 `log::trace!` 内对非 UTF-8 响应头执行 `str::from_utf8(...).unwrap()` 导致 panic 期间，将其上限钳制在 `Debug`。
 - 对 `EnvFilter` 指令而言，桥接记录的 target 是 `log` 而非产生它的模块。要整体提升级别请用 `log=debug`；输出的日志行中仍然带有原始 target（如 `pingora_core::server`）。
 
 ### 访问日志

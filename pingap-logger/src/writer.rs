@@ -457,6 +457,92 @@ fn new_file_writer(params: &LoggerParams) -> Result<(BoxMakeWriter, LogFiles)> {
     Ok((writer, files))
 }
 
+/// Maps a tracing [`EnvFilter`]'s maximum enabled level to the `log`
+/// facade filter, capped at `Debug` while pingora 0.9.1's HTTP/1.1 client
+/// formats raw response headers through `str::from_utf8(...).unwrap()` inside
+/// `log::trace!`.
+pub fn log_max_level_for_filter(
+    filter: &EnvFilter,
+) -> tracing_log::log::LevelFilter {
+    use tracing::level_filters::LevelFilter;
+    use tracing_subscriber::layer::Filter;
+
+    match Filter::<Registry>::max_level_hint(filter) {
+        Some(LevelFilter::OFF) => tracing_log::log::LevelFilter::Off,
+        Some(LevelFilter::ERROR) => tracing_log::log::LevelFilter::Error,
+        Some(LevelFilter::WARN) => tracing_log::log::LevelFilter::Warn,
+        Some(LevelFilter::INFO) => tracing_log::log::LevelFilter::Info,
+        // Capped at `Debug` while pingora 0.9.1's H1 client panics on non-UTF-8
+        // response header bytes inside `log::trace!`
+        // (`protocols/http/v1/client.rs:818`). `tracing` spans/events in
+        // `pingap-*` still run at full `TRACE` via `EnvFilter`.
+        Some(LevelFilter::DEBUG | LevelFilter::TRACE) | None => {
+            tracing_log::log::LevelFilter::Debug
+        },
+    }
+}
+
+/// Updates `log::max_level()` to match `filter` (capped at `Debug`).
+pub fn sync_log_max_level(filter: &EnvFilter) {
+    tracing_log::log::set_max_level(log_max_level_for_filter(filter));
+}
+
+/// Reloads the runtime tracing filter and synchronizes `log::max_level()` so
+/// `log`-based dependencies observe level changes immediately while preserving
+/// the `Debug` cap against `pingora-core`'s trace-level header panic.
+pub fn reload_log_filter(
+    handle: &LoggerReloadHandle,
+    level: &str,
+) -> std::result::Result<(), tracing_subscriber::reload::Error> {
+    let next_filter = new_env_filter(level);
+    let max_level = log_max_level_for_filter(&next_filter);
+    handle.modify(|filter| *filter = next_filter)?;
+    tracing_log::log::set_max_level(max_level);
+    Ok(())
+}
+
+fn init_log_tracer(
+    max_level: tracing_log::log::LevelFilter,
+    subscriber_owned: bool,
+) {
+    if !subscriber_owned {
+        let _ = LogTracer::init_with_filter(max_level);
+        if tracing_log::log::max_level() > tracing_log::log::LevelFilter::Debug
+        {
+            tracing_log::log::set_max_level(
+                tracing_log::log::LevelFilter::Debug,
+            );
+        }
+        return;
+    }
+    // Pingora and a few other dependencies emit through the `log` crate, not
+    // `tracing`. Without this bridge nothing installs a `log::Log`
+    // implementation, so those records - including the bootstrap failure that
+    // explains why a hot upgrade did not take over the listening sockets - are
+    // silently discarded.
+    //
+    // `log::max_level` is initialized from `EnvFilter`'s maximum level (capped
+    // at `Debug` while pingora 0.9.1's H1 client panics on non-UTF-8 headers at
+    // `Trace`) and updated alongside runtime level reloads through
+    // `reload_log_filter`. That prevents disabled `log::trace!`/`log::debug!`
+    // call sites from eagerly formatting arguments or reaching pingora's
+    // `Trace` header `unwrap()` when running at `info`/`warn`/`error`.
+    //
+    // Note the target of a bridged record is `log` as far as `EnvFilter`
+    // directives are concerned - only the rendered output carries the original
+    // target, via the `tracing-log` feature of `tracing-subscriber`.
+    if let Err(e) = LogTracer::init_with_filter(max_level) {
+        // Another logger won the race (or was installed earlier in tests); still
+        // apply `max_level` so `Trace` cannot bypass `EnvFilter`.
+        tracing_log::log::set_max_level(max_level);
+        warn!(
+            target: LOG_TARGET,
+            error = %e,
+            "log tracer init fail, updated log max_level"
+        );
+    }
+}
+
 /// Initializes the logging system with the specified configuration
 ///
 /// # Arguments
@@ -478,6 +564,7 @@ pub fn logger_try_init(
     let is_dev = cfg!(debug_assertions);
 
     let initial_filter = new_env_filter(&level);
+    let initial_log_max = log_max_level_for_filter(&initial_filter);
     let (filter_layer, reload_handle) = Layer::new(initial_filter);
     let registry = tracing_subscriber::registry().with(filter_layer);
 
@@ -528,7 +615,7 @@ pub fn logger_try_init(
         // Host binaries embedding `pingap` as a library or sequential
         // `run_with_args` calls in the same process may already have installed
         // a global dispatcher; keep running with the active subscriber.
-        let _ = LogTracer::init();
+        init_log_tracer(initial_log_max, false);
         warn!(
             target: LOG_TARGET,
             error = %e,
@@ -537,33 +624,7 @@ pub fn logger_try_init(
         return Ok((reload_handle, log_path));
     }
 
-    // Pingora and a few other dependencies emit through the `log` crate, not
-    // `tracing`. Without this bridge nothing installs a `log::Log`
-    // implementation, so those records - including the bootstrap failure that
-    // explains why a hot upgrade did not take over the listening sockets - are
-    // silently discarded.
-    //
-    // `LogTracer` keeps `log::max_level` at `Trace` (its default), which leaves
-    // `EnvFilter` as the single filtering point. That matters because the level
-    // can be changed at runtime through the reload handle: `Handle::modify`
-    // rebuilds the interest cache, and `LogTracer::enabled` re-reads
-    // `LevelFilter::current()` on every record, so a level change applies to
-    // `log` records immediately. Pinning `log::max_level` to the level observed
-    // here instead would freeze the bridge at whatever the config said on boot.
-    //
-    // Note the target of a bridged record is `log` as far as `EnvFilter`
-    // directives are concerned - only the rendered output carries the original
-    // target, via the `tracing-log` feature of `tracing-subscriber`.
-    if let Err(e) = LogTracer::init() {
-        // Only fails when another logger won the race. The tracing side is
-        // already up by this point, so downgrade it to a warning rather than
-        // failing startup over a diagnostics-only feature.
-        warn!(
-            target: LOG_TARGET,
-            error = %e,
-            "log tracer init fail, logs from the log crate are dropped"
-        );
-    }
+    init_log_tracer(initial_log_max, true);
 
     info!(
         target: LOG_TARGET,
@@ -599,6 +660,17 @@ pub fn logger_try_init(
 mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
+
+    static LOG_LEVEL_TEST_LOCK: tokio::sync::Mutex<()> =
+        tokio::sync::Mutex::const_new(());
+
+    struct MaxLevelGuard(tracing_log::log::LevelFilter);
+
+    impl Drop for MaxLevelGuard {
+        fn drop(&mut self) {
+            tracing_log::log::set_max_level(self.0);
+        }
+    }
 
     /// Both codecs round-trip and report sizes; the original is left to the
     /// caller.
@@ -823,23 +895,27 @@ mod tests {
         assert_eq!("instant\n", fs::read_to_string(&unbuf_path).unwrap());
 
         // logger_try_init handles stdout/stderr/json/file cleanly.
-        let init_file = dir.path().join("init.log");
-        let (_h, files) = logger_try_init(LoggerParams {
-            log: format!("{}?rolling=never", init_file.display()),
-            level: "info".to_string(),
-            capacity: 0,
-            json: true,
-        })
-        .unwrap();
-        assert_eq!("init.log", files.unwrap().prefix);
-        assert_eq!(
-            true,
-            logger_try_init(LoggerParams {
-                log: "syslog://127.0.0.1?protocol=quic".to_string(),
-                ..Default::default()
+        {
+            let _lock = LOG_LEVEL_TEST_LOCK.lock().await;
+            let _guard = MaxLevelGuard(tracing_log::log::max_level());
+            let init_file = dir.path().join("init.log");
+            let (_h, files) = logger_try_init(LoggerParams {
+                log: format!("{}?rolling=never", init_file.display()),
+                level: "info".to_string(),
+                capacity: 0,
+                json: true,
             })
-            .is_err()
-        );
+            .unwrap();
+            assert_eq!("init.log", files.unwrap().prefix);
+            assert_eq!(
+                true,
+                logger_try_init(LoggerParams {
+                    log: "syslog://127.0.0.1?protocol=quic".to_string(),
+                    ..Default::default()
+                })
+                .is_err()
+            );
+        }
     }
 
     #[tokio::test]
@@ -918,5 +994,99 @@ mod tests {
         *state.lock() = Some(empty_logs);
         assert_eq!(false, svc.execute(240).await.unwrap());
         assert_eq!(true, f3.exists());
+    }
+
+    #[tokio::test]
+    async fn test_pingora_h1_client_still_panics_on_non_utf8_header_at_log_trace()
+     {
+        let _lock = LOG_LEVEL_TEST_LOCK.lock().await;
+        let _guard = MaxLevelGuard(tracing_log::log::max_level());
+        let _ = LogTracer::init();
+        tracing_log::log::set_max_level(tracing_log::log::LevelFilter::Trace);
+
+        let (client, mut server) = tokio::io::duplex(256);
+        tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            let _ = server
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nVary: *, \xff\r\nContent-Length: 0\r\n\r\n",
+                )
+                .await;
+        });
+
+        let mut session =
+            pingora::protocols::http::v1::client::HttpSession::new(Box::new(
+                client,
+            ));
+        let err = tokio::spawn(async move {
+            let _ = session.read_response_task().await;
+        })
+        .await
+        .expect_err(
+            "pingora fixed non-UTF-8 H1 response header trace panic; remove the Debug cap in pingap-logger/src/writer.rs",
+        );
+        assert_eq!(true, err.is_panic());
+    }
+
+    #[tokio::test]
+    async fn test_log_max_level_sync_reload_and_non_utf8_h1_header_safety() {
+        let _lock = LOG_LEVEL_TEST_LOCK.lock().await;
+        let _guard = MaxLevelGuard(tracing_log::log::max_level());
+        let _ = LogTracer::init();
+
+        let rust_log_unset = std::env::var("RUST_LOG")
+            .ok()
+            .filter(|level| !level.trim().is_empty())
+            .is_none();
+        assert_eq!(
+            tracing_log::log::LevelFilter::Off,
+            log_max_level_for_filter(&EnvFilter::new("off")),
+            "off"
+        );
+        if rust_log_unset {
+            for (expr, expected) in [
+                ("error", tracing_log::log::LevelFilter::Error),
+                ("warn", tracing_log::log::LevelFilter::Warn),
+                ("info", tracing_log::log::LevelFilter::Info),
+                ("debug", tracing_log::log::LevelFilter::Debug),
+                ("trace", tracing_log::log::LevelFilter::Debug),
+                ("info,pingap=trace", tracing_log::log::LevelFilter::Debug),
+            ] {
+                assert_eq!(
+                    expected,
+                    log_max_level_for_filter(&new_env_filter(expr)),
+                    "{expr}"
+                );
+            }
+
+            let (layer, handle) = Layer::new(new_env_filter("error"));
+            for (expr, expected) in [
+                ("error", tracing_log::log::LevelFilter::Error),
+                ("debug", tracing_log::log::LevelFilter::Debug),
+                ("trace", tracing_log::log::LevelFilter::Debug),
+                ("info", tracing_log::log::LevelFilter::Info),
+            ] {
+                reload_log_filter(&handle, expr).unwrap();
+                assert_eq!(expected, tracing_log::log::max_level(), "{expr}");
+            }
+            drop(layer);
+        }
+
+        sync_log_max_level(&new_env_filter("trace"));
+        let (client, mut server) = tokio::io::duplex(256);
+        tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            let _ = server
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nVary: *, \xff\r\nContent-Length: 0\r\n\r\n",
+                )
+                .await;
+        });
+        let mut session =
+            pingora::protocols::http::v1::client::HttpSession::new(Box::new(
+                client,
+            ));
+        let res = session.read_response_task().await;
+        assert_eq!(true, res.is_ok(), "unexpected error: {res:?}");
     }
 }

@@ -321,6 +321,31 @@ CADDY
     ok "--save-conf refuses overwriting non-empty file"
   fi
   expect "--save-conf refusal leaves existing file intact" "$before_save" "$(cat "$DIR/saved.toml")"
+
+  # Braced single-token, paren single-token, and tab-separated two-token rewrites pass -t.
+  cat >"$DIR/rewrite_forms.toml" <<'CONF'
+[upstreams.u1]
+addrs = ["127.0.0.1:8001"]
+
+[locations.l_braced]
+host = '~^(?P<subd>[^.]+)\.example\.test$'
+path = "/any"
+upstream = "u1"
+rewrite = "/t/${subd}"
+
+[locations.l_paren]
+path = "/items"
+upstream = "u1"
+rewrite = "/(v1$1"
+
+[locations.l_tab]
+host = '~^(?P<subd>[^.]+)\.example\.test$'
+path = "/api/"
+upstream = "u1"
+rewrite = "^/api/(.*)\t/v2/${subd}/$1"
+CONF
+  out=$("$BIN" -t -c "$DIR/rewrite_forms.toml" 2>&1 | plain)
+  expect_match "braced/paren/tab rewrite forms validate with -t" 'Validate config success' "$out"
 }
 
 # ---------------------------------------------------------------------------
@@ -1112,6 +1137,13 @@ class Handler(BaseHTTPRequestHandler):
                 headers.append(("Cache-Tag", "group-b"))
             elif self.path == "/other/2":
                 headers.append(("Cache-Tag", "group-c"))
+            elif self.path == "/vary-star-raw":
+                headers.append(("Vary", "*, \xff"))
+            elif self.path == "/vary-field-raw":
+                headers.append(("Vary", "X-Region, \xff"))
+                region = self.headers.get("X-Region", "none")
+                self._send(200, f"origin:{self.path}:{region}:n={n}\n", headers)
+                return
             self._send(200, f"origin:{self.path}:n={n}\n", headers)
         else:
             self._send(code, f"err:{code}\n")
@@ -1229,7 +1261,8 @@ CONF
 
   rc_get() {
     local path=$1
-    status_code=$(curl -s -m 8 -D "$DIR/rc.h" -o "$DIR/rc.b" -w '%{http_code}' "http://127.0.0.1:$proxy$path")
+    shift
+    status_code=$(curl -s -m 8 "$@" -D "$DIR/rc.h" -o "$DIR/rc.b" -w '%{http_code}' "http://127.0.0.1:$proxy$path")
     cache_status=$(grep -i '^x-cache-status:' "$DIR/rc.h" | tr -d '\r' | awk '{print $2}')
     body_out=$(tr -d '\r\n' <"$DIR/rc.b")
   }
@@ -1332,6 +1365,21 @@ CONF
   expect "tag PURGE spared /items/2 (group-b)" "200 hit" "$status_code $cache_status"
   rc_get "/purge/other/2"
   expect "tag PURGE spared /other/2 (group-c)" "200 hit" "$status_code $cache_status"
+
+  # 5. Live H1 non-UTF-8 Vary bytes neither panic pingap nor bypass Vary matching.
+  rc_get "/purge/vary-star-raw"
+  expect "Vary: *, \\xff returns 200 without crash (1st)" "200 origin:/vary-star-raw:n=1" "$status_code $body_out"
+  rc_get "/purge/vary-star-raw"
+  expect "Vary: *, \\xff bypasses cache (2nd)" "200 origin:/vary-star-raw:n=2" "$status_code $body_out"
+
+  rc_get "/purge/vary-field-raw" -H "X-Region: us"
+  expect "Vary: X-Region, \\xff us miss" "200 miss origin:/vary-field-raw:us:n=1" "$status_code $cache_status $body_out"
+  rc_get "/purge/vary-field-raw" -H "X-Region: eu"
+  expect "Vary: X-Region, \\xff eu miss" "200 miss origin:/vary-field-raw:eu:n=2" "$status_code $cache_status $body_out"
+  rc_get "/purge/vary-field-raw" -H "X-Region: us"
+  expect "Vary: X-Region, \\xff us hit" "200 hit origin:/vary-field-raw:us:n=1" "$status_code $cache_status $body_out"
+  rc_get "/purge/vary-field-raw" -H "X-Region: eu"
+  expect "Vary: X-Region, \\xff eu hit" "200 hit origin:/vary-field-raw:eu:n=2" "$status_code $cache_status $body_out"
 }
 
 # ---------------------------------------------------------------------------

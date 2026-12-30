@@ -60,9 +60,11 @@ sockets — are discarded.
 
 Two consequences worth knowing:
 
-- `log::max_level` stays at `Trace`, leaving `EnvFilter` as the single
-  filtering point. A level changed at runtime through the reload handle
-  therefore applies to bridged records immediately.
+- `log::max_level` is synchronized with `EnvFilter`'s maximum level on startup
+  and via `reload_log_filter`, so disabled `log` call sites skip formatting
+  overhead while runtime reloads apply immediately. It is capped at `Debug`
+  while pingora 0.9.1's HTTP/1.1 client panics on non-UTF-8 response header
+  bytes inside `log::trace!` (`protocols/http/v1/client.rs`).
 - As far as `EnvFilter` directives are concerned, the target of a bridged
   record is `log`, not the emitting module. Use `log=debug` to raise the level
   for all of them; the rendered output still carries the original target

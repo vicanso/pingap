@@ -15,7 +15,7 @@
 use arc_swap::ArcSwap;
 use pingap_config::{BasicConf, ServerConf as PingapServerConf};
 use pingap_core::{NotificationData, NotificationSender};
-use pingap_logger::{LoggerReloadHandle, new_env_filter};
+use pingap_logger::{LoggerReloadHandle, reload_log_filter};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -157,12 +157,10 @@ impl ReloadEffects for ProcessReloadEffects {
             new_level = next.as_str(),
             "reload log level"
         );
-        handle
-            .modify(|filter| *filter = new_env_filter(&next))
-            .map_err(|e| {
-                error!(target: LOG_TARGET, error = %e, "reload log level fail");
-                e.to_string()
-            })?;
+        reload_log_filter(handle, &next).map_err(|e| {
+            error!(target: LOG_TARGET, error = %e, "reload log level fail");
+            e.to_string()
+        })?;
         current.store(Arc::new(next));
         Ok(true)
     }

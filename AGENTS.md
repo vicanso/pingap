@@ -34,6 +34,11 @@ Each one is code or a pin that goes once pingora fixes the bug. A workaround in 
 
   Keep `is_empty_body` in the plugin, `test_downstream_compression_module_is_the_plugins` in pingap-proxy and the `compression` case of the e2e script: none of them depends on the workaround.
 
+- **pingora H1 client panics on non-UTF-8 response headers at `log::Level::Trace`** (pingora 0.9.1 `protocols/http/v1/client.rs:818`). `HttpSession::read_response_task` executes `log::trace!("Raw Response header: {:?}", str::from_utf8(self.get_headers_raw()).unwrap())`. Because `log` macros check `log::max_level()` and eagerly evaluate `format_args!` before dispatching to `LogTracer::enabled`, keeping `log::max_level()` at `Trace` crashes Pingap on any H1 upstream response carrying non-UTF-8 bytes (e.g., `Vary: *, \xff`) regardless of `log_level`. `pingap-logger/src/writer.rs` synchronizes `log::max_level` with `EnvFilter`'s maximum level on init and runtime reload (`reload_log_filter`) and caps it at `Debug` (`log_max_level_for_filter`). Tripwire: `test_pingora_h1_client_still_panics_on_non_utf8_header_at_log_trace` in `pingap-logger/src/writer.rs`. To remove:
+  - map `Some(LevelFilter::TRACE)` back to `tracing_log::log::LevelFilter::Trace` in `log_max_level_for_filter`, drop the `Debug` clamp in `init_log_tracer`, and keep `sync_log_max_level` / `reload_log_filter` syncing exact levels;
+  - remove the `Debug` cap sentence from `pingap-logger/README.md`, `docs/zh/crates/logger.md`, and `pingap-logger/src/writer.rs`;
+  - keep `test_log_max_level_sync_reload_and_non_utf8_h1_header_safety` (updating `"trace"` / `"info,pingap=trace"` expectations to `Trace`), delete `test_pingora_h1_client_still_panics_on_non_utf8_header_at_log_trace`, and remove this item.
+
 ### Versioning
 
 The binary and every crate share one version, declared once in `[workspace.package]`; members inherit it with `version.workspace = true`. External crates and internal `pingap-*` siblings both live in `[workspace.dependencies]`; every `pingap-*` member depends on them with `{ workspace = true }` (including `dev-dependencies` and `target.'cfg(...)'.dependencies`).
