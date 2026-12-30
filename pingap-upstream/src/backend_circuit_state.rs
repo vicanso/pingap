@@ -186,21 +186,23 @@ impl BackendCircuitStates {
                 continue;
             }
             let old_state = entry.value();
-            let code = old_state.current_state.load(Ordering::Relaxed);
-            if code != STATE_OPEN && code != STATE_HALF_OPEN {
-                continue;
-            }
-            let old_data = old_state.data.lock();
-            let migrated = BackendCircuitState {
-                current_state: AtomicU8::new(code),
-                data: Mutex::new(BreakerStateData {
-                    open_until: old_data.open_until.min(max_open_until),
-                    probes_sent: old_data.probes_sent,
-                    probes_succeeded: old_data.probes_succeeded,
-                    probes_expire_at: old_data
-                        .probes_expire_at
-                        .min(max_open_until),
-                }),
+            let migrated = {
+                let old_data = old_state.data.lock();
+                let code = old_state.current_state.load(Ordering::Acquire);
+                if code != STATE_OPEN && code != STATE_HALF_OPEN {
+                    continue;
+                }
+                BackendCircuitState {
+                    current_state: AtomicU8::new(code),
+                    data: Mutex::new(BreakerStateData {
+                        open_until: old_data.open_until.min(max_open_until),
+                        probes_sent: old_data.probes_sent,
+                        probes_succeeded: old_data.probes_succeeded,
+                        probes_expire_at: old_data
+                            .probes_expire_at
+                            .min(max_open_until),
+                    }),
+                }
             };
             self.backend_states.insert(addr.clone(), Arc::new(migrated));
         }
@@ -384,18 +386,25 @@ impl BackendCircuitStates {
         stats: &BackendStats,
         now: Instant,
     ) {
-        let state = self.get_or_create_backend_circuit_state(address);
-
         if !is_request_failure {
-            // Fast path: 99.9% of requests succeed while the circuit is closed.
-            if state.current_state.load(Ordering::Acquire) != STATE_HALF_OPEN {
-                return;
-            }
+            let state = {
+                let Some(entry) = self.backend_states.get(address) else {
+                    return;
+                };
+                // Fast path: 99.9% of requests succeed while the circuit is
+                // closed.
+                if entry.current_state.load(Ordering::Acquire)
+                    != STATE_HALF_OPEN
+                {
+                    return;
+                }
+                Arc::clone(entry.value())
+            };
             let mut data = state.data.lock();
             if state.current_state.load(Ordering::Acquire) != STATE_HALF_OPEN {
                 return;
             }
-            data.probes_succeeded += 1;
+            data.probes_succeeded = data.probes_succeeded.saturating_add(1);
             if data.probes_succeeded
                 >= self.config.half_open_consecutive_success_threshold
             {
@@ -404,6 +413,7 @@ impl BackendCircuitStates {
                 data.probes_succeeded = 0;
             }
         } else {
+            let state = self.get_or_create_backend_circuit_state(address);
             let mut data = state.data.lock();
             let state_now = state.current_state.load(Ordering::Acquire);
 
@@ -774,5 +784,189 @@ mod tests {
         drop(guard);
         handle.join().unwrap();
         assert_eq!(STATE_OPEN, states.get_state_code(addr));
+    }
+
+    #[test]
+    fn test_late_success_after_retain_does_not_resurrect_ghost_entry() {
+        let stats = BackendStats::new(Duration::from_secs(60), vec![]);
+        let states = BackendCircuitStates::new(CircuitBreakerConfig {
+            max_consecutive_failures: 1,
+            max_failure_percent: 0.0,
+            min_requests_threshold: 1,
+            half_open_consecutive_success_threshold: 2,
+            open_duration: Duration::from_millis(50),
+        });
+        let now = Instant::now();
+
+        let live_addr = "127.0.0.1:8080";
+        let pruned_closed = "127.0.0.1:8081";
+        let pruned_open = "127.0.0.1:8082";
+        let never_seen = "127.0.0.1:8083";
+
+        assert!(states.is_backend_acceptable_at(live_addr, now));
+        assert!(states.is_backend_acceptable_at(pruned_closed, now));
+        stats.on_transport_failure(pruned_open);
+        states.update_state_after_request_at(pruned_open, true, &stats, now);
+        assert_eq!(STATE_OPEN, states.get_state_code(pruned_open));
+
+        states.retain_addresses(&std::collections::HashSet::from([
+            live_addr.to_string()
+        ]));
+        assert_eq!(
+            std::collections::HashMap::from([(
+                live_addr.to_string(),
+                STATE_CLOSED
+            )]),
+            states.get_all_state_codes()
+        );
+
+        // Late 200 OK completions on pruned or unknown addresses must not
+        // resurrect ghost entries in `backend_states`.
+        stats.on_response(pruned_closed, StatusCode::OK);
+        states.update_state_after_request_at(pruned_closed, false, &stats, now);
+        stats.on_response(pruned_open, StatusCode::OK);
+        states.update_state_after_request_at(pruned_open, false, &stats, now);
+        stats.on_response(never_seen, StatusCode::OK);
+        states.update_state_after_request_at(never_seen, false, &stats, now);
+
+        assert_eq!(
+            std::collections::HashMap::from([(
+                live_addr.to_string(),
+                STATE_CLOSED
+            )]),
+            states.get_all_state_codes()
+        );
+    }
+
+    #[test]
+    fn test_migrate_from_at_reads_state_and_data_coherently() {
+        let now = Instant::now();
+        let stats = BackendStats::new(Duration::from_secs(60), vec![]);
+        let old_states =
+            Arc::new(BackendCircuitStates::new(CircuitBreakerConfig {
+                max_consecutive_failures: 1,
+                max_failure_percent: 0.0,
+                min_requests_threshold: 1,
+                half_open_consecutive_success_threshold: 2,
+                open_duration: Duration::from_secs(30),
+            }));
+
+        let closing_addr = "127.0.0.1:8080";
+        let opening_addr = "127.0.0.1:8081";
+
+        // Put `closing_addr` into Half-Open with 1 probe already out.
+        stats.on_transport_failure(closing_addr);
+        old_states.update_state_after_request_at(
+            closing_addr,
+            true,
+            &stats,
+            now,
+        );
+        let probe_now = now + Duration::from_secs(31);
+        assert!(old_states.is_backend_acceptable_at(closing_addr, probe_now));
+        assert_eq!(STATE_HALF_OPEN, old_states.get_state_code(closing_addr));
+
+        // Keep `opening_addr` in Open past cooldown so a transition to
+        // Half-Open can occur coherently.
+        stats.on_transport_failure(opening_addr);
+        old_states.update_state_after_request_at(
+            opening_addr,
+            true,
+            &stats,
+            now,
+        );
+        assert_eq!(STATE_OPEN, old_states.get_state_code(opening_addr));
+
+        // Hold `closing_addr`'s data lock across spawning `migrate_from_at`,
+        // then transition Half-Open -> Closed before releasing the lock.
+        // Because `migrate_from_at` locks `data` before reading
+        // `current_state`, it must observe the coherent post-transition
+        // Closed state and skip `closing_addr` instead of migrating a stale
+        // Half-Open code with cleared probe counters.
+        let closing_state =
+            old_states.get_or_create_backend_circuit_state(closing_addr);
+        let mut closing_guard = closing_state.data.lock();
+
+        let old_for_thread = Arc::clone(&old_states);
+        let migrate_handle = std::thread::spawn(move || {
+            let new_states = BackendCircuitStates::new(CircuitBreakerConfig {
+                max_consecutive_failures: 1,
+                max_failure_percent: 0.0,
+                min_requests_threshold: 1,
+                half_open_consecutive_success_threshold: 2,
+                open_duration: Duration::from_secs(5),
+            });
+            let allowed = std::collections::HashSet::from([
+                closing_addr.to_string(),
+                opening_addr.to_string(),
+            ]);
+            new_states.migrate_from_at(&old_for_thread, &allowed, probe_now);
+            new_states
+        });
+
+        std::thread::sleep(Duration::from_millis(15));
+        closing_state
+            .current_state
+            .store(STATE_CLOSED, Ordering::Release);
+        closing_guard.probes_sent = 0;
+        closing_guard.probes_succeeded = 0;
+        drop(closing_guard);
+
+        let new_states = migrate_handle.join().unwrap();
+        assert_eq!(
+            std::collections::HashMap::from([(
+                opening_addr.to_string(),
+                STATE_OPEN
+            )]),
+            new_states.get_all_state_codes()
+        );
+
+        // Now verify migrating an Open -> Half-Open transition under lock
+        // preserves `probes_sent` and clamped `probes_expire_at` coherently.
+        let opening_state =
+            old_states.get_or_create_backend_circuit_state(opening_addr);
+        let mut opening_guard = opening_state.data.lock();
+
+        let old_for_thread_2 = Arc::clone(&old_states);
+        let migrate_handle_2 = std::thread::spawn(move || {
+            let new_states = BackendCircuitStates::new(CircuitBreakerConfig {
+                max_consecutive_failures: 1,
+                max_failure_percent: 0.0,
+                min_requests_threshold: 1,
+                half_open_consecutive_success_threshold: 2,
+                open_duration: Duration::from_secs(5),
+            });
+            let allowed =
+                std::collections::HashSet::from([opening_addr.to_string()]);
+            new_states.migrate_from_at(&old_for_thread_2, &allowed, probe_now);
+            new_states
+        });
+
+        std::thread::sleep(Duration::from_millis(15));
+        opening_guard.start_probes(probe_now, Duration::from_secs(30));
+        opening_state
+            .current_state
+            .store(STATE_HALF_OPEN, Ordering::Release);
+        drop(opening_guard);
+
+        let new_states_2 = migrate_handle_2.join().unwrap();
+        assert_eq!(STATE_HALF_OPEN, new_states_2.get_state_code(opening_addr));
+        // `probes_sent` was migrated as 1 (threshold=2), so only 1 more probe
+        // is allowed before `probes_expire_at` (clamped to +5s).
+        assert_eq!(
+            true,
+            new_states_2.is_backend_acceptable_at(opening_addr, probe_now)
+        );
+        assert_eq!(
+            false,
+            new_states_2.is_backend_acceptable_at(opening_addr, probe_now)
+        );
+        assert_eq!(
+            true,
+            new_states_2.is_backend_acceptable_at(
+                opening_addr,
+                probe_now + Duration::from_secs(6)
+            )
+        );
     }
 }

@@ -634,6 +634,53 @@ async fn apply_added_outcomes(
     }
 }
 
+fn collect_gated_backends(
+    gate: &HashMap<BackendAddr, UnverifiedState>,
+    new_backends: &BTreeSet<Backend>,
+    enablement: &HashMap<u64, bool>,
+) -> Vec<Backend> {
+    new_backends
+        .iter()
+        .filter(|b| {
+            gate.contains_key(&b.addr)
+                && enablement.get(&backend_hash_key(b)) == Some(&false)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Rebuilds the load balancer from `StaticDiscovery` and re-enables any
+/// initially gated backend whose gate was concurrently lifted while
+/// `update_lb()` was snapshotting or swapping the `BackendSet`.
+async fn rebuild_static_lb(
+    up: &Upstream,
+    name: &str,
+    initially_gated: &[Backend],
+) {
+    if let Err(err) = up.update_lb().await {
+        error!(
+            target: LOG_TARGET,
+            error = %err,
+            upstream = name,
+            "refresh static endpoints fail"
+        );
+        return;
+    }
+    if !initially_gated.is_empty() {
+        let lifted: Vec<&Backend> = {
+            let gate = up.gate.lock();
+            initially_gated
+                .iter()
+                .filter(|b| !gate.contains_key(&b.addr))
+                .collect()
+        };
+        for backend in lifted {
+            up.set_enable_backend(backend, true);
+        }
+    }
+    up.clear_p2c_cache();
+}
+
 async fn activate_endpoint_refresh(plan: EndpointRefreshPlan) {
     let up = &plan.upstream;
     let _guard = up.update_lock.lock().await;
@@ -665,22 +712,16 @@ async fn activate_endpoint_refresh(plan: EndpointRefreshPlan) {
         .count();
 
     if !up.explicit_health_check {
-        {
+        let initially_gated = {
             let gate = up.gate.lock();
             let enablement =
                 build_gated_enablement(&gate, &plan.new_backends, &[]);
+            let gated =
+                collect_gated_backends(&gate, &plan.new_backends, &enablement);
             static_discovery.replace(plan.new_backends.clone(), enablement);
-        }
-        if let Err(err) = up.update_lb().await {
-            error!(
-                target: LOG_TARGET,
-                error = %err,
-                upstream = plan.name,
-                "refresh static endpoints fail"
-            );
-        } else {
-            up.clear_p2c_cache();
-        }
+            gated
+        };
+        rebuild_static_lb(up, &plan.name, &initially_gated).await;
         if let Some(ss) = &up.slow_start {
             for backend in &added {
                 ss.note_recovered(&backend.addr);
@@ -699,25 +740,19 @@ async fn activate_endpoint_refresh(plan: EndpointRefreshPlan) {
         )
         .await;
         apply_added_outcomes(up, &outcomes, false).await;
-        {
+        let initially_gated = {
             let gate = up.gate.lock();
             let enablement = build_post_probe_enablement(
                 &gate,
                 &plan.new_backends,
                 &outcomes,
             );
+            let gated =
+                collect_gated_backends(&gate, &plan.new_backends, &enablement);
             static_discovery.replace(plan.new_backends.clone(), enablement);
-        }
-        if let Err(err) = up.update_lb().await {
-            error!(
-                target: LOG_TARGET,
-                error = %err,
-                upstream = plan.name,
-                "refresh static endpoints fail"
-            );
-        } else {
-            up.clear_p2c_cache();
-        }
+            gated
+        };
+        rebuild_static_lb(up, &plan.name, &initially_gated).await;
     } else {
         let added_addrs: Vec<BackendAddr> =
             added.iter().map(|b| b.addr.clone()).collect();
@@ -725,25 +760,19 @@ async fn activate_endpoint_refresh(plan: EndpointRefreshPlan) {
         // enablement, and publishing the snapshot so a concurrent
         // `GatedHealthCheck` cannot lift a gated backend between reading
         // `gate` and replacing `StaticDiscovery`.
-        {
+        let initially_gated = {
             let mut gate = up.gate.lock();
             for addr in &added_addrs {
                 gate.insert(addr.clone(), UnverifiedState::ProbingInitial);
             }
             let enablement =
                 build_gated_enablement(&gate, &plan.new_backends, &added_addrs);
+            let gated =
+                collect_gated_backends(&gate, &plan.new_backends, &enablement);
             static_discovery.replace(plan.new_backends.clone(), enablement);
-        }
-        if let Err(err) = up.update_lb().await {
-            error!(
-                target: LOG_TARGET,
-                error = %err,
-                upstream = plan.name,
-                "refresh static endpoints fail"
-            );
-        } else {
-            up.clear_p2c_cache();
-        }
+            gated
+        };
+        rebuild_static_lb(up, &plan.name, &initially_gated).await;
         if !added.is_empty() {
             let outcomes = probe_added_backends(
                 up.raw_hc.as_ref(),
@@ -1707,6 +1736,154 @@ mod tests {
             .replace((*lb_backends.get_backend()).clone(), enablement);
         up.update_lb().await.unwrap();
         assert_eq!(true, lb_backends.ready(&current_gated));
+
+        alive_srv.abort();
+        gated_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_reconcile_lifted_gate_after_update_lb_weight_change() {
+        use pingora::lb::discovery::ServiceDiscovery;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn spawn_http_probe_server(
+            healthy: Arc<AtomicBool>,
+        ) -> (String, tokio::task::JoinHandle<()>) {
+            let listener =
+                tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let handle = tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let ok = healthy.load(Ordering::Relaxed);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 512];
+                        let _ = stream.read(&mut buf).await;
+                        let resp = if ok {
+                            concat!(
+                                "HTTP/1.1 200 OK\r\n",
+                                "Content-Length: 2\r\n",
+                                "Connection: close\r\n\r\nok",
+                            )
+                        } else {
+                            concat!(
+                                "HTTP/1.1 503 Down\r\n",
+                                "Content-Length: 0\r\n",
+                                "Connection: close\r\n\r\n",
+                            )
+                        };
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+            (addr, handle)
+        }
+
+        let (alive_addr, alive_srv) =
+            spawn_http_probe_server(Arc::new(AtomicBool::new(true))).await;
+        let gated_ok = Arc::new(AtomicBool::new(false));
+        let (gated_addr, gated_srv) =
+            spawn_http_probe_server(gated_ok.clone()).await;
+
+        let hc_url = concat!(
+            "http://127.0.0.1/?connection_timeout=150ms",
+            "&read_timeout=150ms&success=2&failure=2",
+        );
+        let conf1 = UpstreamConf {
+            addrs: vec![alive_addr.clone()],
+            health_check: Some(hc_url.to_string()),
+            ..Default::default()
+        };
+        let up =
+            Arc::new(Upstream::new("reconcile-gate", &conf1, None).unwrap());
+        up.run_health_check().await.unwrap();
+
+        // Add `gated_addr` with weight 1 while unhealthy -> gated off traffic.
+        let conf2 = UpstreamConf {
+            addrs: vec![alive_addr.clone(), format!("{gated_addr} 1")],
+            health_check: Some(hc_url.to_string()),
+            ..Default::default()
+        };
+        let provider: Arc<dyn UpstreamProvider> = Arc::new(StubProvider(
+            HashMap::from([("reconcile-gate".to_string(), up.clone())]),
+        ));
+        let (map2, _) = prepare_upstreams(
+            &HashMap::from([("reconcile-gate".to_string(), conf2)]),
+            provider,
+            None,
+        )
+        .unwrap()
+        .activate()
+        .await;
+        let up = map2.get("reconcile-gate").unwrap().clone();
+        let gated_parsed: BackendAddr = gated_addr.parse().unwrap();
+        assert_eq!(true, up.gate.is_gated(&gated_parsed));
+
+        // Simulate a surviving weight-changed backend (1 -> 3) that was in
+        // `gate` when `static_discovery.replace` ran.
+        let b_alive = Backend::new_with_weight(&alive_addr, 1).unwrap();
+        let b_w3 = Backend::new_with_weight(&gated_addr, 3).unwrap();
+        let new_backends = BTreeSet::from([b_alive.clone(), b_w3.clone()]);
+        let static_discovery = up.static_discovery.as_ref().unwrap();
+        let initially_gated = {
+            let gate = up.gate.lock();
+            let enablement = build_gated_enablement(&gate, &new_backends, &[]);
+            let gated =
+                collect_gated_backends(&gate, &new_backends, &enablement);
+            static_discovery.replace(new_backends.clone(), enablement);
+            gated
+        };
+        assert_eq!(vec![b_w3.clone()], initially_gated);
+
+        // Concurrent health checks lift `gated_addr` from `up.gate` while
+        // `update_lb()` already snapshotted `false` from `static_discovery`.
+        gated_ok.store(true, Ordering::Relaxed);
+        while up.gate.is_gated(&gated_parsed) {
+            up.check_backends().await;
+        }
+        static_discovery.set_enabled(&b_w3, false);
+
+        rebuild_static_lb(&up, "reconcile-gate", &initially_gated).await;
+
+        let lb_backends = up.get_backends().unwrap();
+        let rebuilt_b3 = lb_backends
+            .get_backend()
+            .iter()
+            .find(|b| b.addr == gated_parsed)
+            .unwrap()
+            .clone();
+        assert_eq!(3, rebuilt_b3.weight);
+        assert_eq!(true, lb_backends.ready(&rebuilt_b3));
+        let (_, discovered_enablement) =
+            static_discovery.discover().await.unwrap();
+        assert_eq!(
+            Some(&true),
+            discovered_enablement.get(&backend_hash_key(&rebuilt_b3))
+        );
+
+        // A backend still present in `up.gate` after `update_lb()` stays
+        // disabled.
+        let b_w5 = Backend::new_with_weight(&gated_addr, 5).unwrap();
+        let new_backends_5 = BTreeSet::from([b_alive, b_w5.clone()]);
+        up.gate.set_awaiting_passes(gated_parsed.clone(), true);
+        let still_gated = {
+            let gate = up.gate.lock();
+            let enablement =
+                build_gated_enablement(&gate, &new_backends_5, &[]);
+            let gated =
+                collect_gated_backends(&gate, &new_backends_5, &enablement);
+            static_discovery.replace(new_backends_5, enablement);
+            gated
+        };
+        rebuild_static_lb(&up, "reconcile-gate", &still_gated).await;
+        let lb_backends_5 = up.get_backends().unwrap();
+        let rebuilt_b5 = lb_backends_5
+            .get_backend()
+            .iter()
+            .find(|b| b.addr == gated_parsed)
+            .unwrap()
+            .clone();
+        assert_eq!(5, rebuilt_b5.weight);
+        assert_eq!(false, lb_backends_5.ready(&rebuilt_b5));
 
         alive_srv.abort();
         gated_srv.abort();
