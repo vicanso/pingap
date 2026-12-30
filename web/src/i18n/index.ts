@@ -3,13 +3,50 @@ import type { TOptions } from "i18next";
 import { initReactI18next, useTranslation } from "react-i18next";
 import LanguageDetector from "i18next-browser-languagedetector";
 
-import zh from "./zh.ts";
-import en from "./en.ts";
+import type zhSchema from "./zh.ts";
+import type enSchema from "./en.ts";
 
 // Both languages have the same keys: a text that is added to one and not
 // to the other does not type-check, so `tsc -b` (and with it the build)
 // fails instead of the page showing a bare key in one language.
-export const sameKeys: [typeof en, typeof zh] = [zh, en];
+export const sameKeys: [
+  typeof zhSchema extends typeof enSchema ? true : never,
+  typeof enSchema extends typeof zhSchema ? true : never,
+] = [true, true];
+
+type LocaleCode = "en" | "zh";
+
+function normalizeLocale(lng?: string): LocaleCode {
+  return lng?.toLowerCase().startsWith("zh") ? "zh" : "en";
+}
+
+function detectInitialLocale(): LocaleCode {
+  if (typeof window === "undefined") {
+    return "en";
+  }
+  const detector = new LanguageDetector();
+  const detected = detector.detect();
+  const candidates = Array.isArray(detected)
+    ? detected
+    : detected
+      ? [detected]
+      : [];
+  const match = candidates.find((item) => /^(zh|en)\b/i.test(item));
+  return normalizeLocale(match);
+}
+
+const bundlePromises: Partial<Record<LocaleCode, Promise<typeof enSchema>>> =
+  {};
+
+async function loadLocaleBundle(locale: LocaleCode): Promise<typeof enSchema> {
+  if (!bundlePromises[locale]) {
+    bundlePromises[locale] =
+      locale === "zh"
+        ? import("./zh.ts").then((m) => m.default)
+        : import("./en.ts").then((m) => m.default);
+  }
+  return bundlePromises[locale];
+}
 
 // `options` is passed through so callers can interpolate, e.g. t("summary", { count }).
 export function useI18n(namespace?: string) {
@@ -30,23 +67,35 @@ function syncDocumentLang(lng?: string) {
   }
 }
 
-i18n
+const initialLocale = detectInitialLocale();
+const initialBundle = await loadLocaleBundle(initialLocale);
+
+await i18n
   .use(LanguageDetector)
   .use(initReactI18next)
   .init({
-    fallbackLng: "en",
+    fallbackLng: initialLocale,
     interpolation: {
       escapeValue: false,
     },
     resources: {
-      en: {
-        translation: en,
-      },
-      zh: {
-        translation: zh,
+      [initialLocale]: {
+        translation: initialBundle,
       },
     },
   });
+
+const baseChangeLanguage = i18n.changeLanguage.bind(i18n);
+i18n.changeLanguage = async (lng, callback) => {
+  if (lng) {
+    const locale = normalizeLocale(lng);
+    if (!i18n.hasResourceBundle(locale, "translation")) {
+      const bundle = await loadLocaleBundle(locale);
+      i18n.addResourceBundle(locale, "translation", bundle, true, true);
+    }
+  }
+  return baseChangeLanguage(lng, callback);
+};
 
 syncDocumentLang(i18n.resolvedLanguage ?? i18n.language);
 i18n.on("languageChanged", (lng) => {

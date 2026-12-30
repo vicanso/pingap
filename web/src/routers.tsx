@@ -1,11 +1,11 @@
 import { createHashRouter, Navigate, useParams } from "react-router-dom";
 import { lazy, Suspense, type ReactNode } from "react";
-import Root from "@/pages/Root";
 import RouteError from "@/pages/RouteError";
 import { LoadingPage } from "@/components/loading";
 
-// Eager: shell + error boundary. Everything else is route-split so the first
-// paint stays light and unused config pages are not downloaded up front.
+// Eager: error boundary + loading fallback. Root shell and every page route
+// are lazy-split so /login and the first paint stay light.
+const Root = lazy(() => import("@/pages/Root"));
 const Home = lazy(() => import("@/pages/Home"));
 const Stats = lazy(() => import("@/pages/Stats"));
 const Sites = lazy(() => import("@/pages/Sites"));
@@ -111,7 +111,7 @@ const pages = [
 
 const router = createHashRouter([
   {
-    element: <Root />,
+    element: suspense(<Root />),
     // Catches a throw from Root itself, where the shell cannot be kept.
     errorElement: <RouteError />,
     // Per page as well, so a crash in one route renders inside the layout and

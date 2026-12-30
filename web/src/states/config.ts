@@ -254,13 +254,16 @@ export interface Location {
   portal_url?: string;
 }
 
+const utf8Encoder = new TextEncoder();
+
 export function getLocationWeight(location: Location) {
-  if (location.weight) {
+  if (location.weight !== undefined && location.weight !== null) {
     return location.weight;
   }
   let weight = 0;
   const path = location.path || "";
-  if (path.length > 1) {
+  const pathBytes = utf8Encoder.encode(path).length;
+  if (pathBytes > 1) {
     if (path.startsWith("=")) {
       weight += 1024;
     } else if (path.startsWith("~")) {
@@ -268,19 +271,16 @@ export function getLocationWeight(location: Location) {
     } else {
       weight += 512;
     }
+    weight += Math.min(pathBytes, 64);
   }
-  weight += path.length;
   if (location.host) {
-    let exists_regex = false;
-    location.host.split(",").forEach((host) => {
-      if (host.startsWith("~")) {
-        exists_regex = true;
-      }
-    });
-    if (!exists_regex) {
+    const existsRegex = location.host
+      .split(",")
+      .some((host) => host.startsWith("~"));
+    if (!existsRegex) {
       weight += 128;
     } else {
-      weight += location.host.length;
+      weight += utf8Encoder.encode(location.host).length;
     }
   }
   return weight;

@@ -120,6 +120,22 @@ import {
 
 type SiteFilterMode = "all" | "tls" | "attention" | "catchAll";
 
+interface SiteEditDraft {
+  key: string;
+  targetLocation: string;
+  domainsInput: string;
+  path: string;
+  upstreamAddrsInput: string;
+  cleanedUrls: boolean;
+  tlsMode: SiteTlsMode;
+  existingCertName: string;
+  tlsCert: string;
+  tlsKey: string;
+  enableCompression: boolean;
+  enableSecurityHeaders: boolean;
+  enableAutoBan: boolean;
+}
+
 interface ConflictPromptState {
   conflict: ConfigConflictDetail;
   action: "save" | "remove";
@@ -221,23 +237,32 @@ function siteMatchesKeyword(
 
 function EditSiteDialogContent({
   site,
+  draftKey,
+  draft,
+  onDraftChange,
   config,
   certificateInfos,
   dirtyRef,
+  onRequestDiscard,
   onRequestClose,
   onSavedClose,
   onConflict,
 }: {
   site: DerivedSite;
+  draftKey: string;
+  draft: SiteEditDraft | null;
+  onDraftChange: (draft: SiteEditDraft) => void;
   config: ConfigData;
   certificateInfos: Record<string, CertificateInfo>;
   dirtyRef: React.MutableRefObject<boolean>;
+  onRequestDiscard: (action: () => void) => void;
   onRequestClose: () => void;
   onSavedClose: () => void;
   onConflict: (state: ConflictPromptState) => void;
 }) {
   const sitesI18n = useI18n("sites");
   const commonI18n = useI18n();
+  const tlsModeLabelId = React.useId();
   const [batchUpdate, getCertificateInfos] = useConfigState(
     useShallow((state) => [state.batchUpdate, state.getCertificateInfos]),
   );
@@ -246,43 +271,53 @@ function EditSiteDialogContent({
     () => inspectSiteEditDefaults(config, site),
     [config, site],
   );
-
-  const [targetLocation, setTargetLocation] = React.useState(
-    initialDefaults.targetLocation,
-  );
-  const [domainsInput, setDomainsInput] = React.useState(
-    initialDefaults.domains.join(", "),
-  );
-  const [path, setPath] = React.useState(initialDefaults.path);
-  const [upstreamAddrsInput, setUpstreamAddrsInput] = React.useState(
-    initialDefaults.upstreamAddrs.join(", "),
-  );
-  const [cleanedUrls, setCleanedUrls] = React.useState(false);
-  const [tlsMode, setTlsMode] = React.useState<SiteTlsMode>(
-    initialDefaults.tlsMode,
-  );
-  const [existingCertName, setExistingCertName] = React.useState(
-    initialDefaults.existingCertName ||
-      Object.keys(config.certificates || {}).sort()[0] ||
-      "",
-  );
-  const [tlsCert, setTlsCert] = React.useState(initialDefaults.tlsCert);
-  const [tlsKey, setTlsKey] = React.useState(initialDefaults.tlsKey);
-  const [enableCompression, setEnableCompression] = React.useState(
-    initialDefaults.enableCompression,
-  );
-  const [enableSecurityHeaders, setEnableSecurityHeaders] = React.useState(
-    initialDefaults.enableSecurityHeaders,
-  );
-  const [enableAutoBan, setEnableAutoBan] = React.useState(
-    initialDefaults.enableAutoBan,
-  );
-  const [saving, setSaving] = React.useState(false);
-
   const existingCertNames = React.useMemo(
     () => Object.keys(config.certificates || {}).sort(),
     [config.certificates],
   );
+
+  const activeDraft: SiteEditDraft = React.useMemo(() => {
+    if (draft && draft.key === draftKey) {
+      return draft;
+    }
+    return {
+      key: draftKey,
+      targetLocation: initialDefaults.targetLocation,
+      domainsInput: initialDefaults.domains.join(", "),
+      path: initialDefaults.path,
+      upstreamAddrsInput: initialDefaults.upstreamAddrs.join(", "),
+      cleanedUrls: false,
+      tlsMode: initialDefaults.tlsMode,
+      existingCertName:
+        initialDefaults.existingCertName || existingCertNames[0] || "",
+      tlsCert: initialDefaults.tlsCert,
+      tlsKey: initialDefaults.tlsKey,
+      enableCompression: initialDefaults.enableCompression,
+      enableSecurityHeaders: initialDefaults.enableSecurityHeaders,
+      enableAutoBan: initialDefaults.enableAutoBan,
+    };
+  }, [draft, draftKey, initialDefaults, existingCertNames]);
+
+  const {
+    targetLocation,
+    domainsInput,
+    path,
+    upstreamAddrsInput,
+    cleanedUrls,
+    tlsMode,
+    existingCertName,
+    tlsCert,
+    tlsKey,
+    enableCompression,
+    enableSecurityHeaders,
+    enableAutoBan,
+  } = activeDraft;
+
+  const updateDraft = (patch: Partial<SiteEditDraft>) => {
+    onDraftChange({ ...activeDraft, ...patch, key: draftKey });
+  };
+
+  const [saving, setSaving] = React.useState(false);
 
   const baselineDefaults = React.useMemo(
     () => inspectSiteEditDefaults(config, site, targetLocation),
@@ -314,14 +349,28 @@ function EditSiteDialogContent({
   const activeUpstreamName = activeLocMeta?.upstream || "";
 
   const handleLocationChange = (nextLocName: string) => {
-    setTargetLocation(nextLocName);
-    const nextDefaults = inspectSiteEditDefaults(config, site, nextLocName);
-    setPath(nextDefaults.path);
-    setUpstreamAddrsInput(nextDefaults.upstreamAddrs.join(", "));
-    setCleanedUrls(false);
-    setEnableCompression(nextDefaults.enableCompression);
-    setEnableSecurityHeaders(nextDefaults.enableSecurityHeaders);
-    setEnableAutoBan(nextDefaults.enableAutoBan);
+    if (nextLocName === targetLocation) {
+      return;
+    }
+    onRequestDiscard(() => {
+      const nextDefaults = inspectSiteEditDefaults(config, site, nextLocName);
+      onDraftChange({
+        key: draftKey,
+        targetLocation: nextLocName,
+        domainsInput: nextDefaults.domains.join(", "),
+        path: nextDefaults.path,
+        upstreamAddrsInput: nextDefaults.upstreamAddrs.join(", "),
+        cleanedUrls: false,
+        tlsMode: nextDefaults.tlsMode,
+        existingCertName:
+          nextDefaults.existingCertName || existingCertNames[0] || "",
+        tlsCert: nextDefaults.tlsCert,
+        tlsKey: nextDefaults.tlsKey,
+        enableCompression: nextDefaults.enableCompression,
+        enableSecurityHeaders: nextDefaults.enableSecurityHeaders,
+        enableAutoBan: nextDefaults.enableAutoBan,
+      });
+    });
   };
 
   const handleUpstreamBlur = () => {
@@ -331,8 +380,10 @@ function EditSiteDialogContent({
       .filter(Boolean);
     const { addrs, cleanedScheme } = normalizeUpstreamAddressesList(rawItems);
     if (cleanedScheme) {
-      setUpstreamAddrsInput(addrs.join(", "));
-      setCleanedUrls(true);
+      updateDraft({
+        upstreamAddrsInput: addrs.join(", "),
+        cleanedUrls: true,
+      });
     }
   };
 
@@ -349,8 +400,10 @@ function EditSiteDialogContent({
       .filter(Boolean);
     const normalizedUpstreams = normalizeUpstreamAddressesList(rawUpstreamList);
     if (normalizedUpstreams.cleanedScheme) {
-      setUpstreamAddrsInput(normalizedUpstreams.addrs.join(", "));
-      setCleanedUrls(true);
+      updateDraft({
+        upstreamAddrsInput: normalizedUpstreams.addrs.join(", "),
+        cleanedUrls: true,
+      });
     }
 
     if (activeUpstreamName && normalizedUpstreams.addrs.length === 0) {
@@ -547,7 +600,7 @@ function EditSiteDialogContent({
             spellCheck={false}
             className="machine"
             value={domainsInput}
-            onChange={(e) => setDomainsInput(e.target.value)}
+            onChange={(e) => updateDraft({ domainsInput: e.target.value })}
             placeholder={sitesI18n("editDomainsPlaceholder")}
           />
         </div>
@@ -571,7 +624,7 @@ function EditSiteDialogContent({
             spellCheck={false}
             className="machine"
             value={path}
-            onChange={(e) => setPath(e.target.value)}
+            onChange={(e) => updateDraft({ path: e.target.value })}
             placeholder={sitesI18n("editPathPlaceholder")}
           />
         </div>
@@ -590,10 +643,10 @@ function EditSiteDialogContent({
               className="machine text-base sm:text-xs"
               value={upstreamAddrsInput}
               onChange={(e) => {
-                setUpstreamAddrsInput(e.target.value);
-                if (cleanedUrls) {
-                  setCleanedUrls(false);
-                }
+                updateDraft({
+                  upstreamAddrsInput: e.target.value,
+                  ...(cleanedUrls ? { cleanedUrls: false } : {}),
+                });
               }}
               onBlur={handleUpstreamBlur}
               placeholder={sitesI18n("editUpstreamsPlaceholder")}
@@ -613,15 +666,19 @@ function EditSiteDialogContent({
         <Separator />
 
         <div className="space-y-2.5">
-          <Label>{sitesI18n("editTlsModeLabel")}</Label>
-          <div className="space-y-1.5" role="radiogroup">
+          <Label id={tlsModeLabelId}>{sitesI18n("editTlsModeLabel")}</Label>
+          <div
+            className="space-y-1.5"
+            role="radiogroup"
+            aria-labelledby={tlsModeLabelId}
+          >
             {tlsOptions.map((opt) => {
               const selected = tlsMode === opt.value;
               return (
                 <label
                   key={opt.value}
                   className={cn(
-                    "flex cursor-pointer items-start gap-2.5 rounded-lg border px-3 py-2 transition-colors",
+                    "flex cursor-pointer items-start gap-2.5 rounded-lg border px-3 py-2 transition-colors has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-ring",
                     selected
                       ? "border-signal bg-signal/[0.08]"
                       : "border-border bg-card hover:border-foreground/25 dark:bg-input-surface/60",
@@ -632,7 +689,7 @@ function EditSiteDialogContent({
                     name="site_edit_tls_mode"
                     value={opt.value}
                     checked={selected}
-                    onChange={() => setTlsMode(opt.value)}
+                    onChange={() => updateDraft({ tlsMode: opt.value })}
                     className="sr-only"
                   />
                   <span
@@ -674,7 +731,9 @@ function EditSiteDialogContent({
               {existingCertNames.length > 0 ? (
                 <Select
                   value={existingCertName}
-                  onValueChange={setExistingCertName}
+                  onValueChange={(value) =>
+                    updateDraft({ existingCertName: value })
+                  }
                 >
                   <SelectTrigger
                     id="site-edit-existing-cert"
@@ -716,7 +775,7 @@ function EditSiteDialogContent({
                   spellCheck={false}
                   className="machine text-base sm:text-xs"
                   value={tlsCert}
-                  onChange={(e) => setTlsCert(e.target.value)}
+                  onChange={(e) => updateDraft({ tlsCert: e.target.value })}
                   placeholder="/etc/ssl/fullchain.pem"
                 />
               </div>
@@ -732,7 +791,7 @@ function EditSiteDialogContent({
                   spellCheck={false}
                   className="machine text-base sm:text-xs"
                   value={tlsKey}
-                  onChange={(e) => setTlsKey(e.target.value)}
+                  onChange={(e) => updateDraft({ tlsKey: e.target.value })}
                   placeholder="/etc/ssl/privkey.pem"
                 />
               </div>
@@ -773,7 +832,9 @@ function EditSiteDialogContent({
               id="site-edit-compression"
               className="mt-0.5 shrink-0"
               checked={enableCompression}
-              onCheckedChange={setEnableCompression}
+              onCheckedChange={(checked) =>
+                updateDraft({ enableCompression: checked })
+              }
             />
           </div>
 
@@ -793,7 +854,9 @@ function EditSiteDialogContent({
               id="site-edit-security-headers"
               className="mt-0.5 shrink-0"
               checked={enableSecurityHeaders}
-              onCheckedChange={setEnableSecurityHeaders}
+              onCheckedChange={(checked) =>
+                updateDraft({ enableSecurityHeaders: checked })
+              }
             />
           </div>
 
@@ -813,7 +876,9 @@ function EditSiteDialogContent({
               id="site-edit-auto-ban"
               className="mt-0.5 shrink-0"
               checked={enableAutoBan}
-              onCheckedChange={setEnableAutoBan}
+              onCheckedChange={(checked) =>
+                updateDraft({ enableAutoBan: checked })
+              }
             />
           </div>
         </div>
@@ -1641,8 +1706,19 @@ export default function Sites() {
   const [filterMode, setFilterMode] = React.useState<SiteFilterMode>("all");
   const [editingSiteId, setEditingSiteId] = React.useState<string | null>(null);
   const [editSeq, setEditSeq] = React.useState(0);
+  const [editDraft, setEditDraft] = React.useState<SiteEditDraft | null>(null);
   const editDirtyRef = React.useRef(false);
+  const pendingDiscardActionRef = React.useRef<(() => void) | null>(null);
   const [discardEditOpen, setDiscardEditOpen] = React.useState(false);
+
+  const promptDiscardEdit = React.useCallback((action: () => void) => {
+    if (editDirtyRef.current) {
+      pendingDiscardActionRef.current = action;
+      setDiscardEditOpen(true);
+    } else {
+      action();
+    }
+  }, []);
   const [presetTargetSiteId, setPresetTargetSiteId] = React.useState<
     string | null
   >(null);
@@ -1817,7 +1893,7 @@ export default function Sites() {
               <button
                 type="button"
                 onClick={() => setFilterText("")}
-                aria-label="Clear filter"
+                aria-label={commonI18n("clearSearch")}
                 className="absolute right-2 top-1/2 -translate-y-1/2 cursor-pointer rounded-sm p-0.5 text-muted-foreground hover:text-foreground"
               >
                 <X className="size-3.5" />
@@ -1827,7 +1903,7 @@ export default function Sites() {
 
           <div
             role="group"
-            aria-label={sitesI18n("filterAll")}
+            aria-label={sitesI18n("filterGroupLabel")}
             className="inline-flex flex-wrap items-center gap-1 rounded-lg border border-border bg-muted/75 p-1 dark:bg-input-surface"
           >
             {(
@@ -1892,9 +1968,15 @@ export default function Sites() {
                 isEditing={editingSite?.id === site.id}
                 compactGrid={Boolean(isXlDesktop && editingSite)}
                 onEdit={(target) => {
-                  editDirtyRef.current = false;
-                  setEditingSiteId(target.id);
-                  setEditSeq((n) => n + 1);
+                  if (target.id === editingSiteId) {
+                    return;
+                  }
+                  promptDiscardEdit(() => {
+                    editDirtyRef.current = false;
+                    setEditDraft(null);
+                    setEditingSiteId(target.id);
+                    setEditSeq((n) => n + 1);
+                  });
                 }}
                 onPresets={(target) => {
                   if (!isXlDesktop && editingSiteId && !editDirtyRef.current) {
@@ -1916,12 +1998,14 @@ export default function Sites() {
     );
 
   const requestCloseEdit = () => {
-    if (editDirtyRef.current) {
-      setDiscardEditOpen(true);
-    } else {
+    promptDiscardEdit(() => {
+      editDirtyRef.current = false;
+      setEditDraft(null);
       setEditingSiteId(null);
-    }
+    });
   };
+
+  const editDraftKey = editingSite ? `${editingSite.id}-${editSeq}` : "";
 
   return (
     <PageShell
@@ -1974,14 +2058,19 @@ export default function Sites() {
           <div className="min-w-0 flex-1">{sitesListContent}</div>
           <aside className="sticky top-0 flex max-h-[calc(100dvh-9rem)] w-[420px] shrink-0 flex-col overflow-hidden rounded-xl border border-border bg-card">
             <EditSiteDialogContent
-              key={`${editingSite.id}-${editSeq}`}
+              key={editDraftKey}
               site={editingSite}
+              draftKey={editDraftKey}
+              draft={editDraft}
+              onDraftChange={setEditDraft}
               config={config}
               certificateInfos={certificateInfos}
               dirtyRef={editDirtyRef}
+              onRequestDiscard={promptDiscardEdit}
               onRequestClose={requestCloseEdit}
               onSavedClose={() => {
                 editDirtyRef.current = false;
+                setEditDraft(null);
                 setDiscardEditOpen(false);
                 setEditingSiteId(null);
               }}
@@ -2012,14 +2101,19 @@ export default function Sites() {
           </SheetHeader>
           {editingSite && !isXlDesktop && (
             <EditSiteDialogContent
-              key={`${editingSite.id}-${editSeq}`}
+              key={editDraftKey}
               site={editingSite}
+              draftKey={editDraftKey}
+              draft={editDraft}
+              onDraftChange={setEditDraft}
               config={config}
               certificateInfos={certificateInfos}
               dirtyRef={editDirtyRef}
+              onRequestDiscard={promptDiscardEdit}
               onRequestClose={requestCloseEdit}
               onSavedClose={() => {
                 editDirtyRef.current = false;
+                setEditDraft(null);
                 setDiscardEditOpen(false);
                 setEditingSiteId(null);
               }}
@@ -2029,7 +2123,15 @@ export default function Sites() {
         </SheetContent>
       </Sheet>
 
-      <AlertDialog open={discardEditOpen} onOpenChange={setDiscardEditOpen}>
+      <AlertDialog
+        open={discardEditOpen}
+        onOpenChange={(open) => {
+          setDiscardEditOpen(open);
+          if (!open) {
+            pendingDiscardActionRef.current = null;
+          }
+        }}
+      >
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>
@@ -2050,9 +2152,16 @@ export default function Sites() {
             <AlertDialogAction
               className="cursor-pointer"
               onClick={() => {
+                const action = pendingDiscardActionRef.current;
+                pendingDiscardActionRef.current = null;
                 editDirtyRef.current = false;
                 setDiscardEditOpen(false);
-                setEditingSiteId(null);
+                if (action) {
+                  action();
+                } else {
+                  setEditDraft(null);
+                  setEditingSiteId(null);
+                }
               }}
             >
               {commonI18n("confirm")}
@@ -2113,6 +2222,7 @@ export default function Sites() {
             await reloadLatest();
             await getCertificateInfos().catch(() => undefined);
             setConflictState(null);
+            setEditDraft(null);
             setEditSeq((n) => n + 1);
           } finally {
             setConflictBusy(false);

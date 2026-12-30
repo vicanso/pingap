@@ -1,5 +1,4 @@
 import { z } from "zod";
-import CryptoJS from "crypto-js";
 import { isString } from "radash";
 import i18n from "../i18n/index.ts";
 
@@ -250,6 +249,10 @@ export function decodeBase64Utf8(encoded: string): string {
 }
 
 export async function sha256(message: string) {
-  const hashDigest = CryptoJS.SHA256(message);
-  return CryptoJS.enc.Hex.stringify(hashDigest);
+  const [{ default: sha256Hash }, { default: hex }] = await Promise.all([
+    import("crypto-js/sha256.js"),
+    import("crypto-js/enc-hex.js"),
+  ]);
+  const hashDigest = sha256Hash(message);
+  return hex.stringify(hashDigest);
 }

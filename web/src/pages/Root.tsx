@@ -8,8 +8,6 @@ import {
 } from "@/components/ui/sidebar";
 import { MainSidebar } from "@/components/sidebar-nav";
 import { MainHeader } from "@/components/header";
-import { CommandPalette } from "@/components/command-palette";
-import { QuickSiteWizard } from "@/components/quick-site-wizard";
 import Logo from "@/assets/pingap.png";
 import useBasicState from "@/states/basic";
 import { useShallow } from "zustand/react/shallow";
@@ -23,8 +21,19 @@ import { useAsync } from "react-async-hook";
 import HTTPError from "@/helpers/http-error";
 import { formatError } from "@/helpers/util";
 import { useTranslation } from "react-i18next";
-import { lazy, Suspense, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { useIsCompact } from "@/hooks/use-mobile";
+
+const CommandPalette = lazy(() =>
+  import("@/components/command-palette").then((m) => ({
+    default: m.CommandPalette,
+  })),
+);
+const QuickSiteWizard = lazy(() =>
+  import("@/components/quick-site-wizard").then((m) => ({
+    default: m.QuickSiteWizard,
+  })),
+);
 
 const DevBreakUiBar = import.meta.env.DEV
   ? lazy(() => import("@/dev/break-ui-bar"))
@@ -120,13 +129,37 @@ export default function Root() {
   const sidebarOpen = window.localStorage.getItem(key);
   const [open, setOpen] = useState(sidebarOpen == "true" || !sidebarOpen);
   const [commandOpen, setCommandOpen] = useState(false);
+  const [commandLoaded, setCommandLoaded] = useState(false);
   const [quickSiteOpen, setQuickSiteOpen] = useState(false);
+  const [quickSiteLoaded, setQuickSiteLoaded] = useState(false);
   const [quickSiteScenario, setQuickSiteScenario] = useState<
     "proxy" | "static"
   >("proxy");
   const [insecureBannerDismissed, setInsecureBannerDismissed] = useState(
     () => window.sessionStorage.getItem("pingap:dismissInsecureHttp") === "1",
   );
+
+  // Register ⌘K / Ctrl+K in Root until CommandPalette mounts so the chunk is
+  // not fetched on first load while keeping the first shortcut press working.
+  useEffect(() => {
+    if (commandLoaded) {
+      return;
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setCommandLoaded(true);
+        setCommandOpen(true);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [commandLoaded]);
+
+  const openCommandPalette = () => {
+    setCommandLoaded(true);
+    setCommandOpen(true);
+  };
   // The mobile sheet is always full width; ignore the desktop collapse state there.
   const isMobile = useIsCompact();
   const showBrand = open || isMobile;
@@ -181,13 +214,13 @@ export default function Root() {
         />
         <MainSidebar
           sidebarOpen={open}
-          onOpenCommandPalette={() => setCommandOpen(true)}
+          onOpenCommandPalette={openCommandPalette}
         />
       </Sidebar>
 
       <SidebarInset className="min-h-0 overflow-hidden bg-background">
         <MainHeader
-          onOpenCommandPalette={() => setCommandOpen(true)}
+          onOpenCommandPalette={openCommandPalette}
           devSlot={
             DevBreakUiBar ? (
               <Suspense fallback={null}>
@@ -234,21 +267,28 @@ export default function Root() {
           <Outlet />
         </div>
       </SidebarInset>
-      <CommandPalette
-        open={commandOpen}
-        onOpenChange={setCommandOpen}
-        onOpenQuickSite={(scenario) => {
-          setQuickSiteScenario(scenario);
-          setQuickSiteOpen(true);
-        }}
-      />
-      {!basicInfo.read_only && (
-        <QuickSiteWizard
-          hideTrigger
-          open={quickSiteOpen}
-          onOpenChange={setQuickSiteOpen}
-          defaultScenario={quickSiteScenario}
-        />
+      {(commandLoaded || commandOpen) && (
+        <Suspense fallback={null}>
+          <CommandPalette
+            open={commandOpen}
+            onOpenChange={setCommandOpen}
+            onOpenQuickSite={(scenario) => {
+              setQuickSiteScenario(scenario);
+              setQuickSiteLoaded(true);
+              setQuickSiteOpen(true);
+            }}
+          />
+        </Suspense>
+      )}
+      {!basicInfo.read_only && (quickSiteLoaded || quickSiteOpen) && (
+        <Suspense fallback={null}>
+          <QuickSiteWizard
+            hideTrigger
+            open={quickSiteOpen}
+            onOpenChange={setQuickSiteOpen}
+            defaultScenario={quickSiteScenario}
+          />
+        </Suspense>
       )}
     </SidebarProvider>
   );

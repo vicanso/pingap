@@ -4,7 +4,7 @@ import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 
 function getModuleName(id: string) {
-  const arr = id.split(path.sep);
+  const arr = id.split("/");
   const index = arr.indexOf("node_modules");
   if (index === -1 || index === arr.length - 1) {
     return "";
@@ -15,15 +15,9 @@ function getModuleName(id: string) {
 function manualChunks(id: string) {
   const module = getModuleName(id);
   if (
-    ["axios", "crypto-js", "radash", "react", "zod", "zustand"].includes(module)
+    ["axios", "radash", "react", "react-dom", "zod", "zustand"].includes(module)
   ) {
     return "common";
-  }
-  if (id.includes("node_modules")) {
-    return "vendor";
-  }
-  if (id.includes("components/ui")) {
-    return "ui";
   }
 }
 

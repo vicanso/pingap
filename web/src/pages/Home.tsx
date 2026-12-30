@@ -1059,10 +1059,12 @@ export default function Home() {
               >
                 <div
                   className={cn(
-                    "h-full transition-[width] duration-300",
+                    "h-full w-full origin-left transition-transform duration-300",
                     onboarding.allDone ? "bg-ok" : "bg-signal",
                   )}
-                  style={{ width: `${progressPercent}%` }}
+                  style={{
+                    transform: `scaleX(${Math.max(0, Math.min(1, progressPercent / 100))})`,
+                  }}
                 />
               </div>
               <Button

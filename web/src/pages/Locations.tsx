@@ -10,6 +10,7 @@ import {
   Plus,
   Search,
   Server as ServerIcon,
+  ShieldCheck,
   X,
 } from "lucide-react";
 import { Link, useSearchParams } from "react-router-dom";
@@ -51,6 +52,16 @@ import { PluginPresetDialog } from "@/components/plugin-preset-dialog";
 import { QuickSiteWizard } from "@/components/quick-site-wizard";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { useIsCompact } from "@/hooks/use-mobile";
 import { cn } from "@/lib/utils";
 import {
@@ -121,27 +132,28 @@ function samplePathFromLocation(rawPath?: string): string {
 
 export default function Locations() {
   const locationI18n = useI18n("location");
+  const presetI18n = useI18n("pluginPreset");
   const i18n = useI18n();
   const [searchParams, setSearchParams] = useSearchParams();
   const isCompact = useIsCompact();
 
   const [
     config,
+    digests,
     initialized,
     update,
     batchUpdate,
     remove,
     getIncludeOptions,
-    version,
   ] = useConfigState(
     useShallow((state) => [
       state.data,
+      state.digests,
       state.initialized,
       state.update,
       state.batchUpdate,
       state.remove,
       state.getIncludeOptions,
-      state.version,
     ]),
   );
 
@@ -174,6 +186,16 @@ export default function Locations() {
   );
   const [serverFilter, setServerFilter] = React.useState<string | null>(null);
   const [searchQuery, setSearchQuery] = React.useState("");
+  const [formNonce, setFormNonce] = React.useState(0);
+  const [presetScope, setPresetScope] = React.useState<
+    "global" | "active" | null
+  >(null);
+  const [discardOpen, setDiscardOpen] = React.useState(false);
+  const pendingActionRef = React.useRef<(() => void) | null>(null);
+  const [patchState, setPatchState] = React.useState<{
+    formKey: string;
+    dirty: boolean;
+  }>({ formKey: "", dirty: false });
 
   if (!initialized || !basicInitialized) {
     return <LoadingPage />;
@@ -209,8 +231,30 @@ export default function Locations() {
   const currentLocation = searchParams.get("name") || "";
   const activeLocation = isCompact
     ? currentLocation
-    : currentLocation || filteredLocations[0] || allLocations[0] || "";
+    : currentLocation === newLocation
+      ? newLocation
+      : currentLocation && filteredLocations.includes(currentLocation)
+        ? currentLocation
+        : filteredLocations[0] || "";
   const isCreating = activeLocation === newLocation;
+  const activeLocationDigest =
+    !isCreating && activeLocation
+      ? (digests.locations?.[activeLocation] ?? "")
+      : "";
+  const formKey = `${activeLocation}-${formNonce}-${activeLocationDigest}`;
+  const isFormDirty =
+    Boolean(activeLocation) &&
+    patchState.formKey === formKey &&
+    patchState.dirty;
+
+  const guardDirtyAction = (action: () => void) => {
+    if (isFormDirty) {
+      pendingActionRef.current = action;
+      setDiscardOpen(true);
+      return;
+    }
+    action();
+  };
 
   const upstreams = Object.keys(config.upstreams || {});
 
@@ -720,7 +764,7 @@ export default function Locations() {
             </span>
             <button
               type="button"
-              onClick={() => setServerFilter(null)}
+              onClick={() => guardDirtyAction(() => setServerFilter(null))}
               className="inline-flex cursor-pointer items-center gap-1 rounded border border-border bg-card px-2 py-0.5 text-[11px] font-medium text-foreground transition-colors hover:bg-accent"
             >
               <X className="size-3" />
@@ -746,7 +790,12 @@ export default function Locations() {
             >
               <button
                 type="button"
-                onClick={() => setServerFilter(isSelected ? null : srvName)}
+                aria-pressed={isSelected}
+                onClick={() =>
+                  guardDirtyAction(() =>
+                    setServerFilter(isSelected ? null : srvName),
+                  )
+                }
                 className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 px-3 py-2 text-left transition-colors hover:bg-accent/35"
               >
                 <ServerIcon
@@ -791,8 +840,8 @@ export default function Locations() {
               </button>
               <Link
                 to={`${SERVERS}?name=${encodeURIComponent(srvName)}`}
-                title={srvName}
-                aria-label={srvName}
+                title={locationI18n("openServer", { server: srvName })}
+                aria-label={locationI18n("openServer", { server: srvName })}
                 className="flex shrink-0 items-center border-l border-border/70 px-2 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
               >
                 <ArrowRight className="size-3.5" />
@@ -852,18 +901,21 @@ export default function Locations() {
           <Search className="pointer-events-none absolute left-2.5 size-3.5 text-muted-foreground" />
           <Input
             value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
+            onChange={(e) => {
+              const nextQuery = e.target.value;
+              guardDirtyAction(() => setSearchQuery(nextQuery));
+            }}
             placeholder={locationI18n("searchPlaceholder")}
             autoCapitalize="none"
             autoCorrect="off"
             spellCheck={false}
             enterKeyHint="search"
-            className="machine h-8 pl-8 pr-7 text-xs md:text-xs"
+            className="machine h-8 pl-8 pr-7 text-base md:text-xs"
           />
           {searchQuery && (
             <button
               type="button"
-              onClick={() => setSearchQuery("")}
+              onClick={() => guardDirtyAction(() => setSearchQuery(""))}
               aria-label={i18n("clearSearch")}
               className="absolute right-2 cursor-pointer text-muted-foreground hover:text-foreground"
             >
@@ -891,7 +943,7 @@ export default function Locations() {
                   type="button"
                   variant="outline"
                   size="sm"
-                  onClick={() => setServerFilter(null)}
+                  onClick={() => guardDirtyAction(() => setServerFilter(null))}
                 >
                   {locationI18n("clearServerFilter")}
                 </Button>
@@ -901,7 +953,7 @@ export default function Locations() {
                   type="button"
                   variant="outline"
                   size="sm"
-                  onClick={() => setSearchQuery("")}
+                  onClick={() => guardDirtyAction(() => setSearchQuery(""))}
                 >
                   {i18n("clearSearch")}
                 </Button>
@@ -935,6 +987,12 @@ export default function Locations() {
               <Link
                 key={locName}
                 to={`${LOCATIONS}?name=${encodeURIComponent(locName)}`}
+                aria-current={isSelected ? "page" : undefined}
+                onClick={(e) => {
+                  if (isSelected) {
+                    e.preventDefault();
+                  }
+                }}
                 className={cn(
                   "relative block min-w-0 px-3.5 py-2.5 transition-colors hover:bg-accent/45",
                   isSelected &&
@@ -1003,19 +1061,50 @@ export default function Locations() {
     </div>
   );
 
+  const isFilteredEmpty =
+    allLocations.length > 0 && filteredLocations.length === 0;
   const editorSection = !activeLocation ? (
     <div className="flex flex-col items-center justify-center rounded-lg border border-border bg-card px-6 py-12 text-center">
-      <p className="text-sm text-muted-foreground">{locationI18n("empty")}</p>
+      <p className="text-sm text-muted-foreground">
+        {isFilteredEmpty ? locationI18n("emptyFiltered") : locationI18n("empty")}
+      </p>
       <div className="mt-4 flex flex-wrap justify-center gap-2">
-        <QuickSiteWizard variant="outline" size="sm" />
-        <Button
-          type="button"
-          size="sm"
-          onClick={() => handleSelectLocation(newLocation)}
-        >
-          <Plus className="size-3.5" />
-          {locationI18n("add")}
-        </Button>
+        {isFilteredEmpty ? (
+          <>
+            {activeServerFilter && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => guardDirtyAction(() => setServerFilter(null))}
+              >
+                {locationI18n("clearServerFilter")}
+              </Button>
+            )}
+            {trimmedQuery && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => guardDirtyAction(() => setSearchQuery(""))}
+              >
+                {i18n("clearSearch")}
+              </Button>
+            )}
+          </>
+        ) : (
+          <QuickSiteWizard variant="outline" size="sm" />
+        )}
+        {!basicInfo.read_only && (
+          <Button
+            type="button"
+            size="sm"
+            onClick={() => handleSelectLocation(newLocation)}
+          >
+            <Plus className="size-3.5" />
+            {locationI18n("add")}
+          </Button>
+        )}
       </div>
     </div>
   ) : (
@@ -1053,17 +1142,25 @@ export default function Locations() {
                 </Link>
               </Button>
               {!basicInfo.read_only && (
-                <PluginPresetDialog
-                  defaultLocations={[activeLocation]}
+                <Button
+                  type="button"
                   variant="outline"
                   size="sm"
-                />
+                  className="cursor-pointer"
+                  onClick={() =>
+                    guardDirtyAction(() => setPresetScope("active"))
+                  }
+                >
+                  <ShieldCheck className="size-4" />
+                  {presetI18n("trigger")}
+                </Button>
               )}
               <History
                 category="location"
                 name={activeLocation}
                 onRestore={async (data) => {
                   await update("location", activeLocation, data);
+                  setFormNonce((n) => n + 1);
                 }}
               />
             </div>
@@ -1089,6 +1186,7 @@ export default function Locations() {
                   <button
                     key={srvName}
                     type="button"
+                    aria-pressed={isMounted}
                     disabled={basicInfo.read_only || attachingServer !== null}
                     onClick={() => handleToggleServerMount(srvName)}
                     className={cn(
@@ -1233,6 +1331,7 @@ export default function Locations() {
                 <button
                   key={srvName}
                   type="button"
+                  aria-pressed={selected}
                   onClick={() =>
                     setAttachServersChoice(
                       selected
@@ -1256,11 +1355,17 @@ export default function Locations() {
 
       <ExForm
         category="location"
-        key={`${activeLocation}-${version}`}
+        key={formKey}
         items={items}
         schema={schema}
         defaultShow={defaultShow}
         deleteBlockers={deleteBlockers}
+        onValueChange={(nextPatch) => {
+          setPatchState({
+            formKey,
+            dirty: Object.keys(nextPatch).length > 0,
+          });
+        }}
         onRemove={isCreating ? undefined : onRemove}
         onSave={async (value) => {
           const isCreate = activeLocation === newLocation;
@@ -1315,9 +1420,70 @@ export default function Locations() {
           } else {
             await update("location", name, data);
           }
+          if (!isCreate) {
+            setFormNonce((n) => n + 1);
+          }
           handleSelectLocation(name);
         }}
       />
+    </>
+  );
+
+  const sharedDialogs = (
+    <>
+      <PluginPresetDialog
+        hideTrigger
+        open={presetScope !== null}
+        onOpenChange={(open) => {
+          if (!open) {
+            setPresetScope(null);
+          }
+        }}
+        defaultLocations={
+          presetScope === "active" && activeLocation && !isCreating
+            ? [activeLocation]
+            : undefined
+        }
+      />
+      <AlertDialog
+        open={discardOpen}
+        onOpenChange={(open) => {
+          setDiscardOpen(open);
+          if (!open) {
+            pendingActionRef.current = null;
+          }
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              {i18n("discardChangesTitle", {
+                defaultValue: "Discard unsaved changes?",
+              })}
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              {i18n("unsavedDescription")}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel className="cursor-pointer">
+              {i18n("cancel")}
+            </AlertDialogCancel>
+            <AlertDialogAction
+              className="cursor-pointer"
+              onClick={() => {
+                const action = pendingActionRef.current;
+                pendingActionRef.current = null;
+                setDiscardOpen(false);
+                setFormNonce((n) => n + 1);
+                action?.();
+              }}
+            >
+              {i18n("confirm")}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </>
   );
 
@@ -1332,6 +1498,7 @@ export default function Locations() {
         badge={<EntityBadge name={currentLocation} isNew={isCreating} />}
       >
         {editorSection}
+        {sharedDialogs}
       </PageShell>
     );
   }
@@ -1344,7 +1511,16 @@ export default function Locations() {
       actions={
         <div className="flex flex-wrap items-center gap-2">
           <QuickSiteWizard variant="outline" size="sm" />
-          <PluginPresetDialog variant="outline" size="sm" />
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="cursor-pointer"
+            onClick={() => guardDirtyAction(() => setPresetScope("global"))}
+          >
+            <ShieldCheck className="size-4" />
+            {presetI18n("trigger")}
+          </Button>
           {!basicInfo.read_only && (
             <Button
               type="button"
@@ -1367,6 +1543,7 @@ export default function Locations() {
           <div className="min-w-0 lg:col-span-8">{editorSection}</div>
         </div>
       )}
+      {sharedDialogs}
     </PageShell>
   );
 }
