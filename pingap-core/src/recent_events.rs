@@ -13,10 +13,11 @@
 // limitations under the License.
 
 use crate::now_sec;
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex};
 
 /// Maximum number of recent events kept per [`RecentEventKind`] bucket in memory
 /// (and the upper bound on `limit` returned by [`recent_events`]).
@@ -143,7 +144,7 @@ pub fn record_recent_event(mut event: RecentEvent) {
     }
     truncate_recent_text(&mut event.message);
     let bucket = &RECENT_EVENTS[event.kind.bucket_index()];
-    let mut ring = bucket.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ring = bucket.lock();
     if ring.len() >= MAX_RECENT_EVENTS {
         let _ = ring.pop_front();
     }
@@ -158,14 +159,12 @@ pub fn recent_events(
 ) -> Vec<RecentEvent> {
     let limit = limit.clamp(1, MAX_RECENT_EVENTS);
     if let Some(expected) = kind {
-        let ring = RECENT_EVENTS[expected.bucket_index()]
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let ring = RECENT_EVENTS[expected.bucket_index()].lock();
         return ring.iter().rev().take(limit).cloned().collect();
     }
     let mut merged = Vec::with_capacity(limit * KIND_COUNT);
     for bucket in RECENT_EVENTS.iter() {
-        let ring = bucket.lock().unwrap_or_else(|e| e.into_inner());
+        let ring = bucket.lock();
         merged.extend(ring.iter().rev().take(limit).cloned());
     }
     merged.sort_unstable_by_key(|event| std::cmp::Reverse(event.id));
@@ -182,7 +181,7 @@ mod tests {
 
     #[test]
     fn test_recent_events_ring_order_and_filter() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = TEST_LOCK.lock();
         for i in 0..210_u64 {
             let kind = if i % 3 == 0 {
                 RecentEventKind::DryRun
@@ -212,7 +211,7 @@ mod tests {
 
     #[test]
     fn test_recent_events_per_kind_bucket_isolation() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = TEST_LOCK.lock();
         assert_eq!(
             "\"slow\"",
             serde_json::to_string(&RecentEventKind::Slow).unwrap()
@@ -283,7 +282,7 @@ mod tests {
 
     #[test]
     fn test_recent_events_interleave_all_kinds_limit_clamping_and_ring_wrap() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = TEST_LOCK.lock();
 
         let reload_marker = "reload-survives-slow-stream-flood";
         record_recent_event(RecentEvent {
@@ -381,7 +380,7 @@ mod tests {
 
     #[test]
     fn test_recent_event_truncates_long_uri_and_message_on_utf8_boundary() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = TEST_LOCK.lock();
         let short_uri = "/ok?a=1".to_string();
         let short_msg = "ok".to_string();
         // 1020 ASCII bytes + 4-byte emoji (bytes 1020..1024) + more -> truncates

@@ -33,6 +33,7 @@ use pingora::http::RequestHeader;
 use pingora::protocols::http::v2::client::PING_TIMEDOUT;
 use pingora::proxy::Session;
 use pingora::upstreams::peer::HttpPeer;
+use std::borrow::Cow;
 use std::fmt::Display;
 use std::future::Future;
 use std::sync::Arc;
@@ -404,7 +405,7 @@ impl UpstreamAttemptMut<'_> {
             && let Some(peer) = try_fallback_peer(
                 self.0,
                 resolver,
-                fb_raw.as_str(),
+                fb_raw,
                 location.as_deref(),
                 &mut asked,
             )
@@ -695,23 +696,25 @@ fn prepare_attempt_start(ctx: &mut Ctx) {
     }
 }
 
-fn planned_fallback_upstream(
+fn planned_fallback_upstream<'a>(
     ctx: &Ctx,
-    location: Option<&dyn LocationInstance>,
-) -> Option<String> {
+    location: Option<&'a dyn LocationInstance>,
+) -> Option<&'a str> {
     if ctx.attempt.route == RouteTarget::PrimaryLocked {
         return None;
     }
     location
         .map(LocationInstance::fallback_upstream)
         .filter(|name| !name.is_empty())
-        .map(str::to_string)
 }
 
-fn expand_upstream_key<'a>(raw: &'a str, ctx: &'a Ctx) -> &'a str {
-    raw.strip_prefix('$')
-        .and_then(|var_name| ctx.get_variable(var_name))
-        .unwrap_or(raw)
+fn expand_upstream_key<'a>(raw: &'a str, ctx: &Ctx) -> Cow<'a, str> {
+    if let Some(var_name) = raw.strip_prefix('$')
+        && let Some(resolved) = ctx.get_variable(var_name)
+    {
+        return Cow::Owned(resolved.to_string());
+    }
+    Cow::Borrowed(raw)
 }
 
 async fn resolve_for_ctx<P, R>(
@@ -723,7 +726,7 @@ async fn resolve_for_ctx<P, R>(
 where
     R: UpstreamPeerResolver<P>,
 {
-    let key = expand_upstream_key(raw_upstream, ctx).to_string();
+    let key = expand_upstream_key(raw_upstream, ctx);
     let req = AttemptPeerRequest {
         current_upstream: ctx.upstream.upstream_instance.as_ref(),
         client_ip: &mut ctx.conn.client_ip,
@@ -792,12 +795,12 @@ async fn try_primary_peer<P, R>(
 where
     R: UpstreamPeerResolver<P>,
 {
-    let raw_name = if ctx.upstream.name.is_empty() {
-        location.upstream().to_string()
-    } else {
-        ctx.upstream.name.to_string()
-    };
-    match resolve_for_ctx(ctx, resolver, &raw_name, Some(location)).await {
+    let cached_name =
+        (!ctx.upstream.name.is_empty()).then(|| Arc::clone(&ctx.upstream.name));
+    let raw_name = cached_name
+        .as_deref()
+        .unwrap_or_else(|| location.upstream());
+    match resolve_for_ctx(ctx, resolver, raw_name, Some(location)).await {
         PeerLookup::NotFound => None,
         PeerLookup::NoBackend { upstream_name } => {
             *asked = Some(upstream_name);

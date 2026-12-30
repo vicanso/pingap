@@ -1073,27 +1073,20 @@ pub fn get_cookie_value<'a>(
     req_header: &'a RequestHeader,
     cookie_name: &str,
 ) -> Option<&'a str> {
-    // First, get the entire "Cookie" header string. The '?' operator will short-circuit if it's not present.
-    get_req_header_value(req_header, "cookie")?
-        // Split the string into individual cookies.
-        .split(';')
-        // `find_map` is an efficient way to find the first cookie that matches our criteria.
-        .find_map(|item| {
-            // This chained logic attempts to quickly find a match.
-            // It's more complex to handle cases like "key=value" vs "key=" correctly.
-            item.trim()
-                .strip_prefix(cookie_name)?
-                .strip_prefix('=')
-                .or_else(|| {
-                    // Fallback logic to ensure the cookie name is an exact match.
-                    let (k, v) = item.split_once('=')?;
-                    if k.trim() == cookie_name {
-                        Some(v.trim())
-                    } else {
-                        None
-                    }
-                })
-        })
+    let target = cookie_name.as_bytes();
+    for header_val in req_header.headers.get_all(http::header::COOKIE).iter() {
+        for item in header_val.as_bytes().split(|&b| b == b';') {
+            let Some(eq_pos) = item.iter().position(|&b| b == b'=') else {
+                continue;
+            };
+            let key = item[..eq_pos].trim_ascii();
+            if key == target {
+                let val = item[eq_pos + 1..].trim_ascii();
+                return std::str::from_utf8(val).ok();
+            }
+        }
+    }
+    None
 }
 
 /// Gets the value of a specific query parameter from the request URI.
@@ -1407,19 +1400,16 @@ pub fn protect_from_connection_header(
     if names.is_empty() || !req.headers.contains_key(header::CONNECTION) {
         return;
     }
-    let nominated = |token: &str| {
+    let nominated = |token: &[u8]| {
         names
             .iter()
-            .any(|name| name.as_str().eq_ignore_ascii_case(token))
+            .any(|name| name.as_str().as_bytes().eq_ignore_ascii_case(token))
     };
-    let mut kept = vec![];
+    let mut kept: Vec<&[u8]> = vec![];
     let mut removed = false;
     for value in req.headers.get_all(header::CONNECTION).iter() {
-        // A value that is not text has no name in it to take out.
-        let Ok(value) = value.to_str() else {
-            return;
-        };
-        for token in value.split(',').map(str::trim) {
+        for token in value.as_bytes().split(|&b| b == b',') {
+            let token = token.trim_ascii();
             if token.is_empty() {
                 continue;
             }
@@ -1433,10 +1423,14 @@ pub fn protect_from_connection_header(
     if !removed {
         return;
     }
-    let kept = kept.join(", ");
+    let next = if kept.is_empty() {
+        None
+    } else {
+        HeaderValue::from_bytes(&kept.join(b", ".as_slice())).ok()
+    };
     req.remove_header(&header::CONNECTION);
-    if !kept.is_empty() {
-        let _ = req.insert_header(header::CONNECTION, kept);
+    if let Some(next) = next {
+        let _ = req.insert_header(header::CONNECTION, next);
     }
 }
 
@@ -1487,6 +1481,51 @@ mod tests {
         assert_eq!(Vec::<String>::new(), after(&[]));
         // A name that only begins like one of ours is another name.
         assert_eq!(vec!["x-real-ip-2"], after(&["x-real-ip-2"]));
+    }
+
+    #[test]
+    fn test_protect_from_connection_header_non_utf8() {
+        let protected = [
+            HeaderName::from_static("x-real-ip"),
+            HeaderName::from_static("x-user-id"),
+        ];
+        let after_bytes = |connection: &[&[u8]]| {
+            let mut req = RequestHeader::build("GET", b"/", None).unwrap();
+            for value in connection {
+                req.append_header(
+                    header::CONNECTION,
+                    HeaderValue::from_bytes(value).unwrap(),
+                )
+                .unwrap();
+            }
+            protect_from_connection_header(&mut req, &protected);
+            req.headers
+                .get_all(header::CONNECTION)
+                .iter()
+                .map(|value| value.as_bytes().to_vec())
+                .collect::<Vec<_>>()
+        };
+
+        // Non-UTF-8 sibling token must not abort protection of nominated headers.
+        assert_eq!(vec![b"\xff".to_vec()], after_bytes(&[b"X-User-Id, \xff"]));
+        // Separate Connection headers: nominated dropped, raw sibling kept.
+        assert_eq!(
+            vec![b"\xff".to_vec()],
+            after_bytes(&[b"\xff", b"X-User-Id"])
+        );
+        assert_eq!(
+            vec![b"keep-alive, \xff, upgrade".to_vec()],
+            after_bytes(&[
+                b"keep-alive",
+                b"X-User-Id, \xff",
+                b"x-real-ip, upgrade",
+            ])
+        );
+        // Nothing nominated: original header bytes preserved unchanged.
+        assert_eq!(
+            vec![b"keep-alive, \xff".to_vec()],
+            after_bytes(&[b"keep-alive, \xff"])
+        );
     }
 
     #[test]
@@ -2426,6 +2465,30 @@ mod tests {
         assert_eq!(get_cookie_value(&req, "lang"), None);
         // Test for a cookie name that is a prefix of another.
         assert_eq!(get_cookie_value(&req, "the"), None);
+    }
+
+    #[test]
+    fn test_get_cookie_value_multi_header_and_non_utf8() {
+        let mut req = RequestHeader::build("GET", b"/", None).unwrap();
+        req.append_header(
+            http::header::COOKIE,
+            HeaderValue::from_bytes(b"bad=\xff; a=1").unwrap(),
+        )
+        .unwrap();
+        req.append_header(
+            http::header::COOKIE,
+            HeaderValue::from_bytes(b"other=\xfe\xff").unwrap(),
+        )
+        .unwrap();
+        req.append_header(http::header::COOKIE, "b=2; session = ok")
+            .unwrap();
+
+        assert_eq!(get_cookie_value(&req, "a"), Some("1"));
+        assert_eq!(get_cookie_value(&req, "b"), Some("2"));
+        assert_eq!(get_cookie_value(&req, "session"), Some("ok"));
+        assert_eq!(get_cookie_value(&req, "bad"), None);
+        assert_eq!(get_cookie_value(&req, "other"), None);
+        assert_eq!(get_cookie_value(&req, "missing"), None);
     }
 
     /// The normalized path as it can be sent on: what `normalize_path`

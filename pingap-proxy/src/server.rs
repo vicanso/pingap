@@ -825,17 +825,16 @@ impl ListenerParams {
     }
 }
 
-/// The header names an origin response lists in `Vary`, trimmed and
-/// lowercased.
+/// The trimmed, non-empty header names an origin response lists in `Vary`.
 fn vary_header_names(
     headers: &http::HeaderMap,
-) -> impl Iterator<Item = String> + '_ {
+) -> impl Iterator<Item = &str> + '_ {
     headers
         .get_all(http::header::VARY)
         .iter()
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(','))
-        .map(|name| name.trim().to_ascii_lowercase())
+        .map(str::trim)
         .filter(|name| !name.is_empty())
 }
 
@@ -848,20 +847,51 @@ fn cache_variance(
     req: &RequestHeader,
     allowed: Option<&[String]>,
 ) -> Option<HashBinary> {
-    let mut names: smallvec::SmallVec<[String; 4]> = vary_header_names(headers)
-        .filter(|name| {
-            allowed.is_none_or(|allowed| allowed.iter().any(|a| a == name))
-        })
-        .collect();
+    if !headers.contains_key(http::header::VARY) {
+        return None;
+    }
+    let mut names: smallvec::SmallVec<[std::borrow::Cow<'_, str>; 4]> =
+        vary_header_names(headers)
+            .filter(|name| {
+                allowed.is_none_or(|allowed| {
+                    allowed.iter().any(|a| a.eq_ignore_ascii_case(name))
+                })
+            })
+            .map(|name| {
+                if name.bytes().any(|b| b.is_ascii_uppercase()) {
+                    std::borrow::Cow::Owned(name.to_ascii_lowercase())
+                } else {
+                    std::borrow::Cow::Borrowed(name)
+                }
+            })
+            .collect();
+    if names.is_empty() {
+        return None;
+    }
     names.sort();
     names.dedup();
     let mut builder = VarianceBuilder::new();
     for name in names.iter() {
-        let value = req
-            .headers
-            .get(name.as_str())
-            .map_or(&[][..], |value| value.as_bytes());
-        builder.add_value(name, value);
+        let mut values = req.headers.get_all(name.as_ref()).iter();
+        match values.next() {
+            None => builder.add_value(name.as_ref(), &[][..]),
+            Some(first) => match values.next() {
+                None => builder.add_value(name.as_ref(), first.as_bytes()),
+                Some(second) => {
+                    let mut joined = Vec::with_capacity(
+                        first.as_bytes().len() + 2 + second.as_bytes().len(),
+                    );
+                    joined.extend_from_slice(first.as_bytes());
+                    joined.extend_from_slice(b", ");
+                    joined.extend_from_slice(second.as_bytes());
+                    for rest in values {
+                        joined.extend_from_slice(b", ");
+                        joined.extend_from_slice(rest.as_bytes());
+                    }
+                    builder.add_owned_value(name.as_ref(), joined);
+                },
+            },
+        }
     }
     builder.finalize()
 }
@@ -1344,6 +1374,7 @@ impl Server {
         session: &mut Session,
         ctx: &mut Ctx,
     ) {
+        ctx.state.enable_server_timing = runtime.enable_server_timing;
         session.set_read_timeout(runtime.downstream_read_timeout);
         session.set_write_timeout(runtime.downstream_write_timeout);
         session.as_mut().set_min_send_rate(runtime.min_send_rate);
@@ -1883,7 +1914,7 @@ impl Server {
         }
         keep_response_plugins(ctx, &plugins);
 
-        let record_timing = self.runtime.load().enable_server_timing
+        let record_timing = ctx.state.enable_server_timing
             || tracing::enabled!(target: LOG_TARGET, tracing::Level::DEBUG);
         let result = async {
             let mut request_done = false;
@@ -1967,7 +1998,7 @@ impl Server {
             return Ok(());
         }
 
-        let record_timing = self.runtime.load().enable_server_timing
+        let record_timing = ctx.state.enable_server_timing
             || tracing::enabled!(target: LOG_TARGET, tracing::Level::DEBUG);
         let result = async {
             for (name, plugin) in plugins.iter() {
@@ -2010,7 +2041,7 @@ impl Server {
             return Ok(());
         }
 
-        let record_timing = self.runtime.load().enable_server_timing
+        let record_timing = ctx.state.enable_server_timing
             || tracing::enabled!(target: LOG_TARGET, tracing::Level::DEBUG);
         // The plugins are put back whatever one of them says: the error
         // page that follows an error is asked of them. Left with `?`,
@@ -2070,7 +2101,7 @@ impl Server {
             return Ok(());
         }
 
-        let record_timing = self.runtime.load().enable_server_timing
+        let record_timing = ctx.state.enable_server_timing
             || tracing::enabled!(target: LOG_TARGET, tracing::Level::DEBUG);
         // Put back also after an error, as in
         // `handle_upstream_response_plugin`.
@@ -2140,7 +2171,7 @@ impl Server {
         if plugins.is_empty() {
             return Ok(());
         }
-        let record_timing = self.runtime.load().enable_server_timing
+        let record_timing = ctx.state.enable_server_timing
             || tracing::enabled!(target: LOG_TARGET, tracing::Level::DEBUG);
         // Put back also after an error, as in
         // `handle_upstream_response_plugin`.
@@ -6558,6 +6589,21 @@ addr = "127.0.0.1:6188"
                 Some(&allowed)
             )
         );
+
+        // Multi-line request headers for a Vary header join with `, ` matching
+        // a single combined header line (RFC 9111 §4.1).
+        let mut multi_req = RequestHeader::build("GET", b"/", None).unwrap();
+        multi_req.append_header("Accept-Encoding", "gzip").unwrap();
+        multi_req.append_header("Accept-Encoding", "br").unwrap();
+        let single_req = request(Some("gzip, br"), None);
+        assert_eq!(
+            cache_variance(resp, &single_req, Some(&allowed)),
+            cache_variance(resp, &multi_req, Some(&allowed))
+        );
+        assert_ne!(
+            cache_variance(resp, &request(Some("gzip"), None), Some(&allowed)),
+            cache_variance(resp, &multi_req, Some(&allowed))
+        );
     }
 
     fn create_session(path: &str) -> Session {
@@ -8595,6 +8641,8 @@ addr = "127.0.0.1:6188"
             )])),
             ..Default::default()
         };
+        server.initialize_context(&mut session, &mut ctx);
+        assert_eq!(false, ctx.state.enable_server_timing);
 
         server
             .handle_request_plugin(PluginStep::Request, &mut session, &mut ctx)
@@ -8618,6 +8666,8 @@ addr = "127.0.0.1:6188"
         );
 
         server.update_runtime_for_test(|rt| rt.enable_server_timing = true);
+        server.initialize_context(&mut session, &mut ctx);
+        assert_eq!(true, ctx.state.enable_server_timing);
         server
             .handle_request_plugin(PluginStep::Request, &mut session, &mut ctx)
             .await

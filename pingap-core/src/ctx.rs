@@ -975,6 +975,9 @@ pub struct RequestState {
     pub internal_subrequest: bool,
     /// Whether this request incremented the server's Prometheus in-flight gauge.
     pub counted_in_prometheus: bool,
+    /// Whether per-plugin timing measurements are enabled for this request,
+    /// snapshotted from the server runtime during context initialization.
+    pub enable_server_timing: bool,
 }
 
 /// Components of the cache key that stand for something this request

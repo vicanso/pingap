@@ -13,8 +13,9 @@
 // limitations under the License.
 
 use crate::now_ms;
+use parking_lot::Mutex;
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, Mutex, Weak};
+use std::sync::{Arc, LazyLock, Weak};
 
 /// Healthy vs cooled key counts for a credential pool at a point in time.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -50,8 +51,7 @@ pub struct StagedCredentialPoolMetrics {
 impl StagedCredentialPoolMetrics {
     /// Publishes this weak metrics source into the live telemetry table.
     pub fn commit(self) {
-        let mut pools =
-            CREDENTIAL_POOLS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pools = CREDENTIAL_POOLS.lock();
         pools.insert(self.pool_id, self.source);
     }
 }
@@ -83,8 +83,7 @@ pub fn register_credential_pool_metrics(
 pub fn credential_pool_health_snapshots()
 -> Vec<(String, CredentialPoolHealthSnapshot)> {
     let live: Vec<(String, Arc<dyn CredentialPoolMetricsSource>)> = {
-        let mut pools =
-            CREDENTIAL_POOLS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pools = CREDENTIAL_POOLS.lock();
         let mut active = Vec::with_capacity(pools.len());
         pools.retain(|pool_id, weak| {
             let Some(source) = weak.upgrade() else {
@@ -187,7 +186,7 @@ mod tests {
             snap2.iter().find(|(id, _)| id == &kept_id)
         );
         assert_eq!(None, snap2.iter().find(|(id, _)| id == &gone_id));
-        let pools = CREDENTIAL_POOLS.lock().unwrap_or_else(|e| e.into_inner());
+        let pools = CREDENTIAL_POOLS.lock();
         assert_eq!(false, pools.contains_key(&gone_id));
     }
 

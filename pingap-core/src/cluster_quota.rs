@@ -14,11 +14,12 @@
 
 use super::{ExactRate, QuotaDelta};
 use ahash::{AHashMap, AHashSet};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, Weak};
+use std::sync::{Arc, LazyLock, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
@@ -207,8 +208,7 @@ impl ClusterQuotaRegistry {
         let bucket = bucket.into();
         let sync_interval = sync_interval.max(Duration::from_millis(10));
         {
-            let mut guard =
-                self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.entries.lock();
             let list = guard.entry(bucket).or_default();
             list.retain(|entry| entry.rate.strong_count() > 0);
             if list.iter().any(|entry| {
@@ -235,7 +235,7 @@ impl ClusterQuotaRegistry {
         target_interval_ms: u64,
         target_cap: usize,
     ) -> Option<Arc<ExactRate>> {
-        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.entries.lock();
         let list = guard.get_mut(bucket)?;
         list.retain(|entry| entry.rate.strong_count() > 0);
         for entry in list.iter() {
@@ -255,7 +255,7 @@ impl ClusterQuotaRegistry {
         sync_interval: Duration,
         rate: &Arc<ExactRate>,
     ) -> bool {
-        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.entries.lock();
         let list = guard.entry(bucket).or_default();
         list.retain(|entry| entry.rate.strong_count() > 0);
         for entry in list.iter_mut() {
@@ -339,7 +339,7 @@ impl ClusterQuotaRegistry {
         bucket: &str,
         interval_ms: u64,
     ) -> Vec<Arc<ExactRate>> {
-        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.entries.lock();
         let Some(list) = guard.get_mut(bucket) else {
             return Vec::new();
         };
@@ -374,8 +374,7 @@ impl ClusterQuotaRegistry {
             sibling.merge_remote_deltas(&deltas);
         }
         {
-            let mut retired =
-                self.retired.lock().unwrap_or_else(|e| e.into_inner());
+            let mut retired = self.retired.lock();
             let entry = retired
                 .entry((bucket.to_string(), interval_ms))
                 .or_default();
@@ -397,8 +396,7 @@ impl ClusterQuotaRegistry {
                 continue;
             }
             let target = {
-                let mut guard =
-                    self.entries.lock().unwrap_or_else(|e| e.into_inner());
+                let mut guard = self.entries.lock();
                 guard.get_mut(&event.bucket).and_then(|list| {
                     let mut chosen = None;
                     list.retain_mut(|entry| {
@@ -421,8 +419,7 @@ impl ClusterQuotaRegistry {
             if let Some(rate) = target {
                 rate.requeue_local_deltas(&event.deltas);
             } else {
-                let mut retired =
-                    self.retired.lock().unwrap_or_else(|e| e.into_inner());
+                let mut retired = self.retired.lock();
                 let entry = retired
                     .entry((event.bucket.clone(), event.interval_ms))
                     .or_default();
@@ -456,7 +453,7 @@ impl ClusterQuotaRegistry {
         let mut due_handles = Vec::new();
         let mut min_wait = None;
         let mut live_buckets = AHashSet::new();
-        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.entries.lock();
         guard.retain(|bucket, list| {
             list.retain_mut(|entry| {
                 let Some(rate) = entry.rate.upgrade() else {
@@ -490,8 +487,7 @@ impl ClusterQuotaRegistry {
         due_keys: &AHashSet<RetiredBucketKey>,
         live_buckets: &AHashSet<RetiredBucketKey>,
     ) -> Vec<(RetiredBucketKey, Vec<QuotaDelta>)> {
-        let mut retired =
-            self.retired.lock().unwrap_or_else(|e| e.into_inner());
+        let mut retired = self.retired.lock();
         let keys_to_drain: Vec<RetiredBucketKey> = retired
             .keys()
             .filter(|k| due_keys.contains(*k) || !live_buckets.contains(*k))
@@ -570,12 +566,7 @@ impl ClusterQuotaRegistry {
             return 0;
         }
         let digest = event_fingerprint(event);
-        if !self
-            .seen
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert_if_new(digest)
-        {
+        if !self.seen.lock().insert_if_new(digest) {
             return 0;
         }
 
@@ -594,7 +585,7 @@ impl ClusterQuotaRegistry {
 
     /// Returns the count of active buckets currently holding live references.
     pub fn active_buckets(&self) -> usize {
-        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.entries.lock();
         guard.retain(|_, list| {
             list.retain(|entry| entry.rate.strong_count() > 0);
             !list.is_empty()
