@@ -483,6 +483,20 @@ fn io_error_response(err: &std::io::Error) -> HttpResponse {
     }
 }
 
+/// Reads a file body expected to fit in `size` bytes, mapping any I/O failure
+/// to a sanitized [`io_error_response`].
+async fn read_small_body(
+    reader: &mut (impl tokio::io::AsyncRead + Unpin),
+    size: usize,
+) -> std::result::Result<bytes::Bytes, HttpResponse> {
+    let mut buffer = vec![0; size];
+    reader
+        .read_exact(&mut buffer)
+        .await
+        .map(|_| buffer.into())
+        .map_err(|e| io_error_response(&e))
+}
+
 /// Generates response headers and determines caching behavior based on file metadata
 ///
 /// # Arguments
@@ -1026,7 +1040,7 @@ impl Plugin for Directory {
         let path_str = session.req_header().uri.path();
 
         let decoded = decode(path_str).unwrap_or(Cow::Borrowed(path_str));
-        let relative_path = decoded.strip_prefix('/').unwrap_or(&decoded);
+        let relative_path = decoded.trim_start_matches(['/', '\\']);
 
         let file = match self.path.join(relative_path).absolutize() {
             Ok(file) => file.to_path_buf(),
@@ -1297,22 +1311,19 @@ impl Plugin for Directory {
 
         // handle normal request
         if size <= chunk_size {
-            let mut buffer = vec![0; size];
-            match f.read_exact(&mut buffer).await {
+            match read_small_body(&mut f, size).await {
                 // Only for what may be cached: an html page read in one piece
                 // used to get the `max-age` that a streamed one, and the
                 // documentation, leave out.
-                Ok(_) => Ok(RequestPluginResult::Respond(HttpResponse {
+                Ok(body) => Ok(RequestPluginResult::Respond(HttpResponse {
                     status: StatusCode::OK,
                     max_age: if cacheable { self.max_age } else { None },
                     cache_private: self.cache_private,
                     headers: Some(headers),
-                    body: buffer.into(),
+                    body,
                     ..Default::default()
                 })),
-                Err(e) => Ok(RequestPluginResult::Respond(
-                    HttpResponse::bad_request(e.to_string()),
-                )),
+                Err(resp) => Ok(RequestPluginResult::Respond(resp)),
             }
         } else {
             // stream response
@@ -2491,5 +2502,95 @@ follow_symlinks = {follow_symlinks}
 
         // Test multipart range (only first part used)
         assert_eq!(Ok((0, 100)), range("bytes=0-100,200-300", 1000));
+    }
+
+    #[tokio::test]
+    async fn test_directory_leading_slashes_and_prefix_oracle() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("index.html"), "<h1>home</h1>")
+            .unwrap();
+        std::fs::create_dir_all(root.path().join("sub")).unwrap();
+        std::fs::write(root.path().join("sub/a.txt"), "a").unwrap();
+        std::fs::write(root.path().join(".env"), "SECRET=1").unwrap();
+
+        let dir = new_directory(root.path(), "");
+
+        for path in [
+            "//index.html",
+            "/%2findex.html",
+            "/%5cindex.html",
+            "///index.html",
+        ] {
+            let resp =
+                request(&dir, &format!("GET {path} HTTP/1.1\r\n\r\n")).await;
+            assert_eq!(200, resp.status.as_u16(), "{path}");
+            assert_eq!(b"<h1>home</h1>".as_ref(), resp.body.as_ref(), "{path}");
+        }
+
+        let resp = request(&dir, "GET //sub/a.txt HTTP/1.1\r\n\r\n").await;
+        assert_eq!(200, resp.status.as_u16());
+        assert_eq!(b"a".as_ref(), resp.body.as_ref());
+
+        // Host path-prefix probe must return 404 consistently rather than
+        // distinguishing a matching root prefix (404) from non-matching (403).
+        let host_prefix = dir.path.to_string_lossy();
+        let stripped_prefix = host_prefix.trim_start_matches('/');
+        for path in [
+            format!("//{stripped_prefix}/missing"),
+            format!("/%2f{stripped_prefix}/missing"),
+            "//nonexistent-host-prefix/missing".to_string(),
+            "//etc/passwd".to_string(),
+            "//.env".to_string(),
+            "/%2f.env".to_string(),
+        ] {
+            let resp =
+                request(&dir, &format!("GET {path} HTTP/1.1\r\n\r\n")).await;
+            assert_eq!(404, resp.status.as_u16(), "{path}");
+        }
+
+        // Traversal via `..` must still return 403.
+        for path in ["//../etc/passwd", "/%2f..%2fetc/passwd"] {
+            let resp =
+                request(&dir, &format!("GET {path} HTTP/1.1\r\n\r\n")).await;
+            assert_eq!(403, resp.status.as_u16(), "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_directory_sanitized_small_file_io_error() {
+        let mut short_reader = Builder::new().read(b"abc").build();
+        let err_resp = read_small_body(&mut short_reader, 10)
+            .await
+            .expect_err("truncated read must fail");
+        assert_eq!(500, err_resp.status.as_u16());
+        assert_eq!(b"File access error".as_ref(), err_resp.body.as_ref());
+
+        let mut perm_reader = Builder::new()
+            .read_error(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "/secret/internal/path permission denied",
+            ))
+            .build();
+        let err_resp = read_small_body(&mut perm_reader, 10)
+            .await
+            .expect_err("permission error must fail");
+        assert_eq!(500, err_resp.status.as_u16());
+        assert_eq!(b"File access error".as_ref(), err_resp.body.as_ref());
+
+        let mut missing_reader = Builder::new()
+            .read_error(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "/secret/internal/path missing",
+            ))
+            .build();
+        let err_resp = read_small_body(&mut missing_reader, 10)
+            .await
+            .expect_err("not found error must fail");
+        assert_eq!(404, err_resp.status.as_u16());
+        assert_eq!(b"Not Found".as_ref(), err_resp.body.as_ref());
+
+        let mut ok_reader = Builder::new().read(b"hello").build();
+        let body = read_small_body(&mut ok_reader, 5).await.unwrap();
+        assert_eq!(b"hello".as_ref(), body.as_ref());
     }
 }

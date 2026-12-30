@@ -129,8 +129,14 @@ impl TryFrom<&PluginConf> for CombinedAuth {
             // request whose timestamp is not exactly the current second — a
             // config that appears to work only when the clocks happen to line
             // up.
-            let deviation = get_int_conf(value, "deviation");
             let secret = get_str_conf(value, "secret");
+            if secret.is_empty() {
+                return Err(Error::Invalid {
+                    category: CATEGORY.to_string(),
+                    message: format!("secret of app({app_id}) is empty"),
+                });
+            }
+            let deviation = get_int_conf(value, "deviation");
             if deviation <= 0 && secret != SUPER_USER_SECRET {
                 return Err(Error::Invalid {
                     category: CATEGORY.to_string(),
@@ -251,7 +257,9 @@ impl CombinedAuth {
             message: e.to_string(),
         })?;
         let now = now_sec() as i64;
-        if (now - value).abs() > auth_param.deviation {
+        if now.abs_diff(value)
+            > u64::try_from(auth_param.deviation).unwrap_or(0)
+        {
             return Err(Error::Invalid {
                 category: category.to_string(),
                 message: "timestamp deviation is invalid".to_string(),
@@ -633,5 +641,74 @@ secret = "*"
         };
         assert_eq!(401, resp.status.as_u16());
         assert_eq!(true, resp.headers.is_some());
+    }
+
+    #[test]
+    fn test_combined_auth_rejects_empty_secret() {
+        for conf in [
+            "[[authorizations]]\napp_id = \"pingap\"\ndeviation = 60\n",
+            "[[authorizations]]\napp_id = \"pingap\"\nsecret = \"\"\ndeviation = 60\n",
+            "[[authorizations]]\napp_id = \"pingap\"\nsecret = \"\"\n",
+        ] {
+            let err = CombinedAuth::try_from(
+                &toml::from_str::<PluginConf>(conf).unwrap(),
+            )
+            .err()
+            .expect("empty secret must be rejected");
+            assert_eq!(
+                "Plugin combined_auth invalid, message: secret of app(pingap) is empty",
+                err.to_string(),
+                "{conf}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_combined_auth_timestamp_extreme_values() {
+        use pingap_core::{Plugin, RequestPluginResult};
+
+        let secret = "abcd";
+        let combined_auth = CombinedAuth::new(
+            &toml::from_str::<PluginConf>(&format!(
+                r#"
+[[authorizations]]
+app_id = "pingap"
+secret = "{secret}"
+deviation = 60
+"#
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let now = pingap_core::now_sec() as i64;
+        for ts in [i64::MIN, i64::MAX, now.wrapping_sub(i64::MIN)] {
+            let mut hasher = Sha256::new();
+            hasher.update(format!("{secret}:{ts}").as_bytes());
+            let digest = hasher.finalize().encode_hex::<String>();
+            let req = format!(
+                "GET /api?app_id=pingap&ts={ts}&digest={digest} HTTP/1.1\r\n\r\n"
+            );
+            let mock_io = Builder::new().read(req.as_bytes()).build();
+            let mut session = Session::new_h1(Box::new(mock_io));
+            session.read_request().await.unwrap();
+            let RequestPluginResult::Respond(resp) = combined_auth
+                .handle_request(
+                    PluginStep::Request,
+                    &mut session,
+                    &mut Ctx::default(),
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("extreme timestamp ts={ts} must return 401");
+            };
+            assert_eq!(401, resp.status.as_u16(), "ts={ts}");
+            assert_eq!(
+                "Plugin combined_auth invalid, message: timestamp deviation is invalid",
+                String::from_utf8_lossy(resp.body.as_ref()),
+                "ts={ts}"
+            );
+        }
     }
 }

@@ -1193,6 +1193,12 @@ impl TryFrom<&PluginConf> for JwtAuth {
                     ),
                 });
             }
+        } else if !params.auth_path.is_empty() {
+            return Err(Error::Invalid {
+                category: PluginCategory::Jwt.to_string(),
+                message: "auth_path is only supported with HMAC secret"
+                    .to_string(),
+            });
         }
 
         Ok(params)
@@ -1213,6 +1219,12 @@ impl JwtAuth {
             "new jwt auth plugin"
         );
         Self::try_from(params)
+    }
+
+    #[inline]
+    fn is_auth_path(&self, session: &Session) -> bool {
+        !self.auth_path.is_empty()
+            && session.req_header().uri.path() == self.auth_path
     }
 }
 
@@ -1243,7 +1255,7 @@ impl Plugin for JwtAuth {
         if step != self.plugin_step {
             return Ok(RequestPluginResult::Skipped);
         }
-        if session.req_header().uri.path() == self.auth_path {
+        if self.is_auth_path(session) {
             // The upstream's answer to this request becomes the payload of
             // the token, byte for byte, so it is asked for without a
             // content coding. With the client's `Accept-Encoding` passed
@@ -1365,7 +1377,7 @@ impl Plugin for JwtAuth {
         ctx: &mut Ctx,
         upstream_response: &mut ResponseHeader,
     ) -> pingora::Result<ResponsePluginResult> {
-        if session.req_header().uri.path() != self.auth_path {
+        if !self.is_auth_path(session) {
             return Ok(ResponsePluginResult::Unchanged);
         }
         // The body is signed verbatim, so only a successful response may be
@@ -3304,5 +3316,97 @@ Xy9d98XlTMj+HdE8reX0ymEIpLbCDnS5WhaUEhNcxGGHktUH/3e9BlrR
         let direct_jwks = direct_auth.jwks.as_ref().unwrap();
         assert_eq!(true, direct_jwks.verify(&token).await);
         assert_eq!(1, target_hits.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn test_jwt_connect_authority_does_not_bypass_auth_path() {
+        let auth = JwtAuth::new(
+            &toml::from_str::<PluginConf>(
+                "secret = \"123123\"\nheader = \"Authorization\"\n",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        let connect_req = b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n";
+        let mock_io = Builder::new().read(connect_req).build();
+        let mut session = Session::new_h1(Box::new(mock_io));
+        session.read_request().await.unwrap();
+        // Authority-form URI (e.g. HTTP/2 CONNECT `:authority` without
+        // `:path`) has `uri.path() == ""`.
+        session
+            .req_header_mut()
+            .set_uri(http::Uri::from_static("example.com:443"));
+        assert_eq!("", session.req_header().uri.path());
+
+        let mut ctx = Ctx::default();
+        let result = auth
+            .handle_request(PluginStep::Request, &mut session, &mut ctx)
+            .await
+            .unwrap();
+        let RequestPluginResult::Respond(resp) = result else {
+            panic!("CONNECT without token must be rejected");
+        };
+        assert_eq!(401, resp.status.as_u16());
+        assert_eq!(
+            b"Jwt authorization is missing".as_ref(),
+            resp.body.as_ref()
+        );
+
+        let mut upstream_response =
+            ResponseHeader::build_no_case(200, None).unwrap();
+        let resp_result = auth
+            .handle_response(&mut session, &mut ctx, &mut upstream_response)
+            .await
+            .unwrap();
+        assert_eq!(ResponsePluginResult::Unchanged, resp_result);
+
+        let authed_req = format!(
+            "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nAuthorization: Bearer {HS256_TOKEN}\r\n\r\n"
+        );
+        let mock_io = Builder::new().read(authed_req.as_bytes()).build();
+        let mut session = Session::new_h1(Box::new(mock_io));
+        session.read_request().await.unwrap();
+        session
+            .req_header_mut()
+            .set_uri(http::Uri::from_static("example.com:443"));
+        let result = auth
+            .handle_request(
+                PluginStep::Request,
+                &mut session,
+                &mut Ctx::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(true, result == RequestPluginResult::Continue);
+    }
+
+    #[test]
+    fn test_jwt_rejects_auth_path_with_asymmetric_or_jwks() {
+        let public_key = r#"-----BEGIN PUBLIC KEY-----
+MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAECE/4ox+pGq+yiB3RqIXINmlHJp+l
+6V8vXffF5UzI/h3RPK3l9MphCKS2wg50uVoWlBITXMRhh5LVB/93vQZa0Q==
+-----END PUBLIC KEY-----"#;
+
+        for conf in [
+            format!(
+                "header = \"Authorization\"\nalgorithm = \"ES256\"\nauth_path = \"/login\"\npublic_key = \"\"\"\n{public_key}\n\"\"\"\n"
+            ),
+            format!(
+                "header = \"Authorization\"\nsecret = \"123123\"\nalgorithm = \"ES256\"\nauth_path = \"/login\"\npublic_key = \"\"\"\n{public_key}\n\"\"\"\n"
+            ),
+            "header = \"Authorization\"\njwks_url = \"https://example.com/.well-known/jwks.json\"\nauth_path = \"/login\"\n".to_string(),
+            "header = \"Authorization\"\nsecret = \"123123\"\njwks_url = \"https://example.com/.well-known/jwks.json\"\nauth_path = \"/login\"\n".to_string(),
+        ] {
+            let err = JwtAuth::try_from(
+                &toml::from_str::<PluginConf>(&conf).unwrap(),
+            )
+            .err()
+            .expect("auth_path with asymmetric/jwks must fail");
+            assert_eq!(
+                "Plugin jwt invalid, message: auth_path is only supported with HMAC secret",
+                err.to_string()
+            );
+        }
     }
 }

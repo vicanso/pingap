@@ -15,12 +15,13 @@
 use super::Error;
 use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
+use parking_lot::Mutex;
 use pingap_config::PluginConf;
 use pingap_core::{
     ClusterQuotaRegistry, CredentialPoolMetricsSource, ExactRate, Plugin,
     StagedClusterQuota, StagedCredentialPoolMetrics,
 };
-use std::sync::{Arc, LazyLock, Mutex, Weak};
+use std::sync::{Arc, LazyLock, Weak};
 use std::time::Duration;
 
 type Result<T, E = Error> = std::result::Result<T, E>;
@@ -251,11 +252,7 @@ impl PluginBuildCtx {
             max_keys,
             interval,
         );
-        self.effects
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .quotas
-            .push(staged);
+        self.effects.lock().quotas.push(staged);
         rate
     }
 
@@ -270,16 +267,12 @@ impl PluginBuildCtx {
         }
         let staged =
             pingap_core::stage_credential_pool_metrics(pool_id, source);
-        self.effects
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .credential_pool_metrics
-            .push(staged);
+        self.effects.lock().credential_pool_metrics.push(staged);
     }
 
     /// Extracts all queued side effects accumulated during plugin construction.
     pub fn into_effects(self) -> PluginEffects {
-        self.effects.into_inner().unwrap_or_else(|e| e.into_inner())
+        self.effects.into_inner()
     }
 }
 
