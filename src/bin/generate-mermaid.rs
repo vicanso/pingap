@@ -17,14 +17,13 @@ pub struct Package {
     name: String,
 }
 
-#[allow(clippy::unwrap_used)]
-fn main() {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let prefix = "pingap-";
     let mut deps = HashMap::new();
-    for entry in glob(&format!("{prefix}*/Cargo.toml")).unwrap() {
-        let e = entry.unwrap();
-        let data = fs::read_to_string(e).unwrap();
-        let c = toml::from_str::<Cargo>(&data).unwrap();
+    for entry in glob(&format!("{prefix}*/Cargo.toml"))? {
+        let e = entry?;
+        let data = fs::read_to_string(e)?;
+        let c = toml::from_str::<Cargo>(&data)?;
         let package_name = c.package.name;
         let mut modules: Vec<String> = vec![];
         for name in c.dependencies.keys() {
@@ -42,18 +41,17 @@ fn main() {
         );
     }
     let mut arr = vec![];
-    let mut keys = deps.keys().collect::<Vec<_>>();
-    keys.sort();
-    for name in keys.clone() {
-        let mut modules = deps.get(name).unwrap().clone();
+    let mut entries: Vec<(String, Vec<String>)> = deps.into_iter().collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, mut modules) in entries {
         if modules.is_empty() {
             continue;
         }
         modules.sort();
-        for module in modules.iter() {
+        for module in &modules {
             arr.push(format!("    {name} --> {module}"));
         }
-        arr.push("".to_string());
+        arr.push(String::new());
     }
 
     let mermaid = format!(
@@ -62,9 +60,10 @@ graph TD
 {}```"#,
         arr.join("\n")
     );
-    let re = Regex::new(r#"```mermaid[\s\S]*?```"#).unwrap();
+    let re = Regex::new(r#"```mermaid[\s\S]*?```"#)?;
     let file = "docs/modules.md";
-    let mut content = fs::read_to_string(file).unwrap();
+    let mut content = fs::read_to_string(file)?;
     content = re.replace(&content, &mermaid).to_string();
-    fs::write(file, content).unwrap();
+    fs::write(file, content)?;
+    Ok(())
 }

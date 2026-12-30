@@ -20,6 +20,10 @@
 - **支持 `includes` 延迟地址补全与跨构建 `--sync`。** 由 `includes` 提供地址的 `ServerConf.addr`、`StreamConf.addr` 与 `UpstreamConf.addrs` 在未展开形态下允许默认为空（展开后校验仍要求非空）；`--sync` 不再受当前构建 TLS 后端或 Cargo feature 限制，并放行 `BasicConf`、`ServerConf`、`StreamConf`、`UpstreamConf` 与 `CertificateConf` 枚举/模式字段中未展开的 `$ENV:`/`$FILE:` 占位符。
 - **Web 管理台切换为双主题与全新 Sites / Locations 视图。** 引入 Carbon Telemetry（深色）与 slate-teal（浅色）双主题，新增按域名聚合的 `Sites` 检查面板与桌面端 `Locations` 优先级工作区（与 `pingap-config` 的 `LocationConf::get_weight()` 在 `weight = 0` 与 UTF-8 字节长度排序上完全对齐，具备脏表单拦截保护并拆分首屏打包体积）。
 
+### 使用这些 crate 的开发者
+
+- **`pingap_cache::{CACHE_READING_TIME, CACHE_WRITING_TIME}` 变更为 `LazyLock<Option<Box<Histogram>>>`。** 启用 `tracing` 特性后，这两个静态缓存耗时直方图改为以 `Option` 包装结果，不再在指标注册失败时触发 panic。
+
 ## 0.19.0
 
 在 `0.19.0` 中已发布的变化。

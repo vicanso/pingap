@@ -1348,26 +1348,27 @@ fn push_caddy_group_addr(
     tls_enabled: bool,
     host: Option<String>,
 ) {
-    let group = match groups
+    if let Some(existing) = groups
         .iter_mut()
         .find(|g| g.port == port && g.tls_enabled == tls_enabled)
     {
-        Some(existing) => existing,
-        None => {
-            groups.push(CaddyListenerGroup {
-                port,
-                tls_enabled,
-                hosts: Vec::new(),
-                catch_all: false,
-            });
-            groups.last_mut().expect("group just pushed")
-        },
-    };
-    match host {
-        Some(h) if !group.hosts.contains(&h) => group.hosts.push(h),
-        Some(_) => {},
-        None => group.catch_all = true,
+        match host {
+            Some(h) if !existing.hosts.contains(&h) => existing.hosts.push(h),
+            Some(_) => {},
+            None => existing.catch_all = true,
+        }
+        return;
     }
+    let (hosts, catch_all) = match host {
+        Some(h) => (vec![h], false),
+        None => (Vec::new(), true),
+    };
+    groups.push(CaddyListenerGroup {
+        port,
+        tls_enabled,
+        hosts,
+        catch_all,
+    });
 }
 
 fn group_caddy_site_addrs(

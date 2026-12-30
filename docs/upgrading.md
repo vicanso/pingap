@@ -22,6 +22,10 @@ What is on `main` and in no release yet.
 - **Partial `includes` addresses and cross-build `--sync` validation.** `ServerConf.addr`, `StreamConf.addr`, and `UpstreamConf.addrs` may stay empty in raw storage when supplied via `includes` (expanded validation still requires non-empty addresses). `--sync` skips local TLS-backend and Cargo feature-gate rejections and permits unexpanded `$ENV:` / `$FILE:` placeholders in enum/mode fields across `BasicConf`, `ServerConf`, `StreamConf`, `UpstreamConf`, and `CertificateConf`.
 - **Web Admin redesigned with dual themes and unified Sites/Locations views.** Replaces the single framed UI with paired Carbon Telemetry (dark) and slate-teal (light) themes, adds a responsive domain-centric `Sites` inspector and desktop `Locations` priority workspace (matching `LocationConf::get_weight()` in `pingap-config` for `weight = 0` and UTF-8 byte lengths, with dirty-form navigation guards and split initial bundles).
 
+### For crate users
+
+- **`pingap_cache::{CACHE_READING_TIME, CACHE_WRITING_TIME}` are now `LazyLock<Option<Box<Histogram>>>`.** Under the `tracing` feature, the static cache timing histograms wrap their initialized `Box<Histogram>` in `Option` rather than panicking on metric registration.
+
 ## 0.19.0
 
 Changes released in `0.19.0`.

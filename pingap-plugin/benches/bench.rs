@@ -1,3 +1,5 @@
+#![allow(clippy::expect_used)]
+
 use criterion::{Criterion, criterion_group, criterion_main};
 use pingap_config::PluginConf;
 use pingap_core::{Ctx, PluginStep};

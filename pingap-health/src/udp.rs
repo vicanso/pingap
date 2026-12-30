@@ -16,7 +16,7 @@ use super::{HealthCheckConf, new_internal_error};
 use async_trait::async_trait;
 use pingora::lb::Backend;
 use pingora::lb::health_check::{HealthCheck, HealthObserveCallback};
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 use tokio::net::UdpSocket;
 
@@ -92,10 +92,10 @@ impl HealthCheck for UdpHealthCheck {
                 "udp health check only supports IPv4/IPv6 backends",
             ));
         };
-        let bind_addr: SocketAddr = if inet_addr.is_ipv4() {
-            "0.0.0.0:0".parse().expect("valid IPv4 bind address")
+        let bind_addr = if inet_addr.is_ipv4() {
+            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
         } else {
-            "[::]:0".parse().expect("valid IPv6 bind address")
+            SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
         };
         let sock = UdpSocket::bind(bind_addr).await.map_err(|e| {
             new_internal_error(500, format!("udp health check bind fail: {e}"))

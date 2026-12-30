@@ -1,3 +1,5 @@
+#![allow(clippy::expect_used)]
+
 use bytes::Bytes;
 use criterion::{Criterion, criterion_group, criterion_main};
 use pingap_cache::CacheObject;

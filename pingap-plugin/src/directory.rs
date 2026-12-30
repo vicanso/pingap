@@ -907,8 +907,7 @@ impl Directory {
 
 static IGNORE_RESPONSE: LazyLock<HttpResponse> =
     LazyLock::new(|| HttpResponse {
-        status: StatusCode::from_u16(999)
-            .expect("Failed to create status code"),
+        status: StatusCode::from_u16(999).unwrap_or(StatusCode::OK),
         ..Default::default()
     });
 

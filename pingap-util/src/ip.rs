@@ -35,10 +35,7 @@ fn canonical_net(net: IpNet) -> IpNet {
         return net;
     };
     // 96..=128 minus 96 is 0..=32, which an IPv4 prefix accepts.
-    IpNet::V4(
-        Ipv4Net::new(addr, v6.prefix_len() - 96)
-            .expect("mapped prefix is 0..=32"),
-    )
+    Ipv4Net::new(addr, v6.prefix_len() - 96).map_or(net, IpNet::V4)
 }
 
 /// IpRules stores pre-parsed IP addresses and networks for efficient access control.

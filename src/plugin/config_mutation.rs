@@ -2389,9 +2389,9 @@ impl<'a> ConfigMutator<'a> {
             .await?
         {
             ImportOutcome::Preview(diff) => Ok(diff),
-            ImportOutcome::Committed => {
-                unreachable!("dry_run import always returns Preview")
-            },
+            ImportOutcome::Committed => Err(MutationError::Internal(
+                "dry_run import unexpectedly returned Committed".to_string(),
+            )),
         }
     }
 

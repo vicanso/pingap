@@ -2367,7 +2367,11 @@ pub fn new_prometheus(server: &str) -> Result<Prometheus> {
     )?;
 
     let collectors: Vec<Box<dyn Collector>> =
-        vec![CACHE_READING_TIME.clone(), CACHE_WRITING_TIME.clone()];
+        [CACHE_READING_TIME.as_ref(), CACHE_WRITING_TIME.as_ref()]
+            .into_iter()
+            .flatten()
+            .map(|c| c.clone() as Box<dyn Collector>)
+            .collect();
     for c in collectors {
         r.register(c).map_err(|e| Error::Prometheus {
             message: e.to_string(),

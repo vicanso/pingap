@@ -34,7 +34,6 @@ use regex::Regex;
 use snafu::{ResultExt, Snafu};
 use std::borrow::Cow;
 use std::sync::Arc;
-use std::sync::LazyLock;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::time::Duration;
 use tracing::{debug, error};
@@ -248,17 +247,28 @@ pub enum HostIndexEntry {
 // port of the client are in `$client_ip`, `$forwarded_proto` and
 // `$forwarded_port`, for a location to set with `proxy_set_headers` - as
 // they are set by hand in an nginx behind a load balancer.
-static DEFAULT_PROXY_SET_HEADERS: LazyLock<Vec<HttpHeader>> =
-    LazyLock::new(|| {
-        convert_headers(&[
-            "x-real-ip:$remote_addr".to_string(),
-            "x-forwarded-for:$proxy_add_x_forwarded_for".to_string(),
-            "x-forwarded-proto:$scheme".to_string(),
-            "x-forwarded-host:$host".to_string(),
-            "x-forwarded-port:$server_port".to_string(),
-        ])
-        .expect("Failed to convert default proxy set headers")
-    });
+static DEFAULT_PROXY_SET_HEADERS: [HttpHeader; 5] = [
+    (
+        HeaderName::from_static("x-real-ip"),
+        HeaderValue::from_static("$remote_addr"),
+    ),
+    (
+        HeaderName::from_static("x-forwarded-for"),
+        HeaderValue::from_static("$proxy_add_x_forwarded_for"),
+    ),
+    (
+        HeaderName::from_static("x-forwarded-proto"),
+        HeaderValue::from_static("$scheme"),
+    ),
+    (
+        HeaderName::from_static("x-forwarded-host"),
+        HeaderValue::from_static("$host"),
+    ),
+    (
+        HeaderName::from_static("x-forwarded-port"),
+        HeaderValue::from_static("$server_port"),
+    ),
+];
 
 /// A compiled URL rewrite rule with values precomputed at construction so the
 /// per-request path (see [`Location::rewrite`]) avoids re-deriving them.

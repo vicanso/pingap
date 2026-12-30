@@ -730,11 +730,15 @@ macro_rules! register_plugin {
                 "missing builtin PluginSchema for {}",
                 $category
             );
-            factory
-                .register($category, |params| {
-                    Ok(::std::sync::Arc::new(<$ty>::new(params)?))
-                })
-                .expect("plugin category is registered once");
+            if let Err(err) = factory.register($category, |params| {
+                Ok(::std::sync::Arc::new(<$ty>::new(params)?))
+            }) {
+                ::tracing::warn!(
+                    category = $category,
+                    error = %err,
+                    "register plugin fail"
+                );
+            }
         }
     };
 }
@@ -747,11 +751,15 @@ macro_rules! register_stateful_plugin {
                 "missing builtin PluginSchema for {}",
                 $category
             );
-            factory
-                .register_with_ctx($category, |params, ctx| {
-                    Ok(::std::sync::Arc::new(<$ty>::new_with_ctx(params, ctx)?))
-                })
-                .expect("plugin category is registered once");
+            if let Err(err) = factory.register_with_ctx($category, |params, ctx| {
+                Ok(::std::sync::Arc::new(<$ty>::new_with_ctx(params, ctx)?))
+            }) {
+                ::tracing::warn!(
+                    category = $category,
+                    error = %err,
+                    "register plugin fail"
+                );
+            }
         }
     };
 }

@@ -104,11 +104,11 @@ pub struct SubFilter {
 // the one kind of quote in it is written in the other, and a replacement
 // may be empty: what is found is taken out. `'[^']+'` twice had no way
 // to say either.
-static SUBS_FILTER_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+static SUBS_FILTER_REGEX: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(
         r#"(subs_filter|sub_filter)\s+(?:'([^']+)'|"([^"]+)")\s+(?:'([^']*)'|"([^"]*)")(?:\s+([ig]+))?"#,
     )
-    .expect("Failed to compile subs filter regex")
+    .ok()
 });
 
 /// Parameters for configuring a single substitution filter rule
@@ -175,7 +175,7 @@ impl SubFilterParams {
 /// # Returns
 /// * `Option<SubFilterParams>` - Parsed parameters or None if parsing fails
 fn parse_subs_filter(rule: &str) -> Option<SubFilterParams> {
-    let captures = SUBS_FILTER_REGEX.captures(rule)?;
+    let captures = SUBS_FILTER_REGEX.as_ref()?.captures(rule)?;
     let flags = captures.get(6).map(|m| m.as_str()).unwrap_or_default();
     let pattern = captures.get(2).or_else(|| captures.get(3))?.as_str();
     let replacement = captures.get(4).or_else(|| captures.get(5))?.as_str();

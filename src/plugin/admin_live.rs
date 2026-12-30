@@ -137,8 +137,7 @@ fn json_error(status: StatusCode, message: impl Into<String>) -> HttpResponse {
 
 fn ignore_response() -> HttpResponse {
     HttpResponse {
-        status: StatusCode::from_u16(999)
-            .expect("999 is a valid HTTP sentinel status"),
+        status: StatusCode::from_u16(999).unwrap_or(StatusCode::OK),
         ..Default::default()
     }
 }

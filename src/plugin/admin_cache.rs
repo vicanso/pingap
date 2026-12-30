@@ -933,14 +933,20 @@ pub(super) async fn execute_cache_lookup(
         req.directory.as_deref(),
         req.namespace.as_deref(),
     )?;
-    let url = trim_non_empty(req.url.as_deref());
-    let key = trim_non_empty(req.key.as_deref());
-    match (&url, &key) {
+    enum LookupTarget {
+        Key(String),
+        Url(String),
+    }
+    let target = match (
+        trim_non_empty(req.url.as_deref()),
+        trim_non_empty(req.key.as_deref()),
+    ) {
+        (None, Some(raw_key)) => LookupTarget::Key(raw_key),
+        (Some(raw_url), None) => LookupTarget::Url(raw_url),
         (Some(_), Some(_)) | (None, None) => {
             return Err("specify exactly one of url or key".to_string());
         },
-        _ => {},
-    }
+    };
     let method = trim_non_empty(req.method.as_deref())
         .unwrap_or_else(|| "GET".to_string())
         .to_ascii_uppercase();
@@ -950,24 +956,26 @@ pub(super) async fn execute_cache_lookup(
     let (backend_initialized, backends) =
         resolve_lookup_backends(ctx.directory.as_deref())?;
     let ns = ctx.namespace.as_deref().unwrap_or("");
-    if let Some(raw_key) = key {
-        let entries = if backend_initialized {
-            lookup_key_across_backends(&backends, &raw_key, ns, read_only)
-                .await?
-        } else {
-            Vec::new()
-        };
-        return serde_json::to_value(&CacheLookupResponse {
-            backend_initialized,
-            computed_primary: None,
-            computed_key: Some(raw_key),
-            namespace: ns.to_string(),
-            entries,
-            slices: Vec::new(),
-        })
-        .map_err(|e| e.to_string());
-    }
-    let raw_url = url.expect("checked above");
+    let raw_url = match target {
+        LookupTarget::Key(raw_key) => {
+            let entries = if backend_initialized {
+                lookup_key_across_backends(&backends, &raw_key, ns, read_only)
+                    .await?
+            } else {
+                Vec::new()
+            };
+            return serde_json::to_value(&CacheLookupResponse {
+                backend_initialized,
+                computed_primary: None,
+                computed_key: Some(raw_key),
+                namespace: ns.to_string(),
+                entries,
+                slices: Vec::new(),
+            })
+            .map_err(|e| e.to_string());
+        },
+        LookupTarget::Url(raw_url) => raw_url,
+    };
     let (host, path_and_query, is_prefix) = parse_purge_url(&raw_url)?;
     if is_prefix {
         return Err(

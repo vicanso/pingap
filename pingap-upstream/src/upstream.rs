@@ -960,18 +960,6 @@ fn new_backends_with_static(
     discovery: &Discovery,
     initial_enablement: Option<HashMap<u64, bool>>,
 ) -> Result<(Backends, Option<StaticDiscovery>)> {
-    if discovery_category == "static"
-        || (!is_dns_discovery(discovery_category)
-            && !is_srv_discovery(discovery_category)
-            && !is_docker_discovery(discovery_category)
-            && !is_http_discovery(discovery_category)
-            && !is_consul_discovery(discovery_category)
-            && !is_kubernetes_discovery(discovery_category))
-    {
-        let (backends, live) =
-            new_static_backends(discovery, initial_enablement)?;
-        return Ok((backends, Some(live)));
-    }
     let (result, category) = match discovery_category {
         d if is_dns_discovery(d) => {
             (new_dns_discover_backends(discovery), "dns_discovery")
@@ -992,7 +980,11 @@ fn new_backends_with_static(
             new_kubernetes_discover_backends(discovery),
             "kubernetes_discovery",
         ),
-        _ => unreachable!(),
+        _ => {
+            let (backends, live) =
+                new_static_backends(discovery, initial_enablement)?;
+            return Ok((backends, Some(live)));
+        },
     };
     let backends = result.map_err(|e| Error::Common {
         category: category.to_string(),

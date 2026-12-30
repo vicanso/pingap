@@ -303,14 +303,14 @@ pub struct FileCache {
     reading_max: u32,
     #[cfg(feature = "tracing")]
     /// Histogram metric for tracking cache read operation times
-    read_time: Box<Histogram>,
+    read_time: Option<Box<Histogram>>,
     /// Counter for current number of concurrent write operations
     writing: Arc<AtomicU32>,
     /// Maximum allowed concurrent write operations
     writing_max: u32,
     #[cfg(feature = "tracing")]
     /// Histogram metric for tracking cache write operation times
-    write_time: Box<Histogram>,
+    write_time: Option<Box<Histogram>>,
     /// Hot layer in front of the disk, `None` unless `cache_max` is set.
     /// The hot layer, behind a lock so that a namespace purge can replace
     /// it whole: its entries cannot be listed, and some of them have no
@@ -1886,7 +1886,9 @@ impl FileCache {
             message: format!("file cache read task failed: {e}"),
         })?;
         #[cfg(feature = "tracing")]
-        self.read_time.observe(elapsed_second(start));
+        if let Some(read_time) = &self.read_time {
+            read_time.observe(elapsed_second(start));
+        }
 
         let obj = match read_outcome {
             Ok(obj) => obj,
@@ -1982,7 +1984,9 @@ impl FileCache {
             message: format!("file cache lookup_hit task failed: {e}"),
         })?;
         #[cfg(feature = "tracing")]
-        self.read_time.observe(elapsed_second(start));
+        if let Some(read_time) = &self.read_time {
+            read_time.observe(elapsed_second(start));
+        }
 
         let inspect = match inspect {
             Ok(inspect) => inspect,
@@ -2418,7 +2422,7 @@ struct FileStreamingMissWriter {
     aborted: bool,
     finished: bool,
     #[cfg(feature = "tracing")]
-    write_time: Box<Histogram>,
+    write_time: Option<Box<Histogram>>,
     #[cfg(feature = "tracing")]
     start: SystemTime,
 }
@@ -2613,7 +2617,9 @@ impl StreamingMissWriter for FileStreamingMissWriter {
         self.release_writing();
         let written = result??;
         #[cfg(feature = "tracing")]
-        self.write_time.observe(elapsed_second(self.start));
+        if let Some(write_time) = &self.write_time {
+            write_time.observe(elapsed_second(self.start));
+        }
         self.cold_reads.lock().remove(&self.file);
         if !written && let Some(hot) = &self.hot_cache {
             hot.remove(&self.key);
@@ -2928,7 +2934,9 @@ impl HttpCacheStorage for FileCache {
             message: format!("file cache put task failed: {e}"),
         })??;
         #[cfg(feature = "tracing")]
-        self.write_time.observe(elapsed_second(start));
+        if let Some(write_time) = &self.write_time {
+            write_time.observe(elapsed_second(start));
+        }
         self.invalidate_cold_read(&file);
         if !written {
             self.remove_hot(key);
@@ -3103,7 +3111,9 @@ impl HttpCacheStorage for FileCache {
             message: format!("file cache update_meta task failed: {e}"),
         })??;
         #[cfg(feature = "tracing")]
-        self.write_time.observe(elapsed_second(start));
+        if let Some(write_time) = &self.write_time {
+            write_time.observe(elapsed_second(start));
+        }
         self.invalidate_cold_read(&file);
 
         match outcome {

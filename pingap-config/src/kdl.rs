@@ -737,27 +737,23 @@ fn format_float(value: f64) -> String {
 
 /// Render a single TOML value as a KDL argument token.
 /// Arrays are rendered as space-separated tokens (for child nodes).
-fn toml_value_to_kdl_arg(value: &TomlValue) -> String {
+fn toml_value_to_kdl_arg(value: &TomlValue) -> Result<String> {
     match value {
-        TomlValue::String(s) => kdl_escape_string(s),
-        TomlValue::Integer(i) => i.to_string(),
-        TomlValue::Float(f) => format_float(*f),
-        TomlValue::Boolean(b) => format!("#{b}"), // KDL v2: #true / #false
-        TomlValue::Datetime(dt) => kdl_escape_string(&dt.to_string()),
-        TomlValue::Array(arr) => arr
+        TomlValue::String(s) => Ok(kdl_escape_string(s)),
+        TomlValue::Integer(i) => Ok(i.to_string()),
+        TomlValue::Float(f) => Ok(format_float(*f)),
+        TomlValue::Boolean(b) => Ok(format!("#{b}")), // KDL v2: #true / #false
+        TomlValue::Datetime(dt) => Ok(kdl_escape_string(&dt.to_string())),
+        TomlValue::Array(arr) => Ok(arr
             .iter()
             .map(toml_value_to_kdl_arg)
-            .collect::<Vec<_>>()
-            .join(" "),
+            .collect::<Result<Vec<_>>>()?
+            .join(" ")),
         // Tables must be handled by write_kdl_property, never rendered inline.
-        // Reaching here means a table appeared inside a scalar-only context
-        // (e.g., a mixed array), which is a caller bug.
-        TomlValue::Table(_) => {
-            unreachable!(
-                "TomlValue::Table should never be passed to toml_value_to_kdl_arg; \
-                 use write_kdl_property for table values"
-            )
-        },
+        TomlValue::Table(_) => Err(Error::Invalid {
+            message: "nested TOML table inside a scalar or nested array cannot be serialized inline in KDL"
+                .to_string(),
+        }),
     }
 }
 
@@ -785,7 +781,7 @@ fn write_kdl_property(
     value: &TomlValue,
     indent: usize,
     scope: ListScope,
-) {
+) -> Result<()> {
     let pad = kdl_indent(indent);
     let rendered_key = format_kdl_key(key);
     let always_list = scope.is_list(key);
@@ -796,7 +792,7 @@ fn write_kdl_property(
         TomlValue::Table(t) => {
             out.push_str(&format!("{pad}{rendered_key} {{\n"));
             for (k, v) in t {
-                write_kdl_property(out, k, v, indent + 1, sub_scope);
+                write_kdl_property(out, k, v, indent + 1, sub_scope)?;
             }
             out.push_str(&format!("{pad}}}\n"));
         },
@@ -820,7 +816,7 @@ fn write_kdl_property(
                                     v,
                                     indent + 2,
                                     sub_scope,
-                                );
+                                )?;
                             }
                             out.push_str(&format!(
                                 "{}}}\n",
@@ -832,7 +828,7 @@ fn write_kdl_property(
                             out.push_str(&format!(
                                 "{}item {}\n",
                                 kdl_indent(indent + 1),
-                                toml_value_to_kdl_arg(other)
+                                toml_value_to_kdl_arg(other)?
                             ));
                         },
                     }
@@ -855,14 +851,16 @@ fn write_kdl_property(
                     out.push_str(&format!(
                         "{}item {}\n",
                         kdl_indent(indent + 1),
-                        toml_value_to_kdl_arg(elem)
+                        toml_value_to_kdl_arg(elem)?
                     ));
                 }
                 out.push_str(&format!("{pad}}}\n"));
             } else {
                 // Homogeneous scalar array → space-separated args on one line
-                let items: Vec<String> =
-                    arr.iter().map(toml_value_to_kdl_arg).collect();
+                let items: Vec<String> = arr
+                    .iter()
+                    .map(toml_value_to_kdl_arg)
+                    .collect::<Result<Vec<_>>>()?;
                 out.push_str(&format!(
                     "{pad}{rendered_key} {}\n",
                     items.join(" ")
@@ -872,10 +870,11 @@ fn write_kdl_property(
         _ => {
             out.push_str(&format!(
                 "{pad}{rendered_key} {}\n",
-                toml_value_to_kdl_arg(value)
+                toml_value_to_kdl_arg(value)?
             ));
         },
     }
+    Ok(())
 }
 
 /// Write a named section entry (e.g., `upstream "backend" { ... }`) to `out`.
@@ -884,7 +883,7 @@ fn write_kdl_section(
     node_type: &str,
     name: &str,
     value: &TomlValue,
-) {
+) -> Result<()> {
     out.push_str(&format!("{node_type} {} {{\n", kdl_escape_string(name)));
     if let TomlValue::Table(t) = value {
         let scope = if node_type == "plugin" {
@@ -897,10 +896,11 @@ fn write_kdl_section(
             ListScope::Default
         };
         for (k, v) in t {
-            write_kdl_property(out, k, v, 1, scope);
+            write_kdl_property(out, k, v, 1, scope)?;
         }
     }
     out.push_str("}\n\n");
+    Ok(())
 }
 
 /// Convert a TOML configuration string to KDL format.
@@ -927,7 +927,7 @@ pub fn convert_toml_to_kdl(input: &str) -> Result<String> {
     if let Some(TomlValue::Table(basic)) = root.get("basic") {
         out.push_str("basic {\n");
         for (k, v) in basic {
-            write_kdl_property(&mut out, k, v, 1, ListScope::Default);
+            write_kdl_property(&mut out, k, v, 1, ListScope::Default)?;
         }
         out.push_str("}\n\n");
     }
@@ -943,7 +943,7 @@ pub fn convert_toml_to_kdl(input: &str) -> Result<String> {
     ] {
         if let Some(TomlValue::Table(items)) = root.get(section) {
             for (name, value) in items {
-                write_kdl_section(&mut out, node_type, name, value);
+                write_kdl_section(&mut out, node_type, name, value)?;
             }
         }
     }
@@ -1984,5 +1984,19 @@ plugin "braced_auth" {
             let loaded_val: TomlValue = toml::from_str(&loaded).unwrap();
             assert_eq!(orig, loaded_val);
         });
+    }
+
+    #[test]
+    fn test_convert_toml_to_kdl_rejects_nested_table_in_array() {
+        let input =
+            "[plugins.p]\ncategory = \"mock\"\nmatrix = [[{ a = 1 }]]\n";
+        let err = convert_toml_to_kdl(input)
+            .expect_err("must reject nested table in array");
+        assert_eq!(
+            true,
+            err.to_string()
+                .contains("cannot be serialized inline in KDL"),
+            "{err}"
+        );
     }
 }

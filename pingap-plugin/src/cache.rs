@@ -1001,10 +1001,6 @@ impl Cache {
     }
 }
 
-static METHOD_PURGE: LazyLock<Method> = LazyLock::new(|| {
-    Method::from_bytes(b"PURGE").expect("Failed to create PURGE method")
-});
-
 /// Whether `skip` takes the request out of the cache: by its path and
 /// query as they were sent, or as the path is read.
 ///
@@ -1079,8 +1075,8 @@ impl Plugin for Cache {
         // Cache operations only support GET/HEAD for retrieval and PURGE for invalidation
         let req_header = session.req_header();
         let method = &req_header.method;
-        let is_purge = method == *METHOD_PURGE;
-        if ![&Method::GET, &Method::HEAD, &*METHOD_PURGE].contains(&method) {
+        let is_purge = method.as_str() == "PURGE";
+        if !is_purge && method != Method::GET && method != Method::HEAD {
             return Ok(RequestPluginResult::Skipped);
         }
 

@@ -1093,7 +1093,7 @@ impl AdminServe {
             let hcl = convert_toml_to_hcl(&full_toml)
                 .unwrap_or_else(|e| format!("# {e}\n"));
             let kdl = convert_toml_to_kdl(&full_toml)
-                .map_err(|e| pingap_core::new_internal_error(400, e))?;
+                .unwrap_or_else(|e| format!("// {e}\n"));
             let mut original_toml = toml::to_string_pretty(&conf)
                 .map_err(|e| pingap_core::new_internal_error(400, e))?;
             if let Ok(value) =

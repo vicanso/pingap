@@ -49,6 +49,9 @@ workspace = true
 # unwraps outside tests, and the rules of the Google Rust style guide that
 # pingap follows and clippy can check. See "Rust style" in AGENTS.md.
 [workspace.lints.clippy]
+expect_used = "deny"
+todo = "deny"
+unimplemented = "deny"
 unwrap_used = "deny"
 needless_for_each = "warn"
 ref_option = "warn"

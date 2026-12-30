@@ -110,12 +110,12 @@ const GATE_CLEAN_CLOSE_BIT: u64 = 1u64 << 62;
 const GATE_COUNT_MASK: u64 = !(GATE_CLOSED_BIT | GATE_CLEAN_CLOSE_BIT);
 
 thread_local! {
-    static UDP_SCRATCH_BUF: RefCell<Option<Box<[u8; MAX_UDP_DATAGRAM_SIZE]>>> =
+    static UDP_SCRATCH_BUF: RefCell<Option<Box<[u8]>>> =
         const { RefCell::new(None) };
 }
 
 struct UdpScratchGuard {
-    buf: Option<Box<[u8; MAX_UDP_DATAGRAM_SIZE]>>,
+    buf: Box<[u8]>,
     // Prevent holding the worker thread-local buffer across an `.await`.
     _not_send: PhantomData<*const ()>,
 }
@@ -125,30 +125,23 @@ impl UdpScratchGuard {
         let buf = UDP_SCRATCH_BUF
             .with(|slot| slot.borrow_mut().take())
             .unwrap_or_else(|| {
-                vec![0u8; MAX_UDP_DATAGRAM_SIZE]
-                    .into_boxed_slice()
-                    .try_into()
-                    .expect(
-                        "scratch buffer has exact MAX_UDP_DATAGRAM_SIZE length",
-                    )
+                vec![0u8; MAX_UDP_DATAGRAM_SIZE].into_boxed_slice()
             });
         Self {
-            buf: Some(buf),
+            buf,
             _not_send: PhantomData,
         }
     }
 
     fn buf_mut(&mut self) -> &mut [u8] {
-        self.buf
-            .as_mut()
-            .expect("scratch buffer present until drop")
-            .as_mut_slice()
+        &mut self.buf
     }
 }
 
 impl Drop for UdpScratchGuard {
     fn drop(&mut self) {
-        if let Some(buf) = self.buf.take() {
+        let buf = std::mem::take(&mut self.buf);
+        if buf.len() == MAX_UDP_DATAGRAM_SIZE {
             UDP_SCRATCH_BUF.with(|slot| {
                 let mut cell = slot.borrow_mut();
                 if cell.is_none() {

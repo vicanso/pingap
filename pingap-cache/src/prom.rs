@@ -36,28 +36,28 @@ fn new_histogram(
     Ok(histogram)
 }
 
-pub static CACHE_READING_TIME: LazyLock<Box<Histogram>> = LazyLock::new(|| {
-    Box::new(
+pub static CACHE_READING_TIME: LazyLock<Option<Box<Histogram>>> =
+    LazyLock::new(|| {
         new_histogram(
             "",
             "pingap_cache_storage_read_time",
             "pingap cache storage read time(second)",
             &[0.001, 0.005, 0.01, 0.05, 0.1, 0.25, 0.5, 1.0],
         )
-        .expect("Failed to register CACHE_READING_TIME histogram metric"),
-    )
-});
-pub static CACHE_WRITING_TIME: LazyLock<Box<Histogram>> = LazyLock::new(|| {
-    Box::new(
+        .ok()
+        .map(Box::new)
+    });
+pub static CACHE_WRITING_TIME: LazyLock<Option<Box<Histogram>>> =
+    LazyLock::new(|| {
         new_histogram(
             "",
             "pingap_cache_storage_write_time",
             "pingap cache storage write time(second)",
             &[0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0],
         )
-        .expect("Failed to register CACHE_WRITING_TIME histogram metric"),
-    )
-});
+        .ok()
+        .map(Box::new)
+    });
 
 #[cfg(test)]
 mod tests {
@@ -95,17 +95,19 @@ mod tests {
         // `FileCache` tests run in parallel in the same binary and record into
         // these process-global histograms, so the count may increase by more
         // than 1 between the two reads.
-        let before_read = CACHE_READING_TIME.get_sample_count();
-        CACHE_READING_TIME.observe(0.002);
-        let after_read = CACHE_READING_TIME.get_sample_count();
+        let read_hist = CACHE_READING_TIME.as_ref().unwrap();
+        let before_read = read_hist.get_sample_count();
+        read_hist.observe(0.002);
+        let after_read = read_hist.get_sample_count();
         assert!(
             after_read > before_read,
             "expected read sample count > {before_read}, got {after_read}",
         );
 
-        let before_write = CACHE_WRITING_TIME.get_sample_count();
-        CACHE_WRITING_TIME.observe(0.015);
-        let after_write = CACHE_WRITING_TIME.get_sample_count();
+        let write_hist = CACHE_WRITING_TIME.as_ref().unwrap();
+        let before_write = write_hist.get_sample_count();
+        write_hist.observe(0.015);
+        let after_write = write_hist.get_sample_count();
         assert!(
             after_write > before_write,
             "expected write sample count > {before_write}, got {after_write}",
