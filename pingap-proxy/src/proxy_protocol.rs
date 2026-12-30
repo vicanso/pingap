@@ -241,6 +241,8 @@ pub(crate) async fn accept(
 /// enforcement and the fingerprint see the connection as the header leaves it.
 pub(crate) struct PreTls {
     pub proxy_protocol: bool,
+    pub proxy_protocol_enabled: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    pub is_trusted: fn(IpAddr) -> bool,
     pub tlvs: Option<Arc<ProxyProtocolTlvStore>>,
     pub ip_checker: Option<IpAllowCheck>,
     pub ja4: Option<Ja4Collector>,
@@ -253,7 +255,11 @@ impl PreTls {
         stream: &mut L4Stream,
         is_trusted: impl Fn(IpAddr) -> bool,
     ) -> pingora::Result<()> {
-        if self.proxy_protocol {
+        let proxy_protocol = self
+            .proxy_protocol_enabled
+            .as_ref()
+            .map_or(self.proxy_protocol, |enabled| enabled());
+        if proxy_protocol {
             let tlvs = accept_with_tlvs(stream, TIMEOUTS, is_trusted).await?;
             if let (Some(tlvs), Some(store), Some(digest)) =
                 (tlvs, &self.tlvs, stream.get_socket_digest())
@@ -282,8 +288,7 @@ impl PreTls {
 #[async_trait]
 impl PreTlsProcess for PreTls {
     async fn process(&self, stream: &mut L4Stream) -> pingora::Result<()> {
-        self.process_with(stream, pingap_core::is_trusted_proxy)
-            .await
+        self.process_with(stream, self.is_trusted).await
     }
 }
 
@@ -772,6 +777,8 @@ mod tests {
         let store = Arc::new(ProxyProtocolTlvStore::default());
         let pre_tls_deny = PreTls {
             proxy_protocol: true,
+            proxy_protocol_enabled: None,
+            is_trusted: pingap_core::is_trusted_proxy,
             tlvs: Some(store.clone()),
             ip_checker: Some(Arc::new(|ip| {
                 ip != "192.0.2.10".parse::<IpAddr>().unwrap()
@@ -799,6 +806,8 @@ mod tests {
         // Allowed client IP passes with TLVs stored and ClientHello untouched.
         let pre_tls_allow = PreTls {
             proxy_protocol: true,
+            proxy_protocol_enabled: None,
+            is_trusted: pingap_core::is_trusted_proxy,
             tlvs: Some(store.clone()),
             ip_checker: Some(Arc::new(|ip| {
                 ip == "192.0.2.10".parse::<IpAddr>().unwrap()
@@ -887,6 +896,8 @@ mod tests {
         let enabled_flag = enabled.clone();
         let pre_tls = PreTls {
             proxy_protocol: false,
+            proxy_protocol_enabled: None,
+            is_trusted: pingap_core::is_trusted_proxy,
             tlvs: None,
             ip_checker: None,
             ja4: Some(Ja4Collector::new(store.clone())),
@@ -937,5 +948,61 @@ mod tests {
         let digest = stream.get_socket_digest().unwrap();
         assert_eq!(true, store.get(&digest).is_none());
         drop(client);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_pre_tls_proxy_protocol_enabled_toggle() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let tlvs = sample_v2_tlvs();
+        let header = v2_tcp4_with_tlvs(&tlvs);
+        let store = Arc::new(ProxyProtocolTlvStore::default());
+        let enabled = Arc::new(AtomicBool::new(false));
+        let enabled_flag = enabled.clone();
+        let pre_tls = PreTls {
+            proxy_protocol: false,
+            proxy_protocol_enabled: Some(Arc::new(move || {
+                enabled_flag.load(Ordering::Relaxed)
+            })),
+            is_trusted: pingap_core::is_trusted_proxy,
+            tlvs: Some(store.clone()),
+            ip_checker: None,
+            ja4: None,
+            ja4_enabled: None,
+        };
+
+        // Disabled: leaves bytes untouched and records no TLVs.
+        let (mut stream, mut client) = connected_stream().await;
+        client.write_all(b"\x16\x03\x01").await.unwrap();
+        pre_tls
+            .process_with(&mut stream, |ip| ip.is_loopback())
+            .await
+            .unwrap();
+        let digest = stream.get_socket_digest().unwrap();
+        assert_eq!(true, store.get(&digest).is_none());
+        let mut buf = [0u8; 3];
+        stream.read_exact(&mut buf).await.unwrap();
+        assert_eq!(b"\x16\x03\x01", &buf);
+
+        // Toggled on: consumes PROXY v2 preamble, stores TLVs, leaves ClientHello.
+        enabled.store(true, Ordering::Relaxed);
+        let (mut stream, mut client) = connected_stream().await;
+        client.write_all(&header).await.unwrap();
+        client.write_all(b"\x16\x03\x01").await.unwrap();
+        pre_tls
+            .process_with(&mut stream, |ip| ip.is_loopback())
+            .await
+            .unwrap();
+        let digest = stream.get_socket_digest().unwrap();
+        assert_eq!(
+            Some("api.example.com"),
+            store
+                .get(&digest)
+                .as_deref()
+                .and_then(|t| t.authority.as_deref())
+        );
+        stream.read_exact(&mut buf).await.unwrap();
+        assert_eq!(b"\x16\x03\x01", &buf);
     }
 }

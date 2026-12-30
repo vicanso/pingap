@@ -153,11 +153,32 @@ impl ClientByteRange {
     fn initial_slice_index(self, slice_size: u64) -> u32 {
         match self {
             Self::FromTo(start, _) | Self::From(start) => {
-                u32::try_from(start / slice_size).unwrap_or(u32::MAX)
+                u32::try_from(start / slice_size).unwrap_or(0)
             },
             Self::None | Self::Suffix(_) | Self::Unsatisfiable => 0,
         }
     }
+}
+
+fn validate_slice_range(
+    req_start: u64,
+    req_end: u64,
+    slice_size: u64,
+) -> pingora::Result<(u32, u32)> {
+    let first_idx_u64 = req_start / slice_size;
+    let last_idx_u64 = req_end / slice_size;
+    let slice_count =
+        last_idx_u64.saturating_sub(first_idx_u64).saturating_add(1);
+    if first_idx_u64 > last_idx_u64
+        || last_idx_u64 > u64::from(u32::MAX)
+        || slice_count > MAX_SLICES_PER_REQUEST
+    {
+        return Err(pingap_core::new_internal_error(
+            500,
+            "requested slice count exceeds maximum limit",
+        ));
+    }
+    Ok((first_idx_u64 as u32, last_idx_u64 as u32))
 }
 
 /// Parsed `Content-Range` response header in bytes unit.
@@ -1237,9 +1258,14 @@ impl SliceRuntime for ServerSliceRuntime<'_> {
         self.header_sent = true;
         self.session
             .write_response_header(Box::new(header), end_of_stream)
-            .await?;
+            .await
+            .map_err(|e| e.into_down())?;
         if end_of_stream {
-            self.session.as_mut().finish_body().await?;
+            self.session
+                .as_mut()
+                .finish_body()
+                .await
+                .map_err(|e| e.into_down())?;
         }
         Ok(())
     }
@@ -1259,7 +1285,10 @@ impl SliceRuntime for ServerSliceRuntime<'_> {
             tokio::time::sleep(delay).await;
         }
         if opt.as_ref().is_some_and(|b| !b.is_empty()) {
-            self.session.write_response_body(opt, false).await?;
+            self.session
+                .write_response_body(opt, false)
+                .await
+                .map_err(|e| e.into_down())?;
         }
         Ok(())
     }
@@ -1277,8 +1306,15 @@ impl SliceRuntime for ServerSliceRuntime<'_> {
         )? {
             tokio::time::sleep(delay).await;
         }
-        self.session.write_response_body(end_chunk, true).await?;
-        self.session.as_mut().finish_body().await?;
+        self.session
+            .write_response_body(end_chunk, true)
+            .await
+            .map_err(|e| e.into_down())?;
+        self.session
+            .as_mut()
+            .finish_body()
+            .await
+            .map_err(|e| e.into_down())?;
         Ok(())
     }
 
@@ -1396,7 +1432,11 @@ async fn stream_open_slice_body<R: SliceRuntime>(
             trim_slice_chunk(data, cursor, want_start, want_end)
         {
             sent = sent.saturating_add(piece.len() as u64);
-            rt.write_downstream_chunk(ctx, piece).await?;
+            if let Err(err) = rt.write_downstream_chunk(ctx, piece).await {
+                sub.drain();
+                rt.disable_keepalive();
+                return Err(err);
+            }
         }
         cursor = cursor.saturating_add(len);
     }
@@ -1419,6 +1459,15 @@ async fn stream_open_slice_body<R: SliceRuntime>(
     Ok(())
 }
 
+fn response_indicates_origin_change(resp: &ResponseHeader) -> bool {
+    matches!(
+        resp.status,
+        StatusCode::OK
+            | StatusCode::PARTIAL_CONTENT
+            | StatusCode::RANGE_NOT_SATISFIABLE
+    )
+}
+
 async fn open_validated_slice_with_retry<R: SliceRuntime>(
     rt: &mut R,
     expected: &SliceValidator,
@@ -1438,6 +1487,9 @@ async fn open_validated_slice_with_retry<R: SliceRuntime>(
         return Ok(first);
     }
 
+    let mut origin_changed =
+        response_indicates_origin_change(first.response_header());
+    let mut final_status = first.response_header().status;
     first.drain();
     if first_meta.stale_cache_evictable {
         if let Some(slot) =
@@ -1456,14 +1508,23 @@ async fn open_validated_slice_with_retry<R: SliceRuntime>(
         if valid_retry {
             return Ok(retry);
         }
+        origin_changed =
+            response_indicates_origin_change(retry.response_header());
+        final_status = retry.response_header().status;
         retry.drain();
     }
 
-    rt.purge_all_slices().await;
     rt.disable_keepalive();
+    if origin_changed {
+        rt.purge_all_slices().await;
+        return Err(pingora::Error::explain(
+            pingora::ErrorType::ReadError,
+            "upstream slice validator changed mid-transfer",
+        ));
+    }
     Err(pingora::Error::explain(
         pingora::ErrorType::ReadError,
-        "upstream slice validator changed mid-transfer",
+        format!("unexpected upstream slice status {}", final_status.as_u16()),
     ))
 }
 
@@ -1477,18 +1538,17 @@ async fn stream_slice_plan<R: SliceRuntime>(
     req_end: u64,
 ) -> pingora::Result<()> {
     let slice_size = rt.slice_size() as u64;
-    let first_idx = u32::try_from(req_start / slice_size).unwrap_or(u32::MAX);
-    let last_idx = u32::try_from(req_end / slice_size).unwrap_or(u32::MAX);
-    if u64::from(last_idx - first_idx + 1) > MAX_SLICES_PER_REQUEST {
-        if let Some(sub) = initial_sub {
-            sub.drain();
-        }
-        rt.disable_keepalive();
-        return Err(pingap_core::new_internal_error(
-            500,
-            "requested slice count exceeds maximum limit",
-        ));
-    }
+    let (first_idx, last_idx) =
+        match validate_slice_range(req_start, req_end, slice_size) {
+            Ok(bounds) => bounds,
+            Err(err) => {
+                if let Some(sub) = initial_sub {
+                    sub.drain();
+                }
+                rt.disable_keepalive();
+                return Err(err);
+            },
+        };
 
     let mut pending_initial = match initial_sub {
         Some(sub) if sub.meta().slice_index == first_idx => Some(sub),
@@ -1617,8 +1677,11 @@ async fn stream_non_206_body<R: SliceRuntime>(
         let len = data.len();
         if let Some(piece) =
             filter_single_range_chunk(single_range.as_ref(), cursor, data)
+            && let Err(err) = rt.write_downstream_chunk(ctx, piece).await
         {
-            rt.write_downstream_chunk(ctx, piece).await?;
+            sub.drain();
+            rt.disable_keepalive();
+            return Err(err);
         }
         cursor = cursor.saturating_add(len);
     }
@@ -1671,6 +1734,12 @@ async fn handle_validated_206_probe<R: SliceRuntime>(
     };
 
     let (req_start, req_end) = resolved.unwrap_or((0, total_len - 1));
+    if let Err(err) =
+        validate_slice_range(req_start, req_end, rt.slice_size() as u64)
+    {
+        sub.drain();
+        return Err(err);
+    }
     let down_hdr = build_downstream_slice_response_header(
         sub.response_header(),
         resolved,
@@ -4005,6 +4074,7 @@ category = "cache"
         downstream_body: Vec<u8>,
         finished_body: bool,
         keepalive_disabled: bool,
+        fail_write: bool,
         drained_counter: Arc<std::sync::atomic::AtomicUsize>,
         aborted_counter: Arc<std::sync::atomic::AtomicUsize>,
     }
@@ -4022,9 +4092,41 @@ category = "cache"
                 downstream_body: Vec::new(),
                 finished_body: false,
                 keepalive_disabled: false,
+                fail_write: false,
                 drained_counter: Arc::new(Default::default()),
                 aborted_counter: Arc::new(Default::default()),
             }
+        }
+
+        fn with_status_slice(
+            mut self,
+            idx: u32,
+            force_expired: bool,
+            status: u16,
+            body: &[u8],
+        ) -> Self {
+            let mut hdr = ResponseHeader::build(status, None).unwrap();
+            hdr.insert_header(header::CONTENT_LENGTH, body.len().to_string())
+                .unwrap();
+            self.script
+                .entry((idx, force_expired))
+                .or_default()
+                .push_back(FakeSliceEntry {
+                    header: hdr,
+                    meta: SliceResponseMeta {
+                        slice_index: idx,
+                        slice_start: u64::from(idx) * (self.slice_size as u64),
+                        cache_phase: Some(CachePhase::Miss),
+                        stale_cache_evictable: false,
+                        ..Default::default()
+                    },
+                    chunks: if body.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![Bytes::copy_from_slice(body)]
+                    },
+                });
+            self
         }
 
         fn with_206_slice(
@@ -4190,6 +4292,11 @@ category = "cache"
             _ctx: &mut Ctx,
             chunk: Bytes,
         ) -> pingora::Result<()> {
+            if self.fail_write {
+                return Err(pingora::Error::new_down(
+                    pingora::ErrorType::WriteError,
+                ));
+            }
             self.downstream_body.extend_from_slice(&chunk);
             Ok(())
         }
@@ -5006,5 +5113,398 @@ category = "cache"
         assert_eq!("origin", mixed_parts[0], "{log_mixed_str:?}");
         assert!(!mixed_parts[1].is_empty(), "{log_mixed_str:?}");
         assert!(mixed_parts[2].parse::<u32>().is_ok(), "{log_mixed_str:?}");
+    }
+
+    #[tokio::test]
+    async fn test_fake_slice_runtime_preserves_cache_on_transient_5xx_and_429()
+    {
+        let mut req = RequestHeader::build("GET", b"/asset.bin", None).unwrap();
+        req.insert_header(header::HOST, "example.test").unwrap();
+
+        // 1. Transient 503 on slice 1 must NOT purge cached slices.
+        let mut rt_503 = FakeSliceRuntime::new(req.clone(), 4)
+            .with_206_slice(0, false, 8, "\"v1\"", b"AAA0", CachePhase::Miss)
+            .with_status_slice(1, false, 503, b"unavailable");
+        let err_503 = execute_cache_slices(&mut rt_503, &mut Ctx::default())
+            .await
+            .unwrap_err();
+        assert!(err_503.to_string().contains("503"), "{err_503}");
+        assert_eq!(0, rt_503.purged_all);
+        assert!(rt_503.keepalive_disabled);
+
+        // 2. Transient 429 on slice 1 after evicting stale slice 1 must NOT purge all slices.
+        let mut rt_429 = FakeSliceRuntime::new(req.clone(), 4)
+            .with_206_slice(0, false, 8, "\"v2\"", b"BBB0", CachePhase::Hit)
+            .with_206_slice(1, false, 8, "\"v1\"", b"OLD1", CachePhase::Hit)
+            .with_status_slice(1, true, 429, b"rate limited");
+        let err_429 = execute_cache_slices(&mut rt_429, &mut Ctx::default())
+            .await
+            .unwrap_err();
+        assert!(err_429.to_string().contains("429"), "{err_429}");
+        assert_eq!(
+            vec![SliceSlot::Segment { start: 4, end: 7 }],
+            rt_429.evicted
+        );
+        assert_eq!(0, rt_429.purged_all);
+        assert!(rt_429.keepalive_disabled);
+
+        // 3. Genuine origin representation changes (200 OK or 416) DO purge slices.
+        let mut rt_200 = FakeSliceRuntime::new(req.clone(), 4)
+            .with_206_slice(0, false, 8, "\"v1\"", b"AAA0", CachePhase::Miss)
+            .with_status_slice(1, false, 200, b"fullbody");
+        let _ = execute_cache_slices(&mut rt_200, &mut Ctx::default())
+            .await
+            .unwrap_err();
+        assert_eq!(1, rt_200.purged_all);
+
+        let mut rt_416 = FakeSliceRuntime::new(req, 4)
+            .with_206_slice(0, false, 8, "\"v1\"", b"AAA0", CachePhase::Miss)
+            .with_416(1, 4, None);
+        let _ = execute_cache_slices(&mut rt_416, &mut Ctx::default())
+            .await
+            .unwrap_err();
+        assert_eq!(1, rt_416.purged_all);
+    }
+
+    #[tokio::test]
+    async fn test_fake_slice_runtime_u32_overflow_rejected_before_header() {
+        // 1. Both start and end beyond u32::MAX (slice_size = 1) must return 500
+        //    BEFORE writing downstream headers.
+        let mut req_beyond =
+            RequestHeader::build("GET", b"/huge.bin", None).unwrap();
+        req_beyond
+            .insert_header(header::HOST, "example.test")
+            .unwrap();
+        req_beyond
+            .insert_header(header::RANGE, "bytes=5000000000-5000000001")
+            .unwrap();
+        let total = 5_000_000_010u64;
+        let mut rt_beyond = FakeSliceRuntime::new(req_beyond, 1)
+            .with_206_slice(
+                0,
+                false,
+                total,
+                "\"huge\"",
+                b"X",
+                CachePhase::Miss,
+            );
+        let err = execute_cache_slices(&mut rt_beyond, &mut Ctx::default())
+            .await
+            .unwrap_err();
+        assert_eq!(pingora::ErrorType::HTTPStatus(500), *err.etype());
+        assert!(rt_beyond.sent_header.is_none());
+        assert_eq!(
+            1,
+            rt_beyond
+                .drained_counter
+                .load(std::sync::atomic::Ordering::Relaxed)
+        );
+
+        // 2. Range 0..=u32::MAX must not overflow u32 `last_idx - first_idx + 1`.
+        let mut req_wrap =
+            RequestHeader::build("GET", b"/huge.bin", None).unwrap();
+        req_wrap
+            .insert_header(header::HOST, "example.test")
+            .unwrap();
+        req_wrap
+            .insert_header(header::RANGE, format!("bytes=0-{}", u32::MAX))
+            .unwrap();
+        let mut rt_wrap = FakeSliceRuntime::new(req_wrap, 1).with_206_slice(
+            0,
+            false,
+            total,
+            "\"huge\"",
+            b"X",
+            CachePhase::Miss,
+        );
+        let err_wrap = execute_cache_slices(&mut rt_wrap, &mut Ctx::default())
+            .await
+            .unwrap_err();
+        assert_eq!(pingora::ErrorType::HTTPStatus(500), *err_wrap.etype());
+        assert!(rt_wrap.sent_header.is_none());
+
+        // 3. Range beyond u32::MAX against a small file still answers 416.
+        let mut req_416 =
+            RequestHeader::build("GET", b"/small.bin", None).unwrap();
+        req_416.insert_header(header::HOST, "example.test").unwrap();
+        req_416
+            .insert_header(header::RANGE, "bytes=5000000000-5000000001")
+            .unwrap();
+        let mut rt_416 = FakeSliceRuntime::new(req_416, 1).with_206_slice(
+            0,
+            false,
+            10,
+            "\"small\"",
+            b"0",
+            CachePhase::Miss,
+        );
+        let action = execute_cache_slices(&mut rt_416, &mut Ctx::default())
+            .await
+            .unwrap();
+        assert_eq!(SliceAction::Handled, action);
+        assert_eq!(
+            Some(StatusCode::RANGE_NOT_SATISFIABLE),
+            rt_416.sent_header.map(|(h, _)| h.status)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_fake_slice_runtime_write_error_drains_and_disables_keepalive()
+    {
+        let mut req = RequestHeader::build("GET", b"/drop.bin", None).unwrap();
+        req.insert_header(header::HOST, "example.test").unwrap();
+        let mut rt = FakeSliceRuntime::new(req, 4)
+            .with_206_slice(0, false, 8, "\"v1\"", b"0123", CachePhase::Miss)
+            .with_206_slice(1, false, 8, "\"v1\"", b"4567", CachePhase::Miss);
+        rt.fail_write = true;
+
+        let err = execute_cache_slices(&mut rt, &mut Ctx::default())
+            .await
+            .unwrap_err();
+        assert_eq!(&pingora::ErrorSource::Downstream, err.esource());
+        assert!(rt.keepalive_disabled);
+        assert_eq!(
+            1,
+            rt.drained_counter
+                .load(std::sync::atomic::Ordering::Relaxed)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_server_slice_runtime_maps_downstream_disconnect_to_499_and_subrequest_error()
+     {
+        // 1. Downstream write failure inside ServerSliceRuntime converts via
+        //    `.into_down()` so `Server` classifies it as 499 instead of 500.
+        let make_duplex_session = || async {
+            let (mut client, server) = tokio::io::duplex(64 * 1024);
+            client
+                .write_all(
+                    b"GET /asset.bin HTTP/1.1\r\nHost: example.test\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            let mut session = Session::new_h1(Box::new(server));
+            session.read_request().await.unwrap();
+            (session, client)
+        };
+
+        let cache_dir = TempDir::new().unwrap();
+        let http_cache =
+            new_cache_backend(&cache_dir.path().to_string_lossy()).unwrap();
+        let pingap_conf = PingapConfig::new(
+            br#"
+[upstreams.origin]
+addrs = ["127.0.0.1:1"]
+[locations.lo]
+upstream = "origin"
+path = "/"
+[servers.test]
+addr = "127.0.0.1:0"
+locations = ["lo"]
+"#,
+            false,
+        )
+        .unwrap();
+        let location = Arc::new(
+            Location::new("lo", &pingap_conf.locations["lo"]).unwrap(),
+        );
+        let confs = crate::server_conf::parse_from_conf(pingap_conf);
+        let server = Arc::new(
+            crate::Server::new(
+                &confs[0],
+                crate::AppContext {
+                    logger: None,
+                    config_manager: Arc::new(
+                        new_file_config_manager(
+                            &cache_dir
+                                .path()
+                                .join("cfg.toml")
+                                .to_string_lossy(),
+                        )
+                        .unwrap(),
+                    ),
+                    server_locations_provider: Arc::new({
+                        struct EmptyRoutes;
+                        impl crate::ServerLocationsProvider for EmptyRoutes {
+                            fn get(
+                                &self,
+                                _name: &str,
+                            ) -> Option<Arc<crate::ServerLocationRoute>>
+                            {
+                                None
+                            }
+                        }
+                        EmptyRoutes
+                    }),
+                    location_provider: Arc::new({
+                        struct OneLoc(Arc<Location>);
+                        impl LocationProvider for OneLoc {
+                            fn get(
+                                &self,
+                                _name: &str,
+                            ) -> Option<Arc<Location>>
+                            {
+                                Some(self.0.clone())
+                            }
+                            fn stats(&self) -> HashMap<String, LocationStats> {
+                                HashMap::new()
+                            }
+                        }
+                        OneLoc(location.clone())
+                    }),
+                    upstream_provider: Arc::new({
+                        struct EmptyUp;
+                        impl UpstreamProvider for EmptyUp {
+                            fn get(
+                                &self,
+                                _name: &str,
+                            ) -> Option<Arc<Upstream>>
+                            {
+                                None
+                            }
+                            fn list(&self) -> Vec<(String, Arc<Upstream>)> {
+                                Vec::new()
+                            }
+                        }
+                        EmptyUp
+                    }),
+                    plugin_provider: Arc::new({
+                        struct EmptyPlugins;
+                        impl PluginProvider for EmptyPlugins {
+                            fn get(
+                                &self,
+                                _name: &str,
+                            ) -> Option<Arc<dyn Plugin>>
+                            {
+                                None
+                            }
+                        }
+                        EmptyPlugins
+                    }),
+                    certificate_provider: Arc::new({
+                        struct EmptyCerts;
+                        impl pingap_certificate::CertificateProvider
+                            for EmptyCerts
+                        {
+                            fn get(
+                                &self,
+                                _sni: &str,
+                            ) -> Option<Arc<TlsCertificate>>
+                            {
+                                None
+                            }
+                            fn list(&self) -> Arc<DynamicCertificates> {
+                                Arc::new(AHashMap::new())
+                            }
+                            fn store(&self, _data: DynamicCertificates) {}
+                        }
+                        EmptyCerts
+                    }),
+                    listeners: crate::ListenerRegistry::new(),
+                },
+            )
+            .unwrap(),
+        );
+
+        let mut ctx = Ctx::default();
+        ctx.upstream.location_instance = Some(location);
+        ctx.cache.get_or_insert_default().slice = Some(CacheSliceConfig {
+            slice_size: 4,
+            max_file_size: 1024,
+            storage: http_cache,
+            eviction: None,
+            lock: None,
+            lock_retries: None,
+            lock_timeout: None,
+        });
+
+        let (mut s_hdr, client_hdr) = make_duplex_session().await;
+        drop(client_hdr);
+        let tpl_hdr =
+            SliceRequestTemplate::from_main(s_hdr.req_header(), &ctx, None)
+                .unwrap();
+        let mut rt_hdr = ServerSliceRuntime {
+            server: &server,
+            session: &mut s_hdr,
+            tpl: tpl_hdr,
+            header_sent: false,
+        };
+        let hdr = ResponseHeader::build(200, None).unwrap();
+        let err_hdr = rt_hdr
+            .send_downstream_header(
+                &mut ctx,
+                &SliceResponseMeta::default(),
+                hdr,
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(&pingora::ErrorSource::Downstream, err_hdr.esource());
+
+        let (mut s_chunk, client_chunk) = make_duplex_session().await;
+        let tpl_chunk =
+            SliceRequestTemplate::from_main(s_chunk.req_header(), &ctx, None)
+                .unwrap();
+        let mut rt_chunk = ServerSliceRuntime {
+            server: &server,
+            session: &mut s_chunk,
+            tpl: tpl_chunk,
+            header_sent: false,
+        };
+        let mut hdr_chunk = ResponseHeader::build(200, None).unwrap();
+        hdr_chunk
+            .insert_header(header::CONTENT_LENGTH, "8")
+            .unwrap();
+        rt_chunk
+            .send_downstream_header(
+                &mut ctx,
+                &SliceResponseMeta::default(),
+                hdr_chunk,
+                false,
+            )
+            .await
+            .unwrap();
+        drop(client_chunk);
+        let err_chunk = rt_chunk
+            .write_downstream_chunk(&mut ctx, Bytes::from_static(b"data"))
+            .await
+            .unwrap_err();
+        assert_eq!(&pingora::ErrorSource::Downstream, err_chunk.esource());
+
+        let (mut s_fin, client_fin) = make_duplex_session().await;
+        let tpl_fin =
+            SliceRequestTemplate::from_main(s_fin.req_header(), &ctx, None)
+                .unwrap();
+        let mut rt_fin = ServerSliceRuntime {
+            server: &server,
+            session: &mut s_fin,
+            tpl: tpl_fin,
+            header_sent: false,
+        };
+        let mut hdr_fin = ResponseHeader::build(200, None).unwrap();
+        hdr_fin
+            .insert_header(header::TRANSFER_ENCODING, "chunked")
+            .unwrap();
+        rt_fin
+            .send_downstream_header(
+                &mut ctx,
+                &SliceResponseMeta::default(),
+                hdr_fin,
+                false,
+            )
+            .await
+            .unwrap();
+        drop(client_fin);
+        let err_fin =
+            rt_fin.finish_downstream_body(&mut ctx).await.unwrap_err();
+        assert_eq!(&pingora::ErrorSource::Downstream, err_fin.esource());
+
+        // 2. End-to-end dead backend: subrequest short-circuits `fail_to_proxy`
+        //    without emitting synthetic HTML as slice data, so client gets 502.
+        let h = spawn_slice_harness(4, b"0123456789", r#""p1""#).await;
+        h.origin_task.abort();
+        let _ = h.upstream.run_health_check().await;
+        let resp = send_http(h.proxy_addr, "GET", "/dead.bin", &[]).await;
+        assert!(matches!(resp.status, 502 | 503), "status={}", resp.status);
     }
 }

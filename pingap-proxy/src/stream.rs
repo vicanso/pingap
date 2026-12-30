@@ -902,9 +902,11 @@ impl StreamApp {
     fn populate_terminated_tls_state(
         &self,
         stream: &dyn IO,
+        runtime: &StreamRuntime,
         state: &mut StreamRunState,
     ) {
-        if let Some(store) = &self.proxy_protocol_tlvs
+        if runtime.proxy_protocol
+            && let Some(store) = &self.proxy_protocol_tlvs
             && let Some(digest) = stream.get_socket_digest()
         {
             state.pp_tlvs = store.get(&digest);
@@ -1039,7 +1041,7 @@ impl StreamApp {
         state: &mut StreamRunState,
     ) -> &'static str {
         if self.terminated_tls {
-            self.populate_terminated_tls_state(&*stream, state);
+            self.populate_terminated_tls_state(&*stream, runtime, state);
             if let Err(reason) = self.check_terminated_tls_access(state) {
                 return reason;
             }
@@ -1117,7 +1119,9 @@ impl StreamApp {
             runtime.max_connections,
         ) else {
             if self.terminated_tls {
-                self.populate_terminated_tls_state(&*stream, &mut state);
+                self.populate_terminated_tls_state(
+                    &*stream, &runtime, &mut state,
+                );
             }
             let logger = self.access_logger.load();
             finish_stream_session(
@@ -1372,8 +1376,8 @@ impl StreamServer {
         let logger_handle = Arc::new(ArcSwap::from_pointee(
             ActiveAccessLogger::from_conf(conf.access_log.as_ref(), ctx.logger),
         ));
-        let proxy_protocol_tlvs = (runtime.global_certificates
-            && runtime.proxy_protocol)
+        let proxy_protocol_tlvs = runtime
+            .global_certificates
             .then(|| Arc::new(ProxyProtocolTlvStore::default()));
         let app = StreamApp::new(
             name.clone(),
@@ -1391,6 +1395,16 @@ impl StreamServer {
             listeners: ctx.listeners,
             app,
         })
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_trusted_proxy(
+        mut self,
+        is_trusted: fn(IpAddr) -> bool,
+    ) -> Self {
+        self.app.is_trusted_proxy = is_trusted;
+        self
     }
 
     /// Validates listener configuration without binding or starting sockets.
@@ -1485,6 +1499,7 @@ impl StreamServer {
         let tlvs_for_pre_tls = self.app.proxy_protocol_tlvs.clone();
         let name_for_acl = self.name.clone();
         let logger_handle = self.app.access_logger.clone();
+        let is_trusted_for_pre_tls = self.app.is_trusted_proxy;
         let app = if let Some(auth) = &listener_auth {
             self.app.with_tls_client_auth(Some((
                 self.certificate_provider.clone(),
@@ -1497,6 +1512,14 @@ impl StreamServer {
             Service::new(format!("Pingap Stream {}", self.name), app);
         service.threads = threads;
         if terminated_tls {
+            let stream_provider_for_pp = stream_provider_for_acl.clone();
+            let name_for_pp = name_for_acl.clone();
+            let proxy_protocol_enabled: Arc<dyn Fn() -> bool + Send + Sync> =
+                Arc::new(move || {
+                    stream_provider_for_pp
+                        .get(&name_for_pp)
+                        .is_some_and(|rt| rt.proxy_protocol)
+                });
             let ip_checker: IpAllowCheck = Arc::new(move |ip| {
                 stream_provider_for_acl
                     .get(&name_for_acl)
@@ -1504,6 +1527,8 @@ impl StreamServer {
             });
             service.endpoints().set_pre_tls_callback(Arc::new(PreTls {
                 proxy_protocol,
+                proxy_protocol_enabled: Some(proxy_protocol_enabled),
+                is_trusted: is_trusted_for_pre_tls,
                 tlvs: tlvs_for_pre_tls,
                 ip_checker: Some(ip_checker),
                 ja4: None,
@@ -3894,6 +3919,295 @@ mod tests {
 
         drop(_cleanup);
         let _ = timeout(Duration::from_secs(2), srv_task).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_terminated_tls_stream_proxy_protocol_hot_reload() {
+        use pingap_certificate::rcgen;
+        use pingap_config::CertificateConf;
+        use std::sync::atomic::AtomicU64;
+
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let id = format!(
+            "{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        );
+        pingap_certificate::install_default_crypto_provider();
+
+        let mut ca_p = rcgen::CertificateParams::new(vec![
+            "pp-reload-ca.test".to_string(),
+        ])
+        .unwrap();
+        ca_p.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let ca_cert = ca_p.self_signed(&ca_key).unwrap();
+        let issuer =
+            rcgen::Issuer::from_ca_cert_pem(&ca_cert.pem(), &ca_key).unwrap();
+
+        let mut leaf_p =
+            rcgen::CertificateParams::new(vec!["pp-reload.test".to_string()])
+                .unwrap();
+        leaf_p.extended_key_usages =
+            vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+        let leaf_key = rcgen::KeyPair::generate().unwrap();
+        let leaf_cert = leaf_p.signed_by(&leaf_key, &issuer).unwrap();
+
+        struct StaticCerts(Arc<pingap_certificate::DynamicCertificates>);
+        impl CertificateProvider for StaticCerts {
+            fn get(
+                &self,
+                sni: &str,
+            ) -> Option<Arc<pingap_certificate::TlsCertificate>> {
+                self.get_pair(sni).first().cloned()
+            }
+            fn get_pair(
+                &self,
+                sni: &str,
+            ) -> pingap_certificate::CertificatePair {
+                pingap_certificate::lookup_certificates(&self.0, sni)
+            }
+            fn list(&self) -> Arc<pingap_certificate::DynamicCertificates> {
+                self.0.clone()
+            }
+            fn store(&self, _data: pingap_certificate::DynamicCertificates) {}
+        }
+
+        let (certs, errs) =
+            pingap_certificate::parse_certificates(&HashMap::from([(
+                "pp_reload_leaf".to_string(),
+                CertificateConf {
+                    domains: Some("pp-reload.test".to_string()),
+                    tls_cert: Some(leaf_cert.pem()),
+                    tls_key: Some(leaf_key.serialize_pem()),
+                    is_default: Some(true),
+                    ..Default::default()
+                },
+            )]));
+        assert!(errs.is_empty(), "{errs:?}");
+
+        let (up_addr, up_task) = spawn_tagged_tcp_echo(b"OK:").await;
+        let mut ups = AHashMap::new();
+        ups.insert(
+            "up".to_string(),
+            make_upstream("up", &[up_addr.to_string()], None),
+        );
+
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_addr = probe.local_addr().unwrap();
+        drop(probe);
+
+        let stream_name = format!("tls-pp-reload-{id}");
+        let conf = StreamConf {
+            addr: proxy_addr.to_string(),
+            upstream: Some("up".to_string()),
+            global_certificates: Some(true),
+            proxy_protocol: Some(false),
+            access_log: Some(
+                "/tmp/pp-reload.log {\"client_ip\":\"{client_ip}\",\"pp_authority\":\"{pp_authority}\",\"result\":\"{result}\"}"
+                    .to_string(),
+            ),
+            idle_timeout: Some(Duration::from_secs(5)),
+            ..Default::default()
+        };
+        let streams = StaticStreams::new(&stream_name, &conf);
+        let listeners = ListenerRegistry::new();
+        let (log_tx, mut log_rx) = tokio::sync::mpsc::channel::<BytesMut>(16);
+        let srv = StreamServer::new(
+            stream_name.clone(),
+            conf.clone(),
+            StreamContext {
+                stream_provider: streams.clone(),
+                upstream_provider: Arc::new(StaticUpstreams(ups)),
+                certificate_provider: Arc::new(StaticCerts(Arc::new(certs))),
+                server_conf: Arc::new(PingoraServerConf::default()),
+                logger: Some(log_tx),
+                listeners,
+            },
+        )
+        .unwrap()
+        .with_trusted_proxy(|ip| ip.is_loopback());
+        // Store must be pre-allocated even when `proxy_protocol` starts false.
+        assert_eq!(true, srv.app.proxy_protocol_tlvs.is_some());
+        let mut service = srv.build_service().unwrap();
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let srv_task = tokio::spawn(async move {
+            let (tx, _rx) = tokio::sync::watch::channel(false);
+            let notifier = pingora::services::ServiceReadyNotifier::new(tx);
+            service.start_service(None, stop_rx, 1, notifier).await;
+        });
+
+        let send_tls_ping = |phase: &'static str, preamble: Option<Vec<u8>>| {
+            let ca_der = ca_cert.der().to_vec();
+            async move {
+                #[cfg(feature = "openssl")]
+                {
+                    use pingora::tls::ssl::{
+                        SslConnector, SslMethod, SslVerifyMode,
+                    };
+                    use std::io::{ErrorKind, Read, Write};
+                    let _ = ca_der;
+                    tokio::task::spawn_blocking(move || {
+                        let tcp = loop {
+                            match std::net::TcpStream::connect_timeout(
+                                &proxy_addr,
+                                Duration::from_secs(1),
+                            ) {
+                                Ok(s) => break s,
+                                Err(e)
+                                    if e.kind()
+                                        == ErrorKind::ConnectionRefused =>
+                                {
+                                    std::thread::sleep(Duration::from_millis(
+                                        15,
+                                    ));
+                                },
+                                Err(e) => panic!("{phase} connect fail: {e}"),
+                            }
+                        };
+                        let _ =
+                            tcp.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut tcp = tcp;
+                        if let Some(pp) = preamble {
+                            tcp.write_all(&pp).unwrap();
+                        }
+                        let mut b =
+                            SslConnector::builder(SslMethod::tls()).unwrap();
+                        b.set_verify(SslVerifyMode::NONE);
+                        let ssl = b
+                            .build()
+                            .configure()
+                            .unwrap()
+                            .into_ssl("pp-reload.test")
+                            .unwrap();
+                        let mut tls = ssl.connect(tcp).unwrap_or_else(|e| {
+                            panic!("{phase} tls fail: {e}")
+                        });
+                        tls.write_all(b"ping").unwrap();
+                        tls.flush().unwrap();
+                        let _ = tls.shutdown();
+                        let mut out = Vec::new();
+                        let _ = tls.read_to_end(&mut out);
+                        out
+                    })
+                    .await
+                    .unwrap()
+                }
+                #[cfg(feature = "tls-rustls")]
+                {
+                    use pingora::tls::{
+                        CertificateDer, ClientConfig, RootCertStore,
+                        ServerName, TlsConnector,
+                    };
+                    let mut tcp = loop {
+                        match TcpStream::connect(proxy_addr).await {
+                            Ok(s) => break s,
+                            Err(_) => {
+                                tokio::time::sleep(Duration::from_millis(15))
+                                    .await
+                            },
+                        }
+                    };
+                    if let Some(pp) = preamble {
+                        tcp.write_all(&pp).await.unwrap();
+                    }
+                    let mut roots = RootCertStore::empty();
+                    roots.add(CertificateDer::from(ca_der)).unwrap();
+                    let cfg = ClientConfig::builder_with_provider(
+                        pingap_certificate::default_crypto_provider(),
+                    )
+                    .with_safe_default_protocol_versions()
+                    .unwrap()
+                    .with_root_certificates(roots)
+                    .with_no_client_auth();
+                    let connector = TlsConnector::from(Arc::new(cfg));
+                    let sni =
+                        ServerName::try_from("pp-reload.test".to_string())
+                            .unwrap();
+                    let mut tls = connector
+                        .connect(sni, tcp)
+                        .await
+                        .unwrap_or_else(|e| panic!("{phase} tls fail: {e}"));
+                    tls.write_all(b"ping").await.unwrap();
+                    tls.shutdown().await.unwrap();
+                    let mut out = Vec::new();
+                    let _ = timeout(
+                        Duration::from_secs(2),
+                        tls.read_to_end(&mut out),
+                    )
+                    .await;
+                    out
+                }
+            }
+        };
+
+        // 1. Starts with `proxy_protocol = false`: plain TLS succeeds.
+        let out1 = send_tls_ping("phase1", None).await;
+        assert_eq!(b"OK:ping", out1.as_slice());
+        let log1 = String::from_utf8(
+            timeout(Duration::from_secs(2), log_rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(log1.contains(r#""result":"ok""#), "{log1}");
+        assert!(log1.contains(r#""pp_authority":"""#), "{log1}");
+
+        // 2. Hot-reload `proxy_protocol = true`: PROXY v2 + TLVs + TLS succeeds.
+        let on_conf = StreamConf {
+            proxy_protocol: Some(true),
+            ..conf.clone()
+        };
+        streams.swap(&stream_name, &on_conf);
+
+        let mut payload_addr = vec![192, 0, 2, 55, 198, 51, 100, 1];
+        payload_addr.extend_from_slice(&51234u16.to_be_bytes());
+        payload_addr.extend_from_slice(&443u16.to_be_bytes());
+        payload_addr.push(pingap_core::PP2_TYPE_AUTHORITY);
+        payload_addr.extend_from_slice(&(15u16).to_be_bytes());
+        payload_addr.extend_from_slice(b"hot.example.com");
+        let mut pp2 = b"\r\n\r\n\0\r\nQUIT\n\x21\x11".to_vec();
+        pp2.extend_from_slice(&(payload_addr.len() as u16).to_be_bytes());
+        pp2.extend_from_slice(&payload_addr);
+
+        let out2 = send_tls_ping("phase2", Some(pp2)).await;
+        assert_eq!(b"OK:ping", out2.as_slice());
+        let log2 = String::from_utf8(
+            timeout(Duration::from_secs(2), log_rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(log2.contains(r#""client_ip":"192.0.2.55""#), "{log2}");
+        assert!(
+            log2.contains(r#""pp_authority":"hot.example.com""#),
+            "{log2}"
+        );
+        assert!(log2.contains(r#""result":"ok""#), "{log2}");
+
+        // 3. Hot-reload back to `proxy_protocol = false`: plain TLS succeeds again.
+        streams.swap(&stream_name, &conf);
+        let out3 = send_tls_ping("phase3", None).await;
+        assert_eq!(b"OK:ping", out3.as_slice());
+        let log3 = String::from_utf8(
+            timeout(Duration::from_secs(2), log_rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(log3.contains(r#""pp_authority":"""#), "{log3}");
+        assert!(log3.contains(r#""result":"ok""#), "{log3}");
+
+        let _ = stop_tx.send(true);
+        let _ = timeout(Duration::from_secs(2), srv_task).await;
+        up_task.abort();
     }
 
     #[cfg(unix)]

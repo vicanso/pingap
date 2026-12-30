@@ -48,7 +48,7 @@ use socket2::{Domain, Protocol, Socket, Type};
 use std::cell::RefCell;
 use std::marker::PhantomData;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use tokio::io::Interest;
@@ -607,6 +607,8 @@ struct UdpSessionHandle {
     tx_bytes: AtomicU64,
     last_activity_ms: AtomicU64,
     gate: UdpSessionGate,
+    aborted_upstream_error: AtomicBool,
+    abort_notify: Notify,
 }
 
 #[repr(align(128))]
@@ -1118,7 +1120,15 @@ async fn run_udp_session_replies(mut args: SessionReplyArgs) {
     let mut rx_bytes = 0u64;
 
     let result = loop {
+        if args.session.aborted_upstream_error.load(Ordering::Acquire) {
+            break "upstream_error";
+        }
         tokio::select! {
+            _ = args.session.abort_notify.notified() => {
+                if args.session.aborted_upstream_error.load(Ordering::Acquire) {
+                    break "upstream_error";
+                }
+            },
             _ = sleep.as_mut() => {
                 let last = args.session.last_activity_ms.load(Ordering::Acquire);
                 if let Some(deadline) = next_sleep_deadline(last, idle_timeout, shutting_down) {
@@ -1287,9 +1297,16 @@ impl UdpListenerState {
             {
                 up.record_tcp_connect_result(&session.backend_str, false);
             }
+            session
+                .aborted_upstream_error
+                .store(true, Ordering::Release);
             session.gate.close();
             self.remove_session(client_addr, session.id);
-            return true;
+            session.abort_notify.notify_one();
+            // Let `run_udp_session_replies` wake and drop `_active_guard` /
+            // `L4SessionLease` before `handle_new_session` acquires a new slot.
+            tokio::task::yield_now().await;
+            return false;
         }
         session
             .tx_bytes
@@ -1405,6 +1422,8 @@ impl UdpListenerState {
             tx_bytes: AtomicU64::new(initial_bytes),
             last_activity_ms: AtomicU64::new(monotonic_ms()),
             gate: UdpSessionGate::new(1),
+            aborted_upstream_error: AtomicBool::new(false),
+            abort_notify: Notify::new(),
         });
         if !self
             .sessions
@@ -2653,6 +2672,8 @@ mod tests {
             tx_bytes: AtomicU64::new(4),
             last_activity_ms: AtomicU64::new(monotonic_ms()),
             gate: UdpSessionGate::new(1),
+            aborted_upstream_error: AtomicBool::new(false),
+            abort_notify: Notify::new(),
         });
         assert_eq!(
             true,
@@ -3501,6 +3522,8 @@ mod tests {
                 tx_bytes: AtomicU64::new(0),
                 last_activity_ms: AtomicU64::new(monotonic_ms()),
                 gate: UdpSessionGate::new(1),
+                aborted_upstream_error: AtomicBool::new(false),
+                abort_notify: Notify::new(),
             })
         };
 
@@ -4032,6 +4055,8 @@ mod tests {
             tx_bytes: AtomicU64::new(0),
             last_activity_ms: AtomicU64::new(0),
             gate: UdpSessionGate::new(1),
+            aborted_upstream_error: AtomicBool::new(false),
+            abort_notify: Notify::new(),
         });
         let handle2 = Arc::new(UdpSessionHandle {
             id: 2,
@@ -4043,6 +4068,8 @@ mod tests {
             tx_bytes: AtomicU64::new(0),
             last_activity_ms: AtomicU64::new(0),
             gate: UdpSessionGate::new(1),
+            aborted_upstream_error: AtomicBool::new(false),
+            abort_notify: Notify::new(),
         });
         let c1: SocketAddr = "127.0.0.1:42001".parse().unwrap();
         let c2: SocketAddr = "127.0.0.1:42002".parse().unwrap();
@@ -4259,6 +4286,8 @@ mod tests {
             tx_bytes: AtomicU64::new(5),
             last_activity_ms: AtomicU64::new(monotonic_ms()),
             gate: UdpSessionGate::new(1),
+            aborted_upstream_error: AtomicBool::new(false),
+            abort_notify: Notify::new(),
         });
         let args = SessionReplyArgs {
             state: state_ho.clone(),
@@ -4492,6 +4521,8 @@ mod tests {
             tx_bytes: AtomicU64::new(5),
             last_activity_ms: AtomicU64::new(monotonic_ms()),
             gate: UdpSessionGate::new(1),
+            aborted_upstream_error: AtomicBool::new(false),
+            abort_notify: Notify::new(),
         });
         let args = SessionReplyArgs {
             state: state_multi.clone(),
@@ -4605,5 +4636,177 @@ mod tests {
 
         let err = try_recv_connected_udp(&err_sock, &mut buf).unwrap_err();
         assert_eq!(std::io::ErrorKind::ConnectionRefused, err.kind());
+    }
+
+    #[tokio::test]
+    async fn test_udp_session_reuse_send_error_wakes_reply_task_and_fails_over()
+    {
+        use pingap_config::UpstreamConf;
+
+        // 1. Direct deterministic test of `forward_existing_session` send failure
+        //    waking `run_udp_session_replies` immediately (even with 30s idle
+        //    timeout and `max_connections = 1`), logging `"upstream_error"`,
+        //    releasing `_active_guard`, and allowing `handle_datagram` to fail
+        //    over to a healthy backend.
+        let dead_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_sock.local_addr().unwrap();
+        drop(dead_sock);
+
+        let (b2_addr, _b2_rx, b2_task) = spawn_tagged_udp_echo(b"B2:").await;
+        let up = Arc::new(
+            Upstream::new(
+                "udp_failover",
+                &UpstreamConf {
+                    addrs: vec![b2_addr.to_string()],
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap(),
+        );
+        let mut up_map = AHashMap::new();
+        up_map.insert("udp_failover".to_string(), up.clone());
+
+        let (log_tx, mut log_rx) = tokio::sync::mpsc::channel(8);
+        let stream_name = format!("udp-send-abort-{}", std::process::id());
+        let conf = StreamConf {
+            addr: "127.0.0.1:0".to_string(),
+            protocol: Some("udp".to_string()),
+            upstream: Some("udp_failover".to_string()),
+            max_connections: Some(1),
+            idle_timeout: Some(Duration::from_secs(30)),
+            access_log: Some("{stream} {result}".to_string()),
+            ..Default::default()
+        };
+        let state = UdpListenerState {
+            name: stream_name.clone(),
+            reuse_port: true,
+            stream_provider: StaticStreams::new(&stream_name, &conf),
+            upstream_provider: Arc::new(StaticUpstreams(up_map)),
+            access_logger: Arc::new(ArcSwap::from_pointee(
+                ActiveAccessLogger {
+                    sink_key: None,
+                    to_application: false,
+                    sender: Some(log_tx),
+                },
+            )),
+            active_sessions: Arc::new(AtomicUsize::new(0)),
+            sessions: Arc::new(UdpSessionMap::new()),
+            next_session_id: Arc::new(AtomicU64::new(1)),
+            in_flight_tasks: Arc::new(AtomicUsize::new(0)),
+            drain_notify: Arc::new(Notify::new()),
+        };
+
+        let listener = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client.local_addr().unwrap();
+
+        // Prepare a connected UDP socket with a pending `SO_ERROR` (ECONNREFUSED)
+        // so the very next `send()` in `forward_existing_session` drains it and fails.
+        let bad_up_sock =
+            Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        bad_up_sock.connect(dead_addr).await.unwrap();
+        bad_up_sock.send(b"prime-icmp").await.unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            bad_up_sock.ready(UPSTREAM_RECV_INTEREST),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        let dead_up = make_upstream("dead_up", &[dead_addr.to_string()], None);
+        let peer = dead_up.select_udp_peer(None, &[], false).unwrap();
+        let handle = Arc::new(UdpSessionHandle {
+            id: 1,
+            upstream_sock: bad_up_sock,
+            backend_addr: dead_addr,
+            backend_str: Arc::<str>::from(dead_addr.to_string()),
+            upstream_name: "udp_failover".to_string(),
+            proxy_header: None,
+            tx_bytes: AtomicU64::new(4),
+            last_activity_ms: AtomicU64::new(monotonic_ms()),
+            gate: UdpSessionGate::new(1),
+            aborted_upstream_error: AtomicBool::new(false),
+            abort_notify: Notify::new(),
+        });
+        assert_eq!(
+            true,
+            state
+                .sessions
+                .try_insert(client_addr, handle.clone(), Some(1))
+        );
+        let active_guard =
+            try_acquire_connection(&state.active_sessions, Some(1)).unwrap();
+        let (stop_tx, shutdown) = tokio::sync::watch::channel(false);
+        state.in_flight_tasks.fetch_add(1, Ordering::AcqRel);
+        let reply_task =
+            tokio::spawn(run_udp_session_replies(SessionReplyArgs {
+                state: state.clone(),
+                listener: Arc::downgrade(&listener),
+                reply_source_ip: None,
+                draining_bind_addr: None,
+                client_addr,
+                session: handle.clone(),
+                lease: L4SessionLease::for_test(peer, 1),
+                initial_runtime: Arc::new(
+                    StreamRuntime::try_from_conf(&stream_name, &conf).unwrap(),
+                ),
+                _active_guard: active_guard,
+                shutdown: shutdown.clone(),
+            }));
+
+        // Let `run_udp_session_replies` park on `tokio::select!` first.
+        tokio::task::yield_now().await;
+
+        // `handle_datagram` reuses the existing session, hits ECONNREFUSED on
+        // `send()`, wakes `reply_task` immediately, releases `max_connections = 1`,
+        // and fails over to `b2` via `handle_new_session`.
+        state
+            .handle_datagram(
+                &listener,
+                listener.local_addr().ok(),
+                None,
+                &shutdown,
+                client_addr,
+                b"failover-msg",
+            )
+            .await;
+
+        // Old reply task finished immediately with `"upstream_error"` (not 30s timeout).
+        tokio::time::timeout(Duration::from_millis(500), reply_task)
+            .await
+            .expect("aborted reply task must wake immediately")
+            .unwrap();
+        let log1 = String::from_utf8(
+            tokio::time::timeout(Duration::from_millis(500), log_rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(log1.contains("upstream_error"), "{log1}");
+
+        // Client receives echoed reply from healthy backend 2!
+        let mut buf = [0u8; 128];
+        let (n, _) = tokio::time::timeout(
+            Duration::from_secs(1),
+            client.recv_from(&mut buf),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(b"B2:failover-msg", &buf[..n]);
+        assert_eq!(1, state.active_sessions.load(Ordering::Acquire));
+
+        let _ = stop_tx.send(true);
+        drain_in_flight_sessions(
+            &state.in_flight_tasks,
+            &state.drain_notify,
+            Duration::from_secs(1),
+        )
+        .await;
+        b2_task.abort();
     }
 }

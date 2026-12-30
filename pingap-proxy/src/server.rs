@@ -698,6 +698,8 @@ impl ListenerParams {
         if is_tls {
             lb.endpoints().set_pre_tls_callback(Arc::new(PreTls {
                 proxy_protocol,
+                proxy_protocol_enabled: None,
+                is_trusted: pingap_core::is_trusted_proxy,
                 tlvs: proxy_protocol_tlvs,
                 ip_checker,
                 ja4: ja4.map(Ja4Collector::new),
@@ -3471,6 +3473,14 @@ impl ProxyHttp for Server {
     {
         debug!(target: LOG_TARGET, "--> fail to proxy");
         defer!(debug!(target: LOG_TARGET, "<-- fail to proxy"););
+        if ctx.state.internal_subrequest
+            || crate::slice::slice_spec(session).is_some()
+        {
+            return FailToProxy {
+                error_code: classify_proxy_error(e).0,
+                can_reuse_downstream: false,
+            };
+        }
         let server_session = session.as_mut();
 
         let (code, client_gone) = classify_proxy_error(e);
@@ -5306,6 +5316,24 @@ value = 'proxy_set_headers = ["name:value"]'
         assert_eq!(429, code);
         assert_eq!(true, response.contains("own page 429"), "{response}");
         assert_eq!(true, response.contains("x-location: lo"), "{response}");
+    }
+
+    #[tokio::test]
+    async fn test_fail_to_proxy_short_circuits_internal_subrequest() {
+        let server = new_server();
+        let (mut session, client) =
+            new_duplex_session("GET /vicanso/pingap HTTP/1.1\r\n\r\n").await;
+        let mut ctx = Ctx::default();
+        ctx.state.internal_subrequest = true;
+        let err = pingora::Error::new_up(pingora::ErrorType::ConnectRefused);
+
+        let res = server.fail_to_proxy(&mut session, &err, &mut ctx).await;
+        assert_eq!(502, res.error_code);
+        assert_eq!(false, res.can_reuse_downstream);
+        assert_eq!(None, ctx.state.status);
+        assert_eq!(true, session.response_written().is_none());
+        drop(session);
+        assert_eq!("", read_response(client).await);
     }
 
     /// A plugin that stops a response of the upstream for the proxy to
