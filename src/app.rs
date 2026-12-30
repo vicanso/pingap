@@ -725,6 +725,17 @@ fn diff_config(
     r
 }
 
+fn validate_for_sync(
+    config: &PingapConfig,
+    stored: &pingap_config::PingapTomlConfig,
+    strict: bool,
+) -> Result<(), Box<dyn Error>> {
+    validate::check_unknown_keys_with_strict(stored, strict)?;
+    config.validate()?;
+    plugin::validate_plugin_names(config)?;
+    Ok(())
+}
+
 fn sync_config(
     config_manager: Arc<ConfigManager>,
     path: String,
@@ -1362,17 +1373,28 @@ fn run_with_parsed_args(args: Args) -> Result<(), Box<dyn Error>> {
             "local development CA enabled for quick-start domains; export and trust the root CA with: pingap --local-ca-export ./pingap-local-ca.pem"
         );
     }
+    // sync config to other storage: validate schema and cross-entry plugin
+    // names without binary- or runtime-bound checks that block syncing a
+    // config intended for another build or machine.
+    if let Some(sync_path) = args.sync {
+        validate_for_sync(&config, &config_as_stored, args.strict)?;
+        let r = sync_config(config_manager.clone(), sync_path);
+        r.recv()??;
+        info!(target: LOG_TARGET, "sync config success");
+        return Ok(());
+    }
+
     // After the logger is there, so that `--test` shows it like a start
     // does: the document is valid, and says something pingap does not read.
     validate::set_strict(args.strict);
     validate::check_unknown_keys(&config_as_stored)?;
     validate::check_build_keys(&config)?;
-    validate::check_settings_without_effect(&config, &config);
+    validate::check_settings_without_effect(
+        &config,
+        &config,
+        !args.cp && config_manager.support_events(),
+    );
 
-    // TODO a better way
-    // since the cache will be initialized in validate function
-    // so set the current conf first
-    // pingap_config::set_current_config(&conf);
     config.validate()?;
     // Reject TLS version/cipher/per-cert settings the active backend cannot
     // apply and mismatched dual-certificate client-auth overrides. Must run
@@ -1382,14 +1404,6 @@ fn run_with_parsed_args(args: Args) -> Result<(), Box<dyn Error>> {
     // Install aws-lc-rs before ACME / any other rustls user can race to install
     // a different CryptoProvider. No-op for the OpenSSL backend.
     install_default_crypto_provider();
-
-    // sync config to other storage
-    if let Some(sync_path) = args.sync {
-        let r = sync_config(config_manager.clone(), sync_path);
-        r.recv()??;
-        info!(target: LOG_TARGET, "sync config success");
-        return Ok(());
-    }
 
     let basic_conf = &config.basic;
 
@@ -2434,5 +2448,127 @@ value = 'addrs = ["127.0.0.1:9001"]'
         assert_eq!(true, debug.contains("level: 6"), "{debug}");
         assert_eq!(true, debug.contains("days_ago: 3"), "{debug}");
         assert_eq!(true, debug.contains("time_point_hour: 4"), "{debug}");
+    }
+
+    #[test]
+    fn test_sync_allows_kept_references_and_other_build_settings_while_validating_plugin_names()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src.toml");
+        let dst = dir.path().join("dst.toml");
+        let src_toml = r#"
+[basic]
+webhook_min_level = "$ENV:PINGAP_SYNC_WH_LEVEL"
+log_compress_algorithm = "$ENV:PINGAP_SYNC_LOG_ALG"
+webhook_headers = ["$ENV:PINGAP_SYNC_WH_HDR"]
+pyroscope = "http://pyroscope.internal:4040"
+sentry = "https://key@sentry.internal/1"
+
+[upstreams.api]
+addrs = ["127.0.0.1:9001"]
+send_proxy_protocol = "$ENV:PINGAP_SYNC_PP"
+h1_upgrade = "$ENV:PINGAP_SYNC_H1"
+discovery = "$ENV:PINGAP_SYNC_DISC"
+
+[plugins.opt]
+category = "image_optim"
+
+[plugins.rate_sync]
+category = "limit"
+mode = "exact"
+cluster_sync = true
+max = 10
+
+[locations.api]
+upstream = "api"
+path = "/api"
+plugins = ["opt", "rate_sync"]
+
+[servers.web]
+addr = "127.0.0.1:8443"
+global_certificates = true
+tls_min_version = "TLSv1.2"
+tls_ciphersuites = "TLS_AES_256_GCM_SHA384"
+prometheus_metrics = "/metrics"
+otlp_exporter = "http://otel.internal:4317"
+locations = ["api"]
+
+[certificates.a]
+is_default = true
+tls_client_auth = "none"
+
+[certificates.b]
+is_default = true
+"#;
+        std::fs::write(&src, src_toml).unwrap();
+
+        super::run_with_args([
+            "pingap",
+            "-c",
+            &src.to_string_lossy(),
+            "--sync",
+            &dst.to_string_lossy(),
+        ])
+        .unwrap();
+
+        let synced = std::fs::read_to_string(&dst).unwrap();
+        assert_eq!(
+            true,
+            synced.contains("$ENV:PINGAP_SYNC_WH_LEVEL"),
+            "{synced}"
+        );
+        assert_eq!(
+            true,
+            synced.contains("$ENV:PINGAP_SYNC_LOG_ALG"),
+            "{synced}"
+        );
+        assert_eq!(true, synced.contains("image_optim"), "{synced}");
+
+        let stored =
+            pingap_config::PingapTomlConfig::from_toml(src_toml).unwrap();
+        let cfg = stored
+            .to_running_config(pingap_config::MissingReference::Keep)
+            .unwrap();
+        validate_for_sync(&cfg, &stored, true).unwrap();
+
+        // Undefined location plugin still fails sync validation.
+        let bad_toml = format!(
+            "{src_toml}\n[locations.broken]\nupstream = \"api\"\nplugins = [\"no_such_plugin\"]\n"
+        );
+        let bad_stored =
+            pingap_config::PingapTomlConfig::from_toml(&bad_toml).unwrap();
+        let bad_cfg = bad_stored
+            .to_running_config(pingap_config::MissingReference::Keep)
+            .unwrap();
+        let err = validate_for_sync(&bad_cfg, &bad_stored, false)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(true, err.contains("no_such_plugin"), "{err}");
+
+        // Unknown keys with `strict = true` still fail sync validation.
+        let unknown_toml =
+            src_toml.replacen("[basic]\n", "[basic]\nunknown_opt = 1\n", 1);
+        let unknown_stored =
+            pingap_config::PingapTomlConfig::from_toml(&unknown_toml).unwrap();
+        let unknown_cfg = unknown_stored
+            .to_running_config(pingap_config::MissingReference::Keep)
+            .unwrap();
+        assert_eq!(
+            true,
+            validate_for_sync(&unknown_cfg, &unknown_stored, true).is_err()
+        );
+    }
+
+    #[test]
+    fn test_event_bus_config_manager_supports_events() {
+        let hub = pingap_config::MemoryEventHub::new();
+        let clustered = pingap_config::new_memory_config_manager_with_events(
+            "",
+            None,
+            hub.for_peer("node-1"),
+        );
+        let standalone = pingap_config::new_memory_config_manager("", None);
+        assert_eq!(true, clustered.support_events());
+        assert_eq!(false, standalone.support_events());
     }
 }

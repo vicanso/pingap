@@ -810,7 +810,7 @@ fn has_effective_cluster_sync(conf: &PluginConf) -> bool {
     }
 }
 
-fn plugins_cluster_sync_without_event_bus_for(
+fn plugins_cluster_sync_without_event_bus(
     config: &PingapConfig,
     has_event_bus: bool,
 ) -> Vec<String> {
@@ -830,15 +830,6 @@ fn plugins_cluster_sync_without_event_bus_for(
     found
 }
 
-fn plugins_cluster_sync_without_event_bus(
-    config: &PingapConfig,
-) -> Vec<String> {
-    let has_event_bus = !CONTROL_PANEL.load(Ordering::Relaxed)
-        && crate::runtime::ProxyRuntime::try_process_default()
-            .is_some_and(|rt| rt.config_manager().support_events());
-    plugins_cluster_sync_without_event_bus_for(config, has_event_bus)
-}
-
 /// Warns about the settings of `config` that have no effect - what
 /// [`ja4_without_fingerprint`], [`unread_plugin_keys`],
 /// [`upstreams_port_443_without_sni`],
@@ -852,6 +843,7 @@ fn plugins_cluster_sync_without_event_bus(
 pub fn check_settings_without_effect(
     config: &PingapConfig,
     running: &PingapConfig,
+    has_event_bus: bool,
 ) {
     // Each list on its own: a change of one does not say the other again.
     warn_once(&JA4_REPORTED, &ja4_without_fingerprint(config, running));
@@ -866,7 +858,7 @@ pub fn check_settings_without_effect(
     );
     warn_once(
         &CLUSTER_SYNC_WITHOUT_BUS_REPORTED,
-        &plugins_cluster_sync_without_event_bus(config),
+        &plugins_cluster_sync_without_event_bus(config, has_event_bus),
     );
 }
 
@@ -1520,7 +1512,7 @@ backend_slow_threshold = "500ms"
             ],
             warnings
         );
-        check_settings_without_effect(&cfg, &cfg);
+        check_settings_without_effect(&cfg, &cfg, false);
         assert_ne!(
             0,
             CIRCUIT_BREAKER_WITHOUT_STATS_REPORTED.load(Ordering::Relaxed)
@@ -1550,7 +1542,7 @@ max = 0
         )
         .to_pingap_config(false)
         .unwrap();
-        let warnings = plugins_cluster_sync_without_event_bus_for(&cfg, false);
+        let warnings = plugins_cluster_sync_without_event_bus(&cfg, false);
         assert_eq!(
             vec![
                 "plugin(rate_sync): `cluster_sync = true` requires an etcd:// config backend and has no effect in standalone/control-panel mode".to_string(),
@@ -1560,8 +1552,27 @@ max = 0
         );
         assert_eq!(
             Vec::<String>::new(),
-            plugins_cluster_sync_without_event_bus_for(&cfg, true)
+            plugins_cluster_sync_without_event_bus(&cfg, true)
         );
+
+        // Even with no process-default ProxyRuntime (cold start / `pingap -t`),
+        // passing an explicit event bus (`etcd://`) emits no warning, while
+        // standalone (`false`) marks `CLUSTER_SYNC_WITHOUT_BUS_REPORTED`.
+        static BUS_REPORTED_LOCK: parking_lot::Mutex<()> =
+            parking_lot::Mutex::new(());
+        let _guard = BUS_REPORTED_LOCK.lock();
+        CLUSTER_SYNC_WITHOUT_BUS_REPORTED.store(0, Ordering::Relaxed);
+        check_settings_without_effect(&cfg, &cfg, true);
+        assert_eq!(
+            0,
+            CLUSTER_SYNC_WITHOUT_BUS_REPORTED.load(Ordering::Relaxed)
+        );
+        check_settings_without_effect(&cfg, &cfg, false);
+        assert_ne!(
+            0,
+            CLUSTER_SYNC_WITHOUT_BUS_REPORTED.load(Ordering::Relaxed)
+        );
+        CLUSTER_SYNC_WITHOUT_BUS_REPORTED.store(0, Ordering::Relaxed);
     }
 
     #[test]

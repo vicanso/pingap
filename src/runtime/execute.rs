@@ -799,6 +799,8 @@ impl ProxyRuntime {
         crate::validate::check_settings_without_effect(
             &static_config,
             &running_snapshot,
+            !crate::validate::is_control_panel()
+                && self.config_manager.support_events(),
         );
         Ok(static_config)
     }

@@ -502,6 +502,7 @@ impl Validate for CertificateConf {
         // which just waits for a TXT record nobody is going to add. Reject it
         // here so `pingap -t` reports the typo instead.
         if let Some(dns_provider) = &self.dns_provider
+            && !is_reference(dns_provider)
             && normalize_dns_provider(dns_provider).is_none()
         {
             return Err(Error::Invalid {
@@ -651,6 +652,7 @@ impl CertificateConf {
         };
         match auth {
             None | Some("require") | Some("optional") | Some("none") => {},
+            Some(value) if is_reference(value) => {},
             Some(_) => {
                 return Err(invalid(
                     "tls_client_auth should be require, optional or none",
@@ -665,7 +667,7 @@ impl CertificateConf {
             }
             return Ok(());
         }
-        if auth.is_some() && ca.is_none() {
+        if auth.is_some_and(|v| !is_reference(v)) && ca.is_none() {
             return Err(invalid("tls_client_auth needs tls_client_ca"));
         }
         if let Some(ca) = ca
@@ -696,7 +698,7 @@ impl CertificateConf {
         if let Some(directory) = self
             .acme_directory
             .as_deref()
-            .filter(|value| !value.is_empty())
+            .filter(|value| !value.is_empty() && !is_reference(value))
         {
             // ACME is spoken over https, to a host.
             let valid = url::Url::parse(directory).is_ok_and(|url| {
@@ -752,7 +754,7 @@ impl CertificateConf {
         if let Some(key_type) = self
             .acme_key_type
             .as_deref()
-            .filter(|value| !value.is_empty())
+            .filter(|value| !value.is_empty() && !is_reference(value))
             && !matches!(key_type, "ecdsa" | "rsa")
         {
             return invalid(format!(
@@ -1102,6 +1104,7 @@ impl Validate for UpstreamConf {
         // A version there is none of sent no header at all, to a backend
         // that waits for one.
         if let Some(version) = &self.send_proxy_protocol
+            && !is_reference(version)
             && pingap_core::ProxyProtocolVersion::parse(version).is_none()
         {
             return Err(Error::Invalid {
@@ -1240,6 +1243,9 @@ impl UpstreamConf {
     /// taken for static addresses when the upstream was built, so a typo
     /// (`dsn`) resolved its hosts once at startup and never again.
     fn validate_discovery(&self) -> Result<()> {
+        if self.discovery.as_deref().is_some_and(is_reference) {
+            return Ok(());
+        }
         let discovery = self.guess_discovery();
         if !KNOWN_DISCOVERIES.contains(&discovery.as_str()) {
             return Err(Error::Invalid {
@@ -1538,6 +1544,7 @@ impl UpstreamConf {
 
     fn validate_h1_upgrade(&self) -> Result<()> {
         if let Some(policy) = &self.h1_upgrade
+            && !is_reference(policy)
             && !H1_UPGRADE_POLICIES.contains(&policy.to_lowercase().as_str())
         {
             return Err(Error::Invalid {
@@ -2222,13 +2229,14 @@ fn validate_tls_client_auth(
     };
     match auth {
         None | Some("require") | Some("optional") => {},
+        Some(value) if is_reference(value) => {},
         Some(_) => {
             return Err(invalid(
                 "tls_client_auth should be require or optional",
             ));
         },
     }
-    if auth.is_some() && ca.is_none() {
+    if auth.is_some_and(|v| !is_reference(v)) && ca.is_none() {
         return Err(invalid("tls_client_auth needs tls_client_ca"));
     }
     if let Some(crl) = crl {
@@ -3199,6 +3207,7 @@ impl Validate for BasicConf {
         }
         // Anything else was taken for zstd without a word.
         if let Some(value) = &self.log_compress_algorithm
+            && !is_reference(value)
             && !["", "gzip", "zstd"].contains(&value.as_str())
         {
             return Err(Error::Invalid {
@@ -3233,14 +3242,21 @@ impl Validate for BasicConf {
         // What the webhook would not take when it is built: there it can
         // only be reported, and the notifications of a typo are lost.
         let invalid = |message: String| Error::Invalid { message };
-        pingap_core::parse_notification_level(
-            self.webhook_min_level.as_deref(),
-        )
-        .map_err(invalid)?;
-        pingap_core::parse_notification_headers(
-            self.webhook_headers.as_deref().unwrap_or_default(),
-        )
-        .map_err(invalid)?;
+        if !self.webhook_min_level.as_deref().is_some_and(is_reference) {
+            pingap_core::parse_notification_level(
+                self.webhook_min_level.as_deref(),
+            )
+            .map_err(invalid)?;
+        }
+        let webhook_headers: Vec<String> = self
+            .webhook_headers
+            .iter()
+            .flatten()
+            .filter(|item| !is_reference(item))
+            .cloned()
+            .collect();
+        pingap_core::parse_notification_headers(&webhook_headers)
+            .map_err(invalid)?;
         pingap_core::parse_notification_retries(self.webhook_retries)
             .map_err(invalid)?;
         // The name and the labels of the deployment: a name of one
@@ -8402,5 +8418,49 @@ upstream = "u_inc"
         assert_eq!("127.0.0.1:18080", expanded.servers["s_inc"].addr);
         assert_eq!("127.0.0.1:19090", expanded.streams["st_inc"].addr);
         expanded.validate().unwrap();
+    }
+
+    #[test]
+    fn test_basic_and_sibling_references_validate_when_kept() {
+        let raw = r#"
+[basic]
+log_compress_algorithm = "$ENV:PINGAP_TEST_MISSING_ALG"
+webhook_min_level = "$ENV:PINGAP_TEST_MISSING_LVL"
+webhook_headers = ["$ENV:PINGAP_TEST_MISSING_HDR"]
+
+[upstreams.u]
+addrs = ["127.0.0.1:9001"]
+send_proxy_protocol = "$ENV:PINGAP_TEST_MISSING_PP"
+h1_upgrade = "$ENV:PINGAP_TEST_MISSING_H1"
+discovery = "$ENV:PINGAP_TEST_MISSING_DISC"
+
+[certificates.c]
+domains = "example.com"
+dns_provider = "$ENV:PINGAP_TEST_MISSING_DNS"
+tls_client_auth = "$ENV:PINGAP_TEST_MISSING_CAUTH"
+acme_key_type = "$ENV:PINGAP_TEST_MISSING_KTYPE"
+acme_directory = "$ENV:PINGAP_TEST_MISSING_DIR"
+"#;
+        let toml_cfg = crate::PingapTomlConfig::from_toml(raw).unwrap();
+        let kept = toml_cfg
+            .to_running_config(crate::MissingReference::Keep)
+            .unwrap();
+        kept.validate().unwrap();
+        kept.basic.validate().unwrap();
+        kept.upstreams["u"].validate().unwrap();
+        kept.certificates["c"].validate().unwrap();
+
+        // Non-reference invalid values still fail BasicConf::validate.
+        let bad_alg = BasicConf {
+            log_compress_algorithm: Some("lz4".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(true, bad_alg.validate().is_err());
+
+        let bad_lvl = BasicConf {
+            webhook_min_level: Some("debug".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(true, bad_lvl.validate().is_err());
     }
 }

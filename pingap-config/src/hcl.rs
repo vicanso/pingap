@@ -70,17 +70,46 @@ fn body_attrs_to_toml(body: hcl::Body) -> Result<TomlMap<String, TomlValue>> {
     }
 }
 
+fn insert_unique_toml(
+    dst: &mut TomlMap<String, TomlValue>,
+    name: String,
+    value: TomlValue,
+    section: &str,
+) -> Result<()> {
+    if dst.contains_key(&name) {
+        return Err(Error::Invalid {
+            message: format!("duplicate \"{name}\" in {section}"),
+        });
+    }
+    dst.insert(name, value);
+    Ok(())
+}
+
 fn process_stream_block(body: hcl::Body) -> Result<TomlMap<String, TomlValue>> {
     let mut attr_structs = Vec::new();
     let mut sni_routes = TomlMap::new();
+    let mut seen_sni_routes = false;
     for s in body.into_iter() {
         match s {
-            hcl::Structure::Block(block)
-                if block.identifier.as_str() == "sni_routes" =>
-            {
-                sni_routes.extend(body_attrs_to_toml(block.body)?);
+            hcl::Structure::Block(block) => {
+                let ident = block.identifier.as_str();
+                if ident == "sni_routes" {
+                    if seen_sni_routes {
+                        return Err(Error::Invalid {
+                            message: "duplicate \"sni_routes\" block in stream"
+                                .to_string(),
+                        });
+                    }
+                    seen_sni_routes = true;
+                    sni_routes.extend(body_attrs_to_toml(block.body)?);
+                } else {
+                    return Err(Error::Invalid {
+                        message: format!(
+                            "unknown HCL block type in stream: {ident}"
+                        ),
+                    });
+                }
             },
-            hcl::Structure::Block(_) => {},
             attr @ hcl::Structure::Attribute(_) => {
                 attr_structs.push(attr);
             },
@@ -128,26 +157,40 @@ fn process_location_block(body: hcl::Body) -> Result<ParsedLocation> {
         match s {
             hcl::Structure::Block(block) => {
                 let ident = block.identifier.as_str();
+                let label =
+                    block.labels.first().map(|l| l.as_str().to_string());
                 match ident {
                     "upstream" | "upstreams" => {
-                        if let Some(label) = block.labels.first() {
-                            let name = label.as_str().to_string();
-                            if first_upstream_name.is_none() {
-                                first_upstream_name = Some(name.clone());
-                            }
-                            let table = body_attrs_to_toml(block.body)?;
-                            upstreams.insert(name, TomlValue::Table(table));
+                        let name = require_name(label, "upstream")?;
+                        if first_upstream_name.is_none() {
+                            first_upstream_name = Some(name.clone());
                         }
+                        let table = body_attrs_to_toml(block.body)?;
+                        insert_unique_toml(
+                            &mut upstreams,
+                            name,
+                            TomlValue::Table(table),
+                            "upstreams",
+                        )?;
                     },
                     "plugin" | "plugins" => {
-                        if let Some(label) = block.labels.first() {
-                            let name = label.as_str().to_string();
-                            plugin_names.push(name.clone());
-                            let table = body_attrs_to_toml(block.body)?;
-                            plugins.insert(name, TomlValue::Table(table));
-                        }
+                        let name = require_name(label, "plugin")?;
+                        plugin_names.push(name.clone());
+                        let table = body_attrs_to_toml(block.body)?;
+                        insert_unique_toml(
+                            &mut plugins,
+                            name,
+                            TomlValue::Table(table),
+                            "plugins",
+                        )?;
                     },
-                    _ => {},
+                    _ => {
+                        return Err(Error::Invalid {
+                            message: format!(
+                                "unknown HCL block type in location: {ident}"
+                            ),
+                        });
+                    },
                 }
             },
             attr @ hcl::Structure::Attribute(_) => {
@@ -231,35 +274,58 @@ fn process_server_block(body: hcl::Body) -> Result<ParsedServer> {
         match s {
             hcl::Structure::Block(block) => {
                 let ident = block.identifier.as_str();
+                let label =
+                    block.labels.first().map(|l| l.as_str().to_string());
                 match ident {
                     "location" | "locations" => {
-                        if let Some(label) = block.labels.first() {
-                            let name = label.as_str().to_string();
-                            location_names.push(name.clone());
-                            let parsed = process_location_block(block.body)?;
-                            locations.insert(
-                                name,
-                                TomlValue::Table(parsed.location),
-                            );
-                            upstreams.extend(parsed.upstreams);
-                            plugins.extend(parsed.plugins);
+                        let name = require_name(label, "location")?;
+                        location_names.push(name.clone());
+                        let parsed = process_location_block(block.body)?;
+                        insert_unique_toml(
+                            &mut locations,
+                            name,
+                            TomlValue::Table(parsed.location),
+                            "locations",
+                        )?;
+                        for (k, v) in parsed.upstreams {
+                            insert_unique_toml(
+                                &mut upstreams,
+                                k,
+                                v,
+                                "upstreams",
+                            )?;
+                        }
+                        for (k, v) in parsed.plugins {
+                            insert_unique_toml(&mut plugins, k, v, "plugins")?;
                         }
                     },
                     "plugin" | "plugins" => {
-                        if let Some(label) = block.labels.first() {
-                            let name = label.as_str().to_string();
-                            let table = body_attrs_to_toml(block.body)?;
-                            plugins.insert(name, TomlValue::Table(table));
-                        }
+                        let name = require_name(label, "plugin")?;
+                        let table = body_attrs_to_toml(block.body)?;
+                        insert_unique_toml(
+                            &mut plugins,
+                            name,
+                            TomlValue::Table(table),
+                            "plugins",
+                        )?;
                     },
                     "certificate" | "certificates" => {
-                        if let Some(label) = block.labels.first() {
-                            let name = label.as_str().to_string();
-                            let table = body_attrs_to_toml(block.body)?;
-                            certificates.insert(name, TomlValue::Table(table));
-                        }
+                        let name = require_name(label, "certificate")?;
+                        let table = body_attrs_to_toml(block.body)?;
+                        insert_unique_toml(
+                            &mut certificates,
+                            name,
+                            TomlValue::Table(table),
+                            "certificates",
+                        )?;
                     },
-                    _ => {},
+                    _ => {
+                        return Err(Error::Invalid {
+                            message: format!(
+                                "unknown HCL block type in server: {ident}"
+                            ),
+                        });
+                    },
                 }
             },
             attr @ hcl::Structure::Attribute(_) => {
@@ -418,18 +484,20 @@ fn escape_hcl_template(s: &str) -> String {
     s.replace("${", "$${").replace("%{", "%%{")
 }
 
+fn format_hcl_string(s: &str) -> String {
+    let escaped = escape_hcl_template(s)
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+        .replace('\t', "\\t");
+    format!("\"{escaped}\"")
+}
+
 /// Convert a TOML value to its HCL attribute value representation.
 fn toml_value_to_hcl(value: &TomlValue) -> String {
     match value {
-        TomlValue::String(s) => {
-            let escaped = escape_hcl_template(s)
-                .replace('\\', "\\\\")
-                .replace('"', "\\\"")
-                .replace('\n', "\\n")
-                .replace('\r', "\\r")
-                .replace('\t', "\\t");
-            format!("\"{escaped}\"")
-        },
+        TomlValue::String(s) => format_hcl_string(s),
         TomlValue::Integer(i) => i.to_string(),
         TomlValue::Float(f) => format_float(*f),
         TomlValue::Boolean(b) => b.to_string(),
@@ -450,7 +518,7 @@ fn toml_value_to_hcl(value: &TomlValue) -> String {
                 .map(|(key, value)| {
                     format!(
                         "{} = {}",
-                        toml_value_to_hcl(&TomlValue::String(key.clone())),
+                        format_hcl_string(key),
                         toml_value_to_hcl(value)
                     )
                 })
@@ -497,7 +565,11 @@ fn write_hcl_attr(
     indent: usize,
 ) {
     output.push_str(&hcl_indent(indent));
-    output.push_str(key);
+    if hcl::Identifier::new(key).is_ok() {
+        output.push_str(key);
+    } else {
+        output.push_str(&format_hcl_string(key));
+    }
     output.push_str(" = ");
 
     if let TomlValue::String(s) = value
@@ -529,9 +601,10 @@ fn write_named_block(
 ) {
     let prefix = hcl_indent(indent);
     match label {
-        Some(l) => {
-            output.push_str(&format!("{prefix}{block_type} \"{l}\" {{\n"))
-        },
+        Some(l) => output.push_str(&format!(
+            "{prefix}{block_type} {} {{\n",
+            format_hcl_string(l)
+        )),
         None => output.push_str(&format!("{prefix}{block_type} {{\n")),
     }
     for (key, value) in table {
@@ -588,7 +661,11 @@ fn write_location_hcl(
     {
         let plugin_names: Vec<&str> =
             plugin_arr.iter().filter_map(|v| v.as_str()).collect();
+        let mut seen = HashSet::with_capacity(plugin_names.len());
+        let no_duplicates = plugin_names.iter().all(|item| seen.insert(*item));
         let can_embed_all = !plugin_names.is_empty()
+            && plugin_names.len() == plugin_arr.len()
+            && no_duplicates
             && plugin_names.iter().all(|item| {
                 !ctx.embedded_plugins.contains(*item)
                     && ctx.plugins.contains_key(*item)
@@ -614,7 +691,10 @@ fn write_location_hcl(
         }
     }
 
-    output.push_str(&format!("{prefix}location \"{name}\" {{\n"));
+    output.push_str(&format!(
+        "{prefix}location {} {{\n",
+        format_hcl_string(name)
+    ));
 
     for (key, value) in loc_table {
         if key == "upstream" && skip_upstream {
@@ -729,7 +809,10 @@ pub fn convert_toml_to_hcl(input: &str) -> Result<String> {
     // Server blocks with embedded locations
     for (server_name, server_value) in servers {
         if let Some(server_table) = server_value.as_table() {
-            output.push_str(&format!("server \"{server_name}\" {{\n"));
+            output.push_str(&format!(
+                "server {} {{\n",
+                format_hcl_string(server_name)
+            ));
 
             let location_names: Vec<String> = server_table
                 .get("locations")
@@ -2371,5 +2454,180 @@ max_body_bytes = "64KiB"
         let waf = &cfg.plugins["waf"];
         assert_eq!(Some("64KiB"), waf["max_body_bytes"].as_str());
         assert_eq!(Some(2), waf["headers"].as_array().map(Vec::len));
+    }
+
+    #[test]
+    fn test_hcl_label_and_non_identifier_key_escaping() {
+        let mut attr_out = String::new();
+        write_hcl_attr(
+            &mut attr_out,
+            "foo.bar",
+            &TomlValue::String("v".to_string()),
+            0,
+        );
+        write_hcl_attr(&mut attr_out, "123key", &TomlValue::Integer(1), 0);
+        write_hcl_attr(
+            &mut attr_out,
+            "valid_key-1",
+            &TomlValue::Boolean(true),
+            0,
+        );
+        assert_eq!(
+            "\"foo.bar\" = \"v\"\n\"123key\" = 1\nvalid_key-1 = true\n",
+            attr_out
+        );
+
+        let toml_input = r#"
+[upstreams."up\"\\${a}"]
+addrs = ["127.0.0.1:8080"]
+
+[plugins."plug\"${b}"]
+category = "mock"
+data = "ok"
+
+[locations."loc\"\\${c}"]
+upstream = "up\"\\${a}"
+plugins = ["plug\"${b}"]
+path = "/api"
+
+[servers."srv\"\\${d}"]
+addr = "0.0.0.0:8080"
+locations = ["loc\"\\${c}"]
+
+[certificates."cert\"${e}"]
+domains = "example.com"
+
+[storages."store\"${f}"]
+category = "config"
+value = "remark = \"ok\""
+
+[streams."st\"\\${g}"]
+addr = "0.0.0.0:9090"
+upstream = "up\"\\${a}"
+"#;
+        let hcl = convert_toml_to_hcl(toml_input).unwrap();
+        let toml_back = convert_hcl_to_toml(&hcl).unwrap();
+        let orig: TomlValue = toml::from_str(toml_input).unwrap();
+        let rt: TomlValue = toml::from_str(&toml_back).unwrap();
+        assert_eq!(orig, rt, "{hcl}\n---\n{toml_back}");
+    }
+
+    #[test]
+    fn test_hcl_duplicate_location_plugins_falls_back_to_list_roundtrip() {
+        let toml_input = r#"
+[upstreams.u]
+addrs = ["127.0.0.1:8080"]
+
+[plugins.p1]
+category = "mock"
+data = "one"
+
+[plugins.p2]
+category = "response_headers"
+add_headers = ["X-Test: 1"]
+
+[locations.dup]
+upstream = "u"
+path = "/dup"
+plugins = ["p1", "p2", "p1"]
+
+[servers.web]
+addr = "0.0.0.0:8080"
+locations = ["dup"]
+"#;
+        let hcl = convert_toml_to_hcl(toml_input).unwrap();
+        assert_eq!(
+            true,
+            hcl.contains(r#"plugins = ["p1", "p2", "p1"]"#),
+            "{hcl}"
+        );
+        let toml_back = convert_hcl_to_toml(&hcl).unwrap();
+        let orig: TomlValue = toml::from_str(toml_input).unwrap();
+        let rt: TomlValue = toml::from_str(&toml_back).unwrap();
+        assert_eq!(orig, rt, "{hcl}\n---\n{toml_back}");
+        let cfg = convert_pingap_config(toml_back.as_bytes(), false).unwrap();
+        assert_eq!(
+            Some(vec!["p1".to_string(), "p2".to_string(), "p1".to_string()]),
+            cfg.locations["dup"].plugins
+        );
+    }
+
+    #[test]
+    fn test_hcl_nested_block_rejects_unknown_and_duplicate_blocks() {
+        let invalid_cases = [
+            // Unknown nested blocks
+            r#"stream "s" { addr = "127.0.0.1:9000" unknown_nested {} }"#,
+            r#"location "l" { path = "/" unknown_nested {} }"#,
+            r#"server "web" { addr = "127.0.0.1:8080" unknown_nested {} }"#,
+            // Duplicate nested sni_routes in stream
+            r#"
+stream "s" {
+    addr = "127.0.0.1:9000"
+    sni_routes { a = "u1" }
+    sni_routes { b = "u2" }
+}
+"#,
+            // Duplicate nested upstream/plugin in location
+            r#"
+location "l" {
+    path = "/"
+    upstream "u" { addrs = ["127.0.0.1:1"] }
+    upstream "u" { addrs = ["127.0.0.1:2"] }
+}
+"#,
+            r#"
+location "l" {
+    path = "/"
+    plugin "p" { category = "mock" }
+    plugin "p" { category = "mock" }
+}
+"#,
+            // Missing labels in location / server nested blocks
+            r#"location "l" { path = "/" upstream { addrs = ["127.0.0.1:1"] } }"#,
+            r#"server "s" { addr = "127.0.0.1:8080" location { path = "/" } }"#,
+            // Duplicate nested location/plugin/certificate and upstream across locations in server
+            r#"
+server "s" {
+    addr = "127.0.0.1:8080"
+    location "l" { path = "/a" }
+    location "l" { path = "/b" }
+}
+"#,
+            r#"
+server "s" {
+    addr = "127.0.0.1:8080"
+    location "l1" {
+        path = "/a"
+        upstream "u" { addrs = ["127.0.0.1:1"] }
+    }
+    location "l2" {
+        path = "/b"
+        upstream "u" { addrs = ["127.0.0.1:2"] }
+    }
+}
+"#,
+            r#"
+server "s" {
+    addr = "127.0.0.1:8080"
+    plugin "p" { category = "mock" }
+    plugin "p" { category = "mock" }
+}
+"#,
+            r#"
+server "s" {
+    addr = "127.0.0.1:8080"
+    certificate "c" { domains = "a.com" }
+    certificate "c" { domains = "b.com" }
+}
+"#,
+        ];
+
+        for case in invalid_cases {
+            assert_eq!(
+                true,
+                convert_hcl_to_toml(case).is_err(),
+                "expected error for:\n{case}"
+            );
+        }
     }
 }

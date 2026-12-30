@@ -64,6 +64,25 @@ enum NginxTok {
     Semi,
 }
 
+fn push_escaped_quoted_char(word: &mut String, quote: char, c: char) {
+    match (quote, c) {
+        ('\'', '\'' | '\\') => word.push(c),
+        ('\'', _) => {
+            word.push('\\');
+            word.push(c);
+        },
+        (_, 'n') => word.push('\n'),
+        (_, 'r') => word.push('\r'),
+        (_, 't') => word.push('\t'),
+        (_, '\\') => word.push('\\'),
+        (_, ch) if ch == quote => word.push(ch),
+        (_, ch) => {
+            word.push('\\');
+            word.push(ch);
+        },
+    }
+}
+
 fn read_quoted_word(
     chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
     quote: char,
@@ -74,7 +93,7 @@ fn read_quoted_word(
     let mut escaped = false;
     for c in chars.by_ref() {
         if escaped {
-            word.push(c);
+            push_escaped_quoted_char(&mut word, quote, c);
             escaped = false;
             continue;
         }
@@ -249,20 +268,44 @@ fn insert_plugin(
     name
 }
 
+fn normalize_nginx_listen_addr(raw: &str, ssl: bool) -> String {
+    let raw = raw.trim();
+    let default_port = if ssl { "443" } else { "80" };
+    if raw.is_empty() || raw == "*" {
+        return format!("0.0.0.0:{default_port}");
+    }
+    if raw.starts_with("unix:") {
+        return raw.to_string();
+    }
+    if let Some(port) = raw.strip_prefix("*:") {
+        let port = if port.is_empty() { default_port } else { port };
+        return format!("0.0.0.0:{port}");
+    }
+    if raw.chars().all(|c| c.is_ascii_digit()) {
+        return format!("0.0.0.0:{raw}");
+    }
+    if raw.starts_with('[') {
+        return if raw.contains("]:") {
+            raw.to_string()
+        } else {
+            format!("{raw}:{default_port}")
+        };
+    }
+    if raw.matches(':').count() > 1 {
+        return format!("[{raw}]:{default_port}");
+    }
+    if raw.contains(':') {
+        raw.to_string()
+    } else {
+        format!("{raw}:{default_port}")
+    }
+}
+
 fn parse_nginx_listen(args: &[String]) -> (String, bool, bool) {
     let raw = args.first().map(String::as_str).unwrap_or("80");
     let ssl = args.iter().any(|arg| arg == "ssl");
     let http2 = args.iter().any(|arg| arg == "http2");
-    let addr = if raw.contains(':') {
-        if raw.starts_with('[') || raw.matches(':').count() == 1 {
-            raw.to_string()
-        } else {
-            format!("[{raw}]")
-        }
-    } else {
-        format!("0.0.0.0:{raw}")
-    };
-    (addr, ssl, http2)
+    (normalize_nginx_listen_addr(raw, ssl), ssl, http2)
 }
 
 fn parse_nginx_upstream_server(args: &[String]) -> Option<String> {
@@ -373,37 +416,57 @@ fn parse_nginx_size(raw: &str) -> Option<ByteSize> {
     ByteSize::from_str(trimmed).ok()
 }
 
-fn ensure_proxy_upstream(
-    target: &str,
-    config: &mut PingapConfig,
-) -> (String, bool) {
+fn normalize_proxy_target(target: &str) -> (String, String, Option<String>) {
     let is_https = target.starts_with("https://");
     let stripped = target
         .strip_prefix("https://")
         .or_else(|| target.strip_prefix("http://"))
         .unwrap_or(target);
     let authority = stripped.split('/').next().unwrap_or(stripped);
-    let sanitized = sanitize_id(authority, "backend");
-    if config.upstreams.contains_key(authority) {
-        return (authority.to_string(), is_https);
+    let (host, has_port) = if let Some(rest) = authority.strip_prefix('[') {
+        if let Some((inner, after)) = rest.split_once(']') {
+            (inner.to_string(), after.starts_with(':'))
+        } else {
+            (authority.to_string(), false)
+        }
+    } else if authority.matches(':').count() > 1 {
+        (authority.to_string(), false)
+    } else if let Some((h, _)) = authority.split_once(':') {
+        (h.to_string(), true)
+    } else {
+        (authority.to_string(), false)
+    };
+    let addr = if has_port {
+        authority.to_string()
+    } else {
+        let default_port = if is_https { 443 } else { 80 };
+        if host.contains(':') && !authority.starts_with('[') {
+            format!("[{authority}]:{default_port}")
+        } else {
+            format!("{authority}:{default_port}")
+        }
+    };
+    (authority.to_string(), addr, is_https.then_some(host))
+}
+
+fn ensure_proxy_upstream(
+    target: &str,
+    config: &mut PingapConfig,
+) -> (String, bool) {
+    let is_https = target.starts_with("https://");
+    let (authority, addr, sni) = normalize_proxy_target(target);
+    let sanitized = sanitize_id(&authority, "backend");
+    if config.upstreams.contains_key(&authority) {
+        return (authority, is_https);
     }
     if config.upstreams.contains_key(&sanitized) {
         return (sanitized, is_https);
     }
-    let addr = if authority.contains(':') {
-        authority.to_string()
-    } else if is_https {
-        format!("{authority}:443")
-    } else {
-        format!("{authority}:80")
-    };
     config.upstreams.insert(
         sanitized.clone(),
         UpstreamConf {
             addrs: vec![addr],
-            sni: is_https.then(|| {
-                authority.split(':').next().unwrap_or(authority).to_string()
-            }),
+            sni,
             ..Default::default()
         },
     );
@@ -925,7 +988,7 @@ struct CaddyLine {
     block: Option<Vec<CaddyLine>>,
 }
 
-fn split_caddy_words(line: &str) -> Vec<String> {
+fn split_caddy_words(line: &str) -> Result<Vec<String>> {
     let mut words = Vec::new();
     let mut chars = line.chars().peekable();
     while let Some(&ch) = chars.peek() {
@@ -938,7 +1001,14 @@ fn split_caddy_words(line: &str) -> Vec<String> {
         }
         if ch == '"' || ch == '\'' || ch == '`' {
             let quote = chars.next().unwrap_or(ch);
-            let (val, _) = read_quoted_word(&mut chars, quote, quote != '`');
+            let (val, closed) =
+                read_quoted_word(&mut chars, quote, quote != '`');
+            if !closed {
+                return Err(Error::Invalid {
+                    message: "unterminated quoted string in Caddyfile"
+                        .to_string(),
+                });
+            }
             words.push(val);
             continue;
         }
@@ -959,7 +1029,7 @@ fn split_caddy_words(line: &str) -> Vec<String> {
             words.push(word);
         }
     }
-    words
+    Ok(words)
 }
 
 fn parse_caddy_block(
@@ -969,7 +1039,7 @@ fn parse_caddy_block(
 ) -> Result<Vec<CaddyLine>> {
     let mut result = Vec::new();
     while *idx < lines.len() {
-        let mut tokens = split_caddy_words(lines[*idx]);
+        let mut tokens = split_caddy_words(lines[*idx])?;
         *idx += 1;
         if tokens.is_empty() {
             continue;
@@ -1260,19 +1330,20 @@ fn build_caddy_site(
     {
         let up_name =
             unique_name(&config.upstreams, &format!("{server_name}_{r_idx}"));
-        let formatted_addrs: Vec<String> = addrs
-            .into_iter()
-            .map(|a| {
-                a.strip_prefix("http://")
-                    .or_else(|| a.strip_prefix("https://"))
-                    .unwrap_or(&a)
-                    .to_string()
-            })
-            .collect();
+        let mut sni = None;
+        let mut formatted_addrs = Vec::with_capacity(addrs.len());
+        for raw in addrs {
+            let (_, addr, target_sni) = normalize_proxy_target(&raw);
+            if sni.is_none() {
+                sni = target_sni;
+            }
+            formatted_addrs.push(addr);
+        }
         config.upstreams.insert(
             up_name.clone(),
             UpstreamConf {
                 addrs: formatted_addrs,
+                sni,
                 ..Default::default()
             },
         );
@@ -1620,5 +1691,125 @@ mod tests {
         assert_eq!(true, cfg.locations.len() >= 2);
         assert_eq!(1, cfg.plugins.len());
         assert_eq!(true, cfg.locations.values().any(|l| l.rewrite.is_some()));
+    }
+
+    #[test]
+    fn test_nginx_quoted_regex_backslashes_and_listen_normalization() {
+        let nginx_conf = r#"
+        server {
+            listen *:80;
+            listen [::];
+            listen localhost;
+            server_name re.example.com;
+
+            location ~ '^/api/v\d+\.(json|txt)$' {
+                add_header X-Single 'a\'b\\c\n';
+                proxy_pass http://127.0.0.1:8001;
+            }
+            location ~ "^/items/\[0-9\]+\.(png|jpg)$" {
+                add_header X-Double "a\"b\\c\nd\te";
+                proxy_pass http://127.0.0.1:8002;
+            }
+        }
+        server {
+            listen *:8443 ssl;
+            listen [::] ssl;
+            listen localhost ssl;
+            server_name tls.example.com;
+            location / {
+                proxy_pass http://127.0.0.1:8003;
+            }
+        }
+        "#;
+
+        let res = convert_nginx_to_toml(nginx_conf).unwrap();
+        let parsed: PingapTomlConfig = toml::from_str(&res.toml).unwrap();
+        let cfg = parsed.to_pingap_config(false).unwrap();
+        cfg.validate().unwrap();
+
+        let paths: Vec<&str> = cfg
+            .locations
+            .values()
+            .filter_map(|l| l.path.as_deref())
+            .collect();
+        assert_eq!(
+            true,
+            paths.contains(&r"~^/api/v\d+\.(json|txt)$"),
+            "{paths:?}"
+        );
+        assert_eq!(
+            true,
+            paths.contains(&r"~^/items/\[0-9\]+\.(png|jpg)$"),
+            "{paths:?}"
+        );
+
+        // Verify quoted escapes inside Nginx header values.
+        let mut all_headers = Vec::new();
+        for p in cfg.plugins.values() {
+            if let Some(arr) = p.get("set_headers").and_then(|v| v.as_array()) {
+                for v in arr {
+                    if let Some(s) = v.as_str() {
+                        all_headers.push(s.to_string());
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            true,
+            all_headers.contains(&r"X-Single: a'b\c\n".to_string()),
+            "{all_headers:?}"
+        );
+        assert_eq!(
+            true,
+            all_headers.contains(&"X-Double: a\"b\\c\nd\te".to_string()),
+            "{all_headers:?}"
+        );
+
+        let plain_srv = &cfg.servers["re_example_com"];
+        assert_eq!("0.0.0.0:80,[::]:80,localhost:80", plain_srv.addr);
+        let tls_srv = &cfg.servers["tls_example_com"];
+        assert_eq!("0.0.0.0:8443,[::]:443,localhost:443", tls_srv.addr);
+    }
+
+    #[test]
+    fn test_caddy_https_upstreams_and_unclosed_quote_errors() {
+        let caddy = r#"
+        api.example.com {
+            handle /v1* {
+                reverse_proxy https://backend.internal
+            }
+            handle /v2* {
+                reverse_proxy https://custom.internal:8443
+            }
+        }
+        "#;
+        let res = convert_caddy_to_toml(caddy).unwrap();
+        let cfg = toml::from_str::<PingapTomlConfig>(&res.toml)
+            .unwrap()
+            .to_pingap_config(false)
+            .unwrap();
+        cfg.validate().unwrap();
+
+        let v1 = cfg
+            .upstreams
+            .values()
+            .find(|u| u.addrs == vec!["backend.internal:443".to_string()])
+            .expect("default :443 upstream");
+        assert_eq!(Some("backend.internal"), v1.sni.as_deref());
+
+        let v2 = cfg
+            .upstreams
+            .values()
+            .find(|u| u.addrs == vec!["custom.internal:8443".to_string()])
+            .expect("explicit :8443 https upstream");
+        assert_eq!(Some("custom.internal"), v2.sni.as_deref());
+
+        for bad in [
+            "example.com {\n  reverse_proxy \"unclosed\n}",
+            "example.com {\n  header X-Foo 'unclosed\n}",
+            "example.com {\n  header X-Foo `unclosed\n}",
+        ] {
+            assert_eq!(true, convert_caddy_to_toml(bad).is_err(), "{bad}");
+        }
     }
 }
