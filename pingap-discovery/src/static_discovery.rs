@@ -64,15 +64,20 @@ impl StaticDiscovery {
         }));
     }
 
-    /// Updates the stored initial enablement state for a single backend.
+    /// Updates the stored initial enablement state for backends matching
+    /// `backend.addr`.
     pub fn set_enabled(&self, backend: &Backend, enabled: bool) {
-        let key = backend_hash_key(backend);
         self.snapshot.rcu(|current| {
             let mut enablement = current.enablement.clone();
-            if enabled {
-                enablement.remove(&key);
-            } else {
-                enablement.insert(key, false);
+            let mut matched = false;
+            for item in &current.backends {
+                if item.addr == backend.addr {
+                    enablement.insert(backend_hash_key(item), enabled);
+                    matched = true;
+                }
+            }
+            if !matched {
+                enablement.insert(backend_hash_key(backend), enabled);
             }
             Arc::new(StaticSnapshot {
                 backends: current.backends.clone(),
@@ -167,5 +172,28 @@ mod tests {
             ]))
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn test_static_discovery_set_enabled_matches_addr_across_weights() {
+        let b_w1 = Backend::new_with_weight("127.0.0.1:8011", 1).unwrap();
+        let b_w2 = Backend::new_with_weight("127.0.0.1:8011", 2).unwrap();
+
+        let live = StaticDiscovery::with_enablement(
+            BTreeSet::from([b_w2.clone()]),
+            HashMap::from([(backend_hash_key(&b_w2), false)]),
+        );
+        let backends = Backends::new(Box::new(live.clone()));
+        backends.update(|_| {}).await.unwrap();
+        assert_eq!(false, backends.ready(&b_w2));
+
+        // Enabling via a handle with the old weight still matches by addr
+        // and explicitly records `(key, true)` in `enablement`.
+        live.set_enabled(&b_w1, true);
+        let (_, enablement) = live.discover().await.unwrap();
+        assert_eq!(Some(&true), enablement.get(&backend_hash_key(&b_w2)));
+
+        backends.update(|_| {}).await.unwrap();
+        assert_eq!(true, backends.ready(&b_w2));
     }
 }

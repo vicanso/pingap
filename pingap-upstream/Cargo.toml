@@ -22,6 +22,7 @@ dashmap = { workspace = true }
 derive_more = { workspace = true }
 futures-util = { workspace = true }
 http = { workspace = true }
+parking_lot = { workspace = true }
 pingap-config = { workspace = true }
 pingap-core = { workspace = true }
 pingap-discovery = { workspace = true }

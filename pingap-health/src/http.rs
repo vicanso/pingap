@@ -33,15 +33,27 @@ use url::Url;
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 
+/// Returns the TLS SNI server name for `host`, stripping `[` `]` brackets from
+/// IPv6 literals so both `tls-rustls` and `openssl` peers accept it while the
+/// `Host` header keeps the bracketed form.
+pub(crate) fn peer_sni(host: &str, tls: bool) -> String {
+    if !tls {
+        return String::new();
+    }
+    host.strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host)
+        .to_string()
+}
+
 pub(crate) fn new_http_health_check(
     name: &str,
     conf: &HealthCheckConf,
     health_changed_callback: Option<HealthObserveCallback>,
 ) -> HttpHealthCheck {
-    let mut check = HttpHealthCheck::new(
-        &conf.host,
-        conf.schema == HealthCheckSchema::Https,
-    );
+    let tls = conf.schema == HealthCheckSchema::Https;
+    let mut check = HttpHealthCheck::new(&conf.host, tls);
+    check.peer_template.sni = peer_sni(&conf.host, tls);
     check.peer_template.options =
         update_peer_options(conf, check.peer_template.options.clone());
 
@@ -318,7 +330,9 @@ impl std::str::FromStr for HealthCheckConf {
         let mut check_frequency = DEFAULT_CHECK_FREQUENCY;
         let mut consecutive_success = DEFAULT_CONSECUTIVE_SUCCESS;
         let mut consecutive_failure = DEFAULT_CONSECUTIVE_FAILURE;
-        let mut query_list = vec![];
+        let mut query_serializer =
+            url::form_urlencoded::Serializer::new(String::new());
+        let mut has_query = false;
         let mut reuse_connection = false;
         let mut tls = false;
         let mut parallel_check = false;
@@ -434,10 +448,11 @@ impl std::str::FromStr for HealthCheckConf {
                     udp_expect = Some(value.into_owned().into_bytes());
                 },
                 _ => {
+                    has_query = true;
                     if value.is_empty() {
-                        query_list.push(key.to_string());
+                        query_serializer.append_key_only(&key);
                     } else {
-                        query_list.push(format!("{key}={value}"));
+                        query_serializer.append_pair(&key, &value);
                     }
                 },
             };
@@ -448,8 +463,12 @@ impl std::str::FromStr for HealthCheckConf {
             "".to_string()
         };
         let mut path = value.path().to_string();
-        if !query_list.is_empty() {
-            path += &format!("?{}", query_list.join("&"));
+        if has_query {
+            let encoded_query = query_serializer.finish();
+            if !encoded_query.is_empty() {
+                path.push('?');
+                path.push_str(&encoded_query);
+            }
         }
         let schema =
             HealthCheckSchema::try_from(value.scheme()).map_err(|e| {
@@ -458,6 +477,22 @@ impl std::str::FromStr for HealthCheckConf {
                     message: e.to_string(),
                 }
             })?;
+        if matches!(
+            schema,
+            HealthCheckSchema::Http
+                | HealthCheckSchema::Https
+                | HealthCheckSchema::Ws
+                | HealthCheckSchema::Wss
+        ) {
+            let target = if path.is_empty() { "/" } else { path.as_str() };
+            RequestHeader::build("GET", target.as_bytes(), None).map_err(
+                |e| Error::InvalidParam {
+                    key: "path".to_string(),
+                    value: path.clone(),
+                    message: e.to_string(),
+                },
+            )?;
+        }
         let has_http_only = !expect_status.is_empty()
             || check_port.is_some()
             || expect_body.is_some();
@@ -982,5 +1017,58 @@ mod tests {
         );
         assert_eq!(true, https.peer_template.is_tls());
         assert_eq!("api.example", https.peer_template.sni);
+    }
+
+    #[test]
+    fn test_query_reencoding_path_validation_and_ipv6_sni() {
+        // Non-reserved query parameters with spaces, `+`, and `%26` are
+        // re-encoded cleanly so `RequestHeader::build` never corrupts or
+        // falls back to `GET /`.
+        let conf = must_parse(concat!(
+            "http://example.com/health",
+            "?q=hello%20world&plus=a%2Bb&amp=c%26d&flag",
+        ));
+        assert_eq!(
+            "/health?q=hello+world&plus=a%2Bb&amp=c%26d&flag",
+            conf.path
+        );
+        let check = new_http_health_check("up", &conf, None);
+        assert_eq!(
+            b"/health?q=hello+world&plus=a%2Bb&amp=c%26d&flag",
+            check.req.raw_path()
+        );
+
+        let raw_space =
+            must_parse("http://example.com/health?q=hello world&flag");
+        assert_eq!("/health?q=hello+world&flag", raw_space.path);
+
+        // Oversized or otherwise invalid HTTP/WS request targets fail at parse
+        // time instead of degrading silently to `GET /`.
+        for scheme in ["http", "https", "ws", "wss"] {
+            let too_long =
+                format!("{scheme}://example.com/{}", "a".repeat(70_000));
+            let err = HealthCheckConf::try_from(too_long.as_str()).unwrap_err();
+            assert_eq!(
+                true,
+                err.to_string().contains("path="),
+                "{scheme}: {err}"
+            );
+        }
+
+        // IPv6 HTTPS check strips `[` `]` for `peer_template.sni` while
+        // preserving `[::1]` in the `Host` header.
+        let v6 = must_parse("https://[::1]/healthz");
+        assert_eq!("[::1]", v6.host);
+        let check = new_http_health_check("v6", &v6, None);
+        assert_eq!(true, check.peer_template.is_tls());
+        assert_eq!("::1", check.peer_template.sni);
+        assert_eq!(
+            Some("[::1]"),
+            check
+                .req
+                .headers
+                .get("host")
+                .and_then(|value| value.to_str().ok())
+        );
     }
 }

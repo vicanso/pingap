@@ -4480,6 +4480,7 @@ dependencies = [
  "derive_more",
  "futures-util",
  "http",
+ "parking_lot 0.13.0",
  "pingap-config",
  "pingap-core",
  "pingap-discovery",

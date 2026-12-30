@@ -14,9 +14,9 @@
 
 use crate::backend_stats::BackendStats;
 use dashmap::DashMap;
+use parking_lot::Mutex;
 use std::fmt::Write as _;
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
@@ -63,6 +63,8 @@ struct BreakerStateData {
     open_until: Instant,
     /// The number of probes sent in the half-open state
     probes_sent: u32,
+    /// The number of probe successes observed in the current half-open round
+    probes_succeeded: u32,
     /// Half-open: when the probes handed out so far are given up on and a
     /// new round starts.
     probes_expire_at: Instant,
@@ -73,12 +75,14 @@ impl BreakerStateData {
         Self {
             open_until: now + open_duration,
             probes_sent: 0,
+            probes_succeeded: 0,
             probes_expire_at: now,
         }
     }
     /// Starts a round of probes with its first one.
     fn start_probes(&mut self, now: Instant, round: Duration) {
         self.probes_sent = 1;
+        self.probes_succeeded = 0;
         self.probes_expire_at = now + round;
     }
 }
@@ -186,13 +190,13 @@ impl BackendCircuitStates {
             if code != STATE_OPEN && code != STATE_HALF_OPEN {
                 continue;
             }
-            let old_data =
-                old_state.data.lock().unwrap_or_else(|err| err.into_inner());
+            let old_data = old_state.data.lock();
             let migrated = BackendCircuitState {
                 current_state: AtomicU8::new(code),
                 data: Mutex::new(BreakerStateData {
                     open_until: old_data.open_until.min(max_open_until),
                     probes_sent: old_data.probes_sent,
+                    probes_succeeded: old_data.probes_succeeded,
                     probes_expire_at: old_data
                         .probes_expire_at
                         .min(max_open_until),
@@ -222,7 +226,7 @@ impl BackendCircuitStates {
         now: Instant,
     ) -> bool {
         // Try to get the lock
-        let Ok(mut data) = state.data.try_lock() else {
+        let Some(mut data) = state.data.try_lock() else {
             // The lock is being contested (for example, another thread is breaking it)
             return false;
         };
@@ -233,7 +237,7 @@ impl BackendCircuitStates {
             data.start_probes(now, self.config.open_duration);
             state
                 .current_state
-                .store(STATE_HALF_OPEN, Ordering::Relaxed);
+                .store(STATE_HALF_OPEN, Ordering::Release);
             true // Accept (as the first probe)
         } else {
             false // Still in the cooling period
@@ -244,7 +248,7 @@ impl BackendCircuitStates {
         state: &BackendCircuitState,
         now: Instant,
     ) -> bool {
-        let Ok(mut data) = state.data.try_lock() else {
+        let Some(mut data) = state.data.try_lock() else {
             return false; // The lock is being contested, reject
         };
 
@@ -310,7 +314,7 @@ impl BackendCircuitStates {
         now: impl FnOnce() -> Instant,
     ) -> bool {
         // 1. Read the atomic state (no lock, very fast)
-        match state.current_state.load(Ordering::Relaxed) {
+        match state.current_state.load(Ordering::Acquire) {
             STATE_CLOSED => {
                 // 99.9% of the time: the state is Closed, immediately allow
                 // without calling `Instant::now()`.
@@ -383,31 +387,25 @@ impl BackendCircuitStates {
         let state = self.get_or_create_backend_circuit_state(address);
 
         if !is_request_failure {
-            // --- 99.9% 的情况：请求成功 ---
-
-            // 1. 只读原子状态（无锁）
-            let state_now = state.current_state.load(Ordering::Relaxed);
-
-            if state_now == STATE_CLOSED {
-                // success when state is Closed, do nothing
+            // Fast path: 99.9% of requests succeed while the circuit is closed.
+            if state.current_state.load(Ordering::Acquire) != STATE_HALF_OPEN {
                 return;
             }
-
-            if state_now == STATE_HALF_OPEN {
-                // success when state is HalfOpen, check if need to reset to Closed
-                if stats.get_consecutive_successes(address)
-                    >= self.config.half_open_consecutive_success_threshold
-                {
-                    state.current_state.store(STATE_CLOSED, Ordering::Relaxed);
-                }
+            let mut data = state.data.lock();
+            if state.current_state.load(Ordering::Acquire) != STATE_HALF_OPEN {
+                return;
+            }
+            data.probes_succeeded += 1;
+            if data.probes_succeeded
+                >= self.config.half_open_consecutive_success_threshold
+            {
+                state.current_state.store(STATE_CLOSED, Ordering::Release);
+                data.probes_sent = 0;
+                data.probes_succeeded = 0;
             }
         } else {
-            //  check the state again
-            let state_now = state.current_state.load(Ordering::Relaxed);
-            // request failed
-            let Ok(mut data) = state.data.try_lock() else {
-                return;
-            };
+            let mut data = state.data.lock();
+            let state_now = state.current_state.load(Ordering::Acquire);
 
             match state_now {
                 STATE_CLOSED => {
@@ -444,7 +442,7 @@ impl BackendCircuitStates {
                     if is_fail {
                         state
                             .current_state
-                            .store(STATE_OPEN, Ordering::Relaxed);
+                            .store(STATE_OPEN, Ordering::Release);
                         *data = BreakerStateData::new_at(
                             now,
                             self.config.open_duration,
@@ -453,7 +451,7 @@ impl BackendCircuitStates {
                 },
                 STATE_HALF_OPEN => {
                     // current state is HalfOpen, set to Open if request fail
-                    state.current_state.store(STATE_OPEN, Ordering::Relaxed);
+                    state.current_state.store(STATE_OPEN, Ordering::Release);
                     *data = BreakerStateData::new_at(
                         now,
                         self.config.open_duration,
@@ -702,5 +700,79 @@ mod tests {
         ]));
         assert_eq!(STATE_OPEN, old_states.get_state_code(open_addr));
         assert_eq!(STATE_CLOSED, old_states.get_state_code(removed_addr));
+    }
+
+    #[test]
+    fn test_half_open_probes_succeeded_isolated_and_no_drop_on_contention() {
+        let addr = "127.0.0.1:8080";
+        let stats = BackendStats::new(Duration::from_secs(60), vec![]);
+        let states =
+            Arc::new(BackendCircuitStates::new(CircuitBreakerConfig {
+                max_consecutive_failures: 1,
+                max_failure_percent: 0.0,
+                min_requests_threshold: 1,
+                half_open_consecutive_success_threshold: 3,
+                open_duration: Duration::from_millis(50),
+            }));
+        let mut now = Instant::now();
+
+        // Trip to Open.
+        stats.on_transport_failure(addr);
+        states.update_state_after_request_at(addr, true, &stats, now);
+        assert_eq!(STATE_OPEN, states.get_state_code(addr));
+
+        // Pollute global `stats` consecutive successes while the breaker is
+        // Open (e.g., via `fail_open` or late in-flight responses).
+        for _ in 0..5 {
+            stats.on_response(addr, StatusCode::OK);
+            states.update_state_after_request_at(addr, false, &stats, now);
+        }
+        assert_eq!(5, stats.get_consecutive_successes(addr));
+        assert_eq!(STATE_OPEN, states.get_state_code(addr));
+
+        // Transition to Half-Open: must still require 3 actual Half-Open probe
+        // successes, NOT immediately close on the 1st probe.
+        now += Duration::from_millis(60);
+        assert_eq!(true, states.is_backend_acceptable_at(addr, now));
+        assert_eq!(true, states.is_backend_acceptable_at(addr, now));
+        assert_eq!(true, states.is_backend_acceptable_at(addr, now));
+        assert_eq!(STATE_HALF_OPEN, states.get_state_code(addr));
+
+        stats.on_response(addr, StatusCode::OK);
+        states.update_state_after_request_at(addr, false, &stats, now);
+        assert_eq!(STATE_HALF_OPEN, states.get_state_code(addr));
+
+        stats.on_response(addr, StatusCode::OK);
+        states.update_state_after_request_at(addr, false, &stats, now);
+        assert_eq!(STATE_HALF_OPEN, states.get_state_code(addr));
+
+        stats.on_response(addr, StatusCode::OK);
+        states.update_state_after_request_at(addr, false, &stats, now);
+        assert_eq!(STATE_CLOSED, states.get_state_code(addr));
+
+        // Re-trip to Open, enter Half-Open, and verify a probe failure is NOT
+        // dropped while `state.data` is momentarily locked by another thread.
+        stats.on_transport_failure(addr);
+        states.update_state_after_request_at(addr, true, &stats, now);
+        assert_eq!(STATE_OPEN, states.get_state_code(addr));
+
+        now += Duration::from_millis(60);
+        assert_eq!(true, states.is_backend_acceptable_at(addr, now));
+        assert_eq!(STATE_HALF_OPEN, states.get_state_code(addr));
+
+        let state = states.get_or_create_backend_circuit_state(addr);
+        let guard = state.data.lock();
+        let states_bg = Arc::clone(&states);
+        let stats_bg = BackendStats::new(Duration::from_secs(60), vec![]);
+        let handle = std::thread::spawn(move || {
+            stats_bg.on_transport_failure(addr);
+            states_bg.update_state_after_request_at(addr, true, &stats_bg, now);
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        // Still blocked waiting for `guard`; once dropped, failure transitions
+        // Half-Open -> Open without being dropped.
+        drop(guard);
+        handle.join().unwrap();
+        assert_eq!(STATE_OPEN, states.get_state_code(addr));
     }
 }

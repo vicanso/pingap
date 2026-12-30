@@ -163,11 +163,7 @@ impl GrpcHealthCheck {
         conf: &HealthCheckConf,
         health_changed_callback: Option<HealthObserveCallback>,
     ) -> Self {
-        let sni = if conf.tls {
-            conf.host.clone()
-        } else {
-            String::new()
-        };
+        let sni = crate::http::peer_sni(&conf.host, conf.tls);
         let mut peer_template = HttpPeer::new("0.0.0.0:1", conf.tls, sni);
         peer_template.options =
             update_peer_options(conf, peer_template.options.clone());
@@ -708,6 +704,23 @@ mod tests {
             true,
             err.to_string().contains("has no grpc-status"),
             "{err}"
+        );
+    }
+
+    #[test]
+    fn test_grpc_ipv6_sni_strips_brackets_and_preserves_host_header() {
+        let conf = HealthCheckConf::try_from("grpc://[::1]:50051?tls").unwrap();
+        assert_eq!("[::1]", conf.host);
+        let hc = GrpcHealthCheck::new("v6", &conf, None);
+        assert_eq!(true, hc.peer_template.is_tls());
+        assert_eq!("::1", hc.peer_template.sni);
+        let backend = Backend::new("[::1]:50051").unwrap();
+        let req = hc.build_request(&backend).unwrap();
+        assert_eq!(
+            Some("[::1]"),
+            req.headers
+                .get("host")
+                .and_then(|value| value.to_str().ok())
         );
     }
 }

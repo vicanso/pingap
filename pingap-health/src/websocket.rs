@@ -102,11 +102,7 @@ impl WebSocketHealthCheck {
         health_changed_callback: Option<HealthObserveCallback>,
     ) -> Self {
         let tls = conf.schema == HealthCheckSchema::Wss || conf.tls;
-        let sni = if tls {
-            conf.host.clone()
-        } else {
-            String::new()
-        };
+        let sni = crate::http::peer_sni(&conf.host, tls);
         let mut peer_template = HttpPeer::new("0.0.0.0:1", tls, sni);
         peer_template.options =
             update_peer_options(conf, peer_template.options.clone());
@@ -529,5 +525,21 @@ mod tests {
         assert_eq!(true, hc.check(&backend).await.is_err());
         hc.health_status_change(&backend, true).await;
         assert_eq!(true, notified.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn test_websocket_ipv6_sni_strips_brackets_and_preserves_host_header() {
+        let conf = must_parse("wss://[::1]/chat");
+        assert_eq!("[::1]", conf.host);
+        let hc = WebSocketHealthCheck::new("v6", &conf, None);
+        assert_eq!(true, hc.peer_template.is_tls());
+        assert_eq!("::1", hc.peer_template.sni);
+        let req = hc.build_request("dGhlIHNhbXBsZSBub25jZQ==").unwrap();
+        assert_eq!(
+            Some("[::1]"),
+            req.headers
+                .get("host")
+                .and_then(|value| value.to_str().ok())
+        );
     }
 }

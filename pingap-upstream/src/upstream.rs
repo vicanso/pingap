@@ -592,6 +592,23 @@ fn backend_id(backend: &Backend) -> u64 {
     hash.0
 }
 
+pub(crate) fn set_backends_enable(
+    backends: &Backends,
+    backend: &Backend,
+    enabled: bool,
+) {
+    let mut matched = false;
+    for current in backends.get_backend().iter() {
+        if current.addr == backend.addr {
+            backends.set_enable(current, enabled);
+            matched = true;
+        }
+    }
+    if !matched {
+        backends.set_enable(backend, enabled);
+    }
+}
+
 pub(crate) enum SelectionLb {
     RoundRobin(Arc<LoadBalancer<RoundRobin>>),
     Consistent {
@@ -627,10 +644,10 @@ impl SelectionLb {
     pub(crate) fn set_enable(&self, backend: &Backend, enabled: bool) {
         match self {
             SelectionLb::RoundRobin(lb) => {
-                lb.backends().set_enable(backend, enabled);
+                set_backends_enable(lb.backends(), backend, enabled);
             },
             SelectionLb::Consistent { lb, .. } => {
-                lb.backends().set_enable(backend, enabled);
+                set_backends_enable(lb.backends(), backend, enabled);
             },
             SelectionLb::Transparent => {},
         }
@@ -2080,6 +2097,37 @@ impl Upstream {
         self.lb.set_enable(backend, enabled);
     }
 
+    /// Prunes departed backends from per-backend runtime state against the
+    /// currently discovered backend set.
+    pub(crate) fn prune_to_current_backends(&self) {
+        let Some(backends) = self.get_backends() else {
+            return;
+        };
+        let current = backends.get_backend();
+        self.prune_to_backend_set(&current);
+    }
+
+    pub(crate) fn prune_to_backend_set(&self, current: &BTreeSet<Backend>) {
+        let live_addrs: HashSet<BackendAddr> =
+            current.iter().map(|b| b.addr.clone()).collect();
+        let live_strings: HashSet<String> =
+            current.iter().map(|b| b.addr.to_string()).collect();
+        self.gate.retain_addrs(&live_addrs);
+        if let Some(ss) = &self.slow_start {
+            ss.retain_addrs(&live_addrs);
+        }
+        if let Some(cb) = &self.circuit_breaker_states {
+            cb.retain_addresses(&live_strings);
+        }
+        if let Some(stats) = &self.backend_stats {
+            stats.retain_addresses(&live_strings);
+        }
+        if let Some(counts) = &self.least_conn {
+            counts.retain_live(&live_addrs);
+        }
+        self.address_cache.retain_addrs(&live_addrs);
+    }
+
     pub(crate) fn clear_p2c_cache(&self) {
         self.p2c_table.store(None);
     }
@@ -2964,6 +3012,7 @@ impl Upstream {
             category: "run_health_check".to_string(),
             message: e.to_string(),
         })?;
+        self.prune_to_current_backends();
         self.check_backends().await;
 
         Ok(())
@@ -2973,7 +3022,7 @@ impl Upstream {
     /// round that checks a backend is decisive (see [`FirstRound`]): this
     /// is what makes the round run before a new upstream is switched in
     /// keep a dead backend out, whatever `failure` is set to.
-    async fn check_backends(&self) {
+    pub(crate) async fn check_backends(&self) {
         self.lb.run_health_check().await;
         self.first_round.finish();
     }
@@ -3308,6 +3357,7 @@ impl BackgroundTask for HealthCheckTask {
                             "update backends fail"
                         )
                     } else {
+                        up.prune_to_current_backends();
                         debug!(
                             target: LOG_TARGET,
                             name,
@@ -3348,6 +3398,13 @@ impl BackgroundTask for HealthCheckTask {
             let mut unhealthy_upstreams = vec![];
             for (name, status) in self.upstream_provider.healthy_status().iter()
             {
+                if self
+                    .upstream_provider
+                    .get(name)
+                    .is_some_and(|up| up.is_transparent())
+                {
+                    continue;
+                }
                 if status.healthy == 0 {
                     unhealthy_upstreams.push(name.to_string());
                 } else if current_unhealthy_upstreams.contains(name) {
@@ -8181,5 +8238,279 @@ mod tests {
             .unwrap();
             assert!(!up.is_static_discovery, "{discovery}");
         }
+    }
+
+    #[tokio::test]
+    async fn test_health_check_task_excludes_transparent_and_prunes_dynamic() {
+        use super::{HealthCheckTask, SLOW_START_FULL_BPS};
+        use pingap_core::{BackgroundTask, NotificationData};
+        use pingap_discovery::TRANSPARENT_DISCOVERY;
+        use std::time::Instant;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sender: Arc<pingap_core::NotificationSender> =
+            Arc::new(Box::new(RecordingNotification {
+                events: events.clone(),
+            }));
+
+        // HTTP discovery server whose response we swap dynamically.
+        let disc_body = Arc::new(parking_lot::Mutex::new(String::new()));
+        let disc_fail = Arc::new(AtomicBool::new(false));
+        let disc_listener =
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let disc_addr = disc_listener.local_addr().unwrap();
+        let disc_body_bg = disc_body.clone();
+        let disc_fail_bg = disc_fail.clone();
+        let disc_srv = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = disc_listener.accept().await {
+                let body = disc_body_bg.lock().clone();
+                let fail = disc_fail_bg.load(Ordering::Relaxed);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf).await;
+                    let resp = if fail {
+                        concat!(
+                            "HTTP/1.1 500 Err\r\n",
+                            "Content-Length: 0\r\n",
+                            "Connection: close\r\n\r\n",
+                        )
+                        .to_string()
+                    } else {
+                        format!(
+                            concat!(
+                                "HTTP/1.1 200 OK\r\n",
+                                "Content-Type: application/json\r\n",
+                                "Content-Length: {}\r\n",
+                                "Connection: close\r\n\r\n{}",
+                            ),
+                            body.len(),
+                            body
+                        )
+                    };
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let b1 = spawn_http_server(
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        )
+        .await;
+        let b2 = spawn_http_server(
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        )
+        .await;
+        let b1_addr: pingora::protocols::l4::socket::SocketAddr =
+            b1.parse().unwrap();
+        let b2_addr: pingora::protocols::l4::socket::SocketAddr =
+            b2.parse().unwrap();
+
+        *disc_body.lock() = format!(r#"["{b1}"]"#);
+
+        let transparent_up = Arc::new(
+            Upstream::new(
+                "transparent_svc",
+                &UpstreamConf {
+                    discovery: Some(TRANSPARENT_DISCOVERY.to_string()),
+                    ..Default::default()
+                },
+                Some(sender.clone()),
+            )
+            .unwrap(),
+        );
+        let dead_addr = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().to_string()
+        };
+        let unhealthy_up = Arc::new(
+            Upstream::new(
+                "down_svc",
+                &UpstreamConf {
+                    addrs: vec![dead_addr.clone()],
+                    health_check: Some(
+                        "tcp://down?connection_timeout=100ms&failure=1"
+                            .to_string(),
+                    ),
+                    ..Default::default()
+                },
+                Some(sender.clone()),
+            )
+            .unwrap(),
+        );
+        unhealthy_up.run_health_check().await.unwrap();
+
+        let dynamic_up = Arc::new(
+            Upstream::new(
+                "dyn_svc",
+                &UpstreamConf {
+                    addrs: vec![format!("http://{disc_addr}/endpoints")],
+                    discovery: Some("http".to_string()),
+                    algo: Some("least_conn".to_string()),
+                    slow_start: Some(Duration::from_secs(30)),
+                    health_check: Some(
+                        concat!(
+                            "http://127.0.0.1/?connection_timeout=150ms",
+                            "&read_timeout=150ms",
+                        )
+                        .to_string(),
+                    ),
+                    circuit_break_max_consecutive_failures: Some(2),
+                    circuit_break_open_duration: Some(Duration::from_secs(30)),
+                    enable_backend_stats: Some(true),
+                    update_frequency: Some(Duration::from_secs(10)),
+                    ..Default::default()
+                },
+                Some(sender.clone()),
+            )
+            .unwrap(),
+        );
+
+        let provider = Arc::new(MapProvider(HashMap::from([
+            ("transparent_svc".to_string(), transparent_up.clone()),
+            ("down_svc".to_string(), unhealthy_up.clone()),
+            ("dyn_svc".to_string(), dynamic_up.clone()),
+        ])));
+        let task = HealthCheckTask {
+            interval: Duration::from_secs(10),
+            sender: Some(sender),
+            unhealthy_upstreams: Default::default(),
+            upstream_provider: provider,
+            running: Default::default(),
+        };
+
+        // Tick 0: runs dynamic discovery (`b1`) and health checks (`b1` warm).
+        task.execute(0).await.unwrap();
+        let wait_idle = || async {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !task.running.is_empty() && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(true, task.running.is_empty());
+        };
+        wait_idle().await;
+
+        // Populate all 5 per-backend state stores on `b1`.
+        dynamic_up.address_of(&b1_addr);
+        if let Some(stats) = &dynamic_up.backend_stats {
+            stats.on_transport_failure(&b1);
+            stats.on_transport_failure(&b1);
+            if let Some(cb) = &dynamic_up.circuit_breaker_states {
+                cb.update_state_after_request(&b1, true, stats);
+                assert_eq!(1, cb.get_state_code(&b1));
+            }
+            assert_eq!(2, stats.get_consecutive_failures(&b1));
+        }
+        if let Some(counts) = &dynamic_up.least_conn {
+            let b = dynamic_up
+                .get_backends()
+                .unwrap()
+                .get_backend()
+                .iter()
+                .next()
+                .unwrap()
+                .clone();
+            let guard = counts
+                .of(&b, &dynamic_up.get_backends().unwrap().get_backend());
+            drop(guard);
+            assert_eq!(1, counts.counts.len());
+        }
+        assert_eq!(1, dynamic_up.address_cache.addrs.len());
+        assert_eq!(
+            SLOW_START_FULL_BPS,
+            dynamic_up.slow_start.as_ref().unwrap().ramp_bps(&b1_addr)
+        );
+
+        // Discovery error keeps last-known-good backends and does NOT prune.
+        disc_fail.store(true, Ordering::Relaxed);
+        task.execute(1).await.unwrap();
+        wait_idle().await;
+        assert_eq!(
+            1,
+            dynamic_up
+                .circuit_breaker_states
+                .as_ref()
+                .unwrap()
+                .get_state_code(&b1)
+        );
+        assert_eq!(1, dynamic_up.address_cache.addrs.len());
+
+        // Verify tick 1 (`check_count % 10 == 1`) alerted `down_svc` ONLY,
+        // excluding `transparent_svc` despite its 0/0 healthy_status.
+        let unhealthy_msgs: Vec<String> = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, title, _)| title == "Upstream unhealthy")
+            .map(|(_, _, msg)| msg.clone())
+            .collect();
+        assert_eq!(vec!["down_svc".to_string()], unhealthy_msgs);
+        let _ = NotificationData::default();
+
+        // Now discovery drops `b1` and adds `b2`: tick 2 prunes `b1` from all
+        // 5 stores (CircuitStates, SlowStart, BackendStats, InflightCounts,
+        // BackendAddressCache).
+        disc_fail.store(false, Ordering::Relaxed);
+        *disc_body.lock() = format!(r#"["{b2}"]"#);
+        task.execute(2).await.unwrap();
+        wait_idle().await;
+
+        let cb = dynamic_up.circuit_breaker_states.as_ref().unwrap();
+        assert_eq!(0, cb.get_state_code(&b1));
+        assert_eq!(true, cb.get_all_state_codes().is_empty());
+        assert_eq!(
+            0,
+            dynamic_up
+                .backend_stats
+                .as_ref()
+                .unwrap()
+                .get_consecutive_failures(&b1)
+        );
+        assert_eq!(
+            false,
+            dynamic_up
+                .least_conn
+                .as_ref()
+                .unwrap()
+                .counts
+                .contains_key(&b1_addr)
+        );
+        assert_eq!(
+            false,
+            dynamic_up.address_cache.addrs.contains_key(&b1_addr)
+        );
+        assert_eq!(
+            false,
+            dynamic_up
+                .slow_start
+                .as_ref()
+                .unwrap()
+                .states
+                .contains_key(&b1_addr)
+        );
+        assert_eq!(
+            true,
+            dynamic_up
+                .slow_start
+                .as_ref()
+                .unwrap()
+                .states
+                .contains_key(&b2_addr)
+        );
+
+        // Recycled IP (`b1` re-discovered later) must enter SlowStart warming
+        // (`< SLOW_START_FULL_BPS`) rather than bypassing as stale-warm.
+        *disc_body.lock() = format!(r#"["{b1}", "{b2}"]"#);
+        task.execute(3).await.unwrap();
+        wait_idle().await;
+        assert_eq!(
+            true,
+            dynamic_up.slow_start.as_ref().unwrap().ramp_bps(&b1_addr)
+                < SLOW_START_FULL_BPS
+        );
+
+        disc_srv.abort();
     }
 }
