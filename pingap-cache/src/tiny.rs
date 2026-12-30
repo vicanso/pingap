@@ -119,6 +119,7 @@ impl MemoryCache {
             .saturating_mul(PAGE_SIZE)
             .min(usize::from(u16::MAX).saturating_mul(PAGE_SIZE));
         if weight as usize > self.limit || payload_len > max_bytes {
+            self.ufo.remove(&self.hash(key));
             debug!(
                 target: LOG_TARGET,
                 key,
@@ -564,5 +565,54 @@ mod tests {
         let stats = cache.clear_all().await.unwrap();
         assert_eq!(0, stats.fail);
         assert_eq!(true, cache.get("k-2", b"ns").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn test_oversized_replacement_evicts_stale_tiny_ufo_entry() {
+        for mode in [CacheMode::Normal, CacheMode::Compact] {
+            let mem = MemoryCache::new(mode, 4);
+            let small = CacheObject {
+                meta: (Bytes::from_static(b"m0"), Bytes::from_static(b"m1")),
+                body: Bytes::from_static(b"small-v1"),
+            };
+            mem.put("target", small.clone(), small.get_weight());
+            mem.put("keep", small.clone(), small.get_weight());
+            assert_eq!(Some(small.clone()), mem.get("target"));
+
+            // Weight > limit must evict the stale entry under "target".
+            let oversized = CacheObject {
+                body: vec![7u8; 5 * PAGE_SIZE].into(),
+                ..Default::default()
+            };
+            mem.put("target", oversized, 5);
+            assert_eq!(true, mem.get("target").is_none());
+            assert_eq!(Some(small.clone()), mem.get("keep"));
+
+            // Payload bytes > max_bytes (even with spoofed weight <= limit)
+            // must also evict the stale entry.
+            mem.put("target", small.clone(), small.get_weight());
+            assert_eq!(Some(small.clone()), mem.get("target"));
+            let too_many_bytes = CacheObject {
+                meta: (Bytes::from_static(b"m"), Bytes::new()),
+                body: vec![8u8; 4 * PAGE_SIZE].into(),
+            };
+            mem.put("target", too_many_bytes, 4);
+            assert_eq!(true, mem.get("target").is_none());
+            assert_eq!(Some(small), mem.get("keep"));
+        }
+
+        let cache = TinyUfoCache::new(CacheMode::Normal, 4);
+        let initial = CacheObject {
+            meta: (Bytes::from_static(b"m0"), Bytes::from_static(b"m1")),
+            body: Bytes::from_static(b"initial"),
+        };
+        cache.put("k", b"ns", initial.clone()).await.unwrap();
+        assert_eq!(Some(initial), cache.get("k", b"ns").await.unwrap());
+        let replacement = CacheObject {
+            body: vec![9u8; 5 * PAGE_SIZE].into(),
+            ..Default::default()
+        };
+        cache.put("k", b"ns", replacement).await.unwrap();
+        assert_eq!(true, cache.get("k", b"ns").await.unwrap().is_none());
     }
 }

@@ -1995,11 +1995,34 @@ pub fn is_hit_read_to_the_end(hit: &(dyn Any + Send + Sync)) -> bool {
         || hit.downcast_ref::<DiskHit>().is_some_and(|hit| hit.done)
 }
 
+fn resolve_seek_range(
+    body_len: usize,
+    start: usize,
+    end: Option<usize>,
+) -> Result<(usize, usize)> {
+    if start >= body_len {
+        return Err(Error::Invalid {
+            message: format!("seek start out of range {start} >= {body_len}"),
+        });
+    }
+    let range_end = match end {
+        Some(end) if end < start => {
+            return Err(Error::Invalid {
+                message: format!("seek end {end} < start {start}"),
+            });
+        },
+        Some(end) => body_len.min(end),
+        None => body_len,
+    };
+    Ok((start, range_end))
+}
+
 impl CompleteHit {
     /// The next piece of what is asked for, `None` once all of it has
-    /// been handed out. A body of nothing is one empty piece.
+    /// been handed out.
     fn get(&mut self) -> Option<Bytes> {
-        if self.done {
+        if self.done || self.range_start >= self.range_end {
+            self.done = true;
             return None;
         }
         let end = self
@@ -2012,19 +2035,10 @@ impl CompleteHit {
     }
 
     fn seek(&mut self, start: usize, end: Option<usize>) -> Result<()> {
-        if start >= self.body.len() {
-            return Err(Error::Invalid {
-                message: format!(
-                    "seek start out of range {start} >= {}",
-                    self.body.len()
-                ),
-            });
-        }
-        self.range_start = start;
-        if let Some(end) = end {
-            // end over the actual last byte is allowed, we just need to return the actual bytes
-            self.range_end = std::cmp::min(self.body.len(), end);
-        }
+        let (range_start, range_end) =
+            resolve_seek_range(self.body.len(), start, end)?;
+        self.range_start = range_start;
+        self.range_end = range_end;
         // seek resets read so that one handler can be used for multiple ranges
         self.done = false;
         Ok(())
@@ -2106,17 +2120,10 @@ impl DiskHit {
     }
 
     fn seek_range(&mut self, start: usize, end: Option<usize>) -> Result<()> {
-        if start >= self.body_len {
-            return Err(Error::Invalid {
-                message: format!(
-                    "seek start out of range {start} >= {}",
-                    self.body_len
-                ),
-            });
-        }
-        self.range_start = start;
-        self.range_end =
-            end.map_or(self.range_end, |e| std::cmp::min(self.body_len, e));
+        let (range_start, range_end) =
+            resolve_seek_range(self.body_len, start, end)?;
+        self.range_start = range_start;
+        self.range_end = range_end;
         self.buffered = Bytes::new();
         #[cfg(not(unix))]
         {
@@ -2434,6 +2441,12 @@ impl HandleMiss for ObjectMissHandler {
     async fn finish(mut self: Box<Self>) -> pingora::Result<MissFinishType> {
         if self.discarded || self.exceeds_max_cacheable_bytes(0) {
             self.discard_buffering();
+            let _ = self.cache.remove(&self.key, &self.namespace).await;
+            if let Some(index) = &self.meta_index {
+                let ns =
+                    std::str::from_utf8(&self.namespace).unwrap_or_default();
+                index.remove(ns, &self.key);
+            }
             debug!(
                 target: LOG_TARGET,
                 key = self.key,
@@ -2827,18 +2840,15 @@ mod tests {
         assert_eq!(3, pieces.len());
         assert_eq!(content[1000..140_000].to_vec(), pieces.concat());
 
-        // Nothing at all is one piece of nothing, as it was.
+        // Empty body yields None immediately and marks the hit as done.
         let mut empty: HitHandler = Box::new(CompleteHit {
             body: Bytes::new(),
             done: false,
             range_start: 0,
             range_end: 0,
         });
-        assert_eq!(
-            Some(0),
-            empty.read_body().await.unwrap().map(|piece| piece.len())
-        );
         assert_eq!(true, empty.read_body().await.unwrap().is_none());
+        assert_eq!(true, is_hit_read_to_the_end(empty.as_any()));
     }
 
     /// The storage says when the piece it has handed out was the last:
@@ -2864,7 +2874,7 @@ mod tests {
         assert_eq!(true, handle.read_body().await.unwrap().is_some());
         assert_eq!(true, is_hit_read_to_the_end(handle.as_any()));
 
-        // A body of nothing ends with its one empty piece.
+        // A body of nothing marks done on its first read.
         let mut empty: HitHandler = Box::new(CompleteHit {
             body: Bytes::new(),
             done: false,
@@ -2872,7 +2882,7 @@ mod tests {
             range_end: 0,
         });
         assert_eq!(false, is_hit_read_to_the_end(empty.as_any()));
-        assert_eq!(true, empty.read_body().await.unwrap().is_some());
+        assert_eq!(true, empty.read_body().await.unwrap().is_none());
         assert_eq!(true, is_hit_read_to_the_end(empty.as_any()));
 
         // What is no handler of this storage is not known to have ended.
@@ -3284,7 +3294,7 @@ mod tests {
         assert_eq!(&content[149_990..], tail.as_ref());
         assert_eq!(true, handle.read_body().await.unwrap().is_none());
 
-        // Leaving end unset keeps existing range_end, and out-of-range start fails.
+        // Leaving end unset resets range_end to body_len, and out-of-range start fails.
         handle.seek(149_995, None).unwrap();
         let tail2 = handle.read_body().await.unwrap().unwrap();
         assert_eq!(&content[149_995..], tail2.as_ref());
@@ -3918,7 +3928,7 @@ mod tests {
         assert_eq!(true, HandleHit::can_seek(&empty_hit));
         assert_eq!(true, HandleHit::seek(&mut empty_hit, 0, None).is_err());
         let first_piece = empty_hit.read_body().await.unwrap();
-        assert_eq!(Some(Bytes::new()), first_piece);
+        assert_eq!(None, first_piece);
         assert_eq!(true, is_hit_read_to_the_end(&empty_hit));
         assert_eq!(None, empty_hit.read_body().await.unwrap());
 
@@ -4075,5 +4085,177 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn test_object_miss_handler_discard_removes_stale_cached_entry() {
+        use pingora::cache::{CacheKey, CacheMeta, Storage};
+        use pingora::http::ResponseHeader;
+
+        let span = pingora::cache::trace::Span::inactive().handle();
+        let now = SystemTime::now();
+        let storage = Arc::new(TinyUfoCache::new(CacheMode::Normal, 2));
+        let http_cache: &'static HttpCache = Box::leak(Box::new(
+            HttpCache::new(None, storage.clone(), (2 * PAGE_SIZE) as u64),
+        ));
+
+        let key = CacheKey::new("nsGET:example.com/stale-replacement", "ns");
+        let resp = ResponseHeader::build(200, None).unwrap();
+        let meta =
+            CacheMeta::new(now + Duration::from_secs(60), now, 0, 0, resp);
+
+        // 1. Seed a small valid entry and verify it is cached and indexed.
+        let mut miss_small = http_cache
+            .get_miss_handler(&key, &meta, &span)
+            .await
+            .unwrap();
+        miss_small
+            .write_body(Bytes::from_static(b"small-v1"), true)
+            .await
+            .unwrap();
+        miss_small.finish().await.unwrap();
+        assert_eq!(
+            true,
+            http_cache.lookup(&key, &span).await.unwrap().is_some()
+        );
+        assert_eq!(true, http_cache.meta_index.contains("ns", &key.combined()));
+
+        // 2. Replace with an oversized response without Content-Length that
+        //    spills past max_cacheable_bytes during write_body -> stale entry evicted.
+        let mut miss_stream_oversized = http_cache
+            .get_miss_handler(&key, &meta, &span)
+            .await
+            .unwrap();
+        miss_stream_oversized
+            .write_body(Bytes::from(vec![5u8; 3 * PAGE_SIZE]), true)
+            .await
+            .unwrap();
+        match miss_stream_oversized.finish().await.unwrap() {
+            MissFinishType::Created(size) => assert_eq!(0, size),
+            _ => panic!("expected MissFinishType::Created(0)"),
+        }
+        assert_eq!(
+            true,
+            http_cache.lookup(&key, &span).await.unwrap().is_none()
+        );
+        assert_eq!(
+            false,
+            http_cache.meta_index.contains("ns", &key.combined())
+        );
+
+        // 3. Re-seed and replace with known oversized Content-Length -> evicted upfront on finish.
+        let mut miss_small_again = http_cache
+            .get_miss_handler(&key, &meta, &span)
+            .await
+            .unwrap();
+        miss_small_again
+            .write_body(Bytes::from_static(b"small-v2"), true)
+            .await
+            .unwrap();
+        miss_small_again.finish().await.unwrap();
+        assert_eq!(
+            true,
+            http_cache.lookup(&key, &span).await.unwrap().is_some()
+        );
+
+        let mut big_cl_resp = ResponseHeader::build(200, None).unwrap();
+        big_cl_resp
+            .insert_header("content-length", (4 * PAGE_SIZE).to_string())
+            .unwrap();
+        let big_cl_meta = CacheMeta::new(
+            now + Duration::from_secs(60),
+            now,
+            0,
+            0,
+            big_cl_resp,
+        );
+        let miss_cl_oversized = http_cache
+            .get_miss_handler(&key, &big_cl_meta, &span)
+            .await
+            .unwrap();
+        match miss_cl_oversized.finish().await.unwrap() {
+            MissFinishType::Created(size) => assert_eq!(0, size),
+            _ => panic!("expected MissFinishType::Created(0)"),
+        }
+        assert_eq!(
+            true,
+            http_cache.lookup(&key, &span).await.unwrap().is_none()
+        );
+        assert_eq!(
+            false,
+            http_cache.meta_index.contains("ns", &key.combined())
+        );
+    }
+
+    #[tokio::test]
+    async fn test_complete_hit_and_disk_hit_seek_bounds_and_multi_seek() {
+        let payload = b"0123456789abcdefghijklmnopqrstuvwxyz".to_vec();
+
+        // 1. CompleteHit multi-seek with None resets range_end, rejects end < start,
+        //    and handles empty/out-of-bounds range_start >= range_end safely.
+        let mut complete = CompleteHit {
+            body: Bytes::from(payload.clone()),
+            done: false,
+            range_start: 0,
+            range_end: payload.len(),
+        };
+        complete.seek(0, Some(5)).unwrap();
+        assert_eq!(Some(Bytes::from_static(b"01234")), complete.get());
+        assert_eq!(None, complete.get());
+
+        // Subsequent seek with `end: None` resets `range_end` to `body.len()`.
+        complete.seek(10, None).unwrap();
+        assert_eq!(payload.len(), complete.range_end);
+        assert_eq!(
+            Some(Bytes::from_static(b"abcdefghijklmnopqrstuvwxyz")),
+            complete.get()
+        );
+        assert_eq!(None, complete.get());
+
+        // `end < start` returns Err(Invalid) and preserves prior state.
+        assert_eq!(true, complete.seek(8, Some(4)).is_err());
+        assert_eq!(true, complete.done);
+        assert_eq!(payload.len(), complete.range_end);
+
+        // Zero-length range `start == end` completes cleanly without slicing panic.
+        complete.seek(5, Some(5)).unwrap();
+        assert_eq!(None, complete.get());
+        assert_eq!(true, complete.done);
+
+        // Defensive guard on manual out-of-order range_start >= range_end.
+        complete.done = false;
+        complete.range_start = 12;
+        complete.range_end = 8;
+        assert_eq!(None, complete.get());
+        assert_eq!(true, complete.done);
+
+        // 2. DiskHit multi-seek with None resets range_end and rejects end < start.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("disk-multi-seek.bin");
+        let prefix = b"HDR";
+        let mut disk_bytes = Vec::from(prefix.as_slice());
+        disk_bytes.extend_from_slice(&payload);
+        std::fs::write(&path, &disk_bytes).unwrap();
+
+        let mut disk = DiskHit::new(path, prefix.len() as u64, payload.len());
+        disk.seek_range(0, Some(5)).unwrap();
+        assert_eq!(
+            Some(Bytes::from_static(b"01234")),
+            disk.read_body().await.unwrap()
+        );
+        assert_eq!(None, disk.read_body().await.unwrap());
+
+        disk.seek_range(10, None).unwrap();
+        assert_eq!(payload.len(), disk.range_end);
+        assert_eq!(
+            Some(Bytes::from_static(b"abcdefghijklmnopqrstuvwxyz")),
+            disk.read_body().await.unwrap()
+        );
+        assert_eq!(None, disk.read_body().await.unwrap());
+
+        assert_eq!(true, disk.seek_range(8, Some(4)).is_err());
+        disk.seek_range(5, Some(5)).unwrap();
+        assert_eq!(None, disk.read_body().await.unwrap());
+        assert_eq!(true, disk.done);
     }
 }
