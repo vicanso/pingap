@@ -384,6 +384,9 @@ fn lookup_domain_certificates(
         other: certificates.get(name).cloned(),
         rsa: certificates.get(&certificate_key(name, true)).cloned(),
     };
+    let Some(sni) = normalize_lookup_sni(sni) else {
+        return CertificatePair::default();
+    };
     let lower;
     let sni = if sni.bytes().any(|byte| byte.is_ascii_uppercase()) {
         lower = sni.to_ascii_lowercase();
@@ -530,6 +533,14 @@ pub trait CertificateProvider: Send + Sync {
     }
 }
 
+/// Normalizes an SNI or domain label by trimming ASCII whitespace and stripping
+/// at most one trailing DNS root dot (`example.com.` -> `example.com`). Empty
+/// values and double trailing dots (`example.com..`, `.`) return `None`.
+pub(crate) fn normalize_lookup_sni(sni: &str) -> Option<&str> {
+    let sni = pingap_core::strip_root_label(sni.trim());
+    (!sni.is_empty() && !sni.ends_with('.')).then_some(sni)
+}
+
 /// Resolves the effective [`ClientAuthPolicy`] for `host_or_sni` (normalized
 /// lowercase with at most one trailing root dot stripped; empty, missing, or
 /// still-dot-terminated values map to `"*"`) by checking per-certificate
@@ -540,8 +551,7 @@ pub(crate) fn resolve_host_client_auth(
     host_or_sni: Option<&str>,
 ) -> ClientAuthPolicy {
     let raw = host_or_sni
-        .map(|s| pingap_core::strip_root_label(s.trim()))
-        .filter(|s| !s.is_empty() && !s.ends_with('.'))
+        .and_then(normalize_lookup_sni)
         .unwrap_or(DEFAULT_SERVER_NAME);
     let lower;
     let key = if raw.bytes().any(|b| b.is_ascii_uppercase()) {
@@ -567,8 +577,8 @@ fn certificate_domain_keys(
         keys.extend(
             value
                 .split(',')
-                .map(|s| s.trim().trim_end_matches('.').to_ascii_lowercase())
-                .filter(|s| !s.is_empty()),
+                .filter_map(normalize_lookup_sni)
+                .map(str::to_ascii_lowercase),
         );
     } else if let Some(tls_cert) = conf
         .tls_cert
@@ -584,9 +594,9 @@ fn certificate_domain_keys(
     {
         keys.extend(
             info.domains
-                .into_iter()
-                .map(|s| s.trim().trim_end_matches('.').to_ascii_lowercase())
-                .filter(|s| !s.is_empty()),
+                .iter()
+                .filter_map(|s| normalize_lookup_sni(s))
+                .map(str::to_ascii_lowercase),
         );
     }
     if conf.is_default.unwrap_or_default() {

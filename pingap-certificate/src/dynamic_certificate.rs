@@ -64,20 +64,26 @@ pub fn set_acme_alpn_cert(
     cert_pem: &[u8],
     key_pem: &[u8],
 ) -> Result<()> {
+    let domain =
+        crate::normalize_lookup_sni(domain).ok_or_else(|| Error::Invalid {
+            category: "acme_alpn".to_string(),
+            message: format!("invalid ACME TLS-ALPN-01 domain `{domain}`"),
+        })?;
     let loaded = LoadedCertificate::from_pem(&[cert_pem.to_vec()], key_pem)?;
-    ACME_ALPN_CERTS
-        .insert(domain.trim().to_ascii_lowercase(), Arc::new(loaded));
+    ACME_ALPN_CERTS.insert(domain.to_ascii_lowercase(), Arc::new(loaded));
     Ok(())
 }
 
 /// Removes any active ACME TLS-ALPN-01 challenge certificate for `domain`.
 pub fn remove_acme_alpn_cert(domain: &str) {
-    ACME_ALPN_CERTS.remove(&domain.trim().to_ascii_lowercase());
+    if let Some(domain) = crate::normalize_lookup_sni(domain) {
+        ACME_ALPN_CERTS.remove(&domain.to_ascii_lowercase());
+    }
 }
 
 #[cfg(feature = "openssl")]
 fn get_acme_alpn_cert(domain: &str) -> Option<Arc<LoadedCertificate>> {
-    let trimmed = domain.trim();
+    let trimmed = crate::normalize_lookup_sni(domain)?;
     if !trimmed.bytes().any(|byte| byte.is_ascii_uppercase()) {
         return ACME_ALPN_CERTS
             .get(trimmed)
@@ -111,10 +117,7 @@ fn find_alpn_protocol<'a>(
 
 #[cfg(feature = "openssl")]
 fn normalize_sni_digest(sni: Option<&str>) -> Option<[u8; 32]> {
-    let sni = sni?.trim().trim_end_matches('.');
-    if sni.is_empty() {
-        return None;
-    }
+    let sni = crate::normalize_lookup_sni(sni?)?;
     use sha2::Digest;
     if !sni.bytes().any(|byte| byte.is_ascii_uppercase()) {
         return Some(sha2::Sha256::digest(sni.as_bytes()).into());
@@ -377,10 +380,13 @@ fn update_certificates_with_local_ca_dir(
         let mut has_ip_domain = false;
         // `a.example.com,` names one domain, not that and none.
         for domain in domains_to_serve.iter().filter(|d| !d.is_empty()) {
+            let Some(domain) = crate::normalize_lookup_sni(domain) else {
+                continue;
+            };
             if parse_ip_literal(domain).is_some() {
                 has_ip_domain = true;
             }
-            let key = certificate_key(&domain.to_lowercase(), is_rsa);
+            let key = certificate_key(&domain.to_ascii_lowercase(), is_rsa);
             held |= claim(&mut dynamic_certs, key, &cert_arc);
         }
 
@@ -1274,7 +1280,7 @@ fn select_provider_certificates_for_handshake(
     provider: &dyn CertificateProvider,
     raw_sni: Option<&str>,
 ) -> [Option<Arc<LoadedCertificate>>; 2] {
-    let sni_opt = raw_sni.filter(|s| !s.is_empty());
+    let sni_opt = raw_sni.and_then(crate::normalize_lookup_sni);
     let lookup = sni_opt.unwrap_or(DEFAULT_SERVER_NAME);
     let lower;
     let lookup = if lookup.bytes().any(|byte| byte.is_ascii_uppercase()) {
@@ -2990,6 +2996,14 @@ aqcrKJfS+xaKWxXPiNlpBMG5
             true,
             get_acme_alpn_cert("ALPN-UNIT.EXAMPLE.TEST").is_some()
         );
+        assert_eq!(
+            true,
+            get_acme_alpn_cert("ALPN-UNIT.EXAMPLE.TEST.").is_some()
+        );
+        assert_eq!(
+            true,
+            get_acme_alpn_cert("alpn-unit.example.test..").is_none()
+        );
 
         let wire = b"\x02h2\x0aacme-tls/1\x08http/1.1";
         assert_eq!(
@@ -3003,6 +3017,22 @@ aqcrKJfS+xaKWxXPiNlpBMG5
 
         remove_acme_alpn_cert(domain);
         assert_eq!(true, get_acme_alpn_cert(domain).is_none());
+
+        set_acme_alpn_cert(
+            "alpn-root.example.test.",
+            cert_pem.as_bytes(),
+            key_pem.as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            true,
+            get_acme_alpn_cert("alpn-root.example.test").is_some()
+        );
+        remove_acme_alpn_cert("alpn-root.example.test.");
+        assert_eq!(
+            true,
+            get_acme_alpn_cert("alpn-root.example.test").is_none()
+        );
     }
 
     #[cfg(feature = "openssl")]
@@ -5621,5 +5651,441 @@ aqcrKJfS+xaKWxXPiNlpBMG5
             std::ptr::from_ref(&*cache.get_or_try_build_acme().unwrap())
                 as usize
         );
+    }
+
+    fn make_self_signed_leaf_cert(
+        domain: &str,
+        serial: u64,
+    ) -> (String, String, Vec<u8>) {
+        let mut params =
+            rcgen::CertificateParams::new(vec![domain.to_string()]).unwrap();
+        params.serial_number = Some(rcgen::SerialNumber::from(serial));
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        (cert.pem(), key.serialize_pem(), cert.der().to_vec())
+    }
+
+    #[cfg(feature = "openssl")]
+    #[test]
+    fn test_openssl_trailing_dot_sni_mtls_and_cert_selection_alignment() {
+        use crate::{ClientAuthPolicy, ListenerClientAuth};
+        use pingora::protocols::l4::stream::Stream as L4Stream;
+        use pingora::protocols::tls::server::handshake_with_callback;
+        use pingora::tls::pkey::PKey;
+        use pingora::tls::ssl::{
+            SslAcceptor, SslConnector, SslMethod, SslVerifyMode,
+        };
+        use pingora::tls::x509::X509;
+        use tokio::io::AsyncWriteExt;
+
+        let fixture = build_mtls_crl_fixture();
+        let (default_pem, default_key, default_der) =
+            make_self_signed_leaf_cert("default.example.com", 10);
+        let (public_pem, public_key, public_der) =
+            make_self_signed_leaf_cert("public.example.com", 20);
+        let (api_pem, api_key, api_der) =
+            make_self_signed_leaf_cert("api.example.com", 30);
+
+        let configs = HashMap::from([
+            (
+                "default".to_string(),
+                CertificateConf {
+                    is_default: Some(true),
+                    tls_cert: Some(default_pem),
+                    tls_key: Some(default_key),
+                    ..Default::default()
+                },
+            ),
+            (
+                "public".to_string(),
+                CertificateConf {
+                    domains: Some("public.example.com".to_string()),
+                    tls_cert: Some(public_pem),
+                    tls_key: Some(public_key),
+                    tls_client_auth: Some("none".to_string()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "api".to_string(),
+                CertificateConf {
+                    // Configured with an FQDN trailing root dot.
+                    domains: Some("api.example.com.".to_string()),
+                    tls_cert: Some(api_pem),
+                    tls_key: Some(api_key),
+                    tls_client_auth: Some("none".to_string()),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let (certs, errors) = parse_certificates(&configs);
+        assert_eq!(true, errors.is_empty(), "{errors:?}");
+        let provider = Arc::new(Store(certs));
+        let listener_policy = ClientAuthPolicy::from_listener(
+            "web",
+            Some(&fixture.ca_pem),
+            Some("require"),
+            None,
+        )
+        .unwrap();
+        let req_token = listener_policy.policy_token();
+        let global = GlobalCertificate::new(provider)
+            .with_listener_auth(ListenerClientAuth::new(listener_policy));
+        let mut tls_settings = global
+            .new_tls_settings(&TlsSettingParams {
+                server_name: "web".to_string(),
+                enabled_h2: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let acceptor = std::mem::replace(
+            &mut *tls_settings,
+            SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap(),
+        )
+        .build();
+
+        let build_client = |with_cert: bool| {
+            let mut builder = SslConnector::builder(SslMethod::tls()).unwrap();
+            builder.set_verify(SslVerifyMode::NONE);
+            if with_cert {
+                let cert =
+                    X509::from_pem(fixture.valid_cert_pem.as_bytes()).unwrap();
+                let pkey = PKey::private_key_from_pem(
+                    fixture.valid_key_pem.as_bytes(),
+                )
+                .unwrap();
+                builder.set_certificate(&cert).unwrap();
+                builder.set_private_key(&pkey).unwrap();
+            }
+            builder.build()
+        };
+        let no_cert_client = build_client(false);
+        let mtls_client = build_client(true);
+
+        let connect = |sni: &str, client: &SslConnector| {
+            let acceptor = acceptor.clone();
+            let global = global.clone();
+            let client = client.clone();
+            let sni = sni.to_string();
+            async move {
+                let listener =
+                    tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let server = tokio::spawn(async move {
+                    let (tcp_stream, _) = listener.accept().await.unwrap();
+                    match handshake_with_callback(
+                        &acceptor,
+                        L4Stream::from(tcp_stream),
+                        &global,
+                    )
+                    .await
+                    {
+                        Ok(mut tls) => {
+                            let info = tls.ssl_digest().and_then(|d| {
+                                d.extension.get::<TlsHandshakeInfo>().cloned()
+                            });
+                            let _ = tls.write_all(b"ok").await;
+                            let _ = tls.flush().await;
+                            let _ = tls.shutdown().await;
+                            (true, info)
+                        },
+                        Err(_) => (false, None),
+                    }
+                });
+                let cli = tokio::task::spawn_blocking(move || {
+                    use std::io::Read;
+
+                    let cfg = client.configure().unwrap();
+                    let ssl = cfg.into_ssl(&sni).unwrap();
+                    let tcp = std::net::TcpStream::connect(addr).unwrap();
+                    match ssl.connect(tcp) {
+                        Ok(mut tls) => {
+                            let der = tls
+                                .ssl()
+                                .peer_certificate()
+                                .and_then(|c| c.to_der().ok())
+                                .unwrap_or_default();
+                            let mut buf = [0u8; 2];
+                            let ok = tls.read_exact(&mut buf).is_ok()
+                                && &buf == b"ok";
+                            let _ = tls.shutdown();
+                            (ok, der)
+                        },
+                        Err(_) => (false, Vec::new()),
+                    }
+                });
+                let (srv_ok, info) = server.await.unwrap();
+                let (cli_ok, der) = cli.await.unwrap();
+                (srv_ok && cli_ok, info, der)
+            }
+        };
+
+        tokio_test::block_on(async {
+            // `public.example.com.` gets `tls_client_auth = "none"` AND
+            // serves `public`'s cert (never falling back to default `*`).
+            let (ok, info, der) =
+                connect("public.example.com.", &no_cert_client).await;
+            assert_eq!(true, ok);
+            assert_eq!(TlsHandshakeState::NONE, info.unwrap().state);
+            assert_eq!(public_der, der);
+
+            // `domains = "api.example.com."` serves normal `api.example.com`
+            // handshakes and FQDN `API.EXAMPLE.COM.` handshakes alike.
+            let (ok, info, der) =
+                connect("api.example.com", &no_cert_client).await;
+            assert_eq!(true, ok);
+            assert_eq!(TlsHandshakeState::NONE, info.unwrap().state);
+            assert_eq!(api_der, der);
+
+            let (ok, info, der) =
+                connect("API.EXAMPLE.COM.", &no_cert_client).await;
+            assert_eq!(true, ok);
+            assert_eq!(TlsHandshakeState::NONE, info.unwrap().state);
+            assert_eq!(api_der, der);
+
+            // Double trailing dot (`public.example.com..`) is rejected to
+            // `*` in BOTH policy resolution and certificate selection.
+            let (ok, _, _) =
+                connect("public.example.com..", &no_cert_client).await;
+            assert_eq!(false, ok);
+
+            let (ok, info, der) =
+                connect("public.example.com..", &mtls_client).await;
+            assert_eq!(true, ok);
+            assert_eq!(
+                req_token.with_client_cert_verified(true),
+                info.unwrap().state
+            );
+            assert_eq!(default_der, der);
+        });
+    }
+
+    #[cfg(feature = "tls-rustls")]
+    #[test]
+    fn test_rustls_trailing_dot_sni_mtls_and_cert_selection_alignment() {
+        use crate::{
+            ClientAuthPolicy, ListenerClientAuth, TlsAccessError,
+            resolve_host_client_auth,
+        };
+        use pingora::protocols::l4::stream::Stream as L4Stream;
+        use pingora::tls::ClientConfig;
+        use rustls::SignatureScheme;
+        use rustls::client::danger::{
+            HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
+        };
+        use rustls_pki_types::{CertificateDer, ServerName};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        #[derive(Debug)]
+        struct CaptureVerifier(std::sync::Mutex<Option<Vec<u8>>>);
+        impl ServerCertVerifier for CaptureVerifier {
+            fn verify_server_cert(
+                &self,
+                end_entity: &CertificateDer<'_>,
+                _intermediates: &[CertificateDer<'_>],
+                _server_name: &ServerName<'_>,
+                _ocsp_response: &[u8],
+                _now: rustls_pki_types::UnixTime,
+            ) -> std::result::Result<ServerCertVerified, rustls::Error>
+            {
+                *self.0.lock().unwrap() = Some(end_entity.to_vec());
+                Ok(ServerCertVerified::assertion())
+            }
+            fn verify_tls12_signature(
+                &self,
+                _message: &[u8],
+                _cert: &CertificateDer<'_>,
+                _dss: &rustls::DigitallySignedStruct,
+            ) -> std::result::Result<HandshakeSignatureValid, rustls::Error>
+            {
+                Ok(HandshakeSignatureValid::assertion())
+            }
+            fn verify_tls13_signature(
+                &self,
+                _message: &[u8],
+                _cert: &CertificateDer<'_>,
+                _dss: &rustls::DigitallySignedStruct,
+            ) -> std::result::Result<HandshakeSignatureValid, rustls::Error>
+            {
+                Ok(HandshakeSignatureValid::assertion())
+            }
+            fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+                vec![
+                    SignatureScheme::ECDSA_NISTP256_SHA256,
+                    SignatureScheme::ECDSA_NISTP384_SHA384,
+                    SignatureScheme::RSA_PSS_SHA256,
+                    SignatureScheme::RSA_PKCS1_SHA256,
+                ]
+            }
+        }
+
+        crate::install_default_crypto_provider();
+        let fixture = build_mtls_crl_fixture();
+        let (default_pem, default_key, default_der) =
+            make_self_signed_leaf_cert("default.example.com", 11);
+        let (public_pem, public_key, public_der) =
+            make_self_signed_leaf_cert("public.example.com", 21);
+        let (api_pem, api_key, api_der) =
+            make_self_signed_leaf_cert("api.example.com", 31);
+
+        let configs = HashMap::from([
+            (
+                "default".to_string(),
+                CertificateConf {
+                    is_default: Some(true),
+                    tls_cert: Some(default_pem),
+                    tls_key: Some(default_key),
+                    ..Default::default()
+                },
+            ),
+            (
+                "public".to_string(),
+                CertificateConf {
+                    domains: Some("public.example.com".to_string()),
+                    tls_cert: Some(public_pem),
+                    tls_key: Some(public_key),
+                    ..Default::default()
+                },
+            ),
+            (
+                "api".to_string(),
+                CertificateConf {
+                    domains: Some("api.example.com.".to_string()),
+                    tls_cert: Some(api_pem),
+                    tls_key: Some(api_key),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let (base_certs, errors) = parse_certificates(&configs);
+        assert_eq!(true, errors.is_empty(), "{errors:?}");
+        let mut override_certs = base_certs.clone();
+        for key in ["public.example.com", "api.example.com"] {
+            let mut cert = override_certs
+                .get(key)
+                .expect("indexed domain")
+                .as_ref()
+                .clone();
+            cert.client_auth = Some(ClientAuthPolicy::disabled());
+            override_certs.insert(key.to_string(), Arc::new(cert));
+        }
+        let provider = Store(override_certs);
+        let listener_policy = ClientAuthPolicy::from_listener(
+            "web",
+            Some(&fixture.ca_pem),
+            Some("require"),
+            None,
+        )
+        .unwrap();
+        let listener_auth = ListenerClientAuth::new(listener_policy.clone());
+
+        let selected_der = |raw_sni: Option<&str>| {
+            select_provider_certificates_for_handshake(&provider, raw_sni)
+                .into_iter()
+                .flatten()
+                .next()
+                .map(|c| c.certified_key().cert[0].to_vec())
+        };
+
+        // Trailing single dot aligns certificate selection and client-auth policy.
+        assert_eq!(Some(public_der), selected_der(Some("public.example.com.")));
+        assert_eq!(
+            ClientAuthPolicy::disabled().policy_token(),
+            resolve_host_client_auth(
+                &provider,
+                &listener_policy,
+                Some("public.example.com."),
+            )
+            .policy_token()
+        );
+        assert_eq!(
+            Ok(()),
+            listener_auth.verify_handshake(
+                &provider,
+                TlsHandshakeState::NONE,
+                || Some("public.example.com."),
+            )
+        );
+
+        // FQDN-indexed certificate (`api.example.com.`) matches standard SNI.
+        assert_eq!(
+            Some(api_der.clone()),
+            selected_der(Some("api.example.com"))
+        );
+        assert_eq!(
+            Some(api_der.clone()),
+            selected_der(Some("API.EXAMPLE.COM."))
+        );
+
+        // Double trailing dot falls back to `*` in both selection and mTLS policy.
+        assert_eq!(
+            Some(default_der),
+            selected_der(Some("public.example.com.."))
+        );
+        assert_eq!(
+            listener_policy.policy_token(),
+            resolve_host_client_auth(
+                &provider,
+                &listener_policy,
+                Some("public.example.com.."),
+            )
+            .policy_token()
+        );
+        assert_eq!(
+            Err(TlsAccessError::ClientAuthRejected),
+            listener_auth.verify_handshake(
+                &provider,
+                TlsHandshakeState::NONE,
+                || Some("public.example.com.."),
+            )
+        );
+
+        // Verify real rustls loopback handshake picks the `api.example.com.` cert for `api.example.com`.
+        let global = GlobalCertificate::new(Arc::new(Store(base_certs)));
+        let tls_settings = global
+            .new_tls_settings(&TlsSettingParams {
+                server_name: "web".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        let acceptor = Arc::new(tls_settings.build());
+
+        tokio_test::block_on(async {
+            let listener =
+                tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                let (tcp_stream, _) = listener.accept().await.unwrap();
+                let mut tls = acceptor
+                    .tls_handshake(L4Stream::from(tcp_stream))
+                    .await
+                    .unwrap();
+                let _ = tls.write_all(b"ok").await;
+                let _ = tls.flush().await;
+            });
+
+            let verifier = Arc::new(CaptureVerifier(Default::default()));
+            let client_cfg = ClientConfig::builder_with_provider(
+                crate::default_crypto_provider(),
+            )
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(verifier.clone())
+            .with_no_client_auth();
+            let connector =
+                pingora::tls::TlsConnector::from(Arc::new(client_cfg));
+            let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let server_name = ServerName::try_from("api.example.com").unwrap();
+            let mut tls = connector
+                .connect(server_name, L4Stream::from(stream))
+                .await
+                .unwrap();
+            let mut buf = [0u8; 2];
+            tls.read_exact(&mut buf).await.unwrap();
+            assert_eq!(b"ok", &buf);
+            srv.await.unwrap();
+            assert_eq!(Some(api_der), verifier.0.lock().unwrap().clone());
+        });
     }
 }

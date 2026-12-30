@@ -82,6 +82,17 @@ fn ensure_crypto_provider() {
 }
 
 /// Updates the certificate for the given name and domains using Let's Encrypt.
+/// Result of an ACME order attempt under distributed locking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OrderOutcome {
+    /// A new certificate was issued and persisted to storage.
+    Renewed,
+    /// Another instance held the distributed renewal lock for this entry.
+    SkippedLockHeld,
+    /// Storage already held a valid matching certificate after lock acquisition.
+    AlreadyFresh,
+}
+
 /// This function will:
 /// 1. Verify the certificate configuration can be addressed for saving
 /// 2. Generate a new certificate from Let's Encrypt
@@ -89,7 +100,7 @@ fn ensure_crypto_provider() {
 async fn update_certificate_lets_encrypt(
     config_manager: Arc<ConfigManager>,
     params: UpdateCertificateParams,
-) -> Result<()> {
+) -> Result<OrderOutcome> {
     // Resolve the certificate conf BEFORE talking to the CA, and treat a miss
     // as an error. `get` addresses the conf by its canonical file
     // (`certificates.toml` / `certificates/<name>.toml`), while the loader
@@ -189,7 +200,7 @@ async fn update_certificate_lets_encrypt(
             name = params.name,
             "acme renewal lock held by another instance, skipping"
         );
-        return Ok(());
+        return Ok(OrderOutcome::SkippedLockHeld);
     };
 
     // Re-check stored certificate after acquiring the lock: another instance
@@ -199,30 +210,7 @@ async fn update_certificate_lets_encrypt(
         .await
         .ok()
         .flatten()
-        .is_some_and(|latest| {
-            let Some(cert_pem) =
-                latest.tls_cert.as_deref().filter(|c| !c.is_empty())
-            else {
-                return false;
-            };
-            let Some(key_pem) =
-                latest.tls_key.as_deref().filter(|k| !k.is_empty())
-            else {
-                return false;
-            };
-            latest.is_acme()
-                && parse_leaf_chain_certificates(cert_pem, key_pem).is_ok_and(
-                    |(parsed, _)| {
-                        parsed.valid(params.buffer_days)
-                            && params.domains.iter().all(|d| {
-                                parsed
-                                    .domains
-                                    .iter()
-                                    .any(|got| got.eq_ignore_ascii_case(d))
-                            })
-                    },
-                )
-        });
+        .is_some_and(|latest| latest.is_acme() && is_usable(&latest, &params));
     if already_fresh {
         info!(
             target: LOG_TARGET,
@@ -230,7 +218,7 @@ async fn update_certificate_lets_encrypt(
             "certificate already renewed by another instance, skipping"
         );
         lock.release().await;
-        return Ok(());
+        return Ok(OrderOutcome::AlreadyFresh);
     }
 
     // get new certificate from lets encrypt
@@ -238,7 +226,9 @@ async fn update_certificate_lets_encrypt(
         new_lets_encrypt(config_manager.clone(), params.clone()).await;
     let store_result = match order_result {
         Ok((pem, key)) => {
-            store_certificate(&config_manager, &params.name, pem, key).await
+            store_certificate(&config_manager, &params.name, pem, key)
+                .await
+                .map(|()| OrderOutcome::Renewed)
         },
         Err(err) => Err(err),
     };
@@ -524,6 +514,19 @@ fn ordered_domains(domains: &str) -> Vec<String> {
 
 /// Whether `conf` holds a certificate that `params` can go on with: one
 /// that parses, is for the same domains, and is not due for renewal.
+fn same_domain_set(wanted: &[String], held: &[String]) -> bool {
+    if wanted.len() != held.len() {
+        return false;
+    }
+    let mut wanted: Vec<String> =
+        wanted.iter().map(|d| d.to_ascii_lowercase()).collect();
+    let mut held: Vec<String> =
+        held.iter().map(|d| d.to_ascii_lowercase()).collect();
+    wanted.sort_unstable();
+    held.sort_unstable();
+    wanted == held
+}
+
 fn is_usable(conf: &CertificateConf, params: &UpdateCertificateParams) -> bool {
     let pem = conf.tls_cert.as_deref().unwrap_or_default();
     let key = conf.tls_key.as_deref().unwrap_or_default();
@@ -533,11 +536,8 @@ fn is_usable(conf: &CertificateConf, params: &UpdateCertificateParams) -> bool {
     let Ok((certificate, _)) = parse_leaf_chain_certificates(pem, key) else {
         return false;
     };
-    let mut wanted = params.domains.clone();
-    let mut held = certificate.domains.clone();
-    wanted.sort();
-    held.sort();
-    wanted == held && certificate.valid(params.buffer_days)
+    same_domain_set(&params.domains, &certificate.domains)
+        && certificate.valid(params.buffer_days)
 }
 
 /// Asks the CA for a certificate and stores it. A field of the task, so
@@ -546,7 +546,8 @@ type Order = Box<
     dyn Fn(
             Arc<ConfigManager>,
             UpdateCertificateParams,
-        ) -> Pin<Box<dyn Future<Output = Result<()>> + Send>>
+        )
+            -> Pin<Box<dyn Future<Output = Result<OrderOutcome>> + Send>>
         + Send
         + Sync,
 >;
@@ -696,13 +697,8 @@ impl LetsEncryptTask {
                 Ok(Some(certificate)) => {
                     // check if certificate is valid or domains changed
                     let needs_renewal = !certificate.valid(item.buffer_days);
-                    let domains_changed = {
-                        let mut sorted_domains = domains.clone();
-                        let mut cert_domains = certificate.domains.clone();
-                        sorted_domains.sort();
-                        cert_domains.sort();
-                        sorted_domains != cert_domains
-                    };
+                    let domains_changed =
+                        !same_domain_set(domains, &certificate.domains);
                     needs_renewal || domains_changed
                 },
                 Ok(None) => true,
@@ -772,12 +768,21 @@ impl LetsEncryptTask {
 
             let ordered =
                 (self.order)(self.config_manager.clone(), item.clone()).await;
-            let installed = match ordered {
-                Ok(()) => self.install_renewed_certificate(item).await,
-                Err(e) => Err(e),
-            };
-            match installed {
-                Ok(()) => self.clear_retry(name),
+            match ordered {
+                Ok(OrderOutcome::Renewed) => {
+                    match self.install_renewed_certificate(item).await {
+                        Ok(()) => self.clear_retry(name),
+                        Err(e) => self.order_failed(item, &e, now).await,
+                    }
+                },
+                Ok(OrderOutcome::SkippedLockHeld) => {},
+                Ok(OrderOutcome::AlreadyFresh) => {
+                    match self.adopt_stored_certificate(item).await {
+                        Ok(true) => self.clear_retry(name),
+                        Ok(false) => {},
+                        Err(e) => self.order_failed(item, &e, now).await,
+                    }
+                },
                 Err(e) => self.order_failed(item, &e, now).await,
             }
         }
@@ -2180,9 +2185,9 @@ async fn new_lets_encrypt(
 mod tests {
     use super::is_valid_challenge_token;
     use super::{
-        HTTP_01_TOKEN_REMARK, LetsEncryptTask, Order, UpdateCertificateParams,
-        WELL_KNOWN_PATH_PREFIX, handle_lets_encrypt, is_http_challenge_path,
-        retry_delay, update_certificate_lets_encrypt,
+        HTTP_01_TOKEN_REMARK, LetsEncryptTask, Order, OrderOutcome,
+        UpdateCertificateParams, WELL_KNOWN_PATH_PREFIX, handle_lets_encrypt,
+        is_http_challenge_path, retry_delay, update_certificate_lets_encrypt,
     };
     use pingap_certificate::{
         CertificateProvider, DynamicCertificates, TlsCertificate, rcgen,
@@ -2332,7 +2337,7 @@ mod tests {
                     .update(Category::Certificate, &params.name, &conf)
                     .await
                     .unwrap();
-                Ok(())
+                Ok(OrderOutcome::Renewed)
             })
         })
     }
@@ -2690,7 +2695,7 @@ mod tests {
                     .update(Category::Certificate, &params.name, &conf)
                     .await
                     .unwrap();
-                Ok(())
+                Ok(OrderOutcome::Renewed)
             })
         })
     }
@@ -3511,7 +3516,7 @@ mod tests {
                     .update(Category::Certificate, &params.name, &conf)
                     .await
                     .unwrap();
-                Ok(())
+                Ok(OrderOutcome::Renewed)
             })
         });
         let fixture = fixture(SITE, short).await;
@@ -4189,7 +4194,7 @@ mod tests {
         // Points at an unreachable CA directory; if the lock were bypassed,
         // this would fail instead of skipping cleanly.
         let result = update_certificate_lets_encrypt(manager, nowhere()).await;
-        assert_eq!(true, result.is_ok(), "{result:?}");
+        assert_eq!(OrderOutcome::SkippedLockHeld, result.unwrap());
     }
 
     #[tokio::test]
@@ -4269,7 +4274,7 @@ mod tests {
             .await
             .unwrap();
         let result = update_certificate_lets_encrypt(manager, nowhere()).await;
-        assert_eq!(true, result.is_ok(), "{result:?}");
+        assert_eq!(OrderOutcome::AlreadyFresh, result.unwrap());
     }
 
     #[test]
@@ -4419,7 +4424,7 @@ mod tests {
         let order_calls_cb = order_calls.clone();
         let order: Order = Box::new(move |_, _| {
             order_calls_cb.fetch_add(1, Ordering::Relaxed);
-            Box::pin(async { Ok(()) })
+            Box::pin(async { Ok(OrderOutcome::Renewed) })
         });
         let task = LetsEncryptTask {
             config_manager: manager.clone(),
@@ -4534,5 +4539,141 @@ mod tests {
         *super::STORED_TOKENS.state.lock().await =
             super::StoredTokensState::default();
         assert_eq!(pingora::ErrorType::HTTPStatus(500), err.etype);
+    }
+
+    #[tokio::test]
+    async fn test_update_certificate_domain_shrink_is_not_already_fresh() {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec![
+            "a.example.com".to_string(),
+            "b.example.com".to_string(),
+        ])
+        .unwrap()
+        .self_signed(&key)
+        .unwrap();
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let manager = Arc::new(
+            new_file_config_manager(&format!(
+                "{}?separation=true",
+                dir.path().to_string_lossy()
+            ))
+            .unwrap(),
+        );
+        let conf = CertificateConf {
+            domains: Some("a.example.com,b.example.com".to_string()),
+            acme: Some("lets_encrypt".to_string()),
+            tls_cert: Some(cert.pem()),
+            tls_key: Some(key.serialize_pem()),
+            ..Default::default()
+        };
+        manager
+            .update(Category::Certificate, "site", &conf)
+            .await
+            .unwrap();
+
+        // Case-insensitive exact match returns AlreadyFresh without hitting CA.
+        let matching = UpdateCertificateParams {
+            domains: vec![
+                "B.EXAMPLE.COM".to_string(),
+                "a.example.com".to_string(),
+            ],
+            ..nowhere()
+        };
+        let result =
+            update_certificate_lets_encrypt(manager.clone(), matching).await;
+        assert_eq!(OrderOutcome::AlreadyFresh, result.unwrap());
+
+        // Shrinking configured domains must NOT satisfy `already_fresh`, so it
+        // proceeds to the CA (which fails here against the unreachable URL).
+        let shrunk = UpdateCertificateParams {
+            domains: vec!["a.example.com".to_string()],
+            ..nowhere()
+        };
+        let err = update_certificate_lets_encrypt(manager, shrunk)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !err.contains("lock") && !err.contains("save_config"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_lets_encrypt_task_skipped_lock_and_already_fresh_outcomes() {
+        // 1. SkippedLockHeld: skips quietly without install, notifications, or retry increment.
+        let skip_order: Order = Box::new(|_, _| {
+            Box::pin(async { Ok(OrderOutcome::SkippedLockHeld) })
+        });
+        let skip_fixture = fixture(SITE, skip_order).await;
+        skip_fixture.task.retries.lock().insert(
+            "site".to_string(),
+            super::Retry {
+                failures: 1,
+                not_before: 0,
+            },
+        );
+        let started_with = skip_fixture.manager.get_current_config();
+        let entry = vec![params()];
+        let news = HashSet::new();
+        assert_eq!(
+            true,
+            skip_fixture
+                .task
+                .update_certificates(0, &started_with, &entry, &news)
+                .await
+                .unwrap()
+        );
+        assert_eq!(1, skip_fixture.orders.load(Ordering::Relaxed));
+        assert_eq!(true, skip_fixture.store.list().is_empty());
+        assert_eq!(true, skip_fixture.notifications.lock().unwrap().is_empty());
+        assert_eq!(
+            Some(1),
+            skip_fixture.task.retry_of("site").map(|r| r.failures)
+        );
+
+        // 2. AlreadyFresh: adopts peer-renewed cert from storage and clears retry quietly.
+        let adopt_order: Order = Box::new(|manager, params| {
+            Box::pin(async move {
+                let mut conf: CertificateConf = manager
+                    .get(Category::Certificate, &params.name)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let (pem, key) = certificate(false);
+                conf.tls_cert = Some(pem);
+                conf.tls_key = Some(key);
+                manager
+                    .update(Category::Certificate, &params.name, &conf)
+                    .await
+                    .unwrap();
+                Ok(OrderOutcome::AlreadyFresh)
+            })
+        });
+        let adopt_fixture = fixture(SITE, adopt_order).await;
+        adopt_fixture.task.retries.lock().insert(
+            "site".to_string(),
+            super::Retry {
+                failures: 2,
+                not_before: 0,
+            },
+        );
+        let started_with = adopt_fixture.manager.get_current_config();
+        assert_eq!(
+            true,
+            adopt_fixture
+                .task
+                .update_certificates(0, &started_with, &entry, &news)
+                .await
+                .unwrap()
+        );
+        assert_eq!(1, adopt_fixture.orders.load(Ordering::Relaxed));
+        assert_eq!(true, adopt_fixture.store.get("example.com").is_some());
+        assert_eq!(true, adopt_fixture.task.retry_of("site").is_none());
+        assert_eq!(
+            true,
+            adopt_fixture.notifications.lock().unwrap().is_empty()
+        );
     }
 }
