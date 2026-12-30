@@ -4302,7 +4302,8 @@ includes = ["srv_frag"]
         .await;
         assert_eq!(-32003, blocked_snap2["error"]["code"], "{blocked_snap2}");
 
-        // 6. Benign non-admin quick_site on existing `web` server & non-security update on `adm` succeed.
+        // 6. Benign non-admin quick_site on existing `web` server succeeds, while
+        // modifying even `remark` on admin location `adm` is blocked by full freeze.
         let qs_ok = parse_tool_json(
             &tool_call(
                 &admin,
@@ -4319,26 +4320,24 @@ includes = ["srv_frag"]
         );
         assert_eq!("web", qs_ok["server"]);
 
-        let adm_remark_ok = parse_tool_json(
-            &tool_call(
-                &admin,
-                rw,
-                "upsert_config",
-                json!({
-                    "category": "location",
-                    "name": "adm",
-                    "config": {
-                        "host": "admin.internal",
-                        "path": "/admin",
-                        "match_methods": ["GET", "POST"],
-                        "match_headers": ["X-Gate: 1"],
-                        "plugins": ["ip_allow", "my_admin"],
-                        "remark": "updated remark"
-                    }
-                }),
-            )
-            .await,
-        );
-        assert_eq!(true, adm_remark_ok["saved"]);
+        let adm_remark_err = tool_call(
+            &admin,
+            rw,
+            "upsert_config",
+            json!({
+                "category": "location",
+                "name": "adm",
+                "config": {
+                    "host": "admin.internal",
+                    "path": "/admin",
+                    "match_methods": ["GET", "POST"],
+                    "match_headers": ["X-Gate: 1"],
+                    "plugins": ["ip_allow", "my_admin"],
+                    "remark": "updated remark"
+                }
+            }),
+        )
+        .await;
+        assert_eq!(-32003, adm_remark_err["error"]["code"], "{adm_remark_err}");
     }
 }

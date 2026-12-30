@@ -17,8 +17,8 @@
 use super::admin::{ErrorResponse, get_request_body};
 use http::StatusCode;
 use pingap_config::{
-    CertificateConf, ConfigManager, DnsProvider, MissingReference,
-    PingapConfig, PingapTomlConfig, mask_pingap_config,
+    Category, CertificateConf, ConfigManager, DnsProvider, MissingReference,
+    PingapConfig, PingapTomlConfig, is_reference, mask_pingap_config,
 };
 use pingap_core::HttpResponse;
 use pingora::proxy::Session;
@@ -571,12 +571,13 @@ fn cert_domains_set(cert: &CertificateConf) -> BTreeSet<String> {
 }
 
 struct MaskedUrlCandidate<'a> {
+    name: &'a str,
     cert: &'a CertificateConf,
     url: &'a str,
 }
 
 enum MaskedUrlResolution<'a> {
-    Resolved(&'a str),
+    Resolved { url: &'a str, cert_name: &'a str },
     Unmatched,
     Ambiguous,
 }
@@ -600,7 +601,10 @@ fn disambiguate_masked_url_matches<'a>(
         matches.iter().collect()
     } else {
         if provider_filtered.len() == 1 {
-            return MaskedUrlResolution::Resolved(provider_filtered[0].url);
+            return MaskedUrlResolution::Resolved {
+                url: provider_filtered[0].url,
+                cert_name: provider_filtered[0].name,
+            };
         }
         provider_filtered
     };
@@ -615,7 +619,10 @@ fn disambiguate_masked_url_matches<'a>(
         .filter(|c| cert_domains_set(c.cert) == req_domains)
         .collect();
     if exact.len() == 1 {
-        return MaskedUrlResolution::Resolved(exact[0].url);
+        return MaskedUrlResolution::Resolved {
+            url: exact[0].url,
+            cert_name: exact[0].name,
+        };
     }
     let overlap: Vec<_> = pool
         .iter()
@@ -626,7 +633,10 @@ fn disambiguate_masked_url_matches<'a>(
         })
         .collect();
     if overlap.len() == 1 {
-        return MaskedUrlResolution::Resolved(overlap[0].url);
+        return MaskedUrlResolution::Resolved {
+            url: overlap[0].url,
+            cert_name: overlap[0].name,
+        };
     }
     MaskedUrlResolution::Ambiguous
 }
@@ -643,10 +653,13 @@ fn resolve_masked_dns_service_url<'a>(
         .map(str::trim)
         .filter(|name| !name.is_empty())
     {
-        let Some(real_url) = config
-            .certificates
-            .get(cert_name)
-            .and_then(|c| c.dns_service_url.as_deref())
+        let Some((key, cert)) = config.certificates.get_key_value(cert_name)
+        else {
+            return MaskedUrlResolution::Unmatched;
+        };
+        let Some(real_url) = cert
+            .dns_service_url
+            .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty() && !contains_crc32_token(s))
         else {
@@ -661,7 +674,10 @@ fn resolve_masked_dns_service_url<'a>(
             return MaskedUrlResolution::Unmatched;
         };
         return if masked_url_matches(masked_url, raw_url) {
-            MaskedUrlResolution::Resolved(real_url)
+            MaskedUrlResolution::Resolved {
+                url: real_url,
+                cert_name: key.as_str(),
+            }
         } else {
             MaskedUrlResolution::Unmatched
         };
@@ -683,6 +699,7 @@ fn resolve_masked_dns_service_url<'a>(
                 .map(str::trim)?;
             masked_url_matches(masked_url, raw_url).then_some(
                 MaskedUrlCandidate {
+                    name: name.as_str(),
                     cert,
                     url: real_url,
                 },
@@ -691,15 +708,84 @@ fn resolve_masked_dns_service_url<'a>(
         .collect();
     match matches.as_slice() {
         [] => MaskedUrlResolution::Unmatched,
-        [single] => MaskedUrlResolution::Resolved(single.url),
+        [single] => MaskedUrlResolution::Resolved {
+            url: single.url,
+            cert_name: single.name,
+        },
         many => disambiguate_masked_url_matches(many, domains, provider),
     }
+}
+
+fn dns_url_came_from_whole_reference(
+    effective_raw_url: &str,
+    resolved_url: &str,
+    matched_cert_name: Option<&str>,
+    requested_cert_name: Option<&str>,
+    config: &PingapConfig,
+    stored_certificates: &HashMap<String, CertificateConf>,
+) -> bool {
+    let trimmed_raw = effective_raw_url.trim();
+    if is_reference(trimmed_raw) {
+        return true;
+    }
+    let trimmed_resolved = resolved_url.trim();
+    let cert_name = matched_cert_name.or_else(|| {
+        requested_cert_name
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+    });
+    if let Some(name) = cert_name {
+        let stored_is_ref = stored_certificates
+            .get(name)
+            .and_then(|c| c.dns_service_url.as_deref())
+            .map(str::trim)
+            .is_some_and(is_reference);
+        if stored_is_ref
+            || config
+                .referenced_for(&Category::Certificate, name)
+                .contains(trimmed_resolved)
+        {
+            return true;
+        }
+    }
+    config.referenced.contains(trimmed_resolved)
+        || stored_certificates.values().any(|c| {
+            c.dns_service_url
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(is_reference)
+                && config.certificates.values().any(|r| {
+                    r.dns_service_url.as_deref().map(str::trim)
+                        == Some(trimmed_resolved)
+                })
+        })
+}
+
+fn format_dns_credentials_valid_detail(
+    provider: DnsProvider,
+    parsed: &Url,
+    redact_endpoint: bool,
+) -> String {
+    if redact_endpoint {
+        return format!(
+            "DNS-01 provider '{}' endpoint ([redacted]) and required parameters are configured.",
+            provider.as_str()
+        );
+    }
+    let host = parsed.host_str().unwrap_or_default();
+    format!(
+        "DNS-01 provider '{}' endpoint ({}://{host}) and required parameters are configured.",
+        provider.as_str(),
+        parsed.scheme()
+    )
 }
 
 async fn check_dns_provider_credentials(
     req: &CertPreflightRequest,
     domains: &[String],
     config: &PingapConfig,
+    read_only: bool,
+    stored_certificates: &HashMap<String, CertificateConf>,
 ) -> PreflightCheck {
     let raw_provider = req
         .dns_provider
@@ -747,7 +833,9 @@ async fn check_dns_provider_credentials(
         );
     }
 
-    let effective_raw_url = if contains_crc32_token(raw_url) {
+    let (effective_raw_url, matched_cert_name) = if contains_crc32_token(
+        raw_url,
+    ) {
         match resolve_masked_dns_service_url(
             config,
             req.certificate_name.as_deref(),
@@ -755,7 +843,9 @@ async fn check_dns_provider_credentials(
             provider,
             raw_url,
         ) {
-            MaskedUrlResolution::Resolved(url) => url,
+            MaskedUrlResolution::Resolved { url, cert_name } => {
+                (url, Some(cert_name))
+            },
             MaskedUrlResolution::Ambiguous => {
                 return make_check(
                     "dns_provider_credentials",
@@ -776,7 +866,7 @@ async fn check_dns_provider_credentials(
             },
         }
     } else {
-        raw_url
+        (raw_url, None)
     };
 
     let resolved_url =
@@ -842,16 +932,20 @@ async fn check_dns_provider_credentials(
         );
     }
 
-    let host = parsed.host_str().unwrap_or_default();
+    let redact_endpoint = read_only
+        && dns_url_came_from_whole_reference(
+            effective_raw_url,
+            &resolved_url,
+            matched_cert_name,
+            req.certificate_name.as_deref(),
+            config,
+            stored_certificates,
+        );
     make_check(
         "dns_provider_credentials",
         "ok",
         "dns_credentials_valid",
-        format!(
-            "DNS-01 provider '{}' endpoint ({}://{host}) and required parameters are configured.",
-            provider.as_str(),
-            parsed.scheme()
-        ),
+        format_dns_credentials_valid_detail(provider, &parsed, redact_endpoint),
         None,
     )
 }
@@ -1033,9 +1127,35 @@ where
     )
 }
 
+#[cfg(test)]
 pub(super) async fn run_cert_preflight_with<F>(
     req: &CertPreflightRequest,
     config: &PingapConfig,
+    acme_disabled: bool,
+    http_listener_active: bool,
+    resolver: &F,
+) -> Result<CertPreflightResponse, String>
+where
+    F: Fn(String) -> LookupFuture + Send + Sync,
+{
+    let empty_stored = HashMap::new();
+    run_cert_preflight_with_access(
+        req,
+        config,
+        &empty_stored,
+        false,
+        acme_disabled,
+        http_listener_active,
+        resolver,
+    )
+    .await
+}
+
+pub(super) async fn run_cert_preflight_with_access<F>(
+    req: &CertPreflightRequest,
+    config: &PingapConfig,
+    stored_certificates: &HashMap<String, CertificateConf>,
+    read_only: bool,
     acme_disabled: bool,
     http_listener_active: bool,
     resolver: &F,
@@ -1057,8 +1177,16 @@ where
         challenge,
     ));
     if challenge == "dns-01" {
-        checks
-            .push(check_dns_provider_credentials(req, &domains, config).await);
+        checks.push(
+            check_dns_provider_credentials(
+                req,
+                &domains,
+                config,
+                read_only,
+                stored_certificates,
+            )
+            .await,
+        );
     }
     checks.push(
         check_dns_resolution(&domains, recommend_local_ca, challenge, resolver)
@@ -1209,9 +1337,11 @@ pub(super) async fn handle_cert_preflight_request(
         Box::pin(resolve_with_system_dns(host))
     };
 
-    match run_cert_preflight_with(
+    match run_cert_preflight_with_access(
         &req,
         preflight.running.as_ref(),
+        &preflight.stored_certificates,
+        read_only,
         acme_disabled,
         http_listener_active,
         &resolver,
@@ -2135,6 +2265,229 @@ readonly_tokens = ["ro:{ro_hash}"]
         assert_eq!(
             "dns_credentials_valid",
             find_check(&rw_parsed, "dns_provider_credentials").code
+        );
+    }
+
+    #[tokio::test]
+    async fn test_readonly_preflight_redacts_dns_service_url_from_reference() {
+        let dir = tempfile::tempdir().unwrap();
+        let stored_file = dir.path().join("stored-cf.url");
+        std::fs::write(
+            &stored_file,
+            "https://internal-dns.example?token=stored-file-secret\n",
+        )
+        .unwrap();
+
+        let cfg_file = dir.path().join("pingap.toml");
+        std::fs::write(
+            &cfg_file,
+            format!(
+                r#"
+[basic]
+name = "preflight-redact"
+
+[servers.https]
+addr = "0.0.0.0:443"
+global_certificates = true
+
+[certificates.cf_file]
+domains = "app.localhost"
+acme = "lets_encrypt"
+dns_challenge = true
+dns_provider = "cf"
+dns_service_url = "$FILE:{}"
+"#,
+                stored_file.display()
+            ),
+        )
+        .unwrap();
+
+        let manager = Arc::new(
+            pingap_config::new_file_config_manager(cfg_file.to_str().unwrap())
+                .unwrap(),
+        );
+        let runtime =
+            crate::runtime::ProxyRuntime::new(manager, None, None, false);
+        let rw_tok = "rw-redact-tok";
+        let ro_tok = "ro-redact-tok";
+        let rw_hash = hex::encode(sha2::Sha256::digest(rw_tok.as_bytes()));
+        let ro_hash = hex::encode(sha2::Sha256::digest(ro_tok.as_bytes()));
+        let admin_conf = toml::from_str::<pingap_config::PluginConf>(&format!(
+            r#"
+category = "admin"
+path = "/"
+tokens = ["rw:{rw_hash}"]
+readonly_tokens = ["ro:{ro_hash}"]
+"#
+        ))
+        .unwrap();
+        let mut admin = runtime.with_plugin_scope(|| {
+            crate::plugin::admin::AdminServe::try_from(&admin_conf).unwrap()
+        });
+        admin.test_runtime = Some(runtime);
+
+        // 1. Read-only caller with stored `$FILE:` gets `[redacted]`, never internal host.
+        let ro_file_resp = crate::plugin::admin::tests::call_with_headers(
+            &admin,
+            "POST",
+            "/api/certificates/preflight",
+            &[("Authorization", &format!("Bearer {ro_tok}"))],
+            &serde_json::json!({
+                "domains": ["app.localhost"],
+                "challenge": "dns-01",
+                "dns_provider": "cf",
+                "certificate_name": "cf_file",
+                "dns_service_url": format!("$FILE:{}", stored_file.display())
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(200, ro_file_resp.status.as_u16());
+        let ro_file_parsed: CertPreflightResponse =
+            serde_json::from_slice(&ro_file_resp.body).unwrap();
+        let ro_file_detail =
+            &find_check(&ro_file_parsed, "dns_provider_credentials").detail;
+        assert_eq!(
+            "DNS-01 provider 'cf' endpoint ([redacted]) and required parameters are configured.",
+            ro_file_detail
+        );
+        assert!(!ro_file_detail.contains("internal-dns.example"));
+
+        // 2. Read-write caller with the same stored `$FILE:` still sees scheme://host.
+        let rw_file_resp = crate::plugin::admin::tests::call_with_headers(
+            &admin,
+            "POST",
+            "/api/certificates/preflight",
+            &[("Authorization", &format!("Bearer {rw_tok}"))],
+            &serde_json::json!({
+                "domains": ["app.localhost"],
+                "challenge": "dns-01",
+                "dns_provider": "cf",
+                "certificate_name": "cf_file",
+                "dns_service_url": format!("$FILE:{}", stored_file.display())
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(200, rw_file_resp.status.as_u16());
+        let rw_file_parsed: CertPreflightResponse =
+            serde_json::from_slice(&rw_file_resp.body).unwrap();
+        assert_eq!(
+            "DNS-01 provider 'cf' endpoint (https://internal-dns.example) and required parameters are configured.",
+            find_check(&rw_file_parsed, "dns_provider_credentials").detail
+        );
+
+        // 3. Read-only caller with a literal URL still sees scheme://host.
+        let ro_lit_resp = crate::plugin::admin::tests::call_with_headers(
+            &admin,
+            "POST",
+            "/api/certificates/preflight",
+            &[("Authorization", &format!("Bearer {ro_tok}"))],
+            &serde_json::json!({
+                "domains": ["app.localhost"],
+                "challenge": "dns-01",
+                "dns_provider": "cf",
+                "dns_service_url": "https://public-dns.example?token=lit-tok"
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(200, ro_lit_resp.status.as_u16());
+        let ro_lit_parsed: CertPreflightResponse =
+            serde_json::from_slice(&ro_lit_resp.body).unwrap();
+        assert_eq!(
+            "DNS-01 provider 'cf' endpoint (https://public-dns.example) and required parameters are configured.",
+            find_check(&ro_lit_parsed, "dns_provider_credentials").detail
+        );
+
+        // 4. Read-only caller with a `crc32:` masked URL from a whole `$ENV:` reference
+        //    also gets `[redacted]` without revealing the internal hostname.
+        let mut config = PingapConfig::default();
+        config.certificates.insert(
+            "cf_env".to_string(),
+            pingap_config::CertificateConf {
+                domains: Some("env.localhost".to_string()),
+                dns_challenge: Some(true),
+                dns_provider: Some("cf".to_string()),
+                dns_service_url: Some(
+                    "https://env-dns.internal?token=secret-env-tok".to_string(),
+                ),
+                ..Default::default()
+            },
+        );
+        config.referenced_entries.insert(
+            (pingap_config::Category::Certificate, "cf_env".to_string()),
+            ["https://env-dns.internal?token=secret-env-tok".to_string()]
+                .into_iter()
+                .collect(),
+        );
+        let masked_cfg =
+            pingap_config::mask_pingap_config_with_entry_referenced(
+                &config,
+                &config.referenced,
+                &config.referenced_entries,
+            );
+        let masked_url = masked_cfg.certificates["cf_env"]
+            .dns_service_url
+            .clone()
+            .unwrap();
+        assert!(masked_url.contains("crc32:"), "{masked_url}");
+
+        let mut stored_certs = HashMap::new();
+        stored_certs.insert(
+            "cf_env".to_string(),
+            pingap_config::CertificateConf {
+                domains: Some("env.localhost".to_string()),
+                dns_challenge: Some(true),
+                dns_provider: Some("cf".to_string()),
+                dns_service_url: Some("$ENV:CF_DNS_SVC_URL".to_string()),
+                ..Default::default()
+            },
+        );
+
+        let resolver = |_: String| -> LookupFuture {
+            Box::pin(async { Ok(vec!["1.2.3.4".parse().unwrap()]) })
+        };
+        let req = CertPreflightRequest {
+            domains: vec!["env.localhost".to_string()],
+            challenge: Some("dns-01".to_string()),
+            dns_provider: Some("cf".to_string()),
+            dns_service_url: Some(masked_url),
+            certificate_name: Some("cf_env".to_string()),
+        };
+        let ro_masked_res = run_cert_preflight_with_access(
+            &req,
+            &config,
+            &stored_certs,
+            true,
+            false,
+            false,
+            &resolver,
+        )
+        .await
+        .unwrap();
+        let ro_masked_detail =
+            &find_check(&ro_masked_res, "dns_provider_credentials").detail;
+        assert_eq!(
+            "DNS-01 provider 'cf' endpoint ([redacted]) and required parameters are configured.",
+            ro_masked_detail
+        );
+        assert!(!ro_masked_detail.contains("env-dns.internal"));
+
+        let rw_masked_res = run_cert_preflight_with_access(
+            &req,
+            &config,
+            &stored_certs,
+            false,
+            false,
+            false,
+            &resolver,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            "DNS-01 provider 'cf' endpoint (https://env-dns.internal) and required parameters are configured.",
+            find_check(&rw_masked_res, "dns_provider_credentials").detail
         );
     }
 }

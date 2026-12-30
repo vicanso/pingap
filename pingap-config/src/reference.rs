@@ -23,6 +23,7 @@
 //! else: what the admin shows and saves, what `--sync` copies and what
 //! `--to-hcl` prints is the reference as it is written.
 
+use crate::Category;
 use std::collections::HashSet;
 use std::io::Read;
 use std::path::Path;
@@ -340,13 +341,71 @@ pub(crate) fn files_hash<'a>(values: impl Iterator<Item = &'a Value>) -> u64 {
     hasher.finish().max(1)
 }
 
+/// Returns `true` for fixed enum, mode, or entity-link keys whose resolved
+/// `$ENV:` / `$FILE:` text must neither be recorded into `referenced` nor
+/// replaced by `crc32:` during masking.
+pub fn is_non_secret_structural_or_enum_key(
+    category: Option<&Category>,
+    key: &str,
+) -> bool {
+    if matches!(key, "includes" | "category" | "step") {
+        return true;
+    }
+    match category {
+        Some(Category::Basic) => matches!(
+            key,
+            "log_level"
+                | "log_compress_algorithm"
+                | "webhook_type"
+                | "webhook_min_level"
+                | "docker_labels_server"
+                | "docker_labels_tls_server"
+                | "labels"
+        ),
+        Some(Category::Upstream) => matches!(
+            key,
+            "discovery" | "algo" | "alpn" | "send_proxy_protocol" | "ip_family"
+        ),
+        Some(Category::Location) => matches!(
+            key,
+            "upstream" | "fallback_upstream" | "plugins" | "match_methods"
+        ),
+        Some(Category::Server) => matches!(
+            key,
+            "locations"
+                | "tls_min_version"
+                | "tls_max_version"
+                | "tls_cipher_list"
+                | "tls_ciphersuites"
+                | "tls_client_auth"
+                | "acme"
+                | "acme_key_type"
+                | "h1_upgrade"
+        ),
+        Some(Category::Stream) => matches!(
+            key,
+            "protocol"
+                | "upstream"
+                | "fallback_upstream"
+                | "send_proxy_protocol"
+                | "sni_routes"
+        ),
+        Some(Category::Certificate) => {
+            matches!(key, "acme" | "acme_key_type" | "dns_provider")
+        },
+        _ => false,
+    }
+}
+
 struct Resolver<'a> {
     missing: MissingReference,
+    category: Option<&'a Category>,
     /// What the references stood for, see [`resolve_entry`].
     resolved: &'a mut HashSet<String>,
     /// Where in the entry the walk is, for the error: `rules[1].secret`.
     path: String,
     weighted_credentials: bool,
+    skip_record: bool,
 }
 
 impl Resolver<'_> {
@@ -364,10 +423,14 @@ impl Resolver<'_> {
                 let found = found.map_err(|message| self.located(&message))?;
                 match found {
                     Lookup::Found(content) => {
-                        self.resolved.insert(content.clone());
+                        if !self.skip_record {
+                            self.resolved.insert(content.clone());
+                        }
                         if let Some(weight) = weight {
                             let combined = format!("{content} {weight}");
-                            self.resolved.insert(combined.clone());
+                            if !self.skip_record {
+                                self.resolved.insert(combined.clone());
+                            }
                             *text = combined;
                         } else {
                             *text = content;
@@ -396,11 +459,18 @@ impl Resolver<'_> {
                         self.path.push('.');
                     }
                     self.path.push_str(key);
-                    let prev = self.weighted_credentials;
+                    let prev_weighted = self.weighted_credentials;
+                    let prev_skip = self.skip_record;
                     self.weighted_credentials =
                         pool_table && key == "credentials";
+                    self.skip_record = prev_skip
+                        || is_non_secret_structural_or_enum_key(
+                            self.category,
+                            key,
+                        );
                     let res = self.walk(item);
-                    self.weighted_credentials = prev;
+                    self.weighted_credentials = prev_weighted;
+                    self.skip_record = prev_skip;
                     res?;
                     self.path.truncate(len);
                 }
@@ -414,6 +484,26 @@ impl Resolver<'_> {
     }
 }
 
+/// Replaces each string of `entry` that is a reference by what it names,
+/// recording resolved non-structural/non-enum values for `category` into
+/// `resolved`.
+pub(crate) fn resolve_entry_for_category(
+    category: Option<&Category>,
+    entry: &mut Value,
+    missing: MissingReference,
+    resolved: &mut HashSet<String>,
+) -> Result<(), String> {
+    Resolver {
+        missing,
+        category,
+        resolved,
+        path: String::new(),
+        weighted_credentials: false,
+        skip_record: false,
+    }
+    .walk(entry)
+}
+
 /// Replaces each string of `entry` that is a reference by what it names.
 ///
 /// What they stood for is added to `resolved`, so that it can be kept out
@@ -424,18 +514,13 @@ impl Resolver<'_> {
 ///
 /// The error says where in the entry the reference is, and never what
 /// another reference stood for.
+#[cfg(test)]
 pub(crate) fn resolve_entry(
     entry: &mut Value,
     missing: MissingReference,
     resolved: &mut HashSet<String>,
 ) -> Result<(), String> {
-    Resolver {
-        missing,
-        resolved,
-        path: String::new(),
-        weighted_credentials: false,
-    }
-    .walk(entry)
+    resolve_entry_for_category(None, entry, missing, resolved)
 }
 
 #[cfg(test)]
@@ -1339,12 +1424,20 @@ upstream = "udp_up"
             running.streams["udp_gw"].send_proxy_protocol
         );
         assert_eq!(
-            HashSet::from([
-                "127.0.0.1:5354".to_string(),
-                "udp".to_string(),
-                "v2".to_string(),
-            ]),
+            HashSet::from(["127.0.0.1:5354".to_string()]),
             running.referenced
+        );
+        assert_eq!(
+            Some(&HashSet::from(["127.0.0.1:5354".to_string()])),
+            running
+                .referenced_entries
+                .get(&(Category::Stream, "udp_gw".to_string()))
+        );
+        assert_eq!(
+            None,
+            running
+                .referenced_entries
+                .get(&(Category::Upstream, "udp_up".to_string()))
         );
     }
 
@@ -1417,6 +1510,169 @@ tls_client_auth = "require"
             missing_doc
                 .to_running_config(MissingReference::Refuse)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn test_is_non_secret_structural_or_enum_key_and_scoped_masking() {
+        assert_eq!(
+            true,
+            is_non_secret_structural_or_enum_key(None, "includes")
+                && is_non_secret_structural_or_enum_key(None, "category")
+                && is_non_secret_structural_or_enum_key(None, "step")
+        );
+        assert_eq!(
+            true,
+            is_non_secret_structural_or_enum_key(
+                Some(&Category::Basic),
+                "webhook_min_level"
+            ) && is_non_secret_structural_or_enum_key(
+                Some(&Category::Upstream),
+                "discovery"
+            ) && is_non_secret_structural_or_enum_key(
+                Some(&Category::Location),
+                "upstream"
+            ) && is_non_secret_structural_or_enum_key(
+                Some(&Category::Server),
+                "tls_min_version"
+            ) && is_non_secret_structural_or_enum_key(
+                Some(&Category::Stream),
+                "sni_routes"
+            ) && is_non_secret_structural_or_enum_key(
+                Some(&Category::Certificate),
+                "dns_provider"
+            )
+        );
+        assert_eq!(
+            false,
+            is_non_secret_structural_or_enum_key(
+                Some(&Category::Basic),
+                "name"
+            ) || is_non_secret_structural_or_enum_key(
+                Some(&Category::Upstream),
+                "sni"
+            ) || is_non_secret_structural_or_enum_key(
+                Some(&Category::Location),
+                "host"
+            )
+        );
+
+        let (_name_f, name_ref) = file_reference("api");
+        let (_lvl_f, lvl_ref) = file_reference("info");
+        let (_disc_f, disc_ref) = file_reference("dns");
+        let (_proto_f, proto_ref) = file_reference("udp");
+        let (_sni_f, sni_ref) = file_reference("internal-sni.secret");
+        let (_key_f, key_ref) = file_reference("key-secret-xyz");
+
+        let build = |sni_r: &str| {
+            PingapTomlConfig::from_toml(&format!(
+                r#"
+[basic]
+name = "{name_ref}"
+webhook_min_level = "{lvl_ref}"
+
+[upstreams.api]
+addrs = ["localhost:9001"]
+discovery = "{disc_ref}"
+sni = "{sni_r}"
+
+[locations.api]
+upstream = "api"
+host = "dns"
+remark = "info udp api"
+
+[streams.gw]
+addr = "127.0.0.1:15353"
+protocol = "{proto_ref}"
+upstream = "api"
+
+[plugins.auth]
+category = "key_auth"
+header = "X-Api-Key"
+keys = ["{key_ref}"]
+"#
+            ))
+            .unwrap()
+            .to_running_config(MissingReference::Refuse)
+            .unwrap()
+        };
+
+        let mut running = build(&sni_ref);
+        assert_eq!(
+            HashSet::from([
+                "api".to_string(),
+                "internal-sni.secret".to_string(),
+                "key-secret-xyz".to_string(),
+            ]),
+            running.referenced
+        );
+        assert_eq!(
+            Some(&HashSet::from(["api".to_string()])),
+            running
+                .referenced_entries
+                .get(&(Category::Basic, String::new()))
+        );
+        assert_eq!(
+            Some(&HashSet::from(["internal-sni.secret".to_string()])),
+            running
+                .referenced_entries
+                .get(&(Category::Upstream, "api".to_string()))
+        );
+        assert_eq!(
+            Some(&HashSet::from(["key-secret-xyz".to_string()])),
+            running
+                .referenced_entries
+                .get(&(Category::Plugin, "auth".to_string()))
+        );
+
+        let masked = crate::mask_pingap_config(&running);
+        assert_eq!(
+            true,
+            masked
+                .basic
+                .name
+                .as_deref()
+                .is_some_and(|v| v.starts_with("crc32:"))
+        );
+        assert_eq!(Some("info"), masked.basic.webhook_min_level.as_deref());
+        assert_eq!(Some("dns"), masked.upstreams["api"].discovery.as_deref());
+        assert_eq!(
+            true,
+            masked.upstreams["api"]
+                .sni
+                .as_deref()
+                .is_some_and(|v| v.starts_with("crc32:"))
+        );
+        assert_eq!(Some("api"), masked.locations["api"].upstream.as_deref());
+        assert_eq!(Some("dns"), masked.locations["api"].host.as_deref());
+        assert_eq!(
+            Some("info udp api"),
+            masked.locations["api"].remark.as_deref()
+        );
+        assert_eq!(Some("udp"), masked.streams["gw"].protocol.as_deref());
+
+        let (_sni2_f, sni2_ref) = file_reference("internal-sni-2.secret");
+        let other = build(&sni2_ref);
+        let diff_text = running.diff(&other).1.join("\n");
+        assert_eq!(false, diff_text.contains("internal-sni.secret"));
+        assert_eq!(false, diff_text.contains("internal-sni-2.secret"));
+        assert_eq!(false, diff_text.contains("[MODIFIED] location:api"));
+
+        // Changing basic.name to literal "gw" prunes "api" completely without
+        // leaking it into unscoped masking of locations.api.
+        running.basic.name = Some("gw".to_string());
+        running.prune_referenced();
+        assert_eq!(false, running.referenced.contains("api"));
+        assert_eq!(
+            None,
+            running
+                .referenced_entries
+                .get(&(Category::Basic, String::new()))
+        );
+        let after_prune = crate::mask_pingap_config(&running);
+        assert_eq!(
+            Some("info udp api"),
+            after_prune.locations["api"].remark.as_deref()
         );
     }
 }

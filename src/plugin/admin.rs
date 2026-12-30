@@ -1063,15 +1063,12 @@ impl AdminServe {
             });
         }
         let conf = self.load_config(false).await?;
-        let referenced = if read_only {
-            self.manager.get_current_config().referenced.clone()
-        } else {
-            HashSet::new()
-        };
-        let conf = if read_only {
-            pingap_config::mask_pingap_config_with_referenced(
+        let current = read_only.then(|| self.manager.get_current_config());
+        let conf = if let Some(ref current) = current {
+            pingap_config::mask_pingap_config_with_entry_referenced(
                 &conf,
-                &referenced,
+                &current.referenced,
+                &current.referenced_entries,
             )
         } else {
             conf
@@ -1079,10 +1076,11 @@ impl AdminServe {
         let digests = pingap_config::ConfigDigests::from_pingap_config(&conf);
         if category == "full" {
             let full_conf = self.load_config(true).await?;
-            let full_conf = if read_only {
-                pingap_config::mask_pingap_config_with_referenced(
+            let full_conf = if let Some(ref current) = current {
+                pingap_config::mask_pingap_config_with_entry_referenced(
                     &full_conf,
-                    &referenced,
+                    &current.referenced,
+                    &current.referenced_entries,
                 )
             } else {
                 full_conf
@@ -1143,8 +1141,12 @@ impl AdminServe {
         };
         let conf = self.load_config(false).await?;
         let conf = if read_only {
-            let referenced = &self.manager.get_current_config().referenced;
-            pingap_config::mask_pingap_config_with_referenced(&conf, referenced)
+            let current = self.manager.get_current_config();
+            pingap_config::mask_pingap_config_with_entry_referenced(
+                &conf,
+                &current.referenced,
+                &current.referenced_entries,
+            )
         } else {
             conf
         };
@@ -1503,7 +1505,9 @@ impl AdminServe {
             }
         };
         let current_referenced = if read_only {
-            self.manager.get_current_config().referenced.clone()
+            self.manager
+                .get_current_config()
+                .referenced_for(&category, name)
         } else {
             HashSet::new()
         };
@@ -10027,5 +10031,300 @@ sni = "resolved-env-ref-secret"
                 "RW should see raw value on {path}: {rw_body}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_readonly_scoped_reference_masking_ignores_structural_and_unscoped_entries()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let write_ref = |name: &str, content: &str| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, content).unwrap();
+            p
+        };
+        let name_ref = write_ref("name.txt", "api");
+        let wh_lvl_ref = write_ref("wh_lvl.txt", "info");
+        let disc_ref = write_ref("disc.txt", "dns");
+        let proto_ref = write_ref("proto.txt", "udp");
+        let sec_ref = write_ref("sec.txt", "shared-secret-sni");
+
+        let file = dir.path().join("pingap.toml");
+        let raw_toml = format!(
+            r#"
+[basic]
+name = "$FILE:{}"
+webhook_min_level = "$FILE:{}"
+
+[upstreams.api]
+addrs = ["127.0.0.1:9001"]
+discovery = "$FILE:{}"
+
+[upstreams.u_scoped]
+addrs = ["127.0.0.1:9002"]
+sni = "$FILE:{}"
+
+[upstreams.u_other]
+addrs = ["127.0.0.1:9003"]
+sni = "shared-secret-sni"
+remark = "api dns info udp"
+
+[locations.l_other]
+upstream = "api"
+path = "/api"
+remark = "dns"
+
+[streams.st_ref]
+addr = "127.0.0.1:19001"
+upstream = "api"
+protocol = "$FILE:{}"
+"#,
+            name_ref.display(),
+            wh_lvl_ref.display(),
+            disc_ref.display(),
+            sec_ref.display(),
+            proto_ref.display(),
+        );
+        std::fs::write(&file, &raw_toml).unwrap();
+
+        let url = format!("{}?enable_history=true", file.to_string_lossy());
+        let b64 = pingap_util::base64_encode;
+        let (admin, manager) = new_admin_on(
+            std::path::Path::new(&url),
+            &format!(
+                "authorizations = [\"{}\"]\nreadonly_authorizations = [\"{}\"]",
+                b64("alice:pw-a"),
+                b64("bob:pw-b"),
+            ),
+        );
+        let current = manager
+            .load_all()
+            .await
+            .unwrap()
+            .to_running_config(pingap_config::MissingReference::Refuse)
+            .unwrap();
+        assert!(current.referenced.contains("api"));
+        assert!(
+            current
+                .referenced_entries
+                .get(&(pingap_config::Category::Basic, String::new()))
+                .is_some_and(|s| s.contains("api"))
+        );
+        assert!(!current.referenced.contains("info"));
+        assert!(!current.referenced.contains("dns"));
+        assert!(!current.referenced.contains("udp"));
+        assert!(current.referenced.contains("shared-secret-sni"));
+        manager.set_current_config(current);
+
+        let history = dir.path().join("pingap.toml-history");
+        std::fs::create_dir_all(&history).unwrap();
+        let hist_doc = r#"
+[upstreams.u_scoped]
+addrs = ["127.0.0.1:9002"]
+sni = "shared-secret-sni"
+
+[upstreams.u_other]
+addrs = ["127.0.0.1:9003"]
+sni = "shared-secret-sni"
+remark = "api dns info udp v1"
+
+[locations.l_other]
+upstream = "api"
+path = "/api"
+remark = "dns"
+"#;
+        std::fs::write(history.join("pingap.toml-100"), hist_doc).unwrap();
+
+        // Record a snapshot with literal resolved values so `list_snapshots`
+        // proves per-entry scoping on `basic.name` and `u_scoped.sni` without
+        // corrupting `u_other` or `l_other`.
+        let literal_snap_doc = pingap_config::PingapTomlConfig::from_toml(
+            r#"
+[basic]
+name = "api"
+webhook_min_level = "info"
+
+[upstreams.api]
+addrs = ["127.0.0.1:9001"]
+discovery = "dns"
+
+[upstreams.u_scoped]
+addrs = ["127.0.0.1:9002"]
+sni = "shared-secret-sni"
+
+[upstreams.u_other]
+addrs = ["127.0.0.1:9003"]
+sni = "shared-secret-sni"
+remark = "api dns info udp"
+
+[locations.l_other]
+upstream = "api"
+path = "/api"
+remark = "dns"
+
+[streams.st_ref]
+addr = "127.0.0.1:19001"
+upstream = "api"
+protocol = "udp"
+"#,
+        )
+        .unwrap();
+        admin
+            .record_snapshot_from_toml(
+                &literal_snap_doc,
+                "manual",
+                "scoped",
+                false,
+            )
+            .await
+            .unwrap();
+
+        let ro_auth = signed("bob", "pw-b");
+
+        // /api/configs/snapshots masks only `basic.name` and `u_scoped.sni`,
+        // leaving `u_other` and `l_other` intact.
+        let (snap_code, snap_body) = answer(
+            &admin,
+            "127.0.0.1:3018",
+            &format!(
+                "GET /api/configs/snapshots HTTP/1.1\r\nAuthorization: {ro_auth}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(200, snap_code, "{snap_body}");
+        let snap_json: serde_json::Value =
+            serde_json::from_str(&snap_body).unwrap();
+        let snap_toml = snap_json["snapshots"][0]["toml"].as_str().unwrap();
+        let snap_tbl: toml::Table = toml::from_str(snap_toml).unwrap();
+        assert!(
+            snap_tbl["basic"]["name"]
+                .as_str()
+                .unwrap()
+                .starts_with("crc32:"),
+            "{snap_toml}"
+        );
+        assert_eq!(
+            Some("info"),
+            snap_tbl["basic"]["webhook_min_level"].as_str()
+        );
+        assert_eq!(
+            Some("dns"),
+            snap_tbl["upstreams"]["api"]["discovery"].as_str()
+        );
+        assert_eq!(
+            Some("udp"),
+            snap_tbl["streams"]["st_ref"]["protocol"].as_str()
+        );
+        assert!(
+            snap_tbl["upstreams"]["u_scoped"]["sni"]
+                .as_str()
+                .unwrap()
+                .starts_with("crc32:"),
+            "{snap_toml}"
+        );
+        assert_eq!(
+            Some("shared-secret-sni"),
+            snap_tbl["upstreams"]["u_other"]["sni"].as_str()
+        );
+        assert_eq!(
+            Some("api dns info udp"),
+            snap_tbl["upstreams"]["u_other"]["remark"].as_str()
+        );
+        assert_eq!(
+            Some("api"),
+            snap_tbl["locations"]["l_other"]["upstream"].as_str()
+        );
+        assert_eq!(
+            Some("dns"),
+            snap_tbl["locations"]["l_other"]["remark"].as_str()
+        );
+
+        // /api/configs/full preserves `$FILE:` references and leaves structural/enum values
+        // and u_other's unscoped sni/remark intact.
+        let (full_code, full_body) = answer(
+            &admin,
+            "127.0.0.1:3018",
+            &format!(
+                "GET /api/configs/full HTTP/1.1\r\nAuthorization: {ro_auth}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(200, full_code);
+        let full_json: serde_json::Value =
+            serde_json::from_str(&full_body).unwrap();
+        let full_toml = full_json["full"].as_str().unwrap();
+        let full_tbl: toml::Table = toml::from_str(full_toml).unwrap();
+        let upstreams = full_tbl["upstreams"].as_table().unwrap();
+        let locations = full_tbl["locations"].as_table().unwrap();
+        assert!(
+            full_tbl["basic"]["name"]
+                .as_str()
+                .unwrap()
+                .starts_with("$FILE:"),
+            "{full_toml}"
+        );
+        assert!(
+            full_tbl["basic"]["webhook_min_level"]
+                .as_str()
+                .unwrap()
+                .starts_with("$FILE:"),
+            "{full_toml}"
+        );
+        assert!(
+            upstreams["u_scoped"]["sni"]
+                .as_str()
+                .unwrap()
+                .starts_with("$FILE:"),
+            "{full_toml}"
+        );
+        assert_eq!(
+            Some("shared-secret-sni"),
+            upstreams["u_other"]["sni"].as_str()
+        );
+        assert_eq!(
+            Some("api dns info udp"),
+            upstreams["u_other"]["remark"].as_str()
+        );
+        assert_eq!(Some("api"), locations["l_other"]["upstream"].as_str());
+        assert_eq!(Some("dns"), locations["l_other"]["remark"].as_str());
+
+        // /api/configs/{location,upstream} & /api/configs do not corrupt u_other or l_other.
+        for (path, expected) in [
+            ("/api/configs", "shared-secret-sni"),
+            ("/api/configs/upstream/u_other", "shared-secret-sni"),
+            ("/api/config-history/upstream/u_other", "shared-secret-sni"),
+            ("/api/configs/location/l_other", r#""upstream":"api""#),
+            ("/api/configs/location/l_other", r#""remark":"dns""#),
+        ] {
+            let (code, body) = answer(
+                &admin,
+                "127.0.0.1:3018",
+                &format!(
+                    "GET {path} HTTP/1.1\r\nAuthorization: {ro_auth}\r\n\r\n"
+                ),
+            )
+            .await;
+            assert_eq!(200, code, "{path}: {body}");
+            assert!(
+                body.contains(expected),
+                "{path} missing {expected}: {body}"
+            );
+            assert!(
+                !body.contains("crc32:"),
+                "{path} unexpectedly masked structural/unscoped value: {body}"
+            );
+        }
+
+        // /api/config-history/upstream/u_scoped DOES mask its own scoped secret.
+        let (h_code, h_body) = answer(
+            &admin,
+            "127.0.0.1:3018",
+            &format!(
+                "GET /api/config-history/upstream/u_scoped HTTP/1.1\r\nAuthorization: {ro_auth}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(200, h_code, "{h_body}");
+        assert!(!h_body.contains("shared-secret-sni"), "{h_body}");
+        assert!(h_body.contains("crc32:"), "{h_body}");
     }
 }

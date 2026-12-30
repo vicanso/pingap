@@ -425,11 +425,13 @@ pub use memory_storage::MemoryStorage;
 pub use plugin_schema::*;
 pub use reference::{
     FILE_PREFIX as FILE_REFERENCE_PREFIX, MissingReference,
-    entry_has_reference, is_reference,
+    entry_has_reference, is_non_secret_structural_or_enum_key, is_reference,
 };
 pub use secrets::{
     is_secret_key, mask_category_toml_value, mask_pingap_config,
+    mask_pingap_config_with_entry_referenced,
     mask_pingap_config_with_referenced, mask_secrets, mask_snapshot_toml,
+    mask_snapshot_toml_with_entry_referenced,
     mask_snapshot_toml_with_referenced, mask_uri_query_secrets, masked_toml,
     strip_json_nulls, unmask_and_verify_document_secrets,
     unmask_and_verify_entry_secrets,

@@ -23,6 +23,7 @@
 //! A value that is a credential is replaced by a checksum of itself, so
 //! that a change of it still shows as a change.
 
+use crate::reference::is_non_secret_structural_or_enum_key;
 use crate::{Category, PingapConfig};
 use std::collections::{HashMap, HashSet};
 use toml::{Table, Value};
@@ -351,23 +352,30 @@ pub fn mask_uri_query_secrets(uri: &str) -> String {
     }
 }
 
-/// `value` with every string that is one of `referenced` replaced by its
-/// checksum.
-fn mask_referenced(value: &mut Value, referenced: &HashSet<String>) {
+fn mask_referenced_for_category(
+    category: Option<&Category>,
+    value: &mut Value,
+    referenced: &HashSet<String>,
+    skip: bool,
+) {
     match value {
         Value::String(text) => {
-            if referenced.contains(text.as_str()) {
+            if !skip && referenced.contains(text.as_str()) {
                 *text = masked(text);
             }
         },
         Value::Array(items) => {
             for item in items.iter_mut() {
-                mask_referenced(item, referenced);
+                mask_referenced_for_category(category, item, referenced, skip);
             }
         },
         Value::Table(table) => {
-            for (_, item) in table.iter_mut() {
-                mask_referenced(item, referenced);
+            for (key, item) in table.iter_mut() {
+                let child_skip =
+                    skip || is_non_secret_structural_or_enum_key(category, key);
+                mask_referenced_for_category(
+                    category, item, referenced, child_skip,
+                );
             }
         },
         _ => {},
@@ -378,7 +386,8 @@ fn mask_referenced(value: &mut Value, referenced: &HashSet<String>) {
 /// by the name of its key, and what was read from the environment or from
 /// a file (`referenced`, see [`crate::PingapConfig::referenced`]) whatever
 /// its key is.
-pub(crate) fn masked_entry<T: serde::Serialize>(
+pub(crate) fn masked_entry_for_category<T: serde::Serialize>(
+    category: Option<&Category>,
     data: &T,
     referenced: &HashSet<String>,
 ) -> String {
@@ -388,7 +397,9 @@ pub(crate) fn masked_entry<T: serde::Serialize>(
             // reference is hidden whole, not only the part of it that a
             // url is known to keep a credential in.
             if !referenced.is_empty() {
-                mask_referenced(&mut value, referenced);
+                mask_referenced_for_category(
+                    category, &mut value, referenced, false,
+                );
             }
             let Value::Table(table) = value else {
                 return String::new();
@@ -397,6 +408,15 @@ pub(crate) fn masked_entry<T: serde::Serialize>(
         },
         _ => String::new(),
     }
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn masked_entry<T: serde::Serialize>(
+    data: &T,
+    referenced: &HashSet<String>,
+) -> String {
+    masked_entry_for_category(None, data, referenced)
 }
 
 /// The value of a storage entry: a fragment of configuration is gone
@@ -427,7 +447,7 @@ fn mask_storage_value(raw: &str, referenced: &HashSet<String>) -> String {
         Ok(mut table) if !table.is_empty() => {
             if !referenced.is_empty() {
                 let mut val = Value::Table(table);
-                mask_referenced(&mut val, referenced);
+                mask_referenced_for_category(None, &mut val, referenced, false);
                 let Value::Table(t) = val else {
                     return String::new();
                 };
@@ -464,39 +484,104 @@ fn snapshot_section_category(section: &str) -> Option<Category> {
     }
 }
 
+fn unscoped_from(
+    referenced: &HashSet<String>,
+    referenced_entries: &HashMap<(Category, String), HashSet<String>>,
+) -> HashSet<String> {
+    if referenced.is_empty() {
+        return HashSet::new();
+    }
+    if referenced_entries.is_empty() {
+        return referenced.clone();
+    }
+    let scoped: HashSet<&str> = referenced_entries
+        .values()
+        .flat_map(|set| set.iter().map(String::as_str))
+        .collect();
+    referenced
+        .iter()
+        .filter(|item| !scoped.contains(item.as_str()))
+        .cloned()
+        .collect()
+}
+
+fn entry_referenced_set(
+    category: &Category,
+    name: &str,
+    unscoped: &HashSet<String>,
+    conf_entries: &HashMap<(Category, String), HashSet<String>>,
+    ext_entries: &HashMap<(Category, String), HashSet<String>>,
+) -> HashSet<String> {
+    let key = (
+        category.clone(),
+        if *category == Category::Basic {
+            String::new()
+        } else {
+            name.to_string()
+        },
+    );
+    let mut out = unscoped.clone();
+    if let Some(items) = conf_entries.get(&key) {
+        out.extend(items.iter().cloned());
+    }
+    if let Some(items) = ext_entries.get(&key) {
+        out.extend(items.iter().cloned());
+    }
+    out
+}
+
 fn mask_section_entries(
     category: Category,
     value: &Value,
-    referenced: &HashSet<String>,
+    unscoped: &HashSet<String>,
+    referenced_entries: &HashMap<(Category, String), HashSet<String>>,
 ) -> Value {
+    let empty_entries = HashMap::new();
     let Value::Table(entries) = value else {
         if category == Category::Storage
             && let Value::String(raw) = value
         {
-            return Value::String(mask_storage_value(raw, referenced));
+            return Value::String(mask_storage_value(raw, unscoped));
         }
         let mut cloned = value.clone();
-        if !referenced.is_empty() {
-            mask_referenced(&mut cloned, referenced);
+        if !unscoped.is_empty() {
+            mask_referenced_for_category(
+                Some(&category),
+                &mut cloned,
+                unscoped,
+                false,
+            );
         }
         return mask_value("", &cloned, false);
     };
     let masked = entries
         .iter()
         .map(|(name, entry)| {
+            let entry_ref = entry_referenced_set(
+                &category,
+                name,
+                unscoped,
+                &empty_entries,
+                referenced_entries,
+            );
             let masked_entry = if entry.is_table() {
-                mask_category_toml_value(category.clone(), entry, referenced)
+                mask_category_toml_value(category.clone(), entry, &entry_ref)
             } else if category == Category::Storage && name == "value" {
                 match entry {
                     Value::String(raw) => {
-                        Value::String(mask_storage_value(raw, referenced))
+                        Value::String(mask_storage_value(raw, &entry_ref))
                     },
                     other => mask_value(name, other, false),
                 }
             } else {
                 let mut cloned = entry.clone();
-                if !referenced.is_empty() {
-                    mask_referenced(&mut cloned, referenced);
+                if !entry_ref.is_empty() {
+                    mask_referenced_for_category(
+                        Some(&category),
+                        &mut cloned,
+                        &entry_ref,
+                        false,
+                    );
                 }
                 mask_value(name, &cloned, false)
             };
@@ -506,21 +591,41 @@ fn mask_section_entries(
     Value::Table(masked)
 }
 
-fn mask_snapshot_table(table: &Table, referenced: &HashSet<String>) -> Table {
+fn mask_snapshot_table(
+    table: &Table,
+    unscoped: &HashSet<String>,
+    referenced_entries: &HashMap<(Category, String), HashSet<String>>,
+) -> Table {
+    let empty_entries = HashMap::new();
     table
         .iter()
         .map(|(section, value)| {
             let masked = match snapshot_section_category(section) {
                 Some(Category::Basic) => {
-                    mask_category_toml_value(Category::Basic, value, referenced)
+                    let basic_ref = entry_referenced_set(
+                        &Category::Basic,
+                        "",
+                        unscoped,
+                        &empty_entries,
+                        referenced_entries,
+                    );
+                    mask_category_toml_value(Category::Basic, value, &basic_ref)
                 },
-                Some(category) => {
-                    mask_section_entries(category, value, referenced)
-                },
+                Some(category) => mask_section_entries(
+                    category,
+                    value,
+                    unscoped,
+                    referenced_entries,
+                ),
                 None => {
                     let mut cloned = value.clone();
-                    if !referenced.is_empty() {
-                        mask_referenced(&mut cloned, referenced);
+                    if !unscoped.is_empty() {
+                        mask_referenced_for_category(
+                            None,
+                            &mut cloned,
+                            unscoped,
+                            false,
+                        );
                     }
                     mask_value(section, &cloned, false)
                 },
@@ -545,7 +650,12 @@ pub fn mask_category_toml_value(
             mask_storage_table(table, referenced);
         }
         if !referenced.is_empty() {
-            mask_referenced(&mut cloned, referenced);
+            mask_referenced_for_category(
+                Some(&category),
+                &mut cloned,
+                referenced,
+                false,
+            );
         }
         let Value::Table(table) = cloned else {
             return value.clone();
@@ -553,7 +663,12 @@ pub fn mask_category_toml_value(
         return Value::Table(mask_secrets(&table));
     }
     if !referenced.is_empty() {
-        mask_referenced(&mut cloned, referenced);
+        mask_referenced_for_category(
+            Some(&category),
+            &mut cloned,
+            referenced,
+            false,
+        );
     }
     cloned
 }
@@ -585,7 +700,9 @@ where
 fn mask_typed_map<T>(
     category: Category,
     entries: &HashMap<String, T>,
-    referenced: &HashSet<String>,
+    unscoped: &HashSet<String>,
+    conf_entries: &HashMap<(Category, String), HashSet<String>>,
+    ext_entries: &HashMap<(Category, String), HashSet<String>>,
 ) -> HashMap<String, T>
 where
     T: serde::Serialize + serde::de::DeserializeOwned + Default,
@@ -593,9 +710,16 @@ where
     entries
         .iter()
         .map(|(name, entry)| {
+            let entry_ref = entry_referenced_set(
+                &category,
+                name,
+                unscoped,
+                conf_entries,
+                ext_entries,
+            );
             (
                 name.clone(),
-                mask_typed_entry(category.clone(), entry, referenced),
+                mask_typed_entry(category.clone(), entry, &entry_ref),
             )
         })
         .collect()
@@ -614,10 +738,29 @@ pub fn mask_snapshot_toml_with_referenced(
     raw_toml: &str,
     referenced: &HashSet<String>,
 ) -> String {
+    mask_snapshot_toml_with_entry_referenced(
+        raw_toml,
+        referenced,
+        &HashMap::new(),
+    )
+}
+
+/// Masks secrets in a full-config snapshot TOML document for read-only display,
+/// applying per-entry `referenced_entries` (falling back to any unscoped
+/// entries in `referenced` when absent) without expanding `includes`.
+pub fn mask_snapshot_toml_with_entry_referenced(
+    raw_toml: &str,
+    referenced: &HashSet<String>,
+    referenced_entries: &HashMap<(Category, String), HashSet<String>>,
+) -> String {
     if let Ok(parsed) = crate::PingapTomlConfig::from_toml(raw_toml)
         && let Ok(conf) = parsed.to_pingap_config(false)
     {
-        let masked = mask_pingap_config_with_referenced(&conf, referenced);
+        let masked = mask_pingap_config_with_entry_referenced(
+            &conf,
+            referenced,
+            referenced_entries,
+        );
         if let Ok(raw) = toml::to_string_pretty(&masked) {
             return pingap_util::toml_omit_empty_value(&raw).unwrap_or(raw);
         }
@@ -625,7 +768,8 @@ pub fn mask_snapshot_toml_with_referenced(
     let Ok(table) = toml::from_str::<Table>(raw_toml) else {
         return String::new();
     };
-    let masked = mask_snapshot_table(&table, referenced);
+    let unscoped = unscoped_from(referenced, referenced_entries);
+    let masked = mask_snapshot_table(&table, &unscoped, referenced_entries);
     toml::to_string_pretty(&masked).unwrap_or_else(|_| masked.to_string())
 }
 
@@ -643,23 +787,38 @@ pub fn mask_pingap_config_with_referenced(
     conf: &PingapConfig,
     referenced: &HashSet<String>,
 ) -> PingapConfig {
-    let merged: HashSet<String>;
-    let effective_ref = if referenced.is_empty() {
-        &conf.referenced
-    } else if conf.referenced.is_empty() {
-        referenced
-    } else {
-        merged = conf.referenced.union(referenced).cloned().collect();
-        &merged
-    };
+    mask_pingap_config_with_entry_referenced(conf, referenced, &HashMap::new())
+}
+
+/// Returns a copy of `conf` with every secret, PEM key/cert, URL credential,
+/// auth header, storage secret fragment, and per-entry `$ENV:`/`$FILE:`
+/// values (`conf.referenced_entries` / `referenced_entries`, plus any unscoped
+/// fallback in `conf.referenced` / `referenced`) replaced by their `crc32:`
+/// checksums.
+pub fn mask_pingap_config_with_entry_referenced(
+    conf: &PingapConfig,
+    referenced: &HashSet<String>,
+    referenced_entries: &HashMap<(Category, String), HashSet<String>>,
+) -> PingapConfig {
+    let mut unscoped =
+        unscoped_from(&conf.referenced, &conf.referenced_entries);
+    unscoped.extend(unscoped_from(referenced, referenced_entries));
+
     let plugins = conf
         .plugins
         .iter()
         .map(|(name, plugin)| {
+            let entry_ref = entry_referenced_set(
+                &Category::Plugin,
+                name,
+                &unscoped,
+                &conf.referenced_entries,
+                referenced_entries,
+            );
             let masked = mask_category_toml_value(
                 Category::Plugin,
                 &Value::Table(plugin.clone()),
-                effective_ref,
+                &entry_ref,
             );
             let table = match masked {
                 Value::Table(table) => table,
@@ -668,33 +827,61 @@ pub fn mask_pingap_config_with_referenced(
             (name.clone(), table)
         })
         .collect();
+    let basic_ref = entry_referenced_set(
+        &Category::Basic,
+        "",
+        &unscoped,
+        &conf.referenced_entries,
+        referenced_entries,
+    );
 
     PingapConfig {
-        basic: mask_typed_entry(Category::Basic, &conf.basic, effective_ref),
+        basic: mask_typed_entry(Category::Basic, &conf.basic, &basic_ref),
         upstreams: mask_typed_map(
             Category::Upstream,
             &conf.upstreams,
-            effective_ref,
+            &unscoped,
+            &conf.referenced_entries,
+            referenced_entries,
         ),
         locations: mask_typed_map(
             Category::Location,
             &conf.locations,
-            effective_ref,
+            &unscoped,
+            &conf.referenced_entries,
+            referenced_entries,
         ),
-        servers: mask_typed_map(Category::Server, &conf.servers, effective_ref),
-        streams: mask_typed_map(Category::Stream, &conf.streams, effective_ref),
+        servers: mask_typed_map(
+            Category::Server,
+            &conf.servers,
+            &unscoped,
+            &conf.referenced_entries,
+            referenced_entries,
+        ),
+        streams: mask_typed_map(
+            Category::Stream,
+            &conf.streams,
+            &unscoped,
+            &conf.referenced_entries,
+            referenced_entries,
+        ),
         plugins,
         certificates: mask_typed_map(
             Category::Certificate,
             &conf.certificates,
-            effective_ref,
+            &unscoped,
+            &conf.referenced_entries,
+            referenced_entries,
         ),
         storages: mask_typed_map(
             Category::Storage,
             &conf.storages,
-            effective_ref,
+            &unscoped,
+            &conf.referenced_entries,
+            referenced_entries,
         ),
         referenced: HashSet::new(),
+        referenced_entries: HashMap::new(),
     }
 }
 

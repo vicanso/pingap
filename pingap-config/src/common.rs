@@ -12,13 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{Error, Result};
+use super::{Category, Error, Result};
 use crate::PingapTomlConfig;
 use crate::reference::{
-    MissingReference, entry_has_reference, has_reference, is_reference,
-    label_to_check, labels_have_variable, resolve_entry, resolve_label_values,
+    MissingReference, has_reference, is_reference, label_to_check,
+    labels_have_variable, resolve_entry_for_category, resolve_label_values,
 };
-use crate::secrets::{masked_entry, masked_fragment};
+use crate::secrets::{masked_entry_for_category, masked_fragment};
 use bytesize::ByteSize;
 use pingap_core::ACCESS_LOG_PRESETS;
 use pingap_discovery::{
@@ -453,8 +453,10 @@ impl Validate for CertificateConf {
     /// - Validates certificate chain can be parsed if present
     fn validate(&self) -> Result<()> {
         // Validate private key
-        if let Some(tls_key) =
-            self.tls_key.as_deref().filter(|key| !key.is_empty())
+        if let Some(tls_key) = self
+            .tls_key
+            .as_deref()
+            .filter(|key| !key.is_empty() && !is_reference(key))
         {
             let buf_list = pingap_util::convert_pem(tls_key).map_err(|e| {
                 Error::Invalid {
@@ -471,8 +473,10 @@ impl Validate for CertificateConf {
         }
 
         // Validate main certificate
-        if let Some(tls_cert) =
-            self.tls_cert.as_deref().filter(|cert| !cert.is_empty())
+        if let Some(tls_cert) = self
+            .tls_cert
+            .as_deref()
+            .filter(|cert| !cert.is_empty() && !is_reference(cert))
         {
             validate_cert(tls_cert)?;
         }
@@ -716,7 +720,7 @@ impl CertificateConf {
             .acme_ca
             .as_deref()
             .map(str::trim)
-            .filter(|ca| !ca.is_empty())
+            .filter(|ca| !ca.is_empty() && !is_reference(ca))
         {
             let path = pingap_util::resolve_path(ca);
             if pingap_util::is_pem(ca) || !std::path::Path::new(&path).is_file()
@@ -738,14 +742,16 @@ impl CertificateConf {
         if let Some(hmac) = self
             .acme_eab_hmac
             .as_deref()
-            .filter(|value| !value.is_empty())
+            .filter(|value| !value.is_empty() && !is_reference(value))
             && decode_eab_hmac(hmac).is_none()
         {
             return invalid("acme_eab_hmac is not base64".to_string());
         }
         if let Some(contact) = &self.acme_contact
-            && let Some(address) =
-                acme_contacts(contact).find(|address| !is_mail_address(address))
+            && !is_reference(contact)
+            && let Some(address) = acme_contacts(contact).find(|address| {
+                !is_reference(address) && !is_mail_address(address)
+            })
         {
             return invalid(format!(
                 "acme_contact({address}) is not an e-mail address"
@@ -830,7 +836,7 @@ pub struct UpstreamConf {
     /// List of upstream server addresses: `host`, `host:port`,
     /// `[ipv6]:port`, or `unix:/absolute/path`, each with an optional
     /// trailing weight.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub addrs: Vec<String>,
 
     /// Service discovery mechanism to use (e.g. "dns", "static")
@@ -1083,8 +1089,20 @@ impl Validate for UpstreamConf {
     /// 4. TCP probe count must not exceed maximum (16)
     /// 5. `h1_upgrade` must be one of the known policies
     fn validate(&self) -> Result<()> {
+        self.validate_common(false)
+    }
+}
+
+impl UpstreamConf {
+    /// Validates all concrete non-empty fields on an unexpanded upstream entry
+    /// whose `includes` fragments may supply `addrs` or paired TLS fields.
+    pub fn validate_with_includes(&self) -> Result<()> {
+        self.validate_common(true)
+    }
+
+    fn validate_common(&self, allow_includes: bool) -> Result<()> {
         // Validate address list
-        self.validate_addresses()?;
+        self.validate_addresses_impl(allow_includes)?;
 
         // Validate health check URL if specified
         self.validate_health_check()?;
@@ -1118,16 +1136,18 @@ impl Validate for UpstreamConf {
         // A certificate without its key signs nothing, and a key without
         // its certificate says nothing: the upstream would be asked
         // without either, and refuse.
-        let given = |value: &Option<String>| {
-            value
-                .as_deref()
-                .is_some_and(|value| !value.trim().is_empty())
-        };
-        if given(&self.client_cert) != given(&self.client_key) {
-            return Err(Error::Invalid {
-                message: "client_cert and client_key are set together"
-                    .to_string(),
-            });
+        if !allow_includes {
+            let given = |value: &Option<String>| {
+                value
+                    .as_deref()
+                    .is_some_and(|value| !value.trim().is_empty())
+            };
+            if given(&self.client_cert) != given(&self.client_key) {
+                return Err(Error::Invalid {
+                    message: "client_cert and client_key are set together"
+                        .to_string(),
+                });
+            }
         }
 
         // Validate the custom CA bundle and the HTTP/2 flow-control windows
@@ -1170,9 +1190,6 @@ impl Validate for UpstreamConf {
 
         Ok(())
     }
-}
-
-impl UpstreamConf {
     fn validate_host(&self) -> Result<()> {
         let Some(host) = self.host.as_deref() else {
             return Ok(());
@@ -1304,11 +1321,12 @@ impl UpstreamConf {
         Ok(())
     }
 
-    fn validate_addresses(&self) -> Result<()> {
+    fn validate_addresses_impl(&self, allow_empty: bool) -> Result<()> {
         self.validate_discovery()?;
         // A transparent upstream sends each request where the request
         // itself points, and has no addresses to list.
-        if self.addrs.is_empty()
+        if !allow_empty
+            && self.addrs.is_empty()
             && self.guess_discovery() != TRANSPARENT_DISCOVERY
         {
             return Err(Error::Invalid {
@@ -1319,6 +1337,9 @@ impl UpstreamConf {
         // The weight applies to every discovery: a zero weight is a backend
         // that is never selected, and anything else after it is a typo.
         for addr in &self.addrs {
+            if is_reference(addr) {
+                continue;
+            }
             let mut parts = addr.split_whitespace();
             if parts.next().is_none() {
                 return Err(Error::Invalid {
@@ -1362,6 +1383,9 @@ impl UpstreamConf {
         }
 
         for addr in &self.addrs {
+            if is_reference(addr) {
+                continue;
+            }
             let parts: Vec<_> = addr.split_whitespace().collect();
             let host_port = parts[0].to_string();
             // Checked in `reject_unix_addresses`, and it is not a TCP name.
@@ -1426,6 +1450,9 @@ impl UpstreamConf {
     fn reject_unix_addresses(&self) -> Result<()> {
         let mut has_unix = false;
         for addr in &self.addrs {
+            if is_reference(addr) {
+                continue;
+            }
             let Some(token) = addr.split_whitespace().next() else {
                 continue;
             };
@@ -1475,6 +1502,7 @@ impl UpstreamConf {
         let trimmed = health_check.trim();
         if trimmed.eq_ignore_ascii_case("none")
             || trimmed.eq_ignore_ascii_case("off")
+            || is_reference(trimmed)
         {
             return Ok(());
         }
@@ -1559,7 +1587,9 @@ impl UpstreamConf {
     }
 
     fn validate_ca(&self) -> Result<()> {
-        if let Some(ca) = &self.ca {
+        if let Some(ca) = &self.ca
+            && !is_reference(ca)
+        {
             validate_cert(ca).map_err(|e| Error::Invalid {
                 message: format!("upstream ca is invalid: {e}"),
             })?;
@@ -1722,6 +1752,12 @@ pub struct LocationConf {
 }
 
 impl LocationConf {
+    /// Validates all concrete fields on an unexpanded location entry whose
+    /// `includes` fragments may supply `upstream` or shared settings.
+    pub fn validate_with_includes(&self) -> Result<()> {
+        self.validate_with_upstream(None)
+    }
+
     /// Validates the location configuration:
     /// 1. Validates that headers are properly formatted as "name: value"
     /// 2. Validates header names and values are valid HTTP headers
@@ -1748,6 +1784,9 @@ impl LocationConf {
         // what validates here is what loads there.
         let validate = |headers: &Option<Vec<String>>| -> Result<()> {
             for header in headers.iter().flatten() {
+                if is_reference(header) {
+                    continue;
+                }
                 match pingap_core::convert_header(header) {
                     Ok(Some(_)) => {},
                     Ok(None) => {
@@ -1813,7 +1852,9 @@ impl LocationConf {
         validate(&self.proxy_set_headers)?;
 
         // Validate rewrite pattern is valid regex
-        if let Some(value) = &self.rewrite {
+        if let Some(value) = &self.rewrite
+            && !is_reference(value)
+        {
             let arr: Vec<&str> = value.split(' ').collect();
             let _ =
                 Regex::new(arr[0]).map_err(|e| Error::Regex { source: e })?;
@@ -1866,6 +1907,9 @@ impl LocationConf {
         };
         for entry in methods {
             let trimmed = entry.trim();
+            if is_reference(trimmed) {
+                continue;
+            }
             let valid = !trimmed.is_empty()
                 && !trimmed
                     .bytes()
@@ -1886,6 +1930,9 @@ impl LocationConf {
         let Some(codes) = self.retry_status_codes.as_deref() else {
             return Ok(());
         };
+        if is_reference(codes.trim()) {
+            return Ok(());
+        }
         let mut count = 0usize;
         for token in codes.split(',').map(str::trim).filter(|t| !t.is_empty()) {
             count += 1;
@@ -1978,7 +2025,7 @@ impl LocationConf {
 pub struct ServerConf {
     /// Address to listen on: `host:port`, several of them separated by
     /// commas, or `unix:/absolute/path`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub addr: String,
 
     /// Access log format string for request logging
@@ -2166,6 +2213,9 @@ pub struct ServerConf {
 /// it: `access_log = "stdout"`, or a file path on its own, printed that
 /// very word once per request and logged nothing.
 fn validate_access_log(access_log: &str, example: &str) -> Result<()> {
+    if is_reference(access_log.trim()) {
+        return Ok(());
+    }
     let is_preset = |value: &str| ACCESS_LOG_PRESETS.contains(&value);
     let format = match access_log.split_once(' ') {
         Some((_, format))
@@ -2212,6 +2262,35 @@ fn validate_inline_crl_pem(crl: &str) -> Result<()> {
 
 /// Validates mTLS client authentication fields (`tls_client_ca`,
 /// `tls_client_auth`, `tls_client_crl`) against `global_certificates`.
+fn validate_tls_client_auth_syntax(
+    auth: Option<&str>,
+    crl: Option<&str>,
+) -> Result<()> {
+    fn given(value: Option<&str>) -> Option<&str> {
+        value.map(str::trim).filter(|value| !value.is_empty())
+    }
+    let invalid = |message: &str| Error::Invalid {
+        message: message.to_string(),
+    };
+    match given(auth) {
+        None | Some("require") | Some("optional") => {},
+        Some(value) if is_reference(value) => {},
+        Some(_) => {
+            return Err(invalid(
+                "tls_client_auth should be require or optional",
+            ));
+        },
+    }
+    if let Some(crl) = given(crl)
+        && pingap_util::is_pem(crl)
+    {
+        validate_inline_crl_pem(crl)?;
+    }
+    Ok(())
+}
+
+/// Validates mTLS client authentication fields (`tls_client_ca`,
+/// `tls_client_auth`, `tls_client_crl`) against `global_certificates`.
 fn validate_tls_client_auth(
     global_certificates: bool,
     ca: Option<&str>,
@@ -2221,31 +2300,18 @@ fn validate_tls_client_auth(
     fn given(value: Option<&str>) -> Option<&str> {
         value.map(str::trim).filter(|value| !value.is_empty())
     }
+    validate_tls_client_auth_syntax(auth, crl)?;
     let ca = given(ca);
     let auth = given(auth);
     let crl = given(crl);
     let invalid = |message: &str| Error::Invalid {
         message: message.to_string(),
     };
-    match auth {
-        None | Some("require") | Some("optional") => {},
-        Some(value) if is_reference(value) => {},
-        Some(_) => {
-            return Err(invalid(
-                "tls_client_auth should be require or optional",
-            ));
-        },
-    }
     if auth.is_some_and(|v| !is_reference(v)) && ca.is_none() {
         return Err(invalid("tls_client_auth needs tls_client_ca"));
     }
-    if let Some(crl) = crl {
-        if ca.is_none() {
-            return Err(invalid("tls_client_crl needs tls_client_ca"));
-        }
-        if pingap_util::is_pem(crl) {
-            validate_inline_crl_pem(crl)?;
-        }
+    if crl.is_some() && ca.is_none() {
+        return Err(invalid("tls_client_crl needs tls_client_ca"));
     }
     if ca.is_some() && !global_certificates {
         return Err(invalid(
@@ -2279,41 +2345,63 @@ impl Validate for ServerConf {
 }
 
 impl ServerConf {
+    /// Validates all concrete non-empty fields on an unexpanded server entry
+    /// whose `includes` fragments may supply `addr` or `global_certificates`.
+    pub fn validate_with_includes(&self) -> Result<()> {
+        self.validate_common(&[], true)
+    }
+
     /// Validate the options of server config.
     /// 1. Parse listen addr to socket addr.
     /// 2. Check the locations are exists.
     /// 3. Parse access log layout success.
     fn validate_with_locations(&self, location_names: &[String]) -> Result<()> {
-        for addr in self.addr.split(',') {
-            let trimmed = addr.trim();
-            if trimmed.is_empty() {
-                let _ = addr.to_socket_addrs().map_err(|e| Error::Io {
-                    source: e,
-                    file: self.addr.clone(),
-                })?;
-                continue;
-            }
-            match pingap_core::unix_socket_path(trimmed) {
-                Ok(Some(_)) => {},
-                Ok(None) => {
-                    let _ =
-                        trimmed.to_socket_addrs().map_err(|e| Error::Io {
-                            source: e,
-                            file: self.addr.clone(),
+        self.validate_common(location_names, false)
+    }
+
+    fn validate_common(
+        &self,
+        location_names: &[String],
+        allow_includes: bool,
+    ) -> Result<()> {
+        if !allow_includes || !self.addr.trim().is_empty() {
+            for addr in self.addr.split(',') {
+                let trimmed = addr.trim();
+                if is_reference(trimmed) {
+                    continue;
+                }
+                if trimmed.is_empty() {
+                    let _ = addr.to_socket_addrs().map_err(|e| Error::Io {
+                        source: e,
+                        file: self.addr.clone(),
+                    })?;
+                    continue;
+                }
+                match pingap_core::unix_socket_path(trimmed) {
+                    Ok(Some(_)) => {},
+                    Ok(None) => {
+                        let _ = trimmed.to_socket_addrs().map_err(|e| {
+                            Error::Io {
+                                source: e,
+                                file: self.addr.clone(),
+                            }
                         })?;
-                },
-                Err(message) => {
-                    return Err(Error::Invalid {
-                        message: format!("server addr({trimmed}) {message}"),
-                    });
-                },
+                    },
+                    Err(message) => {
+                        return Err(Error::Invalid {
+                            message: format!(
+                                "server addr({trimmed}) {message}"
+                            ),
+                        });
+                    },
+                }
             }
         }
         if !location_names.is_empty()
             && let Some(locations) = &self.locations
         {
             for item in locations {
-                if !location_names.contains(item) {
+                if !is_reference(item) && !location_names.contains(item) {
                     return Err(Error::Invalid {
                         message: format!("location({item}) is not found"),
                     });
@@ -2346,6 +2434,14 @@ impl ServerConf {
                 message: "total_drain_timeout should be greater than 0"
                     .to_string(),
             });
+        }
+
+        if allow_includes {
+            validate_tls_client_auth_syntax(
+                self.tls_client_auth.as_deref(),
+                self.tls_client_crl.as_deref(),
+            )?;
+            return Ok(());
         }
 
         self.validate_client_auth()?;
@@ -2484,6 +2580,9 @@ fn validate_stream_listen_addrs(addr: &str) -> Result<()> {
         });
     }
     for trimmed in entries {
+        if is_reference(trimmed) {
+            continue;
+        }
         match pingap_core::unix_socket_path(trimmed) {
             Ok(Some(_)) => {},
             Ok(None) => {
@@ -2536,7 +2635,7 @@ fn validate_sni_route_pattern(raw: &str) -> Result<()> {
 pub struct StreamConf {
     /// Address to listen on: `host:port`, several separated by commas, or
     /// `unix:/absolute/path` (TCP only).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub addr: String,
 
     /// Transport protocol for this listener: `"tcp"` (default when omitted) or
@@ -2764,7 +2863,7 @@ impl StreamConf {
         Ok(())
     }
 
-    fn validate_protocol(&self) -> Result<()> {
+    fn validate_protocol_common(&self, allow_includes: bool) -> Result<()> {
         if let Some(proto) = self
             .protocol
             .as_deref()
@@ -2780,7 +2879,9 @@ impl StreamConf {
             });
         }
         if !self.is_udp() {
-            if self.udp_responses.is_some() {
+            if self.udp_responses.is_some()
+                && (!allow_includes || self.protocol.is_some())
+            {
                 return Err(Error::Invalid {
                     message: "udp_responses is only supported when protocol = \"udp\""
                         .to_string(),
@@ -2805,6 +2906,7 @@ impl StreamConf {
     fn validate_fallback_target(
         &self,
         upstream_names: Option<&[String]>,
+        allow_includes: bool,
     ) -> Result<()> {
         let Some(fallback) = self
             .fallback_upstream
@@ -2826,7 +2928,7 @@ impl StreamConf {
                 ),
             });
         }
-        if default_upstream.is_none() {
+        if !allow_includes && default_upstream.is_none() {
             return Err(Error::Invalid {
                 message: format!(
                     "fallback_upstream({fallback}) needs an upstream"
@@ -2844,11 +2946,12 @@ impl StreamConf {
         Ok(())
     }
 
-    fn validate_targets(
+    fn validate_targets_common(
         &self,
         upstream_names: Option<&[String]>,
+        allow_includes: bool,
     ) -> Result<()> {
-        self.validate_fallback_target(upstream_names)?;
+        self.validate_fallback_target(upstream_names, allow_includes)?;
         let has_default = self
             .upstream
             .as_deref()
@@ -2857,7 +2960,7 @@ impl StreamConf {
             .sni_routes
             .as_ref()
             .is_some_and(|routes| !routes.is_empty());
-        if !has_default && !has_sni {
+        if !allow_includes && !has_default && !has_sni {
             return Err(Error::Invalid {
                 message: if self.is_udp() {
                     "UDP stream requires upstream".to_string()
@@ -2931,26 +3034,38 @@ impl StreamConf {
         )
     }
 
-    fn validate_tls_and_logging(&self) -> Result<()> {
-        validate_tls_client_auth(
-            self.global_certificates.unwrap_or_default(),
-            self.tls_client_ca.as_deref(),
-            self.tls_client_auth.as_deref(),
-            self.tls_client_crl.as_deref(),
-        )?;
-        let has_tls_options = [
-            self.tls_cipher_list.as_deref(),
-            self.tls_ciphersuites.as_deref(),
-            self.tls_min_version.as_deref(),
-            self.tls_max_version.as_deref(),
-        ]
-        .into_iter()
-        .any(|value| value.is_some_and(|s| !s.trim().is_empty()));
-        if !self.global_certificates.unwrap_or_default() && has_tls_options {
-            return Err(Error::Invalid {
-                message: "stream TLS options need global_certificates = true"
-                    .to_string(),
-            });
+    fn validate_tls_and_logging_common(
+        &self,
+        allow_includes: bool,
+    ) -> Result<()> {
+        if allow_includes {
+            validate_tls_client_auth_syntax(
+                self.tls_client_auth.as_deref(),
+                self.tls_client_crl.as_deref(),
+            )?;
+        } else {
+            validate_tls_client_auth(
+                self.global_certificates.unwrap_or_default(),
+                self.tls_client_ca.as_deref(),
+                self.tls_client_auth.as_deref(),
+                self.tls_client_crl.as_deref(),
+            )?;
+            let has_tls_options = [
+                self.tls_cipher_list.as_deref(),
+                self.tls_ciphersuites.as_deref(),
+                self.tls_min_version.as_deref(),
+                self.tls_max_version.as_deref(),
+            ]
+            .into_iter()
+            .any(|value| value.is_some_and(|s| !s.trim().is_empty()));
+            if !self.global_certificates.unwrap_or_default() && has_tls_options
+            {
+                return Err(Error::Invalid {
+                    message:
+                        "stream TLS options need global_certificates = true"
+                            .to_string(),
+                });
+            }
         }
         validate_access_log(
             self.access_log.as_deref().unwrap_or_default(),
@@ -2981,16 +3096,32 @@ impl StreamConf {
         )
     }
 
+    /// Validates all concrete non-empty fields on an unexpanded stream entry
+    /// whose `includes` fragments may supply `addr`, targets, or TLS listener flags.
+    pub fn validate_with_includes(&self) -> Result<()> {
+        self.validate_common(None, true)
+    }
+
     /// Validates this stream entry, optionally checking referenced upstreams
     /// against the full configuration's upstream name list.
     pub fn validate_with_upstreams(
         &self,
         upstream_names: Option<&[String]>,
     ) -> Result<()> {
-        validate_stream_listen_addrs(&self.addr)?;
-        self.validate_protocol()?;
-        self.validate_targets(upstream_names)?;
-        self.validate_tls_and_logging()?;
+        self.validate_common(upstream_names, false)
+    }
+
+    fn validate_common(
+        &self,
+        upstream_names: Option<&[String]>,
+        allow_includes: bool,
+    ) -> Result<()> {
+        if !allow_includes || !self.addr.trim().is_empty() {
+            validate_stream_listen_addrs(&self.addr)?;
+        }
+        self.validate_protocol_common(allow_includes)?;
+        self.validate_targets_common(upstream_names, allow_includes)?;
+        self.validate_tls_and_logging_common(allow_includes)?;
         self.validate_limits()
     }
 }
@@ -3577,9 +3708,69 @@ pub struct PingapConfig {
     /// [`PingapConfig::diff`]; not a part of the configuration itself.
     #[serde(skip)]
     pub referenced: HashSet<String>,
+    /// Per-entry resolved `$ENV:` and `$FILE:` values keyed by
+    /// `(Category, entry_name)` (`Category::Basic` uses `""`) so masking
+    /// never leaks non-secret resolved strings across unrelated entries.
+    #[serde(skip)]
+    pub referenced_entries: HashMap<(Category, String), HashSet<String>>,
 }
 
 impl PingapConfig {
+    /// Returns values present in [`Self::referenced`] that are not tracked under
+    /// any specific entry in [`Self::referenced_entries`].
+    pub fn unscoped_referenced(&self) -> HashSet<String> {
+        if self.referenced.is_empty() {
+            return HashSet::new();
+        }
+        if self.referenced_entries.is_empty() {
+            return self.referenced.clone();
+        }
+        let scoped: HashSet<&str> = self
+            .referenced_entries
+            .values()
+            .flat_map(|set| set.iter().map(String::as_str))
+            .collect();
+        self.referenced
+            .iter()
+            .filter(|item| !scoped.contains(item.as_str()))
+            .cloned()
+            .collect()
+    }
+
+    /// Returns the effective resolved-reference set for `(category, name)`,
+    /// combining that entry's scoped references with any unscoped fallback
+    /// entries in [`Self::referenced`].
+    pub fn referenced_for(
+        &self,
+        category: &Category,
+        name: &str,
+    ) -> HashSet<String> {
+        let mut out = self.unscoped_referenced();
+        let key = (
+            category.clone(),
+            if *category == Category::Basic {
+                String::new()
+            } else {
+                name.to_string()
+            },
+        );
+        if let Some(items) = self.referenced_entries.get(&key) {
+            out.extend(items.iter().cloned());
+        }
+        out
+    }
+
+    /// Merges both [`Self::referenced`] and [`Self::referenced_entries`] from
+    /// `other` into `self` (used across hot-reload planning).
+    pub fn extend_referenced_from(&mut self, other: &Self) {
+        self.referenced.extend(other.referenced.iter().cloned());
+        for (key, vals) in &other.referenced_entries {
+            self.referenced_entries
+                .entry(key.clone())
+                .or_default()
+                .extend(vals.iter().cloned());
+        }
+    }
     // 需要一个辅助函数来避免重复
     fn get_value_for_category<T: Serialize>(
         &self,
@@ -3777,13 +3968,20 @@ pub(crate) fn convert_running_config(
 /// neither show the entry nor save it. It is also checked first, so that a
 /// value of the wrong type is reported as the reference it is written as,
 /// and not as what the reference stood for.
+struct ReferenceCollector<'a> {
+    missing: MissingReference,
+    referenced: &'a mut HashSet<String>,
+    referenced_entries: &'a mut HashMap<(Category, String), HashSet<String>>,
+}
+
 fn parse_entry_with_references<T: DeserializeOwned>(
+    category: &Category,
     kind: &str,
     name: &str,
     mut value: Value,
-    references: Option<(MissingReference, &mut HashSet<String>)>,
+    references: Option<&mut ReferenceCollector<'_>>,
 ) -> Result<T> {
-    let Some((missing, referenced)) = references else {
+    let Some(collector) = references else {
         return parse_entry(kind, name, value);
     };
     // The labels of a deployment, which take their value from a variable
@@ -3814,9 +4012,29 @@ fn parse_entry_with_references<T: DeserializeOwned>(
         message: format!("{label}: {message}"),
     };
     if with_labels {
-        resolve_label_values(&mut value, missing).map_err(located)?;
+        resolve_label_values(&mut value, collector.missing).map_err(located)?;
     }
-    resolve_entry(&mut value, missing, referenced).map_err(located)?;
+    let mut entry_resolved = HashSet::new();
+    resolve_entry_for_category(
+        Some(category),
+        &mut value,
+        collector.missing,
+        &mut entry_resolved,
+    )
+    .map_err(located)?;
+    if !entry_resolved.is_empty() {
+        collector.referenced.extend(entry_resolved.iter().cloned());
+        let entry_name = if *category == Category::Basic {
+            String::new()
+        } else {
+            name.to_string()
+        };
+        collector
+            .referenced_entries
+            .entry((category.clone(), entry_name))
+            .or_default()
+            .extend(entry_resolved);
+    }
     parse_entry(kind, name, value)
 }
 
@@ -3827,10 +4045,11 @@ fn convert_document(
 ) -> Result<PingapConfig> {
     fn entries<T: DeserializeOwned>(
         section: Option<&Map<String, Value>>,
+        category: Category,
         kind: &str,
         storages: &HashMap<String, StorageConf>,
         replace_include: bool,
-        mut references: Option<(MissingReference, &mut HashSet<String>)>,
+        mut collector: Option<&mut ReferenceCollector<'_>>,
     ) -> Result<HashMap<String, T>> {
         let mut out = HashMap::new();
         for (name, value) in section.into_iter().flatten() {
@@ -3838,24 +4057,34 @@ fn convert_document(
             if replace_include {
                 expand_includes(storages, kind, name, &mut value)?;
             }
-            let references = references
-                .as_mut()
-                .map(|(missing, referenced)| (*missing, &mut **referenced));
             out.insert(
                 name.clone(),
-                parse_entry_with_references(kind, name, value, references)?,
+                parse_entry_with_references(
+                    &category,
+                    kind,
+                    name,
+                    value,
+                    collector.as_deref_mut(),
+                )?,
             );
         }
         Ok(out)
     }
 
     let mut referenced = HashSet::new();
+    let mut referenced_entries = HashMap::new();
+    let mut collector = references.map(|missing| ReferenceCollector {
+        missing,
+        referenced: &mut referenced,
+        referenced_entries: &mut referenced_entries,
+    });
     let basic = match &data.basic {
         Some(value) => parse_entry_with_references(
+            &Category::Basic,
             "basic",
             "",
             value.clone(),
-            references.map(|missing| (missing, &mut referenced)),
+            collector.as_mut(),
         )?,
         None => BasicConf::default(),
     };
@@ -3863,57 +4092,71 @@ fn convert_document(
     // include, and what it holds is looked at where it ends up.
     let storages = entries(
         data.storages.as_ref(),
+        Category::Storage,
         "storage",
         &HashMap::new(),
         false,
         None,
     )?;
+    let upstreams = entries(
+        data.upstreams.as_ref(),
+        Category::Upstream,
+        "upstream",
+        &storages,
+        replace_include,
+        collector.as_mut(),
+    )?;
+    let locations = entries(
+        data.locations.as_ref(),
+        Category::Location,
+        "location",
+        &storages,
+        replace_include,
+        collector.as_mut(),
+    )?;
+    let servers = entries(
+        data.servers.as_ref(),
+        Category::Server,
+        "server",
+        &storages,
+        replace_include,
+        collector.as_mut(),
+    )?;
+    let streams = entries(
+        data.streams.as_ref(),
+        Category::Stream,
+        "stream",
+        &storages,
+        replace_include,
+        collector.as_mut(),
+    )?;
+    let plugins = entries(
+        data.plugins.as_ref(),
+        Category::Plugin,
+        "plugin",
+        &storages,
+        false,
+        collector.as_mut(),
+    )?;
+    let certificates = entries(
+        data.certificates.as_ref(),
+        Category::Certificate,
+        "certificate",
+        &storages,
+        false,
+        collector.as_mut(),
+    )?;
     Ok(PingapConfig {
         basic,
-        upstreams: entries(
-            data.upstreams.as_ref(),
-            "upstream",
-            &storages,
-            replace_include,
-            references.map(|missing| (missing, &mut referenced)),
-        )?,
-        locations: entries(
-            data.locations.as_ref(),
-            "location",
-            &storages,
-            replace_include,
-            references.map(|missing| (missing, &mut referenced)),
-        )?,
-        servers: entries(
-            data.servers.as_ref(),
-            "server",
-            &storages,
-            replace_include,
-            references.map(|missing| (missing, &mut referenced)),
-        )?,
-        streams: entries(
-            data.streams.as_ref(),
-            "stream",
-            &storages,
-            replace_include,
-            references.map(|missing| (missing, &mut referenced)),
-        )?,
-        plugins: entries(
-            data.plugins.as_ref(),
-            "plugin",
-            &storages,
-            false,
-            references.map(|missing| (missing, &mut referenced)),
-        )?,
-        certificates: entries(
-            data.certificates.as_ref(),
-            "certificate",
-            &storages,
-            false,
-            references.map(|missing| (missing, &mut referenced)),
-        )?,
+        upstreams,
+        locations,
+        servers,
+        streams,
+        plugins,
+        certificates,
         storages,
         referenced,
+        referenced_entries,
     })
 }
 
@@ -3944,10 +4187,6 @@ impl PingapConfig {
         // an error there before this is reached.
         let mut upstream_names = vec![];
         for (name, upstream) in self.upstreams.iter() {
-            if entry_has_reference(upstream) {
-                upstream_names.push(name.to_string());
-                continue;
-            }
             // With the name of the upstream: `upstream addrs is empty`
             // does not say which of them.
             upstream.validate().map_err(|e| Error::Invalid {
@@ -3963,9 +4202,6 @@ impl PingapConfig {
         let mut location_names = vec![];
         for (name, location) in self.locations.iter() {
             location_names.push(name.to_string());
-            if entry_has_reference(location) {
-                continue;
-            }
             location.validate_with_upstream(Some(&upstream_names))?;
         }
         let mut listen_addr_list: Vec<(&'static str, String)> = vec![];
@@ -3986,10 +4222,11 @@ impl PingapConfig {
                     ),
                 });
             }
-            if entry_has_reference(server) {
-                continue;
-            }
             for addr in server.addr.split(',') {
+                let trimmed = addr.trim();
+                if trimmed.is_empty() || is_reference(trimmed) {
+                    continue;
+                }
                 let key = ("tcp", addr.to_string());
                 if listen_addr_list.contains(&key) {
                     return Err(Error::Invalid {
@@ -4018,9 +4255,6 @@ impl PingapConfig {
             }
         }
         for certificate in self.certificates.values() {
-            if entry_has_reference(certificate) {
-                continue;
-            }
             certificate.validate()?;
         }
         for (field, target) in [
@@ -4071,9 +4305,6 @@ impl PingapConfig {
                     ),
                 });
             }
-            if entry_has_reference(stream) {
-                continue;
-            }
             self.validate_stream_addrs(
                 stream_idx,
                 stream,
@@ -4107,7 +4338,7 @@ impl PingapConfig {
             .addr
             .split(',')
             .map(str::trim)
-            .filter(|v| !v.is_empty())
+            .filter(|v| !v.is_empty() && !is_reference(v))
             .collect();
         let parsed_udp: Vec<Option<(std::net::IpAddr, u16)>> =
             if stream.is_udp() {
@@ -4243,7 +4474,7 @@ impl PingapConfig {
                 |key: &str| plugin.get(key).and_then(|value| value.as_str());
             match text("category") {
                 Some("traffic_splitting") => text("upstream")
-                    .filter(|item| !item.is_empty())
+                    .filter(|item| !item.is_empty() && !is_reference(item))
                     .into_iter()
                     .collect(),
                 Some("llm_router") => {
@@ -4292,7 +4523,7 @@ impl PingapConfig {
     /// secret that was ever rotated stayed in the set for as long as the
     /// process ran.
     pub fn prune_referenced(&mut self) {
-        if self.referenced.is_empty() {
+        if self.referenced.is_empty() && self.referenced_entries.is_empty() {
             return;
         }
         fn collect<'a>(value: &'a Value, found: &mut HashSet<&'a str>) {
@@ -4313,15 +4544,75 @@ impl PingapConfig {
                 _ => {},
             }
         }
-        // Kept as it is when the configuration can not be written out:
-        // masking too much costs nothing.
-        let Ok(value) = Value::try_from(&*self) else {
-            return;
-        };
-        let mut present = HashSet::new();
-        collect(&value, &mut present);
-        self.referenced
-            .retain(|item| present.contains(item.as_str()));
+        fn retain_in_entry<T: Serialize>(
+            entry: Option<&T>,
+            set: &mut HashSet<String>,
+        ) {
+            let Some(entry) = entry else {
+                set.clear();
+                return;
+            };
+            let Ok(value) = Value::try_from(entry) else {
+                return;
+            };
+            let mut present = HashSet::new();
+            collect(&value, &mut present);
+            set.retain(|item| present.contains(item.as_str()));
+        }
+
+        let pre_scoped: HashSet<String> = self
+            .referenced_entries
+            .values()
+            .flatten()
+            .cloned()
+            .collect();
+        let mut unscoped: HashSet<String> =
+            self.referenced.difference(&pre_scoped).cloned().collect();
+
+        for ((cat, name), set) in &mut self.referenced_entries {
+            match cat {
+                Category::Basic => retain_in_entry(Some(&self.basic), set),
+                Category::Server => {
+                    retain_in_entry(self.servers.get(name), set);
+                },
+                Category::Stream => {
+                    retain_in_entry(self.streams.get(name), set);
+                },
+                Category::Location => {
+                    retain_in_entry(self.locations.get(name), set);
+                },
+                Category::Upstream => {
+                    retain_in_entry(self.upstreams.get(name), set);
+                },
+                Category::Plugin => {
+                    retain_in_entry(self.plugins.get(name), set);
+                },
+                Category::Certificate => {
+                    retain_in_entry(self.certificates.get(name), set);
+                },
+                Category::Storage => {
+                    retain_in_entry(self.storages.get(name), set);
+                },
+            }
+        }
+        self.referenced_entries.retain(|_, set| !set.is_empty());
+
+        if !unscoped.is_empty()
+            && let Ok(value) = Value::try_from(&*self)
+        {
+            let mut present = HashSet::new();
+            collect(&value, &mut present);
+            unscoped.retain(|item| present.contains(item.as_str()));
+        }
+
+        let mut rebuilt: HashSet<String> = self
+            .referenced_entries
+            .values()
+            .flatten()
+            .cloned()
+            .collect();
+        rebuilt.extend(unscoped);
+        self.referenced = rebuilt;
     }
     /// Generate the content hash of config.
     pub fn hash(&self) -> Result<String> {
@@ -4480,9 +4771,6 @@ impl PingapConfig {
             basic: &'a BasicConf,
         }
         let value = self;
-        // What was read from the environment or a file is a credential
-        // whatever its key is called.
-        let referenced = &self.referenced;
         let mut descriptions = vec![];
         // Every entry is printed with its credentials replaced by their
         // checksums (see `secrets`): what is made here ends up in the log
@@ -4491,48 +4779,79 @@ impl PingapConfig {
         // change, here and to whoever goes by `diff` to decide what to
         // reload.
         for (name, data) in value.servers.iter() {
+            let entry_ref = self.referenced_for(&Category::Server, name);
             descriptions.push(Description {
                 category: CATEGORY_SERVER.to_string(),
                 name: format!("server:{name}"),
-                data: masked_entry(data, referenced),
+                data: masked_entry_for_category(
+                    Some(&Category::Server),
+                    data,
+                    &entry_ref,
+                ),
             });
         }
         for (name, data) in value.streams.iter() {
+            let entry_ref = self.referenced_for(&Category::Stream, name);
             descriptions.push(Description {
                 category: CATEGORY_STREAM.to_string(),
                 name: format!("stream:{name}"),
-                data: masked_entry(data, referenced),
+                data: masked_entry_for_category(
+                    Some(&Category::Stream),
+                    data,
+                    &entry_ref,
+                ),
             });
         }
         for (name, data) in value.locations.iter() {
+            let entry_ref = self.referenced_for(&Category::Location, name);
             descriptions.push(Description {
                 category: CATEGORY_LOCATION.to_string(),
                 name: format!("location:{name}"),
-                data: masked_entry(data, referenced),
+                data: masked_entry_for_category(
+                    Some(&Category::Location),
+                    data,
+                    &entry_ref,
+                ),
             });
         }
         for (name, data) in value.upstreams.iter() {
+            let entry_ref = self.referenced_for(&Category::Upstream, name);
             descriptions.push(Description {
                 category: CATEGORY_UPSTREAM.to_string(),
                 name: format!("upstream:{name}"),
-                data: masked_entry(data, referenced),
+                data: masked_entry_for_category(
+                    Some(&Category::Upstream),
+                    data,
+                    &entry_ref,
+                ),
             });
         }
         for (name, data) in value.plugins.iter() {
+            let entry_ref = self.referenced_for(&Category::Plugin, name);
             descriptions.push(Description {
                 category: CATEGORY_PLUGIN.to_string(),
                 name: format!("plugin:{name}"),
-                data: masked_entry(data, referenced),
+                data: masked_entry_for_category(
+                    Some(&Category::Plugin),
+                    data,
+                    &entry_ref,
+                ),
             });
         }
         for (name, data) in value.certificates.iter() {
+            let entry_ref = self.referenced_for(&Category::Certificate, name);
             descriptions.push(Description {
                 category: CATEGORY_CERTIFICATE.to_string(),
                 name: format!("certificate:{name}"),
-                data: masked_entry(data, referenced),
+                data: masked_entry_for_category(
+                    Some(&Category::Certificate),
+                    data,
+                    &entry_ref,
+                ),
             });
         }
         for (name, data) in value.storages.iter() {
+            let entry_ref = self.referenced_for(&Category::Storage, name);
             // What a storage holds is a fragment of configuration or a
             // secret, and either may carry credentials.
             let mut clone_data = data.clone();
@@ -4540,17 +4859,23 @@ impl PingapConfig {
             descriptions.push(Description {
                 category: CATEGORY_STORAGE.to_string(),
                 name: format!("storage:{name}"),
-                data: masked_entry(&clone_data, referenced),
+                data: masked_entry_for_category(
+                    Some(&Category::Storage),
+                    &clone_data,
+                    &entry_ref,
+                ),
             });
         }
+        let basic_ref = self.referenced_for(&Category::Basic, "");
         descriptions.push(Description {
             category: CATEGORY_BASIC.to_string(),
             name: CATEGORY_BASIC.to_string(),
-            data: masked_entry(
+            data: masked_entry_for_category(
+                Some(&Category::Basic),
                 &BasicOnly {
                     basic: &value.basic,
                 },
-                referenced,
+                &basic_ref,
             ),
         });
         descriptions.sort_by_key(|d| d.name.clone());
@@ -8462,5 +8787,45 @@ acme_directory = "$ENV:PINGAP_TEST_MISSING_DIR"
             ..Default::default()
         };
         assert_eq!(true, bad_lvl.validate().is_err());
+    }
+
+    #[test]
+    fn test_empty_addr_serialization_omitted_and_sibling_ref_still_requires_addr()
+     {
+        let up = UpstreamConf {
+            includes: Some(vec!["pool".to_string()]),
+            ..Default::default()
+        };
+        let srv = ServerConf {
+            includes: Some(vec!["srv".to_string()]),
+            ..Default::default()
+        };
+        let st = StreamConf {
+            includes: Some(vec!["st".to_string()]),
+            ..Default::default()
+        };
+        let up_toml = toml::to_string(&up).unwrap();
+        let srv_toml = toml::to_string(&srv).unwrap();
+        let st_toml = toml::to_string(&st).unwrap();
+        assert_eq!(false, up_toml.contains("addrs"), "{up_toml}");
+        assert_eq!(false, srv_toml.contains("addr"), "{srv_toml}");
+        assert_eq!(false, st_toml.contains("addr"), "{st_toml}");
+        assert_eq!(None, serde_json::to_value(&up).unwrap().get("addrs"));
+        assert_eq!(None, serde_json::to_value(&srv).unwrap().get("addr"));
+        assert_eq!(None, serde_json::to_value(&st).unwrap().get("addr"));
+
+        // Sibling `$ENV:` reference must NOT waive non-empty `addrs`/`addr` validation.
+        for bad_toml in [
+            "[upstreams.u]\naddrs = []\nhost = \"$ENV:PINGAP_MISSING_HOST\"\n",
+            "[upstreams.u]\nsni = \"$ENV:PINGAP_MISSING_SNI\"\n",
+            "[upstreams.u]\naddrs = [\"127.0.0.1:80\"]\n[servers.s]\naddr = \"\"\naccess_log = \"$ENV:PINGAP_MISSING_LOG\"\n",
+            "[upstreams.u]\naddrs = [\"127.0.0.1:80\"]\n[streams.st]\naddr = \"\"\nprotocol = \"$ENV:PINGAP_MISSING_PROTO\"\nupstream = \"u\"\n",
+        ] {
+            let cfg = crate::PingapTomlConfig::from_toml(bad_toml)
+                .unwrap()
+                .to_running_config(crate::MissingReference::Keep)
+                .unwrap();
+            assert_eq!(true, cfg.validate().is_err(), "{bad_toml}");
+        }
     }
 }

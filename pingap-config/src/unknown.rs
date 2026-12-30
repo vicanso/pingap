@@ -42,10 +42,65 @@ const SECTIONS: [(&str, &str); 8] = [
     ("storages", "storage"),
 ];
 
-/// The keys an entry of type `T` has: those of its default value, which
-/// serializes every field.
-fn known_keys<T: Default + Serialize>() -> Vec<String> {
-    match serde_json::to_value(T::default()) {
+trait KnownKeys: Serialize {
+    fn sample_for_known_keys() -> Self;
+}
+
+impl KnownKeys for BasicConf {
+    fn sample_for_known_keys() -> Self {
+        Self::default()
+    }
+}
+
+impl KnownKeys for ServerConf {
+    fn sample_for_known_keys() -> Self {
+        Self {
+            addr: "0".to_string(),
+            ..Default::default()
+        }
+    }
+}
+
+impl KnownKeys for StreamConf {
+    fn sample_for_known_keys() -> Self {
+        Self {
+            addr: "0".to_string(),
+            ..Default::default()
+        }
+    }
+}
+
+impl KnownKeys for LocationConf {
+    fn sample_for_known_keys() -> Self {
+        Self::default()
+    }
+}
+
+impl KnownKeys for UpstreamConf {
+    fn sample_for_known_keys() -> Self {
+        Self {
+            addrs: vec!["0".to_string()],
+            ..Default::default()
+        }
+    }
+}
+
+impl KnownKeys for CertificateConf {
+    fn sample_for_known_keys() -> Self {
+        Self::default()
+    }
+}
+
+impl KnownKeys for StorageConf {
+    fn sample_for_known_keys() -> Self {
+        Self::default()
+    }
+}
+
+/// The keys an entry of type `T` has: those of a sample instance with
+/// non-empty default-skipped fields populated so every field serializes.
+fn known_keys<T: KnownKeys>() -> Vec<String> {
+    match serde_json::to_value(T::sample_for_known_keys()) {
         Ok(serde_json::Value::Object(fields)) => {
             fields.keys().cloned().collect()
         },
@@ -131,7 +186,7 @@ fn unknown_table_keys(
 }
 
 /// The keys of `entry` that `T` does not have.
-fn unknown_entry_keys<T: Default + Serialize>(
+fn unknown_entry_keys<T: KnownKeys>(
     kind: &str,
     name: &str,
     entry: &Value,
@@ -233,7 +288,7 @@ impl PingapTomlConfig {
                 Some((name.clone(), value.clone().try_into().ok()?))
             })
             .collect();
-        fn entries<T: Default + Serialize>(
+        fn entries<T: KnownKeys>(
             kind: &str,
             section: Option<&Map<String, Value>>,
             storages: Option<&HashMap<String, StorageConf>>,

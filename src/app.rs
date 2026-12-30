@@ -1164,6 +1164,22 @@ fn start_access_logger(
     }
 }
 
+fn startup_missing_reference(
+    read_only: bool,
+    cp: bool,
+    test: bool,
+) -> pingap_config::MissingReference {
+    // A configuration that is to run needs every `$ENV:` and `$FILE:` it
+    // names, and `--test` says whether it has them. One that is only
+    // printed, compared or copied may be looked at on a machine that has
+    // none of them, as it could before there were references.
+    if (read_only || cp) && !test {
+        pingap_config::MissingReference::Keep
+    } else {
+        pingap_config::MissingReference::Refuse
+    }
+}
+
 pub(crate) fn run() -> Result<(), Box<dyn Error>> {
     run_with_args(std::env::args_os())
 }
@@ -1267,15 +1283,8 @@ fn run_with_parsed_args(args: Args) -> Result<(), Box<dyn Error>> {
         || args.to_kdl
         || args.sync.is_some()
         || args.diff.is_some();
-    // A configuration that is to run needs every `$ENV:` and `$FILE:` it
-    // names, and `--test` says whether it has them. One that is only
-    // printed, compared or copied may be looked at on a machine that has
-    // none of them, as it could before there were references.
-    let missing_reference = if read_only && !args.test {
-        pingap_config::MissingReference::Keep
-    } else {
-        pingap_config::MissingReference::Refuse
-    };
+    let missing_reference =
+        startup_missing_reference(read_only, args.cp, args.test);
     let r = get_config(config_manager.clone(), !read_only, missing_reference);
     // A broken config is fatal on its own, but not with `--admin`: the admin
     // server has to come up so the configuration can be repaired through it.
@@ -2570,5 +2579,29 @@ is_default = true
         let standalone = pingap_config::new_memory_config_manager("", None);
         assert_eq!(true, clustered.support_events());
         assert_eq!(false, standalone.support_events());
+    }
+
+    #[test]
+    fn test_startup_missing_reference_for_control_panel() {
+        assert!(matches!(
+            startup_missing_reference(false, true, false),
+            pingap_config::MissingReference::Keep
+        ));
+        assert!(matches!(
+            startup_missing_reference(false, true, true),
+            pingap_config::MissingReference::Refuse
+        ));
+        assert!(matches!(
+            startup_missing_reference(true, false, true),
+            pingap_config::MissingReference::Refuse
+        ));
+        assert!(matches!(
+            startup_missing_reference(true, false, false),
+            pingap_config::MissingReference::Keep
+        ));
+        assert!(matches!(
+            startup_missing_reference(false, false, false),
+            pingap_config::MissingReference::Refuse
+        ));
     }
 }

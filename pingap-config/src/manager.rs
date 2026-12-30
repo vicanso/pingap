@@ -19,7 +19,7 @@ use crate::etcd_storage::EtcdStorage;
 use crate::file_storage::{FileStorage, is_config_dir};
 use crate::memory_storage::MemoryStorage;
 use crate::reference::MissingReference;
-use crate::secrets::mask_snapshot_toml_with_referenced;
+use crate::secrets::mask_snapshot_toml_with_entry_referenced;
 use crate::storage::{
     CasCommitOutcome, ConfigSnapshot, History, MAX_CONFIG_SNAPSHOTS, Storage,
     StorageDeltaOp, StorageRevisionGuard, cmp_snapshots_newest_first,
@@ -1734,20 +1734,17 @@ impl ConfigManager {
             fallback_items
         };
 
-        let referenced = if read_only {
-            self.get_current_config().referenced.clone()
-        } else {
-            HashSet::new()
-        };
+        let current = read_only.then(|| self.get_current_config());
 
         items
             .into_iter()
             .map(|item| {
-                if read_only {
+                if let Some(ref current) = current {
                     ConfigSnapshot {
-                        toml: mask_snapshot_toml_with_referenced(
+                        toml: mask_snapshot_toml_with_entry_referenced(
                             &item.toml,
-                            &referenced,
+                            &current.referenced,
+                            &current.referenced_entries,
                         ),
                         ..item
                     }
@@ -1910,6 +1907,55 @@ impl ConfigWriteTx<'_> {
             check_entry_condition(&self.stored, cat, name, cond)?;
         }
         Ok(())
+    }
+
+    /// Loads every parseable item across the store in `MultiByItem` repair
+    /// mode, skipping corrupted item files so security invariants can still
+    /// inspect healthy entries (e.g. admin plugins, locations, servers, storages).
+    pub async fn load_parseable_items_best_effort(
+        &self,
+    ) -> Result<PingapTomlConfig> {
+        fn merge_section(
+            dst: &mut Option<Map<String, Value>>,
+            src: Option<Map<String, Value>>,
+        ) {
+            let Some(src) = src else {
+                return;
+            };
+            dst.get_or_insert_with(Map::new).extend(src);
+        }
+        fn merge_doc(dst: &mut PingapTomlConfig, src: PingapTomlConfig) {
+            if src.basic.is_some() {
+                dst.basic = src.basic;
+            }
+            merge_section(&mut dst.servers, src.servers);
+            merge_section(&mut dst.streams, src.streams);
+            merge_section(&mut dst.upstreams, src.upstreams);
+            merge_section(&mut dst.locations, src.locations);
+            merge_section(&mut dst.plugins, src.plugins);
+            merge_section(&mut dst.certificates, src.certificates);
+            merge_section(&mut dst.storages, src.storages);
+        }
+
+        let mut partial = PingapTomlConfig::default();
+        if let Some(entries) = self.manager.storage.fetch_all_entries().await? {
+            for entry in entries.into_values() {
+                if let Some(ref raw) = entry.value
+                    && let Ok(doc) = PingapTomlConfig::from_toml(raw)
+                {
+                    merge_doc(&mut partial, doc);
+                }
+            }
+            return Ok(partial);
+        }
+        for key in self.manager.storage.list_keys("").await? {
+            if let Ok(raw) = self.manager.storage.fetch(&key).await
+                && let Ok(doc) = PingapTomlConfig::from_toml(&raw)
+            {
+                merge_doc(&mut partial, doc);
+            }
+        }
+        Ok(partial)
     }
 
     /// Loads just one canonical entry in `ConfigMode::MultiByItem` for repairing

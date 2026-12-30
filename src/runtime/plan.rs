@@ -606,9 +606,7 @@ impl HotReloadPlan {
         capabilities: RuntimeCapabilities,
     ) -> Self {
         let mut projected = current.clone();
-        projected
-            .referenced
-            .extend(wanted.referenced.iter().cloned());
+        projected.extend_referenced_from(wanted);
         copy_hot_reload_basic(
             &mut projected.basic,
             &wanted.basic,
