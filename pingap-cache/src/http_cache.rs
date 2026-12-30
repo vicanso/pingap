@@ -2019,9 +2019,17 @@ fn resolve_seek_range(
 
 impl CompleteHit {
     /// The next piece of what is asked for, `None` once all of it has
-    /// been handed out.
+    /// been handed out. A body of nothing is one empty piece.
     fn get(&mut self) -> Option<Bytes> {
-        if self.done || self.range_start >= self.range_end {
+        if self.done {
+            return None;
+        }
+        if self.body.is_empty() && self.range_start == 0 && self.range_end == 0
+        {
+            self.done = true;
+            return Some(Bytes::new());
+        }
+        if self.range_start >= self.range_end {
             self.done = true;
             return None;
         }
@@ -2840,15 +2848,16 @@ mod tests {
         assert_eq!(3, pieces.len());
         assert_eq!(content[1000..140_000].to_vec(), pieces.concat());
 
-        // Empty body yields None immediately and marks the hit as done.
+        // Empty body yields one empty piece for ServeFromCache EOF and marks the hit as done.
         let mut empty: HitHandler = Box::new(CompleteHit {
             body: Bytes::new(),
             done: false,
             range_start: 0,
             range_end: 0,
         });
-        assert_eq!(true, empty.read_body().await.unwrap().is_none());
+        assert_eq!(Some(Bytes::new()), empty.read_body().await.unwrap());
         assert_eq!(true, is_hit_read_to_the_end(empty.as_any()));
+        assert_eq!(true, empty.read_body().await.unwrap().is_none());
     }
 
     /// The storage says when the piece it has handed out was the last:
@@ -2874,7 +2883,7 @@ mod tests {
         assert_eq!(true, handle.read_body().await.unwrap().is_some());
         assert_eq!(true, is_hit_read_to_the_end(handle.as_any()));
 
-        // A body of nothing marks done on its first read.
+        // A body of nothing ends with its one empty piece.
         let mut empty: HitHandler = Box::new(CompleteHit {
             body: Bytes::new(),
             done: false,
@@ -2882,8 +2891,9 @@ mod tests {
             range_end: 0,
         });
         assert_eq!(false, is_hit_read_to_the_end(empty.as_any()));
-        assert_eq!(true, empty.read_body().await.unwrap().is_none());
+        assert_eq!(Some(Bytes::new()), empty.read_body().await.unwrap());
         assert_eq!(true, is_hit_read_to_the_end(empty.as_any()));
+        assert_eq!(true, empty.read_body().await.unwrap().is_none());
 
         // What is no handler of this storage is not known to have ended.
         let other: Box<dyn Any + Send + Sync> = Box::new(0u8);
@@ -3928,7 +3938,7 @@ mod tests {
         assert_eq!(true, HandleHit::can_seek(&empty_hit));
         assert_eq!(true, HandleHit::seek(&mut empty_hit, 0, None).is_err());
         let first_piece = empty_hit.read_body().await.unwrap();
-        assert_eq!(None, first_piece);
+        assert_eq!(Some(Bytes::new()), first_piece);
         assert_eq!(true, is_hit_read_to_the_end(&empty_hit));
         assert_eq!(None, empty_hit.read_body().await.unwrap());
 
@@ -4257,5 +4267,65 @@ mod tests {
         disk.seek_range(5, Some(5)).unwrap();
         assert_eq!(None, disk.read_body().await.unwrap());
         assert_eq!(true, disk.done);
+    }
+
+    #[tokio::test]
+    async fn test_complete_hit_empty_body_eof_and_out_of_bounds_seek() {
+        use pingora::cache::{CacheKey, CacheMeta, Storage};
+        use pingora::http::ResponseHeader;
+
+        // 1. Direct CompleteHit 0-byte body yields Some(Bytes::new()) once,
+        //    sets done = true, and returns None thereafter.
+        let mut empty = CompleteHit {
+            body: Bytes::new(),
+            done: false,
+            range_start: 0,
+            range_end: 0,
+        };
+        assert_eq!(false, is_hit_read_to_the_end(&empty));
+        assert_eq!(true, empty.seek(0, None).is_err());
+        assert_eq!(true, empty.seek(1, None).is_err());
+        assert_eq!(true, empty.seek(0, Some(0)).is_err());
+        assert_eq!(false, empty.done);
+
+        assert_eq!(Some(Bytes::new()), empty.get());
+        assert_eq!(true, is_hit_read_to_the_end(&empty));
+        assert_eq!(None, empty.get());
+        assert_eq!(None, empty.get());
+
+        // Manual out-of-bounds range on empty body still returns None cleanly.
+        let mut oob_empty = CompleteHit {
+            body: Bytes::new(),
+            done: false,
+            range_start: 2,
+            range_end: 0,
+        };
+        assert_eq!(None, oob_empty.get());
+        assert_eq!(true, oob_empty.done);
+
+        // 2. Round-trip 0-byte body through HttpCache Storage::lookup -> read_body.
+        let storage = Arc::new(TinyUfoCache::new(CacheMode::Normal, 32));
+        let http_cache: &'static HttpCache =
+            Box::leak(Box::new(HttpCache::new(None, storage, 4096 * 32)));
+        let span = pingora::cache::trace::Span::inactive().handle();
+        let now = SystemTime::now();
+        let key = CacheKey::new("nsGET:example.com/empty", "ns");
+        let resp = ResponseHeader::build(200, None).unwrap();
+        let meta =
+            CacheMeta::new(now + Duration::from_secs(60), now, 0, 0, resp);
+
+        let mut miss = http_cache
+            .get_miss_handler(&key, &meta, &span)
+            .await
+            .unwrap();
+        miss.write_body(Bytes::new(), true).await.unwrap();
+        miss.finish().await.unwrap();
+
+        let (_meta, mut hit) =
+            http_cache.lookup(&key, &span).await.unwrap().unwrap();
+        assert_eq!(false, is_hit_read_to_the_end(hit.as_any()));
+        assert_eq!(Some(Bytes::new()), hit.read_body().await.unwrap());
+        assert_eq!(true, is_hit_read_to_the_end(hit.as_any()));
+        assert_eq!(None, hit.read_body().await.unwrap());
     }
 }

@@ -483,6 +483,19 @@ fn io_error_response(err: &std::io::Error) -> HttpResponse {
     }
 }
 
+/// Seeks to `start` on a range file, mapping any I/O failure to a sanitized
+/// [`io_error_response`].
+async fn seek_range_start(
+    reader: &mut (impl tokio::io::AsyncSeek + Unpin),
+    start: u64,
+) -> std::result::Result<(), HttpResponse> {
+    reader
+        .seek(std::io::SeekFrom::Start(start))
+        .await
+        .map(|_| ())
+        .map_err(|e| io_error_response(&e))
+}
+
 /// Reads a file body expected to fit in `size` bytes, mapping any I/O failure
 /// to a sanitized [`io_error_response`].
 async fn read_small_body(
@@ -1257,29 +1270,29 @@ impl Plugin for Directory {
                     Some(cacheable),
                 )));
             }
-            if let Err(e) = f.seek(std::io::SeekFrom::Start(range.start)).await
-            {
-                return Ok(RequestPluginResult::Respond(
-                    HttpResponse::unknown_error(e.to_string()),
-                ));
+            if let Err(resp) = seek_range_start(&mut f, range.start).await {
+                return Ok(RequestPluginResult::Respond(resp));
             }
 
             if range_len <= chunk_size {
-                let mut buffer = vec![0; range_len];
-                return match f.read_exact(&mut buffer).await {
+                return match read_small_body(&mut f, range_len).await {
                     // With the cache headers of the file, like the range
                     // that is streamed: a short one came without them.
-                    Ok(_) => Ok(RequestPluginResult::Respond(HttpResponse {
-                        status: StatusCode::PARTIAL_CONTENT,
-                        max_age: if cacheable { self.max_age } else { None },
-                        cache_private: self.cache_private,
-                        headers: Some(headers),
-                        body: buffer.into(),
-                        ..Default::default()
-                    })),
-                    Err(e) => Ok(RequestPluginResult::Respond(
-                        HttpResponse::unknown_error(e.to_string()),
-                    )),
+                    Ok(body) => {
+                        Ok(RequestPluginResult::Respond(HttpResponse {
+                            status: StatusCode::PARTIAL_CONTENT,
+                            max_age: if cacheable {
+                                self.max_age
+                            } else {
+                                None
+                            },
+                            cache_private: self.cache_private,
+                            headers: Some(headers),
+                            body,
+                            ..Default::default()
+                        }))
+                    },
+                    Err(resp) => Ok(RequestPluginResult::Respond(resp)),
                 };
             }
             headers
@@ -2592,5 +2605,70 @@ follow_symlinks = {follow_symlinks}
         let mut ok_reader = Builder::new().read(b"hello").build();
         let body = read_small_body(&mut ok_reader, 5).await.unwrap();
         assert_eq!(b"hello".as_ref(), body.as_ref());
+    }
+
+    #[tokio::test]
+    async fn test_directory_sanitized_small_range_io_error() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        struct MockSeek {
+            error_kind: Option<std::io::ErrorKind>,
+            error_msg: &'static str,
+        }
+
+        impl tokio::io::AsyncSeek for MockSeek {
+            fn start_seek(
+                self: Pin<&mut Self>,
+                _position: std::io::SeekFrom,
+            ) -> std::io::Result<()> {
+                if let Some(kind) = self.error_kind {
+                    return Err(std::io::Error::new(kind, self.error_msg));
+                }
+                Ok(())
+            }
+
+            fn poll_complete(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<u64>> {
+                Poll::Ready(Ok(0))
+            }
+        }
+
+        let mut perm_seek = MockSeek {
+            error_kind: Some(std::io::ErrorKind::PermissionDenied),
+            error_msg: "/secret/internal/range.bin permission denied",
+        };
+        let err_resp = seek_range_start(&mut perm_seek, 4)
+            .await
+            .expect_err("permission error on seek must fail");
+        assert_eq!(500, err_resp.status.as_u16());
+        assert_eq!(b"File access error".as_ref(), err_resp.body.as_ref());
+
+        let mut missing_seek = MockSeek {
+            error_kind: Some(std::io::ErrorKind::NotFound),
+            error_msg: "/secret/internal/range.bin missing",
+        };
+        let err_resp = seek_range_start(&mut missing_seek, 4)
+            .await
+            .expect_err("not found error on seek must fail");
+        assert_eq!(404, err_resp.status.as_u16());
+        assert_eq!(b"Not Found".as_ref(), err_resp.body.as_ref());
+
+        let mut ok_seek = MockSeek {
+            error_kind: None,
+            error_msg: "",
+        };
+        seek_range_start(&mut ok_seek, 4).await.unwrap();
+
+        // Small-range `read_exact` routes through `read_small_body`, sanitizing
+        // truncated / I/O errors without leaking raw `std::io::Error` strings.
+        let mut short_range_reader = Builder::new().read(b"ab").build();
+        let err_resp = read_small_body(&mut short_range_reader, 8)
+            .await
+            .expect_err("truncated range read must fail");
+        assert_eq!(500, err_resp.status.as_u16());
+        assert_eq!(b"File access error".as_ref(), err_resp.body.as_ref());
     }
 }

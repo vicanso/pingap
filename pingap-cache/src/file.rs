@@ -883,10 +883,13 @@ fn put_file_sync(params: PutFileParams<'_>) -> Result<bool> {
     let has_budget = max_size > 0;
     if has_budget {
         if new_len > max_size {
-            let _guard = file_locks.lock(file);
-            if let Some(hot) = hot_cache {
-                hot.remove(key);
-            }
+            let _ = remove_tracked_sync(
+                file,
+                key,
+                current_size,
+                file_locks,
+                hot_cache,
+            );
             return Ok(false);
         }
         let old_len = std::fs::metadata(file).map(|m| m.len()).unwrap_or(0);
@@ -901,10 +904,13 @@ fn put_file_sync(params: PutFileParams<'_>) -> Result<bool> {
             file_locks,
         );
         if !allowed {
-            let _guard = file_locks.lock(file);
-            if let Some(hot) = hot_cache {
-                hot.remove(key);
-            }
+            let _ = remove_tracked_sync(
+                file,
+                key,
+                current_size,
+                file_locks,
+                hot_cache,
+            );
             return Ok(false);
         }
     }
@@ -2192,6 +2198,7 @@ impl Drop for WritingCounterGuard<'_> {
 struct StreamingInitParams {
     dir: PathBuf,
     file: PathBuf,
+    key: String,
     meta: BinaryMeta,
     meta0_len: u32,
     meta1_len: u32,
@@ -2202,6 +2209,7 @@ struct StreamingInitParams {
     evicting: Arc<AtomicBool>,
     pending_touches: Arc<Mutex<Vec<PathBuf>>>,
     file_locks: Arc<FileLocks>,
+    hot_cache: Option<HotCache>,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -2214,6 +2222,13 @@ fn init_streaming_file_sync(
                 params.header_len.saturating_add(cl)
             });
         if expected_len > params.max_size {
+            let _ = remove_tracked_sync(
+                &params.file,
+                &params.key,
+                &params.current_size,
+                &params.file_locks,
+                params.hot_cache.as_ref(),
+            );
             return Ok(None);
         }
         if params.content_length.is_some() {
@@ -2231,6 +2246,13 @@ fn init_streaming_file_sync(
                 &params.file_locks,
             );
             if !allowed {
+                let _ = remove_tracked_sync(
+                    &params.file,
+                    &params.key,
+                    &params.current_size,
+                    &params.file_locks,
+                    params.hot_cache.as_ref(),
+                );
                 return Ok(None);
             }
         }
@@ -2315,15 +2337,21 @@ fn finish_streaming_file_sync(params: StreamingFinishParams) -> Result<bool> {
             tmp_file.write_all(&tail)?;
         }
         tmp_file.flush()?;
+        let _ = tmp_file.set_times(
+            std::fs::FileTimes::new().set_accessed(SystemTime::now()),
+        );
         drop(tmp_file);
 
         let has_budget = max_size > 0;
         if has_budget && new_len > max_size {
             let _ = std::fs::remove_file(&tmp_path);
-            let _guard = file_locks.lock(&file);
-            if let Some(hot) = &hot_cache {
-                hot.remove(&key);
-            }
+            let _ = remove_tracked_sync(
+                &file,
+                &key,
+                &current_size,
+                &file_locks,
+                hot_cache.as_ref(),
+            );
             return Ok(false);
         }
         if has_budget {
@@ -2341,10 +2369,13 @@ fn finish_streaming_file_sync(params: StreamingFinishParams) -> Result<bool> {
             );
             if !allowed {
                 let _ = std::fs::remove_file(&tmp_path);
-                let _guard = file_locks.lock(&file);
-                if let Some(hot) = &hot_cache {
-                    hot.remove(&key);
-                }
+                let _ = remove_tracked_sync(
+                    &file,
+                    &key,
+                    &current_size,
+                    &file_locks,
+                    hot_cache.as_ref(),
+                );
                 return Ok(false);
             }
         }
@@ -2428,21 +2459,42 @@ impl FileStreamingMissWriter {
         }
     }
 
-    async fn abort_and_cleanup(&mut self) {
+    async fn abort_and_cleanup(&mut self, purge_existing: bool) {
         self.aborted = true;
         self.finished = true;
         self.stage.clear();
         self.release_writing();
+        if purge_existing {
+            self.cold_reads.lock().remove(&self.file);
+        }
         let file = self.tmp_file.take();
         let tmp_path = self.tmp_path.take();
-        if file.is_some() || tmp_path.is_some() {
+        let disk_file = purge_existing.then(|| self.file.clone());
+        let key = purge_existing.then(|| self.key.clone());
+        let current_size = self.current_size.clone();
+        let file_locks = self.file_locks.clone();
+        let hot_cache =
+            purge_existing.then(|| self.hot_cache.clone()).flatten();
+        if file.is_some() || tmp_path.is_some() || disk_file.is_some() {
             let _ = tokio::task::spawn_blocking(move || {
                 drop(file);
                 if let Some(path) = tmp_path {
                     let _ = std::fs::remove_file(&path);
                 }
+                if let (Some(disk_file), Some(key)) = (disk_file, key) {
+                    let _ = remove_tracked_sync(
+                        &disk_file,
+                        &key,
+                        &current_size,
+                        &file_locks,
+                        hot_cache.as_ref(),
+                    );
+                }
             })
             .await;
+        }
+        if purge_existing {
+            self.cold_reads.lock().remove(&self.file);
         }
     }
 
@@ -2464,11 +2516,11 @@ impl FileStreamingMissWriter {
                 Ok(())
             },
             Ok(Err(e)) => {
-                self.abort_and_cleanup().await;
+                self.abort_and_cleanup(false).await;
                 Err(Error::Io { source: e })
             },
             Err(e) => {
-                self.abort_and_cleanup().await;
+                self.abort_and_cleanup(false).await;
                 Err(Error::Invalid {
                     message: format!("file cache streaming write failed: {e}"),
                 })
@@ -2506,7 +2558,7 @@ impl StreamingMissWriter for FileStreamingMissWriter {
                 max_size = self.max_size,
                 "streaming cache object exceeds max_size, aborting disk write"
             );
-            self.abort_and_cleanup().await;
+            self.abort_and_cleanup(true).await;
             return Ok(());
         }
         if self.stage.len().saturating_add(data.len()) < STREAMING_STAGE_SIZE {
@@ -2903,6 +2955,7 @@ impl HttpCacheStorage for FileCache {
             (self.cache_file_max_weight.saturating_sub(1) as usize)
                 .min(self.cache_max)
                 .saturating_mul(PAGE_SIZE)
+                .min(super::http_cache::MAX_OBJECT_CACHE_SIZE.saturating_sub(1))
         } else {
             0
         })
@@ -2944,6 +2997,7 @@ impl HttpCacheStorage for FileCache {
         let init_params = StreamingInitParams {
             dir: PathBuf::from(&self.directory),
             file: file.clone(),
+            key: key.to_string(),
             meta,
             meta0_len,
             meta1_len,
@@ -2954,6 +3008,7 @@ impl HttpCacheStorage for FileCache {
             evicting: self.evicting.clone(),
             pending_touches: self.pending_touches.clone(),
             file_locks: self.file_locks.clone(),
+            hot_cache: self.cache.clone(),
             cancelled,
         };
         let init_outcome = tokio::task::spawn_blocking(move || {
@@ -2966,6 +3021,8 @@ impl HttpCacheStorage for FileCache {
         let _ = scopeguard::ScopeGuard::into_inner(cancel_guard);
 
         let Some((tmp_path, tmp_file)) = init_outcome else {
+            self.invalidate_cold_read(&file);
+            self.remove_hot(key);
             return Ok(Some(Box::new(FileStreamingMissWriter::skipped(self))));
         };
         writing_guard.disarm();
@@ -6254,5 +6311,214 @@ mod tests {
         assert_eq!(0, stats.fail);
         assert_eq!(true, active_tmp.exists());
         assert_eq!(false, stale_tmp.exists());
+    }
+
+    #[test]
+    fn test_max_hot_body_bytes_caps_at_max_object_cache_size() {
+        let dir = tempdir().unwrap();
+        let dir_str = dir.path().to_str().unwrap();
+        let large = FileCache::new(&format!(
+            "{dir_str}?cache_max=11000&cache_file_max_weight=11000"
+        ))
+        .unwrap();
+        assert_eq!(
+            Some(super::super::http_cache::MAX_OBJECT_CACHE_SIZE - 1),
+            large.max_hot_body_bytes()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_streaming_miss_oversized_evicts_hot_and_stale_disk_entry() {
+        use super::super::http_cache::HttpCache;
+        use pingora::cache::key::CacheHashKey;
+        use pingora::cache::{CacheKey, CacheMeta, Storage};
+
+        let dir = tempdir().unwrap();
+        let cfg = format!(
+            "{}?cache_max=100&cache_file_max_weight=10&max_size=150000",
+            dir.path().to_str().unwrap()
+        );
+        let file_cache = Arc::new(FileCache::new(&cfg).unwrap());
+        let http_cache: &'static HttpCache =
+            Box::leak(Box::new(HttpCache::new(
+                Some(file_cache.directory.clone()),
+                file_cache.clone(),
+                0,
+            )));
+        let span = pingora::cache::trace::Span::inactive().handle();
+        let now = SystemTime::now();
+
+        let seed_hot = async |path: &str| {
+            let ck = CacheKey::new(path, "ns");
+            let resp = pingora::http::ResponseHeader::build(200, None).unwrap();
+            let meta =
+                CacheMeta::new(now + Duration::from_secs(60), now, 0, 0, resp);
+            let mut miss = http_cache
+                .get_miss_handler(&ck, &meta, &span)
+                .await
+                .unwrap();
+            miss.write_body(Bytes::from_static(b"stale-hot-v1"), true)
+                .await
+                .unwrap();
+            miss.finish().await.unwrap();
+            assert_eq!(true, file_cache.get_hot(&ck.combined()).is_some());
+            assert_eq!(
+                true,
+                http_cache.lookup(&ck, &span).await.unwrap().is_some()
+            );
+            ck
+        };
+
+        // (a) Overwriting a previously hot-cached key with known Content-Length > max_size.
+        let k_known = seed_hot("/hot-known-too-big").await;
+        let mut resp_known =
+            pingora::http::ResponseHeader::build(200, None).unwrap();
+        resp_known
+            .insert_header("content-length", "200000")
+            .unwrap();
+        let meta_known = CacheMeta::new(
+            now + Duration::from_secs(60),
+            now,
+            0,
+            0,
+            resp_known,
+        );
+        let mut miss_known = http_cache
+            .get_miss_handler(&k_known, &meta_known, &span)
+            .await
+            .unwrap();
+        miss_known
+            .write_body(Bytes::from(vec![1u8; 200_000]), true)
+            .await
+            .unwrap();
+        miss_known.finish().await.unwrap();
+
+        assert_eq!(true, file_cache.get_hot(&k_known.combined()).is_none());
+        assert_eq!(
+            true,
+            http_cache.lookup(&k_known, &span).await.unwrap().is_none()
+        );
+        assert_eq!(
+            true,
+            file_cache
+                .get(&k_known.combined(), b"ns")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(0, file_cache.current_size.load(Ordering::Relaxed));
+
+        // (b) Overwriting a previously hot-cached key with chunked mid-stream > max_size.
+        let k_chunked = seed_hot("/hot-chunked-too-big").await;
+        let resp_chunked =
+            pingora::http::ResponseHeader::build(200, None).unwrap();
+        let meta_chunked = CacheMeta::new(
+            now + Duration::from_secs(60),
+            now,
+            0,
+            0,
+            resp_chunked,
+        );
+        let mut miss_chunked = http_cache
+            .get_miss_handler(&k_chunked, &meta_chunked, &span)
+            .await
+            .unwrap();
+        for _ in 0..5 {
+            miss_chunked
+                .write_body(Bytes::from(vec![2u8; 40_000]), false)
+                .await
+                .unwrap();
+        }
+        miss_chunked.finish().await.unwrap();
+
+        assert_eq!(true, file_cache.get_hot(&k_chunked.combined()).is_none());
+        assert_eq!(
+            true,
+            http_cache
+                .lookup(&k_chunked, &span)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            true,
+            file_cache
+                .get(&k_chunked.combined(), b"ns")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(0, file_cache.current_size.load(Ordering::Relaxed));
+        assert_eq!(0, count_tmp_files(dir.path()));
+    }
+
+    #[tokio::test]
+    async fn test_finish_streaming_refreshes_atime_before_rename() {
+        use super::super::http_cache::HttpCache;
+        use pingora::cache::key::CacheHashKey;
+        use pingora::cache::{CacheKey, CacheMeta, Storage};
+
+        let dir = tempdir().unwrap();
+        let cfg = format!(
+            "{}?cache_max=100&cache_file_max_weight=4&max_size=2mb",
+            dir.path().to_str().unwrap()
+        );
+        let file_cache = Arc::new(FileCache::new(&cfg).unwrap());
+        let http_cache: &'static HttpCache =
+            Box::leak(Box::new(HttpCache::new(
+                Some(file_cache.directory.clone()),
+                file_cache.clone(),
+                0,
+            )));
+        let span = pingora::cache::trace::Span::inactive().handle();
+        let now = SystemTime::now();
+
+        let ck = CacheKey::new("/slow-stream-atime", "ns");
+        let mut resp = pingora::http::ResponseHeader::build(200, None).unwrap();
+        resp.insert_header("content-length", "200000").unwrap();
+        let meta =
+            CacheMeta::new(now + Duration::from_secs(60), now, 0, 0, resp);
+        let mut miss = http_cache
+            .get_miss_handler(&ck, &meta, &span)
+            .await
+            .unwrap();
+        miss.write_body(Bytes::from(vec![5u8; 150_000]), false)
+            .await
+            .unwrap();
+
+        let tmp_file = WalkDir::new(dir.path())
+            .into_iter()
+            .filter_map(|e| e.ok())
+            .find(|e| e.file_name().to_str().is_some_and(is_cache_tmp_file))
+            .expect("active streaming tmp file")
+            .into_path();
+        let stale_atime = SystemTime::now() - Duration::from_secs(72 * 3600);
+        set_atime(&tmp_file, stale_atime);
+        assert_eq!(
+            true,
+            std::fs::metadata(&tmp_file).unwrap().accessed().unwrap()
+                < SystemTime::now() - Duration::from_secs(48 * 3600)
+        );
+
+        miss.write_body(Bytes::from(vec![5u8; 50_000]), true)
+            .await
+            .unwrap();
+        miss.finish().await.unwrap();
+
+        let final_file = file_cache.get_file_path(&ck.combined(), "ns");
+        let final_atime =
+            std::fs::metadata(&final_file).unwrap().accessed().unwrap();
+        assert_eq!(
+            true,
+            final_atime > SystemTime::now() - Duration::from_secs(60),
+            "expected refreshed atime on finished file, got {final_atime:?}"
+        );
+
+        let stats = file_cache
+            .clear(SystemTime::now() - Duration::from_secs(48 * 3600))
+            .await
+            .unwrap();
+        assert_eq!(0, stats.success);
+        assert_eq!(true, final_file.exists());
     }
 }
