@@ -35,12 +35,19 @@ bench-all:
 	cargo bench -p pingap-core
 	cargo bench -p pingap-logger
 	cargo bench -p pingap-location
+	cargo bench -p pingap-cache
+	cargo bench -p pingap-plugin
+	cargo bench -p pingap-proxy
+	cargo bench -p pingap-upstream
+	cargo bench -p pingap-util
+	cargo bench -p pingap-performance --features=tracing
+	cargo bench -p pingap-otel
 
 bench-suite:
 	./scripts/bench/run.sh --bin $(or $(BIN),target/release/pingap) $(ARGS)
 
 bench:
-	cargo bench
+	cargo bench --workspace
 
 dev:
 	bacon run --  --features=full -- -c="~/tmp/pingap?separation=true&enable_history=true" --admin=pingap:123123@127.0.0.1:3018 --autoreload

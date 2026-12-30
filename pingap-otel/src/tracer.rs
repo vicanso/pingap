@@ -30,10 +30,11 @@ use opentelemetry_sdk::{
     trace::{BatchConfigBuilder, RandomIdGenerator, Sampler},
 };
 
+use parking_lot::RwLock;
 use pingap_util::parse_duration;
 use pingora::{server::ShutdownWatch, services::background::BackgroundService};
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, RwLock};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use tracing::{error, info, warn};
 use url::Url;
@@ -55,18 +56,13 @@ static RESOURCE_ATTRIBUTES: LazyLock<RwLock<Vec<(String, String)>>> =
 /// tracer provider created at startup or on hot reload (`basic.labels`,
 /// `service.namespace`, `service.version`).
 pub fn set_resource_attributes(attributes: Vec<(String, String)>) {
-    let mut guard = RESOURCE_ATTRIBUTES
-        .write()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut guard = RESOURCE_ATTRIBUTES.write();
     *guard = attributes;
 }
 
 /// Returns the currently configured process-wide deployment resource attributes.
 pub fn current_resource_attributes() -> Vec<(String, String)> {
-    RESOURCE_ATTRIBUTES
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
+    RESOURCE_ATTRIBUTES.read().clone()
 }
 
 fn shutdown_provider_sync(

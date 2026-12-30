@@ -15,7 +15,7 @@
 //! Multi-window in-memory traffic analytics for the admin dashboard:
 //! 15m (`10s × 90`), 1h (`1m × 60`), 24h (`10m × 144`), and 7d (`1h × 168`).
 //!
-//! Concurrent request threads write into 16 cache-line-aligned atomic shards
+//! Concurrent request threads write into 16 cache-line-aligned mutex shards
 //! over a small hot ring (`HOT_SLOTS = 8`, 80s). On epoch wrap or snapshot
 //! read/persist, hot deltas fold into four compact unsharded history rings so
 //! memory remains strictly bounded even with 7 days of per-host, per-location,
@@ -171,13 +171,6 @@ fn status_class(status: Option<u16>) -> Option<usize> {
 }
 
 #[inline]
-fn atomic_max(target: &AtomicU64, value: u64) {
-    if value > 0 {
-        target.fetch_max(value, Ordering::Relaxed);
-    }
-}
-
-#[inline]
 pub(crate) fn tier_epoch(epoch10: u64, tier: usize) -> u64 {
     (epoch10 * TRAFFIC_INTERVAL) / TIER_INTERVALS[tier]
 }
@@ -208,110 +201,70 @@ struct GlobalDelta {
     ua_categories: [TopStat; UaCategory::COUNT],
 }
 
-#[repr(align(128))]
+impl GlobalDelta {
+    fn add(&mut self, req: &Request<'_>) {
+        self.requests += 1;
+        if let Some(class) = status_class(req.status) {
+            self.status[class] += 1;
+        }
+        self.rx_bytes += req.rx_bytes;
+        self.tx_bytes += req.tx_bytes;
+        if let Some(latency) = req.latency {
+            self.latency_count += 1;
+            self.latency_sum += latency;
+            self.latency_max = self.latency_max.max(latency);
+            self.histogram[latency_slot(latency)] += 1;
+        }
+        self.llm_prompt_tokens += req.llm_prompt_tokens;
+        self.llm_completion_tokens += req.llm_completion_tokens;
+        let ua = &mut self.ua_categories[req.ua_category as usize];
+        ua.requests += 1;
+        if req.is_error {
+            ua.errors += 1;
+        }
+        ua.bytes += req.tx_bytes;
+    }
+}
+
 struct GlobalHotSlot {
-    epoch: AtomicU64,
-    dirty: AtomicBool,
-    requests: AtomicU64,
-    status: [AtomicU64; 4],
-    rx_bytes: AtomicU64,
-    tx_bytes: AtomicU64,
-    latency_count: AtomicU64,
-    latency_sum: AtomicU64,
-    latency_max: AtomicU64,
-    latency_histogram: [AtomicU64; HIST_LEN],
-    llm_prompt_tokens: AtomicU64,
-    llm_completion_tokens: AtomicU64,
-    ua_categories: [[AtomicU64; 3]; UaCategory::COUNT],
+    epoch: u64,
+    dirty: bool,
+    delta: GlobalDelta,
 }
 
 impl Default for GlobalHotSlot {
     fn default() -> Self {
         Self {
-            epoch: AtomicU64::new(EMPTY_EPOCH),
-            dirty: AtomicBool::new(false),
-            requests: AtomicU64::new(0),
-            status: std::array::from_fn(|_| AtomicU64::new(0)),
-            rx_bytes: AtomicU64::new(0),
-            tx_bytes: AtomicU64::new(0),
-            latency_count: AtomicU64::new(0),
-            latency_sum: AtomicU64::new(0),
-            latency_max: AtomicU64::new(0),
-            latency_histogram: std::array::from_fn(|_| AtomicU64::new(0)),
-            llm_prompt_tokens: AtomicU64::new(0),
-            llm_completion_tokens: AtomicU64::new(0),
-            ua_categories: std::array::from_fn(|_| {
-                std::array::from_fn(|_| AtomicU64::new(0))
-            }),
+            epoch: EMPTY_EPOCH,
+            dirty: false,
+            delta: GlobalDelta::default(),
         }
     }
 }
 
 impl GlobalHotSlot {
-    fn add(&self, req: &Request<'_>) {
-        self.requests.fetch_add(1, Ordering::Relaxed);
-        if let Some(class) = status_class(req.status) {
-            self.status[class].fetch_add(1, Ordering::Relaxed);
-        }
-        if req.rx_bytes > 0 {
-            self.rx_bytes.fetch_add(req.rx_bytes, Ordering::Relaxed);
-        }
-        if req.tx_bytes > 0 {
-            self.tx_bytes.fetch_add(req.tx_bytes, Ordering::Relaxed);
-        }
-        if let Some(latency) = req.latency {
-            self.latency_count.fetch_add(1, Ordering::Relaxed);
-            self.latency_sum.fetch_add(latency, Ordering::Relaxed);
-            atomic_max(&self.latency_max, latency);
-            self.latency_histogram[latency_slot(latency)]
-                .fetch_add(1, Ordering::Relaxed);
-        }
-        if req.llm_prompt_tokens > 0 {
-            self.llm_prompt_tokens
-                .fetch_add(req.llm_prompt_tokens, Ordering::Relaxed);
-        }
-        if req.llm_completion_tokens > 0 {
-            self.llm_completion_tokens
-                .fetch_add(req.llm_completion_tokens, Ordering::Relaxed);
-        }
-        let ua_idx = req.ua_category as usize;
-        self.ua_categories[ua_idx][0].fetch_add(1, Ordering::Relaxed);
-        if req.is_error {
-            self.ua_categories[ua_idx][1].fetch_add(1, Ordering::Relaxed);
-        }
-        if req.tx_bytes > 0 {
-            self.ua_categories[ua_idx][2]
-                .fetch_add(req.tx_bytes, Ordering::Relaxed);
-        }
-        self.dirty.store(true, Ordering::Release);
+    fn add(&mut self, req: &Request<'_>) {
+        self.dirty = true;
+        self.delta.add(req);
     }
 
-    fn take_delta(&self) -> GlobalDelta {
-        GlobalDelta {
-            requests: self.requests.swap(0, Ordering::Relaxed),
-            status: std::array::from_fn(|i| {
-                self.status[i].swap(0, Ordering::Relaxed)
-            }),
-            rx_bytes: self.rx_bytes.swap(0, Ordering::Relaxed),
-            tx_bytes: self.tx_bytes.swap(0, Ordering::Relaxed),
-            latency_count: self.latency_count.swap(0, Ordering::Relaxed),
-            latency_sum: self.latency_sum.swap(0, Ordering::Relaxed),
-            latency_max: self.latency_max.swap(0, Ordering::Relaxed),
-            histogram: std::array::from_fn(|i| {
-                self.latency_histogram[i].swap(0, Ordering::Relaxed)
-            }),
-            llm_prompt_tokens: self
-                .llm_prompt_tokens
-                .swap(0, Ordering::Relaxed),
-            llm_completion_tokens: self
-                .llm_completion_tokens
-                .swap(0, Ordering::Relaxed),
-            ua_categories: std::array::from_fn(|i| TopStat {
-                requests: self.ua_categories[i][0].swap(0, Ordering::Relaxed),
-                errors: self.ua_categories[i][1].swap(0, Ordering::Relaxed),
-                bytes: self.ua_categories[i][2].swap(0, Ordering::Relaxed),
-            }),
+    fn take_if_dirty(&mut self) -> Option<(u64, GlobalDelta)> {
+        if self.epoch == EMPTY_EPOCH || !self.dirty {
+            return None;
         }
+        self.dirty = false;
+        Some((self.epoch, std::mem::take(&mut self.delta)))
+    }
+}
+
+#[repr(align(128))]
+struct GlobalHotShard(Mutex<[GlobalHotSlot; HOT_SLOTS]>);
+
+impl Default for GlobalHotShard {
+    fn default() -> Self {
+        Self(Mutex::new(std::array::from_fn(|_| {
+            GlobalHotSlot::default()
+        })))
     }
 }
 
@@ -364,45 +317,10 @@ struct EntityDelta {
     llm_completion_tokens: u64,
 }
 
-#[repr(align(128))]
-struct EntityHotSlot {
-    epoch: AtomicU64,
-    dirty: AtomicBool,
-    requests: AtomicU64,
-    err_a: AtomicU64,
-    err_b: AtomicU64,
-    rx_bytes: AtomicU64,
-    tx_bytes: AtomicU64,
-    latency_count: AtomicU64,
-    latency_sum: AtomicU64,
-    latency_max: AtomicU64,
-    llm_prompt_tokens: AtomicU64,
-    llm_completion_tokens: AtomicU64,
-}
-
-impl Default for EntityHotSlot {
-    fn default() -> Self {
-        Self {
-            epoch: AtomicU64::new(EMPTY_EPOCH),
-            dirty: AtomicBool::new(false),
-            requests: AtomicU64::new(0),
-            err_a: AtomicU64::new(0),
-            err_b: AtomicU64::new(0),
-            rx_bytes: AtomicU64::new(0),
-            tx_bytes: AtomicU64::new(0),
-            latency_count: AtomicU64::new(0),
-            latency_sum: AtomicU64::new(0),
-            latency_max: AtomicU64::new(0),
-            llm_prompt_tokens: AtomicU64::new(0),
-            llm_completion_tokens: AtomicU64::new(0),
-        }
-    }
-}
-
-impl EntityHotSlot {
+impl EntityDelta {
     #[allow(clippy::too_many_arguments)]
     fn add(
-        &self,
+        &mut self,
         err_a: u64,
         err_b: u64,
         rx_bytes: u64,
@@ -411,52 +329,78 @@ impl EntityHotSlot {
         prompt_tokens: u64,
         completion_tokens: u64,
     ) {
-        self.requests.fetch_add(1, Ordering::Relaxed);
-        if err_a > 0 {
-            self.err_a.fetch_add(err_a, Ordering::Relaxed);
-        }
-        if err_b > 0 {
-            self.err_b.fetch_add(err_b, Ordering::Relaxed);
-        }
-        if rx_bytes > 0 {
-            self.rx_bytes.fetch_add(rx_bytes, Ordering::Relaxed);
-        }
-        if tx_bytes > 0 {
-            self.tx_bytes.fetch_add(tx_bytes, Ordering::Relaxed);
-        }
+        self.requests += 1;
+        self.err_a += err_a;
+        self.err_b += err_b;
+        self.rx_bytes += rx_bytes;
+        self.tx_bytes += tx_bytes;
         if let Some(ms) = latency {
-            self.latency_count.fetch_add(1, Ordering::Relaxed);
-            self.latency_sum.fetch_add(ms, Ordering::Relaxed);
-            atomic_max(&self.latency_max, ms);
+            self.latency_count += 1;
+            self.latency_sum += ms;
+            self.latency_max = self.latency_max.max(ms);
         }
-        if prompt_tokens > 0 {
-            self.llm_prompt_tokens
-                .fetch_add(prompt_tokens, Ordering::Relaxed);
+        self.llm_prompt_tokens += prompt_tokens;
+        self.llm_completion_tokens += completion_tokens;
+    }
+}
+
+struct EntityHotSlot {
+    epoch: u64,
+    dirty: bool,
+    delta: EntityDelta,
+}
+
+impl Default for EntityHotSlot {
+    fn default() -> Self {
+        Self {
+            epoch: EMPTY_EPOCH,
+            dirty: false,
+            delta: EntityDelta::default(),
         }
-        if completion_tokens > 0 {
-            self.llm_completion_tokens
-                .fetch_add(completion_tokens, Ordering::Relaxed);
-        }
-        self.dirty.store(true, Ordering::Release);
+    }
+}
+
+impl EntityHotSlot {
+    #[allow(clippy::too_many_arguments)]
+    fn add(
+        &mut self,
+        err_a: u64,
+        err_b: u64,
+        rx_bytes: u64,
+        tx_bytes: u64,
+        latency: Option<u64>,
+        prompt_tokens: u64,
+        completion_tokens: u64,
+    ) {
+        self.dirty = true;
+        self.delta.add(
+            err_a,
+            err_b,
+            rx_bytes,
+            tx_bytes,
+            latency,
+            prompt_tokens,
+            completion_tokens,
+        );
     }
 
-    fn take_delta(&self) -> EntityDelta {
-        EntityDelta {
-            requests: self.requests.swap(0, Ordering::Relaxed),
-            err_a: self.err_a.swap(0, Ordering::Relaxed),
-            err_b: self.err_b.swap(0, Ordering::Relaxed),
-            rx_bytes: self.rx_bytes.swap(0, Ordering::Relaxed),
-            tx_bytes: self.tx_bytes.swap(0, Ordering::Relaxed),
-            latency_count: self.latency_count.swap(0, Ordering::Relaxed),
-            latency_sum: self.latency_sum.swap(0, Ordering::Relaxed),
-            latency_max: self.latency_max.swap(0, Ordering::Relaxed),
-            llm_prompt_tokens: self
-                .llm_prompt_tokens
-                .swap(0, Ordering::Relaxed),
-            llm_completion_tokens: self
-                .llm_completion_tokens
-                .swap(0, Ordering::Relaxed),
+    fn take_if_dirty(&mut self) -> Option<(u64, EntityDelta)> {
+        if self.epoch == EMPTY_EPOCH || !self.dirty {
+            return None;
         }
+        self.dirty = false;
+        Some((self.epoch, std::mem::take(&mut self.delta)))
+    }
+}
+
+#[repr(align(128))]
+struct EntityHotShard(Mutex<[EntityHotSlot; HOT_SLOTS]>);
+
+impl Default for EntityHotShard {
+    fn default() -> Self {
+        Self(Mutex::new(std::array::from_fn(|_| {
+            EntityHotSlot::default()
+        })))
     }
 }
 
@@ -655,64 +599,59 @@ impl<B: HistBucket> TierHistory<B> {
     }
 }
 
-type GlobalShard = [GlobalHotSlot; HOT_SLOTS];
-type EntityShard = [EntityHotSlot; HOT_SLOTS];
-
 struct GlobalExport {
     global: [Vec<PersistedGlobalBucket>; TIER_COUNT],
     ua_categories: [Vec<PersistedTopNBucket>; TIER_COUNT],
 }
 
 struct GlobalCollector {
-    shards: Box<[GlobalShard]>,
+    shards: Box<[GlobalHotShard]>,
     history: Mutex<TierHistory<GlobalHistBucket>>,
 }
 
 impl GlobalCollector {
     fn new() -> Self {
         Self {
-            shards: (0..SHARDS)
-                .map(|_| std::array::from_fn(|_| GlobalHotSlot::default()))
-                .collect(),
+            shards: (0..SHARDS).map(|_| GlobalHotShard::default()).collect(),
             history: Mutex::new(TierHistory::new()),
         }
     }
 
     fn record(&self, epoch10: u64, req: &Request<'_>) {
-        let shard = &self.shards[current_shard()];
-        let slot = &shard[(epoch10 as usize) % HOT_SLOTS];
-        if slot.epoch.load(Ordering::Acquire) == epoch10 {
+        let evicted = {
+            let mut slots = self.shards[current_shard()].0.lock();
+            let slot = &mut slots[(epoch10 as usize) % HOT_SLOTS];
+            let evicted = if slot.epoch != epoch10 {
+                let prev = slot.take_if_dirty();
+                slot.epoch = epoch10;
+                prev
+            } else {
+                None
+            };
             slot.add(req);
-            return;
-        }
-        let mut history = self.history.lock();
-        let prev = slot.epoch.load(Ordering::Relaxed);
-        if prev != epoch10 {
-            slot.dirty.store(false, Ordering::Release);
-            let delta = slot.take_delta();
-            if prev != EMPTY_EPOCH {
-                history.merge_epoch10(prev, &delta);
-                if delta.requests > 0 {
-                    history.persist_dirty = true;
-                }
+            evicted
+        };
+        if let Some((prev, delta)) = evicted {
+            let mut history = self.history.lock();
+            history.merge_epoch10(prev, &delta);
+            if delta.requests > 0 {
+                history.persist_dirty = true;
             }
-            slot.epoch.store(epoch10, Ordering::Release);
         }
-        drop(history);
-        slot.add(req);
     }
 
     fn fold(&self) {
         let mut history = self.history.lock();
         for shard in self.shards.iter() {
-            for slot in shard.iter() {
-                let epoch10 = slot.epoch.load(Ordering::Acquire);
-                if epoch10 == EMPTY_EPOCH
-                    || !slot.dirty.swap(false, Ordering::AcqRel)
-                {
-                    continue;
+            let drained = {
+                let mut slots = shard.0.lock();
+                let mut out = [const { None }; HOT_SLOTS];
+                for (dst, slot) in out.iter_mut().zip(slots.iter_mut()) {
+                    *dst = slot.take_if_dirty();
                 }
-                let delta = slot.take_delta();
+                out
+            };
+            for (epoch10, delta) in drained.into_iter().flatten() {
                 history.merge_epoch10(epoch10, &delta);
                 if delta.requests > 0 {
                     history.persist_dirty = true;
@@ -723,10 +662,11 @@ impl GlobalCollector {
 
     fn has_unflushed_data(&self) -> bool {
         let any_shard_dirty = self.shards.iter().any(|shard| {
-            shard.iter().any(|slot| {
-                slot.epoch.load(Ordering::Acquire) != EMPTY_EPOCH
-                    && slot.dirty.load(Ordering::Acquire)
-            })
+            shard
+                .0
+                .lock()
+                .iter()
+                .any(|slot| slot.epoch != EMPTY_EPOCH && slot.dirty)
         });
         any_shard_dirty || self.history.lock().persist_dirty
     }
@@ -946,7 +886,7 @@ impl GlobalCollector {
 }
 
 struct EntityCollector {
-    shards: Box<[EntityShard]>,
+    shards: Box<[EntityHotShard]>,
     history: Mutex<TierHistory<EntityHistBucket>>,
     last_seen: AtomicU64,
 }
@@ -954,9 +894,7 @@ struct EntityCollector {
 impl EntityCollector {
     fn new(now: u64) -> Self {
         Self {
-            shards: (0..SHARDS)
-                .map(|_| std::array::from_fn(|_| EntityHotSlot::default()))
-                .collect(),
+            shards: (0..SHARDS).map(|_| EntityHotShard::default()).collect(),
             history: Mutex::new(TierHistory::new()),
             last_seen: AtomicU64::new(now),
         }
@@ -978,9 +916,16 @@ impl EntityCollector {
         if self.last_seen.load(Ordering::Relaxed) < now {
             self.last_seen.store(now, Ordering::Relaxed);
         }
-        let shard = &self.shards[current_shard()];
-        let slot = &shard[(epoch10 as usize) % HOT_SLOTS];
-        if slot.epoch.load(Ordering::Acquire) == epoch10 {
+        let evicted = {
+            let mut slots = self.shards[current_shard()].0.lock();
+            let slot = &mut slots[(epoch10 as usize) % HOT_SLOTS];
+            let evicted = if slot.epoch != epoch10 {
+                let prev = slot.take_if_dirty();
+                slot.epoch = epoch10;
+                prev
+            } else {
+                None
+            };
             slot.add(
                 err_a,
                 err_b,
@@ -990,41 +935,25 @@ impl EntityCollector {
                 prompt_tokens,
                 completion_tokens,
             );
-            return;
+            evicted
+        };
+        if let Some((prev, delta)) = evicted {
+            self.history.lock().merge_epoch10(prev, &delta);
         }
-        let mut history = self.history.lock();
-        let prev = slot.epoch.load(Ordering::Relaxed);
-        if prev != epoch10 {
-            slot.dirty.store(false, Ordering::Release);
-            let delta = slot.take_delta();
-            if prev != EMPTY_EPOCH {
-                history.merge_epoch10(prev, &delta);
-            }
-            slot.epoch.store(epoch10, Ordering::Release);
-        }
-        drop(history);
-        slot.add(
-            err_a,
-            err_b,
-            rx_bytes,
-            tx_bytes,
-            latency,
-            prompt_tokens,
-            completion_tokens,
-        );
     }
 
     fn fold(&self) {
         let mut history = self.history.lock();
         for shard in self.shards.iter() {
-            for slot in shard.iter() {
-                let epoch10 = slot.epoch.load(Ordering::Acquire);
-                if epoch10 == EMPTY_EPOCH
-                    || !slot.dirty.swap(false, Ordering::AcqRel)
-                {
-                    continue;
+            let drained = {
+                let mut slots = shard.0.lock();
+                let mut out = [const { None }; HOT_SLOTS];
+                for (dst, slot) in out.iter_mut().zip(slots.iter_mut()) {
+                    *dst = slot.take_if_dirty();
                 }
-                let delta = slot.take_delta();
+                out
+            };
+            for (epoch10, delta) in drained.into_iter().flatten() {
                 history.merge_epoch10(epoch10, &delta);
             }
         }
@@ -2696,6 +2625,122 @@ mod tests {
         assert_eq!(total, *api.requests.last().unwrap());
         assert_eq!(errs, *api.errors.last().unwrap());
         assert_eq!(25, *api.latency_max.last().unwrap());
+    }
+
+    #[test]
+    fn test_traffic_concurrent_fold_no_tearing_above_16_threads() {
+        assert_eq!(128, std::mem::align_of::<GlobalHotShard>());
+        assert_eq!(128, std::mem::align_of::<EntityHotShard>());
+
+        let traffic = Arc::new(Traffic::new());
+        let base_now = 5_000_000;
+        let writer_threads = 24usize;
+        let per_thread = 120usize;
+        let stop_fold = Arc::new(AtomicBool::new(false));
+        let barrier = Arc::new(std::sync::Barrier::new(writer_threads + 2));
+
+        let fold_traffic = traffic.clone();
+        let fold_stop = stop_fold.clone();
+        let fold_barrier = barrier.clone();
+        let folder = std::thread::spawn(move || {
+            fold_barrier.wait();
+            while !fold_stop.load(Ordering::Acquire) {
+                let snap = fold_traffic.snapshot(base_now + 90);
+                // Mutually atomic shard fold: totals across fields must never tear.
+                for idx in 0..snap.requests.len() {
+                    let reqs = snap.requests[idx];
+                    let classes = snap.status_2xx[idx] + snap.status_5xx[idx];
+                    assert_eq!(reqs, classes);
+                    assert_eq!(reqs * 10, snap.rx_bytes[idx]);
+                    assert_eq!(reqs * 20, snap.tx_bytes[idx]);
+                    assert_eq!(reqs, snap.latency_count[idx]);
+                    assert_eq!(reqs * 15, snap.llm_prompt_tokens[idx]);
+                    assert_eq!(reqs * 5, snap.llm_completion_tokens[idx]);
+                }
+            }
+        });
+
+        let mut handles = Vec::with_capacity(writer_threads);
+        for tid in 0..writer_threads {
+            let t = traffic.clone();
+            let b = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                for i in 0..per_thread {
+                    // Alternate epochs 90s apart (> HOT_SLOTS * 10s) to force
+                    // concurrent slot evictions across >16 worker threads.
+                    let epoch_offset = if i % 2 == 0 { 0 } else { 90 };
+                    let is_err = (tid + i).is_multiple_of(8);
+                    let latency = if is_err { 30 } else { 10 };
+                    t.record(
+                        base_now + epoch_offset,
+                        &Request {
+                            status: Some(if is_err { 502 } else { 200 }),
+                            latency: Some(latency),
+                            host: Some("shards.example.com"),
+                            location: "shards_loc",
+                            rx_bytes: 10,
+                            tx_bytes: 20,
+                            upstream: Some((
+                                "shards_up",
+                                UpstreamRequest {
+                                    error: is_err,
+                                    latency: Some(latency),
+                                },
+                            )),
+                            fallback_from: None,
+                            llm_prompt_tokens: 15,
+                            llm_completion_tokens: 5,
+                            is_error: is_err,
+                            ..Default::default()
+                        },
+                    );
+                }
+            }));
+        }
+
+        barrier.wait();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        stop_fold.store(true, Ordering::Release);
+        folder.join().unwrap();
+
+        let snap = traffic.snapshot(base_now + 90);
+        let half = ((writer_threads * per_thread) / 2) as u64;
+        assert_eq!(half * 2, snap.requests.iter().sum::<u64>());
+        assert_eq!(half * 2 * 10, snap.rx_bytes.iter().sum::<u64>());
+        assert_eq!(half * 2 * 20, snap.tx_bytes.iter().sum::<u64>());
+        assert_eq!(half * 2 * 15, snap.llm_prompt_tokens.iter().sum::<u64>());
+        assert_eq!(
+            half * 2 * 5,
+            snap.llm_completion_tokens.iter().sum::<u64>()
+        );
+        // Bucket `base_now` (index len - 10) and `base_now + 90` (index len - 1).
+        let n = snap.requests.len();
+        assert_eq!(half, snap.requests[n - 10]);
+        assert_eq!(half, snap.requests[n - 1]);
+        assert_eq!(
+            half * 2,
+            snap.status_2xx.iter().sum::<u64>()
+                + snap.status_5xx.iter().sum::<u64>()
+        );
+        assert_eq!(
+            half * 2,
+            snap.top_ua_categories
+                .iter()
+                .map(|c| c.requests)
+                .sum::<u64>()
+        );
+
+        let up = &snap.upstreams["shards_up"];
+        assert_eq!(half * 2, up.requests.iter().sum::<u64>());
+        assert_eq!(
+            snap.status_5xx.iter().sum::<u64>(),
+            up.errors.iter().sum::<u64>()
+        );
+        assert_eq!(half * 2 * 15, up.llm_prompt_tokens.iter().sum::<u64>());
+        assert_eq!(half * 2 * 5, up.llm_completion_tokens.iter().sum::<u64>());
     }
 
     #[test]

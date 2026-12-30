@@ -92,10 +92,16 @@ impl Notification for CurrentWebhook {
 static CURRENT_WEBHOOK: LazyLock<Arc<NotificationSender>> =
     LazyLock::new(|| Arc::new(Box::new(CurrentWebhook)));
 
-/// Puts the webhook configured in `basic` into effect.
+/// Puts the webhook configured in `basic` into effect, asynchronously
+/// flushing any pending batch on the sender it replaces.
 pub fn set_webhook_notification_sender(basic: &BasicConf) {
-    WEBHOOK.store(Arc::new(new_sender(basic)));
+    let previous = WEBHOOK.swap(Arc::new(new_sender(basic)));
     pingap_core::set_global_notification_sender(get_webhook_sender());
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            previous.flush().await;
+        });
+    }
 }
 
 /// Brings the webhook settings in `current` up to those in `new` and puts
@@ -418,5 +424,49 @@ mod tests {
         send_test_webhook(Some(&basic)).await.unwrap();
         let body = bodies.try_recv().expect("test webhook body expected");
         assert!(body.contains("Pingap Test Notification"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn test_set_webhook_flushes_old_sender_on_replacement() {
+        struct ResetNotify;
+        impl Drop for ResetNotify {
+            fn drop(&mut self) {
+                WEBHOOK.store(Arc::new(new_sender(&BasicConf::default())));
+                pingap_core::set_global_notification_sender(None);
+            }
+        }
+        let _notify_lock = NOTIFICATION_TEST_LOCK.lock().await;
+        let _reset = ResetNotify;
+
+        let (old_url, mut old_bodies) = spawn_endpoint().await;
+        let (new_url, _new_bodies) = spawn_endpoint().await;
+
+        let batched_old = WebhookNotificationSender::new(
+            old_url,
+            "normal".to_string(),
+            vec!["old_pending".to_string()],
+        )
+        .with_batch(Duration::from_secs(60), 10);
+        WEBHOOK.store(Arc::new(batched_old));
+
+        send_notification(NotificationData {
+            category: "old_pending".to_string(),
+            message: "flush-before-swap".to_string(),
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(true, old_bodies.try_recv().is_err());
+
+        set_webhook_notification_sender(&BasicConf {
+            webhook: Some(new_url),
+            ..Default::default()
+        });
+
+        let body =
+            tokio::time::timeout(Duration::from_secs(2), old_bodies.recv())
+                .await
+                .expect("old sender should flush on replacement")
+                .expect("old body received");
+        assert_eq!(true, body.contains("flush-before-swap"), "{body}");
     }
 }

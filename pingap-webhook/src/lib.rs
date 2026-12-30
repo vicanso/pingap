@@ -23,8 +23,9 @@ use pingap_core::{
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde_json::{Map, Value};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
+use tokio::sync::Notify;
 use tokio::time::Instant;
 use tracing::{error, info, warn};
 
@@ -126,8 +127,30 @@ struct Inner {
     options: WebhookOptions,
     window: Duration,
     max_events: usize,
+    client: reqwest::Client,
     pending: Mutex<Option<Batch>>,
     next_batch_id: AtomicU64,
+    in_flight: AtomicUsize,
+    idle_notify: Notify,
+}
+
+struct InFlightGuard {
+    inner: Arc<Inner>,
+}
+
+impl InFlightGuard {
+    fn acquire(inner: Arc<Inner>) -> Self {
+        inner.in_flight.fetch_add(1, Ordering::AcqRel);
+        Self { inner }
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if self.inner.in_flight.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.inner.idle_notify.notify_waiters();
+        }
+    }
 }
 
 pub struct WebhookNotificationSender {
@@ -149,6 +172,7 @@ impl WebhookNotificationSender {
             WebhookOptions::default(),
             DEFAULT_BATCH_WINDOW,
             DEFAULT_BATCH_MAX_EVENTS,
+            reqwest::Client::new(),
         )
     }
 
@@ -162,6 +186,7 @@ impl WebhookNotificationSender {
             options,
             self.inner.window,
             self.inner.max_events,
+            self.inner.client.clone(),
         )
     }
 
@@ -178,17 +203,21 @@ impl WebhookNotificationSender {
             self.inner.options.clone(),
             window,
             max_events,
+            self.inner.client.clone(),
         )
     }
 
     /// Posts the batch still being collected, if there is one, without
-    /// waiting for the window. Meant for shutdown, so the notifications of
-    /// the last few seconds do not go down with the process.
+    /// waiting for the window, and waits for any in-flight deliveries to
+    /// finish. Runs bounded retries inline so shutdown flushes finish within
+    /// their timeout budget without spawning detached tasks on a dying runtime.
     pub async fn flush(&self) {
         let pending = self.inner.lock_pending().take();
         if let Some(batch) = pending {
-            self.inner.post(batch.events).await;
+            let guard = InFlightGuard::acquire(self.inner.clone());
+            self.inner.post_with_guard(batch.events, guard, true).await;
         }
+        self.inner.wait_in_flight().await;
     }
 
     fn build(
@@ -198,6 +227,7 @@ impl WebhookNotificationSender {
         options: WebhookOptions,
         window: Duration,
         max_events: usize,
+        client: reqwest::Client,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
@@ -207,8 +237,11 @@ impl WebhookNotificationSender {
                 options,
                 window,
                 max_events,
+                client,
                 pending: Mutex::new(None),
                 next_batch_id: AtomicU64::new(0),
+                in_flight: AtomicUsize::new(0),
+                idle_notify: Notify::new(),
             }),
         }
     }
@@ -232,8 +265,7 @@ impl WebhookNotificationSender {
         );
         let kind = Kind::of(&self.inner.category);
         let body = self.inner.build_body(kind, params, 1)?;
-        let client = reqwest::Client::new();
-        match self.inner.post_once(&client, kind, &body).await {
+        match self.inner.post_once(&self.inner.client, kind, &body).await {
             Outcome::Sent => {
                 info!(target: LOG_TARGET, "send test webhook success");
                 Ok(())
@@ -278,7 +310,8 @@ impl WebhookNotificationSender {
             return;
         }
         if inner.window.is_zero() || inner.max_events <= 1 {
-            inner.post(vec![params]).await;
+            let guard = InFlightGuard::acquire(inner.clone());
+            inner.post_with_guard(vec![params], guard, false).await;
             return;
         }
 
@@ -308,7 +341,10 @@ impl WebhookNotificationSender {
         };
         if let Some(batch) = full {
             let inner = inner.clone();
-            tokio::spawn(async move { inner.post(batch.events).await });
+            let guard = InFlightGuard::acquire(inner.clone());
+            tokio::spawn(async move {
+                inner.post_with_guard(batch.events, guard, false).await;
+            });
         }
     }
 }
@@ -319,7 +355,7 @@ impl WebhookNotificationSender {
 async fn flush_when_quiet(inner: Arc<Inner>, id: u64) {
     enum Step {
         Wait(Instant),
-        Flush(Vec<NotificationData>),
+        Flush(Vec<NotificationData>, InFlightGuard),
         Done,
     }
     let mut deadline = Instant::now() + inner.window;
@@ -334,18 +370,20 @@ async fn flush_when_quiet(inner: Arc<Inner>, id: u64) {
             match current {
                 None => Step::Done,
                 Some(until) if until > Instant::now() => Step::Wait(until),
-                Some(_) => Step::Flush(
-                    pending
+                Some(_) => {
+                    let guard = InFlightGuard::acquire(inner.clone());
+                    let events = pending
                         .take()
                         .map(|batch| batch.events)
-                        .unwrap_or_default(),
-                ),
+                        .unwrap_or_default();
+                    Step::Flush(events, guard)
+                },
             }
         };
         match step {
             Step::Wait(until) => deadline = until,
-            Step::Flush(events) => {
-                inner.post(events).await;
+            Step::Flush(events, guard) => {
+                inner.post_with_guard(events, guard, false).await;
                 return;
             },
             Step::Done => return,
@@ -463,7 +501,46 @@ impl Inner {
         ))
     }
 
-    async fn post(self: &Arc<Self>, events: Vec<NotificationData>) {
+    async fn wait_in_flight(&self) {
+        loop {
+            let notified = self.idle_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.in_flight.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            notified.await;
+        }
+    }
+
+    async fn retry_loop(&self, kind: Kind, body: &str, count: usize) {
+        let mut tried = 1u32;
+        let mut delay = retry_delay(tried);
+        loop {
+            tokio::time::sleep(delay).await;
+            let Some(reason) =
+                self.try_post(&self.client, kind, body, count, tried).await
+            else {
+                return;
+            };
+            tried += 1;
+            delay = retry_delay(tried);
+            warn!(
+                target: LOG_TARGET,
+                count,
+                reason,
+                retry_in = ?delay,
+                "send webhook fail, it is tried again"
+            );
+        }
+    }
+
+    async fn post_with_guard(
+        self: &Arc<Self>,
+        events: Vec<NotificationData>,
+        guard: InFlightGuard,
+        retry_inline: bool,
+    ) {
         let count = events.len();
         let Some(params) = merge(events) else {
             return;
@@ -481,15 +558,15 @@ impl Inner {
                 return;
             },
         };
-        let client = reqwest::Client::new();
-        let Some(reason) = self.try_post(&client, kind, &body, count, 0).await
+        let Some(reason) =
+            self.try_post(&self.client, kind, &body, count, 0).await
         else {
             return;
         };
         // Said here, before the tries that follow are handed to a task
         // of their own: at a fast exit that task never runs, and a last
         // post that failed left no line at all.
-        let mut delay = retry_delay(1);
+        let delay = retry_delay(1);
         warn!(
             target: LOG_TARGET,
             count,
@@ -497,29 +574,18 @@ impl Inner {
             retry_in = ?delay,
             "send webhook fail, it is tried again"
         );
-        // Whoever raised the notification - a health check, a reload,
-        // the shutdown that posts the last batch - is not held up for
-        // the minutes the tries may take.
+        if retry_inline {
+            let _keep_guard = guard;
+            self.retry_loop(kind, &body, count).await;
+            return;
+        }
+        // Whoever raised the notification - a health check, a reload - is
+        // not held up for the minutes the tries may take, while `_guard` keeps
+        // shutdown `flush()` waiting until the delivery completes or times out.
         let inner = self.clone();
         tokio::spawn(async move {
-            let mut tried = 1;
-            loop {
-                tokio::time::sleep(delay).await;
-                let Some(reason) =
-                    inner.try_post(&client, kind, &body, count, tried).await
-                else {
-                    return;
-                };
-                tried += 1;
-                delay = retry_delay(tried);
-                warn!(
-                    target: LOG_TARGET,
-                    count,
-                    reason,
-                    retry_in = ?delay,
-                    "send webhook fail, it is tried again"
-                );
-            }
+            let _keep_guard = guard;
+            inner.retry_loop(kind, &body, count).await;
         });
     }
 
@@ -2718,5 +2784,91 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn test_flush_waits_for_inflight_and_runs_inline_retries() {
+        // 1. In-flight delivery tracking: `flush()` waits until a spawned
+        // full-batch post finishes before returning.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let url =
+            format!("http://{}/", listener.local_addr().expect("local_addr"));
+        let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let release_srv = release.clone();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let _ = started_tx.send(());
+                release_srv.notified().await;
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+            }
+        });
+
+        let sender = Arc::new(
+            WebhookNotificationSender::new(
+                url,
+                "normal".to_string(),
+                vec!["a".to_string()],
+            )
+            .with_batch(Duration::from_secs(60), 2),
+        );
+        sender
+            .send_notification(event("a", NotificationLevel::Info, "T", "m1"))
+            .await;
+        sender
+            .send_notification(event("a", NotificationLevel::Info, "T", "m2"))
+            .await;
+        started_rx.recv().await.expect("post started");
+        assert_eq!(1, sender.inner.in_flight.load(Ordering::Acquire));
+
+        let sender_flush = sender.clone();
+        let mut flush_task =
+            tokio::spawn(async move { sender_flush.flush().await });
+        assert_eq!(
+            true,
+            tokio::time::timeout(Duration::from_millis(60), &mut flush_task)
+                .await
+                .is_err(),
+            "flush must wait for active delivery"
+        );
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), flush_task)
+            .await
+            .expect("flush completes after server responds")
+            .expect("join flush");
+        assert_eq!(0, sender.inner.in_flight.load(Ordering::Acquire));
+
+        // 2. Bounded inline retries during `flush()`: all configured retries
+        // complete before `flush()` returns.
+        let (retry_url, mut retry_posts) =
+            spawn_scripted(vec![(503, ""), (429, ""), (200, "")]).await;
+        let retry_sender = WebhookNotificationSender::new(
+            retry_url,
+            "normal".to_string(),
+            vec!["a".to_string()],
+        )
+        .with_options(
+            options(None, &[], None, None, Some(2)).expect("valid retries"),
+        )
+        .with_batch(Duration::from_secs(60), 5);
+
+        retry_sender
+            .send_notification(event("a", NotificationLevel::Info, "T", "r1"))
+            .await;
+        assert_eq!(true, retry_posts.try_recv().is_err());
+
+        retry_sender.flush().await;
+        for attempt in 0..3 {
+            retry_posts
+                .try_recv()
+                .unwrap_or_else(|_| panic!("missing attempt {attempt}"));
+        }
+        assert_eq!(0, retry_sender.inner.in_flight.load(Ordering::Acquire));
     }
 }

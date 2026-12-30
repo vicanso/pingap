@@ -20,7 +20,8 @@ use opentelemetry::propagation::{
 };
 use opentelemetry::{InstrumentationScope, trace};
 use opentelemetry_sdk::trace::SdkTracerProvider;
-use std::sync::{Arc, LazyLock, Mutex};
+use parking_lot::Mutex;
+use std::sync::{Arc, LazyLock};
 
 /// A wrapper around a TracerProvider that implements the ObjectSafeTracerProvider trait.
 /// This allows for dynamic dispatch and storage of different tracer provider implementations.
@@ -162,9 +163,7 @@ pub(crate) fn upsert_provider(
         propagator,
         endpoint.map(Arc::from),
     ));
-    let _guard = PROVIDER_WRITE_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _guard = PROVIDER_WRITE_LOCK.lock();
     let mut providers: TracerProviders =
         TRACER_PROVIDER_MAP.load().as_ref().clone();
     let prev = providers.insert(name.to_string(), entry.clone());
@@ -194,9 +193,7 @@ pub(crate) fn active_endpoints() -> Vec<(String, Arc<str>)> {
 pub(crate) fn remove_provider(
     name: &str,
 ) -> Option<Arc<InstanceTracerProvider>> {
-    let _guard = PROVIDER_WRITE_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _guard = PROVIDER_WRITE_LOCK.lock();
     let mut providers: TracerProviders =
         TRACER_PROVIDER_MAP.load().as_ref().clone();
     let prev = providers.remove(name);
@@ -208,9 +205,7 @@ pub(crate) fn remove_provider_if_same(
     name: &str,
     expected: &InstanceTracerProvider,
 ) -> Option<Arc<InstanceTracerProvider>> {
-    let _guard = PROVIDER_WRITE_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _guard = PROVIDER_WRITE_LOCK.lock();
     let current = TRACER_PROVIDER_MAP.load();
     let matches = current
         .get(name)
@@ -226,9 +221,7 @@ pub(crate) fn remove_provider_if_same(
 
 pub(crate) fn take_all_providers() -> Vec<(String, Arc<InstanceTracerProvider>)>
 {
-    let _guard = PROVIDER_WRITE_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _guard = PROVIDER_WRITE_LOCK.lock();
     let previous = TRACER_PROVIDER_MAP.swap(Arc::new(AHashMap::new()));
     previous
         .iter()

@@ -71,10 +71,15 @@ procfs = { workspace = true }
 
 
 [dev-dependencies]
+criterion = { workspace = true }
 pingap-config = { workspace = true }
 pretty_assertions = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt"] }
 tokio-test = { workspace = true }
+
+[[bench]]
+name = "bench"
+harness = false
 
 [lints]
 workspace = true

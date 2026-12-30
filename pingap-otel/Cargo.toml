@@ -22,13 +22,19 @@ opentelemetry = { workspace = true }
 opentelemetry-http = { workspace = true }
 opentelemetry-otlp = { workspace = true }
 opentelemetry_sdk = { workspace = true }
+parking_lot = { workspace = true }
 pingap-util = { workspace = true }
 pingora = { workspace = true }
 tracing = { workspace = true }
 url = { workspace = true }
 
 [dev-dependencies]
+criterion = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros"] }
+
+[[bench]]
+name = "bench"
+harness = false
 
 [lints]
 workspace = true
