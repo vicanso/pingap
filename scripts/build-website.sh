@@ -34,7 +34,6 @@ strip_md_links() {
       ([^)]+?)\.md
       (\#[^)]*)?
     \)}{($1$2)}gx;
-    s{\(([^)]*)/#}{($1#}g;
   ' "$file" >"$tmp"
   mv "$tmp" "$file"
 }
@@ -52,8 +51,8 @@ rewrite_links() {
     -e 's|\(docs/([a-z0-9_]+)\.md\)|(../plugins/\1)|g' \
     -e 's|\(\.\./\.\./pingap-cache/README\.md\)|(../crates/cache)|g' \
     -e 's|\(\.\./pingap-cache/README\.md\)|(../crates/cache)|g' \
-    -e 's|\(\.\./\.\./pingap-plugin/README\.md[^)]*\)|(../plugins/)|g' \
-    -e 's|\(\.\./pingap-plugin/README\.md[^)]*\)|(../plugins/)|g' \
+    -e 's|\(\.\./\.\./pingap-plugin/README\.md(#[^)]+)?\)|(../plugins/\1)|g' \
+    -e 's|\(\.\./pingap-plugin/README\.md(#[^)]+)?\)|(../plugins/\1)|g' \
     -e 's|\((\.\./)?\.\./pingap-([a-z0-9-]+)/README\.md(#[^)]+)\)|(../crates/\2\3)|g' \
     -e 's|\(\.\./pingap-config/README\.md\)|(../crates/config)|g' \
     -e 's|\(\.\./pingap-core/README\.md\)|(../crates/core)|g' \
@@ -77,6 +76,8 @@ rewrite_links() {
     -e 's|\(\./docs/README\.md\)|(/guide/modules)|g' \
     -e 's|\(\.\./examples/README\.md\)|(/guide/examples)|g' \
     -e 's|\(\./examples/README\.md\)|(/guide/examples)|g' \
+    -e 's|\(\.\./examples/([a-zA-Z0-9_-]+)/?\)|(https://github.com/vicanso/pingap/tree/main/examples/\1)|g' \
+    -e 's|\(\./examples/([a-zA-Z0-9_-]+)/?\)|(https://github.com/vicanso/pingap/tree/main/examples/\1)|g' \
     -e 's|\(\.\./docs/solo_developer\.md\)|(/guide/solo-developer)|g' \
     -e 's|\(\./solo_developer\.md\)|(/guide/solo-developer)|g' \
     -e 's|\(\.\./docs/acme_chart\.md\)|(/guide/acme-flow)|g' \

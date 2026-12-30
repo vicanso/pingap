@@ -3,81 +3,153 @@
 用新版本替换旧版本、配置保持不变时会发生哪些变化。新增功能见
 [更新日志](https://github.com/vicanso/pingap/blob/main/CHANGELOG.md)；这一页只讲可能出问题或让人意外的地方。
 
-## 0.16.2 之后
+## 0.19.0 之后
 
 已经在 `main` 上、还没有发布的变化。
 
+### 插件、路由与健康检查
+
+- **`jwt` 与 `combined_auth` 更早拒绝无效配置。** `jwt` 若在配置 `decoding_key` 或 `jwks_url` 的同时填写非空 `auth_path` 会在校验阶段报错（`auth_path is only supported with HMAC secret`），且空 `auth_path` 不再匹配空请求路径（如 `CONNECT` 握手目标）；`combined_auth` 在构建时拒绝空 `secret`。
+- **`directory` 清理解码后路径中的连续前导 `/` 与 `\`**，使 `//index.html` 等路径正常解析，不再误返回 `403`。
+- **路由重写与匹配条件边界收紧。** `Location::rewrite` 改为单趟展开变量，避免捕获文本里的 `$var` 被二次替换；`match_query` 支持空预期值（如 `debug=`）匹配无值布尔查询参数（如 `?debug`）；`match_headers` 存在非法头名时会在 `Location::new` 阶段报错。
+- **健康检查与根点 SNI 归一化。** 主动健康检查在解析阶段拒绝非法请求目标字符，并在探测 IPv6 TLS 上游时移除 `HttpPeer.sni` 的 `[` `]` 方括号（`Host` 头仍保留方括号）。证书查找、按 SNI 校验客户端证书策略以及 ACME ALPN 查找均统一归一化单个尾部根点（`.`）。
+
+### Admin、配置同步与 Web 管理台
+
+- **MCP 写入防线与 `$ENV:`/`$FILE:` 密钥遮蔽。** Admin MCP 拒绝通过直接修改、`includes` 片段或调整 `server.locations` 来新增、修改或绕过 `admin` 插件；只读接口对经由 `$ENV:`/`$FILE:` 解析得到的密钥同样替换为 `crc32:` 校验和。
+- **支持 `includes` 延迟地址补全与跨构建 `--sync`。** 由 `includes` 提供地址的 `ServerConf.addr`、`StreamConf.addr` 与 `UpstreamConf.addrs` 在未展开形态下允许默认为空（展开后校验仍要求非空）；`--sync` 不再受当前构建 TLS 后端或 Cargo feature 限制，并放行 `BasicConf` 枚举字段中未展开的 `$ENV:`/`$FILE:` 占位符。
+- **Web 管理台切换为双主题与全新 Sites / Locations 视图。** 引入 Carbon Telemetry（深色）与 slate-teal（浅色）双主题，新增按域名聚合的 `Sites` 检查面板与桌面端 `Locations` 优先级工作区（`weight = 0` 与 UTF-8 字节长度排序与服务端完全对齐，具备脏表单拦截保护并拆分首屏打包体积）。
+
+## 0.19.0
+
+在 `0.19.0` 中已发布的变化。
+
+### 上游、服务发现、路由与插件
+
+- **新增原生 HTTP、Consul 与 Kubernetes（`EndpointSlice`）服务发现。** `[upstreams.*]` 在 `static`、`dns`、`srv`、`docker`、`transparent` 之外新增上述三种服务发现后端。见 [pingap-discovery](../crates/discovery.md)。
+- **新增每上游 `Host` 覆盖、非幂等重试与按状态码回退。** `[upstreams.*]` 新增 `host`（覆盖发往上游的 `Host` 头），`[locations.*]` 新增 `retry_non_idempotent` 与 `fallback_on_status`，`[streams.*]` 新增 `fallback_upstream`。
+- **全部 41 个一等插件统一纳入静态 `PluginSchema` 注册表。** `--strict` / `unknown_keys()` 支持对 `[plugins.*]` 未知键给出拼写提示，KDL 按插件类别精确解析/序列化列表与 `table_list`（含 `combined_auth.authorizations`），且 `cache`、`limit` / `token_quota`（`cluster_sync`）与 `credential_pool` 热更新现正确初始化运行态缓存并提交 `PluginEffects`（不再滞留在 `dry_run` 中）。
+- **新增内置 `llm_router` 与 `auto_ban` 插件，收窄 `credential_pool` 告警范围，并限制 `image_optim` 内存与像素上限。** 新增按需启用的 [`llm_router`](../plugins/llm_router.md) 与 [`auto_ban`](../plugins/auto_ban.md)；[`credential_pool`](../plugins/credential_pool.md) 的上游失败告警现绑定到所属上游；[`token_quota`](../plugins/token_quota.md) 新增 `stream` 与权重选项；[`image_optim`](../plugins/image_optim.md) 新增 `webp_quality` 并限制缓冲预分配与全局像素总数。
+
+### 四层代理、TLS 与热更新
+
+- **TCP 上游套接字参数生效与延迟熔断记账。** `[streams.*]` 的 TCP 上游现完整应用目标上游的 `tcp_recv_buf`、`tcp_fast_open` 与 `tcp_keepalive`（`tcp_idle` / `tcp_interval` / `tcp_probe_count`），并仅在出站 PROXY protocol 头及首包预读/首帧报文写入成功后才向熔断器记入连接成功（UDP 重试与回退亦统一感知关停信号）。见 [pingap-proxy](../crates/proxy.md)。
+- **更多热更新支持与默认启用 `mimalloc`。** push 模式 `prometheus_metrics`、磁盘上游 TLS 文件（`ca`、`client_cert`、`client_key`）以及 `error_page` 模板文件 `mtime` 变更均支持不重启热更新；Linux 与 macOS 构建默认启用 `mimalloc` 分配器。
+
+### Admin 与 MCP
+
+- **Admin MCP 新增类型化插件配置 Schema 资源。** 只读凭据可读取 `pingap://schema/plugin`（全部内置与已注册自定义插件 Schema，含 `default_step`、`allowed_steps`、可选 Cargo `feature`、运行态 `available` 状态、排序后的 `keys` 及带 `secret` 标记和 `table_list` 嵌套列的类型化 `fields`）与 `pingap://schema/plugin/{category}`。
+- **本地 CA、TOTP、自动备份、配置快照、批量事务 API 与 Docker 容器暴露。** Admin 新增可选 TOTP 双因素认证、内置本地开发 CA 签发、定时 `auto_backup_*` 备份与保留清理、多条目原子批量提交接口以及本地 Docker 容器发现。
+
+### 使用这些 crate 的开发者
+
+- **pingap-config**：新增规范静态插件 Schema（`PluginFieldType`、`PluginFieldSpec`、`COMMON_PLUGIN_FIELDS`、`PluginSchema`、`BUILTIN_PLUGIN_SCHEMAS`、`builtin_plugin_schema`、`plugin_schema`、`all_plugin_schemas`、`register_custom_plugin_schema`，驱动 `kdl.rs` 按插件类别识别列表/表列表及 `--strict` 插件 `unknown_keys()` 校验）及封闭的 `EventObserver` 接缝（`MemoryEventHub`、`MemoryStorage::with_event_hub`、`new_memory_config_manager_with_events`），并新增 `UpstreamConf.host`、`LocationConf.{retry_non_idempotent, fallback_on_status}`、`StreamConf.fallback_upstream` 与 `BasicConf.{auto_backup_interval, auto_backup_keep}`。
+- **pingap-upstream**：`TcpPeer` 新增 `pub tcp_fast_open: Option<bool>`（由 `Upstream::select_tcp_peer` / `select_udp_peer` 填充）。
+- **pingap-core**：新增通用 PROXY protocol v1/v2 报文解析与向量化四层连接原语（`MAX_PROXY_PROTOCOL_HEADER_LEN`、`ProxyProtocolTimeouts`、`ProxyHeaderAddress`、`ParsedProxyHeader`、`parse_proxy_header`、`read_proxy_header`、`ConnectedL4Stream`、`L4ConnectOptions`、`connect_l4_stream`）；将 `ConnInfo`、`DigestDetail` 与 `TlsHandshakeInfo` 上的原始状态字段整合为位打包 `TlsHandshakeState`（`tls_handshake_state` / `state`）；新增有状态插件副作用延后提交原语（`StagedClusterQuota`、`ClusterQuotaRegistry::stage`、`StagedCredentialPoolMetrics`、`stage_credential_pool_metrics`）。
+- **pingap-plugin**：`PluginFactory` 新增 `register_with_ctx`、`build_staged` 与 `create_with_ctx`，并导出 `PluginBuildCtx`、`PluginEffects` 与 `StagedPlugin`（原有 `PluginFactory::register` 与 `create` 保持源码兼容）。
+- **pingap-certificate**：`TlsSettingParams` 将监听器客户端校验统一收敛至 `GlobalCertificate::with_listener_auth`，`validate_tls_config(&PingapConfig)` 统一校验 `servers` / `streams` / `certificates` 的 TLS 后端限制与双证书客户端校验策略一致性（替代原 `validate_servers_tls_for_backend` / `validate_streams_tls_for_backend` / `validate_certificates_tls_for_backend` / `validate_dual_certificate_client_auth`），并新增 `ListenerClientAuthConf`、`PreparedClientAuth` 与 `TlsAccessError`。
+- **pingap**（根 crate `src/lib.rs`）：在 `0.18.0` 库 API 基础上新增导出 `register_plugin_with_ctx`、`register_custom_plugin_schema`、`PluginFieldSpec`、`PluginFieldType`、`PluginSchema`、`PluginBuildCtx`、`PluginEffects` 与 `StagedPlugin`。
+
+## 0.18.0
+
+在 `0.18.0` 中已发布的变化。
+
 ### 上游、路由与缓存
 
-- **HTTP/2 上游的 `max_h2_streams` 默认值为 `100`。** 当上游设置了 `alpn = "H2"` 或 `"H2H1"` 且未显式配置 `max_h2_streams` 时，每条上游连接的并发 HTTP/2 流数默认设为 `100`，不再沿用 pingora 默认的 `1`。若后端要求单连接单流，请显式配置 `max_h2_streams = 1`。
-- **配置熔断规则或慢响应头阈值时自动启用 `backend_stats`。** 当配置了 `circuit_break_max_consecutive_failures`、`circuit_break_max_failure_percent` 或 `backend_slow_threshold` 且未设置 `enable_backend_stats` 时，会自动开启后端统计，不再需要再手动加一行 `enable_backend_stats = true`。显式设置 `enable_backend_stats = false` 仍会关闭统计（并使熔断与慢节点摘除不生效），同时在启动、`pingap -t` 和重载时打印配置警告。
-- **上游地址使用 `:443` 但未配置 `sni` 会发出校验警告。** Pingap 仅在配置了 `sni` 时才对上游发起 TLS 连接；未设置 `sni` 时会向 `443` 端口发送明文 HTTP。当上游 `addrs` 中包含 `:443`（`host:443`、`ipv4:443` 或 `[ipv6]:443`）且未配置 `sni` 时，启动、`pingap -t` 和重载会对同一组发现打印一次警告（`--strict` 下仍只是警告）。
-- **新增的重试、慢启动与缓存控制选项均为可选**（但 `etcd://` 下的 `cluster_purge` 默认为 `true`）：
-  - `[locations.*]` 新增 `match_methods`（不区分大小写的 HTTP 方法谓词列表，未命中时继续向下匹配），且服务端路由排序在 `get_weight()` 相同时按已启用的 `match_*` 条件维度数（`match_methods`、`match_headers`、`match_query`、`match_cookies`）次级决胜，使同权重的条件路由不再受 `server.locations` 列表先后顺序影响而总能排在无条件兜底路由前面；若需人工指定顺序，请显式设置 `weight`。见 [pingap-location](../crates/location.md)。
-  - `[locations.*]` 新增 `retry_status_codes`（逗号分隔的 `400..=599` 状态码），支持在响应头尚未发往客户端时对幂等请求触发跨节点重试（配置了 `retry_status_codes` 且未设 `max_retries` 时默认允许重试 `1` 次，显式设为 `max_retries = 0` 可关闭）。上游已返回响应后不会回退到 `fallback_upstream`；见 [pingap-location](../crates/location.md)。
-  - `[upstreams.*]` 新增 `slow_start`，在后端从健康检查失败恢复、熔断器关闭恢复或启动后经服务发现新上线时，在设定时长内将有效权重从 `10%` 线性爬坡至 `100%`（适用于 `round_robin`、`least_conn` 与新的 `sticky` 会话）。未配置时保持全权重；见 [pingap-upstream](../crates/upstream.md)。
-  - `[upstreams.*]` 新增 `backend_slow_threshold`（上游响应头等待耗时超过阈值时触发 **Slow Outlier** 失败计数以推动熔断摘除，且不中止当前响应、不误伤 SSE 流式传输或慢请求体上传）与 `h2_ping_interval`（为 `h2`/`h2h1` 上游连接周期发送 HTTP/2 `PING` 心跳并在超时后按 `504` 处理与驱逐）；见 [pingap-upstream](../crates/upstream.md)。
-  - [`cache`](../plugins/cache.md) 插件新增 `use_stale`、`stale_if_error`、`stale_while_revalidate`、`lock_age`、`lock_timeout`、`min_uses`（同一 URI 至少请求 `1..=1000` 次后再写入缓存）、`bypass_range` 与 `slice_size`（`Cache Slice` 字节分片缓存，含跨分片强 `ETag` / `Last-Modified` 校验、顺序流式拼接与磁盘清单联动 `PURGE`）。`PURGE` 现同时支持路径前缀（`PURGE /prefix/*`）和标签头（`Cache-Tag` / `X-Cache-Tag`），返回 `204` 与 `x-purged-count`。使用 `etcd://` 存储时，`cluster_purge` 默认为 `true`，会将成功的 `PURGE` 操作广播给集群内其他节点同步清理（设置 `cluster_purge = false` 可保留仅当前节点清理的旧行为）。
-  - [`limit`](../plugins/limit.md)（`type = "rate"` 且 `mode = "exact"`）与 [`token_quota`](../plugins/token_quota.md)（`max > 0`）均新增可选参数 `cluster_sync` 与 `sync_interval`（默认 `1s`、最小 `100ms`），提供**集群配额异步增量同步**：请求热路径始终纯本地判定，`cluster_quota` 后台服务通过 `<etcd_path>-events/cluster_quota` 批量异步同步哈希后的用量增量，并在 `etcd` 不可用时无缝退化为单机独立限流。
+- **配置慢响应头阈值（`backend_slow_threshold`，`Slow Outlier`）时同样自动启用 `backend_stats`。** 未显式配置 `enable_backend_stats` 时会自动开启后端统计（显式设为 `false` 仍关闭统计并打印校验警告）。
+- **`[locations.*]` 新增 `match_methods` 与同权重 `predicate_count` 次级决胜。** `match_methods` 提供不区分大小写的 HTTP 方法谓词列表；当 `get_weight()` 相同时按已启用的 `match_*` 条件维度数（`match_methods`、`match_headers`、`match_query`、`match_cookies`）排序，使条件路由不受 `server.locations` 列表顺序影响而排在无条件兜底路由前面，需要人工指定顺序请显式设置 `weight`。见 [pingap-location](../crates/location.md)。
+- **`[upstreams.*]` 新增 `backend_slow_threshold` 与 `h2_ping_interval`。** `backend_slow_threshold` 在上游响应头耗时超阈时触发 `Slow Outlier` 失败计数推动熔断摘除（不中止当前响应、不误伤 SSE 或慢上传）；`h2_ping_interval` 为 `h2`/`h2h1` 上游连接周期发送 HTTP/2 `PING` 心跳并在超时后按 `504` 处理与驱逐。见 [pingap-upstream](../crates/upstream.md)。
+- **分段缓存（`Cache Slice`）与集群配额增量同步（`Cluster Quota Sync`）。** [`cache`](../plugins/cache.md) 新增 `bypass_range` 与 `slice_size`（字节分片缓存，含跨分片强 `ETag` / `Last-Modified` 校验、顺序流式拼接与磁盘清单联动 `PURGE`）；[`limit`](../plugins/limit.md)（`type = "rate"` 且 `mode = "exact"`）与 [`token_quota`](../plugins/token_quota.md)（`max > 0`）均新增可选 `cluster_sync` 与 `sync_interval`（默认 `1s`、最小 `100ms`），请求热路径保持本地内存判定，后台服务通过 `<etcd_path>-events/cluster_quota` 异步批量同步增量。
 
-### 服务与四层代理
+### 服务与 UDP 四层代理
 
-- **新增四层 TCP/UDP/TLS 代理（`[streams.*]`）以及 server、PROXY protocol 选项均为可选开启**，未配置时保持原有行为不变：
-  - `[streams.*]` 新增与七层 HTTP 流水线隔离的四层监听器，支持纯 TCP 转发（`upstream`）、无连接 UDP 报文转发（`protocol = "udp"`，按每请求回包比例 `responses >= udp_responses * requests` 与单调 `idle_timeout` / `max_connections` 管理有界临时 `UDP Session`、仅由 UDP 引用的未配置检查上游自动设为 `"none"` 并支持 `udp://` 主动探测、通配地址支持 `IP_PKTINFO`/`IPV6_RECVPKTINFO` 源/目的地址还原、规范化 UDP 监听地址重叠校验、Unix 默认 `SO_REUSEPORT` 配合关停即时释放监听 socket 与在途排流交接，并按 `(protocol, addr)` 判重允许 TCP/HTTP 与 UDP 共享如 `:53` 端口）、TLS SNI 透传（`sni_routes`、`sni_read_timeout`）与本地 TLS/双向 TLS 终结（`global_certificates`、`tls_cipher_list`、`tls_ciphersuites`、`tls_min_version`、`tls_max_version`、`tls_client_ca`、`tls_client_auth`、`tls_client_crl`，并在转发前校验策略一致性和拒绝 `acme-tls/1` 挑战连接），以及 `access_log`（支持 `combined`/`common`/`short`/`tiny`/`json` 预设与 `{stream}`、`{tls_*}`、`{pp_*}` 等标签）、`proxy_protocol`（TCP）和 `send_proxy_protocol`（TCP 支持 `v1`/`v2`；UDP 支持 `v2` `DGRAM` `0x12`/`0x22`）。在 `tls-rustls` 构建下，stream 的 `tls_cipher_list` / `tls_ciphersuites` / `tls_min_version` / `tls_max_version` 会在配置校验时拒绝，与 `[servers.*]` 一致；此外 TCP 上游连接现完整应用目标上游的 `tcp_recv_buf`、`tcp_fast_open` 与 `tcp_keepalive`（`tcp_idle` / `tcp_interval` / `tcp_probe_count`）套接字参数，并仅在出站 PROXY protocol 头及首包预读/首帧报文写入成功后才向熔断器记入连接成功（UDP 重试与回退亦统一感知关停信号）。见 [pingap-proxy](../crates/proxy.md)。
-  - `[servers.*]` 新增 `tls_client_crl`（OpenSSL 与 rustls 双后端双向 TLS 吊销列表校验）、TLS 握手前的 `allow_ips` / `deny_ips`、`min_send_rate`、`total_drain_timeout` 与 `keepalive_request_limit`。
-  - 入站 PROXY protocol v2 头可通过 `$proxy_protocol_*` / `$proxy_protocol_tlv_0x..` 注入请求头，并在访问日志中使用 `{:proxy_protocol_*}`。与 `$tls_client_*` 相同，当连接上没有对应 TLV 时，对应请求头会设置为空值，防止客户端自带头伪造。
-- **`[servers.*]` 在未开启 `global_certificates = true` 时配置 `tls_cipher_list`、`tls_ciphersuites`、`tls_min_version` 或 `tls_max_version` 会在校验阶段被拒绝。** 此前非 TLS server 监听器会静默忽略这些选项；现在启动、`pingap -t` 与重载的配置校验会直接报错，行为与 `ja4`、`strict_sni`、`tls_client_ca` 及 `[streams.*]` 保持一致。
+- **新增四层 UDP 代理（`[streams.*]` `protocol = "udp"`）。** 支持按 `responses >= udp_responses * requests` 与单调 `idle_timeout` / `max_connections` 管理有界 `UDP Session`、仅由 UDP 引用的未配置检查上游自动设为 `"none"` 并支持 `udp://` 主动探测、通配地址 `IP_PKTINFO`/`IPV6_RECVPKTINFO` 源/目的地址还原、规范化 UDP 地址重叠校验、Unix 默认 `SO_REUSEPORT` 配合关停即时释放及在途排流、`(protocol, addr)` 判重允许 TCP/HTTP 与 UDP 共享如 `:53` 端口，以及 `v2` `DGRAM` `0x12`/`0x22` `send_proxy_protocol`。四层 TLS 监听器同时拒绝策略不一致的 SNI 与 `acme-tls/1` 挑战握手。见 [pingap-proxy](../crates/proxy.md)。
+- **`[servers.*]` 在未开启 `global_certificates = true` 时配置 `tls_cipher_list`、`tls_ciphersuites`、`tls_min_version` 或 `tls_max_version` 会在校验阶段被拒绝。** 此前非 TLS server 监听器会静默忽略这些选项；现在启动、`pingap -t` 与重载均直接报错，行为与 `ja4`、`strict_sni`、`tls_client_ca` 及 `[streams.*]` 一致。
 
-### 热更新、优雅退出与命令行
+### 热更新、运维与上游就地刷新
 
-- **更多配置项支持 `--autoreload` 就地热更新**（在 `--autorestart` 下也不会触发进程重启）：
-  - `[basic]`：`name` 与 `labels`（原子更新 webhook/告警元数据、访问日志动态占位符 `{$name}` / `{$label:<key>}`，以及 `tracing` 构建下活跃 OpenTelemetry tracer 的资源属性）、`log_level`（实时刷新日志过滤级别，etcd watch 变更同样生效）、`trusted_proxies`、`error_template`、`shutdown_drain_delay`、`restart_ready_timeout`、`auto_restart_check_interval`、`log_compress_algorithm` / `log_compress_level` / `log_compress_days_ago` / `log_compress_time_point_hour`、`docker_labels_server` / `docker_labels_tls_server`、`docker_labels_enabled`（关闭或保持已运行服务；若启动时未开启则首次开启仍需重启），以及 `upgrade_sock`（同步到运行态快照，不再误报需要重启；实际热升级交接仍沿用启动时的 socket 直到冷重启）。
-  - `[plugins.*]`：全部 41 个一等插件现由 `pingap-config` 中的静态 `PluginSchema` 注册表统一描述，`--strict` / `unknown_keys()` 支持按类别校验未知键并给出拼写相近提示，KDL 按插件类别精确解析/序列化列表与 `table_list`（含 `combined_auth.authorizations`），且 `cache`、`limit` / `token_quota`（`cluster_sync`）与 `credential_pool` 热更新现已正确初始化运行态缓存并提交 `PluginEffects`（不再被外层 `dry_run` 吞掉）。
-  - `[servers.*]`：`locations`、`strict_sni`、`enable_server_timing`、`downstream_read_timeout`、`downstream_write_timeout`、`h1_pipelining`、`allow_ips`、`deny_ips`、`min_send_rate`、`total_drain_timeout`、`keepalive_request_limit`（同时作用于新建与已打开的 HTTP/1.x 长连接）、`modules`（实时开关 `grpc-web`）、pull 模式 `prometheus_metrics`（实时切换采集路径或开关 pull 模式，不涉及 push 模式）、`ja4`（开启 `global_certificates = true` 时，开启后新建 TLS 连接开始采集，关闭后即使在复用的长连接上也会立即停止暴露 `$ja4`）、`tls_client_ca` / `tls_client_auth` / `tls_client_crl`（启用 `global_certificates = true` 时，含磁盘 CA/CRL 文件更新）、`otlp_exporter`（在 `tracing` 构建下支持原子替换对应 server 的 OTLP 追踪器并在独立后台线程安全刷盘退役旧 `SdkTracerProvider`）、`remark`，以及所有合法的 `access_log` 变更。
-  - `[streams.*]`：`upstream`、`sni_routes`、`proxy_protocol`、`send_proxy_protocol`、`connect_timeout`、`idle_timeout`、`sni_read_timeout`、`max_connections`、`udp_responses`、`allow_ips`、`deny_ips`、`tls_client_ca` / `tls_client_auth` / `tls_client_crl`（在 `global_certificates = true` 保持开启时，含磁盘 CA/CRL 文件更新）、`remark`，以及所有合法的 `access_log` 变更（同时支持 TCP 与 UDP）。
-  - **完整的 `access_log` 热更新与重启跟踪**：调整日志格式、修改过滤参数（`skip`、`min_status`、`min_latency`、`sample`）、切换应用日志与文件/标准输出/`syslog://` 目标、开关访问日志以及更换输出路径或写入器参数（`rolling`、`keep`、`channel_buffer`、`flush_timeout`、syslog 传输参数）均可就地热更新——新目标打开失败时保留原日志任务不受影响，旧任务在 sender 释放后自动刷盘退出，相对路径基于启动或工作目录解析，动态打开的文件也会注册到日志压缩任务；优雅重启（`--autorestart`）变更 `basic.pid_file` 时亦会跟踪新目标 PID 文件确认就绪。结构性监听器参数（`addr`、`protocol`、`threads`、`reuse_port`、开关 `global_certificates`、修改 TLS 版本/密码套件配置、push 模式 `prometheus_metrics`、启动时未运行而首次开启 `docker_labels_enabled`、增删 server 或 stream）仍需重启。
-- **`health` 插件在优雅退出排流期间返回 `503` 与 `"draining":true`，并支持可选的 `basic.shutdown_drain_delay` 两阶段排流。** 一旦收到 `SIGTERM` 或 `SIGQUIT` 进入排流阶段，就绪探针会立即返回 `503 Service Unavailable` 及 `"ready":false,"draining":true`（即使所有上游仍健康；正常服务时不返回 `draining` 字段）。默认情况下（`basic.shutdown_drain_delay` 未设置），收到 `SIGTERM` 仍沿用立即关闭监听的原有行为；若配置如 `shutdown_drain_delay = "10s"`，则在收到 `SIGTERM` 后会在排流延迟期间保持监听开放，同时 `/health` 立即响应 `503`，再次收到 `SIGTERM` 或 `SIGINT` 可提前结束等待，`SIGQUIT`（`-d -u`）则无延迟直接透传交接。见 [health](../plugins/health.md)。
-- **新增配置导入与快速启动持久化命令行参数：**
-  - `--from-nginx <FILE>` 与 `--from-caddy <FILE>` 可不带 `-c` 直接将 Nginx 配置或 Caddyfile 转换为 Pingap TOML 输出到标准输出（转换警告打印到标准错误）。
-  - `--save-conf <path>` 在使用 `--upstream` 快速启动时，将生成的配置持久化到指定文件、目录或 `etcd://` 地址并以此存储启动，使管理后台修改和优雅重启后的配置得以保留。
-- **`[upstreams.*]` 热重载支持静态端点就地刷新与上游重建状态迁移。** 静态上游仅修改 `addrs`（或节点权重）时，通过 `StaticDiscovery` 就地刷新后端集合，保留 `backend_stats`、打开/半开熔断器状态、`least_conn` 在途计数、连接计数、`slow_start` 进度以及修改权重时的节点健康状态，并仅探测新增后端（一对一替换自动启用滚动回退，避免空窗 `503`）。策略参数变更或发现方式切换会通过状态迁移重建（`Upstream Rebuild`）保留统计、收紧熔断窗口、延续慢启动，并在探针配置未变时跳过对已失败静态节点的重探；仅改动 `remark` 时零耗时更新。见 [pingap-upstream](../crates/upstream.md)。
+- **进一步扩展就地热更新能力（含完整 `access_log` 热更新与 `pid_file` 重启跟踪）：**
+  - `[basic]`：`name` 与 `labels`（原子更新 webhook Metadata、动态日志占位符 `{$name}`/`{$label:<key>}` 及活跃 OpenTelemetry tracer 资源属性）、`restart_ready_timeout`、`auto_restart_check_interval`、`log_compress_*`、`docker_labels_*`（关闭或保持运行中的服务；启动时未运行则首次开启仍需重启）与 `upgrade_sock`（同步运行态快照，不再误报需要重启）。
+  - `[servers.*]`：`keepalive_request_limit`（作用于新建与已打开的 HTTP/1.x 长连接）、`modules`（实时开关 `grpc-web`）、pull 模式 `prometheus_metrics`、`ja4`（开启 `global_certificates = true` 时）、`tls_client_ca` / `tls_client_auth` / `tls_client_crl`（含磁盘 CA/CRL 轮换）与 `otlp_exporter`（在 `tracing` 构建下后台安全刷盘退役旧 `SdkTracerProvider`）。
+  - `[streams.*]`：`udp_responses` 与 `tls_client_ca` / `tls_client_auth` / `tls_client_crl`（保持开启 `global_certificates = true` 时）。
+  - **完整 `access_log` 热更新与重启跟踪**：调整输出路径、写入参数（`rolling`、`keep`、`channel_buffer`、`flush_timeout`、syslog 传输参数）、切换应用日志目标或开关日志均可就地生效（打开新目标失败时保留原日志任务不受影响，旧任务在释放后自动刷盘退出，动态文件注册到日志压缩任务）；优雅重启变更 `basic.pid_file` 时同步跟踪新目标 PID 文件确认就绪。
+- **`[upstreams.*]` 热重载支持静态端点就地刷新与上游重建状态迁移。** 静态上游仅修改 `addrs`（或权重）时通过 `StaticDiscovery` 就地刷新，保留 `backend_stats`、熔断器状态、`least_conn` 在途计数、连接数、`slow_start` 进度与保留节点健康状态并仅探测新增后端（一对一替换启用滚动回退）；策略变化或切换发现方式时迁移重建并跳过未变探针下的已失败节点；仅改 `remark` 零耗时更新。见 [pingap-upstream](../crates/upstream.md)。
 
 ### 证书与 ACME
 
-- **ACME 订单与 CA 动态签发叶证书的默认 ECDSA 密钥由 P-256 切换为 P-384。** 跟随 Let's Encrypt 的密码学建议（通过 `instant-acme 0.8.6` / `rcgen 0.14.12`），`acme_key_type = "ecdsa"`（及未设置时）以及 CA 动态签发的叶证书默认改用 P-384 密钥。已有证书在续期前不受影响，不支持 ECDSA 的客户端仍可继续使用 `acme_key_type = "rsa"`。
-- **使用 Let's Encrypt staging 环境申请证书会打印警告。** 当 `acme_directory` 为 `https://acme-staging-v02.api.letsencrypt.org/directory` 时，下单会打印警告提示签发的证书不被浏览器信任。
-- **`tls_alpn_challenge = true` 拒绝通配符域名、`dns_challenge` 与 `tls-rustls`。** 开启 RFC 8737 TLS-ALPN-01（见 [pingap-acme](../crates/acme.md)）时，若同时开启 `dns_challenge = true`、域名包含 `*.` 通配符，或运行在 `tls-rustls` 构建下（Pingora 的 rustls 监听器不支持多协议自定义 ALPN），会在配置校验阶段直接拒绝；请改用 `http-01` / `dns-01` 或 `openssl` 构建。
-- **单证书粒度双向 TLS 覆盖（`[certificates.*]` `tls_client_ca`、`tls_client_auth`、`tls_client_crl`）与无条件 `421` 连接复用防护。** `[certificates.*]` 条目可按 SNI 覆盖监听器的客户端校验 CA/模式/CRL，或在 `openssl` 构建下通过 `tls_client_auth = "none"` 显式豁免（`tls-rustls` 构建会在配置校验阶段拒绝单证书级字段，仅支持 `[servers.*]` / `[streams.*]` 监听器级双向 TLS 热更新）。共享同一域名或 `is_default = true` 的 RSA/ECDSA 双证书必须声明一致的客户端校验策略（由 `validate_tls_config` 统一校验）；激活 ACME `acme-tls/1` 挑战握手时会自动跳过客户端证书校验；无论是否开启 `strict_sni`，只要 TLS HTTP 请求的 `Host` 解析出的客户端校验策略与连接握手时的策略不一致（或解析为 `require` 但连接未出示通过校验的客户端证书），均直接返回 `421 Misdirected Request`。见 [pingap-certificate](../crates/certificate.md#按证书-sni-校验客户端证书-双向-tls)。
+- **ACME 订单与 CA 动态签发叶证书的默认 ECDSA 密钥由 P-256 切换为 P-384。** 跟随 Let's Encrypt 建议（通过 `instant-acme 0.8.6` / `rcgen 0.14.12`），`acme_key_type = "ecdsa"`（及未设置时）与 CA 动态签发叶证书默认使用 P-384；已有证书在续期前不受影响，`acme_key_type = "rsa"` 仍可显式指定。
+- **单证书粒度双向 TLS 覆盖（`[certificates.*]` `tls_client_ca`、`tls_client_auth`、`tls_client_crl`）与无条件 `421` 连接复用防护。** `[certificates.*]` 条目可按 SNI 覆盖客户端校验设置或在 `openssl` 构建下用 `tls_client_auth = "none"` 豁免（`tls-rustls` 构建拒绝单证书级字段）。共享同一域名或 `is_default = true` 的双证书必须声明一致策略，激活 `acme-tls/1` 挑战时自动跳过客户端校验；无论是否开启 `strict_sni`，TLS HTTP 请求的 `Host` 解析出与握手不同的客户端校验策略（或解析为 `require` 但未出示已校验客户端证书）均直接返回 `421 Misdirected Request`。见 [pingap-certificate](../crates/certificate.md#按证书-sni-校验客户端证书-双向-tls)。
 
 ### AI 网关内置插件
 
 - **新增 AI 网关内置插件（`token_quota` 与 `credential_pool`），默认按需启用：**
-  - [`token_quota`](../plugins/token_quota.md) 基于“预检放行 + 响应流结束（及断连兜底）后扣费”的滑动窗口机制按租户限流大模型 Token 预算（`max = 0` 进入零拦截纯观测模式），在完全不缓冲响应 chunk（零额外 TTFT）的前提下自动识别 OpenAI Chat/Responses、Anthropic Messages（跨 `message_start` 与 `message_delta` 合并）和 Google Gemini（`usageMetadata`）的 JSON 与 SSE 用量，写入 `{:llm_prompt_tokens}` / `{:llm_completion_tokens}` / `{:llm_total_tokens}` 访问日志键及 OpenTelemetry `gen_ai.usage.*` span 属性（`tracing` feature）。
-  - [`credential_pool`](../plugins/credential_pool.md) 对上游 API 密钥进行加权轮换（`round_robin` / `random`），仅在发往上游时注入请求头（`Authorization` 默认 `Bearer ` 前缀）或查询参数；当遇到冷却状态码（默认 `429`、`401`、`403`）时将对应密钥短暂冷却，并支持在不污染后端节点健康统计的情况下自动切换健康密钥发起重试（包括位于 Pingora `64 KiB` 重试缓冲内的非幂等 `POST` 请求）。`credentials` 在配置 diff 与只读 Admin/MCP 视图中自动遮蔽为 `crc32:`。
+  - [`token_quota`](../plugins/token_quota.md) 基于“预检放行 + 响应流结束（及断连兜底）后扣费”的滑动窗口机制按租户限流大模型 Token 预算（`max = 0` 进入纯观测模式），零缓冲实时识别 OpenAI Chat/Responses、Anthropic Messages（跨 `message_start` 与 `message_delta` 合并）与 Google Gemini（`usageMetadata`）的 JSON 与 SSE 用量，写入 `{:llm_prompt_tokens}` / `{:llm_completion_tokens}` / `{:llm_total_tokens}` 与 OpenTelemetry `gen_ai.usage.*`（`tracing` feature）。
+  - [`credential_pool`](../plugins/credential_pool.md) 对上游 API 密钥按权重轮换注入请求头（`Authorization` 默认 `Bearer ` 前缀）或查询参数，对冷却状态码（默认 `429`、`401`、`403`）短暂冷却并在不污染节点健康统计的情况下自动换密钥重试（含 Pingora `64 KiB` 重试缓冲内的 `POST` 请求）；`credentials` 在配置 diff 与只读 Admin/MCP 视图中遮蔽为 `crc32:`。
 
-### Admin
+### Admin 与诊断
 
-- **只读账号与只读 token 在 API 响应中对密钥做遮蔽处理。** 使用 `readonly_authorizations` 或 `readonly_tokens` 访问 `/api/configs*`、`/api/config-history*` 与 `/api/configs/snapshots` 时，密钥字段、凭据、私钥/证书、带密钥 URL 以及解析后的 `$ENV:` / `$FILE:` 引用值都会替换为 `crc32:` 校验和；可写账号仍可查看原始值。见 [admin](../plugins/admin.md)。
-- **新增可选 Admin MCP 服务（`POST <path>/api/mcp`）。** 默认关闭（`enable_mcp = false`，返回 `404`）；通过 `enable_mcp = true` 或 `--admin ...?enable_mcp=true` 开启无状态 MCP Streamable HTTP（`2025-03-26`）接口，提供 9 个只读工具、6 个变更工具与只读资源/Schema 模板。只读凭证仅可见 9 个只读工具并收到 `crc32:` 遮蔽后的密钥；MCP 不暴露服务重启，且禁止创建、修改或删除 `admin` 插件。见 [admin](../plugins/admin.md#mcp-服务)。
-- **Admin API、Web UI 与 MCP 支持单条目乐观并发控制（`Entry Digest`）。** `GET /api/configs` 与 `/api/configs/full` 现返回按条目计算的规范 SHA-256 `digests` 映射（`GET /api/configs/{category}/{name}` 与成功的 `POST` 响应头返回 `ETag`）。未传 `If-Match` / `If-None-Match` 的请求仍保持无条件写入以兼容既有脚本；携带前置条件头（Web UI 自动发送、MCP 通过可选 `expected_digest` 传入）时按单条目执行乐观并发校验（`etcd://` 下走原子 `Txn` `mod_revision` CAS），冲突时返回 `409 Conflict` 与当前最新条目状态。见 [admin](../plugins/admin.md#单条目乐观并发控制entry-digest)。
-- **内存诊断环按事件类型分桶隔离（`/api/debug/events` 与 MCP `get_recent_events`）。** 内存诊断事件改为按类别独立维护 200 条环形队列，彻底避免高频 `5xx` 或 `dry_run` 挤出低频关键的 `reload_fail` 重载报错；并新增 `slow`（`Slow Outlier` 上游响应头超时采样）与 `stream_error`（四层连接路由/拨号/转发异常）两类事件采样，支持在 API、MCP 工具与 Web 诊断页筛选排查。
-- **Admin MCP 新增类型化插件配置 Schema 资源。** 只读凭据可读取 `pingap://schema/plugin`（全部内置与已注册自定义插件 Schema，含 `default_step`、`allowed_steps`、可选 Cargo `feature`、运行态 `available` 状态、排序后的 `keys` 及带 `secret` 标记和 `table_list` 嵌套列的类型化 `fields`）与 `pingap://schema/plugin/{category}`。
+- **Admin API、Web UI 与 MCP 支持单条目乐观并发控制（`Entry Digest`）。** `GET /api/configs` 与 `/api/configs/full` 返回按条目计算的规范 SHA-256 `digests` 映射（`GET /api/configs/{category}/{name}` 与成功的 `POST` 响应头返回 `ETag`）。未传 `If-Match` / `If-None-Match` 仍无条件写入，携带前置条件头（Web UI 自动发送、MCP 通过可选 `expected_digest` 传入）时按单条目执行 CAS（`etcd://` 下走原子 `Txn` `mod_revision`），冲突时返回 `409 Conflict` 与当前最新条目状态。见 [admin](../plugins/admin.md#单条目乐观并发控制-entry-digest)。
+- **内存诊断环按事件类型分桶隔离（`/api/debug/events` 与 MCP `get_recent_events`）。** 改为按类别独立维护 200 条环形队列防止 `5xx`/`dry_run` 挤出 `reload_fail`，并新增 `slow`（`Slow Outlier` 采样）与 `stream_error`（四层错误）类别。
 
 ### 使用这些 crate 的开发者
 
-- **tokio 可以回到 1.54。** pingora 0.9.1 不再给连接建容量为 0 的缓冲区，这些 crate 不再要求 `tokio = ">=1.53.3, <1.54"`（[cloudflare/pingora#1059](https://github.com/cloudflare/pingora/issues/1059)）。原先把 tokio 限制在 1.54 以下的项目可以升到 1.54.1。
-- **pingap-config**：`PingapConfig` 新增 `streams: HashMap<String, StreamConf>`，并新增 `StreamConf`、规范静态插件 Schema（`PluginFieldType`、`PluginFieldSpec`、`COMMON_PLUGIN_FIELDS`、`PluginSchema`、`BUILTIN_PLUGIN_SCHEMAS`、`builtin_plugin_schema`、`plugin_schema`、`all_plugin_schemas`、`register_custom_plugin_schema`，驱动 `kdl.rs` 按插件类别识别列表/表列表及 `--strict` 插件 `unknown_keys()` 校验）及封闭的 `EventObserver` 接缝（`MemoryEventHub`、`MemoryStorage::with_event_hub`、`new_memory_config_manager_with_events`）；另有 `UpstreamConf.slow_start`、`UpstreamConf.backend_slow_threshold`、`UpstreamConf.h2_ping_interval`、`UpstreamConf::policy_hash_key`、`LocationConf.match_methods`、`LocationConf::predicate_count`、`LocationConf::priority_key`、`LocationConf.retry_status_codes`、`ServerConf`（`allow_ips`、`deny_ips`、`min_send_rate`、`total_drain_timeout`、`keepalive_request_limit`）、`CertificateConf`（`tls_alpn_challenge`、`tls_client_ca`、`tls_client_auth`、`tls_client_crl`）、`BasicConf`（`shutdown_drain_delay`、`docker_labels_enabled`、`docker_labels_server`、`docker_labels_tls_server`），以及 `listener_tls_files_hash`、`ServerConf::tls_files_hash` 与 `StreamConf::tls_files_hash`，并新增单条目乐观并发类型与方法（`ConfigDigests`、`ConflictDetail`、`EntryCondition`、`Error::Conflict`、`StoredEntry`、`check_entry_condition`、`ConfigManager::update_checked_with_condition`、`ConfigManager::delete_with_condition` 与 `Storage` 原子 CAS 方法）。
-- **pingap-discovery**：新增 `StaticDiscovery`（`with_enablement`、`replace`、`set_enabled`）、`resolve_static_backends` 与 `backend_hash_key`，支持静态后端的运行态就地更新；见 [pingap-discovery](../crates/discovery.md)。
-- **pingap-health**：新增 `HealthCheckSchema::{Udp, None}`、`UdpHealthCheck`（`udp://host?send=...&expect=...`）及 `"none"` / `"off"` 禁用主动检查模式。
-- **pingap-upstream**：新增 `prepare_upstreams` 与 `PreparedUpstreams`（两阶段上游热重载，涵盖就地端点刷新与状态迁移重建），`TcpPeer` 新增 `pub tcp_fast_open: Option<bool>`（由 `Upstream::select_tcp_peer` / `select_udp_peer` 填充），新增 `Upstream::select_udp_peer`，新增 `BackendStats::with_slow_threshold`、`BackendStats::slow_threshold`、`BackendStats::on_response_with_latency` 并为 `BackendStats::matches_config` 增加 `slow_threshold` 参数，并将原公开字段 `Upstream.key` 替换为方法 `Upstream::key(&self) -> String`。
-- **pingap-core**：`ConnectionInfo::remote_addr` 与 `ConnectionInfo::server_addr` 类型从 `Option<String>` 改为 `Option<AddrStr>`（最高 45 字节栈内联存储并实现 `Deref<Target = str>`），新增无堆分配的 `get_remote_addr_str`（与 `get_remote_addr` 并存），新增 `new_udp_proxy_protocol_v2_header` 以及通用 PROXY protocol v1/v2 报文解析与向量化四层连接原语（`MAX_PROXY_PROTOCOL_HEADER_LEN`、`ProxyProtocolTimeouts`、`ProxyHeaderAddress`、`ParsedProxyHeader`、`parse_proxy_header`、`read_proxy_header`、`ConnectedL4Stream`、`L4ConnectOptions` 与 `connect_l4_stream`）；`UpstreamInfo.address` 改为 `Arc<str>`（与 `location`、`name` 一致）；`UpstreamInfo` 新增 `header_wait_started_at: Option<Instant>`，`UpstreamInstance` 新增默认方法 `on_response_with_latency`、`slow_threshold` 与 `has_slow_threshold`，并新增 `RecentEventKind::Slow` / `RecentEventKind::StreamError`（按类型隔离的 200 条诊断环）；`OtelTracer::new_upstream_span` 接受 `impl Into<Cow<'static, str>>`；`ConnectionInfo` 新增 `proxy_protocol_tlvs: Option<Arc<ProxyProtocolTlvs>>`，`ConnInfo` 与 `DigestDetail` 新增 `tls_handshake_state: TlsHandshakeState`，`TlsHandshakeInfo` 新增 `state: TlsHandshakeState`（位打包封装 `acme-tls/1` 与 `Client Auth Policy` 见证令牌），`CtxLogField` 新增 `ProxyProtocol*` 与 `LlmPromptTokens` / `LlmCompletionTokens` / `LlmTotalTokens` 变体，新增 `LlmTokenUsage`、`UpstreamAttemptAction` 与 `UpstreamAttemptHook`，`ExactRate` 新增 `current_rate`、`add_tokens`、`new_clustered`、`interval_ms`、`drain_local_deltas`、`merge_remote_deltas` 与 `requeue_local_deltas`，配合 `QuotaDelta`、`ClusterQuotaEvent`（含 `event_id`）、`ClusterQuotaRegistry`（含 `register_or_get` 与 `requeue_events`）及全局注册函数（`global_cluster_quota_registry`、`register_cluster_quota`、`drain_due_cluster_quota_events`、`apply_cluster_quota_event`）与延后提交原语（`StagedClusterQuota`、`ClusterQuotaRegistry::stage`、`StagedCredentialPoolMetrics`、`stage_credential_pool_metrics`）支持集群增量同步与构造失败回滚；`get_identity` 改为返回 `Arc<Identity>`（底层通过 `ArcSwap` 由 `set_identity` 原子替换），`ConnectionInfo` 新增 `requests_on_connection: u32`，并新增分片缓存上下文字段与方法（`RequestState.internal_subrequest`、`CacheSliceConfig`、`CacheInfo.slice` 与 `CacheInfo::plain_base_keys`；`pingap-config` 的 `PluginCategory` 新增 `TokenQuota` 与 `CredentialPool`）。
-- **pingap-plugin**：`PluginFactory` 新增 `create_named`、`register_with_ctx`、`build_staged` 与 `create_with_ctx`，并导出 `PluginBuildCtx`、`PluginEffects` 与 `StagedPlugin` 用于有状态插件依赖注入与副作用提交隔离（原有 `PluginFactory::register` 与 `create` 保持源码兼容）。
-- **pingap-cache**：新增 `SLICE_META_SLOT`、`format_slice_slot`、`is_slice_of_base`、`HttpCache::record_slice_cached` 与 `HttpCache::purge_slices_for_base`，支持内存及磁盘冷重启场景下的分片缓存联动失效。
-- **pingap-location**：`LocationHostIndex::candidate_indices` 返回类型由 `Vec<usize>` 改为 `CandidateIndices<'_>`（实现 `Deref<Target = [usize]>` 与 `IntoIterator`），在单桶命中时零分配返回借用切片，多桶归并时使用栈内 `SmallVec`。
-- **pingap-logger**：`Parser` 新增 `needs_latency` 字段，新增 `open_async_logger` / `is_file_log_target` 与 `new_dynamic_log_compress_service`，新增 `StreamLogContext`、`StreamLogParser` 与 `StreamLogger`，且 `{$name}` / `{$label:<key>}` 改为在格式化时按 `get_identity()` 动态读取。
-- **pingap-certificate**：`TlsSettingParams` 将监听器客户端校验统一收敛至 `GlobalCertificate::with_listener_auth`，`validate_tls_config(&PingapConfig)` 统一校验服务端/流/证书 TLS 后端限制与双证书客户端校验策略一致性（替代原 `validate_servers_tls_for_backend`），并新增 `ClientAuthPolicy`、`ListenerClientAuth`（含 `verify_handshake`、`reload_if_hash_changed` 与 `handshake_state_for`）、`ListenerClientAuthConf`、`PreparedClientAuth`、`TlsAccessError`、`TlsCertificate::has_client_auth_override` 与 `CertificateProvider::has_client_auth_overrides`。
-- **pingap-otel**：新增 `OtelService`、`set_resource_attributes`、`current_resource_attributes`、`reload_resource_attributes`、`reload_server_tracer`、`remove_server_tracer` 与 `shutdown_all_providers`，支持按 server 粒度的热重载、部署标识属性就地刷新与退出刷盘。
-- **pingap**（根 crate 库入口 `src/lib.rs`）：新增公开库 API（`register_plugin`、`register_plugin_with_ctx`、`register_custom_plugin_schema`、`PluginFieldSpec`、`PluginFieldType`、`PluginSchema`、`PluginBuildCtx`、`PluginEffects`、`StagedPlugin`、`plugin_factory`、`run`、`run_with_args` 及 `Plugin` / `PluginConf` / `Ctx` / `HttpResponse` / `Session` / `Bytes` / `http` / `RequestHeader` / `ResponseHeader` / `ResponseBodyPluginResult` / `BError` / `PingoraError` / `PingoraResult` / `pingora` 等重导出），支持第三方 Rust 工程以编译期依赖方式嵌入自定义 `Plugin` 并生成单一可执行文件。
+- **pingap-config**：新增 `UpstreamConf.backend_slow_threshold`、`UpstreamConf.h2_ping_interval`、`UpstreamConf::policy_hash_key`、`LocationConf.match_methods`、`LocationConf::predicate_count`、`LocationConf::priority_key`、`CertificateConf.{tls_client_ca, tls_client_auth, tls_client_crl}`、`listener_tls_files_hash`、`ServerConf::tls_files_hash`、`StreamConf::tls_files_hash`、`PluginCategory::{TokenQuota, CredentialPool}`，以及单条目乐观并发类型与方法（`ConfigDigests`、`ConflictDetail`、`EntryCondition`、`Error::Conflict`、`StoredEntry`、`check_entry_condition`、`ConfigManager::update_checked_with_condition`、`ConfigManager::delete_with_condition`、`Storage` CAS 方法）。
+- **pingap-discovery**：新增 `StaticDiscovery`（`with_enablement`、`replace`、`set_enabled`）、`resolve_static_backends` 与 `backend_hash_key`。见 [pingap-discovery](../crates/discovery.md)。
+- **pingap-health**：新增 `HealthCheckSchema::{Udp, None}`、`UdpHealthCheck`（`udp://host?send=...&expect=...`）及 `"none"` / `"off"` 禁用模式。
+- **pingap-upstream**：新增 `prepare_upstreams` 与 `PreparedUpstreams`、`Upstream::select_udp_peer`、`BackendStats::{with_slow_threshold, slow_threshold, on_response_with_latency}`、为 `BackendStats::matches_config` 增加 `slow_threshold` 参数，并将公开字段 `Upstream.key` 替换为方法 `Upstream::key(&self) -> String`。
+- **pingap-core**：新增 `new_udp_proxy_protocol_v2_header`、`UpstreamInfo.header_wait_started_at`、`UpstreamInstance::{on_response_with_latency, slow_threshold, has_slow_threshold}`、`RecentEventKind::{Slow, StreamError}`、`CtxLogField::{LlmPromptTokens, LlmCompletionTokens, LlmTotalTokens}`、`LlmTokenUsage`、`UpstreamAttemptAction`、`UpstreamAttemptHook`、`ExactRate` 集群同步方法与 `QuotaDelta` / `ClusterQuotaEvent` / `ClusterQuotaRegistry` 全局函数；`get_identity` 改为返回 `Arc<Identity>`（通过 `ArcSwap` 原子更新）；新增 `ConnectionInfo.requests_on_connection`、`RequestState.internal_subrequest`、`CacheSliceConfig`、`CacheInfo.slice` 与 `CacheInfo::plain_base_keys`。
+- **pingap-cache**：新增 `SLICE_META_SLOT`、`format_slice_slot`、`is_slice_of_base`、`HttpCache::record_slice_cached` 与 `HttpCache::purge_slices_for_base`。
+- **pingap-plugin**：新增 `PluginFactory::create_named`。
+- **pingap-logger**：新增 `open_async_logger` / `is_file_log_target`、`new_dynamic_log_compress_service`，以及 `{$name}` / `{$label:<key>}` 按 `get_identity()` 动态求值。
+- **pingap-certificate**：新增按 SNI / 热更新客户端校验类型（`ClientAuthPolicy`、`ListenerClientAuth`、`TlsCertificate::has_client_auth_override`、`CertificateProvider::has_client_auth_overrides`，以及 `tls-rustls` 下的 `DynamicRustlsClientVerifier`）。
+- **pingap-otel**：新增 `OtelService`、`set_resource_attributes`、`current_resource_attributes`、`reload_resource_attributes`、`reload_server_tracer`、`remove_server_tracer` 与 `shutdown_all_providers`。
+- **pingap**（根 crate `src/lib.rs`）：新增公开库入口（`register_plugin`、`plugin_factory`、`run`、`run_with_args` 及 `Plugin` / `PluginConf` / `Ctx` / `HttpResponse` / `Session` / `Bytes` / `http` / `RequestHeader` / `ResponseHeader` / `ResponseBodyPluginResult` / `BError` / `PingoraError` / `PingoraResult` / `pingora` 等重导出），支持第三方工程以编译期依赖方式将自定义插件集成进单一可执行文件。
+
+## 0.17.0
+
+在 `0.17.0` 中已发布的变化。
+
+### 上游、路由与缓存
+
+- **HTTP/2 上游的 `max_h2_streams` 默认值为 `100`。** 当上游设置了 `alpn = "H2"` 或 `"H2H1"` 且未显式配置 `max_h2_streams` 时，每条上游连接的并发 HTTP/2 流数默认设为 `100`，不再沿用 pingora 默认的 `1`。若后端要求单连接单流，请显式配置 `max_h2_streams = 1`。
+- **配置熔断规则时自动启用 `backend_stats`。** 当配置了 `circuit_break_max_consecutive_failures` 或 `circuit_break_max_failure_percent` 且未设置 `enable_backend_stats` 时会自动开启后端统计；显式设为 `false` 仍关闭统计并打印配置警告。
+- **上游地址使用 `:443` 但未配置 `sni` 会发出校验警告。** Pingap 仅在配置了 `sni` 时才对上游发起 TLS 连接，未设置 `sni` 时会向 `:443` 发送明文 HTTP；启动、`pingap -t` 和重载会打印一次警告（`--strict` 下仍为警告）。
+- **新增的重试、慢启动与缓存控制选项均为可选**（但 `etcd://` 下的 `cluster_purge` 默认为 `true`）：
+  - `[locations.*]` 新增 `retry_status_codes`（逗号分隔 `400..=599`，未设 `max_retries` 时默认允许重试 `1` 次，显式 `max_retries = 0` 可关闭；上游已响应后不再回退 `fallback_upstream`）。见 [pingap-location](../crates/location.md)。
+  - `[upstreams.*]` 新增 `slow_start`（在设定时长内将新上线或恢复节点的有效权重从 `10%` 线性爬坡至 `100%`，支持 `round_robin`、`least_conn` 与 `sticky` 会话）。见 [pingap-upstream](../crates/upstream.md)。
+  - [`cache`](../plugins/cache.md) 新增 `use_stale`、`stale_if_error`、`stale_while_revalidate`、`lock_age`、`lock_timeout`、`min_uses`、路径前缀 `PURGE /prefix/*` 与响应标签清理（`Cache-Tag` / `X-Cache-Tag`），返回 `204` 与 `x-purged-count`。`etcd://` 下 `cluster_purge` 默认为 `true`（设为 `false` 保留仅本地清理）。
+
+### 服务与四层 TCP/TLS 代理
+
+- **新增四层 TCP 与 TLS 代理（`[streams.*]`）以及 server、PROXY protocol 选项均为可选开启：**
+  - `[streams.*]` 新增与 L7 HTTP 流水线隔离的四层监听器，支持纯 TCP 转发（`upstream`）、TLS SNI 透传（`sni_routes`、`sni_read_timeout`）与本地 TLS/双向 TLS 终结（`global_certificates`、`tls_cipher_list`、`tls_ciphersuites`、`tls_min_version`、`tls_max_version`、`tls_client_ca`、`tls_client_auth`、`tls_client_crl`）、`access_log`、`proxy_protocol` 与 `send_proxy_protocol`（`v1`/`v2`）。在 `tls-rustls` 构建下，stream 的 `tls_cipher_list`/`tls_ciphersuites`/`tls_min_version`/`tls_max_version` 会在配置校验阶段拒绝，与 `[servers.*]` 一致。见 [pingap-proxy](../crates/proxy.md)。
+  - `[servers.*]` 新增 `tls_client_crl`、TLS 握手前 `allow_ips` / `deny_ips`、`min_send_rate`、`total_drain_timeout` 与 `keepalive_request_limit`。
+  - 入站 PROXY protocol v2 头可通过 `$proxy_protocol_*` / `$proxy_protocol_tlv_0x..` 注入请求头并在访问日志中使用 `{:proxy_protocol_*}`（连接无对应 TLV 时头值置空以防伪造）。
+
+### 热更新、优雅退出与命令行
+
+- **`0.17.0` 起新增支持就地热更新的配置项：** `[basic]`（`log_level`、`trusted_proxies`、`error_template`、`shutdown_drain_delay`）、`[servers.*]`（`locations`、`strict_sni`、`enable_server_timing`、`downstream_read_timeout`、`downstream_write_timeout`、`h1_pipelining`、`allow_ips`、`deny_ips`、`min_send_rate`、`total_drain_timeout`、`remark` 及格式/过滤参数级别 `access_log`）与 `[streams.*]`（`upstream`、`sni_routes`、`proxy_protocol`、`send_proxy_protocol`、`connect_timeout`、`idle_timeout`、`sni_read_timeout`、`max_connections`、`allow_ips`、`deny_ips`、`remark` 及格式/过滤参数级别 `access_log`；变更输出路径或写入器参数在 `0.18.0` 之前仍需重启）。
+- **`health` 插件在优雅退出排流期间返回 `503` 与 `"draining":true`**，并支持可选 `basic.shutdown_drain_delay` 两阶段 `SIGTERM` 排流（`-d -u` 的 `SIGQUIT` 仍无延迟交接）。见 [health](../plugins/health.md)。
+- **新增命令行参数：** `--from-nginx <FILE>`、`--from-caddy <FILE>` 与 `--save-conf <path>`。
+
+### 证书与 ACME
+
+- **使用 Let's Encrypt staging 环境（`https://acme-staging-v02.api.letsencrypt.org/directory`）申请证书会打印警告。**
+- **`tls_alpn_challenge = true` 拒绝通配符域名、`dns_challenge` 与 `tls-rustls`。** 见 [pingap-acme](../crates/acme.md)。
+
+### Admin
+
+- **只读账号与只读 token 在 API 响应中对密钥做遮蔽处理（`crc32:`）。** 覆盖 `/api/configs*`、`/api/config-history*` 与快照列表；可写账号仍返回原值。见 [admin](../plugins/admin.md)。
+- **新增可选 Admin MCP 服务（`POST <path>/api/mcp`）。** 默认关闭（`enable_mcp = false`）。见 [admin](../plugins/admin.md#mcp-服务)。
+
+### 使用这些 crate 的开发者
+
+- **tokio 可以回到 1.54。** pingora 0.9.1 不再给连接建容量为 0 的缓冲区（[cloudflare/pingora#1059](https://github.com/cloudflare/pingora/issues/1059)），解除了 `tokio = ">=1.53.3, <1.54"` 限制。
+- **pingap-config**：`PingapConfig` 新增 `streams: HashMap<String, StreamConf>`、`StreamConf`、`UpstreamConf.slow_start`、`LocationConf.retry_status_codes`、`ServerConf`（`allow_ips`、`deny_ips`、`min_send_rate`、`total_drain_timeout`、`keepalive_request_limit`）、`CertificateConf.tls_alpn_challenge` 与 `BasicConf`（`shutdown_drain_delay`、`docker_labels_enabled`、`docker_labels_server`、`docker_labels_tls_server`）。
+- **pingap-core**：`ConnectionInfo::{remote_addr, server_addr}` 从 `Option<String>` 改为 `Option<AddrStr>`，新增 `get_remote_addr_str`，`UpstreamInfo.address` 改为 `Arc<str>`，`OtelTracer::new_upstream_span` 接受 `impl Into<Cow<'static, str>>`，并新增 `proxy_protocol_tlvs` 与 `CtxLogField::ProxyProtocol*`。
+- **pingap-location**：`LocationHostIndex::candidate_indices` 返回类型由 `Vec<usize>` 改为 `CandidateIndices<'_>`。
+- **pingap-logger**：`Parser` 新增 `needs_latency`，并新增 `StreamLogContext`、`StreamLogParser` 与 `StreamLogger`。
+- **pingap-certificate**：`TlsSettingParams` 新增 `client_crl`，并导出 `validate_streams_tls_for_backend` / `validate_certificates_tls_for_backend`（在 `0.19.0` 中已统一收敛至 `validate_tls_config`）。
 
 ## 0.16.0 升级到 0.16.2
 

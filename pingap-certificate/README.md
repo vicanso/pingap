@@ -285,4 +285,4 @@ The crate is organized into several modules, each with a specific responsibility
 
 ## License
 
-This project is licensed under the [Apache 2.0 License](LICENSE).
+This project is licensed under the [Apache 2.0 License](https://github.com/vicanso/pingap/blob/main/LICENSE).

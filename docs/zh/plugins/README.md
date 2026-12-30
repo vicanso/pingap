@@ -171,6 +171,58 @@ register_plugin!("my_plugin", MyPlugin);
 //     my_plugin::register(factory);
 ```
 
+### 编译期自定义插件二进制（`pingap` crate 库 API）
+
+外部 Rust crate 可以将 `pingap` 作为库（`src/lib.rs`）依赖，实现 `pingap::Plugin`，通过 `pingap::register_plugin(...)` 注册自定义插件类别，并通过 `pingap::run()`（或 `pingap::run_with_args(...)`）启动完整的 Pingap 代理，而无需复制 `src/main.rs`：
+
+```rust
+use pingap::{
+    async_trait, Ctx, PingoraResult, Plugin, PluginConf, PluginStep,
+    RequestPluginResult, Session,
+};
+use std::borrow::Cow;
+use std::sync::Arc;
+
+struct MyCustomPlugin {
+    hash_key: String,
+}
+
+#[async_trait]
+impl Plugin for MyCustomPlugin {
+    fn config_key(&self) -> Cow<'_, str> {
+        Cow::Borrowed(&self.hash_key)
+    }
+
+    async fn handle_request(
+        &self,
+        _step: PluginStep,
+        _session: &mut Session,
+        _ctx: &mut Ctx,
+    ) -> PingoraResult<RequestPluginResult> {
+        Ok(RequestPluginResult::Continue)
+    }
+}
+
+fn main() {
+    pingap::register_plugin("my_custom", |conf: &PluginConf| {
+        Ok(Arc::new(MyCustomPlugin {
+            hash_key: pingap::get_hash_key(conf),
+        }))
+    })
+    .expect("register custom plugin");
+    if let Err(err) = pingap::run() {
+        eprintln!("{err}");
+        std::process::exit(1);
+    }
+}
+```
+
+以库方式嵌入 `pingap` 时的运行时注意事项：
+- 若通过 `git` 或本地路径（而非 crates.io）依赖 `pingap`，请先在仓库目录运行 `make build-web`，确保管理界面资源目录 `dist/` 存在。
+- `pingap::run_with_args` 期望首个元素为 `argv[0]`（程序名），例如 `pingap::run_with_args(["my-gw", "-c", "/etc/gw.toml"])`；无效 CLI 参数返回 `Err`，`--help`/`--version` 打印帮助或版本信息后返回 `Ok(())`。
+- 实际提供代理服务的分支（`pingap::run()` / `run_with_args` 启动代理后）在退出时会先刷盘遥测与 webhook，再调用 `std::process::exit(0)`。
+- `pingap` 重导出了常用插件开发类型（`Bytes`、`http`、`RequestHeader`、`ResponseHeader`、`ResponseBodyPluginResult`、`BError`、`PingoraError`、`PingoraResult` 与 `pingora`），并允许调用方提前安装全局 `tracing` subscriber（此时会打印警告并尽量桥接 `log` 日志）。
+
 ## Features
 
 - `geo` — 启用 `geo_restriction` 插件（内嵌 Tor GeoIP 数据库，以及 MaxMind DB 文件的读取）。

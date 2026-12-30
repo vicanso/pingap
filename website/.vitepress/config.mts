@@ -145,7 +145,7 @@ export default withMermaid(
       "High-performance reverse proxy powered by Cloudflare Pingora",
     cleanUrls: true,
     lastUpdated: false,
-    ignoreDeadLinks: true,
+    ignoreDeadLinks: false,
     // Repo notes / tooling files that live next to the docs content
     srcExclude: ["**/BUILD.md", "**/node_modules/**"],
 
