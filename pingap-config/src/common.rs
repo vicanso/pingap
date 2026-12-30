@@ -1616,6 +1616,58 @@ impl UpstreamConf {
     }
 }
 
+/// Reports whether a single-token `rewrite` string contains an unescaped `$`
+/// replacement expansion (`$$`, `${...}`, `$var`, `$0`..`$9`, or `$_var`)
+/// rather than a regex `$` end-anchor or escaped `\$` literal.
+pub fn has_rewrite_expansion(s: &str) -> bool {
+    let mut escaped = false;
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '$'
+            && let Some(&next) = chars.peek()
+            && (next == '$'
+                || next == '{'
+                || next.is_ascii_alphanumeric()
+                || next == '_')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Parses `"<regex> <replacement>"` into `(pattern, replacement)` using the
+/// same rules at config validation and location build time.
+///
+/// A single token holding an unescaped `$` expansion (`"/v1$1"`,
+/// `"/${var}"`, `"/$$"`) rewrites the whole path via `"^(.*)$"`; a single
+/// pattern token deletes its match; whitespace separates pattern and
+/// replacement; three or more whitespace-separated tokens are rejected.
+pub fn parse_rewrite_rule(
+    value: &str,
+) -> std::result::Result<(&str, &str), String> {
+    let mut parts = value.split_whitespace();
+    let (pattern, replacement) = match (parts.next(), parts.next()) {
+        (Some(only), None) if has_rewrite_expansion(only) => ("^(.*)$", only),
+        (Some(pattern), replacement) => (pattern, replacement.unwrap_or("")),
+        (None, _) => (".*", ""),
+    };
+    if parts.next().is_some() {
+        return Err(format!(
+            "rewrite {value:?} is invalid, expected \"<regex> <replacement>\""
+        ));
+    }
+    Ok((pattern, replacement))
+}
+
 impl Validate for LocationConf {
     fn validate(&self) -> Result<()> {
         self.validate_with_upstream(None)?;
@@ -1851,13 +1903,14 @@ impl LocationConf {
         validate(&self.proxy_add_headers)?;
         validate(&self.proxy_set_headers)?;
 
-        // Validate rewrite pattern is valid regex
+        // Validate rewrite rule syntax and regex pattern
         if let Some(value) = &self.rewrite
-            && !is_reference(value)
+            && !is_reference(value.trim())
         {
-            let arr: Vec<&str> = value.split(' ').collect();
+            let (pattern, _) = parse_rewrite_rule(value)
+                .map_err(|message| Error::Invalid { message })?;
             let _ =
-                Regex::new(arr[0]).map_err(|e| Error::Regex { source: e })?;
+                Regex::new(pattern).map_err(|e| Error::Regex { source: e })?;
         }
 
         self.validate_retry_status_codes()?;
@@ -6134,6 +6187,49 @@ h1_upgrade = "preserve"
         conf.rewrite = Some(r"^/api /".to_string());
         let result = conf.validate_with_upstream(Some(&upstream_names));
         assert_eq!(true, result.is_ok());
+
+        for valid_rewrite in [
+            "/t/${subd}",
+            "/(v1$1",
+            "/$$literal(1",
+            "/$_var",
+            "/+$",
+            r"\.html$",
+            "^/old$",
+            r"\$1",
+            "^/api/(.*)\t/v2/${subd}/$1",
+            "^/a   /b",
+            "  $ENV:PINGAP_REWRITE  ",
+        ] {
+            conf.rewrite = Some(valid_rewrite.to_string());
+            assert_eq!(
+                true,
+                conf.validate_with_upstream(Some(&upstream_names)).is_ok(),
+                "expected valid rewrite {valid_rewrite:?}"
+            );
+        }
+
+        for invalid_regex_rewrite in ["foo(bar", "/t/{subd}", "^/api/( /v2/$1"]
+        {
+            conf.rewrite = Some(invalid_regex_rewrite.to_string());
+            let err = conf
+                .validate_with_upstream(Some(&upstream_names))
+                .expect_err(invalid_regex_rewrite)
+                .to_string();
+            assert_eq!(
+                true,
+                err.starts_with("Regex error regex parse error"),
+                "{invalid_regex_rewrite:?}: {err}"
+            );
+        }
+
+        conf.rewrite = Some("^/a /b /c".to_string());
+        assert_eq!(
+            "Invalid error rewrite \"^/a /b /c\" is invalid, expected \"<regex> <replacement>\"",
+            conf.validate_with_upstream(Some(&upstream_names))
+                .expect_err("three-token rewrite")
+                .to_string()
+        );
 
         // The timeouts of a location, as they are written.
         let conf: LocationConf = toml::from_str(

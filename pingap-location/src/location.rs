@@ -17,8 +17,7 @@ use ahash::AHashMap;
 use arc_swap::ArcSwapOption;
 use http::HeaderName;
 use http::HeaderValue;
-use pingap_config::Hashable;
-use pingap_config::LocationConf;
+use pingap_config::{Hashable, LocationConf, parse_rewrite_rule};
 use pingap_core::new_internal_error;
 use pingap_core::{
     HttpHeader, canonical_path, convert_headers, has_dot_segments,
@@ -290,34 +289,6 @@ fn same_path(a: &str, b: &str) -> bool {
     query_a == query_b && canonical_path(path_a) == canonical_path(path_b)
 }
 
-/// Reports whether a single-token `rewrite` string contains an unescaped `$`
-/// replacement expansion (`$$`, `${...}`, `$var`, `$0`..`$9`, or `$_var`)
-/// rather than a regex `$` end-anchor or escaped `\$` literal.
-fn has_rewrite_expansion(s: &str) -> bool {
-    let mut escaped = false;
-    let mut chars = s.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if ch == '\\' {
-            escaped = true;
-            continue;
-        }
-        if ch == '$'
-            && let Some(&next) = chars.peek()
-            && (next == '$'
-                || next == '{'
-                || next.is_ascii_alphanumeric()
-                || next == '_')
-        {
-            return true;
-        }
-    }
-    false
-}
-
 impl RegexRewrite {
     /// Applies the rule to `path`: the new path, and the groups of the
     /// match it was made from. `None` when the rule does not match.
@@ -355,23 +326,8 @@ impl RegexRewrite {
     /// nothing. The pattern must compile: a rewrite that did not used to be
     /// silently dropped, leaving the location proxying the original path.
     fn new(value: &str) -> Result<Self> {
-        let mut parts = value.split_whitespace();
-        let (pattern, replacement) = match (parts.next(), parts.next()) {
-            (Some(only), None) if has_rewrite_expansion(only) => {
-                ("^(.*)$", only)
-            },
-            (Some(pattern), replacement) => {
-                (pattern, replacement.unwrap_or(""))
-            },
-            (None, _) => (".*", ""),
-        };
-        if parts.next().is_some() {
-            return Err(Error::Invalid {
-                message: format!(
-                    "rewrite {value:?} is invalid, expected \"<regex> <replacement>\""
-                ),
-            });
-        }
+        let (pattern, replacement) = parse_rewrite_rule(value)
+            .map_err(|message| Error::Invalid { message })?;
         let re = Regex::new(pattern).context(RegexSnafu { value: pattern })?;
         Ok(Self {
             match_all: re.as_str() == ".*" && !replacement.contains('$'),
@@ -2293,15 +2249,15 @@ mod tests {
     fn test_rewrite_single_token_anchors_and_expansions() {
         let rewrite_with =
             |rule: &str, uri: &str, vars: Option<AHashMap<String, String>>| {
-                let lo = Location::new(
-                    "lo",
-                    &LocationConf {
-                        upstream: Some("charts".to_string()),
-                        rewrite: Some(rule.to_string()),
-                        ..Default::default()
-                    },
-                )
-                .unwrap();
+                use pingap_config::Validate;
+
+                let conf = LocationConf {
+                    upstream: Some("charts".to_string()),
+                    rewrite: Some(rule.to_string()),
+                    ..Default::default()
+                };
+                conf.validate().unwrap();
+                let lo = Location::new("lo", &conf).unwrap();
                 let mut req_header =
                     RequestHeader::build("GET", uri.as_bytes(), None).unwrap();
                 let mut vars = vars;
@@ -2355,6 +2311,7 @@ mod tests {
 
         // Escaped `\$1` is a literal regex match deleted by `(r"\$1", "")`,
         // while `\\$1` (escaped backslash) keeps `$1` as an expansion.
+        use pingap_config::has_rewrite_expansion;
         assert_eq!(false, has_rewrite_expansion("\\$1"));
         assert_eq!(false, has_rewrite_expansion("\\\\$"));
         assert_eq!(true, has_rewrite_expansion("\\\\$1"));
@@ -2373,7 +2330,19 @@ mod tests {
             Some(AHashMap::from([("prefix".to_string(), "v2".to_string())]));
         assert_eq!(
             (true, "/v2?a=1".to_string()),
-            rewrite_with("/${prefix}", "/users/me?a=1", vars)
+            rewrite_with("/${prefix}", "/users/me?a=1", vars.clone())
+        );
+        assert_eq!(
+            (true, "/(v1/users/me?a=1".to_string()),
+            rewrite_with("/(v1$1", "/users/me?a=1", None)
+        );
+        assert_eq!(
+            (true, "/v2/v2/items?a=1".to_string()),
+            rewrite_with(
+                "^/api/(.*)\t/v2/${prefix}/$1",
+                "/api/items?a=1",
+                vars
+            )
         );
         assert_eq!(
             (true, "/$literal?a=1".to_string()),

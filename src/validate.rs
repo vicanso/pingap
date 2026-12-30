@@ -428,9 +428,9 @@ fn unread_plugin_keys(config: &PingapConfig) -> Vec<String> {
 }
 
 /// Builds each location the way startup does, so `--test` reports what only
-/// building one finds: a path or host regex that does not compile, a
-/// rewrite rule with too many parts. `PingapConfig::validate` cannot do it,
-/// the location type lives in a higher layer.
+/// building one finds: a path or host regex that does not compile, or an
+/// invalid match predicate. `PingapConfig::validate` cannot do it, the location
+/// type lives in a higher layer.
 pub fn validate_locations(config: &PingapConfig) -> Result<(), Box<dyn Error>> {
     for (name, conf) in config.locations.iter() {
         pingap_location::Location::new(name, conf)
