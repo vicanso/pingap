@@ -197,45 +197,51 @@ export default function Locations() {
     dirty: boolean;
   }>({ formKey: "", dirty: false });
 
-  if (!initialized || !basicInitialized) {
-    return <LoadingPage />;
-  }
+  const filterLocationsFor = (query: string, srvFilter: string | null) => {
+    const effectiveServerFilter =
+      srvFilter && config.servers?.[srvFilter] ? srvFilter : null;
+    const normalizedQuery = query.trim().toLowerCase();
+    return allLocations.filter((name) => {
+      const loc = config.locations?.[name];
+      const mounted = getLocationMountedServers(config, name);
+      if (effectiveServerFilter && !mounted.includes(effectiveServerFilter)) {
+        return false;
+      }
+      if (!normalizedQuery) {
+        return true;
+      }
+      return [
+        name,
+        loc?.host || "",
+        loc?.path || "",
+        loc?.upstream || "",
+        mounted.join(" "),
+        (loc?.plugins || []).join(" "),
+      ]
+        .join(" ")
+        .toLowerCase()
+        .includes(normalizedQuery);
+    });
+  };
+
+  const currentLocation = searchParams.get("name") || "";
+  const resolveActiveLocationFor = (filtered: string[]) =>
+    isCompact
+      ? currentLocation
+      : currentLocation === newLocation
+        ? newLocation
+        : currentLocation && filtered.includes(currentLocation)
+          ? currentLocation
+          : filtered[0] || "";
 
   const activeServerFilter =
     serverFilter && config.servers?.[serverFilter] ? serverFilter : null;
   const trimmedQuery = searchQuery.trim().toLowerCase();
-  const filteredLocations = allLocations.filter((name) => {
-    const loc = config.locations?.[name];
-    const mounted = getLocationMountedServers(config, name);
-    if (activeServerFilter && !mounted.includes(activeServerFilter)) {
-      return false;
-    }
-    if (!trimmedQuery) {
-      return true;
-    }
-    return [
-      name,
-      loc?.host || "",
-      loc?.path || "",
-      loc?.upstream || "",
-      mounted.join(" "),
-      (loc?.plugins || []).join(" "),
-    ]
-      .join(" ")
-      .toLowerCase()
-      .includes(trimmedQuery);
-  });
+  const filteredLocations = filterLocationsFor(searchQuery, serverFilter);
 
   // No `name` in the url opens the list overview on compact viewports, or
   // defaults to the highest-priority route in the desktop master-detail view.
-  const currentLocation = searchParams.get("name") || "";
-  const activeLocation = isCompact
-    ? currentLocation
-    : currentLocation === newLocation
-      ? newLocation
-      : currentLocation && filteredLocations.includes(currentLocation)
-        ? currentLocation
-        : filteredLocations[0] || "";
+  const activeLocation = resolveActiveLocationFor(filteredLocations);
   const isCreating = activeLocation === newLocation;
   const activeLocationDigest =
     !isCreating && activeLocation
@@ -247,6 +253,39 @@ export default function Locations() {
     patchState.formKey === formKey &&
     patchState.dirty;
 
+  React.useEffect(() => {
+    if (
+      !initialized ||
+      !basicInitialized ||
+      isCompact ||
+      !activeLocation ||
+      currentLocation === activeLocation ||
+      isFormDirty
+    ) {
+      return;
+    }
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        next.set("name", activeLocation);
+        return next;
+      },
+      { replace: true },
+    );
+  }, [
+    initialized,
+    basicInitialized,
+    isCompact,
+    activeLocation,
+    currentLocation,
+    isFormDirty,
+    setSearchParams,
+  ]);
+
+  if (!initialized || !basicInitialized) {
+    return <LoadingPage />;
+  }
+
   const guardDirtyAction = (action: () => void) => {
     if (isFormDirty) {
       pendingActionRef.current = action;
@@ -254,6 +293,31 @@ export default function Locations() {
       return;
     }
     action();
+  };
+
+  const applySearchQueryChange = (nextQuery: string) => {
+    const nextFilteredLocations = filterLocationsFor(nextQuery, serverFilter);
+    const nextActiveLocation = resolveActiveLocationFor(nextFilteredLocations);
+    const apply = () => setSearchQuery(nextQuery);
+    if (nextActiveLocation !== activeLocation) {
+      guardDirtyAction(apply);
+      return;
+    }
+    apply();
+  };
+
+  const applyServerFilterChange = (nextServerFilter: string | null) => {
+    const nextFilteredLocations = filterLocationsFor(
+      searchQuery,
+      nextServerFilter,
+    );
+    const nextActiveLocation = resolveActiveLocationFor(nextFilteredLocations);
+    const apply = () => setServerFilter(nextServerFilter);
+    if (nextActiveLocation !== activeLocation) {
+      guardDirtyAction(apply);
+      return;
+    }
+    apply();
   };
 
   const upstreams = Object.keys(config.upstreams || {});
@@ -764,7 +828,7 @@ export default function Locations() {
             </span>
             <button
               type="button"
-              onClick={() => guardDirtyAction(() => setServerFilter(null))}
+              onClick={() => applyServerFilterChange(null)}
               className="inline-flex cursor-pointer items-center gap-1 rounded border border-border bg-card px-2 py-0.5 text-[11px] font-medium text-foreground transition-colors hover:bg-accent"
             >
               <X className="size-3" />
@@ -792,9 +856,7 @@ export default function Locations() {
                 type="button"
                 aria-pressed={isSelected}
                 onClick={() =>
-                  guardDirtyAction(() =>
-                    setServerFilter(isSelected ? null : srvName),
-                  )
+                  applyServerFilterChange(isSelected ? null : srvName)
                 }
                 className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 px-3 py-2 text-left transition-colors hover:bg-accent/35"
               >
@@ -902,8 +964,7 @@ export default function Locations() {
           <Input
             value={searchQuery}
             onChange={(e) => {
-              const nextQuery = e.target.value;
-              guardDirtyAction(() => setSearchQuery(nextQuery));
+              applySearchQueryChange(e.target.value);
             }}
             placeholder={locationI18n("searchPlaceholder")}
             autoCapitalize="none"
@@ -915,7 +976,7 @@ export default function Locations() {
           {searchQuery && (
             <button
               type="button"
-              onClick={() => guardDirtyAction(() => setSearchQuery(""))}
+              onClick={() => applySearchQueryChange("")}
               aria-label={i18n("clearSearch")}
               className="absolute right-2 cursor-pointer text-muted-foreground hover:text-foreground"
             >
@@ -943,7 +1004,7 @@ export default function Locations() {
                   type="button"
                   variant="outline"
                   size="sm"
-                  onClick={() => guardDirtyAction(() => setServerFilter(null))}
+                  onClick={() => applyServerFilterChange(null)}
                 >
                   {locationI18n("clearServerFilter")}
                 </Button>
@@ -953,7 +1014,7 @@ export default function Locations() {
                   type="button"
                   variant="outline"
                   size="sm"
-                  onClick={() => guardDirtyAction(() => setSearchQuery(""))}
+                  onClick={() => applySearchQueryChange("")}
                 >
                   {i18n("clearSearch")}
                 </Button>
@@ -1076,7 +1137,7 @@ export default function Locations() {
                 type="button"
                 variant="outline"
                 size="sm"
-                onClick={() => guardDirtyAction(() => setServerFilter(null))}
+                onClick={() => applyServerFilterChange(null)}
               >
                 {locationI18n("clearServerFilter")}
               </Button>
@@ -1086,7 +1147,7 @@ export default function Locations() {
                 type="button"
                 variant="outline"
                 size="sm"
-                onClick={() => guardDirtyAction(() => setSearchQuery(""))}
+                onClick={() => applySearchQueryChange("")}
               >
                 {i18n("clearSearch")}
               </Button>

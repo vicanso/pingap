@@ -2,14 +2,22 @@ import {
   getUpstreamReferencingEntities,
   normalizeUpstreamAddressInput,
 } from "./config-relations.ts";
-import type useConfigState from "@/states/config";
-import type {
-  Certificate,
-  CertificateInfo,
-  Location,
-  Server,
-  Upstream,
+import useConfigState, {
+  compareLocationsByPriority,
+  getLocationPredicateCount,
+  getLocationWeight,
+  type Certificate,
+  type CertificateInfo,
+  type Location,
+  type Server,
+  type Upstream,
 } from "@/states/config";
+
+export {
+  compareLocationsByPriority,
+  getLocationPredicateCount,
+  getLocationWeight,
+};
 
 export type ConfigData = ReturnType<typeof useConfigState.getState>["data"];
 
@@ -152,49 +160,6 @@ export function splitDomainList(raw: string): string[] {
     }
   }
   return result;
-}
-
-export function computeLocationWeight(location: Location): number {
-  if (location.weight) {
-    return location.weight;
-  }
-  let weight = 0;
-  const path = location.path || "";
-  if (path.length > 1) {
-    if (path.startsWith("=")) {
-      weight += 1024;
-    } else if (path.startsWith("~")) {
-      weight += 256;
-    } else {
-      weight += 512;
-    }
-  }
-  weight += path.length;
-  if (location.host) {
-    let existsRegex = false;
-    location.host.split(",").forEach((host) => {
-      if (host.startsWith("~")) {
-        existsRegex = true;
-      }
-    });
-    if (!existsRegex) {
-      weight += 128;
-    } else {
-      weight += location.host.length;
-    }
-  }
-  return weight;
-}
-
-function getLocationPredicateCount(location: Location): number {
-  const hasItems = (items?: string[]) =>
-    Array.isArray(items) && items.some((item) => item.trim().length > 0);
-  return (
-    Number(hasItems(location.match_methods)) +
-    Number(hasItems(location.match_headers)) +
-    Number(hasItems(location.match_query)) +
-    Number(hasItems(location.match_cookies))
-  );
 }
 
 function serverHasTls(server?: Server): boolean {
@@ -532,23 +497,15 @@ export function deriveSitesFromConfig(
       a.name.localeCompare(b.name),
     );
 
-    const rawLocations = Array.from(group.locationMap.values()).sort((a, b) => {
-      const weightDiff = computeLocationWeight(b) - computeLocationWeight(a);
-      if (weightDiff !== 0) {
-        return weightDiff;
-      }
-      const predDiff =
-        getLocationPredicateCount(b) - getLocationPredicateCount(a);
-      if (predDiff !== 0) {
-        return predDiff;
-      }
-      return a._name.localeCompare(b._name);
-    });
+    const rawLocations = Array.from(group.locationMap.values()).sort(
+      (a, b) =>
+        compareLocationsByPriority(a, b) || a._name.localeCompare(b._name),
+    );
 
     const locations: DerivedSiteLocation[] = rawLocations.map((loc) => ({
       name: loc._name,
       path: loc.path || "/",
-      weight: computeLocationWeight(loc),
+      weight: getLocationWeight(loc),
       upstream: loc.upstream || "",
       plugins: [...(loc.plugins || [])],
     }));

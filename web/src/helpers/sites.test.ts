@@ -1,20 +1,91 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {
+import { existsSync, statSync } from "node:fs";
+import { registerHooks } from "node:module";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import type {
+  ConfigData,
+  UpstreamHealthSummary,
+} from "./sites.ts";
+import type { CertificateInfo, Location } from "../states/config.ts";
+
+const srcRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+function resolveLocalFile(basePath: string): string | null {
+  for (const candidate of [
+    basePath,
+    `${basePath}.ts`,
+    `${basePath}.tsx`,
+    path.join(basePath, "index.ts"),
+    path.join(basePath, "index.tsx"),
+  ]) {
+    if (existsSync(candidate) && statSync(candidate).isFile()) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === "@/helpers/request") {
+      return {
+        url: "stub:request",
+        shortCircuit: true,
+      };
+    }
+    if (specifier.startsWith("@/")) {
+      const target = resolveLocalFile(path.join(srcRoot, specifier.slice(2)));
+      if (target) {
+        return {
+          url: pathToFileURL(target).href,
+          shortCircuit: true,
+        };
+      }
+    }
+    if (
+      (specifier.startsWith("./") || specifier.startsWith("../")) &&
+      context.parentURL?.startsWith("file://")
+    ) {
+      const parentDir = path.dirname(fileURLToPath(context.parentURL));
+      const target = resolveLocalFile(path.resolve(parentDir, specifier));
+      if (target) {
+        return {
+          url: pathToFileURL(target).href,
+          shortCircuit: true,
+        };
+      }
+    }
+    return nextResolve(specifier, context);
+  },
+  load(url, context, nextLoad) {
+    if (url === "stub:request") {
+      return {
+        format: "module",
+        source: "export default {};",
+        shortCircuit: true,
+      };
+    }
+    return nextLoad(url, context);
+  },
+});
+
+const {
   applySiteEditOperations,
   buildSiteEditOperations,
+  compareLocationsByPriority,
   computeServersToEnableTls,
   computeSiteDeletePlan,
   deriveSitesFromConfig,
   executeSiteDeletePlan,
+  getLocationPredicateCount,
+  getLocationWeight,
   getUnmountedLocationNames,
   inspectSiteEditDefaults,
   normalizeUpstreamAddressesList,
   suggestSiteTestRouteParams,
-  type ConfigData,
-  type UpstreamHealthSummary,
-} from "./sites.ts";
-import type { CertificateInfo } from "../states/config.ts";
+} = await import("./sites.ts");
 
 const NOW_SEC = 1_750_000_000;
 
@@ -1006,4 +1077,148 @@ test("buildSiteEditOperations removes unreferenced auto-named plugins when toggl
     ],
   );
   assert.equal(ops[0].data?.plugins, undefined);
+});
+
+test("re-exported getLocationWeight and getLocationPredicateCount match Rust weight semantics", () => {
+  const loc = (overrides: Partial<Location>): Location => ({
+    upstream: "up",
+    ...overrides,
+  });
+
+  // Explicit weight: 0 overrides path/host bonuses.
+  assert.equal(
+    getLocationWeight(loc({ weight: 0, path: "=/admin", host: "a.example.com" })),
+    0,
+  );
+  assert.equal(getLocationWeight(loc({ path: "/" })), 0);
+  assert.equal(getLocationWeight(loc({ path: "" })), 0);
+
+  // Exact, regex, prefix paths, and hosts.
+  assert.equal(getLocationWeight(loc({ path: "=/api" })), 1029);
+  assert.equal(getLocationWeight(loc({ path: "~/api" })), 261);
+  assert.equal(getLocationWeight(loc({ path: "/api" })), 516);
+  assert.equal(getLocationWeight(loc({ host: "app.example.com" })), 128);
+  assert.equal(getLocationWeight(loc({ host: "~.*\\.example\\.com" })), 17);
+  assert.equal(
+    getLocationWeight(loc({ path: "/api", host: "a.com,~b\\.com" })),
+    516 + 13,
+  );
+
+  // > 64 UTF-8 bytes path cap and CJK multi-byte lengths.
+  assert.equal(getLocationWeight(loc({ path: `=/${"a".repeat(80)}` })), 1024 + 64);
+  assert.equal(getLocationWeight(loc({ path: `~/${"b".repeat(80)}` })), 256 + 64);
+  assert.equal(getLocationWeight(loc({ path: `/${"c".repeat(80)}` })), 512 + 64);
+  assert.equal(getLocationWeight(loc({ path: "/中文" })), 512 + 7);
+  assert.equal(getLocationWeight(loc({ path: `/${"中".repeat(22)}` })), 512 + 64);
+  assert.equal(getLocationWeight(loc({ host: "~中文.test" })), 12);
+
+  // match_* predicates count active non-empty entries across all 4 dimensions.
+  assert.equal(
+    getLocationPredicateCount(
+      loc({
+        match_methods: ["GET"],
+        match_headers: ["X-Env:prod"],
+        match_query: ["debug"],
+        match_cookies: ["canary=1"],
+      }),
+    ),
+    4,
+  );
+  assert.equal(
+    getLocationPredicateCount(
+      loc({
+        match_methods: ["  "],
+        match_headers: [],
+        match_query: ["v=1"],
+      }),
+    ),
+    1,
+  );
+  assert.ok(
+    compareLocationsByPriority(
+      loc({ path: "/api", match_methods: ["GET"], match_query: ["a=1"] }),
+      loc({ path: "/api", match_methods: ["GET"] }),
+    ) < 0,
+  );
+});
+
+test("deriveSitesFromConfig sorts site routes using unified UTF-8 byte weights, explicit weight: 0, and match_* predicates", () => {
+  const cfg = {
+    basic: {},
+    servers: {
+      web: {
+        addr: "0.0.0.0:80",
+        locations: [
+          "exact_health",
+          "prefix_cjk",
+          "prefix_long_a",
+          "prefix_long_b",
+          "prefix_api_pred_2",
+          "prefix_api_pred_1",
+          "regex_v1",
+          "root_default",
+          "zero_override",
+        ],
+      },
+    },
+    locations: {
+      exact_health: { host: "app.test", path: "=/health", upstream: "up" },
+      prefix_cjk: { host: "app.test", path: "/中文", upstream: "up" },
+      prefix_long_a: {
+        host: "app.test",
+        path: `/${"a".repeat(70)}`,
+        upstream: "up",
+      },
+      prefix_long_b: {
+        host: "app.test",
+        path: `/${"b".repeat(80)}`,
+        upstream: "up",
+      },
+      prefix_api_pred_2: {
+        host: "app.test",
+        path: "/api",
+        match_methods: ["GET"],
+        match_query: ["debug"],
+        upstream: "up",
+      },
+      prefix_api_pred_1: {
+        host: "app.test",
+        path: "/api",
+        match_headers: ["X-Test:1"],
+        upstream: "up",
+      },
+      regex_v1: { host: "app.test", path: "~/v1/.*", upstream: "up" },
+      root_default: { host: "app.test", path: "/", upstream: "up" },
+      zero_override: {
+        host: "app.test",
+        path: "=/override",
+        weight: 0,
+        upstream: "up",
+      },
+    },
+    upstreams: {
+      up: { addrs: ["127.0.0.1:8080"] },
+    },
+  } as unknown as ConfigData;
+
+  const [site] = deriveSitesFromConfig(cfg, {}, {}, NOW_SEC);
+  assert.deepEqual(
+    site.locations.map((l) => ({ name: l.name, weight: l.weight })),
+    [
+      { name: "exact_health", weight: 1024 + 8 + 128 },
+      // Both >64 byte prefix paths cap path weight at 64 -> tie-broken by name asc.
+      { name: "prefix_long_a", weight: 512 + 64 + 128 },
+      { name: "prefix_long_b", weight: 512 + 64 + 128 },
+      // "/中文" is 7 UTF-8 bytes (> "/api" = 4 bytes).
+      { name: "prefix_cjk", weight: 512 + 7 + 128 },
+      // Equal weight (/api + host = 644), sorted by predicate count desc.
+      { name: "prefix_api_pred_2", weight: 512 + 4 + 128 },
+      { name: "prefix_api_pred_1", weight: 512 + 4 + 128 },
+      { name: "regex_v1", weight: 256 + 7 + 128 },
+      // path: "/" contributes 0 path weight (host only = 128).
+      { name: "root_default", weight: 128 },
+      // Explicit weight: 0 overrides path & host weights.
+      { name: "zero_override", weight: 0 },
+    ],
+  );
 });

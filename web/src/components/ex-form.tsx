@@ -424,6 +424,13 @@ export function ExForm({
     originalValues[item.name] = defaultValue;
     defaultValues[item.name] = toFormFieldValue(item.category, defaultValue);
   });
+  const clearUpdatedValues = () => {
+    updatedValuesRef.current = {};
+    setUpdatedValues({});
+    setUpdatedCount(0);
+    onValueChange?.({});
+  };
+
   const setUpdated = (key: string, value: unknown) => {
     if (readOnly) {
       return;
@@ -545,9 +552,7 @@ export function ExForm({
             ? await captureDryRun(() => invokeSave(data))
             : null;
       await invokeSave(data);
-      updatedValuesRef.current = {};
-      setUpdatedValues({});
-      setUpdatedCount(0);
+      clearUpdatedValues();
       if (
         preview &&
         (preview.restart_required ||
@@ -747,9 +752,7 @@ export function ExForm({
     setConflictBusy(true);
     leavingOnPurpose.current = true;
     try {
-      updatedValuesRef.current = {};
-      setUpdatedValues({});
-      setUpdatedCount(0);
+      clearUpdatedValues();
       setOverrideDefaults({});
       setPresetAppliedValues({});
       form.reset(defaultValues);
@@ -778,9 +781,7 @@ export function ExForm({
       await runForceWrite(async () => {
         if (conflictState.action === "save" && onSave) {
           await onSave(conflictState.localPayload || {});
-          updatedValuesRef.current = {};
-          setUpdatedValues({});
-          setUpdatedCount(0);
+          clearUpdatedValues();
           toast.success(t("saveSuccessTitle"), {
             description: t("saveSuccessDescription"),
           });
@@ -1515,11 +1516,8 @@ export function ExForm({
                   setOverrideDefaults({});
                   setPresetAppliedValues({});
                   form.reset(defaultValues);
-                  updatedValuesRef.current = {};
-                  setUpdatedValues({});
-                  setUpdatedCount(0);
+                  clearUpdatedValues();
                   setResetNonce((prev) => prev + 1);
-                  onValueChange?.({});
                 }}
               >
                 <RotateCcw className="mr-1 size-3 sm:mr-1.5 sm:size-3.5" />

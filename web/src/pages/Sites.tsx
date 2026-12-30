@@ -1,5 +1,5 @@
 import React from "react";
-import { Link, useSearchParams } from "react-router-dom";
+import { Link, useBlocker, useSearchParams } from "react-router-dom";
 import { useShallow } from "zustand/react/shallow";
 import { toast } from "sonner";
 import {
@@ -97,6 +97,7 @@ import {
   type DerivedSite,
   type SiteConfigWriteOperation,
   type SiteDeletePlan,
+  type SiteEditDefaults,
   type SiteHealthTone,
   type SiteTlsMode,
 } from "@/helpers/sites";
@@ -134,6 +135,86 @@ interface SiteEditDraft {
   enableCompression: boolean;
   enableSecurityHeaders: boolean;
   enableAutoBan: boolean;
+  dirty?: boolean;
+}
+
+function buildSiteEditDraft(
+  key: string,
+  defaults: SiteEditDefaults,
+  existingCertNames: string[],
+): SiteEditDraft {
+  return {
+    key,
+    targetLocation: defaults.targetLocation,
+    domainsInput: defaults.domains.join(", "),
+    path: defaults.path,
+    upstreamAddrsInput: defaults.upstreamAddrs.join(", "),
+    cleanedUrls: false,
+    tlsMode: defaults.tlsMode,
+    existingCertName: defaults.existingCertName || existingCertNames[0] || "",
+    tlsCert: defaults.tlsCert,
+    tlsKey: defaults.tlsKey,
+    enableCompression: defaults.enableCompression,
+    enableSecurityHeaders: defaults.enableSecurityHeaders,
+    enableAutoBan: defaults.enableAutoBan,
+    dirty: false,
+  };
+}
+
+function isSiteDraftDirty(
+  draft: Pick<
+    SiteEditDraft,
+    | "domainsInput"
+    | "path"
+    | "upstreamAddrsInput"
+    | "tlsMode"
+    | "existingCertName"
+    | "tlsCert"
+    | "tlsKey"
+    | "enableCompression"
+    | "enableSecurityHeaders"
+    | "enableAutoBan"
+  >,
+  baselineDefaults: SiteEditDefaults,
+  existingCertNames: string[],
+): boolean {
+  const baselineDomains = baselineDefaults.domains.join(", ");
+  const baselineUpstreams = baselineDefaults.upstreamAddrs.join(", ");
+  const baselineExistingCert =
+    baselineDefaults.existingCertName || existingCertNames[0] || "";
+  return (
+    draft.domainsInput.trim() !== baselineDomains.trim() ||
+    draft.path.trim() !== baselineDefaults.path.trim() ||
+    draft.upstreamAddrsInput.trim() !== baselineUpstreams.trim() ||
+    draft.tlsMode !== baselineDefaults.tlsMode ||
+    (draft.tlsMode === "existing" &&
+      draft.existingCertName !== baselineExistingCert) ||
+    (draft.tlsMode === "custom" &&
+      (draft.tlsCert.trim() !== baselineDefaults.tlsCert.trim() ||
+        draft.tlsKey.trim() !== baselineDefaults.tlsKey.trim())) ||
+    draft.enableCompression !== baselineDefaults.enableCompression ||
+    draft.enableSecurityHeaders !== baselineDefaults.enableSecurityHeaders ||
+    draft.enableAutoBan !== baselineDefaults.enableAutoBan
+  );
+}
+
+function areSiteDraftsEqual(a: SiteEditDraft, b: SiteEditDraft): boolean {
+  return (
+    a.key === b.key &&
+    a.targetLocation === b.targetLocation &&
+    a.domainsInput === b.domainsInput &&
+    a.path === b.path &&
+    a.upstreamAddrsInput === b.upstreamAddrsInput &&
+    a.cleanedUrls === b.cleanedUrls &&
+    a.tlsMode === b.tlsMode &&
+    a.existingCertName === b.existingCertName &&
+    a.tlsCert === b.tlsCert &&
+    a.tlsKey === b.tlsKey &&
+    a.enableCompression === b.enableCompression &&
+    a.enableSecurityHeaders === b.enableSecurityHeaders &&
+    a.enableAutoBan === b.enableAutoBan &&
+    Boolean(a.dirty) === Boolean(b.dirty)
+  );
 }
 
 interface ConflictPromptState {
@@ -280,22 +361,7 @@ function EditSiteDialogContent({
     if (draft && draft.key === draftKey) {
       return draft;
     }
-    return {
-      key: draftKey,
-      targetLocation: initialDefaults.targetLocation,
-      domainsInput: initialDefaults.domains.join(", "),
-      path: initialDefaults.path,
-      upstreamAddrsInput: initialDefaults.upstreamAddrs.join(", "),
-      cleanedUrls: false,
-      tlsMode: initialDefaults.tlsMode,
-      existingCertName:
-        initialDefaults.existingCertName || existingCertNames[0] || "",
-      tlsCert: initialDefaults.tlsCert,
-      tlsKey: initialDefaults.tlsKey,
-      enableCompression: initialDefaults.enableCompression,
-      enableSecurityHeaders: initialDefaults.enableSecurityHeaders,
-      enableAutoBan: initialDefaults.enableAutoBan,
-    };
+    return buildSiteEditDraft(draftKey, initialDefaults, existingCertNames);
   }, [draft, draftKey, initialDefaults, existingCertNames]);
 
   const {
@@ -313,36 +379,99 @@ function EditSiteDialogContent({
     enableAutoBan,
   } = activeDraft;
 
-  const updateDraft = (patch: Partial<SiteEditDraft>) => {
-    onDraftChange({ ...activeDraft, ...patch, key: draftKey });
-  };
-
   const [saving, setSaving] = React.useState(false);
 
   const baselineDefaults = React.useMemo(
     () => inspectSiteEditDefaults(config, site, targetLocation),
     [config, site, targetLocation],
   );
-  const baselineDomains = baselineDefaults.domains.join(", ");
-  const baselineUpstreams = baselineDefaults.upstreamAddrs.join(", ");
-  const baselineExistingCert =
-    baselineDefaults.existingCertName || existingCertNames[0] || "";
-  const isDirty =
-    domainsInput.trim() !== baselineDomains.trim() ||
-    path.trim() !== baselineDefaults.path.trim() ||
-    upstreamAddrsInput.trim() !== baselineUpstreams.trim() ||
-    tlsMode !== baselineDefaults.tlsMode ||
-    (tlsMode === "existing" && existingCertName !== baselineExistingCert) ||
-    (tlsMode === "custom" &&
-      (tlsCert.trim() !== baselineDefaults.tlsCert.trim() ||
-        tlsKey.trim() !== baselineDefaults.tlsKey.trim())) ||
-    enableCompression !== baselineDefaults.enableCompression ||
-    enableSecurityHeaders !== baselineDefaults.enableSecurityHeaders ||
-    enableAutoBan !== baselineDefaults.enableAutoBan;
+  const updateDraft = (patch: Partial<SiteEditDraft>) => {
+    const nextDraft: SiteEditDraft = {
+      ...activeDraft,
+      ...patch,
+      key: draftKey,
+    };
+    nextDraft.dirty = isSiteDraftDirty(
+      nextDraft,
+      baselineDefaults,
+      existingCertNames,
+    );
+    onDraftChange(nextDraft);
+  };
+
+  const isDirty = isSiteDraftDirty(
+    activeDraft,
+    baselineDefaults,
+    existingCertNames,
+  );
+  const leavingOnPurpose = React.useRef(false);
+  const prevBaselineRef = React.useRef({
+    defaults: baselineDefaults,
+    certNames: existingCertNames,
+  });
+  const checkedMountDraftRef = React.useRef(false);
+
+  React.useEffect(() => {
+    return () => {
+      dirtyRef.current = false;
+    };
+  }, [dirtyRef]);
+
+  React.useEffect(() => {
+    const prev = prevBaselineRef.current;
+    const baselineChanged =
+      prev.defaults !== baselineDefaults ||
+      prev.certNames !== existingCertNames;
+    prevBaselineRef.current = {
+      defaults: baselineDefaults,
+      certNames: existingCertNames,
+    };
+    const shouldCheckOnMount = !checkedMountDraftRef.current;
+    checkedMountDraftRef.current = true;
+    if (
+      (baselineChanged || shouldCheckOnMount) &&
+      draft?.key === draftKey &&
+      !draft.dirty &&
+      !dirtyRef.current
+    ) {
+      const synced = buildSiteEditDraft(
+        draftKey,
+        baselineDefaults,
+        existingCertNames,
+      );
+      if (!areSiteDraftsEqual(draft, synced)) {
+        onDraftChange(synced);
+      }
+    }
+  }, [
+    baselineDefaults,
+    dirtyRef,
+    draft,
+    draftKey,
+    existingCertNames,
+    onDraftChange,
+  ]);
 
   React.useEffect(() => {
     dirtyRef.current = isDirty;
   }, [dirtyRef, isDirty]);
+
+  React.useEffect(() => {
+    if (!isDirty) {
+      return;
+    }
+    const confirmClose = (e: BeforeUnloadEvent) => e.preventDefault();
+    window.addEventListener("beforeunload", confirmClose);
+    return () => window.removeEventListener("beforeunload", confirmClose);
+  }, [isDirty]);
+
+  const blocker = useBlocker(
+    ({ currentLocation, nextLocation }) =>
+      isDirty &&
+      !leavingOnPurpose.current &&
+      currentLocation.pathname + currentLocation.search !==
+        nextLocation.pathname + nextLocation.search,
+  );
 
   const activeLocMeta =
     site.locations.find((l) => l.name === targetLocation) || site.locations[0];
@@ -354,22 +483,9 @@ function EditSiteDialogContent({
     }
     onRequestDiscard(() => {
       const nextDefaults = inspectSiteEditDefaults(config, site, nextLocName);
-      onDraftChange({
-        key: draftKey,
-        targetLocation: nextLocName,
-        domainsInput: nextDefaults.domains.join(", "),
-        path: nextDefaults.path,
-        upstreamAddrsInput: nextDefaults.upstreamAddrs.join(", "),
-        cleanedUrls: false,
-        tlsMode: nextDefaults.tlsMode,
-        existingCertName:
-          nextDefaults.existingCertName || existingCertNames[0] || "",
-        tlsCert: nextDefaults.tlsCert,
-        tlsKey: nextDefaults.tlsKey,
-        enableCompression: nextDefaults.enableCompression,
-        enableSecurityHeaders: nextDefaults.enableSecurityHeaders,
-        enableAutoBan: nextDefaults.enableAutoBan,
-      });
+      onDraftChange(
+        buildSiteEditDraft(draftKey, nextDefaults, existingCertNames),
+      );
     });
   };
 
@@ -481,8 +597,10 @@ function EditSiteDialogContent({
     };
 
     setSaving(true);
+    leavingOnPurpose.current = true;
     try {
       await runSave();
+      dirtyRef.current = false;
       toast.success(sitesI18n("editSuccess"));
       onSavedClose();
     } catch (err) {
@@ -508,6 +626,7 @@ function EditSiteDialogContent({
         });
       }
     } finally {
+      leavingOnPurpose.current = false;
       setSaving(false);
     }
   };
@@ -535,10 +654,11 @@ function EditSiteDialogContent({
   ];
 
   return (
-    <form
-      onSubmit={handleSubmit}
-      className="flex min-h-0 flex-1 flex-col overflow-hidden"
-    >
+    <>
+      <form
+        onSubmit={handleSubmit}
+        className="flex min-h-0 flex-1 flex-col overflow-hidden"
+      >
       <div className="flex shrink-0 items-start justify-between gap-3 border-b border-border bg-surface-subtle px-5 py-3.5">
         <div className="min-w-0 space-y-1">
           <div className="flex flex-wrap items-center gap-2">
@@ -899,6 +1019,43 @@ function EditSiteDialogContent({
         </Button>
       </div>
     </form>
+
+      <AlertDialog
+        open={blocker.state === "blocked"}
+        onOpenChange={(open) => {
+          if (!open) {
+            blocker.reset?.();
+          }
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{commonI18n("unsavedTitle")}</AlertDialogTitle>
+            <AlertDialogDescription>
+              {commonI18n("unsavedDescription")}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel
+              className="cursor-pointer"
+              onClick={() => blocker.reset?.()}
+            >
+              {commonI18n("cancel")}
+            </AlertDialogCancel>
+            <AlertDialogAction
+              className="cursor-pointer"
+              onClick={() => {
+                leavingOnPurpose.current = true;
+                dirtyRef.current = false;
+                blocker.proceed?.();
+              }}
+            >
+              {commonI18n("leave")}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </>
   );
 }
 
@@ -942,12 +1099,14 @@ function DeleteSiteDialogContent({
   config,
   certificateInfos,
   onClose,
+  onDeleted,
   onConflict,
 }: {
   site: DerivedSite;
   config: ConfigData;
   certificateInfos: Record<string, CertificateInfo>;
   onClose: () => void;
+  onDeleted?: () => void;
   onConflict: (state: ConflictPromptState) => void;
 }) {
   const sitesI18n = useI18n("sites");
@@ -1023,6 +1182,7 @@ function DeleteSiteDialogContent({
     try {
       await runDelete();
       toast.success(sitesI18n("deleteSuccess"));
+      onDeleted?.();
       onClose();
     } catch (err) {
       if (isConfigConflictError(err)) {
@@ -1047,6 +1207,7 @@ function DeleteSiteDialogContent({
           retry: async () => {
             await runDelete();
             toast.success(sitesI18n("deleteSuccess"));
+            onDeleted?.();
             onClose();
           },
         });
@@ -1979,15 +2140,9 @@ export default function Sites() {
                   });
                 }}
                 onPresets={(target) => {
-                  if (!isXlDesktop && editingSiteId && !editDirtyRef.current) {
-                    setEditingSiteId(null);
-                  }
                   setPresetTargetSiteId(target.id);
                 }}
                 onDelete={(target) => {
-                  if (!isXlDesktop && editingSiteId && !editDirtyRef.current) {
-                    setEditingSiteId(null);
-                  }
                   setDeletingSiteId(target.id);
                 }}
               />
@@ -2083,7 +2238,15 @@ export default function Sites() {
       )}
 
       <Sheet
-        open={Boolean(editingSite) && !isXlDesktop}
+        open={
+          Boolean(editingSite) &&
+          !isXlDesktop &&
+          !conflictState &&
+          !presetTargetSite &&
+          !deletingSite &&
+          !dockerDialogOpen &&
+          !exposeWizardOpen
+        }
         onOpenChange={(open) => {
           if (!open) {
             requestCloseEdit();
@@ -2199,6 +2362,13 @@ export default function Sites() {
               config={config}
               certificateInfos={certificateInfos}
               onClose={() => setDeletingSiteId(null)}
+              onDeleted={() => {
+                if (deletingSite.id === editingSiteId) {
+                  editDirtyRef.current = false;
+                  setEditDraft(null);
+                  setEditingSiteId(null);
+                }
+              }}
               onConflict={(nextConflict) => setConflictState(nextConflict)}
             />
           )}
