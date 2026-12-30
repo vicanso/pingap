@@ -203,6 +203,20 @@ pub async fn flush_pending() {
     WEBHOOK.load_full().flush().await;
 }
 
+async fn flush_pending_bounded(context: &str) {
+    if tokio::time::timeout(EXIT_FLUSH_TIMEOUT, flush_pending())
+        .await
+        .is_err()
+    {
+        warn!(
+            target: LOG_TARGET,
+            timeout = ?EXIT_FLUSH_TIMEOUT,
+            context,
+            "webhook flush timed out"
+        );
+    }
+}
+
 /// Flushes the webhook the moment the server starts shutting down (SIGTERM,
 /// SIGQUIT), while the runtimes are still up, so a batch collected in the
 /// last seconds is posted instead of lost. A fast shutdown (SIGINT) never
@@ -216,7 +230,7 @@ impl BackgroundService for WebhookFlushService {
         // as well.
         let _ = shutdown.changed().await;
         info!(target: LOG_TARGET, "flushing webhook before shutdown");
-        flush_pending().await;
+        flush_pending_bounded("shutdown").await;
     }
 }
 
@@ -235,18 +249,7 @@ pub fn flush_pending_before_exit() {
             return;
         },
     };
-    runtime.block_on(async {
-        if tokio::time::timeout(EXIT_FLUSH_TIMEOUT, flush_pending())
-            .await
-            .is_err()
-        {
-            warn!(
-                target: LOG_TARGET,
-                timeout = ?EXIT_FLUSH_TIMEOUT,
-                "webhook exit flush timed out"
-            );
-        }
-    });
+    runtime.block_on(flush_pending_bounded("exit"));
 }
 
 #[cfg(test)]
@@ -468,5 +471,80 @@ mod tests {
                 .expect("old sender should flush on replacement")
                 .expect("old body received");
         assert_eq!(true, body.contains("flush-before-swap"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn test_webhook_flush_service_bounds_hanging_receiver() {
+        struct ResetNotify;
+        impl Drop for ResetNotify {
+            fn drop(&mut self) {
+                WEBHOOK.store(Arc::new(new_sender(&BasicConf::default())));
+                pingap_core::set_global_notification_sender(None);
+            }
+        }
+        let _notify_lock = NOTIFICATION_TEST_LOCK.lock().await;
+        let _reset = ResetNotify;
+
+        let listener =
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_bg = hits.clone();
+        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let server_task = tokio::spawn(async move {
+            let mut held_streams = Vec::new();
+            loop {
+                tokio::select! {
+                    _ = &mut stop_rx => break,
+                    res = listener.accept() => {
+                        let Ok((stream, _)) = res else { break };
+                        hits_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        held_streams.push(stream);
+                    }
+                }
+            }
+        });
+
+        let hanging_sender = WebhookNotificationSender::new(
+            format!("http://{addr}/hook"),
+            "normal".to_string(),
+            vec!["hang_test".to_string()],
+        )
+        .with_batch(Duration::from_secs(60), 10);
+        WEBHOOK.store(Arc::new(hanging_sender));
+
+        send_notification(NotificationData {
+            category: "hang_test".to_string(),
+            message: "shutdown-bounded".to_string(),
+            ..Default::default()
+        })
+        .await;
+
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let started = std::time::Instant::now();
+        let svc_task = tokio::spawn(async move {
+            WebhookFlushService.start(shutdown_rx).await;
+        });
+        shutdown_tx.send(true).unwrap();
+        tokio::time::timeout(
+            EXIT_FLUSH_TIMEOUT + Duration::from_secs(5),
+            svc_task,
+        )
+        .await
+        .expect("WebhookFlushService should bound hanging flush by EXIT_FLUSH_TIMEOUT")
+        .unwrap();
+        let elapsed = started.elapsed();
+
+        assert!(
+            hits.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+            "expected flush attempt against hanging TCP listener"
+        );
+        assert!(
+            elapsed < EXIT_FLUSH_TIMEOUT + Duration::from_secs(5),
+            "flush took too long: {elapsed:?}"
+        );
+
+        let _ = stop_tx.send(());
+        let _ = server_task.await;
     }
 }

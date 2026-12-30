@@ -563,13 +563,16 @@ fn write_hcl_attr(
     key: &str,
     value: &TomlValue,
     indent: usize,
-) {
-    output.push_str(&hcl_indent(indent));
-    if hcl::Identifier::new(key).is_ok() {
-        output.push_str(key);
-    } else {
-        output.push_str(&format_hcl_string(key));
+) -> Result<()> {
+    if hcl::Identifier::new(key).is_err() {
+        return Err(Error::Invalid {
+            message: format!(
+                "HCL block attribute key {key:?} is not a valid HCL identifier"
+            ),
+        });
     }
+    output.push_str(&hcl_indent(indent));
+    output.push_str(key);
     output.push_str(" = ");
 
     if let TomlValue::String(s) = value
@@ -584,11 +587,12 @@ fn write_hcl_attr(
         }
         output.push_str(&inner);
         output.push_str("EOT\n");
-        return;
+        return Ok(());
     }
 
     output.push_str(&toml_value_to_hcl(value));
     output.push('\n');
+    Ok(())
 }
 
 /// Write a named HCL block containing only attributes (no nested blocks).
@@ -598,7 +602,7 @@ fn write_named_block(
     label: Option<&str>,
     table: &TomlMap<String, TomlValue>,
     indent: usize,
-) {
+) -> Result<()> {
     let prefix = hcl_indent(indent);
     match label {
         Some(l) => output.push_str(&format!(
@@ -608,9 +612,10 @@ fn write_named_block(
         None => output.push_str(&format!("{prefix}{block_type} {{\n")),
     }
     for (key, value) in table {
-        write_hcl_attr(output, key, value, indent + 1);
+        write_hcl_attr(output, key, value, indent + 1)?;
     }
     output.push_str(&format!("{prefix}}}\n"));
+    Ok(())
 }
 
 struct EmbedContext<'a> {
@@ -630,7 +635,7 @@ fn write_location_hcl(
     loc_table: &TomlMap<String, TomlValue>,
     ctx: &mut EmbedContext,
     indent: usize,
-) {
+) -> Result<()> {
     let prefix = hcl_indent(indent);
 
     let mut skip_upstream = false;
@@ -650,7 +655,7 @@ fn write_location_hcl(
             Some(upstream_name),
             up_table,
             indent + 1,
-        );
+        )?;
         upstream_block = Some(block);
     }
 
@@ -684,7 +689,7 @@ fn write_location_hcl(
                         Some(plugin_name),
                         p_table,
                         indent + 1,
-                    );
+                    )?;
                     plugin_blocks.push(block);
                 }
             }
@@ -703,7 +708,7 @@ fn write_location_hcl(
         if key == "plugins" && skip_plugins {
             continue;
         }
-        write_hcl_attr(output, key, value, indent + 1);
+        write_hcl_attr(output, key, value, indent + 1)?;
     }
 
     if let Some(block) = upstream_block {
@@ -716,6 +721,7 @@ fn write_location_hcl(
     }
 
     output.push_str(&format!("{prefix}}}\n"));
+    Ok(())
 }
 
 /// Convert TOML configuration text to HCL format with nested/embedded
@@ -802,7 +808,7 @@ pub fn convert_toml_to_hcl(input: &str) -> Result<String> {
     if let Some(basic) = root.get("basic").and_then(|v| v.as_table())
         && !basic.is_empty()
     {
-        write_named_block(&mut output, "basic", None, basic, 0);
+        write_named_block(&mut output, "basic", None, basic, 0)?;
         output.push('\n');
     }
 
@@ -845,7 +851,7 @@ pub fn convert_toml_to_hcl(input: &str) -> Result<String> {
                 if key == "locations" && !lists_locations {
                     continue;
                 }
-                write_hcl_attr(&mut output, key, value, 1);
+                write_hcl_attr(&mut output, key, value, 1)?;
             }
 
             for loc_name in to_embed {
@@ -864,7 +870,7 @@ pub fn convert_toml_to_hcl(input: &str) -> Result<String> {
                             embedded_plugins: &mut embedded_plugins,
                         },
                         1,
-                    );
+                    )?;
                 }
             }
 
@@ -889,7 +895,7 @@ pub fn convert_toml_to_hcl(input: &str) -> Result<String> {
                     embedded_plugins: &mut embedded_plugins,
                 },
                 0,
-            );
+            )?;
             output.push('\n');
         }
     }
@@ -900,7 +906,7 @@ pub fn convert_toml_to_hcl(input: &str) -> Result<String> {
             continue;
         }
         if let Some(table) = value.as_table() {
-            write_named_block(&mut output, "upstream", Some(name), table, 0);
+            write_named_block(&mut output, "upstream", Some(name), table, 0)?;
             output.push('\n');
         }
     }
@@ -911,7 +917,7 @@ pub fn convert_toml_to_hcl(input: &str) -> Result<String> {
             continue;
         }
         if let Some(table) = value.as_table() {
-            write_named_block(&mut output, "plugin", Some(name), table, 0);
+            write_named_block(&mut output, "plugin", Some(name), table, 0)?;
             output.push('\n');
         }
     }
@@ -919,7 +925,13 @@ pub fn convert_toml_to_hcl(input: &str) -> Result<String> {
     // Certificates
     for (name, value) in certificates {
         if let Some(table) = value.as_table() {
-            write_named_block(&mut output, "certificate", Some(name), table, 0);
+            write_named_block(
+                &mut output,
+                "certificate",
+                Some(name),
+                table,
+                0,
+            )?;
             output.push('\n');
         }
     }
@@ -927,7 +939,7 @@ pub fn convert_toml_to_hcl(input: &str) -> Result<String> {
     // Storages
     for (name, value) in storages {
         if let Some(table) = value.as_table() {
-            write_named_block(&mut output, "storage", Some(name), table, 0);
+            write_named_block(&mut output, "storage", Some(name), table, 0)?;
             output.push('\n');
         }
     }
@@ -935,7 +947,7 @@ pub fn convert_toml_to_hcl(input: &str) -> Result<String> {
     // Streams
     for (name, value) in streams {
         if let Some(table) = value.as_table() {
-            write_named_block(&mut output, "stream", Some(name), table, 0);
+            write_named_block(&mut output, "stream", Some(name), table, 0)?;
             output.push('\n');
         }
     }
@@ -2459,22 +2471,81 @@ max_body_bytes = "64KiB"
     #[test]
     fn test_hcl_label_and_non_identifier_key_escaping() {
         let mut attr_out = String::new();
-        write_hcl_attr(
-            &mut attr_out,
-            "foo.bar",
-            &TomlValue::String("v".to_string()),
-            0,
-        );
-        write_hcl_attr(&mut attr_out, "123key", &TomlValue::Integer(1), 0);
+        for bad_key in ["foo.bar", "123key"] {
+            let err = write_hcl_attr(
+                &mut attr_out,
+                bad_key,
+                &TomlValue::String("v".to_string()),
+                0,
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("not a valid HCL identifier"),
+                "{err}"
+            );
+        }
         write_hcl_attr(
             &mut attr_out,
             "valid_key-1",
             &TomlValue::Boolean(true),
             0,
-        );
+        )
+        .unwrap();
+        assert_eq!("valid_key-1 = true\n", attr_out);
+
+        // (a) Top-level block attribute keys that are not valid HCL identifiers
+        //     fail conversion and therefore `.hcl` file saves are refused.
+        for bad_toml in [
+            "[plugins.custom]\ncategory = \"mock\"\n\"foo.bar\" = \"v\"\n",
+            "[basic]\n\"123key\" = 1\n",
+        ] {
+            let err = convert_toml_to_hcl(bad_toml).unwrap_err();
+            assert!(
+                matches!(err, Error::Invalid { .. })
+                    && err.to_string().contains("not a valid HCL identifier"),
+                "{err}"
+            );
+
+            let dir = tempfile::tempdir().unwrap();
+            let hcl_path = dir.path().join("pingap.hcl");
+            let parsed = crate::PingapTomlConfig::from_toml(bad_toml).unwrap();
+            let mgr =
+                crate::new_file_config_manager(hcl_path.to_str().unwrap())
+                    .unwrap();
+            let save_res = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(mgr.save_all(&parsed));
+            assert!(save_res.is_err(), "{bad_toml}");
+            assert!(!hcl_path.exists());
+        }
+
+        // (b) Quoted arbitrary keys inside HCL2 object expressions (e.g. plugin
+        //     nested maps and `sni_routes`) convert and round-trip identically.
+        let nested_toml = r#"
+[upstreams.up]
+addrs = ["127.0.0.1:8080"]
+
+[plugins.custom]
+category = "mock"
+
+[plugins.custom.meta]
+"foo.bar" = "v"
+"123key" = 1
+
+[streams.gw]
+addr = "0.0.0.0:9443"
+
+[streams.gw.sni_routes]
+"api.example.com" = "up"
+"#;
+        let nested_hcl = convert_toml_to_hcl(nested_toml).unwrap();
+        let nested_back = convert_hcl_to_toml(&nested_hcl).unwrap();
         assert_eq!(
-            "\"foo.bar\" = \"v\"\n\"123key\" = 1\nvalid_key-1 = true\n",
-            attr_out
+            toml::from_str::<TomlValue>(nested_toml).unwrap(),
+            toml::from_str::<TomlValue>(&nested_back).unwrap(),
+            "{nested_hcl}\n---\n{nested_back}"
         );
 
         let toml_input = r#"

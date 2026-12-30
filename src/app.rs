@@ -725,6 +725,19 @@ fn diff_config(
     r
 }
 
+fn location_has_unresolved_route_ref(
+    loc: &pingap_config::LocationConf,
+) -> bool {
+    [
+        loc.rewrite.as_deref(),
+        loc.path.as_deref(),
+        loc.host.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|value| pingap_config::is_reference(value.trim()))
+}
+
 fn validate_for_sync(
     config: &PingapConfig,
     stored: &pingap_config::PingapTomlConfig,
@@ -732,7 +745,20 @@ fn validate_for_sync(
 ) -> Result<(), Box<dyn Error>> {
     validate::check_unknown_keys_with_strict(stored, strict)?;
     config.validate()?;
-    plugin::validate_plugin_names(config)?;
+    plugin::validate_plugin_names_for_sync(config)?;
+    let sync_locations: HashMap<String, pingap_config::LocationConf> = config
+        .locations
+        .iter()
+        .filter(|(_, loc)| !location_has_unresolved_route_ref(loc))
+        .map(|(name, loc)| (name.clone(), loc.clone()))
+        .collect();
+    if !sync_locations.is_empty() {
+        let loc_cfg = PingapConfig {
+            locations: sync_locations,
+            ..Default::default()
+        };
+        validate::validate_locations(&loc_cfg)?;
+    }
     Ok(())
 }
 
@@ -2565,6 +2591,64 @@ is_default = true
         assert_eq!(
             true,
             validate_for_sync(&unknown_cfg, &unknown_stored, true).is_err()
+        );
+
+        // `validate_for_sync` allows `pingap:admin` and `$ENV:`/`$FILE:` plugin names and
+        // unresolved `rewrite`/`path`/`host` refs even without `--admin`, while still
+        // validating concrete location routes via `validate_locations`.
+        let sync_ref_toml = format!(
+            r#"{src_toml}
+[locations.admin_loc]
+path = "/admin"
+plugins = ["pingap:admin", "$ENV:PINGAP_SYNC_PLUGIN"]
+
+[locations.ref_route]
+upstream = "api"
+path = "$ENV:PINGAP_SYNC_PATH"
+host = "$FILE:/tmp/sync-host"
+rewrite = "$ENV:PINGAP_SYNC_REWRITE"
+"#
+        );
+        let sync_ref_stored =
+            pingap_config::PingapTomlConfig::from_toml(&sync_ref_toml).unwrap();
+        let sync_ref_cfg = sync_ref_stored
+            .to_running_config(pingap_config::MissingReference::Keep)
+            .unwrap();
+        validate_for_sync(&sync_ref_cfg, &sync_ref_stored, true).unwrap();
+
+        let bad_loc_toml = format!(
+            r#"{src_toml}
+[locations.bad_path]
+upstream = "api"
+path = "~[unclosed"
+"#
+        );
+        let bad_loc_stored =
+            pingap_config::PingapTomlConfig::from_toml(&bad_loc_toml).unwrap();
+        let bad_loc_cfg = bad_loc_stored
+            .to_running_config(pingap_config::MissingReference::Keep)
+            .unwrap();
+        assert!(
+            validate_for_sync(&bad_loc_cfg, &bad_loc_stored, true).is_err()
+        );
+
+        let bad_rewrite_toml = format!(
+            r#"{src_toml}
+[locations.bad_rewrite]
+upstream = "api"
+path = "/bad"
+rewrite = "^([unclosed /$1"
+"#
+        );
+        let bad_rewrite_stored =
+            pingap_config::PingapTomlConfig::from_toml(&bad_rewrite_toml)
+                .unwrap();
+        let bad_rewrite_cfg = bad_rewrite_stored
+            .to_running_config(pingap_config::MissingReference::Keep)
+            .unwrap();
+        assert!(
+            validate_for_sync(&bad_rewrite_cfg, &bad_rewrite_stored, true)
+                .is_err()
         );
     }
 

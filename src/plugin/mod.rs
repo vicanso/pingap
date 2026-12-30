@@ -486,6 +486,21 @@ pub fn validate_plugin_names_with_admin(
     config: &PingapConfig,
     has_admin: bool,
 ) -> Result<()> {
+    validate_plugin_names_inner(config, has_admin, false)
+}
+
+/// Checks location plugin references for `--sync`, allowing `pingap:admin`
+/// even when `--admin` is not passed on this invocation and keeping
+/// unresolved `$ENV:` / `$FILE:` plugin-name references intact.
+pub fn validate_plugin_names_for_sync(config: &PingapConfig) -> Result<()> {
+    validate_plugin_names_inner(config, true, true)
+}
+
+fn validate_plugin_names_inner(
+    config: &PingapConfig,
+    has_admin: bool,
+    allow_reference: bool,
+) -> Result<()> {
     let builtin: Vec<String> = get_builtin_proxy_plugins()
         .into_iter()
         .map(|(name, _)| name)
@@ -495,6 +510,7 @@ pub fn validate_plugin_names_with_admin(
             if config.plugins.contains_key(name)
                 || builtin.contains(name)
                 || (has_admin && name == ADMIN_SERVER_PLUGIN)
+                || (allow_reference && pingap_config::is_reference(name))
             {
                 continue;
             }
@@ -1516,5 +1532,35 @@ locations = ["chat"]
             res.is_err(),
             "expected nested combined_auth TableList error"
         );
+    }
+
+    #[test]
+    fn test_validate_plugin_names_for_sync_allows_admin_and_references() {
+        let mut config = PingapConfig::default();
+        config.locations.insert(
+            "admin_route".to_string(),
+            pingap_config::LocationConf {
+                plugins: Some(vec![
+                    ADMIN_SERVER_PLUGIN.to_string(),
+                    "$ENV:SYNC_EDGE_PLUGIN".to_string(),
+                    "$FILE:/etc/pingap/plugin_name".to_string(),
+                ]),
+                ..Default::default()
+            },
+        );
+        // Without `--admin` registered, `validate_plugin_names` rejects `pingap:admin`.
+        assert!(validate_plugin_names(&config).is_err());
+        // Sync check allows both `pingap:admin` and `$ENV:`/`$FILE:` references.
+        validate_plugin_names_for_sync(&config).unwrap();
+
+        // Unknown literal plugin names are still rejected.
+        config.locations.insert(
+            "bad".to_string(),
+            pingap_config::LocationConf {
+                plugins: Some(vec!["does_not_exist".to_string()]),
+                ..Default::default()
+            },
+        );
+        assert!(validate_plugin_names_for_sync(&config).is_err());
     }
 }

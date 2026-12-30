@@ -1091,7 +1091,7 @@ impl AdminServe {
                 full_toml = value;
             };
             let hcl = convert_toml_to_hcl(&full_toml)
-                .map_err(|e| pingap_core::new_internal_error(400, e))?;
+                .unwrap_or_else(|e| format!("# {e}\n"));
             let kdl = convert_toml_to_kdl(&full_toml)
                 .map_err(|e| pingap_core::new_internal_error(400, e))?;
             let mut original_toml = toml::to_string_pretty(&conf)
@@ -10326,5 +10326,41 @@ protocol = "udp"
         assert_eq!(200, h_code, "{h_body}");
         assert!(!h_body.contains("shared-secret-sni"), "{h_body}");
         assert!(h_body.contains("crc32:"), "{h_body}");
+    }
+
+    #[tokio::test]
+    async fn test_get_full_config_survives_non_identifier_hcl_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pingap.toml");
+        std::fs::write(
+            &file,
+            r#"
+[plugins.custom]
+category = "mock"
+"foo.bar" = "v"
+"#,
+        )
+        .unwrap();
+        let b64 = pingap_util::base64_encode;
+        let (admin, _) = new_admin_on(
+            &file,
+            &format!("authorizations = [\"{}\"]", b64("alice:pw-a")),
+        );
+        let rw_auth = signed("alice", "pw-a");
+        let (code, body) = answer(
+            &admin,
+            "127.0.0.1:3018",
+            &format!(
+                "GET /api/configs/full HTTP/1.1\r\nAuthorization: {rw_auth}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(200, code, "{body}");
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let hcl = parsed["hcl"].as_str().unwrap();
+        assert!(hcl.starts_with("# "), "{hcl}");
+        assert!(hcl.contains("foo.bar"), "{hcl}");
+        assert!(parsed["full"].as_str().unwrap().contains("foo.bar"));
+        assert!(parsed["kdl"].as_str().unwrap().contains("foo.bar"));
     }
 }
