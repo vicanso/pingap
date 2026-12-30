@@ -267,13 +267,15 @@ static DEFAULT_PROXY_SET_HEADERS: LazyLock<Vec<HttpHeader>> =
 struct RegexRewrite {
     /// Regex matched against the request path.
     re: Regex,
-    /// Replacement string (may contain `$name` capture references).
+    /// Replacement string (may contain `$name` / `${name}` capture or variable
+    /// references).
     value: String,
-    /// Pattern is `.*`: the whole path is replaced, no matching needed.
+    /// Pattern is `.*` and replacement has no `$`: the whole path is replaced,
+    /// no matching needed.
     match_all: bool,
     /// Regex declares named capture groups worth extracting into `variables`.
     has_named_captures: bool,
-    /// The replacement holds a `$`, so request variables may apply to it.
+    /// The replacement holds a `$`, so variable/capture expansion is needed.
     has_variables: bool,
 }
 
@@ -292,36 +294,41 @@ impl RegexRewrite {
     /// Applies the rule to `path`: the new path, and the groups of the
     /// match it was made from. `None` when the rule does not match.
     ///
-    /// One pass over the path: the leftmost match both builds the new path
-    /// (what `Regex::replace` does) and keeps its groups, so the named
-    /// captures cost no second run of the regex.
+    /// One pass over the path and one pass over the replacement template: the
+    /// leftmost match builds the new path (what `Regex::replace` does) and
+    /// keeps its groups, while request `variables` are resolved before regex
+    /// captures and written verbatim so `$1` / `$9` / `${name}` inside a
+    /// variable value are never re-expanded.
     fn apply<'h>(
         &self,
-        replacement: &str,
         path: &'h str,
+        variables: Option<&AHashMap<String, String>>,
     ) -> Option<(String, Option<regex::Captures<'h>>)> {
         if self.match_all {
-            return Some((replacement.to_string(), None));
+            return Some((self.value.clone(), None));
         }
         let found = self.re.captures(path)?;
         let whole = found.get(0)?;
-        let mut new_path =
-            String::with_capacity(path.len() + replacement.len());
+        let mut new_path = String::with_capacity(path.len() + self.value.len());
         new_path.push_str(&path[..whole.start()]);
-        found.expand(replacement, &mut new_path);
+        if self.has_variables {
+            expand_replacement(&self.value, &found, variables, &mut new_path);
+        } else {
+            new_path.push_str(&self.value);
+        }
         new_path.push_str(&path[whole.end()..]);
         Some((new_path, Some(found)))
     }
 
     /// Parses `"<regex> <replacement>"`. A lone replacement holding `$`
-    /// (`"/$1"`) rewrites the whole path; a lone pattern rewrites its
-    /// match to nothing. The pattern must compile: a rewrite that did not
-    /// used to be silently dropped, leaving the location proxying the
+    /// (`"/$1"`) rewrites the whole path via `"^(.*)$"`; a lone pattern
+    /// rewrites its match to nothing. The pattern must compile: a rewrite that
+    /// did not used to be silently dropped, leaving the location proxying the
     /// original path.
     fn new(value: &str) -> Result<Self> {
         let mut parts = value.split_whitespace();
         let (pattern, replacement) = match (parts.next(), parts.next()) {
-            (Some(only), None) if only.contains('$') => (".*", only),
+            (Some(only), None) if only.contains('$') => ("^(.*)$", only),
             (Some(pattern), replacement) => {
                 (pattern, replacement.unwrap_or(""))
             },
@@ -336,7 +343,7 @@ impl RegexRewrite {
         }
         let re = Regex::new(pattern).context(RegexSnafu { value: pattern })?;
         Ok(Self {
-            match_all: re.as_str() == ".*",
+            match_all: re.as_str() == ".*" && !replacement.contains('$'),
             has_named_captures: re.capture_names().flatten().next().is_some(),
             has_variables: replacement.contains('$'),
             re,
@@ -345,47 +352,89 @@ impl RegexRewrite {
     }
 }
 
-/// Substitutes `$name` in `template` with the value of request variable
-/// `name`. A `$` naming no variable (`$1`, a regex group) is left for the
-/// regex replacement. Borrowed when nothing applied.
-fn interpolate_variables<'a>(
-    template: &'a str,
-    variables: &AHashMap<String, String>,
-) -> Cow<'a, str> {
-    let bytes = template.as_bytes();
-    let mut out: Option<String> = None;
-    let mut copied = 0;
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] != b'$' {
-            i += 1;
-            continue;
-        }
-        let start = i + 1;
-        let end = start
-            + bytes[start..]
-                .iter()
-                .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_')
-                .count();
-        if end > start
-            && let Some(value) = variables.get(&template[start..end])
-        {
-            let out = out.get_or_insert_with(|| {
-                String::with_capacity(template.len() + 16)
-            });
-            out.push_str(&template[copied..i]);
-            out.push_str(value);
-            copied = end;
-        }
-        i = end.max(start);
+/// Appends a single `${name}` / `$name` reference to `dst`, checking request
+/// `variables` first (written verbatim) before falling back to numeric or named
+/// regex `captures`.
+fn append_replacement_var(
+    name: &str,
+    captures: &regex::Captures<'_>,
+    variables: Option<&AHashMap<String, String>>,
+    dst: &mut String,
+) {
+    if name.is_empty() {
+        return;
     }
-    match out {
-        Some(mut out) => {
-            out.push_str(&template[copied..]);
-            Cow::Owned(out)
-        },
-        None => Cow::Borrowed(template),
+    if let Some(value) = variables
+        .filter(|vars| !vars.is_empty())
+        .and_then(|vars| vars.get(name))
+    {
+        dst.push_str(value);
+        return;
     }
+    if let Ok(index) = name.parse::<usize>() {
+        if let Some(matched) = captures.get(index) {
+            dst.push_str(matched.as_str());
+        }
+        return;
+    }
+    if let Some(matched) = captures.name(name) {
+        dst.push_str(matched.as_str());
+    }
+}
+
+/// Expands a rewrite replacement template in a single pass.
+///
+/// Handles `$$` (literal `$`), `${name}`, and `$name` (ASCII alphanumeric or
+/// `_`). Request `variables` are resolved before regex `captures` and written
+/// verbatim without re-scanning, preventing `$1`/`${name}` injection from
+/// client-controlled variable values.
+fn expand_replacement(
+    template: &str,
+    captures: &regex::Captures<'_>,
+    variables: Option<&AHashMap<String, String>>,
+    dst: &mut String,
+) {
+    let mut rest = template;
+    while let Some(pos) = rest.find('$') {
+        dst.push_str(&rest[..pos]);
+        rest = &rest[pos..];
+        let bytes = rest.as_bytes();
+        match bytes.get(1) {
+            Some(b'$') => {
+                dst.push('$');
+                rest = &rest[2..];
+            },
+            Some(b'{') => {
+                if let Some(close) = rest[2..].find('}') {
+                    let name = &rest[2..2 + close];
+                    rest = &rest[2 + close + 1..];
+                    append_replacement_var(name, captures, variables, dst);
+                } else {
+                    dst.push('$');
+                    rest = &rest[1..];
+                }
+            },
+            Some(_) => {
+                let end = 1 + bytes[1..]
+                    .iter()
+                    .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_')
+                    .count();
+                if end == 1 {
+                    dst.push('$');
+                    rest = &rest[1..];
+                } else {
+                    let name = &rest[1..end];
+                    rest = &rest[end..];
+                    append_replacement_var(name, captures, variables, dst);
+                }
+            },
+            None => {
+                dst.push('$');
+                rest = "";
+            },
+        }
+    }
+    dst.push_str(rest);
 }
 
 /// Parses `match_methods` tokens into deduplicated uppercase HTTP methods.
@@ -442,6 +491,27 @@ fn parse_match_conditions(
     .unwrap_or_default()
 }
 
+/// Parses `match_headers` entries and pre-compiles each header name into a
+/// validated [`HeaderName`].
+fn parse_header_conditions(
+    list: Option<&[String]>,
+) -> Result<Vec<(HeaderName, Option<String>)>> {
+    let conditions = parse_match_conditions(list);
+    conditions
+        .into_iter()
+        .map(|(name, expected)| {
+            let header_name = HeaderName::from_bytes(name.as_bytes()).map_err(
+                |err| Error::Invalid {
+                    message: format!(
+                        "match_headers {name:?} is invalid header name: {err}"
+                    ),
+                },
+            )?;
+            Ok((header_name, expected))
+        })
+        .collect()
+}
+
 /// Returns true if `actual` satisfies `expected`: present with the exact value,
 /// or merely present when no value is required.
 #[inline]
@@ -452,24 +522,58 @@ fn condition_met(actual: Option<&str>, expected: Option<&str>) -> bool {
     }
 }
 
-/// [`condition_met`] for a query parameter: the value is also taken as
-/// the client meant it, with its percent-encoding decoded.
-///
-/// It used to be compared as it was sent and nothing else. A client that
-/// encodes what it may - `?v=a%2Bb` for `a+b`, `%2F` for a slash, any
-/// character that is not ASCII - did not match `match_query = ["v:a+b"]`,
-/// and went to whatever location came next. A condition that was written
-/// in the encoded form to get around that goes on matching: the value as
-/// it was sent is compared first.
+/// Evaluates one `match_headers` condition across all header lines for `name`.
 #[inline]
-fn query_condition_met(actual: Option<&str>, expected: Option<&str>) -> bool {
-    if condition_met(actual, expected) {
-        return true;
+fn header_condition_met(
+    req_header: &RequestHeader,
+    name: &HeaderName,
+    expected: Option<&str>,
+) -> bool {
+    match expected {
+        Some(expected) => req_header
+            .headers
+            .get_all(name)
+            .iter()
+            .any(|value| value.to_str().is_ok_and(|s| s == expected)),
+        None => req_header.headers.contains_key(name),
     }
-    match actual.map(pingap_core::decode_query_value) {
-        Some(Cow::Owned(decoded)) => condition_met(Some(&decoded), expected),
-        _ => false,
-    }
+}
+
+/// Evaluates one `match_query` condition across all query segments.
+///
+/// Valueless segments (`?debug`, `?a=1&debug`) are treated as key `"debug"`
+/// with empty value `""`, satisfying existence predicates (`match_query =
+/// ["debug"]`), and duplicate keys (`?tag=a&tag=b`) are checked across every
+/// occurrence. Parameter values are compared both as sent and, when
+/// percent-encoded, as decoded (`+` remains `+`).
+#[inline]
+fn query_condition_met(
+    query: Option<&str>,
+    name: &str,
+    expected: Option<&str>,
+) -> bool {
+    let Some(query) = query else {
+        return false;
+    };
+    query.split('&').any(|segment| {
+        if segment.is_empty() {
+            return false;
+        }
+        let (key, value) = segment.split_once('=').unwrap_or((segment, ""));
+        if key != name {
+            return false;
+        }
+        match expected {
+            None => true,
+            Some(expected) => {
+                value == expected
+                    || matches!(
+                        pingap_core::decode_query_value(value),
+                        Cow::Owned(decoded) if decoded == expected
+                    )
+            },
+        }
+    })
 }
 
 /// The plugin instances a location's names resolved to, stamped with the
@@ -545,7 +649,7 @@ pub struct Location {
     /// header value, a `(name, None)` requires the header to be present. Empty
     /// (the common case) always matches, so non-conditional locations pay
     /// nothing. Covers headers, query params and cookies.
-    header_conditions: Vec<(String, Option<String>)>,
+    header_conditions: Vec<(HeaderName, Option<String>)>,
     query_conditions: Vec<(String, Option<String>)>,
     cookie_conditions: Vec<(String, Option<String>)>,
 
@@ -742,7 +846,7 @@ impl Location {
         let method_conditions =
             parse_match_methods(conf.match_methods.as_deref())?;
         let header_conditions =
-            parse_match_conditions(conf.match_headers.as_deref());
+            parse_header_conditions(conf.match_headers.as_deref())?;
         let query_conditions =
             parse_match_conditions(conf.match_query.as_deref());
         let cookie_conditions =
@@ -1033,14 +1137,12 @@ impl Location {
     pub fn match_conditions(&self, req_header: &RequestHeader) -> bool {
         self.match_method(&req_header.method)
             && self.header_conditions.iter().all(|(name, expected)| {
-                condition_met(
-                    pingap_core::get_req_header_value(req_header, name),
-                    expected.as_deref(),
-                )
+                header_condition_met(req_header, name, expected.as_deref())
             })
             && self.query_conditions.iter().all(|(name, expected)| {
                 query_condition_met(
-                    pingap_core::get_query_value(req_header, name),
+                    req_header.uri.query(),
+                    name,
                     expected.as_deref(),
                 )
             })
@@ -1155,16 +1257,8 @@ impl LocationInstance for Location {
         let Some(rewrite) = &self.reg_rewrite else {
             return Ok(false);
         };
-        // `$name` in the replacement is a request variable (a host capture,
-        // a plugin's) before it is a regex group: those are filled in first,
-        // and only when the replacement can hold one at all.
-        let replacement = match variables.as_ref() {
-            Some(vars) if rewrite.has_variables && !vars.is_empty() => {
-                interpolate_variables(&rewrite.value, vars)
-            },
-            _ => Cow::Borrowed(rewrite.value.as_str()),
-        };
-        let apply = |path| rewrite.apply(replacement.as_ref(), path);
+        let vars = variables.as_ref();
+        let apply = |path| rewrite.apply(path, vars);
 
         // The location was chosen by the path as an upstream may read it
         // (`normalize_path`), and the rule has to hold for that reading
@@ -1999,25 +2093,169 @@ mod tests {
     }
 
     #[test]
-    fn test_interpolate_variables() {
+    fn test_expand_replacement_single_pass() {
+        let re = Regex::new("^/users/(.*)$").unwrap();
+        let captures = re.captures("/users/me").unwrap();
         let vars = AHashMap::from([
             ("tenant".to_string(), "acme".to_string()),
             ("v".to_string(), "2".to_string()),
+            ("injected".to_string(), "$1/$9/${1}".to_string()),
         ]);
-        let interpolate = |template: &str| {
-            interpolate_variables(template, &vars).into_owned()
+        let expand = |template: &str| {
+            let mut out = String::new();
+            expand_replacement(template, &captures, Some(&vars), &mut out);
+            out
         };
-        assert_eq!("/acme/$1", interpolate("/$tenant/$1"));
-        assert_eq!("/api/v2/2", interpolate("/api/v$v/$v"));
+        assert_eq!("/acme/me", expand("/$tenant/$1"));
+        assert_eq!("/acme/me", expand("/${tenant}/${1}"));
+        assert_eq!("/api/v2/2", expand("/api/v$v/$v"));
         // a name that is only a prefix of a longer identifier is not it
-        assert_eq!("/$tenants", interpolate("/$tenants"));
-        assert_eq!("/$1/$$", interpolate("/$1/$$"));
-        assert_eq!("acme", interpolate("$tenant"));
-        assert_eq!("$", interpolate("$"));
+        assert_eq!("//", expand("/$tenants/"));
+        assert_eq!("/me/$", expand("/$1/$$"));
+        assert_eq!("/$tenant", expand("/$$tenant"));
+        assert_eq!("/$acme", expand("/$$$tenant"));
+        assert_eq!("acme", expand("$tenant"));
+        assert_eq!("$", expand("$"));
+        assert_eq!("$/foo", expand("$/foo"));
+        assert_eq!("${unclosed/me", expand("${unclosed/$1"));
+        // `$1`, `$9`, `${1}` inside a variable are written verbatim
+        assert_eq!("/$1/$9/${1}/me", expand("/$injected/$1"));
+        assert_eq!("/$1/$9/${1}/me", expand("/${injected}/$1"));
+    }
+
+    #[test]
+    fn test_rewrite_prevents_capture_re_expansion() {
+        // Variable captured from the request path containing `$1` / `$9`.
+        let lo = Location::new(
+            "lo_path_var",
+            &LocationConf {
+                upstream: Some("charts".to_string()),
+                path: Some("~^/t/(?<tenant>[^/]+)/(.*)$".to_string()),
+                rewrite: Some("^/t/[^/]+/(.*)$ /$tenant/$1".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for (input, expected) in [
+            ("/t/$1/secret", "/$1/secret"),
+            ("/t/$9/secret", "/$9/secret"),
+            ("/t/acme$1/secret", "/acme$1/secret"),
+        ] {
+            let (matched, mut variables) = lo.match_host_path("", input);
+            assert_eq!(true, matched, "{input}");
+            let mut req_header =
+                RequestHeader::build("GET", input.as_bytes(), None).unwrap();
+            assert_eq!(
+                true,
+                lo.rewrite(&mut req_header, &mut variables).unwrap(),
+                "{input}"
+            );
+            assert_eq!(expected, req_header.uri.to_string(), "{input}");
+        }
+
+        // Variable captured from host or braced `${tenant}` template.
+        let lo_host = Location::new(
+            "lo_host_var",
+            &LocationConf {
+                upstream: Some("charts".to_string()),
+                host: Some("~(?<tenant>[^.]+)\\.example\\.com".to_string()),
+                rewrite: Some("^/users/(.*)$ /${tenant}/$1".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (matched, mut variables) =
+            lo_host.match_host_path("$1.example.com", "/users/secret");
+        assert_eq!(true, matched);
+        let mut req_header =
+            RequestHeader::build("GET", b"/users/secret", None).unwrap();
         assert_eq!(
             true,
-            matches!(interpolate_variables("/plain", &vars), Cow::Borrowed(_))
+            lo_host.rewrite(&mut req_header, &mut variables).unwrap()
         );
+        assert_eq!("/$1/secret", req_header.uri.to_string());
+
+        // Variable holding `${1}` must never expand to capture group 1 either.
+        let mut variables =
+            Some(AHashMap::from([("tenant".to_string(), "${1}".to_string())]));
+        let mut req_header =
+            RequestHeader::build("GET", b"/users/secret", None).unwrap();
+        assert_eq!(
+            true,
+            lo_host.rewrite(&mut req_header, &mut variables).unwrap()
+        );
+        assert_eq!("/${1}/secret", req_header.uri.to_string());
+    }
+
+    #[test]
+    fn test_rewrite_shorthand_and_match_all_with_captures() {
+        // Lone `$`-containing replacement uses `^(.*)$` and expands `$1`.
+        let lo = Location::new(
+            "lo_shorthand",
+            &LocationConf {
+                upstream: Some("charts".to_string()),
+                rewrite: Some("/$1".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut req_header =
+            RequestHeader::build("GET", b"/users/me?a=1", None).unwrap();
+        assert_eq!(true, lo.rewrite(&mut req_header, &mut None).unwrap());
+        assert_eq!("//users/me?a=1", req_header.uri.to_string());
+
+        let lo_prefix = Location::new(
+            "lo_prefix_shorthand",
+            &LocationConf {
+                upstream: Some("charts".to_string()),
+                rewrite: Some("/v1$1".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut req_header =
+            RequestHeader::build("GET", b"/users/me?a=1", None).unwrap();
+        assert_eq!(
+            true,
+            lo_prefix.rewrite(&mut req_header, &mut None).unwrap()
+        );
+        assert_eq!("/v1/users/me?a=1", req_header.uri.to_string());
+
+        // `.* /prefix$0` must not set `match_all` so `$0` expands against path.
+        let lo_dotstar_cap = Location::new(
+            "lo_dotstar_cap",
+            &LocationConf {
+                upstream: Some("charts".to_string()),
+                rewrite: Some(".* /prefix$0".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut req_header =
+            RequestHeader::build("GET", b"/users/me?a=1", None).unwrap();
+        assert_eq!(
+            true,
+            lo_dotstar_cap.rewrite(&mut req_header, &mut None).unwrap()
+        );
+        assert_eq!("/prefix/users/me?a=1", req_header.uri.to_string());
+
+        // Literal `.* /static` keeps `match_all = true`.
+        let lo_static = Location::new(
+            "lo_static",
+            &LocationConf {
+                upstream: Some("charts".to_string()),
+                rewrite: Some(".* /static".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut req_header =
+            RequestHeader::build("GET", b"/anything", None).unwrap();
+        assert_eq!(
+            true,
+            lo_static.rewrite(&mut req_header, &mut None).unwrap()
+        );
+        assert_eq!("/static", req_header.uri.to_string());
     }
 
     /// A rewrite that does not parse is an error, not a silently ignored
@@ -2235,6 +2473,138 @@ mod tests {
         let mut req = RequestHeader::build("GET", b"/?ver=3", None).unwrap();
         req.insert_header("Cookie", "session=abc").unwrap();
         assert_eq!(false, lo3.match_conditions(&req));
+    }
+
+    #[test]
+    fn test_match_query_valueless_flag_and_duplicate_keys() {
+        let location = |conditions: &[&str]| {
+            Location::new(
+                "lo",
+                &LocationConf {
+                    upstream: Some("charts".to_string()),
+                    path: Some("/".to_string()),
+                    match_query: Some(
+                        conditions.iter().map(|c| c.to_string()).collect(),
+                    ),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        let matches = |lo: &Location, uri: &str| {
+            let req =
+                RequestHeader::build("GET", uri.as_bytes(), None).unwrap();
+            lo.match_conditions(&req)
+        };
+
+        // Valueless flags: `?debug` and `?a=1&debug` satisfy existence.
+        let lo_flag = location(&["debug"]);
+        assert_eq!(true, matches(&lo_flag, "/?debug"));
+        assert_eq!(true, matches(&lo_flag, "/?a=1&debug"));
+        assert_eq!(true, matches(&lo_flag, "/?debug&a=1"));
+        assert_eq!(true, matches(&lo_flag, "/?debug="));
+        assert_eq!(true, matches(&lo_flag, "/?debug=1"));
+        assert_eq!(false, matches(&lo_flag, "/"));
+        assert_eq!(false, matches(&lo_flag, "/?"));
+        assert_eq!(false, matches(&lo_flag, "/?a=1&debug2=1"));
+
+        // Exact-value predicate requires that value; valueless is `""`.
+        let lo_val = location(&["debug:1"]);
+        assert_eq!(false, matches(&lo_val, "/?debug"));
+        assert_eq!(false, matches(&lo_val, "/?a=1&debug"));
+        assert_eq!(true, matches(&lo_val, "/?debug=1"));
+
+        let lo_empty = location(&["debug:"]);
+        assert_eq!(true, matches(&lo_empty, "/?debug"));
+        assert_eq!(true, matches(&lo_empty, "/?a=1&debug"));
+        assert_eq!(true, matches(&lo_empty, "/?debug="));
+
+        // Duplicate query keys evaluate every occurrence.
+        let lo_dup_b = location(&["tag:b"]);
+        assert_eq!(true, matches(&lo_dup_b, "/?tag=a&tag=b"));
+        assert_eq!(true, matches(&lo_dup_b, "/?tag=a&tag=%62"));
+        assert_eq!(false, matches(&lo_dup_b, "/?tag=a&tag=c"));
+
+        let lo_dup_both = location(&["tag:a", "tag:b"]);
+        assert_eq!(true, matches(&lo_dup_both, "/?tag=a&tag=b"));
+        assert_eq!(false, matches(&lo_dup_both, "/?tag=a&tag=c"));
+    }
+
+    #[tokio::test]
+    async fn test_match_headers_multiline_and_invalid() {
+        let lo_b = Location::new(
+            "lo_b",
+            &LocationConf {
+                upstream: Some("charts".to_string()),
+                path: Some("/".to_string()),
+                match_headers: Some(vec!["X-Tag:b".to_string()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let lo_both = Location::new(
+            "lo_both",
+            &LocationConf {
+                upstream: Some("charts".to_string()),
+                path: Some("/".to_string()),
+                match_headers: Some(vec![
+                    "x-tag:a".to_string(),
+                    "x-tag:b".to_string(),
+                ]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let lo_miss = Location::new(
+            "lo_miss",
+            &LocationConf {
+                upstream: Some("charts".to_string()),
+                path: Some("/".to_string()),
+                match_headers: Some(vec!["x-tag:c".to_string()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let mut req = RequestHeader::build("GET", b"/", None).unwrap();
+        req.append_header("x-tag", "a").unwrap();
+        req.append_header("x-tag", "b").unwrap();
+        assert_eq!(true, lo_b.match_conditions(&req));
+        assert_eq!(true, lo_both.match_conditions(&req));
+        assert_eq!(false, lo_miss.match_conditions(&req));
+
+        // Also test multi-line headers parsed from a raw HTTP/1 wire request.
+        let raw = concat!(
+            "GET / HTTP/1.1\r\n",
+            "Host: example.com\r\n",
+            "X-Tag: a\r\n",
+            "X-Tag: b\r\n\r\n",
+        );
+        let mock_io = Builder::new().read(raw.as_bytes()).build();
+        let mut session = Session::new_h1(Box::new(mock_io));
+        session.read_request().await.unwrap();
+        assert_eq!(true, lo_b.match_conditions(session.req_header()));
+        assert_eq!(true, lo_both.match_conditions(session.req_header()));
+        assert_eq!(false, lo_miss.match_conditions(session.req_header()));
+
+        // Illegal header names in `match_headers` are rejected at
+        // `Location::new`.
+        for bad in ["bad header:1", "X-Env=prod", ":val", "x\nfoo:1"] {
+            let err = Location::new(
+                "bad_hdr",
+                &LocationConf {
+                    upstream: Some("charts".to_string()),
+                    match_headers: Some(vec![bad.to_string()]),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+            assert_eq!(
+                true,
+                matches!(err, Error::Invalid { .. }),
+                "{bad:?}: {err}"
+            );
+        }
     }
 
     #[tokio::test]
