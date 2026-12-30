@@ -834,10 +834,10 @@ fn vary_header_names(
     headers
         .get_all(http::header::VARY)
         .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(','))
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
+        .flat_map(|value| value.as_bytes().split(|&b| b == b','))
+        .map(|part| part.trim_ascii())
+        .filter(|part| !part.is_empty())
+        .filter_map(|part| std::str::from_utf8(part).ok())
 }
 
 /// Builds pingora's variance key for `req` from the response's `Vary`
@@ -3233,7 +3233,7 @@ impl ProxyHttp for Server {
         }
 
         // add server-timing response header
-        if self.runtime.load().enable_server_timing {
+        if ctx.state.enable_server_timing {
             let _ = upstream_response
                 .insert_header("server-timing", ctx.generate_server_timing());
         }
@@ -5114,6 +5114,7 @@ value = 'proxy_set_headers = ["name:value"]'
         let mut session = Session::new_h1(Box::new(mock_io));
         session.read_request().await.unwrap();
         let mut ctx = Ctx::default();
+        server.initialize_context(&mut session, &mut ctx);
         ctx.state.request_id = Some("id".to_string());
         ctx.timing.upstream_processing =
             Some(get_start_time(&ctx.timing.created_at));
@@ -6632,6 +6633,101 @@ addr = "127.0.0.1:6188"
             cache_variance(resp, &request(Some("gzip"), None), Some(&allowed)),
             cache_variance(resp, &multi_req, Some(&allowed))
         );
+
+        // Non-UTF-8 sibling bytes in `Vary` must not hide `*` or valid tokens.
+        let mut vary_star_non_utf8 = ResponseHeader::build(200, None).unwrap();
+        vary_star_non_utf8
+            .append_header(
+                http::header::VARY,
+                http::HeaderValue::from_bytes(b"*, \xff").unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            vec!["*"],
+            vary_header_names(&vary_star_non_utf8.headers).collect::<Vec<_>>()
+        );
+
+        let mut vary_ae_non_utf8 = ResponseHeader::build(200, None).unwrap();
+        vary_ae_non_utf8
+            .append_header(
+                http::header::VARY,
+                http::HeaderValue::from_bytes(b"Accept-Encoding, \xff")
+                    .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            vec!["Accept-Encoding"],
+            vary_header_names(&vary_ae_non_utf8.headers).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            cache_variance(
+                &response(&["Accept-Encoding"]).headers,
+                &request(Some("gzip"), None),
+                None,
+            ),
+            cache_variance(
+                &vary_ae_non_utf8.headers,
+                &request(Some("gzip"), None),
+                None,
+            )
+        );
+        assert_ne!(
+            cache_variance(
+                &vary_ae_non_utf8.headers,
+                &request(Some("gzip"), None),
+                None,
+            ),
+            cache_variance(
+                &vary_ae_non_utf8.headers,
+                &request(Some("br"), None),
+                None,
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn test_response_filter_server_timing_gate() {
+        let server = new_server();
+        let mock_io = Builder::new()
+            .read(b"GET /vicanso/pingap HTTP/1.1\r\n\r\n")
+            .build();
+        let mut session = Session::new_h1(Box::new(mock_io));
+        session.read_request().await.unwrap();
+
+        // Enabled via `ctx.state.enable_server_timing` even without an
+        // upstream connection (e.g. cache hit or local response).
+        server.update_runtime_for_test(|rt| rt.enable_server_timing = true);
+        let mut ctx_on = Ctx::default();
+        server.initialize_context(&mut session, &mut ctx_on);
+        assert_eq!(true, ctx_on.state.enable_server_timing);
+        assert_eq!(None, ctx_on.timing.upstream_connect);
+        ctx_on.timing.cache_lookup = Some(3);
+        let mut resp_on = ResponseHeader::build_no_case(200, None).unwrap();
+        server
+            .response_filter(&mut session, &mut resp_on, &mut ctx_on)
+            .await
+            .unwrap();
+        let timing = resp_on
+            .headers
+            .get("server-timing")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        assert!(timing.contains("cache.lookup;dur=3"), "{timing}");
+        assert!(timing.contains("total;dur="), "{timing}");
+
+        // Disabled omits `Server-Timing` even if upstream/cache timings exist.
+        server.update_runtime_for_test(|rt| rt.enable_server_timing = false);
+        let mut ctx_off = Ctx::default();
+        server.initialize_context(&mut session, &mut ctx_off);
+        assert_eq!(false, ctx_off.state.enable_server_timing);
+        ctx_off.timing.cache_lookup = Some(3);
+        ctx_off.timing.upstream_connect = Some(5);
+        let mut resp_off = ResponseHeader::build_no_case(200, None).unwrap();
+        server
+            .response_filter(&mut session, &mut resp_off, &mut ctx_off)
+            .await
+            .unwrap();
+        assert_eq!(false, resp_off.headers.contains_key("server-timing"));
     }
 
     fn create_session(path: &str) -> Session {

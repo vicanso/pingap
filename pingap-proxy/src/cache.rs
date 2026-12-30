@@ -267,9 +267,8 @@ pub(crate) fn has_vary_star(headers: &http::HeaderMap) -> bool {
     headers
         .get_all(http::header::VARY)
         .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(','))
-        .any(|name| name.trim() == "*")
+        .flat_map(|value| value.as_bytes().split(|&b| b == b','))
+        .any(|part| part.trim_ascii() == b"*")
 }
 
 /// Mode under which [`evaluate_response_cacheability`] judges an upstream response.
@@ -926,6 +925,49 @@ mod tests {
         assert!(!has_vary_star(
             &make_resp(200, &[("Vary", "Accept-Encoding")]).headers
         ));
+
+        // Non-UTF-8 sibling bytes in `Vary` must not hide `*`.
+        let mut vary_star_non_utf8 =
+            ResponseHeader::build_no_case(200, None).unwrap();
+        vary_star_non_utf8
+            .append_header(
+                http::header::VARY,
+                http::HeaderValue::from_bytes(b"*, \xff").unwrap(),
+            )
+            .unwrap();
+        assert!(has_vary_star(&vary_star_non_utf8.headers));
+        assert!(
+            !evaluate_response_cacheability(
+                ResponseCacheMode::FullResponse,
+                false,
+                &vary_star_non_utf8,
+                None,
+            )
+            .is_cacheable()
+        );
+
+        let mut vary_ae_non_utf8 =
+            ResponseHeader::build_no_case(200, None).unwrap();
+        vary_ae_non_utf8
+            .append_header(
+                http::header::VARY,
+                http::HeaderValue::from_bytes(b"Accept-Encoding, \xff")
+                    .unwrap(),
+            )
+            .unwrap();
+        vary_ae_non_utf8
+            .append_header("Cache-Control", "max-age=60")
+            .unwrap();
+        assert!(!has_vary_star(&vary_ae_non_utf8.headers));
+        assert!(
+            evaluate_response_cacheability(
+                ResponseCacheMode::FullResponse,
+                false,
+                &vary_ae_non_utf8,
+                None,
+            )
+            .is_cacheable()
+        );
 
         // Authorized request with private max-age=3600 + max_ttl=60 stays uncacheable.
         let info_capped = CacheInfo {

@@ -1624,8 +1624,13 @@ async fn forward_non_206_response<R: SliceRuntime>(
         return Ok(SliceAction::FallbackUncached);
     }
 
-    rt.send_downstream_header(ctx, &meta, hdr, header_only)
-        .await?;
+    if let Err(err) = rt
+        .send_downstream_header(ctx, &meta, hdr, header_only)
+        .await
+    {
+        sub.drain();
+        return Err(err);
+    }
     if header_only {
         sub.abort().await;
         return Ok(SliceAction::Handled);
@@ -1707,7 +1712,13 @@ async fn handle_validated_206_probe<R: SliceRuntime>(
     rt.record_upstream_from_meta(&meta, ctx);
     let total_len = validator.total_len;
     let mut candidate_200 =
-        build_candidate_200_header(sub.response_header(), total_len)?;
+        match build_candidate_200_header(sub.response_header(), total_len) {
+            Ok(hdr) => hdr,
+            Err(err) => {
+                sub.drain();
+                return Err(err);
+            },
+        };
     if not_modified_filter(rt.req_header(), &candidate_200) {
         to_304(&mut candidate_200);
         sub.drain();
@@ -1726,7 +1737,14 @@ async fn handle_validated_206_probe<R: SliceRuntime>(
     let resolved = match effective_range.resolve(total_len) {
         Ok(resolved) => resolved,
         Err(()) => {
-            let hdr_416 = build_416_header(sub.response_header(), total_len)?;
+            let hdr_416 =
+                match build_416_header(sub.response_header(), total_len) {
+                    Ok(hdr) => hdr,
+                    Err(err) => {
+                        sub.drain();
+                        return Err(err);
+                    },
+                };
             sub.drain();
             rt.send_downstream_header(ctx, &meta, hdr_416, true).await?;
             return Ok(SliceAction::Handled);
@@ -1740,14 +1758,25 @@ async fn handle_validated_206_probe<R: SliceRuntime>(
         sub.drain();
         return Err(err);
     }
-    let down_hdr = build_downstream_slice_response_header(
+    let down_hdr = match build_downstream_slice_response_header(
         sub.response_header(),
         resolved,
         total_len,
-    )?;
+    ) {
+        Ok(hdr) => hdr,
+        Err(err) => {
+            sub.drain();
+            return Err(err);
+        },
+    };
     let is_head = rt.req_header().method == Method::HEAD;
-    rt.send_downstream_header(ctx, &meta, down_hdr, is_head)
-        .await?;
+    if let Err(err) = rt
+        .send_downstream_header(ctx, &meta, down_hdr, is_head)
+        .await
+    {
+        sub.drain();
+        return Err(err);
+    }
     if is_head {
         sub.drain();
         return Ok(SliceAction::Handled);
@@ -4074,6 +4103,7 @@ category = "cache"
         downstream_body: Vec<u8>,
         finished_body: bool,
         keepalive_disabled: bool,
+        fail_send_header: bool,
         fail_write: bool,
         drained_counter: Arc<std::sync::atomic::AtomicUsize>,
         aborted_counter: Arc<std::sync::atomic::AtomicUsize>,
@@ -4092,6 +4122,7 @@ category = "cache"
                 downstream_body: Vec::new(),
                 finished_body: false,
                 keepalive_disabled: false,
+                fail_send_header: false,
                 fail_write: false,
                 drained_counter: Arc::new(Default::default()),
                 aborted_counter: Arc::new(Default::default()),
@@ -4281,6 +4312,11 @@ category = "cache"
             mut header: ResponseHeader,
             end_of_stream: bool,
         ) -> pingora::Result<()> {
+            if self.fail_send_header {
+                return Err(pingora::Error::new_down(
+                    pingora::ErrorType::WriteError,
+                ));
+            }
             self.record_upstream_from_meta(meta, ctx);
             apply_slice_cache_headers(meta, &mut header, ctx);
             self.sent_header = Some((header, end_of_stream));
@@ -5506,5 +5542,45 @@ locations = ["lo"]
         let _ = h.upstream.run_health_check().await;
         let resp = send_http(h.proxy_addr, "GET", "/dead.bin", &[]).await;
         assert!(matches!(resp.status, 502 | 503), "status={}", resp.status);
+    }
+
+    #[tokio::test]
+    async fn test_fake_slice_runtime_drains_subrequest_when_send_header_fails()
+    {
+        use std::sync::atomic::Ordering;
+
+        // 1. `forward_non_206_response`: `send_downstream_header` failure drains `sub`.
+        let mut req_200 =
+            RequestHeader::build("GET", b"/200.bin", None).unwrap();
+        req_200.insert_header(header::HOST, "example.test").unwrap();
+        let mut rt_200 = FakeSliceRuntime::new(req_200, 4)
+            .with_status_slice(0, false, 200, b"body");
+        rt_200.fail_send_header = true;
+        let err_200 = execute_cache_slices(&mut rt_200, &mut Ctx::default())
+            .await
+            .unwrap_err();
+        assert_eq!(&pingora::ErrorSource::Downstream, err_200.esource());
+        assert_eq!(1, rt_200.drained_counter.load(Ordering::Relaxed));
+        assert_eq!(0, rt_200.aborted_counter.load(Ordering::Relaxed));
+
+        // 2. `handle_validated_206_probe`: `send_downstream_header` failure drains `sub`.
+        let mut req_206 =
+            RequestHeader::build("GET", b"/206.bin", None).unwrap();
+        req_206.insert_header(header::HOST, "example.test").unwrap();
+        let mut rt_206 = FakeSliceRuntime::new(req_206, 4).with_206_slice(
+            0,
+            false,
+            8,
+            "\"v1\"",
+            b"0123",
+            CachePhase::Miss,
+        );
+        rt_206.fail_send_header = true;
+        let err_206 = execute_cache_slices(&mut rt_206, &mut Ctx::default())
+            .await
+            .unwrap_err();
+        assert_eq!(&pingora::ErrorSource::Downstream, err_206.esource());
+        assert_eq!(1, rt_206.drained_counter.load(Ordering::Relaxed));
+        assert_eq!(0, rt_206.aborted_counter.load(Ordering::Relaxed));
     }
 }

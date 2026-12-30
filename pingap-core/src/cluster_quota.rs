@@ -162,6 +162,23 @@ impl StagedClusterQuota {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static ON_LOCKED_UPGRADE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
+#[inline]
+fn notify_test_locked_upgrade() {
+    #[cfg(test)]
+    {
+        let cb = ON_LOCKED_UPGRADE.with(|hook| hook.borrow_mut().take());
+        if let Some(cb) = cb {
+            cb();
+        }
+    }
+}
+
 /// Process-local registry tracking cluster-synced [`ExactRate`] instances for
 /// periodic delta draining and incoming peer delta merging.
 pub struct ClusterQuotaRegistry {
@@ -207,22 +224,21 @@ impl ClusterQuotaRegistry {
     ) {
         let bucket = bucket.into();
         let sync_interval = sync_interval.max(Duration::from_millis(10));
+        let weak_rate = Arc::downgrade(rate);
         {
             let mut guard = self.entries.lock();
             let list = guard.entry(bucket).or_default();
             list.retain(|entry| entry.rate.strong_count() > 0);
-            if list.iter().any(|entry| {
-                entry
-                    .rate
-                    .upgrade()
-                    .is_some_and(|existing| Arc::ptr_eq(&existing, rate))
-            }) {
+            if list
+                .iter()
+                .any(|entry| Weak::ptr_eq(&entry.rate, &weak_rate))
+            {
                 return;
             }
             list.push(RegisteredQuota {
                 interval_ms: rate.interval_ms(),
                 sync_interval,
-                rate: Arc::downgrade(rate),
+                rate: weak_rate,
                 last_flushed: Instant::now(),
             });
         }
@@ -235,15 +251,19 @@ impl ClusterQuotaRegistry {
         target_interval_ms: u64,
         target_cap: usize,
     ) -> Option<Arc<ExactRate>> {
+        let mut keep_alive: Vec<Arc<ExactRate>> = Vec::new();
         let mut guard = self.entries.lock();
         let list = guard.get_mut(bucket)?;
         list.retain(|entry| entry.rate.strong_count() > 0);
         for entry in list.iter() {
             if entry.interval_ms == target_interval_ms
                 && let Some(existing) = entry.rate.upgrade()
-                && existing.max_keys() == target_cap
             {
-                return Some(existing);
+                if existing.max_keys() == target_cap {
+                    return Some(existing);
+                }
+                keep_alive.push(existing);
+                notify_test_locked_upgrade();
             }
         }
         None
@@ -255,13 +275,12 @@ impl ClusterQuotaRegistry {
         sync_interval: Duration,
         rate: &Arc<ExactRate>,
     ) -> bool {
+        let weak_rate = Arc::downgrade(rate);
         let mut guard = self.entries.lock();
         let list = guard.entry(bucket).or_default();
         list.retain(|entry| entry.rate.strong_count() > 0);
         for entry in list.iter_mut() {
-            if let Some(existing) = entry.rate.upgrade()
-                && Arc::ptr_eq(&existing, rate)
-            {
+            if Weak::ptr_eq(&entry.rate, &weak_rate) {
                 let shortened = sync_interval < entry.sync_interval;
                 entry.sync_interval = sync_interval;
                 return shortened;
@@ -270,7 +289,7 @@ impl ClusterQuotaRegistry {
         list.push(RegisteredQuota {
             interval_ms: rate.interval_ms(),
             sync_interval,
-            rate: Arc::downgrade(rate),
+            rate: weak_rate,
             last_flushed: Instant::now(),
         });
         true
@@ -339,17 +358,21 @@ impl ClusterQuotaRegistry {
         bucket: &str,
         interval_ms: u64,
     ) -> Vec<Arc<ExactRate>> {
+        let mut keep_alive: Vec<Arc<ExactRate>> = Vec::new();
+        let mut live = Vec::new();
         let mut guard = self.entries.lock();
         let Some(list) = guard.get_mut(bucket) else {
-            return Vec::new();
+            return live;
         };
-        let mut live = Vec::new();
         list.retain(|entry| {
             let Some(rate) = entry.rate.upgrade() else {
                 return false;
             };
             if entry.interval_ms == interval_ms {
                 live.push(rate);
+            } else {
+                keep_alive.push(rate);
+                notify_test_locked_upgrade();
             }
             true
         });
@@ -395,6 +418,7 @@ impl ClusterQuotaRegistry {
             if event.deltas.is_empty() {
                 continue;
             }
+            let mut keep_alive: Vec<Arc<ExactRate>> = Vec::new();
             let target = {
                 let mut guard = self.entries.lock();
                 guard.get_mut(&event.bucket).and_then(|list| {
@@ -409,7 +433,13 @@ impl ClusterQuotaRegistry {
                                 .unwrap_or(now);
                             if chosen.is_none() {
                                 chosen = Some(rate);
+                            } else {
+                                keep_alive.push(rate);
+                                notify_test_locked_upgrade();
                             }
+                        } else {
+                            keep_alive.push(rate);
+                            notify_test_locked_upgrade();
                         }
                         true
                     });
@@ -450,6 +480,7 @@ impl ClusterQuotaRegistry {
     }
 
     fn collect_due_handles(&self, now: Instant) -> DueHandles {
+        let mut keep_alive: Vec<Arc<ExactRate>> = Vec::new();
         let mut due_handles = Vec::new();
         let mut min_wait = None;
         let mut live_buckets = AHashSet::new();
@@ -470,6 +501,8 @@ impl ClusterQuotaRegistry {
                         &mut min_wait,
                         entry.sync_interval - elapsed,
                     );
+                    keep_alive.push(rate);
+                    notify_test_locked_upgrade();
                 }
                 true
             });
@@ -962,5 +995,185 @@ mod tests {
         let (shortened_events, _) = reg.drain_due("node-a", 10);
         assert_eq!(1, shortened_events.len());
         assert_eq!(9, shortened_events[0].deltas[0].delta);
+    }
+
+    #[test]
+    fn test_registry_drop_during_locked_scan_does_not_deadlock_and_preserves_deltas()
+     {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::mpsc;
+
+        fn run_with_watchdog(f: impl FnOnce() + Send + 'static) {
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                f();
+                let _ = tx.send(());
+            });
+            rx.recv_timeout(Duration::from_secs(2))
+                .expect("registry operation deadlocked during ExactRate::drop");
+        }
+
+        // 1. `collect_due_handles`: non-due upgraded `Arc` drops after `guard`.
+        run_with_watchdog(|| {
+            let reg = Arc::new(ClusterQuotaRegistry::new());
+            let rate = reg.register_or_get(
+                "limit:deadlock-collect",
+                Duration::from_secs(60),
+                64,
+                Duration::from_secs(60),
+            );
+            rate.add_tokens("k-collect", 11);
+            let slot = Arc::new(Mutex::new(Some(rate)));
+            let fired = Arc::new(AtomicBool::new(false));
+            let slot_c = Arc::clone(&slot);
+            let fired_c = Arc::clone(&fired);
+            ON_LOCKED_UPGRADE.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    let dropped = slot_c.lock().take();
+                    drop(dropped);
+                    fired_c.store(true, Ordering::SeqCst);
+                }));
+            });
+
+            let due = reg.collect_due_handles(Instant::now());
+            assert_eq!(true, due.due_handles.is_empty());
+            assert_eq!(true, fired.load(Ordering::SeqCst));
+            assert_eq!(0, reg.active_buckets());
+
+            let (events, _) = reg.drain_due("node-a", 10);
+            assert_eq!(1, events.len());
+            assert_eq!("limit:deadlock-collect", events[0].bucket);
+            assert_eq!(11, events[0].deltas[0].delta);
+        });
+
+        // 2. `find_compatible_rate`: non-matching capacity upgraded `Arc` drops after `guard`.
+        run_with_watchdog(|| {
+            let reg = Arc::new(ClusterQuotaRegistry::new());
+            let rate = reg.register_or_get(
+                "limit:deadlock-find",
+                Duration::from_secs(60),
+                64,
+                Duration::from_secs(60),
+            );
+            rate.add_tokens("k-find", 23);
+            let slot = Arc::new(Mutex::new(Some(rate)));
+            let fired = Arc::new(AtomicBool::new(false));
+            let slot_c = Arc::clone(&slot);
+            let fired_c = Arc::clone(&fired);
+            ON_LOCKED_UPGRADE.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    let dropped = slot_c.lock().take();
+                    drop(dropped);
+                    fired_c.store(true, Ordering::SeqCst);
+                }));
+            });
+
+            assert_eq!(
+                true,
+                reg.find_compatible_rate("limit:deadlock-find", 60_000, 128)
+                    .is_none()
+            );
+            assert_eq!(true, fired.load(Ordering::SeqCst));
+            assert_eq!(0, reg.active_buckets());
+
+            let (events, _) = reg.drain_due("node-a", 10);
+            assert_eq!(1, events.len());
+            assert_eq!("limit:deadlock-find", events[0].bucket);
+            assert_eq!(23, events[0].deltas[0].delta);
+        });
+
+        // 3. `live_rates_for`: mismatched interval upgraded `Arc` drops after `guard`.
+        run_with_watchdog(|| {
+            let reg = Arc::new(ClusterQuotaRegistry::new());
+            let rate = reg.register_or_get(
+                "limit:deadlock-live",
+                Duration::from_secs(60),
+                64,
+                Duration::from_secs(30),
+            );
+            rate.add_tokens("k-live", 37);
+            let slot = Arc::new(Mutex::new(Some(rate)));
+            let fired = Arc::new(AtomicBool::new(false));
+            let slot_c = Arc::clone(&slot);
+            let fired_c = Arc::clone(&fired);
+            ON_LOCKED_UPGRADE.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    let dropped = slot_c.lock().take();
+                    drop(dropped);
+                    fired_c.store(true, Ordering::SeqCst);
+                }));
+            });
+
+            let matched = reg.live_rates_for("limit:deadlock-live", 60_000);
+            assert_eq!(true, matched.is_empty());
+            assert_eq!(true, fired.load(Ordering::SeqCst));
+            assert_eq!(0, reg.active_buckets());
+
+            let (events, _) = reg.drain_due("node-a", 10);
+            assert_eq!(1, events.len());
+            assert_eq!("limit:deadlock-live", events[0].bucket);
+            assert_eq!(37, events[0].deltas[0].delta);
+        });
+
+        // 4. `requeue_events` + `register` + `upsert_staged_quota` with mixed entries.
+        run_with_watchdog(|| {
+            let reg = Arc::new(ClusterQuotaRegistry::new());
+            let rate = reg.register_or_get(
+                "limit:deadlock-requeue",
+                Duration::from_secs(60),
+                64,
+                Duration::from_secs(30),
+            );
+            rate.add_tokens("k-requeue", 41);
+            let other = Arc::new(ExactRate::new_clustered(
+                64,
+                Duration::from_secs(60),
+                "limit:deadlock-requeue",
+            ));
+            reg.register(
+                "limit:deadlock-requeue",
+                Duration::from_secs(60),
+                &other,
+            );
+            let (_, staged) = reg.stage(
+                "limit:deadlock-requeue",
+                Duration::from_secs(15),
+                128,
+                Duration::from_secs(60),
+            );
+            staged.commit();
+
+            let slot = Arc::new(Mutex::new(Some(rate)));
+            let fired = Arc::new(AtomicBool::new(false));
+            let slot_c = Arc::clone(&slot);
+            let fired_c = Arc::clone(&fired);
+            ON_LOCKED_UPGRADE.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    let dropped = slot_c.lock().take();
+                    drop(dropped);
+                    fired_c.store(true, Ordering::SeqCst);
+                }));
+            });
+
+            other.add_tokens("k-other", 1);
+            let deltas = other.drain_local_deltas();
+            reg.requeue_events(&[ClusterQuotaEvent {
+                origin: "node-a".to_string(),
+                event_id: 1,
+                bucket: "limit:deadlock-requeue".to_string(),
+                interval_ms: 60_000,
+                deltas,
+            }]);
+            assert_eq!(true, fired.load(Ordering::SeqCst));
+
+            let (events, _) = reg.drain_due("node-a", 10);
+            assert_eq!(2, events.len());
+            assert_eq!(
+                true,
+                events.iter().any(|ev| {
+                    ev.interval_ms == 30_000 && ev.deltas[0].delta == 41
+                })
+            );
+        });
     }
 }
