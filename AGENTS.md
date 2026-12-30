@@ -250,7 +250,7 @@ Linking rules:
 - **Between pages of the same language** use plain relative markdown to the source file, as it reads on GitHub: `jwt.md` from one plugin page to another, `../pingap-config/README.md` between crate READMEs, `../pingap-plugin/docs/jwt.md` from a crate README to a plugin page, `../crates/config.md` inside `docs/zh/`. `scripts/build-website.sh` rewrites these to site routes and strips the `.md` (`rewrite_links`, `strip_md_links`); a path shape it does not know is left as it is and breaks on the site.
 - **In site-only content** (the two home pages and the crate index, written inline in `scripts/build-website.sh`) use root-relative routes without `.md`: `/plugins/`, `/guide/modules`, `/zh/crates/`.
 - **In repo files read on GitHub** (`README.md`, `README_zh.md`, `docs/README.md`) use the absolute `https://pingap.io/...` form, since a root-relative path would resolve against github.com.
-- `ignoreDeadLinks` is on in `website/.vitepress/config.mts`, so the build does not fail on a broken link: check a new one by hand in the built site.
+- `ignoreDeadLinks: false` is set in `website/.vitepress/config.mts`, so `npm --prefix website run docs:build` fails on any broken internal link or missing anchor.
 
 ### What to edit
 

@@ -9,16 +9,16 @@
 
 ### 插件、路由与健康检查
 
-- **`jwt` 与 `combined_auth` 更早拒绝无效配置。** `jwt` 若在配置 `decoding_key` 或 `jwks_url` 的同时填写非空 `auth_path` 会在校验阶段报错（`auth_path is only supported with HMAC secret`），且空 `auth_path` 不再匹配空请求路径（如 `CONNECT` 握手目标）；`combined_auth` 在构建时拒绝空 `secret`。
+- **`jwt` 与 `combined_auth` 更早拒绝无效配置。** `jwt` 若在配置 `public_key` 或 `jwks_url` 的同时填写非空 `auth_path` 会在校验阶段报错（`auth_path is only supported with HMAC secret`），且空 `auth_path` 不再匹配空请求路径（如 `CONNECT` 握手目标）；`combined_auth` 在构建时拒绝空 `secret`。
 - **`directory` 清理解码后路径中的连续前导 `/` 与 `\`**，使 `//index.html` 等路径正常解析，不再误返回 `403`。
-- **路由重写与匹配条件边界收紧。** `Location::rewrite` 改为单趟展开变量，避免捕获文本里的 `$var` 被二次替换；`match_query` 支持空预期值（如 `debug=`）匹配无值布尔查询参数（如 `?debug`）；`match_headers` 存在非法头名时会在 `Location::new` 阶段报错。
+- **路由重写与匹配条件边界收紧。** `Location::rewrite` 改为单趟展开变量，避免捕获文本里的 `$var` 被二次替换；`match_query` 键存在性规则（如 `"debug"`）与空值规则（如 `"debug:"`，要求参数值为空 `""`）均可匹配无值布尔查询参数（如 `?debug`）；`match_headers` 存在非法头名时会在 `Location::new` 阶段报错。
 - **健康检查与根点 SNI 归一化。** 主动健康检查在解析阶段拒绝非法请求目标字符，并在探测 IPv6 TLS 上游时移除 `HttpPeer.sni` 的 `[` `]` 方括号（`Host` 头仍保留方括号）。证书查找、按 SNI 校验客户端证书策略以及 ACME ALPN 查找均统一归一化单个尾部根点（`.`）。
 
 ### Admin、配置同步与 Web 管理台
 
 - **MCP 写入防线与 `$ENV:`/`$FILE:` 密钥遮蔽。** Admin MCP 拒绝通过直接修改、`includes` 片段或调整 `server.locations` 来新增、修改或绕过 `admin` 插件；只读接口对经由 `$ENV:`/`$FILE:` 解析得到的密钥同样替换为 `crc32:` 校验和。
-- **支持 `includes` 延迟地址补全与跨构建 `--sync`。** 由 `includes` 提供地址的 `ServerConf.addr`、`StreamConf.addr` 与 `UpstreamConf.addrs` 在未展开形态下允许默认为空（展开后校验仍要求非空）；`--sync` 不再受当前构建 TLS 后端或 Cargo feature 限制，并放行 `BasicConf` 枚举字段中未展开的 `$ENV:`/`$FILE:` 占位符。
-- **Web 管理台切换为双主题与全新 Sites / Locations 视图。** 引入 Carbon Telemetry（深色）与 slate-teal（浅色）双主题，新增按域名聚合的 `Sites` 检查面板与桌面端 `Locations` 优先级工作区（`weight = 0` 与 UTF-8 字节长度排序与服务端完全对齐，具备脏表单拦截保护并拆分首屏打包体积）。
+- **支持 `includes` 延迟地址补全与跨构建 `--sync`。** 由 `includes` 提供地址的 `ServerConf.addr`、`StreamConf.addr` 与 `UpstreamConf.addrs` 在未展开形态下允许默认为空（展开后校验仍要求非空）；`--sync` 不再受当前构建 TLS 后端或 Cargo feature 限制，并放行 `BasicConf`、`ServerConf`、`StreamConf`、`UpstreamConf` 与 `CertificateConf` 枚举/模式字段中未展开的 `$ENV:`/`$FILE:` 占位符。
+- **Web 管理台切换为双主题与全新 Sites / Locations 视图。** 引入 Carbon Telemetry（深色）与 slate-teal（浅色）双主题，新增按域名聚合的 `Sites` 检查面板与桌面端 `Locations` 优先级工作区（与 `pingap-config` 的 `LocationConf::get_weight()` 在 `weight = 0` 与 UTF-8 字节长度排序上完全对齐，具备脏表单拦截保护并拆分首屏打包体积）。
 
 ## 0.19.0
 
@@ -29,7 +29,7 @@
 - **新增原生 HTTP、Consul 与 Kubernetes（`EndpointSlice`）服务发现。** `[upstreams.*]` 在 `static`、`dns`、`srv`、`docker`、`transparent` 之外新增上述三种服务发现后端。见 [pingap-discovery](../crates/discovery.md)。
 - **新增每上游 `Host` 覆盖、非幂等重试与按状态码回退。** `[upstreams.*]` 新增 `host`（覆盖发往上游的 `Host` 头），`[locations.*]` 新增 `retry_non_idempotent` 与 `fallback_on_status`，`[streams.*]` 新增 `fallback_upstream`。
 - **全部 41 个一等插件统一纳入静态 `PluginSchema` 注册表。** `--strict` / `unknown_keys()` 支持对 `[plugins.*]` 未知键给出拼写提示，KDL 按插件类别精确解析/序列化列表与 `table_list`（含 `combined_auth.authorizations`），且 `cache`、`limit` / `token_quota`（`cluster_sync`）与 `credential_pool` 热更新现正确初始化运行态缓存并提交 `PluginEffects`（不再滞留在 `dry_run` 中）。
-- **新增内置 `llm_router` 与 `auto_ban` 插件，收窄 `credential_pool` 告警范围，并限制 `image_optim` 内存与像素上限。** 新增按需启用的 [`llm_router`](../plugins/llm_router.md) 与 [`auto_ban`](../plugins/auto_ban.md)；[`credential_pool`](../plugins/credential_pool.md) 的上游失败告警现绑定到所属上游；[`token_quota`](../plugins/token_quota.md) 新增 `stream` 与权重选项；[`image_optim`](../plugins/image_optim.md) 新增 `webp_quality` 并限制缓冲预分配与全局像素总数。
+- **新增内置 `llm_router` 与 `auto_ban` 插件，收窄 `credential_pool` 告警范围，并限制 `image_optim` 内存与像素上限。** 新增按需启用的 [`llm_router`](../plugins/llm_router.md) 与 [`auto_ban`](../plugins/auto_ban.md)；[`credential_pool`](../plugins/credential_pool.md) 的上游失败告警现绑定到所属上游；[`token_quota`](../plugins/token_quota.md) 新增 `ensure_stream_usage = true` 与权重选项；[`image_optim`](../plugins/image_optim.md) 新增 `webp_quality` 并限制缓冲预分配与全局像素总数。
 
 ### 四层代理、TLS 与热更新
 
@@ -43,9 +43,10 @@
 
 ### 使用这些 crate 的开发者
 
-- **pingap-config**：新增规范静态插件 Schema（`PluginFieldType`、`PluginFieldSpec`、`COMMON_PLUGIN_FIELDS`、`PluginSchema`、`BUILTIN_PLUGIN_SCHEMAS`、`builtin_plugin_schema`、`plugin_schema`、`all_plugin_schemas`、`register_custom_plugin_schema`，驱动 `kdl.rs` 按插件类别识别列表/表列表及 `--strict` 插件 `unknown_keys()` 校验）及封闭的 `EventObserver` 接缝（`MemoryEventHub`、`MemoryStorage::with_event_hub`、`new_memory_config_manager_with_events`），并新增 `UpstreamConf.host`、`LocationConf.{retry_non_idempotent, fallback_on_status}`、`StreamConf.fallback_upstream` 与 `BasicConf.{auto_backup_interval, auto_backup_keep}`。
+- **pingap-config**：新增规范静态插件 Schema（`PluginFieldType`、`PluginFieldSpec`、`COMMON_PLUGIN_FIELDS`、`PluginSchema`、`BUILTIN_PLUGIN_SCHEMAS`、`builtin_plugin_schema`、`plugin_schema`、`all_plugin_schemas`、`register_custom_plugin_schema`，驱动 `kdl.rs` 按插件类别识别列表/表列表及 `--strict` 插件 `unknown_keys()` 校验）及封闭的 `EventObserver` 接缝（`MemoryEventHub`、`MemoryStorage::with_event_hub`、`new_memory_config_manager_with_events`），并新增 `UpstreamConf.host`、`LocationConf.{retry_non_idempotent, fallback_on_status}`、`StreamConf.fallback_upstream` 与 `BasicConf.{auto_backup_interval, auto_backup_max_count}`。
 - **pingap-upstream**：`TcpPeer` 新增 `pub tcp_fast_open: Option<bool>`（由 `Upstream::select_tcp_peer` / `select_udp_peer` 填充）。
-- **pingap-core**：新增通用 PROXY protocol v1/v2 报文解析与向量化四层连接原语（`MAX_PROXY_PROTOCOL_HEADER_LEN`、`ProxyProtocolTimeouts`、`ProxyHeaderAddress`、`ParsedProxyHeader`、`parse_proxy_header`、`read_proxy_header`、`ConnectedL4Stream`、`L4ConnectOptions`、`connect_l4_stream`）；将 `ConnInfo`、`DigestDetail` 与 `TlsHandshakeInfo` 上的原始状态字段整合为位打包 `TlsHandshakeState`（`tls_handshake_state` / `state`）；新增有状态插件副作用延后提交原语（`StagedClusterQuota`、`ClusterQuotaRegistry::stage`、`StagedCredentialPoolMetrics`、`stage_credential_pool_metrics`）。
+- **pingap-core**：新增通用 PROXY protocol v1/v2 报文解析与向量化四层连接原语（`MAX_PROXY_PROTOCOL_HEADER_LEN`、`ProxyProtocolTimeouts`、`ProxyHeaderAddress`、`ParsedProxyHeader`、`parse_proxy_header`、`read_proxy_header`、`ConnectedL4Stream`、`L4ConnectOptions`、`connect_l4_stream`）；将 `ConnectionInfo`（`ctx.conn.tls_version` 与 `ctx.conn.tls_cipher` 仍保留在 `ConnectionInfo` 上）、`DigestDetail` 与 `TlsHandshakeInfo` 上的原始状态字段整合为位打包 `TlsHandshakeState`（`tls_handshake_state` / `state`）；新增 `CacheResourceKeyspace`、`VariantSpec`、`CacheTargetUri`、`SliceSlot`、`CacheSlot`、`PrimaryKeyOffsets`、`CacheQueryRule::settle_cow` 与 `CacheInfo.slice_slot`（保留 `CacheInfo::plain_base_keys` 与重导出的缓存键辅助函数）；新增有状态插件副作用延后提交原语（`StagedClusterQuota`、`ClusterQuotaRegistry::stage`、`StagedCredentialPoolMetrics`、`stage_credential_pool_metrics`）。
+- **pingap-cache**：移除 `SLICE_META_SLOT`、`format_slice_slot`、`is_slice_of_base`（迁至 `pingap_core::PrimaryKeyOffsets::is_slice_of_base`）与 `HttpCache::purge_slices_for_base`；新增 `ResourcePurgeSpec`、`HeaderMatchScope`、`InspectedSliceManifest`、`InspectedResource` 与 `HttpCache::{inspect_resource, purge_resource, purge_slices}`（`inspect_slice_manifest` 改为返回 `InspectedSliceManifest`）。
 - **pingap-plugin**：`PluginFactory` 新增 `register_with_ctx`、`build_staged` 与 `create_with_ctx`，并导出 `PluginBuildCtx`、`PluginEffects` 与 `StagedPlugin`（原有 `PluginFactory::register` 与 `create` 保持源码兼容）。
 - **pingap-certificate**：`TlsSettingParams` 将监听器客户端校验统一收敛至 `GlobalCertificate::with_listener_auth`，`validate_tls_config(&PingapConfig)` 统一校验 `servers` / `streams` / `certificates` 的 TLS 后端限制与双证书客户端校验策略一致性（替代原 `validate_servers_tls_for_backend` / `validate_streams_tls_for_backend` / `validate_certificates_tls_for_backend` / `validate_dual_certificate_client_auth`），并新增 `ListenerClientAuthConf`、`PreparedClientAuth` 与 `TlsAccessError`。
 - **pingap**（根 crate `src/lib.rs`）：在 `0.18.0` 库 API 基础上新增导出 `register_plugin_with_ctx`、`register_custom_plugin_schema`、`PluginFieldSpec`、`PluginFieldType`、`PluginSchema`、`PluginBuildCtx`、`PluginEffects` 与 `StagedPlugin`。

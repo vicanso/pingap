@@ -18,93 +18,86 @@ CRATES=(
 # --- link rewriting ----------------------------------------------------------
 
 # Strip .md from relative internal links for VitePress cleanUrls.
-# Do NOT touch http(s) URLs (e.g. GitHub blob links in source footers).
+# Do NOT touch http(s) URLs (e.g. GitHub blob links in source footers) or
+# cross across parenthetical prose surrounding a markdown link.
 strip_md_links() {
   local file="$1"
   local tmp
   tmp="$(mktemp)"
   perl -pe '
-    s{\(
+    s{\]\(
       (?!https?://)
-      ([^)]*?)/README\.md
-      (\#[^)]*)?
-    \)}{($1/$2)}gx;
-    s{\(
+      ([^()]*?)/README\.md
+      (\#[^()]*)?
+    \)}{]($1/$2)}gx;
+    s{\]\(
       (?!https?://)
-      ([^)]+?)\.md
-      (\#[^)]*)?
-    \)}{($1$2)}gx;
+      ([^()]+?)\.md
+      (\#[^()]*)?
+    \)}{]($1$2)}gx;
   ' "$file" >"$tmp"
   mv "$tmp" "$file"
 }
 
 rewrite_links() {
   local file="$1"
-  local kind="$2" # plugin | crate | guide | root
+  local kind="$2"   # plugin | crate | guide | root
+  local locale="${3:-en}"
+  local prefix=""
+  local home="/"
+  if [[ "$locale" == "zh" ]]; then
+    prefix="/zh"
+    home="/zh/"
+  fi
 
   local tmp
   tmp="$(mktemp)"
 
   sed -E \
-    -e 's|\(\.\./\.\./pingap-plugin/docs/([a-z0-9_]+)\.md(#[^)]+)?\)|(../plugins/\1\2)|g' \
-    -e 's|\(\.\./pingap-plugin/docs/([a-z0-9_]+)\.md(#[^)]+)?\)|(../plugins/\1\2)|g' \
-    -e 's|\(docs/([a-z0-9_]+)\.md\)|(../plugins/\1)|g' \
-    -e 's|\(\.\./\.\./pingap-cache/README\.md\)|(../crates/cache)|g' \
-    -e 's|\(\.\./pingap-cache/README\.md\)|(../crates/cache)|g' \
-    -e 's|\(\.\./\.\./pingap-plugin/README\.md(#[^)]+)?\)|(../plugins/\1)|g' \
-    -e 's|\(\.\./pingap-plugin/README\.md(#[^)]+)?\)|(../plugins/\1)|g' \
-    -e 's|\((\.\./)?\.\./pingap-([a-z0-9-]+)/README\.md(#[^)]+)\)|(../crates/\2\3)|g' \
-    -e 's|\(\.\./pingap-config/README\.md\)|(../crates/config)|g' \
-    -e 's|\(\.\./pingap-core/README\.md\)|(../crates/core)|g' \
-    -e 's|\(\.\./pingap-upstream/README\.md\)|(../crates/upstream)|g' \
-    -e 's|\(\.\./pingap-health/README\.md\)|(../crates/health)|g' \
-    -e 's|\(\.\./pingap-discovery/README\.md\)|(../crates/discovery)|g' \
-    -e 's|\(\.\./pingap-location/README\.md\)|(../crates/location)|g' \
-    -e 's|\(\.\./pingap-certificate/README\.md\)|(../crates/certificate)|g' \
-    -e 's|\(\.\./pingap-acme/README\.md\)|(../crates/acme)|g' \
-    -e 's|\(\.\./pingap-logger/README\.md\)|(../crates/logger)|g' \
-    -e 's|\(\.\./pingap-performance/README\.md\)|(../crates/performance)|g' \
-    -e 's|\(\.\./pingap-otel/README\.md\)|(../crates/otel)|g' \
-    -e 's|\(\.\./pingap-sentry/README\.md\)|(../crates/sentry)|g' \
-    -e 's|\(\.\./pingap-pyroscope/README\.md\)|(../crates/pyroscope)|g' \
-    -e 's|\(\.\./pingap-webhook/README\.md\)|(../crates/webhook)|g' \
-    -e 's|\(\.\./pingap-proxy/README\.md\)|(../crates/proxy)|g' \
-    -e 's|\(\.\./pingap-util/README\.md\)|(../crates/util)|g' \
-    -e 's|\(\.\./pingap-imageoptim/README\.md\)|(../crates/imageoptim)|g' \
-    -e 's|\(\.\./\.\./pingap-imageoptim/README\.md\)|(../crates/imageoptim)|g' \
-    -e 's|\(\.\./docs/README\.md\)|(/guide/modules)|g' \
-    -e 's|\(\./docs/README\.md\)|(/guide/modules)|g' \
-    -e 's|\(\.\./examples/README\.md\)|(/guide/examples)|g' \
-    -e 's|\(\./examples/README\.md\)|(/guide/examples)|g' \
-    -e 's|\(\.\./examples/([a-zA-Z0-9_-]+)/?\)|(https://github.com/vicanso/pingap/tree/main/examples/\1)|g' \
-    -e 's|\(\./examples/([a-zA-Z0-9_-]+)/?\)|(https://github.com/vicanso/pingap/tree/main/examples/\1)|g' \
-    -e 's|\(\.\./docs/solo_developer\.md\)|(/guide/solo-developer)|g' \
-    -e 's|\(\./solo_developer\.md\)|(/guide/solo-developer)|g' \
-    -e 's|\(\.\./docs/acme_chart\.md\)|(/guide/acme-flow)|g' \
-    -e 's|\(\./acme_chart\.md\)|(/guide/acme-flow)|g' \
-    -e 's|\(\.\./README\.md\)|(/)|g' \
-    -e 's|\(\./README_zh\.md\)|(/zh/)|g' \
-    -e 's|\(\./asset/pingap-logo\.png\)|(/logo.png)|g' \
-    -e 's|\(\.\./asset/pingap-logo\.png\)|(/logo.png)|g' \
-    -e 's|\(\.\./\.\./asset/pingap-logo\.png\)|(/logo.png)|g' \
-    -e 's|\(assets/logo\.png\)|(/logo.png)|g' \
-    -e 's|\(\.\./assets/logo\.png\)|(/logo.png)|g' \
-    -e 's|src="\.\./\.\./asset/pingap-logo\.png"|src="/logo.png"|g' \
-    -e 's|src="\.\./assets/logo\.png"|src="/logo.png"|g' \
+    -e "s@\(\.\./\.\./pingap-plugin/docs/([a-z0-9_]+)\.md(#[^()]*)?\)@(${prefix}/plugins/\1\2)@g" \
+    -e "s@\(\.\./pingap-plugin/docs/([a-z0-9_]+)\.md(#[^()]*)?\)@(${prefix}/plugins/\1\2)@g" \
+    -e "s@\(docs/([a-z0-9_]+)\.md(#[^()]*)?\)@(${prefix}/plugins/\1\2)@g" \
+    -e "s@\(\.\./\.\./pingap-plugin/README\.md(#[^()]*)?\)@(${prefix}/plugins/\1)@g" \
+    -e "s@\(\.\./pingap-plugin/README\.md(#[^()]*)?\)@(${prefix}/plugins/\1)@g" \
+    -e "s@\(\.\./\.\./pingap-([a-z0-9-]+)/README\.md(#[^()]*)?\)@(${prefix}/crates/\1\2)@g" \
+    -e "s@\(\.\./pingap-([a-z0-9-]+)/README\.md(#[^()]*)?\)@(${prefix}/crates/\1\2)@g" \
+    -e "s@\(\.\./docs/README\.md(#[^()]*)?\)@(${prefix}/guide/modules\1)@g" \
+    -e "s@\(\./docs/README\.md(#[^()]*)?\)@(${prefix}/guide/modules\1)@g" \
+    -e "s@\((\.\./|\./)?examples/README\.md(#[^()]*)?\)@(${prefix}/guide/examples\2)@g" \
+    -e "s@\((\.\./\.\./|\.\./|\./)?examples/([a-zA-Z0-9_-]+)/?(#[^()]*)?\)@(https://github.com/vicanso/pingap/tree/main/examples/\2\3)@g" \
+    -e "s@\(\.\./docs/solo_developer\.md(#[^()]*)?\)@(${prefix}/guide/solo-developer\1)@g" \
+    -e "s@\(\./solo_developer\.md(#[^()]*)?\)@(${prefix}/guide/solo-developer\1)@g" \
+    -e "s@\(\.\./docs/acme_chart\.md(#[^()]*)?\)@(${prefix}/guide/acme-flow\1)@g" \
+    -e "s@\(\./acme_chart\.md(#[^()]*)?\)@(${prefix}/guide/acme-flow\1)@g" \
+    -e "s@\(\.\./README\.md(#[^()]*)?\)@(${home}\1)@g" \
+    -e "s@\(\./README_zh\.md(#[^()]*)?\)@(/zh/\1)@g" \
+    -e 's@\(\./asset/pingap-logo\.png\)@(/logo.png)@g' \
+    -e 's@\(\.\./asset/pingap-logo\.png\)@(/logo.png)@g' \
+    -e 's@\(\.\./\.\./asset/pingap-logo\.png\)@(/logo.png)@g' \
+    -e 's@\(assets/logo\.png\)@(/logo.png)@g' \
+    -e 's@\(\.\./assets/logo\.png\)@(/logo.png)@g' \
+    -e 's@src="\.\./\.\./asset/pingap-logo\.png"@src="/logo.png"@g' \
+    -e 's@src="\.\./assets/logo\.png"@src="/logo.png"@g' \
     "$file" >"$tmp"
 
   if [[ "$kind" == "plugin" ]]; then
     sed -E \
-      -e 's|\(\.\./\.\./pingap-([a-z0-9-]+)/README\.md\)|(../crates/\1)|g' \
-      -e 's|\(\./([a-z0-9_]+)\.md\)|(./\1)|g' \
+      -e 's@\(\./([a-z0-9_]+)\.md(#[^()]*)?\)@(./\1\2)@g' \
       "$tmp" >"${tmp}.2" && mv "${tmp}.2" "$tmp"
   fi
 
   if [[ "$kind" == "crate" ]]; then
     sed -E \
-      -e 's|\(\.\./pingap-([a-z0-9-]+)/README\.md\)|(./\1)|g' \
-      -e 's|\(\.\./pingap-plugin/docs/([a-z0-9_]+)\.md\)|(../plugins/\1)|g' \
-      -e 's|\(\./([a-z0-9_]+)\.md\)|(./\1)|g' \
+      -e 's@\(\.\./pingap-([a-z0-9-]+)/README\.md(#[^()]*)?\)@(./\1\2)@g' \
+      -e 's@\(\./([a-z0-9_]+)\.md(#[^()]*)?\)@(./\1\2)@g' \
+      "$tmp" >"${tmp}.2" && mv "${tmp}.2" "$tmp"
+  fi
+
+  if [[ "$locale" == "zh" ]]; then
+    sed -E \
+      -e 's@\(\.\./en/@(/@g' \
+      -e 's@\(/en/@(/@g' \
+      -e 's@\]\(/guide/([^()]*)\)@](/zh/guide/\1)@g' \
       "$tmp" >"${tmp}.2" && mv "${tmp}.2" "$tmp"
   fi
 
@@ -431,14 +424,7 @@ build_zh() {
   fi
   for f in "${ZH}/plugins"/*.md; do
     [[ -f "$f" ]] || continue
-    rewrite_links "$f" plugin
-    # Fix zh internal links that still point with .md or to English-style paths
-    sed -E -i.bak \
-      -e 's|\(\.\./en/|/|g' \
-      -e 's|\(/en/|/|g' \
-      "$f"
-    rm -f "${f}.bak"
-    strip_md_links "$f"
+    rewrite_links "$f" plugin zh
   done
 
   # crates
@@ -456,8 +442,7 @@ build_zh() {
   fi
   for f in "${ZH}/crates"/*.md; do
     [[ -f "$f" ]] || continue
-    rewrite_links "$f" crate
-    strip_md_links "$f"
+    rewrite_links "$f" crate zh
   done
 
   # guide
@@ -469,8 +454,7 @@ build_zh() {
   fi
   for f in "${ZH}/guide"/*.md; do
     [[ -f "$f" ]] || continue
-    rewrite_links "$f" guide
-    strip_md_links "$f"
+    rewrite_links "$f" guide zh
   done
 
   local plugin_count crate_count
