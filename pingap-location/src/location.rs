@@ -290,6 +290,34 @@ fn same_path(a: &str, b: &str) -> bool {
     query_a == query_b && canonical_path(path_a) == canonical_path(path_b)
 }
 
+/// Reports whether a single-token `rewrite` string contains an unescaped `$`
+/// replacement expansion (`$$`, `${...}`, `$var`, `$0`..`$9`, or `$_var`)
+/// rather than a regex `$` end-anchor or escaped `\$` literal.
+fn has_rewrite_expansion(s: &str) -> bool {
+    let mut escaped = false;
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '$'
+            && let Some(&next) = chars.peek()
+            && (next == '$'
+                || next == '{'
+                || next.is_ascii_alphanumeric()
+                || next == '_')
+        {
+            return true;
+        }
+    }
+    false
+}
+
 impl RegexRewrite {
     /// Applies the rule to `path`: the new path, and the groups of the
     /// match it was made from. `None` when the rule does not match.
@@ -320,15 +348,18 @@ impl RegexRewrite {
         Some((new_path, Some(found)))
     }
 
-    /// Parses `"<regex> <replacement>"`. A lone replacement holding `$`
-    /// (`"/$1"`) rewrites the whole path via `"^(.*)$"`; a lone pattern
-    /// rewrites its match to nothing. The pattern must compile: a rewrite that
-    /// did not used to be silently dropped, leaving the location proxying the
-    /// original path.
+    /// Parses `"<regex> <replacement>"`. A lone replacement holding an
+    /// unescaped expansion (`"/v1$1"`, `"/${var}"`, `"/$$"`) rewrites the
+    /// whole path via `"^(.*)$"`; a lone pattern (including regex `$`
+    /// end-anchors such as `"/+$"` or `"\\.html$"`) rewrites its match to
+    /// nothing. The pattern must compile: a rewrite that did not used to be
+    /// silently dropped, leaving the location proxying the original path.
     fn new(value: &str) -> Result<Self> {
         let mut parts = value.split_whitespace();
         let (pattern, replacement) = match (parts.next(), parts.next()) {
-            (Some(only), None) if only.contains('$') => ("^(.*)$", only),
+            (Some(only), None) if has_rewrite_expansion(only) => {
+                ("^(.*)$", only)
+            },
             (Some(pattern), replacement) => {
                 (pattern, replacement.unwrap_or(""))
             },
@@ -539,12 +570,23 @@ fn header_condition_met(
     }
 }
 
+/// Compares one query key or value against `expected` both raw and, when
+/// percent-encoded, as decoded (`+` remains `+`).
+#[inline]
+fn query_part_matches(raw: &str, expected: &str) -> bool {
+    raw == expected
+        || matches!(
+            pingap_core::decode_query_value(raw),
+            Cow::Owned(decoded) if decoded == expected
+        )
+}
+
 /// Evaluates one `match_query` condition across all query segments.
 ///
 /// Valueless segments (`?debug`, `?a=1&debug`) are treated as key `"debug"`
 /// with empty value `""`, satisfying existence predicates (`match_query =
 /// ["debug"]`), and duplicate keys (`?tag=a&tag=b`) are checked across every
-/// occurrence. Parameter values are compared both as sent and, when
+/// occurrence. Parameter names and values are compared both as sent and, when
 /// percent-encoded, as decoded (`+` remains `+`).
 #[inline]
 fn query_condition_met(
@@ -560,19 +602,8 @@ fn query_condition_met(
             return false;
         }
         let (key, value) = segment.split_once('=').unwrap_or((segment, ""));
-        if key != name {
-            return false;
-        }
-        match expected {
-            None => true,
-            Some(expected) => {
-                value == expected
-                    || matches!(
-                        pingap_core::decode_query_value(value),
-                        Cow::Owned(decoded) if decoded == expected
-                    )
-            },
-        }
+        query_part_matches(key, name)
+            && expected.is_none_or(|v| query_part_matches(value, v))
     })
 }
 
@@ -2258,6 +2289,98 @@ mod tests {
         assert_eq!("/static", req_header.uri.to_string());
     }
 
+    #[test]
+    fn test_rewrite_single_token_anchors_and_expansions() {
+        let rewrite_with =
+            |rule: &str, uri: &str, vars: Option<AHashMap<String, String>>| {
+                let lo = Location::new(
+                    "lo",
+                    &LocationConf {
+                        upstream: Some("charts".to_string()),
+                        rewrite: Some(rule.to_string()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                let mut req_header =
+                    RequestHeader::build("GET", uri.as_bytes(), None).unwrap();
+                let mut vars = vars;
+                let changed = lo.rewrite(&mut req_header, &mut vars).unwrap();
+                (changed, req_header.uri.to_string())
+            };
+
+        // End-anchors `$` in single-token rules compile as deletion regexes.
+        assert_eq!(
+            (true, "/foo".to_string()),
+            rewrite_with("/+$", "/foo///", None)
+        );
+        assert_eq!(
+            (false, "/foo///bar".to_string()),
+            rewrite_with("/+$", "/foo///bar", None)
+        );
+        assert_eq!(
+            (true, "/index".to_string()),
+            rewrite_with("\\.html$", "/index.html", None)
+        );
+        assert_eq!(
+            (false, "/index.html/sub".to_string()),
+            rewrite_with("\\.html$", "/index.html/sub", None)
+        );
+        assert_eq!(
+            (true, "/index".to_string()),
+            rewrite_with("(?:\\.htm$|\\.html$)", "/index.htm", None)
+        );
+        assert_eq!(
+            (true, "/index".to_string()),
+            rewrite_with("(?:\\.htm$|\\.html$)", "/index.html", None)
+        );
+        assert_eq!(
+            (false, "/index.html.bak".to_string()),
+            rewrite_with("(?:\\.htm$|\\.html$)", "/index.html.bak", None)
+        );
+
+        // `^/old$` compiles as `(^/old$, "")`, not `("^(.*)$", "^/old$")`.
+        let anchored = RegexRewrite::new("^/old$").unwrap();
+        assert_eq!("^/old$", anchored.re.as_str());
+        assert_eq!("", anchored.value);
+        assert_eq!(
+            Some("".to_string()),
+            anchored.apply("/old", None).map(|(p, _)| p)
+        );
+        assert_eq!(None, anchored.apply("/old/sub", None).map(|(p, _)| p));
+        assert_eq!(
+            (false, "/old/sub".to_string()),
+            rewrite_with("^/old$", "/old/sub", None)
+        );
+
+        // Escaped `\$1` is a literal regex match deleted by `(r"\$1", "")`,
+        // while `\\$1` (escaped backslash) keeps `$1` as an expansion.
+        assert_eq!(false, has_rewrite_expansion("\\$1"));
+        assert_eq!(false, has_rewrite_expansion("\\\\$"));
+        assert_eq!(true, has_rewrite_expansion("\\\\$1"));
+        assert_eq!(true, has_rewrite_expansion("/$_var"));
+        assert_eq!(
+            (true, "/price//item".to_string()),
+            rewrite_with("\\$1", "/price/$1/item", None)
+        );
+
+        // Unescaped expansions compile as `("^(.*)$", only)`.
+        assert_eq!(
+            (true, "/v1/users/me?a=1".to_string()),
+            rewrite_with("/v1$1", "/users/me?a=1", None)
+        );
+        let vars =
+            Some(AHashMap::from([("prefix".to_string(), "v2".to_string())]));
+        assert_eq!(
+            (true, "/v2?a=1".to_string()),
+            rewrite_with("/${prefix}", "/users/me?a=1", vars)
+        );
+        assert_eq!(
+            (true, "/$literal?a=1".to_string()),
+            rewrite_with("/$$literal", "/users/me?a=1", None)
+        );
+    }
+
     /// A rewrite that does not parse is an error, not a silently ignored
     /// rule.
     #[test]
@@ -2528,6 +2651,85 @@ mod tests {
         let lo_dup_both = location(&["tag:a", "tag:b"]);
         assert_eq!(true, matches(&lo_dup_both, "/?tag=a&tag=b"));
         assert_eq!(false, matches(&lo_dup_both, "/?tag=a&tag=c"));
+    }
+
+    #[test]
+    fn test_match_query_percent_decoded_keys() {
+        let location = |conditions: &[&str]| {
+            Location::new(
+                "lo",
+                &LocationConf {
+                    upstream: Some("charts".to_string()),
+                    path: Some("/".to_string()),
+                    match_query: Some(
+                        conditions.iter().map(|c| c.to_string()).collect(),
+                    ),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        let matches = |lo: &Location, uri: &str| {
+            let req =
+                RequestHeader::build("GET", uri.as_bytes(), None).unwrap();
+            lo.match_conditions(&req)
+        };
+
+        // spellchecker:off
+        // Presence rules match percent-decoded ASCII keys (`/?%64ebug`,
+        // `/?%64ebug=1`) without double-decoding `%2564`.
+        let lo_presence = location(&["debug"]);
+        assert_eq!(true, matches(&lo_presence, "/?%64ebug"));
+        assert_eq!(true, matches(&lo_presence, "/?%64ebug=1"));
+        assert_eq!(true, matches(&lo_presence, "/?a=1&%64ebug"));
+        assert_eq!(false, matches(&lo_presence, "/?%2564ebug"));
+        assert_eq!(false, matches(&lo_presence, "/?%ZZebug"));
+
+        // Exact rules match both percent-encoded keys and values.
+        let lo_exact = location(&["debug:1"]);
+        assert_eq!(true, matches(&lo_exact, "/?%64ebug=1"));
+        assert_eq!(true, matches(&lo_exact, "/?%64ebug=%31"));
+        assert_eq!(false, matches(&lo_exact, "/?%64ebug"));
+        assert_eq!(false, matches(&lo_exact, "/?%64ebug=2"));
+
+        let lo_empty = location(&["debug:"]);
+        assert_eq!(true, matches(&lo_empty, "/?%64ebug"));
+        assert_eq!(true, matches(&lo_empty, "/?%64ebug="));
+        assert_eq!(false, matches(&lo_empty, "/?%64ebug=1"));
+
+        // Raw encoded rule key continues to match literally only.
+        let lo_raw_key = location(&["%64ebug:1"]);
+        assert_eq!(true, matches(&lo_raw_key, "/?%64ebug=1"));
+        assert_eq!(false, matches(&lo_raw_key, "/?debug=1"));
+
+        // Duplicate encoded keys evaluate every segment.
+        let lo_dup = location(&["tag:b"]);
+        assert_eq!(true, matches(&lo_dup, "/?%74ag=a&%74ag=%62"));
+        assert_eq!(false, matches(&lo_dup, "/?%74ag=a&tag=c"));
+
+        // UTF-8 percent-encoded parameter names across presence and exact rules.
+        let lo_utf8_presence = location(&["caf\u{e9}"]);
+        assert_eq!(true, matches(&lo_utf8_presence, "/?caf%C3%A9"));
+        assert_eq!(true, matches(&lo_utf8_presence, "/?caf%c3%a9=1"));
+        assert_eq!(false, matches(&lo_utf8_presence, "/?caf%E9"));
+
+        let lo_utf8_exact = location(&["caf\u{e9}:a+b"]);
+        assert_eq!(true, matches(&lo_utf8_exact, "/?caf%C3%A9=a%2Bb"));
+        assert_eq!(true, matches(&lo_utf8_exact, "/?caf%c3%a9=a+b"));
+        assert_eq!(false, matches(&lo_utf8_exact, "/?caf%C3%A9=a%20b"));
+        assert_eq!(false, matches(&lo_utf8_exact, "/?caf%C3%A9"));
+
+        let lo_cjk_presence = location(&["参数"]);
+        assert_eq!(true, matches(&lo_cjk_presence, "/?%E5%8F%82%E6%95%B0"));
+        assert_eq!(true, matches(&lo_cjk_presence, "/?%E5%8F%82%E6%95%B0=1"));
+
+        let lo_cjk_exact = location(&["参数:值"]);
+        assert_eq!(
+            true,
+            matches(&lo_cjk_exact, "/?%E5%8F%82%E6%95%B0=%E5%80%BC")
+        );
+        assert_eq!(false, matches(&lo_cjk_exact, "/?%E5%8F%82%E6%95%B0=other"));
+        // spellchecker:on
     }
 
     #[tokio::test]
