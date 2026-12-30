@@ -40,7 +40,7 @@ use pingap_core::HttpResponse;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::future::Future;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -395,6 +395,13 @@ fn normalize_target(
     Ok((category, effective_name))
 }
 
+fn has_non_empty_includes(value: &toml::Value) -> bool {
+    value
+        .get("includes")
+        .and_then(toml::Value::as_array)
+        .is_some_and(|items| !items.is_empty())
+}
+
 fn deserialize_typed_and_unmask<T>(
     category: &Category,
     name: &str,
@@ -413,13 +420,17 @@ where
     let unmasked: T = value.try_into().map_err(|e: toml::de::Error| {
         MutationError::BadRequest(e.to_string())
     })?;
-    if *category == Category::Storage || !entry_has_reference(&unmasked) {
+    let candidate_toml = toml::Value::try_from(&unmasked)
+        .map_err(|e| MutationError::BadRequest(e.to_string()))?;
+    if *category == Category::Storage
+        || (!entry_has_reference(&unmasked)
+            && !has_non_empty_includes(&candidate_toml))
+    {
         unmasked
             .validate()
             .map_err(|e| MutationError::BadRequest(e.to_string()))?;
     }
-    toml::Value::try_from(&unmasked)
-        .map_err(|e| MutationError::BadRequest(e.to_string()))
+    Ok(candidate_toml)
 }
 
 fn convert_and_unmask_json_entry(
@@ -497,6 +508,214 @@ fn json_entry_is_admin(name: &str, json_val: &serde_json::Value) -> bool {
             .is_some_and(is_admin_category_str)
 }
 
+fn expand_entry_includes(
+    storages: Option<&toml::map::Map<String, toml::Value>>,
+    value: &toml::Value,
+) -> std::result::Result<toml::Table, ()> {
+    let Some(table) = value.as_table() else {
+        return Err(());
+    };
+    let mut expanded = table.clone();
+    let Some(includes) = expanded.remove("includes") else {
+        return Ok(expanded);
+    };
+    let Some(includes) = includes.as_array() else {
+        return Err(());
+    };
+    for include in includes {
+        let Some(include_name) = include.as_str() else {
+            return Err(());
+        };
+        let Some(raw_val) = storages
+            .and_then(|map| map.get(include_name))
+            .and_then(|entry| entry.get("value"))
+            .and_then(toml::Value::as_str)
+        else {
+            return Err(());
+        };
+        let fragment: toml::Table = toml::from_str(raw_val).map_err(|_| ())?;
+        expanded.extend(fragment);
+    }
+    Ok(expanded)
+}
+
+fn table_str_list(
+    table: &toml::Table,
+    key: &str,
+) -> std::result::Result<Vec<String>, ()> {
+    let Some(val) = table.get(key) else {
+        return Ok(Vec::new());
+    };
+    let Some(arr) = val.as_array() else {
+        return Err(());
+    };
+    arr.iter()
+        .map(|item| item.as_str().map(str::to_string).ok_or(()))
+        .collect()
+}
+
+fn table_opt_str<'a>(table: &'a toml::Table, key: &str) -> Option<&'a str> {
+    table
+        .get(key)
+        .and_then(toml::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn location_admin_prefix(
+    plugins: &[String],
+    admin_plugins: &HashSet<String>,
+) -> Option<Vec<String>> {
+    let last_admin = plugins
+        .iter()
+        .rposition(|p| p == ADMIN_SERVER_PLUGIN || admin_plugins.contains(p))?;
+    Some(plugins[..=last_admin].to_vec())
+}
+
+#[derive(PartialEq, Eq)]
+struct AdminLocationGuardFields<'a> {
+    host: Option<&'a str>,
+    path: Option<&'a str>,
+    match_methods: Vec<String>,
+    match_headers: Vec<String>,
+    match_query: Vec<String>,
+    match_cookies: Vec<String>,
+}
+
+fn extract_admin_location_fields(
+    table: &toml::Table,
+) -> std::result::Result<AdminLocationGuardFields<'_>, ()> {
+    Ok(AdminLocationGuardFields {
+        host: table_opt_str(table, "host"),
+        path: table_opt_str(table, "path"),
+        match_methods: table_str_list(table, "match_methods")?,
+        match_headers: table_str_list(table, "match_headers")?,
+        match_query: table_str_list(table, "match_query")?,
+        match_cookies: table_str_list(table, "match_cookies")?,
+    })
+}
+
+fn expanded_location_admin_state(
+    storages: Option<&toml::map::Map<String, toml::Value>>,
+    entry: Option<&toml::Value>,
+    admin_plugins: &HashSet<String>,
+) -> std::result::Result<Option<(toml::Table, Vec<String>)>, ()> {
+    let Some(entry) = entry else {
+        return Ok(None);
+    };
+    let table = expand_entry_includes(storages, entry)?;
+    let plugins = table_str_list(&table, "plugins")?;
+    Ok(location_admin_prefix(&plugins, admin_plugins)
+        .map(|prefix| (table, prefix)))
+}
+
+fn enforce_admin_locations(
+    stored: &PingapTomlConfig,
+    candidate: &PingapTomlConfig,
+    admin_plugins: &HashSet<String>,
+    reason: &str,
+) -> std::result::Result<BTreeSet<String>, MutationError> {
+    let all_locs: BTreeSet<&str> = stored
+        .locations
+        .iter()
+        .flatten()
+        .chain(candidate.locations.iter().flatten())
+        .map(|(k, _)| k.as_str())
+        .collect();
+    let mut admin_locs = BTreeSet::new();
+    for loc_name in all_locs {
+        let st_val = stored.locations.as_ref().and_then(|m| m.get(loc_name));
+        let st_state = expanded_location_admin_state(
+            stored.storages.as_ref(),
+            st_val,
+            admin_plugins,
+        )
+        .ok()
+        .flatten();
+        let cand_val =
+            candidate.locations.as_ref().and_then(|m| m.get(loc_name));
+        let Ok(cand_state) = expanded_location_admin_state(
+            candidate.storages.as_ref(),
+            cand_val,
+            admin_plugins,
+        ) else {
+            if st_state.is_some() {
+                return Err(MutationError::Forbidden(reason.to_string()));
+            }
+            continue;
+        };
+        match (st_state, cand_state) {
+            (None, None) => {},
+            (Some((st_tbl, st_prefix)), Some((c_tbl, c_prefix))) => {
+                if st_prefix != c_prefix
+                    || extract_admin_location_fields(&st_tbl).ok()
+                        != extract_admin_location_fields(&c_tbl).ok()
+                {
+                    return Err(MutationError::Forbidden(reason.to_string()));
+                }
+                admin_locs.insert(loc_name.to_string());
+            },
+            _ => return Err(MutationError::Forbidden(reason.to_string())),
+        }
+    }
+    Ok(admin_locs)
+}
+
+fn expanded_server_admin_bindings(
+    storages: Option<&toml::map::Map<String, toml::Value>>,
+    entry: Option<&toml::Value>,
+    admin_locs: &BTreeSet<String>,
+) -> std::result::Result<Vec<String>, ()> {
+    let Some(entry) = entry else {
+        return Ok(Vec::new());
+    };
+    let table = expand_entry_includes(storages, entry)?;
+    let locs = table_str_list(&table, "locations")?;
+    Ok(locs
+        .into_iter()
+        .filter(|loc| admin_locs.contains(loc))
+        .collect())
+}
+
+fn enforce_admin_servers(
+    stored: &PingapTomlConfig,
+    candidate: &PingapTomlConfig,
+    admin_locs: &BTreeSet<String>,
+    reason: &str,
+) -> std::result::Result<(), MutationError> {
+    let all_srvs: BTreeSet<&str> = stored
+        .servers
+        .iter()
+        .flatten()
+        .chain(candidate.servers.iter().flatten())
+        .map(|(k, _)| k.as_str())
+        .collect();
+    for srv_name in all_srvs {
+        let st_val = stored.servers.as_ref().and_then(|m| m.get(srv_name));
+        let st_bindings = expanded_server_admin_bindings(
+            stored.storages.as_ref(),
+            st_val,
+            admin_locs,
+        )
+        .unwrap_or_default();
+        let cand_val = candidate.servers.as_ref().and_then(|m| m.get(srv_name));
+        let Ok(cand_bindings) = expanded_server_admin_bindings(
+            candidate.storages.as_ref(),
+            cand_val,
+            admin_locs,
+        ) else {
+            if !st_bindings.is_empty() {
+                return Err(MutationError::Forbidden(reason.to_string()));
+            }
+            continue;
+        };
+        if st_bindings != cand_bindings {
+            return Err(MutationError::Forbidden(reason.to_string()));
+        }
+    }
+    Ok(())
+}
+
 /// Private guarded working draft ensuring every staged write satisfies admin
 /// plugin guards, Entry Digest preconditions, Credential Checksum resolution,
 /// and delete reference integrity before validation/commit.
@@ -571,10 +790,25 @@ impl MutationDraft {
                 return Err(MutationError::Forbidden(reason.to_string()));
             }
         }
-        if self.policy == AdminPluginPolicy::ForbidAllAdmin
-            && admin_plugins_map(&self.stored) != admin_plugins_map(candidate)
-        {
-            return Err(MutationError::Forbidden(reason.to_string()));
+        if self.policy == AdminPluginPolicy::ForbidAllAdmin {
+            let stored_admins = admin_plugins_map(&self.stored);
+            if stored_admins != admin_plugins_map(candidate) {
+                return Err(MutationError::Forbidden(reason.to_string()));
+            }
+            let admin_names: HashSet<String> =
+                stored_admins.into_keys().collect();
+            let admin_locs = enforce_admin_locations(
+                &self.stored,
+                candidate,
+                &admin_names,
+                reason,
+            )?;
+            enforce_admin_servers(
+                &self.stored,
+                candidate,
+                &admin_locs,
+                reason,
+            )?;
         }
         Ok(())
     }
@@ -1835,6 +2069,10 @@ impl<'a> ConfigMutator<'a> {
             raw_json,
             condition,
         )?;
+        draft.enforce_admin_doc(
+            &draft.candidate,
+            "Forbidden: admin plugins cannot be created, modified, or deleted",
+        )?;
         let diff = validate_and_build_diff(
             self.manager,
             tx.stored().clone(),
@@ -1895,6 +2133,10 @@ impl<'a> ConfigMutator<'a> {
         let mut draft =
             MutationDraft::new(tx.stored(), self.single_entry_policy());
         draft.stage_delete(category.clone(), &effective_name, condition)?;
+        draft.enforce_admin_doc(
+            &draft.candidate,
+            "Forbidden: admin plugins cannot be created, modified, or deleted",
+        )?;
         draft.verify_net_deletes()?;
         let diff = validate_and_build_diff(
             self.manager,
@@ -1946,6 +2188,10 @@ impl<'a> ConfigMutator<'a> {
         for (cat, name, cfg, cond) in batch.upserts {
             draft.stage_json_upsert(cat, &name, cfg, cond.as_ref())?;
         }
+        draft.enforce_admin_doc(
+            &draft.candidate,
+            "Forbidden: admin plugins cannot be created, modified, or deleted",
+        )?;
         draft.verify_net_deletes()?;
 
         let diff = validate_and_build_diff(
@@ -3074,5 +3320,126 @@ value = "{}"
             .unwrap();
         assert_eq!("config", after_collision.storages["cfg_frag"].category);
         assert_eq!("threads = 2", after_collision.storages["cfg_frag"].value);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_forbid_all_admin_location_storage_server_invariants() {
+        let initial = r#"
+[upstreams.u1]
+addrs = ["127.0.0.1:5000"]
+
+[plugins.ip_allow]
+category = "ip_restriction"
+ip_list = ["127.0.0.1"]
+
+[plugins.my_admin]
+category = "admin"
+path = "/admin"
+
+[locations.adm]
+host = "admin.internal"
+path = "/admin"
+match_methods = ["GET", "POST"]
+plugins = ["ip_allow", "my_admin"]
+
+[locations.l1]
+upstream = "u1"
+path = "/api"
+
+[storages.adm_frag]
+category = "config"
+value = 'plugins = ["ip_allow", "my_admin"]'
+
+[storages.srv_frag]
+category = "config"
+value = 'locations = ["adm"]'
+
+[locations.adm_inc]
+path = "/adm-inc"
+includes = ["adm_frag"]
+
+[servers.adm_srv]
+addr = "127.0.0.1:18080"
+locations = ["adm", "l1"]
+
+[servers.adm_inc_srv]
+addr = "127.0.0.1:18081"
+includes = ["srv_frag"]
+"#;
+        let (_dir, manager) = setup_manager_with_toml(initial, false);
+        let rest = ConfigMutator::rest(&manager);
+        let mcp = ConfigMutator::mcp(&manager);
+
+        // 1. Batch (ForbidAllAdmin) blocks mounting admin on l1 or stripping ip_allow on adm.
+        let batch_mount = rest
+            .apply_batch(
+                &serde_json::to_vec(&json!({
+                    "upserts": [{
+                        "category": "location",
+                        "name": "l1",
+                        "config": { "upstream": "u1", "path": "/api", "plugins": ["my_admin"] }
+                    }]
+                }))
+                .unwrap(),
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(StatusCode::FORBIDDEN, batch_mount.status_code());
+
+        let batch_strip = rest
+            .apply_batch(
+                &serde_json::to_vec(&json!({
+                    "upserts": [{
+                        "category": "storage",
+                        "name": "adm_frag",
+                        "config": { "category": "config", "value": "plugins = [\"my_admin\"]" }
+                    }]
+                }))
+                .unwrap(),
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(StatusCode::FORBIDDEN, batch_strip.status_code());
+
+        // 2. MCP upsert/delete blocks server binding removal & storage include tampering.
+        let mcp_srv_remove = mcp
+            .upsert_entry(
+                "server",
+                "adm_srv",
+                &serde_json::to_vec(&json!({
+                    "addr": "127.0.0.1:18080",
+                    "locations": ["l1"]
+                }))
+                .unwrap(),
+                None,
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(StatusCode::FORBIDDEN, mcp_srv_remove.status_code());
+
+        let mcp_srv_inc = mcp
+            .upsert_entry(
+                "storage",
+                "srv_frag",
+                &serde_json::to_vec(&json!({
+                    "category": "config",
+                    "value": "locations = [\"l1\"]"
+                }))
+                .unwrap(),
+                None,
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(StatusCode::FORBIDDEN, mcp_srv_inc.status_code());
+
+        let mcp_del_srv = mcp
+            .delete_entry("server", "adm_srv", None, false)
+            .await
+            .unwrap_err();
+        assert_eq!(StatusCode::FORBIDDEN, mcp_del_srv.status_code());
     }
 }

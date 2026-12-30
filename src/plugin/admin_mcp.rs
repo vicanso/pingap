@@ -3956,4 +3956,389 @@ ignore_query = ["fbclid"]
         assert_eq!(true, bans.iter().any(|b| b["ip"].as_str() == Some(ban_ip)));
         assert_eq!(true, pingap_core::unban_ip(ban_ip));
     }
+
+    #[tokio::test]
+    async fn test_mcp_forbid_all_admin_location_storage_server_and_snapshot_invariants()
+     {
+        let doc = r#"
+[basic]
+name = "mcp-admin-inv"
+
+[upstreams.u1]
+addrs = ["127.0.0.1:5000"]
+
+[plugins.ip_allow]
+category = "ip_restriction"
+ip_list = ["127.0.0.1"]
+
+[plugins.trail_hdr]
+category = "response_headers"
+add_headers = ["X-After: 1"]
+
+[plugins.my_admin]
+category = "admin"
+path = "/admin"
+authorizations = ["YWRtaW46cGFzc3dvcmQ="]
+enable_mcp = true
+
+[locations.adm]
+host = "admin.internal"
+path = "/admin"
+match_methods = ["GET", "POST"]
+match_headers = ["X-Gate: 1"]
+plugins = ["ip_allow", "my_admin"]
+
+[locations.l1]
+upstream = "u1"
+path = "/api"
+
+[storages.adm_frag]
+category = "config"
+value = 'plugins = ["ip_allow", "my_admin"]'
+
+[storages.srv_frag]
+category = "config"
+value = 'locations = ["adm_inc"]'
+
+[locations.adm_inc]
+path = "/adm-inc"
+includes = ["adm_frag"]
+
+[servers.web]
+addr = "127.0.0.1:18080"
+locations = ["adm", "l1"]
+
+[servers.pub_web]
+addr = "127.0.0.1:18081"
+locations = ["l1"]
+
+[servers.inc_srv]
+addr = "127.0.0.1:18082"
+includes = ["srv_frag"]
+"#;
+        let (_dir, _file, admin, _mgr) = setup_admin(
+            doc,
+            &format!(
+                "enable_mcp = true\ntokens = [\"{}\"]",
+                token_entry("rw", "tok-rw"),
+            ),
+        );
+        let rw = "Bearer tok-rw";
+
+        // 1. Mounting admin plugin (`my_admin` or `pingap:admin`) on any location -> -32003.
+        for plugin_name in ["my_admin", "pingap:admin"] {
+            let mount_existing = tool_call(
+                &admin,
+                rw,
+                "upsert_config",
+                json!({
+                    "category": "location",
+                    "name": "l1",
+                    "config": { "upstream": "u1", "path": "/api", "plugins": [plugin_name] }
+                }),
+            )
+            .await;
+            assert_eq!(
+                -32003, mount_existing["error"]["code"],
+                "mount {plugin_name}: {mount_existing}"
+            );
+
+            let mount_new = tool_call(
+                &admin,
+                rw,
+                "upsert_config",
+                json!({
+                    "category": "location",
+                    "name": "shadow_adm",
+                    "config": { "path": "/shadow", "plugins": [plugin_name] }
+                }),
+            )
+            .await;
+            assert_eq!(
+                -32003, mount_new["error"]["code"],
+                "new {plugin_name}: {mount_new}"
+            );
+        }
+
+        // 2. Unmounting admin plugin, stripping ip_restriction, reordering plugins before admin,
+        // or modifying host/path/match conditions on `adm` -> -32003.
+        for bad_cfg in [
+            json!({
+                "host": "admin.internal",
+                "path": "/admin",
+                "match_methods": ["GET", "POST"],
+                "match_headers": ["X-Gate: 1"],
+                "plugins": ["ip_allow"]
+            }),
+            json!({
+                "host": "admin.internal",
+                "path": "/admin",
+                "match_methods": ["GET", "POST"],
+                "match_headers": ["X-Gate: 1"],
+                "plugins": ["my_admin"]
+            }),
+            json!({
+                "host": "admin.internal",
+                "path": "/admin",
+                "match_methods": ["GET", "POST"],
+                "match_headers": ["X-Gate: 1"],
+                "plugins": ["my_admin", "ip_allow"]
+            }),
+            json!({
+                "host": "admin.internal",
+                "path": "/admin",
+                "match_methods": ["GET", "POST"],
+                "match_headers": ["X-Gate: 1"],
+                "plugins": ["trail_hdr", "ip_allow", "my_admin"]
+            }),
+            json!({
+                "host": "public.example.com",
+                "path": "/admin",
+                "match_methods": ["GET", "POST"],
+                "match_headers": ["X-Gate: 1"],
+                "plugins": ["ip_allow", "my_admin"]
+            }),
+            json!({
+                "host": "admin.internal",
+                "path": "/other-admin",
+                "match_methods": ["GET", "POST"],
+                "match_headers": ["X-Gate: 1"],
+                "plugins": ["ip_allow", "my_admin"]
+            }),
+            json!({
+                "host": "admin.internal",
+                "path": "/admin",
+                "match_methods": ["GET"],
+                "match_headers": ["X-Gate: 1"],
+                "plugins": ["ip_allow", "my_admin"]
+            }),
+            json!({
+                "host": "admin.internal",
+                "path": "/admin",
+                "match_methods": ["GET", "POST"],
+                "match_headers": [],
+                "plugins": ["ip_allow", "my_admin"]
+            }),
+        ] {
+            let resp = tool_call(
+                &admin,
+                rw,
+                "upsert_config",
+                json!({
+                    "category": "location",
+                    "name": "adm",
+                    "config": bad_cfg
+                }),
+            )
+            .await;
+            assert_eq!(-32003, resp["error"]["code"], "{resp}");
+        }
+
+        // Deleting an admin location -> -32003.
+        let del_adm_loc = tool_call(
+            &admin,
+            rw,
+            "delete_config",
+            json!({ "category": "location", "name": "adm" }),
+        )
+        .await;
+        assert_eq!(-32003, del_adm_loc["error"]["code"], "{del_adm_loc}");
+
+        // apply_plugin_preset prepending a plugin to `adm` -> -32003.
+        let preset_prepend = tool_call(
+            &admin,
+            rw,
+            "apply_plugin_preset",
+            json!({
+                "plugin_names": ["trail_hdr"],
+                "locations": ["adm"],
+                "position": "prepend"
+            }),
+        )
+        .await;
+        assert_eq!(-32003, preset_prepend["error"]["code"], "{preset_prepend}");
+
+        // 3. Storage `includes` bypasses: stripping ip_restriction, unmounting admin,
+        // mounting admin onto l1 via includes, or tampering server includes -> -32003.
+        let strip_via_storage = tool_call(
+            &admin,
+            rw,
+            "upsert_config",
+            json!({
+                "category": "storage",
+                "name": "adm_frag",
+                "config": { "category": "config", "value": "plugins = [\"my_admin\"]" }
+            }),
+        )
+        .await;
+        assert_eq!(
+            -32003, strip_via_storage["error"]["code"],
+            "{strip_via_storage}"
+        );
+
+        let del_adm_storage = tool_call(
+            &admin,
+            rw,
+            "delete_config",
+            json!({ "category": "storage", "name": "adm_frag" }),
+        )
+        .await;
+        assert_eq!(
+            -32003, del_adm_storage["error"]["code"],
+            "{del_adm_storage}"
+        );
+
+        let mount_l1_via_inc = tool_call(
+            &admin,
+            rw,
+            "upsert_config",
+            json!({
+                "category": "location",
+                "name": "l1",
+                "config": { "upstream": "u1", "path": "/api", "includes": ["adm_frag"] }
+            }),
+        )
+        .await;
+        assert_eq!(
+            -32003, mount_l1_via_inc["error"]["code"],
+            "{mount_l1_via_inc}"
+        );
+
+        // 4. Server location bindings: removing `adm` from `web`, adding `adm` to `pub_web`,
+        // deleting `web`, or changing `srv_frag` -> -32003.
+        let unbind_srv = tool_call(
+            &admin,
+            rw,
+            "upsert_config",
+            json!({
+                "category": "server",
+                "name": "web",
+                "config": { "addr": "127.0.0.1:18080", "locations": ["l1"] }
+            }),
+        )
+        .await;
+        assert_eq!(-32003, unbind_srv["error"]["code"], "{unbind_srv}");
+
+        let bind_pub = tool_call(
+            &admin,
+            rw,
+            "upsert_config",
+            json!({
+                "category": "server",
+                "name": "pub_web",
+                "config": { "addr": "127.0.0.1:18081", "locations": ["l1", "adm"] }
+            }),
+        )
+        .await;
+        assert_eq!(-32003, bind_pub["error"]["code"], "{bind_pub}");
+
+        let del_srv = tool_call(
+            &admin,
+            rw,
+            "delete_config",
+            json!({ "category": "server", "name": "web" }),
+        )
+        .await;
+        assert_eq!(-32003, del_srv["error"]["code"], "{del_srv}");
+
+        let unbind_via_srv_storage = tool_call(
+            &admin,
+            rw,
+            "upsert_config",
+            json!({
+                "category": "storage",
+                "name": "srv_frag",
+                "config": { "category": "config", "value": "locations = [\"l1\"]" }
+            }),
+        )
+        .await;
+        assert_eq!(
+            -32003, unbind_via_srv_storage["error"]["code"],
+            "{unbind_via_srv_storage}"
+        );
+
+        // 5. restore_snapshot altering admin location/ip_restriction/server binding -> -32003.
+        let stripped_doc = doc.replace(
+            r#"plugins = ["ip_allow", "my_admin"]"#,
+            r#"plugins = ["my_admin"]"#,
+        );
+        let stripped_snap = admin
+            .record_snapshot_from_toml(
+                &PingapTomlConfig::from_toml(&stripped_doc).unwrap(),
+                "manual",
+                "strip-ip-allow",
+                false,
+            )
+            .await
+            .unwrap();
+        let blocked_snap1 = tool_call(
+            &admin,
+            rw,
+            "restore_snapshot",
+            json!({ "snapshot_id": stripped_snap.id }),
+        )
+        .await;
+        assert_eq!(-32003, blocked_snap1["error"]["code"], "{blocked_snap1}");
+
+        let mounted_doc = doc.replace(
+            "[locations.l1]\nupstream = \"u1\"\npath = \"/api\"",
+            "[locations.l1]\nupstream = \"u1\"\npath = \"/api\"\nplugins = [\"pingap:admin\"]",
+        );
+        let mounted_snap = admin
+            .record_snapshot_from_toml(
+                &PingapTomlConfig::from_toml(&mounted_doc).unwrap(),
+                "manual",
+                "mount-builtin-admin",
+                false,
+            )
+            .await
+            .unwrap();
+        let blocked_snap2 = tool_call(
+            &admin,
+            rw,
+            "restore_snapshot",
+            json!({ "snapshot_id": mounted_snap.id }),
+        )
+        .await;
+        assert_eq!(-32003, blocked_snap2["error"]["code"], "{blocked_snap2}");
+
+        // 6. Benign non-admin quick_site on existing `web` server & non-security update on `adm` succeed.
+        let qs_ok = parse_tool_json(
+            &tool_call(
+                &admin,
+                rw,
+                "quick_site",
+                json!({
+                    "name": "blog",
+                    "domains": ["blog.example.com"],
+                    "upstreams": ["127.0.0.1:7002"],
+                    "existing_server": "web"
+                }),
+            )
+            .await,
+        );
+        assert_eq!("web", qs_ok["server"]);
+
+        let adm_remark_ok = parse_tool_json(
+            &tool_call(
+                &admin,
+                rw,
+                "upsert_config",
+                json!({
+                    "category": "location",
+                    "name": "adm",
+                    "config": {
+                        "host": "admin.internal",
+                        "path": "/admin",
+                        "match_methods": ["GET", "POST"],
+                        "match_headers": ["X-Gate: 1"],
+                        "plugins": ["ip_allow", "my_admin"],
+                        "remark": "updated remark"
+                    }
+                }),
+            )
+            .await,
+        );
+        assert_eq!(true, adm_remark_ok["saved"]);
+    }
 }

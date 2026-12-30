@@ -627,6 +627,24 @@ fn restart_arguments(args: &Args) -> Vec<String> {
     new_args
 }
 
+fn has_incomplete_include(config: &PingapConfig) -> bool {
+    let has_inc = |includes: &Option<Vec<String>>| {
+        includes.as_ref().is_some_and(|list| !list.is_empty())
+    };
+    config
+        .upstreams
+        .values()
+        .any(|u| u.addrs.is_empty() && has_inc(&u.includes))
+        || config
+            .servers
+            .values()
+            .any(|s| s.addr.trim().is_empty() && has_inc(&s.includes))
+        || config
+            .streams
+            .values()
+            .any(|s| s.addr.trim().is_empty() && has_inc(&s.includes))
+}
+
 /// The config as it is written, includes left in place, for `--to-hcl`
 /// and `--to-kdl`. Through the typed config where the document reads as
 /// one, which is the form these commands have always printed; an entry
@@ -636,8 +654,10 @@ fn as_written_toml(
     stored: &pingap_config::PingapTomlConfig,
 ) -> Result<String, Box<dyn Error>> {
     match stored.to_pingap_config(false) {
-        Ok(config) => Ok(toml::to_string_pretty(&config)?),
-        Err(_) => Ok(stored.to_toml()?),
+        Ok(config) if !has_incomplete_include(&config) => {
+            Ok(toml::to_string_pretty(&config)?)
+        },
+        _ => Ok(stored.to_toml()?),
     }
 }
 
@@ -2282,10 +2302,13 @@ value = 'addrs = ["127.0.0.1:9001"]'
             vec!["127.0.0.1:9001".to_string()],
             config.upstreams["api"].addrs
         );
-        assert_eq!(true, stored.to_pingap_config(false).is_err());
+        let unexpanded = stored.to_pingap_config(false).unwrap();
+        assert_eq!(true, unexpanded.upstreams["api"].addrs.is_empty());
+        assert_eq!(true, unexpanded.validate().is_err());
 
         let text = as_written_toml(&stored).unwrap();
         assert_eq!(true, text.contains(r#"includes = ["pool"]"#), "{text}");
+        assert_eq!(false, text.contains("addrs = []"), "{text}");
         let kdl = pingap_config::kdl::convert_toml_to_kdl(&text).unwrap();
         assert_eq!(true, kdl.contains(r#"includes "pool""#), "{kdl}");
         assert_eq!(false, kdl.contains("addrs \"127"), "{kdl}");

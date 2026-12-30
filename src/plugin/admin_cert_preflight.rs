@@ -1073,20 +1073,92 @@ where
     })
 }
 
-async fn load_config_for_preflight(
-    manager: &ConfigManager,
-) -> std::sync::Arc<PingapConfig> {
+struct PreflightConfig {
+    running: std::sync::Arc<PingapConfig>,
+    stored_certificates: HashMap<String, CertificateConf>,
+}
+
+fn contains_dns_url_reference(raw: &str) -> bool {
+    let has_token =
+        |text: &str| text.contains("$ENV:") || text.contains("$FILE:");
+    if has_token(raw) {
+        return true;
+    }
+    let Ok(parsed) = Url::parse(raw) else {
+        return false;
+    };
+    has_token(parsed.username())
+        || parsed.password().is_some_and(has_token)
+        || parsed.query_pairs().any(|(_, v)| has_token(&v))
+}
+
+fn cert_has_dns_url(cert: &CertificateConf, expected: &str) -> bool {
+    cert.dns_service_url
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|val| val == expected)
+}
+
+fn readonly_dns_reference_allowed(
+    raw_url: &str,
+    certificate_name: Option<&str>,
+    running_certs: &HashMap<String, CertificateConf>,
+    stored_certs: &HashMap<String, CertificateConf>,
+) -> bool {
+    let trimmed = raw_url.trim();
+    if !contains_dns_url_reference(trimmed) {
+        return true;
+    }
+    if let Some(cert_name) =
+        certificate_name.map(str::trim).filter(|n| !n.is_empty())
+    {
+        return stored_certs
+            .get(cert_name)
+            .is_some_and(|c| cert_has_dns_url(c, trimmed))
+            || running_certs
+                .get(cert_name)
+                .is_some_and(|c| cert_has_dns_url(c, trimmed));
+    }
+    stored_certs.values().any(|c| cert_has_dns_url(c, trimmed))
+        || running_certs.values().any(|c| cert_has_dns_url(c, trimmed))
+}
+
+async fn load_config_for_preflight(manager: &ConfigManager) -> PreflightConfig {
+    let mut stored_certificates = HashMap::new();
     if let Ok(doc) = manager.load_all().await
         && (!doc.servers.as_ref().is_none_or(|map| map.is_empty())
             || !doc.certificates.as_ref().is_none_or(|map| map.is_empty()))
-        && let Ok(Ok(cfg)) = tokio::task::spawn_blocking(move || {
+    {
+        stored_certificates = doc
+            .certificates
+            .as_ref()
+            .map(|certs| {
+                certs
+                    .iter()
+                    .filter_map(|(name, val)| {
+                        val.clone()
+                            .try_into::<CertificateConf>()
+                            .ok()
+                            .map(|c| (name.clone(), c))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Ok(Ok(cfg)) = tokio::task::spawn_blocking(move || {
             doc.to_running_config(MissingReference::Keep)
         })
         .await
-    {
-        return std::sync::Arc::new(cfg);
+        {
+            return PreflightConfig {
+                running: std::sync::Arc::new(cfg),
+                stored_certificates,
+            };
+        }
     }
-    manager.get_current_config()
+    PreflightConfig {
+        running: manager.get_current_config(),
+        stored_certificates,
+    }
 }
 
 /// `POST /api/certificates/preflight` handler.
@@ -1094,6 +1166,7 @@ pub(super) async fn handle_cert_preflight_request(
     session: &mut Session,
     manager: &ConfigManager,
     http_listener_active: bool,
+    read_only: bool,
 ) -> pingora::Result<HttpResponse> {
     let body = get_request_body(session).await?;
     let req: CertPreflightRequest = if body.iter().all(u8::is_ascii_whitespace)
@@ -1111,7 +1184,22 @@ pub(super) async fn handle_cert_preflight_request(
         }
     };
 
-    let config = load_config_for_preflight(manager).await;
+    let preflight = load_config_for_preflight(manager).await;
+    if read_only
+        && let Some(raw_url) = req.dns_service_url.as_deref()
+        && !readonly_dns_reference_allowed(
+            raw_url,
+            req.certificate_name.as_deref(),
+            &preflight.running.certificates,
+            &preflight.stored_certificates,
+        )
+    {
+        return Ok(json_error(
+            StatusCode::FORBIDDEN,
+            "Read-only credentials cannot resolve arbitrary $ENV: or $FILE: references in dns_service_url.",
+        ));
+    }
+
     let acme_disabled = !std::env::var("PINGAP_DISABLE_ACME")
         .unwrap_or_default()
         .trim()
@@ -1123,7 +1211,7 @@ pub(super) async fn handle_cert_preflight_request(
 
     match run_cert_preflight_with(
         &req,
-        config.as_ref(),
+        preflight.running.as_ref(),
         acme_disabled,
         http_listener_active,
         &resolver,
@@ -1849,5 +1937,204 @@ readonly_tokens = ["ro:{ro_hash}"]
         assert_eq!("unresolved_dns_service_url", bogus_cred.code);
         let bogus_body_str = String::from_utf8_lossy(&bogus_resp.body);
         assert!(!bogus_body_str.contains("ro-super-secret-cf-token"));
+    }
+
+    #[tokio::test]
+    async fn test_preflight_readonly_rejects_arbitrary_env_and_file_references()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let stored_file = dir.path().join("stored-cf.url");
+        std::fs::write(
+            &stored_file,
+            "https://api.cloudflare.com?token=stored-file-secret\n",
+        )
+        .unwrap();
+        let arbitrary_file = dir.path().join("arbitrary-cf.url");
+        std::fs::write(
+            &arbitrary_file,
+            "https://api.cloudflare.com?token=arbitrary-file-secret\n",
+        )
+        .unwrap();
+
+        let cfg_file = dir.path().join("pingap.toml");
+        std::fs::write(
+            &cfg_file,
+            format!(
+                r#"
+[basic]
+name = "preflight-ro-oracle"
+
+[servers.https]
+addr = "0.0.0.0:443"
+global_certificates = true
+
+[certificates.cf_file]
+domains = "app.localhost"
+acme = "lets_encrypt"
+dns_challenge = true
+dns_provider = "cf"
+dns_service_url = "$FILE:{}"
+
+[certificates.cf_env_q]
+domains = "env.localhost"
+acme = "lets_encrypt"
+dns_challenge = true
+dns_provider = "cf"
+dns_service_url = "https://api.cloudflare.com?token=$ENV:PINGAP_PREFLIGHT_MISSING_123"
+"#,
+                stored_file.display()
+            ),
+        )
+        .unwrap();
+
+        let manager = Arc::new(
+            pingap_config::new_file_config_manager(cfg_file.to_str().unwrap())
+                .unwrap(),
+        );
+        let runtime =
+            crate::runtime::ProxyRuntime::new(manager, None, None, false);
+        let rw_tok = "rw-oracle-tok";
+        let ro_tok = "ro-oracle-tok";
+        let rw_hash = hex::encode(sha2::Sha256::digest(rw_tok.as_bytes()));
+        let ro_hash = hex::encode(sha2::Sha256::digest(ro_tok.as_bytes()));
+        let admin_conf = toml::from_str::<pingap_config::PluginConf>(&format!(
+            r#"
+category = "admin"
+path = "/"
+tokens = ["rw:{rw_hash}"]
+readonly_tokens = ["ro:{ro_hash}"]
+"#
+        ))
+        .unwrap();
+        let mut admin = runtime.with_plugin_scope(|| {
+            crate::plugin::admin::AdminServe::try_from(&admin_conf).unwrap()
+        });
+        admin.test_runtime = Some(runtime);
+
+        // 1. Read-only caller CAN preflight an existing stored cert's `$FILE:` reference.
+        let stored_ok = crate::plugin::admin::tests::call_with_headers(
+            &admin,
+            "POST",
+            "/api/certificates/preflight",
+            &[("Authorization", &format!("Bearer {ro_tok}"))],
+            &serde_json::json!({
+                "domains": ["app.localhost"],
+                "challenge": "dns-01",
+                "dns_provider": "cf",
+                "certificate_name": "cf_file",
+                "dns_service_url": format!("$FILE:{}", stored_file.display())
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(200, stored_ok.status.as_u16());
+        let parsed_ok: CertPreflightResponse =
+            serde_json::from_slice(&stored_ok.body).unwrap();
+        assert_eq!(
+            "dns_credentials_valid",
+            find_check(&parsed_ok, "dns_provider_credentials").code
+        );
+        assert!(
+            !String::from_utf8_lossy(&stored_ok.body)
+                .contains("stored-file-secret")
+        );
+
+        // 2. Read-only caller is REJECTED (403) on arbitrary `$FILE:` or `$ENV:` inputs
+        //    (including existing files, missing files, env vars, query-embedded `$ENV:`, and `%24ENV:`),
+        //    and cannot cross-match another certificate's reference when `certificate_name` is set.
+        for bad_payload in [
+            serde_json::json!({
+                "domains": ["app.localhost"],
+                "challenge": "dns-01",
+                "dns_provider": "cf",
+                "dns_service_url": format!("$FILE:{}", arbitrary_file.display())
+            }),
+            serde_json::json!({
+                "domains": ["app.localhost"],
+                "challenge": "dns-01",
+                "dns_provider": "cf",
+                "dns_service_url": "$FILE:/no/such/pingap/secret.file"
+            }),
+            serde_json::json!({
+                "domains": ["app.localhost"],
+                "challenge": "dns-01",
+                "dns_provider": "cf",
+                "dns_service_url": "$ENV:PATH"
+            }),
+            serde_json::json!({
+                "domains": ["app.localhost"],
+                "challenge": "dns-01",
+                "dns_provider": "cf",
+                "dns_service_url": "https://api.cloudflare.com?token=$ENV:PATH"
+            }),
+            serde_json::json!({
+                "domains": ["app.localhost"],
+                "challenge": "dns-01",
+                "dns_provider": "cf",
+                "dns_service_url": "https://api.cloudflare.com?token=%24ENV:PATH"
+            }),
+            serde_json::json!({
+                "domains": ["app.localhost"],
+                "challenge": "dns-01",
+                "dns_provider": "cf",
+                "certificate_name": "cf_env_q",
+                "dns_service_url": format!("$FILE:{}", stored_file.display())
+            }),
+        ] {
+            let resp = crate::plugin::admin::tests::call_with_headers(
+                &admin,
+                "POST",
+                "/api/certificates/preflight",
+                &[("Authorization", &format!("Bearer {ro_tok}"))],
+                &bad_payload.to_string(),
+            )
+            .await;
+            assert_eq!(403, resp.status.as_u16(), "{bad_payload}");
+            assert!(
+                !String::from_utf8_lossy(&resp.body)
+                    .contains("arbitrary-file-secret")
+            );
+        }
+
+        // 3. Matching stored query-embedded `$ENV:` with matching `certificate_name` is permitted.
+        let stored_env_resp = crate::plugin::admin::tests::call_with_headers(
+            &admin,
+            "POST",
+            "/api/certificates/preflight",
+            &[("Authorization", &format!("Bearer {ro_tok}"))],
+            &serde_json::json!({
+                "domains": ["env.localhost"],
+                "challenge": "dns-01",
+                "dns_provider": "cf",
+                "certificate_name": "cf_env_q",
+                "dns_service_url": "https://api.cloudflare.com?token=$ENV:PINGAP_PREFLIGHT_MISSING_123"
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(200, stored_env_resp.status.as_u16());
+
+        // 4. Read-write caller CAN still preflight an arbitrary `$FILE:` reference.
+        let rw_resp = crate::plugin::admin::tests::call_with_headers(
+            &admin,
+            "POST",
+            "/api/certificates/preflight",
+            &[("Authorization", &format!("Bearer {rw_tok}"))],
+            &serde_json::json!({
+                "domains": ["app.localhost"],
+                "challenge": "dns-01",
+                "dns_provider": "cf",
+                "dns_service_url": format!("$FILE:{}", arbitrary_file.display())
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(200, rw_resp.status.as_u16());
+        let rw_parsed: CertPreflightResponse =
+            serde_json::from_slice(&rw_resp.body).unwrap();
+        assert_eq!(
+            "dns_credentials_valid",
+            find_check(&rw_parsed, "dns_provider_credentials").code
+        );
     }
 }

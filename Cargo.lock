@@ -4115,6 +4115,7 @@ dependencies = [
  "http",
  "kdl",
  "nanoid",
+ "parking_lot 0.13.0",
  "pingap-core",
  "pingap-discovery",
  "pingap-util",

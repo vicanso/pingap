@@ -19,7 +19,7 @@ use crate::etcd_storage::EtcdStorage;
 use crate::file_storage::{FileStorage, is_config_dir};
 use crate::memory_storage::MemoryStorage;
 use crate::reference::MissingReference;
-use crate::secrets::mask_snapshot_toml;
+use crate::secrets::mask_snapshot_toml_with_referenced;
 use crate::storage::{
     CasCommitOutcome, ConfigSnapshot, History, MAX_CONFIG_SNAPSHOTS, Storage,
     StorageDeltaOp, StorageRevisionGuard, cmp_snapshots_newest_first,
@@ -744,7 +744,7 @@ pub struct ConfigManager {
     current_lock: tokio::sync::Mutex<()>,
     /// In-memory snapshot ring buffer used when the backend does not persist
     /// snapshots or when persisted snapshot writes fail transiently.
-    memory_snapshots: std::sync::RwLock<VecDeque<ConfigSnapshot>>,
+    memory_snapshots: parking_lot::RwLock<VecDeque<ConfigSnapshot>>,
 }
 
 /// Exclusive write-locked configuration transaction capturing the baseline
@@ -767,7 +767,7 @@ impl ConfigManager {
             current_hash: ArcSwapOption::const_empty(),
             write_lock: tokio::sync::Mutex::new(()),
             current_lock: tokio::sync::Mutex::new(()),
-            memory_snapshots: std::sync::RwLock::new(VecDeque::new()),
+            memory_snapshots: parking_lot::RwLock::new(VecDeque::new()),
         }
     }
     pub fn support_observer(&self) -> bool {
@@ -1612,10 +1612,7 @@ impl ConfigManager {
         canonical_toml: String,
         dedup_auto: bool,
     ) -> ConfigSnapshot {
-        let mut guard = self
-            .memory_snapshots
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.memory_snapshots.write();
         if dedup_auto
             && let Some(front) = guard.front()
             && front.source != "manual"
@@ -1707,13 +1704,8 @@ impl ConfigManager {
     /// Lists up to [`MAX_CONFIG_SNAPSHOTS`] newest-first snapshots, masking
     /// sensitive fields when `read_only` is `true`.
     pub async fn list_snapshots(&self, read_only: bool) -> Vec<ConfigSnapshot> {
-        let fallback_items: Vec<ConfigSnapshot> = self
-            .memory_snapshots
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .cloned()
-            .collect();
+        let fallback_items: Vec<ConfigSnapshot> =
+            self.memory_snapshots.read().iter().cloned().collect();
 
         let items = if self.support_snapshots() {
             let mut persisted = match self.load_snapshots().await {
@@ -1742,12 +1734,21 @@ impl ConfigManager {
             fallback_items
         };
 
+        let referenced = if read_only {
+            self.get_current_config().referenced.clone()
+        } else {
+            HashSet::new()
+        };
+
         items
             .into_iter()
             .map(|item| {
                 if read_only {
                     ConfigSnapshot {
-                        toml: mask_snapshot_toml(&item.toml),
+                        toml: mask_snapshot_toml_with_referenced(
+                            &item.toml,
+                            &referenced,
+                        ),
                         ..item
                     }
                 } else {
@@ -1767,7 +1768,6 @@ impl ConfigManager {
         }
         self.memory_snapshots
             .read()
-            .unwrap_or_else(|e| e.into_inner())
             .iter()
             .find(|item| item.id == id)
             .cloned()
@@ -2243,7 +2243,7 @@ impl ConfigWriteTx<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::CertificateConf;
+    use crate::{CertificateConf, mask_snapshot_toml};
     use nanoid::nanoid;
     use pretty_assertions::assert_eq;
 
@@ -4531,6 +4531,23 @@ addrs = ["127.0.0.1:7080"]
         assert!(ro_list[0].toml.contains("crc32:"));
         assert_eq!(Some(snap1.clone()), mgr.get_snapshot(&snap1.id).await);
 
+        // `list_snapshots(true)` masks `current_config.referenced` values too.
+        let mut current = PingapConfig::default();
+        current
+            .referenced
+            .insert("resolved-snap-secret".to_string());
+        mgr.set_current_config(current);
+        let ref_doc = PingapTomlConfig::from_toml(
+            "[basic]\nerror_template = \"resolved-snap-secret\"\n",
+        )
+        .unwrap();
+        mgr.record_snapshot_from_toml(&ref_doc, "manual", "with-ref", false)
+            .await
+            .unwrap();
+        let ro_ref_list = mgr.list_snapshots(true).await;
+        assert!(!ro_ref_list[0].toml.contains("resolved-snap-secret"));
+        assert!(ro_ref_list[0].toml.contains("crc32:"));
+
         // Masking snapshot with includes and partial/broken includes.
         let with_includes = r#"[basic]
 name = "pingap"
@@ -4545,6 +4562,7 @@ includes = ["shared_pool"]
 "#;
         let masked_inc = mask_snapshot_toml(with_includes);
         assert!(masked_inc.contains("127.0.0.1:9001"));
+        assert!(masked_inc.contains(r#"includes = ["shared_pool"]"#));
         assert!(!masked_inc.contains("wh-include-secret"));
         assert!(masked_inc.contains("crc32:"));
     }

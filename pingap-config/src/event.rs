@@ -21,9 +21,10 @@
 
 use crate::{Error, Result};
 use async_trait::async_trait;
+use parking_lot::{Mutex, MutexGuard};
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, mpsc};
 
@@ -179,8 +180,8 @@ impl MemoryEventHub {
         }
     }
 
-    fn lock_state(&self) -> std::sync::MutexGuard<'_, HubState> {
-        self.inner.state.lock().unwrap_or_else(|e| e.into_inner())
+    fn lock_state(&self) -> MutexGuard<'_, HubState> {
+        self.inner.state.lock()
     }
 
     fn with_scoped_faults<T>(&self, f: impl FnOnce(&mut FaultState) -> T) -> T {
@@ -388,8 +389,7 @@ struct MemoryEventStream {
 impl Drop for MemoryEventStream {
     fn drop(&mut self) {
         {
-            let mut guard =
-                self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.inner.state.lock();
             if let Some(subs) = guard.channels.get_mut(&self.channel) {
                 subs.retain(|entry| {
                     entry.id != self.id && !entry.tx.is_closed()

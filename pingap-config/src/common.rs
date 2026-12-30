@@ -828,6 +828,7 @@ pub struct UpstreamConf {
     /// List of upstream server addresses: `host`, `host:port`,
     /// `[ipv6]:port`, or `unix:/absolute/path`, each with an optional
     /// trailing weight.
+    #[serde(default)]
     pub addrs: Vec<String>,
 
     /// Service discovery mechanism to use (e.g. "dns", "static")
@@ -1970,6 +1971,7 @@ impl LocationConf {
 pub struct ServerConf {
     /// Address to listen on: `host:port`, several of them separated by
     /// commas, or `unix:/absolute/path`.
+    #[serde(default)]
     pub addr: String,
 
     /// Access log format string for request logging
@@ -2526,6 +2528,7 @@ fn validate_sni_route_pattern(raw: &str) -> Result<()> {
 pub struct StreamConf {
     /// Address to listen on: `host:port`, several separated by commas, or
     /// `unix:/absolute/path` (TCP only).
+    #[serde(default)]
     pub addr: String,
 
     /// Transport protocol for this listener: `"tcp"` (default when omitted) or
@@ -8351,5 +8354,53 @@ includes = ["used_frag"]
         config.remove(CATEGORY_STORAGE, "unused_sec").unwrap();
         assert_eq!(false, config.storages.contains_key("unused_sec"));
         assert_eq!(true, config.storages.contains_key("used_frag"));
+    }
+
+    #[test]
+    fn test_includes_backed_addresses_default_and_validate() {
+        let raw = br#"
+[storages.up_pool]
+category = "config"
+value = 'addrs = ["127.0.0.1:9001"]'
+
+[storages.srv_addr]
+category = "config"
+value = 'addr = "127.0.0.1:18080"'
+
+[storages.st_addr]
+category = "config"
+value = 'addr = "127.0.0.1:19090"'
+
+[upstreams.u_inc]
+includes = ["up_pool"]
+
+[locations.l_inc]
+upstream = "u_inc"
+path = "/api"
+
+[servers.s_inc]
+includes = ["srv_addr"]
+locations = ["l_inc"]
+
+[streams.st_inc]
+includes = ["st_addr"]
+upstream = "u_inc"
+"#;
+        // Unexpanded form deserializes cleanly with default empty addresses.
+        let unexpanded = convert_pingap_config(raw, false).unwrap();
+        assert_eq!(true, unexpanded.upstreams["u_inc"].addrs.is_empty());
+        assert_eq!("", unexpanded.servers["s_inc"].addr);
+        assert_eq!("", unexpanded.streams["st_inc"].addr);
+        assert_eq!(true, unexpanded.validate().is_err());
+
+        // Expanded form populates addr/addrs and passes PingapConfig::validate.
+        let expanded = convert_pingap_config(raw, true).unwrap();
+        assert_eq!(
+            vec!["127.0.0.1:9001".to_string()],
+            expanded.upstreams["u_inc"].addrs
+        );
+        assert_eq!("127.0.0.1:18080", expanded.servers["s_inc"].addr);
+        assert_eq!("127.0.0.1:19090", expanded.streams["st_inc"].addr);
+        expanded.validate().unwrap();
     }
 }

@@ -1063,8 +1063,16 @@ impl AdminServe {
             });
         }
         let conf = self.load_config(false).await?;
+        let referenced = if read_only {
+            self.manager.get_current_config().referenced.clone()
+        } else {
+            HashSet::new()
+        };
         let conf = if read_only {
-            pingap_config::mask_pingap_config(&conf)
+            pingap_config::mask_pingap_config_with_referenced(
+                &conf,
+                &referenced,
+            )
         } else {
             conf
         };
@@ -1072,7 +1080,10 @@ impl AdminServe {
         if category == "full" {
             let full_conf = self.load_config(true).await?;
             let full_conf = if read_only {
-                pingap_config::mask_pingap_config(&full_conf)
+                pingap_config::mask_pingap_config_with_referenced(
+                    &full_conf,
+                    &referenced,
+                )
             } else {
                 full_conf
             };
@@ -1132,7 +1143,8 @@ impl AdminServe {
         };
         let conf = self.load_config(false).await?;
         let conf = if read_only {
-            pingap_config::mask_pingap_config(&conf)
+            let referenced = &self.manager.get_current_config().referenced;
+            pingap_config::mask_pingap_config_with_referenced(&conf, referenced)
         } else {
             conf
         };
@@ -1944,6 +1956,7 @@ pub(super) async fn handle_request_admin(
             session,
             &plugin.manager,
             plugin.capabilities().http_challenge_listener,
+            identity.read_only,
         )
         .await?
     } else if path == "/docker/containers" && method == Method::GET {
@@ -9799,5 +9812,220 @@ secret = "storage-secret-original"
         assert_eq!(1, snapshots.len());
         assert_eq!("before_batch", snapshots[0].source);
         assert_eq!("swap-upstream-and-update-secrets", snapshots[0].remark);
+    }
+
+    #[tokio::test]
+    async fn test_includes_backed_addresses_in_admin_get_and_upsert() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pingap.toml");
+        let initial = r#"
+[storages.up_pool]
+category = "config"
+value = 'addrs = ["127.0.0.1:9001"]'
+
+[storages.srv_addr]
+category = "config"
+value = 'addr = "127.0.0.1:18080"'
+
+[storages.srv_addr2]
+category = "config"
+value = 'addr = "127.0.0.1:18081"'
+
+[storages.st_addr]
+category = "config"
+value = 'addr = "127.0.0.1:19090"'
+
+[storages.st_addr2]
+category = "config"
+value = 'addr = "127.0.0.1:19091"'
+
+[storages.empty_frag]
+category = "config"
+value = 'remark = "no address here"'
+
+[upstreams.u_inc]
+includes = ["up_pool"]
+
+[locations.l1]
+upstream = "u_inc"
+path = "/api"
+
+[servers.s_inc]
+includes = ["srv_addr"]
+locations = ["l1"]
+
+[streams.st_inc]
+includes = ["st_addr"]
+upstream = "u_inc"
+"#;
+        std::fs::write(&file, initial).unwrap();
+        let (admin, manager) = new_admin_on(&file, "");
+
+        for path in [
+            "/api/configs",
+            "/api/configs/full",
+            "/api/configs/upstream",
+            "/api/configs/server",
+            "/api/configs/stream",
+            "/api/configs/upstream/u_inc",
+            "/api/configs/server/s_inc",
+            "/api/configs/stream/st_inc",
+        ] {
+            let resp = call_with_headers(&admin, "GET", path, &[], "").await;
+            let body = String::from_utf8_lossy(&resp.body);
+            assert_eq!(200, resp.status.as_u16(), "{path}: {body}");
+        }
+
+        // Upserts omitting `addrs` / `addr` succeed when `includes` provides them.
+        for (path, payload) in [
+            (
+                "/api/configs/upstream/u_inc2",
+                r#"{"includes":["up_pool"]}"#,
+            ),
+            (
+                "/api/configs/server/s_inc2",
+                r#"{"includes":["srv_addr2"],"locations":["l1"]}"#,
+            ),
+            (
+                "/api/configs/stream/st_inc2",
+                r#"{"includes":["st_addr2"],"upstream":"u_inc"}"#,
+            ),
+        ] {
+            let (code, body) = post(&admin, path, payload).await;
+            assert_eq!(204, code, "{path}: {body}");
+        }
+
+        // Reject when `includes` does not supply addresses, `includes` is empty,
+        // or included address conflicts with another server.
+        for (path, payload) in [
+            (
+                "/api/configs/upstream/u_bad",
+                r#"{"includes":["empty_frag"]}"#,
+            ),
+            ("/api/configs/upstream/u_empty", r#"{"includes":[]}"#),
+            (
+                "/api/configs/server/s_bad",
+                r#"{"includes":["empty_frag"],"locations":["l1"]}"#,
+            ),
+            (
+                "/api/configs/server/s_dup",
+                r#"{"includes":["srv_addr"],"locations":["l1"]}"#,
+            ),
+            (
+                "/api/configs/stream/st_bad",
+                r#"{"includes":["empty_frag"],"upstream":"u_inc"}"#,
+            ),
+        ] {
+            let (code, body) = post(&admin, path, payload).await;
+            assert_eq!(400, code, "{path}: {body}");
+        }
+
+        let stored = manager
+            .load_all()
+            .await
+            .unwrap()
+            .to_running_config(pingap_config::MissingReference::Refuse)
+            .unwrap();
+        assert_eq!(
+            vec!["127.0.0.1:9001".to_string()],
+            stored.upstreams["u_inc2"].addrs
+        );
+        assert_eq!("127.0.0.1:18081", stored.servers["s_inc2"].addr);
+        assert_eq!("127.0.0.1:19091", stored.streams["st_inc2"].addr);
+    }
+
+    #[tokio::test]
+    async fn test_readonly_masks_referenced_in_get_config_and_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pingap.toml");
+        std::fs::write(
+            &file,
+            r#"
+[basic]
+name = "ref-mask-gw"
+error_template = "resolved-env-ref-secret"
+
+[upstreams.u1]
+addrs = ["127.0.0.1:9001"]
+sni = "resolved-env-ref-secret"
+"#,
+        )
+        .unwrap();
+        let b64 = pingap_util::base64_encode;
+        let (admin, manager) = new_admin_on(
+            &file,
+            &format!(
+                "authorizations = [\"{}\"]\nreadonly_authorizations = [\"{}\"]",
+                b64("alice:pw-a"),
+                b64("bob:pw-b"),
+            ),
+        );
+        let mut current = manager
+            .load_all()
+            .await
+            .unwrap()
+            .to_pingap_config(true)
+            .unwrap();
+        current
+            .referenced
+            .insert("resolved-env-ref-secret".to_string());
+        manager.set_current_config(current);
+
+        let rw_auth = signed("alice", "pw-a");
+        let ro_auth = signed("bob", "pw-b");
+
+        let (snap_code, _) = answer(
+            &admin,
+            "127.0.0.1:3018",
+            &format!(
+                "POST /api/configs/snapshots HTTP/1.1\r\nAuthorization: {rw_auth}\r\nContent-Length: 2\r\n\r\n{{}}"
+            ),
+        )
+        .await;
+        assert_eq!(200, snap_code);
+
+        for path in [
+            "/api/configs",
+            "/api/configs/full",
+            "/api/configs/basic/basic",
+            "/api/configs/upstream",
+            "/api/configs/upstream/u1",
+            "/api/configs/snapshots",
+        ] {
+            let (ro_code, ro_body) = answer(
+                &admin,
+                "127.0.0.1:3018",
+                &format!(
+                    "GET {path} HTTP/1.1\r\nAuthorization: {ro_auth}\r\n\r\n"
+                ),
+            )
+            .await;
+            assert_eq!(200, ro_code, "{path}: {ro_body}");
+            assert_eq!(
+                false,
+                ro_body.contains("resolved-env-ref-secret"),
+                "RO leaked referenced secret on {path}: {ro_body}"
+            );
+            assert_eq!(
+                true,
+                ro_body.contains("crc32:"),
+                "RO missing crc32 mask on {path}: {ro_body}"
+            );
+
+            let (rw_code, rw_body) = answer(
+                &admin,
+                "127.0.0.1:3018",
+                &format!(
+                    "GET {path} HTTP/1.1\r\nAuthorization: {rw_auth}\r\n\r\n"
+                ),
+            )
+            .await;
+            assert_eq!(200, rw_code, "{path}: {rw_body}");
+            assert_eq!(
+                true,
+                rw_body.contains("resolved-env-ref-secret"),
+                "RW should see raw value on {path}: {rw_body}"
+            );
+        }
     }
 }

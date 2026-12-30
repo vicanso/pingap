@@ -428,9 +428,11 @@ pub use reference::{
     entry_has_reference, is_reference,
 };
 pub use secrets::{
-    is_secret_key, mask_category_toml_value, mask_pingap_config, mask_secrets,
-    mask_snapshot_toml, mask_uri_query_secrets, masked_toml, strip_json_nulls,
-    unmask_and_verify_document_secrets, unmask_and_verify_entry_secrets,
+    is_secret_key, mask_category_toml_value, mask_pingap_config,
+    mask_pingap_config_with_referenced, mask_secrets, mask_snapshot_toml,
+    mask_snapshot_toml_with_referenced, mask_uri_query_secrets, masked_toml,
+    strip_json_nulls, unmask_and_verify_document_secrets,
+    unmask_and_verify_entry_secrets,
 };
 pub use storage::*;
 pub use unknown::known_keys_for_category;

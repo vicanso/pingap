@@ -25,6 +25,7 @@ etcd-client = { workspace = true }
 glob = { workspace = true }
 hex = { workspace = true }
 http = { workspace = true }
+parking_lot = { workspace = true }
 pingap-core = { workspace = true }
 pingap-discovery = { workspace = true }
 pingap-util = { workspace = true }

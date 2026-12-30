@@ -475,7 +475,11 @@ fn mask_section_entries(
         {
             return Value::String(mask_storage_value(raw, referenced));
         }
-        return mask_value("", value, false);
+        let mut cloned = value.clone();
+        if !referenced.is_empty() {
+            mask_referenced(&mut cloned, referenced);
+        }
+        return mask_value("", &cloned, false);
     };
     let masked = entries
         .iter()
@@ -490,7 +494,11 @@ fn mask_section_entries(
                     other => mask_value(name, other, false),
                 }
             } else {
-                mask_value(name, entry, false)
+                let mut cloned = entry.clone();
+                if !referenced.is_empty() {
+                    mask_referenced(&mut cloned, referenced);
+                }
+                mask_value(name, &cloned, false)
             };
             (name.clone(), masked_entry)
         })
@@ -498,17 +506,24 @@ fn mask_section_entries(
     Value::Table(masked)
 }
 
-fn mask_snapshot_table(table: &Table) -> Table {
-    let empty = HashSet::new();
+fn mask_snapshot_table(table: &Table, referenced: &HashSet<String>) -> Table {
     table
         .iter()
         .map(|(section, value)| {
             let masked = match snapshot_section_category(section) {
                 Some(Category::Basic) => {
-                    mask_category_toml_value(Category::Basic, value, &empty)
+                    mask_category_toml_value(Category::Basic, value, referenced)
                 },
-                Some(category) => mask_section_entries(category, value, &empty),
-                None => mask_value(section, value, false),
+                Some(category) => {
+                    mask_section_entries(category, value, referenced)
+                },
+                None => {
+                    let mut cloned = value.clone();
+                    if !referenced.is_empty() {
+                        mask_referenced(&mut cloned, referenced);
+                    }
+                    mask_value(section, &cloned, false)
+                },
             };
             (section.clone(), masked)
         })
@@ -587,14 +602,22 @@ where
 }
 
 /// Masks secrets in a full-config snapshot TOML document for read-only display,
-/// resolving `includes` where possible and falling back to table-level masking.
+/// falling back to table-level masking without expanding `includes`.
 pub fn mask_snapshot_toml(raw_toml: &str) -> String {
+    mask_snapshot_toml_with_referenced(raw_toml, &HashSet::new())
+}
+
+/// Masks secrets in a full-config snapshot TOML document for read-only display,
+/// masking both credential keys/URLs and any resolved `$ENV:`/`$FILE:` values
+/// in `referenced` without expanding `includes`.
+pub fn mask_snapshot_toml_with_referenced(
+    raw_toml: &str,
+    referenced: &HashSet<String>,
+) -> String {
     if let Ok(parsed) = crate::PingapTomlConfig::from_toml(raw_toml)
-        && let Ok(conf) = parsed
-            .to_pingap_config(false)
-            .or_else(|_| parsed.to_pingap_config(true))
+        && let Ok(conf) = parsed.to_pingap_config(false)
     {
-        let masked = mask_pingap_config(&conf);
+        let masked = mask_pingap_config_with_referenced(&conf, referenced);
         if let Ok(raw) = toml::to_string_pretty(&masked) {
             return pingap_util::toml_omit_empty_value(&raw).unwrap_or(raw);
         }
@@ -602,7 +625,7 @@ pub fn mask_snapshot_toml(raw_toml: &str) -> String {
     let Ok(table) = toml::from_str::<Table>(raw_toml) else {
         return String::new();
     };
-    let masked = mask_snapshot_table(&table);
+    let masked = mask_snapshot_table(&table, referenced);
     toml::to_string_pretty(&masked).unwrap_or_else(|_| masked.to_string())
 }
 
@@ -610,7 +633,25 @@ pub fn mask_snapshot_toml(raw_toml: &str) -> String {
 /// auth header, storage secret fragment, and `$ENV`/`$FILE` `referenced`
 /// value replaced by its `crc32:` checksum.
 pub fn mask_pingap_config(conf: &PingapConfig) -> PingapConfig {
-    let referenced = &conf.referenced;
+    mask_pingap_config_with_referenced(conf, &HashSet::new())
+}
+
+/// Returns a copy of `conf` with every secret, PEM key/cert, URL credential,
+/// auth header, storage secret fragment, and any `$ENV`/`$FILE` value in
+/// `conf.referenced` or `referenced` replaced by its `crc32:` checksum.
+pub fn mask_pingap_config_with_referenced(
+    conf: &PingapConfig,
+    referenced: &HashSet<String>,
+) -> PingapConfig {
+    let merged: HashSet<String>;
+    let effective_ref = if referenced.is_empty() {
+        &conf.referenced
+    } else if conf.referenced.is_empty() {
+        referenced
+    } else {
+        merged = conf.referenced.union(referenced).cloned().collect();
+        &merged
+    };
     let plugins = conf
         .plugins
         .iter()
@@ -618,7 +659,7 @@ pub fn mask_pingap_config(conf: &PingapConfig) -> PingapConfig {
             let masked = mask_category_toml_value(
                 Category::Plugin,
                 &Value::Table(plugin.clone()),
-                referenced,
+                effective_ref,
             );
             let table = match masked {
                 Value::Table(table) => table,
@@ -629,26 +670,30 @@ pub fn mask_pingap_config(conf: &PingapConfig) -> PingapConfig {
         .collect();
 
     PingapConfig {
-        basic: mask_typed_entry(Category::Basic, &conf.basic, referenced),
+        basic: mask_typed_entry(Category::Basic, &conf.basic, effective_ref),
         upstreams: mask_typed_map(
             Category::Upstream,
             &conf.upstreams,
-            referenced,
+            effective_ref,
         ),
         locations: mask_typed_map(
             Category::Location,
             &conf.locations,
-            referenced,
+            effective_ref,
         ),
-        servers: mask_typed_map(Category::Server, &conf.servers, referenced),
-        streams: mask_typed_map(Category::Stream, &conf.streams, referenced),
+        servers: mask_typed_map(Category::Server, &conf.servers, effective_ref),
+        streams: mask_typed_map(Category::Stream, &conf.streams, effective_ref),
         plugins,
         certificates: mask_typed_map(
             Category::Certificate,
             &conf.certificates,
-            referenced,
+            effective_ref,
         ),
-        storages: mask_typed_map(Category::Storage, &conf.storages, referenced),
+        storages: mask_typed_map(
+            Category::Storage,
+            &conf.storages,
+            effective_ref,
+        ),
         referenced: HashSet::new(),
     }
 }
@@ -2339,5 +2384,68 @@ secret = "storage-aes-secret"
         assert_eq!(true, frag_val.contains("read_timeout"), "{frag_val}");
         assert_eq!(true, frag_val.contains("crc32:"), "{frag_val}");
         assert_eq!(false, frag_val.contains("frag-secret"), "{frag_val}");
+    }
+
+    #[test]
+    fn test_mask_with_referenced_and_no_includes_expansion() {
+        let with_inc = r#"
+[basic]
+error_template = "resolved-env-val"
+
+[storages.pool]
+category = "config"
+value = 'addrs = ["127.0.0.1:9001"]'
+
+[upstreams.u_inc]
+includes = ["pool"]
+sni = "resolved-env-val"
+
+[streams.st_inc]
+addr = "127.0.0.1:5300"
+remark = "resolved-env-val"
+"#;
+        let referenced = HashSet::from(["resolved-env-val".to_string()]);
+        let unexpanded = crate::PingapTomlConfig::from_toml(with_inc)
+            .unwrap()
+            .to_pingap_config(false)
+            .unwrap();
+        let masked_cfg =
+            mask_pingap_config_with_referenced(&unexpanded, &referenced);
+        assert_eq!(
+            true,
+            masked_cfg
+                .basic
+                .error_template
+                .as_deref()
+                .is_some_and(|v| v.starts_with("crc32:"))
+        );
+        assert_eq!(
+            true,
+            masked_cfg.upstreams["u_inc"]
+                .sni
+                .as_deref()
+                .is_some_and(|v| v.starts_with("crc32:"))
+        );
+        assert_eq!(
+            true,
+            masked_cfg.streams["st_inc"]
+                .remark
+                .as_deref()
+                .is_some_and(|v| v.starts_with("crc32:"))
+        );
+
+        let snap_masked =
+            mask_snapshot_toml_with_referenced(with_inc, &referenced);
+        assert_eq!(false, snap_masked.contains("resolved-env-val"));
+        assert_eq!(true, snap_masked.contains(r#"includes = ["pool"]"#));
+        assert_eq!(true, snap_masked.contains("crc32:"));
+
+        // Fallback path (unrelated invalid section) also masks `referenced`.
+        let broken =
+            format!("{with_inc}\n[locations.bad]\nweight = \"oops\"\n");
+        let broken_masked =
+            mask_snapshot_toml_with_referenced(&broken, &referenced);
+        assert_eq!(false, broken_masked.contains("resolved-env-val"));
+        assert_eq!(true, broken_masked.contains("crc32:"));
     }
 }
