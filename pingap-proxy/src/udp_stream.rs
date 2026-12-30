@@ -103,8 +103,11 @@ fn try_recv_connected_udp(
     }
 }
 const UDP_SESSION_SHARDS: usize = 16;
+const RECENT_FAILED_TTL_MS: u64 = 5_000;
+const MAX_RECENT_FAILED_PER_SHARD: usize = 256;
 const GATE_CLOSED_BIT: u64 = 1u64 << 63;
-const GATE_COUNT_MASK: u64 = !GATE_CLOSED_BIT;
+const GATE_CLEAN_CLOSE_BIT: u64 = 1u64 << 62;
+const GATE_COUNT_MASK: u64 = !(GATE_CLOSED_BIT | GATE_CLEAN_CLOSE_BIT);
 
 thread_local! {
     static UDP_SCRATCH_BUF: RefCell<Option<Box<[u8; MAX_UDP_DATAGRAM_SIZE]>>> =
@@ -558,12 +561,22 @@ impl UdpSessionGate {
                 if count == 0 {
                     return None;
                 }
-                Some((cur & GATE_CLOSED_BIT) | (count - 1))
+                let flags = cur & (GATE_CLOSED_BIT | GATE_CLEAN_CLOSE_BIT);
+                Some(flags | (count - 1))
             });
     }
 
     fn close(&self) {
         self.0.fetch_or(GATE_CLOSED_BIT, Ordering::AcqRel);
+    }
+
+    fn close_clean(&self) {
+        let _ = self
+            .0
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                ((cur & GATE_CLOSED_BIT) == 0)
+                    .then_some(cur | GATE_CLOSED_BIT | GATE_CLEAN_CLOSE_BIT)
+            });
     }
 
     fn try_close_on_responses(
@@ -575,15 +588,22 @@ impl UdpSessionGate {
         let received = u64::from(responses_received);
         self.0
             .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                if (cur & GATE_CLOSED_BIT) != 0 {
+                    return None;
+                }
                 let reqs = cur & GATE_COUNT_MASK;
                 let limit = expected.saturating_mul(reqs);
                 if received >= limit {
-                    Some(cur | GATE_CLOSED_BIT)
+                    Some(cur | GATE_CLOSED_BIT | GATE_CLEAN_CLOSE_BIT)
                 } else {
                     None
                 }
             })
             .is_ok()
+    }
+
+    fn is_clean_closed(&self) -> bool {
+        (self.0.load(Ordering::Acquire) & GATE_CLEAN_CLOSE_BIT) != 0
     }
 
     #[cfg(test)]
@@ -609,10 +629,22 @@ struct UdpSessionHandle {
     gate: UdpSessionGate,
     aborted_upstream_error: AtomicBool,
     abort_notify: Notify,
+    active_guard: Mutex<Option<ActiveConnectionGuard>>,
+}
+
+struct RecentFailedBackend {
+    upstream_name: String,
+    backend_str: Arc<str>,
+    failed_at_ms: u64,
+}
+
+struct UdpShardState {
+    sessions: AHashMap<SocketAddr, Arc<UdpSessionHandle>>,
+    recent_failed: AHashMap<SocketAddr, RecentFailedBackend>,
 }
 
 #[repr(align(128))]
-struct UdpSessionShard(Mutex<AHashMap<SocketAddr, Arc<UdpSessionHandle>>>);
+struct UdpSessionShard(Mutex<UdpShardState>);
 
 struct UdpSessionMap {
     shards: [UdpSessionShard; UDP_SESSION_SHARDS],
@@ -624,7 +656,10 @@ impl UdpSessionMap {
     fn new() -> Self {
         Self {
             shards: std::array::from_fn(|_| {
-                UdpSessionShard(Mutex::new(AHashMap::new()))
+                UdpSessionShard(Mutex::new(UdpShardState {
+                    sessions: AHashMap::new(),
+                    recent_failed: AHashMap::new(),
+                }))
             }),
             count: AtomicUsize::new(0),
             hash_builder: ahash::RandomState::new(),
@@ -638,7 +673,12 @@ impl UdpSessionMap {
 
     fn get(&self, client_addr: SocketAddr) -> Option<Arc<UdpSessionHandle>> {
         let idx = self.shard_index(client_addr);
-        self.shards[idx].0.lock().get(&client_addr).cloned()
+        self.shards[idx]
+            .0
+            .lock()
+            .sessions
+            .get(&client_addr)
+            .cloned()
     }
 
     fn try_reserve(&self, max_sessions: Option<usize>) -> bool {
@@ -664,27 +704,80 @@ impl UdpSessionMap {
     ) -> bool {
         let idx = self.shard_index(client_addr);
         let mut shard = self.shards[idx].0.lock();
-        if shard.contains_key(&client_addr) {
-            shard.insert(client_addr, handle);
+        shard.recent_failed.remove(&client_addr);
+        if shard.sessions.contains_key(&client_addr) {
+            shard.sessions.insert(client_addr, handle);
             return true;
         }
         if !self.try_reserve(max_sessions) {
             return false;
         }
-        shard.insert(client_addr, handle);
+        shard.sessions.insert(client_addr, handle);
         true
     }
 
     fn remove(&self, client_addr: SocketAddr, session_id: u64) -> bool {
+        self.remove_and_record_failed(client_addr, session_id, None)
+    }
+
+    fn remove_and_record_failed(
+        &self,
+        client_addr: SocketAddr,
+        session_id: u64,
+        failed: Option<(String, Arc<str>)>,
+    ) -> bool {
         let idx = self.shard_index(client_addr);
         let mut shard = self.shards[idx].0.lock();
-        if shard.get(&client_addr).is_some_and(|s| s.id == session_id) {
-            shard.remove(&client_addr);
-            self.count.fetch_sub(1, Ordering::AcqRel);
-            true
-        } else {
-            false
+        if !shard
+            .sessions
+            .get(&client_addr)
+            .is_some_and(|s| s.id == session_id)
+        {
+            return false;
         }
+        shard.sessions.remove(&client_addr);
+        self.count.fetch_sub(1, Ordering::AcqRel);
+        if let Some((upstream_name, backend_str)) = failed {
+            let now = monotonic_ms();
+            if shard.recent_failed.len() >= MAX_RECENT_FAILED_PER_SHARD {
+                shard.recent_failed.retain(|_, entry| {
+                    now.saturating_sub(entry.failed_at_ms)
+                        <= RECENT_FAILED_TTL_MS
+                });
+                if shard.recent_failed.len() >= MAX_RECENT_FAILED_PER_SHARD
+                    && let Some(&evict_key) = shard.recent_failed.keys().next()
+                {
+                    shard.recent_failed.remove(&evict_key);
+                }
+            }
+            shard.recent_failed.insert(
+                client_addr,
+                RecentFailedBackend {
+                    upstream_name,
+                    backend_str,
+                    failed_at_ms: now,
+                },
+            );
+        }
+        true
+    }
+
+    fn take_recent_failed(
+        &self,
+        client_addr: SocketAddr,
+    ) -> Option<(String, Arc<str>)> {
+        let idx = self.shard_index(client_addr);
+        let entry = self.shards[idx]
+            .0
+            .lock()
+            .recent_failed
+            .remove(&client_addr)?;
+        if monotonic_ms().saturating_sub(entry.failed_at_ms)
+            > RECENT_FAILED_TTL_MS
+        {
+            return None;
+        }
+        Some((entry.upstream_name, entry.backend_str))
     }
 
     #[cfg(test)]
@@ -695,7 +788,11 @@ impl UdpSessionMap {
     #[cfg(test)]
     fn contains_key(&self, client_addr: SocketAddr) -> bool {
         let idx = self.shard_index(client_addr);
-        self.shards[idx].0.lock().contains_key(&client_addr)
+        self.shards[idx]
+            .0
+            .lock()
+            .sessions
+            .contains_key(&client_addr)
     }
 }
 
@@ -800,7 +897,6 @@ struct SessionReplyArgs {
     session: Arc<UdpSessionHandle>,
     lease: L4SessionLease,
     initial_runtime: Arc<StreamRuntime>,
-    _active_guard: ActiveConnectionGuard,
     shutdown: ShutdownWatch,
 }
 
@@ -860,6 +956,7 @@ fn record_delivered_reply(
             .try_close_on_responses(*counters.responses_received, max)
     });
     if reached_limit {
+        drop(args.session.active_guard.lock().take());
         args.state.remove_session(args.client_addr, args.session.id);
         ReplyWaitOutcome::Done("ok")
     } else {
@@ -1135,7 +1232,7 @@ async fn run_udp_session_replies(mut args: SessionReplyArgs) {
                     sleep.as_mut().reset(deadline);
                     continue;
                 }
-                args.session.gate.close();
+                args.session.gate.close_clean();
                 break idle_finish_result(shutting_down, responses_received, expected_responses);
             },
             _ = args.shutdown.changed(), if !shutting_down => {
@@ -1164,8 +1261,27 @@ async fn run_udp_session_replies(mut args: SessionReplyArgs) {
         }
     };
 
-    args.session.gate.close();
-    args.state.remove_session(args.client_addr, args.session.id);
+    if result == "upstream_error" {
+        args.session.gate.close();
+    } else {
+        args.session.gate.close_clean();
+    }
+    drop(args.session.active_guard.lock().take());
+    let was_aborted = args
+        .session
+        .aborted_upstream_error
+        .swap(true, Ordering::AcqRel);
+    let failed = (result == "upstream_error" && !was_aborted).then(|| {
+        (
+            args.session.upstream_name.clone(),
+            args.session.backend_str.clone(),
+        )
+    });
+    args.state.sessions.remove_and_record_failed(
+        args.client_addr,
+        args.session.id,
+        failed,
+    );
     let runtime = args
         .state
         .stream_provider
@@ -1214,9 +1330,39 @@ struct UdpInboundPacket<'a> {
     payload: &'a [u8],
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ForwardSessionOutcome {
+    Forwarded,
+    Redial { exclude_backend: Option<Arc<str>> },
+}
+
 impl UdpListenerState {
     fn remove_session(&self, client_addr: SocketAddr, session_id: u64) {
         self.sessions.remove(client_addr, session_id);
+    }
+
+    fn should_exclude_failed_backend(
+        &self,
+        runtime: &StreamRuntime,
+        upstream_name: &str,
+    ) -> bool {
+        let has_fallback = !runtime.fallback_upstream.is_empty()
+            && runtime.fallback_upstream != upstream_name;
+        let multi_backend = self
+            .upstream_provider
+            .get(upstream_name)
+            .is_some_and(|up| up.backend_count() > 1);
+        multi_backend || has_fallback
+    }
+
+    fn redial_exclude_backend(
+        &self,
+        runtime: &StreamRuntime,
+        upstream_name: &str,
+        backend_str: &Arc<str>,
+    ) -> Option<Arc<str>> {
+        self.should_exclude_failed_backend(runtime, upstream_name)
+            .then(|| backend_str.clone())
     }
 
     fn record_immediate_session(&self, info: ImmediateSession<'_>) {
@@ -1249,7 +1395,8 @@ impl UdpListenerState {
         session: Arc<UdpSessionHandle>,
         client_addr: SocketAddr,
         payload: &[u8],
-    ) -> bool {
+        runtime: &StreamRuntime,
+    ) -> ForwardSessionOutcome {
         let header_len = session.proxy_header.as_ref().map_or(0, |h| h.len());
         if header_len + payload.len() > max_udp_payload(session.backend_addr) {
             debug!(
@@ -1259,13 +1406,30 @@ impl UdpListenerState {
                 len = header_len + payload.len(),
                 "udp session payload exceeds backend max payload, dropping datagram"
             );
-            return true;
+            return ForwardSessionOutcome::Forwarded;
         }
         session
             .last_activity_ms
             .store(monotonic_ms(), Ordering::Release);
         if !session.gate.try_increment() {
-            return false;
+            drop(session.active_guard.lock().take());
+            self.remove_session(client_addr, session.id);
+            if session.gate.is_clean_closed() {
+                return ForwardSessionOutcome::Redial {
+                    exclude_backend: None,
+                };
+            }
+            session
+                .aborted_upstream_error
+                .store(true, Ordering::Release);
+            session.abort_notify.notify_one();
+            return ForwardSessionOutcome::Redial {
+                exclude_backend: self.redial_exclude_backend(
+                    runtime,
+                    &session.upstream_name,
+                    &session.backend_str,
+                ),
+            };
         }
         if let Err(err) = send_udp_payload(
             &session.upstream_sock,
@@ -1284,7 +1448,7 @@ impl UdpListenerState {
                     error = %err,
                     "udp session send rejected oversized datagram, dropping"
                 );
-                return true;
+                return ForwardSessionOutcome::Forwarded;
             }
             debug!(
                 target: LOG_TARGET,
@@ -1301,12 +1465,16 @@ impl UdpListenerState {
                 .aborted_upstream_error
                 .store(true, Ordering::Release);
             session.gate.close();
+            drop(session.active_guard.lock().take());
             self.remove_session(client_addr, session.id);
             session.abort_notify.notify_one();
-            // Let `run_udp_session_replies` wake and drop `_active_guard` /
-            // `L4SessionLease` before `handle_new_session` acquires a new slot.
-            tokio::task::yield_now().await;
-            return false;
+            return ForwardSessionOutcome::Redial {
+                exclude_backend: self.redial_exclude_backend(
+                    runtime,
+                    &session.upstream_name,
+                    &session.backend_str,
+                ),
+            };
         }
         session
             .tx_bytes
@@ -1314,13 +1482,14 @@ impl UdpListenerState {
         session
             .last_activity_ms
             .store(monotonic_ms(), Ordering::Release);
-        true
+        ForwardSessionOutcome::Forwarded
     }
 
     async fn handle_new_session(
         &self,
         pkt: UdpInboundPacket<'_>,
         runtime: Arc<StreamRuntime>,
+        exclude_backend: Option<&str>,
     ) {
         let client_addr = pkt.client_addr;
         let payload = pkt.payload;
@@ -1367,6 +1536,7 @@ impl UdpListenerState {
                 client_addr,
                 local_addr: local_dst.or(listener_local),
                 initial_datagram: payload,
+                exclude_backend,
                 shutdown,
             },
         )
@@ -1424,6 +1594,7 @@ impl UdpListenerState {
             gate: UdpSessionGate::new(1),
             aborted_upstream_error: AtomicBool::new(false),
             abort_notify: Notify::new(),
+            active_guard: Mutex::new(Some(active_guard)),
         });
         if !self
             .sessions
@@ -1442,7 +1613,6 @@ impl UdpListenerState {
             session: handle,
             lease,
             initial_runtime: runtime,
-            _active_guard: active_guard,
             shutdown: shutdown.clone(),
         }));
     }
@@ -1477,13 +1647,32 @@ impl UdpListenerState {
             });
             return;
         }
-        if let Some(session) = self.sessions.get(client_addr)
-            && self
-                .forward_existing_session(session, client_addr, payload)
-                .await
+        let exclude_backend = if let Some(session) =
+            self.sessions.get(client_addr)
         {
-            return;
-        }
+            match self
+                .forward_existing_session(
+                    session,
+                    client_addr,
+                    payload,
+                    &runtime,
+                )
+                .await
+            {
+                ForwardSessionOutcome::Forwarded => return,
+                ForwardSessionOutcome::Redial { exclude_backend } => {
+                    self.sessions.take_recent_failed(client_addr);
+                    exclude_backend
+                },
+            }
+        } else {
+            self.sessions.take_recent_failed(client_addr).and_then(
+                |(upstream_name, backend)| {
+                    self.should_exclude_failed_backend(&runtime, &upstream_name)
+                        .then_some(backend)
+                },
+            )
+        };
         self.handle_new_session(
             UdpInboundPacket {
                 listener,
@@ -1494,6 +1683,7 @@ impl UdpListenerState {
                 payload,
             },
             runtime,
+            exclude_backend.as_deref(),
         )
         .await;
     }
@@ -2674,6 +2864,10 @@ mod tests {
             gate: UdpSessionGate::new(1),
             aborted_upstream_error: AtomicBool::new(false),
             abort_notify: Notify::new(),
+            active_guard: Mutex::new(try_acquire_connection(
+                &state.active_sessions,
+                None,
+            )),
         });
         assert_eq!(
             true,
@@ -2689,9 +2883,7 @@ mod tests {
             client_addr,
             session: handle.clone(),
             lease: L4SessionLease::for_test(peer, 1),
-            initial_runtime: runtime,
-            _active_guard: try_acquire_connection(&state.active_sessions, None)
-                .unwrap(),
+            initial_runtime: runtime.clone(),
             shutdown,
         };
 
@@ -2721,12 +2913,13 @@ mod tests {
         // Oversized client payload to IPv4 backend on existing session must also
         // drop without incrementing requests_sent or closing the session.
         assert_eq!(
-            true,
+            ForwardSessionOutcome::Forwarded,
             state
                 .forward_existing_session(
                     handle.clone(),
                     client_addr,
                     &reply_buf[..65_520],
+                    &runtime,
                 )
                 .await
         );
@@ -2735,12 +2928,13 @@ mod tests {
 
         // Subsequent valid client datagram still forwards on the existing session.
         assert_eq!(
-            true,
+            ForwardSessionOutcome::Forwarded,
             state
                 .forward_existing_session(
                     handle.clone(),
                     client_addr,
                     b"follow-up",
+                    &runtime,
                 )
                 .await
         );
@@ -3524,6 +3718,7 @@ mod tests {
                 gate: UdpSessionGate::new(1),
                 aborted_upstream_error: AtomicBool::new(false),
                 abort_notify: Notify::new(),
+                active_guard: Mutex::new(None),
             })
         };
 
@@ -3554,7 +3749,7 @@ mod tests {
         assert_eq!(16, active.len());
         assert_eq!(16, map.len());
         let shard_sum: usize =
-            map.shards.iter().map(|s| s.0.lock().len()).sum();
+            map.shards.iter().map(|s| s.0.lock().sessions.len()).sum();
         assert_eq!(16, shard_sum);
 
         // Overwriting an existing key succeeds at saturation without inflating count,
@@ -3592,7 +3787,20 @@ mod tests {
         assert_eq!(false, gate.try_close_on_responses(3, 2));
         assert_eq!(true, gate.try_close_on_responses(4, 2));
         assert_eq!(true, gate.is_closed());
+        assert_eq!(true, gate.is_clean_closed());
         assert_eq!(false, gate.try_increment());
+
+        let clean_gate = UdpSessionGate::new(1);
+        clean_gate.close_clean();
+        assert_eq!(true, clean_gate.is_closed());
+        assert_eq!(true, clean_gate.is_clean_closed());
+
+        // Non-clean close must not become clean on subsequent `close_clean()`.
+        let err_gate = UdpSessionGate::new(1);
+        err_gate.close();
+        err_gate.close_clean();
+        assert_eq!(true, err_gate.is_closed());
+        assert_eq!(false, err_gate.is_clean_closed());
 
         // Concurrent increments vs close remain consistent with final requests_sent.
         let race_gate = Arc::new(UdpSessionGate::new(1));
@@ -3610,6 +3818,7 @@ mod tests {
         race_gate.close();
         let extra = t_inc.join().unwrap();
         assert_eq!(true, race_gate.is_closed());
+        assert_eq!(false, race_gate.is_clean_closed());
         assert_eq!(1 + extra, race_gate.requests_sent());
         assert_eq!(false, race_gate.try_increment());
     }
@@ -3913,6 +4122,7 @@ mod tests {
                     client_addr,
                     local_addr: Some(listener_local),
                     initial_datagram: b"hello",
+                    exclude_backend: None,
                     shutdown: &shutdown_rx,
                 },
             )
@@ -3940,6 +4150,7 @@ mod tests {
                     client_addr,
                     local_addr: Some(listener_local),
                     initial_datagram: &huge,
+                    exclude_backend: None,
                     shutdown: &shutdown_rx,
                 },
             )
@@ -4057,6 +4268,7 @@ mod tests {
             gate: UdpSessionGate::new(1),
             aborted_upstream_error: AtomicBool::new(false),
             abort_notify: Notify::new(),
+            active_guard: Mutex::new(None),
         });
         let handle2 = Arc::new(UdpSessionHandle {
             id: 2,
@@ -4070,6 +4282,7 @@ mod tests {
             gate: UdpSessionGate::new(1),
             aborted_upstream_error: AtomicBool::new(false),
             abort_notify: Notify::new(),
+            active_guard: Mutex::new(None),
         });
         let c1: SocketAddr = "127.0.0.1:42001".parse().unwrap();
         let c2: SocketAddr = "127.0.0.1:42002".parse().unwrap();
@@ -4252,6 +4465,7 @@ mod tests {
                 client_addr,
                 local_addr: listener_sock.local_addr().ok(),
                 initial_datagram: b"probe",
+                exclude_backend: None,
                 shutdown: &sd_rx,
             },
         )
@@ -4288,6 +4502,10 @@ mod tests {
             gate: UdpSessionGate::new(1),
             aborted_upstream_error: AtomicBool::new(false),
             abort_notify: Notify::new(),
+            active_guard: Mutex::new(try_acquire_connection(
+                &state_ho.active_sessions,
+                None,
+            )),
         });
         let args = SessionReplyArgs {
             state: state_ho.clone(),
@@ -4298,11 +4516,6 @@ mod tests {
             session: handle,
             lease,
             initial_runtime: runtime_ho,
-            _active_guard: try_acquire_connection(
-                &state_ho.active_sessions,
-                None,
-            )
-            .unwrap(),
             shutdown: sd_rx.clone(),
         };
         let mut responses_received = 0u32;
@@ -4483,6 +4696,7 @@ mod tests {
                 client_addr,
                 local_addr: listener_sock.local_addr().ok(),
                 initial_datagram: b"first",
+                exclude_backend: None,
                 shutdown: &sd_rx,
             },
         )
@@ -4523,6 +4737,10 @@ mod tests {
             gate: UdpSessionGate::new(1),
             aborted_upstream_error: AtomicBool::new(false),
             abort_notify: Notify::new(),
+            active_guard: Mutex::new(try_acquire_connection(
+                &state_multi.active_sessions,
+                None,
+            )),
         });
         let args = SessionReplyArgs {
             state: state_multi.clone(),
@@ -4533,11 +4751,6 @@ mod tests {
             session: handle,
             lease,
             initial_runtime: rt_multi,
-            _active_guard: try_acquire_connection(
-                &state_multi.active_sessions,
-                None,
-            )
-            .unwrap(),
             shutdown: sd_rx,
         };
         let mut responses_received = 0u32;
@@ -4717,6 +4930,8 @@ mod tests {
 
         let dead_up = make_upstream("dead_up", &[dead_addr.to_string()], None);
         let peer = dead_up.select_udp_peer(None, &[], false).unwrap();
+        let active_guard =
+            try_acquire_connection(&state.active_sessions, Some(1)).unwrap();
         let handle = Arc::new(UdpSessionHandle {
             id: 1,
             upstream_sock: bad_up_sock,
@@ -4729,6 +4944,7 @@ mod tests {
             gate: UdpSessionGate::new(1),
             aborted_upstream_error: AtomicBool::new(false),
             abort_notify: Notify::new(),
+            active_guard: Mutex::new(Some(active_guard)),
         });
         assert_eq!(
             true,
@@ -4736,8 +4952,6 @@ mod tests {
                 .sessions
                 .try_insert(client_addr, handle.clone(), Some(1))
         );
-        let active_guard =
-            try_acquire_connection(&state.active_sessions, Some(1)).unwrap();
         let (stop_tx, shutdown) = tokio::sync::watch::channel(false);
         state.in_flight_tasks.fetch_add(1, Ordering::AcqRel);
         let reply_task =
@@ -4752,7 +4966,6 @@ mod tests {
                 initial_runtime: Arc::new(
                     StreamRuntime::try_from_conf(&stream_name, &conf).unwrap(),
                 ),
-                _active_guard: active_guard,
                 shutdown: shutdown.clone(),
             }));
 
@@ -4808,5 +5021,528 @@ mod tests {
         )
         .await;
         b2_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_udp_hash_ip_and_single_backend_fallback_exclude_dead_backend_on_redial()
+     {
+        use pingap_config::UpstreamConf;
+
+        // (a) 2-backend primary `[dead_addr, live_addr]` under `algo = "hash:ip"`
+        // where client IP deterministically hashes to `dead_addr` first.
+        let sock_a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sock_b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = sock_a.local_addr().unwrap();
+        let addr_b = sock_b.local_addr().unwrap();
+
+        let hash_up = Arc::new(
+            Upstream::new(
+                "hash_pri",
+                &UpstreamConf {
+                    addrs: vec![addr_a.to_string(), addr_b.to_string()],
+                    algo: Some("hash:ip".to_string()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap(),
+        );
+        let client_hash = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_hash_ip = client_hash.local_addr().unwrap().ip().to_string();
+        let first = hash_up
+            .select_udp_peer(Some(&client_hash_ip), &[], false)
+            .unwrap()
+            .addr_str
+            .to_string();
+        let (dead_addr_a, live_sock) = if first == addr_a.to_string() {
+            drop(sock_a);
+            (addr_a, sock_b)
+        } else {
+            drop(sock_b);
+            (addr_b, sock_a)
+        };
+        let live_task = tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            while let Ok((n, peer)) = live_sock.recv_from(&mut buf).await {
+                let mut reply = b"LIVE:".to_vec();
+                reply.extend_from_slice(&buf[..n]);
+                let _ = live_sock.send_to(&reply, peer).await;
+            }
+        });
+
+        let mut map_hash = AHashMap::new();
+        map_hash.insert("hash_pri".to_string(), hash_up);
+        let conf_hash = StreamConf {
+            addr: "127.0.0.1:0".to_string(),
+            protocol: Some("udp".to_string()),
+            upstream: Some("hash_pri".to_string()),
+            idle_timeout: Some(Duration::from_secs(10)),
+            ..Default::default()
+        };
+        let sock_proxy_a =
+            bind_udp_socket("127.0.0.1:0".parse().unwrap(), true).unwrap();
+        let (proxy_hash_addr, stop_hash, _, task_hash) = spawn_udp_proxy(
+            "udp-hash-redial",
+            StaticStreams::new("udp-hash-redial", &conf_hash),
+            Arc::new(StaticUpstreams(map_hash)),
+            sock_proxy_a,
+        );
+
+        // Datagram 1 dials `dead_addr_a` (deterministically chosen by `hash:ip`);
+        // wait briefly so ICMP ECONNREFUSED arrives and tears down the dead
+        // session (or leaves SO_ERROR pending), then Datagram 2 must exclude
+        // `dead_addr_a` and succeed via `live_addr`.
+        client_hash
+            .send_to(b"msg-1", proxy_hash_addr)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        client_hash
+            .send_to(b"msg-2", proxy_hash_addr)
+            .await
+            .unwrap();
+        let mut buf = [0u8; 128];
+        let (n, _) = tokio::time::timeout(
+            Duration::from_secs(1),
+            client_hash.recv_from(&mut buf),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(b"LIVE:msg-2", &buf[..n]);
+        let _ = dead_addr_a;
+        let _ = stop_hash.send(true);
+        let _ = task_hash.await;
+        live_task.abort();
+
+        // (b) 1-backend primary `[dead_addr]` + `fallback_upstream = [live_fallback]`:
+        // second datagram excludes `dead_addr` and fails over to `fallback_upstream`.
+        let dead_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr_b = dead_sock.local_addr().unwrap();
+        drop(dead_sock);
+        let (fb_addr, _fb_rx, fb_task) = spawn_tagged_udp_echo(b"FB:").await;
+        let mut map_fb = AHashMap::new();
+        map_fb.insert(
+            "pri_single".to_string(),
+            make_upstream("pri_single", &[dead_addr_b.to_string()], None),
+        );
+        map_fb.insert(
+            "fb_single".to_string(),
+            make_upstream("fb_single", &[fb_addr.to_string()], None),
+        );
+        let conf_fb = StreamConf {
+            addr: "127.0.0.1:0".to_string(),
+            protocol: Some("udp".to_string()),
+            upstream: Some("pri_single".to_string()),
+            fallback_upstream: Some("fb_single".to_string()),
+            idle_timeout: Some(Duration::from_secs(10)),
+            ..Default::default()
+        };
+        let sock_proxy_b =
+            bind_udp_socket("127.0.0.1:0".parse().unwrap(), true).unwrap();
+        let (proxy_fb_addr, stop_fb, _, task_fb) = spawn_udp_proxy(
+            "udp-single-fb",
+            StaticStreams::new("udp-single-fb", &conf_fb),
+            Arc::new(StaticUpstreams(map_fb)),
+            sock_proxy_b,
+        );
+
+        let client_fb = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client_fb.send_to(b"probe-1", proxy_fb_addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        client_fb.send_to(b"probe-2", proxy_fb_addr).await.unwrap();
+        let (n_fb, _) = tokio::time::timeout(
+            Duration::from_secs(1),
+            client_fb.recv_from(&mut buf),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(b"FB:probe-2", &buf[..n_fb]);
+
+        let _ = stop_fb.send(true);
+        let _ = task_fb.await;
+        fb_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_udp_dead_session_releases_max_connections_synchronously() {
+        use pingap_config::UpstreamConf;
+
+        let (live_addr, _live_rx, live_task) =
+            spawn_tagged_udp_echo(b"REPLACED:").await;
+        let dead_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_sock.local_addr().unwrap();
+        drop(dead_sock);
+
+        let up = Arc::new(
+            Upstream::new(
+                "udp_sync_slot",
+                &UpstreamConf {
+                    addrs: vec![dead_addr.to_string(), live_addr.to_string()],
+                    algo: Some("hash:ip".to_string()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap(),
+        );
+        let mut up_map = AHashMap::new();
+        up_map.insert("udp_sync_slot".to_string(), up);
+
+        let (log_tx, mut log_rx) = tokio::sync::mpsc::channel(8);
+        let stream_name = format!("udp-sync-guard-{}", std::process::id());
+        let conf = StreamConf {
+            addr: "127.0.0.1:0".to_string(),
+            protocol: Some("udp".to_string()),
+            upstream: Some("udp_sync_slot".to_string()),
+            max_connections: Some(1),
+            idle_timeout: Some(Duration::from_secs(30)),
+            access_log: Some("{stream} {result}".to_string()),
+            ..Default::default()
+        };
+        let state = UdpListenerState {
+            name: stream_name.clone(),
+            reuse_port: true,
+            stream_provider: StaticStreams::new(&stream_name, &conf),
+            upstream_provider: Arc::new(StaticUpstreams(up_map)),
+            access_logger: Arc::new(ArcSwap::from_pointee(
+                ActiveAccessLogger {
+                    sink_key: None,
+                    to_application: false,
+                    sender: Some(log_tx),
+                },
+            )),
+            active_sessions: Arc::new(AtomicUsize::new(0)),
+            sessions: Arc::new(UdpSessionMap::new()),
+            next_session_id: Arc::new(AtomicU64::new(1)),
+            in_flight_tasks: Arc::new(AtomicUsize::new(0)),
+            drain_notify: Arc::new(Notify::new()),
+        };
+
+        let listener = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client.local_addr().unwrap();
+
+        // Install a session holding the sole `max_connections = Some(1)` slot
+        // whose gate is already closed (`!alive`), BEFORE the background reader
+        // task gets a chance to run or drop its guard.
+        let dead_up = make_upstream("dead_up", &[dead_addr.to_string()], None);
+        let peer = dead_up.select_udp_peer(None, &[], false).unwrap();
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let active_guard =
+            try_acquire_connection(&state.active_sessions, Some(1)).unwrap();
+        let handle = Arc::new(UdpSessionHandle {
+            id: 1,
+            upstream_sock: sock,
+            backend_addr: dead_addr,
+            backend_str: Arc::<str>::from(dead_addr.to_string()),
+            upstream_name: "udp_sync_slot".to_string(),
+            proxy_header: None,
+            tx_bytes: AtomicU64::new(4),
+            last_activity_ms: AtomicU64::new(monotonic_ms()),
+            gate: UdpSessionGate::new(1),
+            aborted_upstream_error: AtomicBool::new(false),
+            abort_notify: Notify::new(),
+            active_guard: Mutex::new(Some(active_guard)),
+        });
+        handle.gate.close();
+        assert_eq!(
+            true,
+            state
+                .sessions
+                .try_insert(client_addr, handle.clone(), Some(1))
+        );
+        let (stop_tx, shutdown) = tokio::sync::watch::channel(false);
+        // Note: do NOT yield before `handle_datagram`; `reply_task` has not
+        // even been polled once yet, proving `forward_existing_session` drops
+        // `active_guard` synchronously without relying on `yield_now()`.
+        state.in_flight_tasks.fetch_add(1, Ordering::AcqRel);
+        let reply_task =
+            tokio::spawn(run_udp_session_replies(SessionReplyArgs {
+                state: state.clone(),
+                listener: Arc::downgrade(&listener),
+                reply_source_ip: None,
+                draining_bind_addr: None,
+                client_addr,
+                session: handle,
+                lease: L4SessionLease::for_test(peer, 1),
+                initial_runtime: Arc::new(
+                    StreamRuntime::try_from_conf(&stream_name, &conf).unwrap(),
+                ),
+                shutdown: shutdown.clone(),
+            }));
+
+        state
+            .handle_datagram(
+                &listener,
+                listener.local_addr().ok(),
+                None,
+                &shutdown,
+                client_addr,
+                b"replace-now",
+            )
+            .await;
+
+        let mut buf = [0u8; 128];
+        let (n, _) = tokio::time::timeout(
+            Duration::from_secs(1),
+            client.recv_from(&mut buf),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(b"REPLACED:replace-now", &buf[..n]);
+        assert_eq!(1, state.active_sessions.load(Ordering::Acquire));
+
+        tokio::time::timeout(Duration::from_millis(500), reply_task)
+            .await
+            .unwrap()
+            .unwrap();
+        while let Ok(line) = log_rx.try_recv() {
+            let s = String::from_utf8(line.to_vec()).unwrap();
+            assert!(!s.contains("max_connections"), "{s}");
+        }
+
+        let _ = stop_tx.send(true);
+        drain_in_flight_sessions(
+            &state.in_flight_tasks,
+            &state.drain_notify,
+            Duration::from_secs(1),
+        )
+        .await;
+        live_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_udp_clean_close_does_not_exclude_backend_and_remove_and_record_is_atomic()
+     {
+        use pingap_config::UpstreamConf;
+
+        // 1. Clean gate close (`try_close_on_responses`) must synchronously free
+        //    `active_guard` under `max_connections = Some(1)` WITHOUT excluding
+        //    the healthy hashed backend `b1`.
+        let (addr_1, _rx_1, task_1) = spawn_tagged_udp_echo(b"B1:").await;
+        let (addr_2, _rx_2, task_2) = spawn_tagged_udp_echo(b"B2:").await;
+        let up = Arc::new(
+            Upstream::new(
+                "udp_clean_close",
+                &UpstreamConf {
+                    addrs: vec![addr_1.to_string(), addr_2.to_string()],
+                    algo: Some("hash:ip".to_string()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap(),
+        );
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client.local_addr().unwrap();
+        let client_ip = client_addr.ip().to_string();
+        let hashed_first = up
+            .select_udp_peer(Some(&client_ip), &[], false)
+            .unwrap()
+            .addr_str
+            .to_string();
+        let (expected_tag, hashed_addr) = if hashed_first == addr_1.to_string()
+        {
+            (b"B1:", addr_1)
+        } else {
+            (b"B2:", addr_2)
+        };
+
+        let mut up_map = AHashMap::new();
+        up_map.insert("udp_clean_close".to_string(), up.clone());
+
+        let (log_tx, mut log_rx) = tokio::sync::mpsc::channel(8);
+        let stream_name = format!("udp-clean-close-{}", std::process::id());
+        let conf = StreamConf {
+            addr: "127.0.0.1:0".to_string(),
+            protocol: Some("udp".to_string()),
+            upstream: Some("udp_clean_close".to_string()),
+            max_connections: Some(1),
+            udp_responses: Some(1),
+            idle_timeout: Some(Duration::from_secs(30)),
+            access_log: Some("{stream} {result}".to_string()),
+            ..Default::default()
+        };
+        let state = UdpListenerState {
+            name: stream_name.clone(),
+            reuse_port: true,
+            stream_provider: StaticStreams::new(&stream_name, &conf),
+            upstream_provider: Arc::new(StaticUpstreams(up_map)),
+            access_logger: Arc::new(ArcSwap::from_pointee(
+                ActiveAccessLogger {
+                    sink_key: None,
+                    to_application: false,
+                    sender: Some(log_tx),
+                },
+            )),
+            active_sessions: Arc::new(AtomicUsize::new(0)),
+            sessions: Arc::new(UdpSessionMap::new()),
+            next_session_id: Arc::new(AtomicU64::new(1)),
+            in_flight_tasks: Arc::new(AtomicUsize::new(0)),
+            drain_notify: Arc::new(Notify::new()),
+        };
+
+        let listener = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let peer = up.select_udp_peer(Some(&client_ip), &[], false).unwrap();
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let active_guard =
+            try_acquire_connection(&state.active_sessions, Some(1)).unwrap();
+        let handle = Arc::new(UdpSessionHandle {
+            id: 1,
+            upstream_sock: sock,
+            backend_addr: hashed_addr,
+            backend_str: Arc::<str>::from(hashed_first.clone()),
+            upstream_name: "udp_clean_close".to_string(),
+            proxy_header: None,
+            tx_bytes: AtomicU64::new(4),
+            last_activity_ms: AtomicU64::new(monotonic_ms()),
+            gate: UdpSessionGate::new(1),
+            aborted_upstream_error: AtomicBool::new(false),
+            abort_notify: Notify::new(),
+            active_guard: Mutex::new(Some(active_guard)),
+        });
+        assert_eq!(true, handle.gate.try_close_on_responses(1, 1));
+        assert_eq!(
+            true,
+            state
+                .sessions
+                .try_insert(client_addr, handle.clone(), Some(1))
+        );
+        let (stop_tx, shutdown) = tokio::sync::watch::channel(false);
+        state.in_flight_tasks.fetch_add(1, Ordering::AcqRel);
+        let reply_task =
+            tokio::spawn(run_udp_session_replies(SessionReplyArgs {
+                state: state.clone(),
+                listener: Arc::downgrade(&listener),
+                reply_source_ip: None,
+                draining_bind_addr: None,
+                client_addr,
+                session: handle,
+                lease: L4SessionLease::for_test(peer, 1),
+                initial_runtime: Arc::new(
+                    StreamRuntime::try_from_conf(&stream_name, &conf).unwrap(),
+                ),
+                shutdown: shutdown.clone(),
+            }));
+
+        state
+            .handle_datagram(
+                &listener,
+                listener.local_addr().ok(),
+                None,
+                &shutdown,
+                client_addr,
+                b"clean-next",
+            )
+            .await;
+
+        let mut buf = [0u8; 128];
+        let (n, _) = tokio::time::timeout(
+            Duration::from_secs(1),
+            client.recv_from(&mut buf),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let mut expected_reply = expected_tag.to_vec();
+        expected_reply.extend_from_slice(b"clean-next");
+        assert_eq!(expected_reply.as_slice(), &buf[..n]);
+        while let Ok(line) = log_rx.try_recv() {
+            let s = String::from_utf8(line.to_vec()).unwrap();
+            assert!(!s.contains("max_connections"), "{s}");
+            assert!(!s.contains("upstream_error"), "{s}");
+        }
+
+        // 2. `remove_and_record_failed` atomically inserts `recent_failed` only
+        //    when it removes the matching `session_id`; stale `session_id` is a no-op.
+        let sock_atom = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let make_map_handle = |id: u64, backend: &str| {
+            Arc::new(UdpSessionHandle {
+                id,
+                upstream_sock: sock_atom.clone(),
+                backend_addr: addr_1,
+                backend_str: Arc::<str>::from(backend),
+                upstream_name: "udp_clean_close".to_string(),
+                proxy_header: None,
+                tx_bytes: AtomicU64::new(0),
+                last_activity_ms: AtomicU64::new(monotonic_ms()),
+                gate: UdpSessionGate::new(1),
+                aborted_upstream_error: AtomicBool::new(false),
+                abort_notify: Notify::new(),
+                active_guard: Mutex::new(None),
+            })
+        };
+        let map = UdpSessionMap::new();
+        let c_atom: SocketAddr = "127.0.0.1:49999".parse().unwrap();
+        assert_eq!(
+            true,
+            map.try_insert(c_atom, make_map_handle(10, "127.0.0.1:1001"), None)
+        );
+        // Stale id=9 does not remove id=10 or record `recent_failed`.
+        assert_eq!(
+            false,
+            map.remove_and_record_failed(
+                c_atom,
+                9,
+                Some((
+                    "udp_clean_close".to_string(),
+                    Arc::<str>::from("127.0.0.1:9999"),
+                )),
+            )
+        );
+        assert_eq!(true, map.contains_key(c_atom));
+        assert_eq!(None, map.take_recent_failed(c_atom));
+
+        // Matching id=10 removes and records `recent_failed` under the same lock.
+        assert_eq!(
+            true,
+            map.remove_and_record_failed(
+                c_atom,
+                10,
+                Some((
+                    "udp_clean_close".to_string(),
+                    Arc::<str>::from("127.0.0.1:1001"),
+                )),
+            )
+        );
+        assert_eq!(false, map.contains_key(c_atom));
+        let recorded = map.take_recent_failed(c_atom).unwrap();
+        assert_eq!("udp_clean_close", recorded.0);
+        assert_eq!("127.0.0.1:1001", &*recorded.1);
+        assert_eq!(None, map.take_recent_failed(c_atom));
+
+        // Stale task exit after replacement session id=11 inserted must not record.
+        assert_eq!(
+            true,
+            map.try_insert(c_atom, make_map_handle(11, "127.0.0.1:1002"), None)
+        );
+        assert_eq!(
+            false,
+            map.remove_and_record_failed(
+                c_atom,
+                10,
+                Some((
+                    "udp_clean_close".to_string(),
+                    Arc::<str>::from("127.0.0.1:1001"),
+                )),
+            )
+        );
+        assert_eq!(true, map.contains_key(c_atom));
+        assert_eq!(None, map.take_recent_failed(c_atom));
+
+        let _ = stop_tx.send(true);
+        let _ =
+            tokio::time::timeout(Duration::from_millis(500), reply_task).await;
+        drain_in_flight_sessions(
+            &state.in_flight_tasks,
+            &state.drain_notify,
+            Duration::from_secs(1),
+        )
+        .await;
+        task_1.abort();
+        task_2.abort();
     }
 }

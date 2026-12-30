@@ -298,6 +298,7 @@ pub(crate) struct UdpDialRequest<'a> {
     pub client_addr: SocketAddr,
     pub local_addr: Option<SocketAddr>,
     pub initial_datagram: &'a [u8],
+    pub exclude_backend: Option<&'a str>,
     pub shutdown: &'a ShutdownWatch,
 }
 
@@ -307,6 +308,7 @@ pub(crate) struct L4DialParams<'a> {
     pub client_addr: Option<SocketAddr>,
     pub local_addr: Option<SocketAddr>,
     pub initial_payload: &'a [u8],
+    pub exclude_backend: Option<&'a str>,
     pub shutdown: &'a ShutdownWatch,
 }
 
@@ -319,6 +321,7 @@ struct TargetDialCtx<'a> {
     client_addr: Option<SocketAddr>,
     local_addr: Option<SocketAddr>,
     initial_payload: &'a [u8],
+    exclude_backend: Option<&'a str>,
     shutdown: &'a ShutdownWatch,
 }
 
@@ -468,8 +471,19 @@ async fn dial_single_upstream<'a, T: L4Transport>(
     ctx: &TargetDialCtx<'a>,
 ) -> Result<L4DialOutcome<'a, T::Connection>, L4DialError> {
     let client_ip = ctx.client_addr.map(|addr| AddrStr::from(addr.ip()));
-    let attempts = upstream.backend_count().clamp(1, MAX_CONNECT_ATTEMPTS);
-    let mut failed = Vec::with_capacity(attempts);
+    let backend_count = upstream.backend_count();
+    let base_attempts = backend_count.clamp(1, MAX_CONNECT_ATTEMPTS);
+    let attempts = if ctx.exclude_backend.is_some() && backend_count > 1 {
+        base_attempts.max(2)
+    } else {
+        base_attempts
+    };
+    let mut failed = Vec::with_capacity(
+        attempts + usize::from(ctx.exclude_backend.is_some()),
+    );
+    if let Some(excluded) = ctx.exclude_backend {
+        failed.push(excluded.to_string());
+    }
     let mut processing = UpstreamProcessingGuard::new();
 
     for attempt in 0..attempts {
@@ -491,6 +505,9 @@ async fn dial_single_upstream<'a, T: L4Transport>(
         };
         if bump {
             processing.arm(upstream.clone());
+        }
+        if failed.iter().any(|addr| addr == &*peer.addr_str) {
+            return Err(L4DialError::ConnectFailed);
         }
         let Some(proxy_header) = prepare_attempt_header::<T>(&peer, ctx)?
         else {
@@ -558,6 +575,7 @@ pub(crate) async fn dial_l4<'a, T: L4Transport>(
         client_addr: params.client_addr,
         local_addr: params.local_addr,
         initial_payload: params.initial_payload,
+        exclude_backend: params.exclude_backend,
         shutdown: params.shutdown,
     };
     let primary_err = match dial_named_upstream(
@@ -594,6 +612,7 @@ pub(crate) async fn dial_tcp_stream<'a>(
             client_addr: req.client_addr,
             local_addr: req.local_addr,
             initial_payload: req.initial_payload,
+            exclude_backend: None,
             shutdown: req.shutdown,
         },
     )
@@ -614,6 +633,7 @@ pub(crate) async fn dial_udp_session<'a>(
             client_addr: Some(req.client_addr),
             local_addr: req.local_addr,
             initial_payload: req.initial_datagram,
+            exclude_backend: req.exclude_backend,
             shutdown: req.shutdown,
         },
     )
@@ -769,6 +789,7 @@ mod tests {
                 client_addr: None,
                 local_addr: None,
                 initial_payload: b"hello",
+                exclude_backend: None,
                 shutdown: &shutdown,
             },
         )
@@ -840,6 +861,7 @@ mod tests {
                 client_addr: Some("198.51.100.5:43210".parse().unwrap()),
                 local_addr: Some("203.0.113.1:443".parse().unwrap()),
                 initial_payload: b"\x16\x03\x01",
+                exclude_backend: None,
                 shutdown: &shutdown,
             },
         )
@@ -938,6 +960,7 @@ mod tests {
                 client_addr: Some("198.51.100.8:1234".parse().unwrap()),
                 local_addr: Some("203.0.113.8:53".parse().unwrap()),
                 initial_payload: b"dns",
+                exclude_backend: None,
                 shutdown: &sd_rx,
             },
         )
@@ -964,6 +987,7 @@ mod tests {
                 ),
                 local_addr: Some("203.0.113.8:53".parse().unwrap()),
                 initial_payload: b"ping",
+                exclude_backend: None,
                 shutdown: &live_rx,
             },
         )
@@ -993,6 +1017,7 @@ mod tests {
                 client_addr: Some("198.51.100.8:1234".parse().unwrap()),
                 local_addr: Some("203.0.113.8:53".parse().unwrap()),
                 initial_payload: b"ping",
+                exclude_backend: None,
                 shutdown: &live_rx,
             },
         )
@@ -1017,6 +1042,7 @@ mod tests {
                 client_addr: None,
                 local_addr: None,
                 initial_payload: b"",
+                exclude_backend: None,
                 shutdown: &live_rx,
             },
         )
@@ -1057,6 +1083,7 @@ mod tests {
                 ),
                 local_addr: Some("203.0.113.8:53".parse().unwrap()),
                 initial_payload: b"dns",
+                exclude_backend: None,
                 shutdown: &live_rx,
             },
         )
@@ -1179,6 +1206,7 @@ mod tests {
                     client_addr: Some("198.51.100.10:1234".parse().unwrap()),
                     local_addr: Some("203.0.113.10:53".parse().unwrap()),
                     initial_payload: b"dns",
+                    exclude_backend: None,
                     shutdown: &shutdown,
                 },
             )
@@ -1205,6 +1233,7 @@ mod tests {
                 client_addr: Some("198.51.100.10:1234".parse().unwrap()),
                 local_addr: Some("203.0.113.10:53".parse().unwrap()),
                 initial_payload: b"syslog",
+                exclude_backend: None,
                 shutdown: &shutdown,
             },
         )
@@ -1237,6 +1266,7 @@ mod tests {
                 client_addr: Some("198.51.100.10:1234".parse().unwrap()),
                 local_addr: Some("203.0.113.10:53".parse().unwrap()),
                 initial_payload: b"dns",
+                exclude_backend: None,
                 shutdown: &shutdown,
             },
         )
@@ -1262,6 +1292,7 @@ mod tests {
                 client_addr: None,
                 local_addr: None,
                 initial_payload: b"hi",
+                exclude_backend: None,
                 shutdown: &shutdown,
             },
         )
@@ -1271,5 +1302,163 @@ mod tests {
         assert_eq!(1, stat_tcp.total_requests);
         assert_eq!(0.0, stat_tcp.failure_rate_percent);
         drop(outcome_tcp);
+    }
+
+    #[tokio::test]
+    async fn test_udp_exclude_backend_skips_hash_peer_and_fails_over_single_backend()
+     {
+        let (_tx, shutdown) = tokio::sync::watch::channel(false);
+        let client_addr: SocketAddr = "198.51.100.42:40000".parse().unwrap();
+        let client_ip = client_addr.ip().to_string();
+
+        // 1. Two-backend `hash:ip` primary: excluding the hashed primary peer
+        //    routes directly to its sibling in a single attempt.
+        let hash_pri = make_upstream(
+            "hash_pri",
+            UpstreamConf {
+                addrs: vec![
+                    "192.0.2.10:53".to_string(),
+                    "192.0.2.11:53".to_string(),
+                ],
+                algo: Some("hash:ip".to_string()),
+                ..Default::default()
+            },
+        );
+        let first = hash_pri
+            .select_udp_peer(Some(&client_ip), &[], false)
+            .unwrap()
+            .addr_str
+            .to_string();
+        let other = if first == "192.0.2.10:53" {
+            "192.0.2.11:53"
+        } else {
+            "192.0.2.10:53"
+        };
+        let provider_hash = StaticUpstreams(AHashMap::from([(
+            "hash_pri".to_string(),
+            hash_pri.clone(),
+        )]));
+        let rt_hash = make_runtime("hash_pri", None, None);
+        let fake_hash = FakeTransport::<true>::default();
+        let ok_hash = dial_l4(
+            &provider_hash,
+            &fake_hash,
+            L4DialParams {
+                runtime: &rt_hash,
+                primary_upstream: "hash_pri",
+                client_addr: Some(client_addr),
+                local_addr: None,
+                initial_payload: b"q2",
+                exclude_backend: Some(&first),
+                shutdown: &shutdown,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(other, &*ok_hash.peer().addr_str);
+        assert_eq!(1, fake_hash.attempts.lock().len());
+        drop(ok_hash);
+        assert_eq!(0, hash_pri.stats().processing);
+
+        // 2. Single-backend primary + fallback: excluding the sole backend
+        //    never bypasses `failed` to re-dial it, and fails over to `backup`.
+        let single_pri = make_upstream(
+            "single_pri",
+            UpstreamConf {
+                addrs: vec!["192.0.2.20:53".to_string()],
+                ..Default::default()
+            },
+        );
+        let backup = make_upstream(
+            "backup",
+            UpstreamConf {
+                addrs: vec!["192.0.2.30:53".to_string()],
+                ..Default::default()
+            },
+        );
+        let provider_fb = StaticUpstreams(AHashMap::from([
+            ("single_pri".to_string(), single_pri.clone()),
+            ("backup".to_string(), backup.clone()),
+        ]));
+        let rt_fb = make_runtime("single_pri", Some("backup"), None);
+        let fake_fb = FakeTransport::<true>::default();
+        let ok_fb = dial_l4(
+            &provider_fb,
+            &fake_fb,
+            L4DialParams {
+                runtime: &rt_fb,
+                primary_upstream: "single_pri",
+                client_addr: Some(client_addr),
+                local_addr: None,
+                initial_payload: b"q2",
+                exclude_backend: Some("192.0.2.20:53"),
+                shutdown: &shutdown,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!("backup", ok_fb.upstream_name());
+        assert_eq!("192.0.2.30:53", &*ok_fb.peer().addr_str);
+        assert_eq!(1, fake_fb.attempts.lock().len());
+        assert_eq!(0, single_pri.stats().processing);
+        drop(ok_fb);
+        assert_eq!(0, backup.stats().processing);
+
+        // 3. Multi-backend primary `[p1, p2]` where `p1` is excluded and `p2`
+        //    fails connect: does NOT fall back to `p1`, fails over to `backup`.
+        let two_fail = make_upstream(
+            "two_fail",
+            UpstreamConf {
+                addrs: vec![
+                    "192.0.2.40:53".to_string(),
+                    "192.0.2.41:53".to_string(),
+                ],
+                algo: Some("hash:ip".to_string()),
+                ..Default::default()
+            },
+        );
+        let p1 = two_fail
+            .select_udp_peer(Some(&client_ip), &[], false)
+            .unwrap()
+            .addr_str
+            .to_string();
+        let p2 = if p1 == "192.0.2.40:53" {
+            "192.0.2.41:53"
+        } else {
+            "192.0.2.40:53"
+        };
+        let provider_two = StaticUpstreams(AHashMap::from([
+            ("two_fail".to_string(), two_fail.clone()),
+            ("backup".to_string(), backup.clone()),
+        ]));
+        let rt_two = make_runtime("two_fail", Some("backup"), None);
+        let fake_two = FakeTransport::<true>::with_outcomes([
+            Err(DialIoError::Io(std::io::Error::other("p2 down"))),
+            Ok(()),
+        ]);
+        let ok_two = dial_l4(
+            &provider_two,
+            &fake_two,
+            L4DialParams {
+                runtime: &rt_two,
+                primary_upstream: "two_fail",
+                client_addr: Some(client_addr),
+                local_addr: None,
+                initial_payload: b"q2",
+                exclude_backend: Some(&p1),
+                shutdown: &shutdown,
+            },
+        )
+        .await
+        .unwrap();
+        let attempts_two = fake_two.attempts.lock();
+        assert_eq!(2, attempts_two.len());
+        assert_eq!(p2, attempts_two[0].addr);
+        assert_eq!("192.0.2.30:53", attempts_two[1].addr);
+        drop(attempts_two);
+        assert_eq!("backup", ok_two.upstream_name());
+        assert_eq!(0, two_fail.stats().processing);
+        drop(ok_two);
+        assert_eq!(0, backup.stats().processing);
     }
 }
