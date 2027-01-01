@@ -80,7 +80,9 @@ export default function Plugins() {
     ]),
   );
 
-  const [basicInfo] = useBasicState(useShallow((state) => [state.data]));
+  const [basicInfo, basicInitialized] = useBasicState(
+    useShallow((state) => [state.data, state.initialized]),
+  );
 
   const newPlugin = "*";
   const plugins = Object.keys(config.plugins || {});
@@ -101,7 +103,7 @@ export default function Plugins() {
   const [mountOpen, setMountOpen] = React.useState(false);
   const [mountingLoc, setMountingLoc] = React.useState<string | null>(null);
 
-  if (!initialized) {
+  if (!initialized || !basicInitialized) {
     return <LoadingPage />;
   }
 

@@ -566,6 +566,7 @@ interface ConfigState {
   data: Config;
   digests: ConfigDigests;
   certificateInfos: Record<string, CertificateInfo>;
+  certificateInfosInitialized: boolean;
   originalToml: string;
   fullToml: string;
   hcl: string;
@@ -641,6 +642,7 @@ const useConfigState = create<ConfigState>()((set, get) => ({
   },
   digests: {},
   certificateInfos: {},
+  certificateInfosInitialized: false,
   fullToml: "",
   originalToml: "",
   hcl: "",
@@ -1036,6 +1038,7 @@ const useConfigState = create<ConfigState>()((set, get) => ({
       await request.get<Record<string, CertificateInfo>>(`/certificates`);
     set({
       certificateInfos: data,
+      certificateInfosInitialized: true,
     });
     return data;
   },

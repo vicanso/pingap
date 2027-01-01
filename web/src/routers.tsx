@@ -59,8 +59,12 @@ export {
   UPSTREAMS,
 };
 
-function suspense(element: ReactNode) {
-  return <Suspense fallback={<LoadingPage />}>{element}</Suspense>;
+function suspense(element: ReactNode, key: string) {
+  return (
+    <Suspense key={key} fallback={<LoadingPage />}>
+      {element}
+    </Suspense>
+  );
 }
 
 /**
@@ -86,32 +90,32 @@ const entityBases = [
 
 // Everything inside the app shell. Login is deliberately not here.
 const pages = [
-  { path: HOME, element: suspense(<Home />) },
-  { path: STATS, element: suspense(<Stats />) },
-  { path: SITES, element: suspense(<Sites />) },
-  { path: BASIC, element: suspense(<Basic />) },
-  { path: SERVERS, element: suspense(<Servers />) },
-  { path: STREAMS, element: suspense(<Streams />) },
-  { path: LOCATIONS, element: suspense(<Locations />) },
-  { path: UPSTREAMS, element: suspense(<Upstreams />) },
-  { path: PLUGINS, element: suspense(<Plugins />) },
-  { path: CERTIFICATES, element: suspense(<Certificates />) },
-  { path: CONFIG, element: suspense(<Config />) },
-  { path: CACHE, element: suspense(<Cache />) },
-  { path: DIAGNOSTICS, element: suspense(<Diagnostics />) },
-  { path: STORAGES, element: suspense(<Storages />) },
+  { path: HOME, element: suspense(<Home />, HOME) },
+  { path: STATS, element: suspense(<Stats />, STATS) },
+  { path: SITES, element: suspense(<Sites />, SITES) },
+  { path: BASIC, element: suspense(<Basic />, BASIC) },
+  { path: SERVERS, element: suspense(<Servers />, SERVERS) },
+  { path: STREAMS, element: suspense(<Streams />, STREAMS) },
+  { path: LOCATIONS, element: suspense(<Locations />, LOCATIONS) },
+  { path: UPSTREAMS, element: suspense(<Upstreams />, UPSTREAMS) },
+  { path: PLUGINS, element: suspense(<Plugins />, PLUGINS) },
+  { path: CERTIFICATES, element: suspense(<Certificates />, CERTIFICATES) },
+  { path: CONFIG, element: suspense(<Config />, CONFIG) },
+  { path: CACHE, element: suspense(<Cache />, CACHE) },
+  { path: DIAGNOSTICS, element: suspense(<Diagnostics />, DIAGNOSTICS) },
+  { path: STORAGES, element: suspense(<Storages />, STORAGES) },
   // Path-style aliases so pasted `/locations/foo` links still open the form.
   ...entityBases.map((base) => ({
     path: `${base}/:name`,
     element: <RedirectNamedEntity base={base} />,
   })),
   // In-shell 404 — keeps sidebar/header; must stay last among children.
-  { path: "*", element: suspense(<NotFound />) },
+  { path: "*", element: suspense(<NotFound />, "*") },
 ];
 
 const router = createHashRouter([
   {
-    element: suspense(<Root />),
+    element: suspense(<Root />, "root"),
     // Catches a throw from Root itself, where the shell cannot be kept.
     errorElement: <RouteError />,
     // Per page as well, so a crash in one route renders inside the layout and
@@ -124,7 +128,7 @@ const router = createHashRouter([
     // signed in should see or trigger. The layout route above is pathless, so
     // it only matches when one of its children does — /login falls through here.
     path: LOGIN,
-    element: suspense(<Login />),
+    element: suspense(<Login />, LOGIN),
     errorElement: <RouteError />,
   },
 ]);

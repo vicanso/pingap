@@ -2,7 +2,7 @@ import { LoadingPage } from "@/components/loading";
 import { useI18n } from "@/i18n";
 import request from "@/helpers/request";
 import useBasicState from "@/states/basic";
-import useConfigState, { Certificate, CertificateInfo } from "@/states/config";
+import useConfigState, { Certificate } from "@/states/config";
 import { ExForm, ExFormItem, type ExFormHandle } from "@/components/ex-form";
 import { CertPreflightPanel } from "@/components/cert-preflight-panel";
 import {
@@ -260,28 +260,48 @@ export default function Certificates() {
   const i18n = useI18n();
   const [searchParams, setSearchParams] = useSearchParams();
 
-  const [config, initialized, update, remove, version, getCertificateInfos] =
-    useConfigState(
-      useShallow((state) => [
-        state.data,
-        state.initialized,
-        state.update,
-        state.remove,
-        state.version,
-        state.getCertificateInfos,
-      ]),
-    );
-  const [infos, setInfos] = React.useState<Record<string, CertificateInfo>>({});
+  const [
+    config,
+    initialized,
+    update,
+    remove,
+    version,
+    infos,
+    certificateInfosInitialized,
+    getCertificateInfos,
+  ] = useConfigState(
+    useShallow((state) => [
+      state.data,
+      state.initialized,
+      state.update,
+      state.remove,
+      state.version,
+      state.certificateInfos,
+      state.certificateInfosInitialized,
+      state.getCertificateInfos,
+    ]),
+  );
+  const [infosFetchSettled, setInfosFetchSettled] = React.useState(false);
   React.useEffect(() => {
     if (!initialized) {
       return;
     }
+    let active = true;
     getCertificateInfos()
-      .then(setInfos)
-      .catch(() => setInfos({}));
+      .catch(() => undefined)
+      .finally(() => {
+        if (active) {
+          setInfosFetchSettled(true);
+        }
+      });
+    return () => {
+      active = false;
+    };
   }, [initialized, getCertificateInfos, version]);
 
-  const [basicInfo] = useBasicState(useShallow((state) => [state.data]));
+  const [basicInfo, basicInitialized] = useBasicState(
+    useShallow((state) => [state.data, state.initialized]),
+  );
   const rustlsBackend = basicInfo.features.includes("rustls");
 
   const newCertificate = "*";
@@ -315,22 +335,28 @@ export default function Certificates() {
   const activePreflightError =
     preflightState.formKey === certFormKey ? preflightState.error : "";
 
-  if (!initialized) {
+  if (!initialized || !basicInitialized) {
     return <LoadingPage />;
   }
 
   if (!currentCertificate) {
     const values = config.certificates || {};
+    const infosPending =
+      !certificateInfosInitialized &&
+      !infosFetchSettled &&
+      certificates.length > 0;
     const hasDomains = certificates.some((name) =>
       Boolean(values[name]?.domains || infos[name]?.domains?.length),
     );
-    const hasIssuer = certificates.some((name) =>
-      Boolean(infos[name]?.issuer_cn || infos[name]?.issuer),
-    );
+    const hasIssuer =
+      infosPending ||
+      certificates.some((name) =>
+        Boolean(infos[name]?.issuer_cn || infos[name]?.issuer),
+      );
     const hasAcme = certificates.some((name) => Boolean(values[name]?.acme));
-    const hasExpiry = certificates.some((name) =>
-      Boolean(infos[name]?.not_after),
-    );
+    const hasExpiry =
+      infosPending ||
+      certificates.some((name) => Boolean(infos[name]?.not_after));
     const hasLocalCa = certificates.some((name) =>
       Boolean(values[name]?.local_ca),
     );
@@ -354,7 +380,11 @@ export default function Certificates() {
           const info = infos[name];
           const label = info?.issuer_cn || info?.issuer;
           if (!label) {
-            return <EntityText />;
+            return infosPending ? (
+              <LoaderCircle className="inline size-3.5 animate-spin text-muted-foreground align-middle" />
+            ) : (
+              <EntityText />
+            );
           }
           return <span title={info?.issuer}>{label}</span>;
         },
@@ -368,7 +398,11 @@ export default function Certificates() {
           const info = infos[name];
           const notAfter = info?.not_after;
           if (!notAfter) {
-            return <EntityText />;
+            return infosPending ? (
+              <LoaderCircle className="inline size-3.5 animate-spin text-muted-foreground align-middle" />
+            ) : (
+              <EntityText />
+            );
           }
           return (
             <div className="flex items-center gap-1.5">
@@ -810,6 +844,8 @@ export default function Certificates() {
   };
 
   const info = infos[currentCertificate];
+  const detailInfoPending =
+    !certificateInfosInitialized && !infosFetchSettled && !info;
   const matchedDomains =
     currentCertificate !== newCertificate
       ? findCertificateMatchedDomains(config, currentCertificate)
@@ -942,6 +978,8 @@ export default function Certificates() {
                   <span title={info.issuer}>
                     {info.issuer_cn || info.issuer}
                   </span>
+                ) : detailInfoPending ? (
+                  <LoaderCircle className="inline size-3.5 animate-spin text-muted-foreground align-middle" />
                 ) : undefined,
             },
             {
@@ -953,9 +991,11 @@ export default function Certificates() {
             },
             {
               label: certificateI18n("expires"),
-              value: info?.not_after
-                ? `${formatExpiry(info.not_after)} (${getExpiryStatus(info.not_after, certificateI18n).text})`
-                : undefined,
+              value: info?.not_after ? (
+                `${formatExpiry(info.not_after)} (${getExpiryStatus(info.not_after, certificateI18n).text})`
+              ) : detailInfoPending ? (
+                <LoaderCircle className="inline size-3.5 animate-spin text-muted-foreground align-middle" />
+              ) : undefined,
               mono: true,
             },
             {

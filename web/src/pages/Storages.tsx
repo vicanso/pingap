@@ -1,4 +1,5 @@
 import { LoadingPage } from "@/components/loading";
+import useBasicState from "@/states/basic";
 import useConfigState, { Storage } from "@/states/config";
 import { ExForm, ExFormItem } from "@/components/ex-form";
 import { z } from "zod";
@@ -37,6 +38,7 @@ export default function Storages() {
       state.version,
     ]),
   );
+  const basicInitialized = useBasicState((state) => state.initialized);
 
   const newStorage = "*";
   const storages = Object.keys(config.storages || {});
@@ -45,7 +47,7 @@ export default function Storages() {
   // No `name` in the url means the category overview, `*` means the create form.
   const currentStorage = searchParams.get("name") || "";
 
-  if (!initialized) {
+  if (!initialized || !basicInitialized) {
     return <LoadingPage />;
   }
 

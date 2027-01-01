@@ -1148,10 +1148,12 @@ function downloadTextFile(
  */
 function CodePanel({
   content,
+  loading,
   downloadFilename,
   onCopy,
 }: {
   content: string;
+  loading?: boolean;
   downloadFilename?: string;
   onCopy?: () => Promise<boolean> | void;
 }) {
@@ -1172,7 +1174,10 @@ function CodePanel({
   return (
     <Card className="relative flex min-h-0 flex-1 flex-col gap-0 overflow-hidden border-border py-0">
       <div className="flex shrink-0 items-center justify-between border-b border-border bg-surface-subtle px-4 py-1.5 text-xs text-muted-foreground">
-        <span className="figure">
+        <span className="figure flex items-center gap-1.5">
+          {loading && !content && (
+            <LoaderCircle className="size-3.5 animate-spin" />
+          )}
           {t("configPage.linesCount", { count: linesCount })}
         </span>
         <div className="flex items-center gap-1">
@@ -1222,9 +1227,15 @@ function CodePanel({
         </div>
       </div>
       <CardContent className="min-h-0 flex-1 overflow-hidden p-0">
-        <pre className="h-full min-h-[min(50dvh,420px)] overflow-auto overscroll-contain p-4 font-mono text-[13px] leading-relaxed break-words whitespace-pre-wrap sm:text-sm">
-          {content || <span className="text-muted-foreground">—</span>}
-        </pre>
+        {loading && !content ? (
+          <div className="h-full min-h-[min(50dvh,420px)] overflow-auto overscroll-contain p-5">
+            <Loading />
+          </div>
+        ) : (
+          <pre className="h-full min-h-[min(50dvh,420px)] overflow-auto overscroll-contain p-4 font-mono text-[13px] leading-relaxed break-words whitespace-pre-wrap sm:text-sm">
+            {content || <span className="text-muted-foreground">—</span>}
+          </pre>
+        )}
       </CardContent>
     </Card>
   );
@@ -1246,7 +1257,7 @@ export default function Config() {
   const fileInputRef = React.useRef<HTMLInputElement | null>(null);
 
   const [snapshots, setSnapshots] = React.useState<ConfigSnapshotItem[]>([]);
-  const [loadingSnapshots, setLoadingSnapshots] = React.useState(false);
+  const [loadingSnapshots, setLoadingSnapshots] = React.useState(true);
   const [creatingSnapshot, setCreatingSnapshot] = React.useState(false);
   const [snapshotRemark, setSnapshotRemark] = React.useState("");
   const [expandedSnapshotId, setExpandedSnapshotId] = React.useState<
@@ -1371,6 +1382,9 @@ export default function Config() {
       state.kdl,
     ]),
   );
+  const [loadingFullConfig, setLoadingFullConfig] = React.useState(
+    () => !originalToml && !fullToml && !hcl && !kdl,
+  );
 
   const loadSnapshots = React.useCallback(async () => {
     setLoadingSnapshots(true);
@@ -1394,21 +1408,20 @@ export default function Config() {
   };
 
   useAsync(async () => {
-    try {
-      await fetchFullConfig();
-    } catch (err) {
-      toast.error(t("fetchFail"), {
-        description: formatError(err),
-      });
-    }
-    try {
-      const list = await getSnapshots();
-      setSnapshots(list);
-    } catch (err) {
-      toast.error(t("fetchFail"), {
-        description: formatError(err),
-      });
-    }
+    await Promise.all([
+      (async () => {
+        try {
+          await fetchFullConfig();
+        } catch (err) {
+          toast.error(t("fetchFail"), {
+            description: formatError(err),
+          });
+        } finally {
+          setLoadingFullConfig(false);
+        }
+      })(),
+      loadSnapshots(),
+    ]);
   }, []);
 
   const copyContent = async (value: string) => {
@@ -1915,6 +1928,7 @@ export default function Config() {
           <TabsContent value="full" className={panelClass}>
             <CodePanel
               content={fullToml}
+              loading={loadingFullConfig}
               downloadFilename="pingap-full.toml"
               onCopy={copyFullToml}
             />
@@ -1922,6 +1936,7 @@ export default function Config() {
           <TabsContent value="original" className={panelClass}>
             <CodePanel
               content={originalToml}
+              loading={loadingFullConfig}
               downloadFilename="pingap-original.toml"
               onCopy={copyToml}
             />
@@ -1929,6 +1944,7 @@ export default function Config() {
           <TabsContent value="hcl" className={panelClass}>
             <CodePanel
               content={hcl}
+              loading={loadingFullConfig}
               downloadFilename="pingap.hcl"
               onCopy={copyHcl}
             />
@@ -1936,6 +1952,7 @@ export default function Config() {
           <TabsContent value="kdl" className={panelClass}>
             <CodePanel
               content={kdl}
+              loading={loadingFullConfig}
               downloadFilename="pingap.kdl"
               onCopy={copyKdl}
             />

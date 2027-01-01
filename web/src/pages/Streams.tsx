@@ -1,4 +1,5 @@
 import React from "react";
+import { LoaderCircle } from "lucide-react";
 import { LoadingPage } from "@/components/loading";
 import useBasicState from "@/states/basic";
 import useConfigState, { Stream } from "@/states/config";
@@ -67,7 +68,9 @@ export default function Streams() {
   const [trafficData, trafficInitialized, fetchTraffic] = useTrafficState(
     useShallow((state) => [state.data, state.initialized, state.fetch]),
   );
-  const [basicInfo] = useBasicState(useShallow((state) => [state.data]));
+  const [basicInfo, basicInitialized] = useBasicState(
+    useShallow((state) => [state.data, state.initialized]),
+  );
   // rustls fixes TLS 1.2/1.3 + default suites; cipher/version fields are
   // rejected at config validation, so the form shows them read-only.
   const rustlsBackend = basicInfo.features.includes("rustls");
@@ -98,7 +101,7 @@ export default function Streams() {
     };
   }, [initialized, fetchTraffic]);
 
-  if (!initialized) {
+  if (!initialized || !basicInitialized) {
     return <LoadingPage />;
   }
 
@@ -170,7 +173,9 @@ export default function Streams() {
             className: "figure text-right",
             render: (_value, name) => {
               if (!trafficInitialized) {
-                return <EntityText />;
+                return (
+                  <LoaderCircle className="inline size-3.5 animate-spin text-muted-foreground align-middle" />
+                );
               }
               const metrics = trafficData?.streams?.[name];
               const active = (
@@ -186,7 +191,9 @@ export default function Streams() {
             className: "figure text-right",
             render: (_value, name) => {
               if (!trafficInitialized) {
-                return <EntityText />;
+                return (
+                  <LoaderCircle className="inline size-3.5 animate-spin text-muted-foreground align-middle" />
+                );
               }
               const metrics = trafficData?.streams?.[name];
               return (
@@ -717,7 +724,9 @@ export default function Streams() {
                 <span className="figure">
                   {(streamMetrics?.active_connections ?? 0).toLocaleString()}
                 </span>
-              ) : undefined,
+              ) : (
+                <LoaderCircle className="inline size-3.5 animate-spin text-muted-foreground align-middle" />
+              ),
             },
             {
               label: streamI18n("totalConns"),
@@ -725,18 +734,23 @@ export default function Streams() {
                 <span className="figure">
                   {(streamMetrics?.connections_total ?? 0).toLocaleString()}
                 </span>
-              ) : undefined,
+              ) : (
+                <LoaderCircle className="inline size-3.5 animate-spin text-muted-foreground align-middle" />
+              ),
             },
             {
               label: streamI18n("trafficTransferred"),
-              value:
-                trafficInitialized && streamMetrics
-                  ? streamMetrics.connections_total > 0 ||
-                    streamMetrics.rx_bytes > 0 ||
-                    streamMetrics.tx_bytes > 0
-                    ? `${formatBytes(streamMetrics.rx_bytes)} / ${formatBytes(streamMetrics.tx_bytes)}`
-                    : "0 B"
-                  : undefined,
+              value: !trafficInitialized ? (
+                <LoaderCircle className="inline size-3.5 animate-spin text-muted-foreground align-middle" />
+              ) : streamMetrics ? (
+                streamMetrics.connections_total > 0 ||
+                streamMetrics.rx_bytes > 0 ||
+                streamMetrics.tx_bytes > 0 ? (
+                  `${formatBytes(streamMetrics.rx_bytes)} / ${formatBytes(streamMetrics.tx_bytes)}`
+                ) : (
+                  "0 B"
+                )
+              ) : undefined,
               mono: true,
             },
           ]}

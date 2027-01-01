@@ -39,6 +39,20 @@ const DevBreakUiBar = import.meta.env.DEV
   ? lazy(() => import("@/dev/break-ui-bar"))
   : null;
 
+function LazyOverlayFallback() {
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/40"
+    >
+      <div className="flex items-center justify-center rounded-lg border border-border bg-card p-3 shadow-md">
+        <LoaderCircle className="size-4 animate-spin text-muted-foreground" />
+      </div>
+    </div>
+  );
+}
+
 function BrandHeader({
   showBrand,
   initialized,
@@ -177,8 +191,7 @@ export default function Root() {
 
   useAsync(async () => {
     try {
-      await fetchBasicInfo();
-      await fetchConfig();
+      await Promise.all([fetchBasicInfo(), fetchConfig()]);
       await getCertificateInfos().catch(() => undefined);
     } catch (err) {
       const status = ((err as HTTPError)?.status || 0) as number;
@@ -268,7 +281,7 @@ export default function Root() {
         </div>
       </SidebarInset>
       {(commandLoaded || commandOpen) && (
-        <Suspense fallback={null}>
+        <Suspense fallback={commandOpen ? <LazyOverlayFallback /> : null}>
           <CommandPalette
             open={commandOpen}
             onOpenChange={setCommandOpen}
@@ -281,7 +294,7 @@ export default function Root() {
         </Suspense>
       )}
       {!basicInfo.read_only && (quickSiteLoaded || quickSiteOpen) && (
-        <Suspense fallback={null}>
+        <Suspense fallback={quickSiteOpen ? <LazyOverlayFallback /> : null}>
           <QuickSiteWizard
             hideTrigger
             open={quickSiteOpen}

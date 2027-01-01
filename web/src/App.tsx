@@ -11,7 +11,7 @@ export default function Home() {
       <ThemeProvider storageKey="vite-ui-theme">
         <TooltipProvider delayDuration={180} skipDelayDuration={300}>
           <Toaster />
-          <RouterProvider router={router} />
+          <RouterProvider router={router} useTransitions={false} />
         </TooltipProvider>
       </ThemeProvider>
     </React.StrictMode>

@@ -1,5 +1,5 @@
 import React from "react";
-import { Activity, Info, TriangleAlert } from "lucide-react";
+import { Activity, Info, LoaderCircle, TriangleAlert } from "lucide-react";
 import { LoadingPage } from "@/components/loading";
 import { useI18n } from "@/i18n";
 import useConfigState, { Upstream } from "@/states/config";
@@ -29,6 +29,7 @@ import History from "@/pages/History";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Skeleton } from "@/components/ui/skeleton";
 import {
   Table,
   TableBody,
@@ -140,7 +141,9 @@ export default function Upstreams() {
         state.version,
       ]),
     );
-  const [basicInfo] = useBasicState(useShallow((state) => [state.data]));
+  const [basicInfo, basicInitialized] = useBasicState(
+    useShallow((state) => [state.data, state.initialized]),
+  );
   const sec = {
     backends: upstreamI18n("sectionBackends"),
     balancing: upstreamI18n("sectionBalancing"),
@@ -169,6 +172,7 @@ export default function Upstreams() {
     Record<string, UpstreamStatusEntry>
   >({});
   const [statusControlPanel, setStatusControlPanel] = React.useState(false);
+  const [statusLoaded, setStatusLoaded] = React.useState(false);
 
   React.useEffect(() => {
     let active = true;
@@ -179,20 +183,27 @@ export default function Upstreams() {
       request
         .get<UpstreamsStatusResponse>("/upstreams/status")
         .then(({ data }) => {
-          if (!active || !data) {
+          if (!active) {
             return;
           }
-          setStatusControlPanel(Boolean(data.control_panel));
-          const map: Record<string, UpstreamStatusEntry> = {};
-          (data.upstreams || []).forEach((item) => {
-            map[item.name] = item;
-          });
-          setStatusMap(map);
+          if (data) {
+            setStatusControlPanel(Boolean(data.control_panel));
+            const map: Record<string, UpstreamStatusEntry> = {};
+            (data.upstreams || []).forEach((item) => {
+              map[item.name] = item;
+            });
+            setStatusMap(map);
+          }
+          setStatusLoaded(true);
         })
         .catch((err: { status?: number }) => {
           if (err?.status === 401) {
             active = false;
             goToLogin();
+            return;
+          }
+          if (active) {
+            setStatusLoaded(true);
           }
         });
     };
@@ -211,7 +222,7 @@ export default function Upstreams() {
     };
   }, []);
 
-  if (!initialized) {
+  if (!initialized || !basicInitialized) {
     return <LoadingPage />;
   }
 
@@ -221,8 +232,11 @@ export default function Upstreams() {
       Boolean(values[name]?.discovery),
     );
     const hasAlgo = upstreams.some((name) => Boolean(values[name]?.algo));
+    const statusPending =
+      !statusLoaded && !statusControlPanel && upstreams.length > 0;
     const hasLiveStatus =
-      !statusControlPanel && Object.keys(statusMap).length > 0;
+      !statusControlPanel &&
+      (statusPending || Object.keys(statusMap).length > 0);
     const hasHealth =
       upstreams.some((name) => basicInfo.upstream_healthy_status?.[name]) ||
       hasLiveStatus;
@@ -283,7 +297,11 @@ export default function Upstreams() {
                     const healthy = live?.healthy ?? status?.healthy;
                     const total = live?.total ?? status?.total;
                     if (healthy === undefined || total === undefined) {
-                      return <EntityText />;
+                      return !statusLoaded ? (
+                        <LoaderCircle className="inline size-3.5 animate-spin text-muted-foreground align-middle" />
+                      ) : (
+                        <EntityText />
+                      );
                     }
                     const tripped = live?.backends.filter(
                       (b) => b.circuit_state !== "closed",
@@ -336,7 +354,11 @@ export default function Upstreams() {
                   render: (_value: Upstream | undefined, name: string) => {
                     const live = statusMap[name];
                     if (!live) {
-                      return <EntityText />;
+                      return !statusLoaded ? (
+                        <LoaderCircle className="inline size-3.5 animate-spin text-muted-foreground align-middle" />
+                      ) : (
+                        <EntityText />
+                      );
                     }
                     const rps = live.backends.reduce((s, b) => s + b.rps, 0);
                     return (
@@ -1112,9 +1134,20 @@ export default function Upstreams() {
             {
               label: upstreamI18n("healthyStatus"),
               value: (() => {
+                const live = statusMap[currentUpstream];
                 const status =
                   basicInfo.upstream_healthy_status[currentUpstream];
-                return status ? `${status.healthy} / ${status.total}` : "—";
+                const healthy = live?.healthy ?? status?.healthy;
+                const total = live?.total ?? status?.total;
+                if (healthy !== undefined && total !== undefined) {
+                  return `${healthy} / ${total}`;
+                }
+                if (!statusLoaded && !statusControlPanel) {
+                  return (
+                    <LoaderCircle className="inline size-3.5 animate-spin text-muted-foreground align-middle" />
+                  );
+                }
+                return "—";
               })(),
             },
             ...(referencingEntities.length > 0
@@ -1140,6 +1173,24 @@ export default function Upstreams() {
           ]}
         />
       )}
+      {currentUpstream !== newUpstream &&
+        !statusControlPanel &&
+        !statusLoaded &&
+        !statusMap[currentUpstream] && (
+          <Card className="mb-4 overflow-hidden border-border">
+            <CardHeader className="flex flex-row items-center justify-between gap-2 border-b bg-surface-subtle px-4 py-2.5 sm:px-5">
+              <CardTitle className="region-label flex items-center gap-2">
+                <Activity className="size-3.5 text-primary" />
+                <span>{upstreamI18n("liveBackendsTitle")}</span>
+              </CardTitle>
+              <LoaderCircle className="size-3.5 animate-spin text-muted-foreground" />
+            </CardHeader>
+            <CardContent className="space-y-2.5 px-4 py-4 sm:px-5">
+              <Skeleton className="h-8 w-full" />
+              <Skeleton className="h-8 w-full" />
+            </CardContent>
+          </Card>
+        )}
       {currentUpstream !== newUpstream &&
         !statusControlPanel &&
         statusMap[currentUpstream] &&

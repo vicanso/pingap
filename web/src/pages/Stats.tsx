@@ -172,6 +172,9 @@ export default function Stats() {
   const [conflictBusy, setConflictBusy] = React.useState(false);
 
   const setWindowParam = (win: TrafficWindow) => {
+    if (win !== activeWindow) {
+      setRefreshing(true);
+    }
     setSearchParams(
       (prev) => {
         const next = new URLSearchParams(prev);
@@ -252,6 +255,7 @@ export default function Stats() {
       .finally(() => {
         if (active) {
           setInitialLoaded(true);
+          setRefreshing(false);
         }
       });
 

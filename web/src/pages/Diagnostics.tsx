@@ -419,14 +419,22 @@ export default function Diagnostics() {
     handledAutorunRef.current = runKey;
 
     let active = true;
-    request
-      .post<RouteMatchResponse>("/debug/route-match", {
-        server: targetServer || undefined,
-        method: targetMethod,
-        host: targetHost.trim() || undefined,
-        path: targetPath.trim() || "/",
-      })
-      .then((res) => {
+    const runAutorun = async () => {
+      await Promise.resolve();
+      if (!active) {
+        return;
+      }
+      setSimulating(true);
+      try {
+        const res = await request.post<RouteMatchResponse>(
+          "/debug/route-match",
+          {
+            server: targetServer || undefined,
+            method: targetMethod,
+            host: targetHost.trim() || undefined,
+            path: targetPath.trim() || "/",
+          },
+        );
         if (!active) {
           return;
         }
@@ -443,14 +451,19 @@ export default function Diagnostics() {
           },
           { replace: true },
         );
-      })
-      .catch((err) => {
+      } catch (err) {
         if (active) {
           toast.error(diagI18n("simulateFail"), {
             description: formatError(err),
           });
         }
-      });
+      } finally {
+        if (active) {
+          setSimulating(false);
+        }
+      }
+    };
+    void runAutorun();
     return () => {
       active = false;
     };
@@ -1146,6 +1159,9 @@ export default function Diagnostics() {
             </CardContent>
           </Card>
 
+          {(simulating || (autorunParam === "1" && serverNames.length > 0)) &&
+            !simResult && <Loading className="py-2" />}
+
           {simResult && (
             <div className="space-y-4">
               <Card className="border-border">
@@ -1592,7 +1608,12 @@ export default function Diagnostics() {
               )}
             </CardContent>
             <CardContent className="p-0">
-              {filteredLiveRequests.length === 0 ? (
+              {!livePaused &&
+              (liveStreamState === "idle" ||
+                liveStreamState === "connecting") &&
+              liveRequests.length === 0 ? (
+                <Loading className="p-5" />
+              ) : filteredLiveRequests.length === 0 ? (
                 <div className="px-4 py-8 text-center text-sm text-muted-foreground">
                   {diagI18n("liveEmpty")}
                 </div>

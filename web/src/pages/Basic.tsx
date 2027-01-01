@@ -63,9 +63,15 @@ import { cn } from "@/lib/utils";
 export default function Basic() {
   const { t } = useTranslation();
   const basicI18n = useI18n("basic");
-  const [basicInfo, fetchBasicInfo, restartProcess] = useBasicState(
-    useShallow((state) => [state.data, state.fetch, state.restart]),
-  );
+  const [basicInfo, basicInitialized, fetchBasicInfo, restartProcess] =
+    useBasicState(
+      useShallow((state) => [
+        state.data,
+        state.initialized,
+        state.fetch,
+        state.restart,
+      ]),
+    );
   const [config, initialized, update, version, reloadLatest, runForceWrite] =
     useConfigState(
       useShallow((state) => [
@@ -96,7 +102,7 @@ export default function Basic() {
   } | null>(null);
   const [presetConflictBusy, setPresetConflictBusy] = React.useState(false);
 
-  if (!initialized) {
+  if (!initialized || !basicInitialized) {
     return <LoadingPage />;
   }
   const basic = config.basic;

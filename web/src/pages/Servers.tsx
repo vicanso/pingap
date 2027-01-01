@@ -56,7 +56,9 @@ export default function Servers() {
         state.version,
       ]),
     );
-  const [basicInfo] = useBasicState(useShallow((state) => [state.data]));
+  const [basicInfo, basicInitialized] = useBasicState(
+    useShallow((state) => [state.data, state.initialized]),
+  );
   // rustls fixes TLS 1.2/1.3 + default suites; cipher/version fields are
   // rejected at config validation, so the form shows them read-only.
   const rustlsBackend = basicInfo.features.includes("rustls");
@@ -81,7 +83,7 @@ export default function Servers() {
     patch: Record<string, unknown>;
   }>({ scope: patchScope, patch: {} });
 
-  if (!initialized) {
+  if (!initialized || !basicInitialized) {
     return <LoadingPage />;
   }
 

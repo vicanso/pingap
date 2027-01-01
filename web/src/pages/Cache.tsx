@@ -262,7 +262,7 @@ export default function Cache() {
   const pluginParam = searchParams.get("plugin") || "";
 
   const [status, setStatus] = React.useState<CacheStatusResponse | null>(null);
-  const [loadingStatus, setLoadingStatus] = React.useState(false);
+  const [loadingStatus, setLoadingStatus] = React.useState(true);
   const [autoRefresh, setAutoRefresh] = React.useState(false);
   const tabParam = searchParams.get("tab");
   const activeTab: "probe" | "purge" = tabParam === "purge" ? "purge" : "probe";
