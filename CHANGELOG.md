@@ -1,5 +1,44 @@
 # Changelog
 
+## [0.20.0](https://github.com/vicanso/pingap/compare/v0.19.0..v0.20.0) - 2027-01-01
+
+### ⛰️  Features
+
+- *(web)* Redesign admin console with dual-theme Carbon Telemetry & slate-teal UI - ([01cd05d](https://github.com/vicanso/pingap/commit/01cd05dcc884df506e0be55e9b231979567bbedc))
+
+### 🐛 Bug Fixes
+
+- *(cache)* Fix hot-tier eviction on oversized updates, update_meta purge race, tmp GC, and hit seek bounds - ([323f4b7](https://github.com/vicanso/pingap/commit/323f4b77a5f04b057f839e3b24b2d090ea4afacb))
+- *(cache,plugin)* Fix empty-body cache hit EOF, file-cache hot eviction and atime, and range I/O errors - ([071f118](https://github.com/vicanso/pingap/commit/071f1180946dad108dc37ece462618fddc23b6a6))
+- *(certificate,acme)* Unify trailing-dot SNI normalization and handle distributed ACME lock outcomes - ([cc1356e](https://github.com/vicanso/pingap/commit/cc1356e6359312b4fde2fe99b07a4912ec045165))
+- *(config,admin)* Scope reference masking, omit empty include addrs, and harden MCP admin freeze - ([1bd0920](https://github.com/vicanso/pingap/commit/1bd09209f97cc954ffd384053a2df2d96862bbcf))
+- *(config,admin)* Support includes-backed addresses, enforce MCP admin invariants, and tighten read-only masking - ([1c96ec1](https://github.com/vicanso/pingap/commit/1c96ec18517df84feef9b9170b50d7dd37822fb3))
+- *(config,location)* Unify location rewrite rule parsing and validation - ([7655801](https://github.com/vicanso/pingap/commit/7655801602015d74e05c4ac13335bccd56eb4d02))
+- *(config,runtime)* Validate HCL attribute keys, fix Caddy/Nginx import and sync checks, and bound webhook flush - ([6e0b0b5](https://github.com/vicanso/pingap/commit/6e0b0b5daf85cca5d4e1194b13a1c28c37d572b8))
+- *(config,runtime)* Fix etcd cluster_sync validation, cross-build sync, Nginx/Caddy import, and HCL round-trip - ([e9756c1](https://github.com/vicanso/pingap/commit/e9756c1d8abe0439e1a9b268c11bca97317972f6))
+- *(core,proxy)* Prevent cluster quota drop deadlock and tighten Vary/Server-Timing handling - ([fe4720e](https://github.com/vicanso/pingap/commit/fe4720ec765a088ec042a69e219b5bdb004dbb4b))
+- *(core,proxy)* Harden Connection/Cookie/Vary header parsing and trim hot-path overhead - ([469c2d0](https://github.com/vicanso/pingap/commit/469c2d08cc4a06856c99097f10156279dd43219c))
+- *(location)* Preserve regex end-anchors in single-token rewrite and decode query keys - ([62244d6](https://github.com/vicanso/pingap/commit/62244d68b0ad4f6f4082e098e68781acd6ea9f9b))
+- *(location)* Prevent rewrite capture re-expansion and support flag/multi-value route predicates - ([ebb1396](https://github.com/vicanso/pingap/commit/ebb1396979e09d8d01c921067930aaab2d025149))
+- *(logger,runtime)* Sync log max level on reload and cap trace against pingora non-UTF-8 header panic - ([ce36761](https://github.com/vicanso/pingap/commit/ce367612fefb59d66d9e2a41984b3abe8c7b24a7))
+- *(performance,webhook,otel)* Eliminate traffic hot-shard tearing, track in-flight webhooks, and add benches - ([8383f86](https://github.com/vicanso/pingap/commit/8383f867cda83d6b9748c90c509c67f1d36dba04))
+- *(plugin)* Harden jwt auth_path, directory leading slashes, and combined_auth timestamp math - ([eeb11ea](https://github.com/vicanso/pingap/commit/eeb11ea744505ccc35f6a328e71f51c19934457e))
+- *(proxy)* Exclude failed UDP backend on redial and release connection slot synchronously - ([ac45e15](https://github.com/vicanso/pingap/commit/ac45e156c8345be83002124e446d79ee61b76873))
+- *(proxy)* Harden Cache Slice error/range handling, TLS stream proxy_protocol reload, and UDP session abort - ([0aff4ff](https://github.com/vicanso/pingap/commit/0aff4ffce3709841f661a469dce641b50ff5f98c))
+- *(upstream)* Reconcile health gate after LB rebuild and avoid ghost circuit-breaker states - ([279427a](https://github.com/vicanso/pingap/commit/279427ab6712e2b4e9d629d12dbb2023df598df8))
+- *(upstream,health,discovery)* Fix discovery pruning, weight-gate race, half-open breaker, and health check URI/SNI - ([9e32502](https://github.com/vicanso/pingap/commit/9e325023bd76d27aacb128cc92fe96bcf91b6a03))
+- *(web)* Unify site route weights, fix zh_CN locale startup, and refine dirty-form guards - ([5a08c18](https://github.com/vicanso/pingap/commit/5a08c1832be7e966e9b77ce91399d6ec45127a1f))
+- *(web)* Align location weight sorting, guard dirty forms, fix a11y/DESIGN rules, and split initial bundle - ([9b61e0c](https://github.com/vicanso/pingap/commit/9b61e0c909cf76ec3d66e950bb372dca8ebdc26e))
+
+### 🚜 Refactor
+
+- Eliminate expect, unwrap, and unreachable in non-test code and deny expect_used - ([cdf51ba](https://github.com/vicanso/pingap/commit/cdf51baf0d662636b543ec18f943cf7cf0eb9f74))
+
+### 📚 Documentation
+
+- *(website,guide)* Fix broken site links, update upgrading release sections, and enforce dead-link check - ([011afdd](https://github.com/vicanso/pingap/commit/011afdd759b43f9dd868739ab49497159785aec2))
+- Fix 0.19.0 upgrading config/API names and harden website markdown link rewrites - ([58eba45](https://github.com/vicanso/pingap/commit/58eba45ce9656ce36667e362b0e4366acac1de37))
+
 ## [0.19.0](https://github.com/vicanso/pingap/compare/v0.18.0..v0.19.0) - 2026-12-27
 
 ### ⛰️  Features
