@@ -41,6 +41,7 @@ import {
   newZodBytes,
   newZodDuration,
   newZodNumber,
+  omitEmptyArrayString,
   parseDurationSeconds,
 } from "@/helpers/util";
 import useBasicState from "@/states/basic";
@@ -548,7 +549,7 @@ export default function Basic() {
       label: basicI18n("webhookMinLevel"),
       placeholder: "",
       tips: basicI18n("webhookMinLevelTips"),
-      defaultValue: basic.webhook_min_level || "",
+      defaultValue: basic.webhook_min_level,
       span: 3,
       section: sec.notify,
       category: ExFormItemCategory.RADIOS,
@@ -1260,7 +1261,9 @@ export default function Basic() {
         }}
         // The form only carries the fields it shows, and the server replaces
         // the whole [basic] table with what it receives. Start from the loaded
-        // config so settings the form has no field for survive a save.
+        // config so settings the form has no field for survive a save. Merged
+        // before empty values are dropped, so a field cleared in the form is
+        // still removed.
         onSave={async (value) => {
           const data = { ...basic, ...value };
           // All of them ticked is written as `*`: every category, the
@@ -1269,7 +1272,7 @@ export default function Basic() {
           // Labels that were all taken out are no labels: an empty list
           // is another configuration than none, and asks for a restart.
           if (data.labels?.length === 0) {
-            data.labels = undefined;
+            delete data.labels;
           }
           if (!data.auto_backup_interval) {
             delete data.auto_backup_interval;
@@ -1300,6 +1303,7 @@ export default function Basic() {
           ) {
             data.webhook_notifications = ["*"];
           }
+          omitEmptyArrayString(data);
           return update("pingap", "basic", data);
         }}
       />

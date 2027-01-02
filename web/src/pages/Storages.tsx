@@ -312,6 +312,15 @@ export default function Storages() {
           if (isCreate) {
             delete data.name;
           }
+          if (typeof data.secret === "string" && data.secret === "") {
+            delete data.secret;
+          }
+          if (typeof data.remark === "string" && data.remark.trim() === "") {
+            delete data.remark;
+          }
+          if (data.value == null) {
+            data.value = "";
+          }
           await update("storage", name, data);
           handleSelectStorage(name);
         }}
