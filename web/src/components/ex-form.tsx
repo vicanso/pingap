@@ -760,12 +760,12 @@ export function ExForm({
     setConflictBusy(true);
     leavingOnPurpose.current = true;
     try {
+      await reloadLatest();
       clearUpdatedValues();
       setOverrideDefaults({});
       setPresetAppliedValues({});
       form.reset(defaultValues);
       setResetNonce((prev) => prev + 1);
-      await reloadLatest();
       setConflictOpen(false);
       setConflictState(null);
       toast.success(t("conflictDialog.reloadedToast"));

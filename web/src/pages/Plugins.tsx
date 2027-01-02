@@ -70,13 +70,13 @@ export default function Plugins() {
   const i18n = useI18n();
   const [searchParams, setSearchParams] = useSearchParams();
 
-  const [config, initialized, update, remove, version] = useConfigState(
+  const [config, digests, initialized, update, remove] = useConfigState(
     useShallow((state) => [
       state.data,
+      state.digests,
       state.initialized,
       state.update,
       state.remove,
-      state.version,
     ]),
   );
 
@@ -91,6 +91,7 @@ export default function Plugins() {
   // No `name` in the url means the category overview, `*` means the create form.
   const currentPlugin = searchParams.get("name") || "";
   const pluginConfig = getPluginConfig(currentPlugin, config.plugins);
+  const [prevPlugin, setPrevPlugin] = React.useState(currentPlugin);
   const [currentCategory, setCurrentCategory] = React.useState(
     (pluginConfig.category as string) || "",
   );
@@ -98,10 +99,49 @@ export default function Plugins() {
   const [pendingCategory, setPendingCategory] = React.useState<string | null>(
     null,
   );
+  const [formNonce, setFormNonce] = React.useState(0);
+  if (currentPlugin !== prevPlugin) {
+    setPrevPlugin(currentPlugin);
+    setCurrentCategory((pluginConfig.category as string) || "");
+    setDraftName("");
+    setPendingCategory(null);
+  }
   const exFormRef = React.useRef<ExFormHandle | null>(null);
   const hasEditedOptionsRef = React.useRef(false);
+  const pendingCreateSyncRef = React.useRef<{
+    name: string;
+    category: string;
+  } | null>(null);
   const [mountOpen, setMountOpen] = React.useState(false);
   const [mountingLoc, setMountingLoc] = React.useState<string | null>(null);
+
+  const key =
+    currentPlugin === newPlugin
+      ? `new-plugin-${currentCategory}`
+      : `${currentPlugin}-${digests.plugins?.[currentPlugin] ?? ""}-${formNonce}`;
+
+  React.useEffect(() => {
+    hasEditedOptionsRef.current = false;
+  }, [currentPlugin]);
+
+  React.useEffect(() => {
+    if (currentPlugin !== newPlugin) {
+      pendingCreateSyncRef.current = null;
+      return;
+    }
+    const pending = pendingCreateSyncRef.current;
+    if (!pending) {
+      return;
+    }
+    pendingCreateSyncRef.current = null;
+    if (!pending.name && !pending.category) {
+      return;
+    }
+    exFormRef.current?.applyValues({
+      ...(pending.name ? { _name_: pending.name } : {}),
+      ...(pending.category ? { category: pending.category } : {}),
+    });
+  }, [currentPlugin, newPlugin, key]);
 
   if (!initialized || !basicInitialized) {
     return <LoadingPage />;
@@ -163,10 +203,13 @@ export default function Plugins() {
   }
 
   const handleSelectPlugin = (name: string) => {
-    const conf = getPluginConfig(name, config.plugins);
+    const latestPlugins = useConfigState.getState().data.plugins;
+    const conf = getPluginConfig(name, latestPlugins ?? config.plugins);
     const wasCreate = currentPlugin === newPlugin;
+    pendingCreateSyncRef.current = null;
     hasEditedOptionsRef.current = false;
     setPendingCategory(null);
+    setDraftName("");
     setCurrentCategory((conf.category as string) || "");
     setSearchParams(
       (prev) => {
@@ -179,9 +222,11 @@ export default function Plugins() {
   };
 
   const backToList = () => {
+    pendingCreateSyncRef.current = null;
     hasEditedOptionsRef.current = false;
     setPendingCategory(null);
     setDraftName("");
+    setCurrentCategory("");
     setSearchParams(
       (prev) => {
         const next = new URLSearchParams(prev);
@@ -204,7 +249,7 @@ export default function Plugins() {
         section: sec.basic,
         label: pluginI18n("name"),
         placeholder: pluginI18n("namePlaceholder"),
-        defaultValue: draftName,
+        defaultValue: "",
         span: 6,
         category: ExFormItemCategory.TEXT,
       },
@@ -213,7 +258,7 @@ export default function Plugins() {
         section: sec.basic,
         label: pluginI18n("category"),
         placeholder: "",
-        defaultValue: currentCategory,
+        defaultValue: "",
         category: ExFormItemCategory.PLUGIN_CATEGORY,
         span: 6,
         options: newStringOptions(basicInfo.supported_plugins, false),
@@ -324,10 +369,6 @@ export default function Plugins() {
     cooldown: newZodDuration().optional(),
     rate: newZodBytes().optional(),
   });
-  let key = `${currentPlugin}-${version}`;
-  if (currentPlugin == newPlugin) {
-    key = `new-plugin-${category}-${version}`;
-  }
   const onRemove = async () => {
     return remove("plugin", currentPlugin).then(() => {
       backToList();
@@ -447,6 +488,7 @@ export default function Plugins() {
               name={currentPlugin}
               onRestore={async (data) => {
                 await update("plugin", currentPlugin, data);
+                setFormNonce((n) => n + 1);
               }}
             />
           </div>
@@ -523,26 +565,39 @@ export default function Plugins() {
           Boolean(draftName.trim())
         }
         onValueChange={(value) => {
-          if (
-            currentPlugin === newPlugin &&
+          const isCreate = currentPlugin === newPlugin;
+          const nextName =
+            isCreate &&
+            Object.prototype.hasOwnProperty.call(value, "_name_") &&
             typeof value["_name_"] === "string"
-          ) {
-            setDraftName(value["_name_"]);
+              ? value["_name_"]
+              : "";
+          if (isCreate) {
+            setDraftName(nextName);
+            if (Object.keys(value).length === 0) {
+              pendingCreateSyncRef.current = null;
+              hasEditedOptionsRef.current = false;
+              setPendingCategory(null);
+              setCurrentCategory("");
+              return;
+            }
           }
           hasEditedOptionsRef.current = Object.keys(value).some(
             (k) => k !== "_name_" && k !== "category",
           );
           const nextCategory = value.category as string;
           if (nextCategory && nextCategory !== currentCategory) {
-            if (
-              currentPlugin === newPlugin &&
-              currentCategory &&
-              hasEditedOptionsRef.current
-            ) {
+            if (isCreate && currentCategory && hasEditedOptionsRef.current) {
               exFormRef.current?.applyValues({ category: currentCategory });
               setPendingCategory(nextCategory);
             } else {
               hasEditedOptionsRef.current = false;
+              if (isCreate) {
+                pendingCreateSyncRef.current = {
+                  name: nextName,
+                  category: nextCategory,
+                };
+              }
               setCurrentCategory(nextCategory);
             }
           }
@@ -600,6 +655,12 @@ export default function Plugins() {
               onClick={() => {
                 if (pendingCategory) {
                   hasEditedOptionsRef.current = false;
+                  if (currentPlugin === newPlugin) {
+                    pendingCreateSyncRef.current = {
+                      name: draftName,
+                      category: pendingCategory,
+                    };
+                  }
                   setCurrentCategory(pendingCategory);
                 }
                 setPendingCategory(null);

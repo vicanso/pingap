@@ -2140,10 +2140,20 @@ export default function Sites() {
                   });
                 }}
                 onPresets={(target) => {
-                  setPresetTargetSiteId(target.id);
+                  promptDiscardEdit(() => {
+                    editDirtyRef.current = false;
+                    setEditDraft(null);
+                    setEditSeq((n) => n + 1);
+                    setPresetTargetSiteId(target.id);
+                  });
                 }}
                 onDelete={(target) => {
-                  setDeletingSiteId(target.id);
+                  promptDiscardEdit(() => {
+                    editDirtyRef.current = false;
+                    setEditDraft(null);
+                    setEditSeq((n) => n + 1);
+                    setDeletingSiteId(target.id);
+                  });
                 }}
               />
             ))}

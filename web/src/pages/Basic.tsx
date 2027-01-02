@@ -52,6 +52,16 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+import {
   Dialog,
   DialogContent,
   DialogDescription,
@@ -73,27 +83,31 @@ export default function Basic() {
         state.restart,
       ]),
     );
-  const [config, initialized, update, version, reloadLatest, runForceWrite] =
+  const [config, digests, initialized, update, reloadLatest, runForceWrite] =
     useConfigState(
       useShallow((state) => [
         state.data,
+        state.digests,
         state.initialized,
         state.update,
-        state.version,
         state.reloadLatest,
         state.runForceWrite,
       ]),
     );
   const [testingNotify, setTestingNotify] = React.useState(false);
+  const [formNonce, setFormNonce] = React.useState(0);
+  const formKey = `basic-${digests.basic ?? ""}-${formNonce}`;
   const [patchState, setPatchState] = React.useState<{
-    version: string;
+    key: string;
     patch: Record<string, unknown>;
-  }>({ version, patch: {} });
+  }>({ key: formKey, patch: {} });
   const livePatch = React.useMemo(
-    () => (patchState.version === version ? patchState.patch : {}),
-    [patchState, version],
+    () => (patchState.key === formKey ? patchState.patch : {}),
+    [patchState, formKey],
   );
   const [selectedPresetId, setSelectedPresetId] =
+    React.useState<ResourcePresetId | null>(null);
+  const [pendingDiscardPresetId, setPendingDiscardPresetId] =
     React.useState<ResourcePresetId | null>(null);
   const [applyingPreset, setApplyingPreset] = React.useState(false);
   const [presetConflict, setPresetConflict] = React.useState<{
@@ -809,7 +823,10 @@ export default function Basic() {
         <History
           category="basic"
           name=""
-          onRestore={async (data) => update("pingap", "basic", data)}
+          onRestore={async (data) => {
+            await update("pingap", "basic", data);
+            setFormNonce((n) => n + 1);
+          }}
         />
       }
     >
@@ -937,10 +954,7 @@ export default function Basic() {
           setApplyingPreset(true);
           try {
             await update("pingap", "basic", payload);
-            setPatchState({
-              version: useConfigState.getState().version,
-              patch: {},
-            });
+            setFormNonce((n) => n + 1);
             setSelectedPresetId(null);
             showPresetAppliedToast(selectedNeedsRestart);
           } catch (err) {
@@ -1032,7 +1046,13 @@ export default function Basic() {
                             variant={recommended ? "default" : "outline"}
                             disabled={basicInfo.read_only || applyingPreset}
                             className="cursor-pointer text-xs"
-                            onClick={() => setSelectedPresetId(id)}
+                            onClick={() => {
+                              if (Object.keys(livePatch).length > 0) {
+                                setPendingDiscardPresetId(id);
+                              } else {
+                                setSelectedPresetId(id);
+                              }
+                            }}
                           >
                             {basicI18n("resourcePresetApplyButton")}
                           </Button>
@@ -1172,6 +1192,49 @@ export default function Basic() {
               </DialogContent>
             </Dialog>
 
+            <AlertDialog
+              open={Boolean(pendingDiscardPresetId)}
+              onOpenChange={(open) => {
+                if (!open) {
+                  setPendingDiscardPresetId(null);
+                }
+              }}
+            >
+              <AlertDialogContent>
+                <AlertDialogHeader>
+                  <AlertDialogTitle>
+                    {t("discardChangesTitle", {
+                      defaultValue: "Discard unsaved changes?",
+                    })}
+                  </AlertDialogTitle>
+                  <AlertDialogDescription>
+                    {t("discardChangesDesc", {
+                      defaultValue:
+                        "Closing now will discard your unsaved edits.",
+                    })}
+                  </AlertDialogDescription>
+                </AlertDialogHeader>
+                <AlertDialogFooter>
+                  <AlertDialogCancel className="cursor-pointer">
+                    {t("cancel")}
+                  </AlertDialogCancel>
+                  <AlertDialogAction
+                    className="cursor-pointer"
+                    onClick={() => {
+                      const nextPresetId = pendingDiscardPresetId;
+                      setPendingDiscardPresetId(null);
+                      if (nextPresetId) {
+                        setFormNonce((n) => n + 1);
+                        setSelectedPresetId(nextPresetId);
+                      }
+                    }}
+                  >
+                    {t("confirm")}
+                  </AlertDialogAction>
+                </AlertDialogFooter>
+              </AlertDialogContent>
+            </AlertDialog>
+
             <ConfigConflictDialog
               open={Boolean(presetConflict)}
               onOpenChange={(open) => {
@@ -1187,10 +1250,7 @@ export default function Basic() {
                 setPresetConflictBusy(true);
                 try {
                   await reloadLatest();
-                  setPatchState({
-                    version: useConfigState.getState().version,
-                    patch: {},
-                  });
+                  setFormNonce((n) => n + 1);
                   setPresetConflict(null);
                   toast.success(t("conflictDialog.reloadedToast"));
                 } catch (err) {
@@ -1210,10 +1270,7 @@ export default function Basic() {
                   await runForceWrite(() =>
                     update("pingap", "basic", presetConflict.payload),
                   );
-                  setPatchState({
-                    version: useConfigState.getState().version,
-                    patch: {},
-                  });
+                  setFormNonce((n) => n + 1);
                   const restartNeeded = presetConflict.restartRequired;
                   setPresetConflict(null);
                   showPresetAppliedToast(restartNeeded);
@@ -1230,7 +1287,7 @@ export default function Basic() {
         );
       })()}
       <ExForm
-        key={version}
+        key={formKey}
         category="basic"
         items={items}
         schema={schema}
@@ -1257,7 +1314,7 @@ export default function Basic() {
           ),
         }}
         onValueChange={(nextPatch) => {
-          setPatchState({ version, patch: nextPatch });
+          setPatchState({ key: formKey, patch: nextPatch });
         }}
         // The form only carries the fields it shows, and the server replaces
         // the whole [basic] table with what it receives. Start from the loaded
