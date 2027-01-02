@@ -1153,9 +1153,9 @@ export default function Locations() {
               </Button>
             )}
           </>
-        ) : (
+        ) : !basicInfo.read_only ? (
           <QuickSiteWizard variant="outline" size="sm" />
-        )}
+        ) : null}
         {!basicInfo.read_only && (
           <Button
             type="button"
@@ -1570,19 +1570,19 @@ export default function Locations() {
       description={locationI18n("description")}
       width="wide"
       actions={
-        <div className="flex flex-wrap items-center gap-2">
-          <QuickSiteWizard variant="outline" size="sm" />
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            className="cursor-pointer"
-            onClick={() => guardDirtyAction(() => setPresetScope("global"))}
-          >
-            <ShieldCheck className="size-4" />
-            {presetI18n("trigger")}
-          </Button>
-          {!basicInfo.read_only && (
+        !basicInfo.read_only ? (
+          <div className="flex flex-wrap items-center gap-2">
+            <QuickSiteWizard variant="outline" size="sm" />
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="cursor-pointer"
+              onClick={() => guardDirtyAction(() => setPresetScope("global"))}
+            >
+              <ShieldCheck className="size-4" />
+              {presetI18n("trigger")}
+            </Button>
             <Button
               type="button"
               size="sm"
@@ -1591,8 +1591,8 @@ export default function Locations() {
               <Plus className="size-3.5" />
               {locationI18n("add")}
             </Button>
-          )}
-        </div>
+          </div>
+        ) : undefined
       }
     >
       {listenersStrip}

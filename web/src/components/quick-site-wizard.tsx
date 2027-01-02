@@ -52,7 +52,7 @@ import useConfigState, {
   type QuickSitePayload,
   type Server,
 } from "@/states/config";
-import { formatError } from "@/helpers/util";
+import { decodeBase64Utf8, formatError } from "@/helpers/util";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -121,6 +121,7 @@ interface SavedVerificationState {
   path: string;
   tlsMode: "none" | "acme" | "local_ca" | "custom";
   listenAddr: string;
+  isStatic?: boolean;
 }
 
 interface WizardFormBaseline {
@@ -228,6 +229,29 @@ function normalizeUpstreamsList(raw: string): {
     })
     .filter((entry) => entry.length > 0);
   return { items, cleaned };
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function parseBasicAuthAccountLine(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return null;
+  }
+  if (trimmed.includes(":")) {
+    return encodeBasicAuthCredential(trimmed);
+  }
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(trimmed) || trimmed.length % 4 !== 0) {
+    return null;
+  }
+  try {
+    const decoded = decodeBase64Utf8(trimmed);
+    return encodeBasicAuthCredential(decoded) ? trimmed : null;
+  } catch {
+    return null;
+  }
 }
 
 function toDiagnosticsTestPath(rawPath: string): string {
@@ -805,7 +829,7 @@ export function QuickSiteWizard({
         category: "server",
         name: params.trimmedName,
         config: {
-          addr: addr.trim() || (hasTls ? "0.0.0.0:443" : "0.0.0.0:80"),
+          addr: effectiveAddr,
           access_log: "combined",
           locations: params.locationsToMount,
           ...(hasTls ? { global_certificates: true, enabled_h2: true } : {}),
@@ -910,8 +934,8 @@ export function QuickSiteWizard({
       };
       if (serverMode === "existing" && existingServer) {
         payload.existing_server = existingServer;
-      } else if (addr.trim()) {
-        payload.addr = addr.trim();
+      } else if (effectiveAddr) {
+        payload.addr = effectiveAddr;
       }
       if (tlsMode === "custom") {
         payload.tls_cert = tlsCert.trim();
@@ -974,23 +998,24 @@ export function QuickSiteWizard({
       }
     }
 
-    let encodedBasicAuths: string[] = [];
+    const encodedBasicAuths: string[] = [];
     if (scenario === "auth_app") {
       if (authType === "basic_auth") {
-        encodedBasicAuths = basicAuthAccounts
+        const rawLines = basicAuthAccounts
           .split(/\n+/)
           .map((line) => line.trim())
-          .filter((line) => line.length > 0)
-          .map((line) => {
-            if (line.includes(":")) {
-              return encodeBasicAuthCredential(line) || "";
-            }
-            return line;
-          })
           .filter((line) => line.length > 0);
-        if (encodedBasicAuths.length === 0) {
+        if (rawLines.length === 0) {
           toast.error(wizardI18n("authBasicRequired"));
           return;
+        }
+        for (const line of rawLines) {
+          const encoded = parseBasicAuthAccountLine(line);
+          if (!encoded) {
+            toast.error(wizardI18n("authBasicInvalid"));
+            return;
+          }
+          encodedBasicAuths.push(encoded);
         }
       } else if (!forwardAuthUrl.trim()) {
         toast.error(wizardI18n("authForwardUrlRequired"));
@@ -1081,13 +1106,14 @@ export function QuickSiteWizard({
           path: testPath,
           tlsMode,
           listenAddr: resolvedListenAddr,
+          isStatic: true,
         };
         setSavedInfo(target);
         toast.success(wizardI18n("createSuccessTitle"), {
-          description: wizardI18n("createSuccessDescription", {
+          description: wizardI18n("createStaticSuccessDescription", {
             server: createdServer,
             location: trimmedName,
-            upstream: staticPluginName,
+            plugin: staticPluginName,
           }),
         });
         void runRouteVerification(target);
@@ -1125,7 +1151,9 @@ export function QuickSiteWizard({
             upstream: apiName,
             enable_reverse_proxy_headers: enableProxyHeaders,
             ...(stripApiPrefix
-              ? { rewrite: `^${effectiveApiPath.replace(/\/$/, "")}/(.*) /$1` }
+              ? {
+                  rewrite: `^${escapeRegExp(effectiveApiPath.replace(/\/$/, ""))}/(.*) /$1`,
+                }
               : {}),
             ...(commonPlugins.length > 0 ? { plugins: commonPlugins } : {}),
           },
@@ -1305,6 +1333,10 @@ export function QuickSiteWizard({
     routeVerifyResult?.matched?.name === savedInfo?.location;
   const routeVerifiedAny = Boolean(routeVerifyResult?.matched);
 
+  if (readOnly && !hideTrigger) {
+    return null;
+  }
+
   return (
     <>
       <Dialog open={open} onOpenChange={handleOpenChange}>
@@ -1332,11 +1364,17 @@ export function QuickSiteWizard({
                       {wizardI18n("createSuccessTitle")}
                     </p>
                     <p className="text-xs leading-relaxed break-words text-secondary-foreground">
-                      {wizardI18n("createSuccessDescription", {
-                        server: savedInfo.server,
-                        location: savedInfo.location,
-                        upstream: savedInfo.upstream,
-                      })}
+                      {savedInfo.isStatic
+                        ? wizardI18n("createStaticSuccessDescription", {
+                            server: savedInfo.server,
+                            location: savedInfo.location,
+                            plugin: savedInfo.upstream,
+                          })
+                        : wizardI18n("createSuccessDescription", {
+                            server: savedInfo.server,
+                            location: savedInfo.location,
+                            upstream: savedInfo.upstream,
+                          })}
                     </p>
                   </div>
                 </div>

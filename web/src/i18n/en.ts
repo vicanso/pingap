@@ -345,6 +345,8 @@ export default {
     createSuccessTitle: "Site created",
     createSuccessDescription:
       "Saved upstream {{upstream}}, location {{location}}, and server {{server}}.",
+    createStaticSuccessDescription:
+      "Saved static plugin {{plugin}}, location {{location}}, and server {{server}}.",
     createFailTitle: "Quick Site Failed",
     scenarioLabel: "Site Scenario",
     scenarioProxy: "Reverse Proxy",
@@ -380,10 +382,12 @@ export default {
     authModeForward: "Forward Auth (forward_auth)",
     authBasicLabel: "Accounts (one per line: user:password or base64)",
     authBasicRequired: "Please enter at least one Basic Auth account.",
+    authBasicInvalid:
+      "Each Basic Auth line must be user:password or a valid Base64 credential.",
     authForwardUrlLabel: "Forward Auth URL",
     authForwardUrlRequired: "Please enter the Forward Auth endpoint URL.",
     wsGrpcModeLabel: "Realtime Protocol Mode",
-    wsModeOption: "WebSocket (h1_upgrade = websocket, 5m timeouts)",
+    wsModeOption: "WebSocket (h1_upgrade = websocket_only, 5m timeouts)",
     grpcWebModeOption: "gRPC-Web (grpc_web = true, HTTP/2 upstream)",
     lanAllowIpsLabel: "Allowed IP / CIDR List",
     lanAllowIpsRequired: "Please specify at least one allowed IP or CIDR.",
@@ -511,6 +515,11 @@ export default {
     prefixRequired:
       "Please enter a plugin name prefix or enable saving a template.",
     templateNameRequired: "Please enter a template name.",
+    authBasicRequired: "Please enter at least one Basic Auth account.",
+    authBasicInvalid:
+      "Each Basic Auth line must be user:password or a valid Base64 credential.",
+    authForwardUrlRequired: "Please enter the Forward Auth endpoint URL.",
+    lanAllowIpsRequired: "Please specify at least one allowed IP or CIDR.",
     accessListEmpty:
       "Configure at least one IP/CIDR, Basic Auth account, uri_block, or Security Headers.",
   },
@@ -1165,6 +1174,7 @@ export default {
       "Revocation list(s) checked during mTLS verification on both OpenSSL and rustls builds. Needs Client CA. Hot-reloads in place (including on-disk file updates).",
     tlsSettingsRustlsTips:
       "Not supported by this rustls build: TLS is fixed to 1.2/1.3 with rustls default cipher suites. Remove the value or use an openssl build.",
+    tlsCert: "TLS Cert",
     tcpFastOpen: "TCP Fast Open",
     tcpFastOpenPlaceholder: "Input the backlog size of TCP Fast Open(e.g. 10)",
     tcpUserTimeout: "TCP User Timeout",
@@ -1737,10 +1747,10 @@ export default {
     preflightCheckDnsResolution: "DNS Resolution",
     preflightRequestFail: "Pre-flight Check Failed",
     localCaTrustSectionTitle: "Download & Trust Local Root CA",
-    localCaTrustDownloadBtn: "Download rootCA.pem",
-    localCaTrustDownloaded: "Downloaded rootCA.pem",
+    localCaTrustDownloadBtn: "Download pingap-local-root-ca.pem",
+    localCaTrustDownloaded: "Downloaded pingap-local-root-ca.pem",
     localCaTrustCommandsHint:
-      "Run the command for your OS in the directory where you saved rootCA.pem so browsers trust local HTTPS without warnings:",
+      "Run the command for your OS in the directory where you saved pingap-local-root-ca.pem so browsers trust local HTTPS without warnings:",
     localCaTrustOsMac: "macOS (System Keychain)",
     localCaTrustOsLinux: "Linux (Debian / Ubuntu)",
     localCaTrustOsWindows: "Windows (Admin PowerShell / CMD)",
@@ -2612,6 +2622,7 @@ export default {
     title: "History",
     description: "The history of the config",
     show: "Show History",
+    diffToggle: "Diff",
     noHistory: "No history",
     latest: "Latest",
     copyJson: "Copy JSON",

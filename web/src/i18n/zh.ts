@@ -335,6 +335,8 @@ export default {
     createSuccessTitle: "站点创建成功",
     createSuccessDescription:
       "已保存 Upstream {{upstream}}、Location {{location}} 与 Server {{server}}。",
+    createStaticSuccessDescription:
+      "已保存静态插件 {{plugin}}、Location {{location}} 与 Server {{server}}。",
     createFailTitle: "快速建站失败",
     scenarioLabel: "站点类型",
     scenarioProxy: "反向代理后端",
@@ -367,10 +369,12 @@ export default {
     authModeForward: "外部鉴权 (forward_auth)",
     authBasicLabel: "账号列表（每行 user:password 或 base64）",
     authBasicRequired: "请至少输入一个 Basic 认证账号。",
+    authBasicInvalid:
+      "每行 Basic 认证账号必须为 user:password 格式或有效的 Base64 凭据。",
     authForwardUrlLabel: "Forward Auth 地址",
     authForwardUrlRequired: "请填写 Forward Auth 鉴权服务地址。",
     wsGrpcModeLabel: "实时协议模式",
-    wsModeOption: "WebSocket（h1_upgrade = websocket，5m 超时）",
+    wsModeOption: "WebSocket（h1_upgrade = websocket_only，5m 超时）",
     grpcWebModeOption: "gRPC-Web（grpc_web = true，HTTP/2 上游）",
     lanAllowIpsLabel: "允许访问的 IP / CIDR 列表",
     lanAllowIpsRequired: "请至少填写一个允许的 IP 或 CIDR。",
@@ -491,6 +495,11 @@ export default {
     templatePluginsRequired: "请至少选择一个插件。",
     prefixRequired: "请填写插件命名前缀，或勾选保存模板并填写名称。",
     templateNameRequired: "请输入模板名称。",
+    authBasicRequired: "请至少输入一个 Basic 认证账号。",
+    authBasicInvalid:
+      "每行 Basic 认证账号必须为 user:password 格式或有效的 Base64 凭据。",
+    authForwardUrlRequired: "请填写 Forward Auth 鉴权服务地址。",
+    lanAllowIpsRequired: "请至少填写一个允许的 IP 或 CIDR。",
     accessListEmpty:
       "请至少填写允许 IP/CIDR、Basic Auth 账号，或启用 uri_block / 安全响应头之一。",
   },
@@ -1112,6 +1121,7 @@ export default {
       "在双向 TLS 校验时检查证书吊销列表，OpenSSL 与 rustls 构建均支持。需要配置客户端 CA，支持配置热重载与磁盘文件变更自动重载。",
     tlsSettingsRustlsTips:
       "当前 rustls 构建不支持这些选项：固定提供 TLS 1.2/1.3 与 rustls 默认密码套件。请清空该值，或改用 openssl 构建。",
+    tlsCert: "TLS 证书",
     tcpFastOpen: "TCP 快速打开",
     tcpFastOpenPlaceholder: "输入 TCP 快速打开的 backlog 大小(如 10)",
     tcpUserTimeout: "TCP 用户超时",
@@ -1645,10 +1655,10 @@ export default {
     preflightCheckDnsResolution: "DNS 域名解析",
     preflightRequestFail: "预检请求失败",
     localCaTrustSectionTitle: "下载并信任本地根证书 (Local CA)",
-    localCaTrustDownloadBtn: "下载 rootCA.pem",
-    localCaTrustDownloaded: "已下载 rootCA.pem",
+    localCaTrustDownloadBtn: "下载 pingap-local-root-ca.pem",
+    localCaTrustDownloaded: "已下载 pingap-local-root-ca.pem",
     localCaTrustCommandsHint:
-      "在保存 rootCA.pem 的目录中执行对应系统的命令，即可让浏览器无警告信任本地 HTTPS：",
+      "在保存 pingap-local-root-ca.pem 的目录中执行对应系统的命令，即可让浏览器无警告信任本地 HTTPS：",
     localCaTrustOsMac: "macOS（系统钥匙串）",
     localCaTrustOsLinux: "Linux（Debian / Ubuntu）",
     localCaTrustOsWindows: "Windows（管理员 PowerShell / CMD）",
@@ -2480,6 +2490,7 @@ export default {
     title: "历史记录",
     description: "此配置的历史记录",
     show: "查看历史记录",
+    diffToggle: "对比",
     noHistory: "暂无历史记录",
     latest: "最近",
     copyJson: "复制 JSON",

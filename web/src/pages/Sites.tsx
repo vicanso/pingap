@@ -338,7 +338,7 @@ function EditSiteDialogContent({
   dirtyRef: React.MutableRefObject<boolean>;
   onRequestDiscard: (action: () => void) => void;
   onRequestClose: () => void;
-  onSavedClose: () => void;
+  onSavedClose: (savedDomains?: string[]) => void;
   onConflict: (state: ConflictPromptState) => void;
 }) {
   const sitesI18n = useI18n("sites");
@@ -602,7 +602,7 @@ function EditSiteDialogContent({
       await runSave();
       dirtyRef.current = false;
       toast.success(sitesI18n("editSuccess"));
-      onSavedClose();
+      onSavedClose(domains);
     } catch (err) {
       if (isConfigConflictError(err)) {
         const failedOp = ops.find(
@@ -617,7 +617,7 @@ function EditSiteDialogContent({
           retry: async () => {
             await runSave();
             toast.success(sitesI18n("editSuccess"));
-            onSavedClose();
+            onSavedClose(domains);
           },
         });
       } else {
@@ -1999,6 +1999,42 @@ export default function Sites() {
     );
   };
 
+  const handleSavedClose = (savedDomains?: string[]) => {
+    editDirtyRef.current = false;
+    setEditDraft(null);
+    setDiscardEditOpen(false);
+    setEditingSiteId(null);
+    if (!focusedName || !savedDomains) {
+      return;
+    }
+    const focusedLower = focusedName.toLowerCase();
+    if (savedDomains.length === 0) {
+      if (
+        !(
+          editingSite?.isCatchAll &&
+          editingSite.id.toLowerCase() === focusedLower
+        )
+      ) {
+        clearFocusedName();
+      }
+      return;
+    }
+    const nextIdLower = [...savedDomains].sort().join(",").toLowerCase();
+    const stillMatches =
+      nextIdLower === focusedLower ||
+      savedDomains.some((d) => d.toLowerCase() === focusedLower);
+    if (!stillMatches) {
+      setSearchParams(
+        (prev) => {
+          const next = new URLSearchParams(prev);
+          next.set("name", savedDomains[0]);
+          return next;
+        },
+        { replace: true },
+      );
+    }
+  };
+
   const sitesListContent =
     sites.length === 0 ? (
       <div className="flex flex-col items-start gap-3 rounded-lg border border-dashed border-border bg-card px-5 py-7">
@@ -2233,12 +2269,7 @@ export default function Sites() {
               dirtyRef={editDirtyRef}
               onRequestDiscard={promptDiscardEdit}
               onRequestClose={requestCloseEdit}
-              onSavedClose={() => {
-                editDirtyRef.current = false;
-                setEditDraft(null);
-                setDiscardEditOpen(false);
-                setEditingSiteId(null);
-              }}
+              onSavedClose={handleSavedClose}
               onConflict={(nextConflict) => setConflictState(nextConflict)}
             />
           </aside>
@@ -2284,12 +2315,7 @@ export default function Sites() {
               dirtyRef={editDirtyRef}
               onRequestDiscard={promptDiscardEdit}
               onRequestClose={requestCloseEdit}
-              onSavedClose={() => {
-                editDirtyRef.current = false;
-                setEditDraft(null);
-                setDiscardEditOpen(false);
-                setEditingSiteId(null);
-              }}
+              onSavedClose={handleSavedClose}
               onConflict={(nextConflict) => setConflictState(nextConflict)}
             />
           )}

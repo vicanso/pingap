@@ -9,7 +9,8 @@ import useConfigState, {
   type ApplyPluginPresetPayload,
   type PresetPluginDef,
 } from "@/states/config";
-import { formatError } from "@/helpers/util";
+import { encodeBasicAuthCredential } from "@/helpers/config-relations";
+import { decodeBase64Utf8, formatError } from "@/helpers/util";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -79,20 +80,23 @@ function splitTokens(raw: string): string[] {
     .filter((item) => item.length > 0);
 }
 
-function encodeBasicAuthLine(raw: string): string {
+function parseBasicAuthLine(raw: string): string | null {
   const trimmed = raw.trim();
   if (!trimmed) {
-    return "";
+    return null;
   }
   if (trimmed.includes(":")) {
-    const bytes = new TextEncoder().encode(trimmed);
-    let binary = "";
-    bytes.forEach((b) => {
-      binary += String.fromCharCode(b);
-    });
-    return btoa(binary);
+    return encodeBasicAuthCredential(trimmed);
   }
-  return trimmed;
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(trimmed) || trimmed.length % 4 !== 0) {
+    return null;
+  }
+  try {
+    const decoded = decodeBase64Utf8(trimmed);
+    return encodeBasicAuthCredential(decoded) ? trimmed : null;
+  } catch {
+    return null;
+  }
 }
 
 function parseSavedTemplates(
@@ -468,8 +472,8 @@ export function PluginPresetDialog({
       }
       const auths = basicAuthInput
         .split(/\n+/)
-        .map(encodeBasicAuthLine)
-        .filter((v) => v.length > 0);
+        .map(parseBasicAuthLine)
+        .filter((v): v is string => Boolean(v));
       if (auths.length > 0) {
         defs.push({
           name: `${pfx}-basic-auth`,
@@ -522,8 +526,8 @@ export function PluginPresetDialog({
       if (authKind === "basic_auth") {
         const auths = basicAuthInput
           .split(/\n+/)
-          .map(encodeBasicAuthLine)
-          .filter((v) => v.length > 0);
+          .map(parseBasicAuthLine)
+          .filter((v): v is string => Boolean(v));
         if (auths.length > 0) {
           defs.push({
             name: `${pfx}-basic-auth`,
@@ -698,6 +702,39 @@ export function PluginPresetDialog({
       toast.error(presetI18n("templateNameRequired"));
       return;
     }
+    if (recipe === "lan_allowlist" && splitTokens(allowIpsInput).length === 0) {
+      toast.error(presetI18n("lanAllowIpsRequired"));
+      return;
+    }
+    if (recipe === "auth_app") {
+      if (authKind === "basic_auth") {
+        const rawLines = basicAuthInput
+          .split(/\n+/)
+          .map((line) => line.trim())
+          .filter((line) => line.length > 0);
+        if (rawLines.length === 0) {
+          toast.error(presetI18n("authBasicRequired"));
+          return;
+        }
+        if (rawLines.some((line) => !parseBasicAuthLine(line))) {
+          toast.error(presetI18n("authBasicInvalid"));
+          return;
+        }
+      } else if (!forwardAuthUrl.trim()) {
+        toast.error(presetI18n("authForwardUrlRequired"));
+        return;
+      }
+    }
+    if (recipe === "access_list") {
+      const rawLines = basicAuthInput
+        .split(/\n+/)
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0);
+      if (rawLines.some((line) => !parseBasicAuthLine(line))) {
+        toast.error(presetI18n("authBasicInvalid"));
+        return;
+      }
+    }
     if (builtPlugins.length === 0) {
       toast.error(presetI18n("accessListEmpty"));
       return;
@@ -827,6 +864,10 @@ export function PluginPresetDialog({
       setSubmitting(false);
     }
   };
+
+  if (readOnly && !hideTrigger) {
+    return null;
+  }
 
   return (
     <>
