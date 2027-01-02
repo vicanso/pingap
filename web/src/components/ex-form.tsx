@@ -377,12 +377,21 @@ export function ExForm({
   };
 
   const [prevUiMode, setPrevUiMode] = React.useState(uiMode);
+  const [prevDefaultShow, setPrevDefaultShow] = React.useState(defaultShow);
   const [showCount, setShowCount] = React.useState(() =>
     computeInitialShowCount(uiMode),
   );
   if (uiMode !== prevUiMode) {
     setPrevUiMode(uiMode);
+    if (prevUiMode === "pro" && uiMode === "simple" && showAllKey) {
+      localStorage.removeItem(showAllKey);
+    }
     setShowCount(computeInitialShowCount(uiMode));
+  } else if (defaultShow !== prevDefaultShow) {
+    setPrevDefaultShow(defaultShow);
+    if (defaultShow > showCount) {
+      setShowCount(defaultShow);
+    }
   }
   const [processing, setProcessing] = React.useState(false);
   const [previewing, setPreviewing] = React.useState(false);
@@ -1511,6 +1520,7 @@ export function ExForm({
           {sectionGroups.map((group, groupIdx) => (
             <section
               key={group.title || `section-${groupIdx}`}
+              data-section-title={group.title || undefined}
               className="overflow-hidden rounded-lg border border-border bg-card"
             >
               {group.title && (

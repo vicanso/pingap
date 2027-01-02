@@ -22,6 +22,7 @@ import {
   TrendingUpDown,
   Webhook,
 } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
 import {
   CommandDialog,
   CommandEmpty,
@@ -177,7 +178,7 @@ export function CommandPalette({
       label: navI18n("storage"),
       to: STORAGES,
       icon: Container,
-      keywords: ["storages", "secrets"],
+      keywords: ["storages", "secrets", "include", "includes"],
     },
     {
       label: navI18n("cache"),
@@ -205,7 +206,10 @@ export function CommandPalette({
         "dry_run",
       ],
     },
-  ].filter((page) => isNavVisibleInMode(page.to, uiMode, config));
+  ].map((page) => ({
+    ...page,
+    isProOnly: !isNavVisibleInMode(page.to, uiMode, config),
+  }));
 
   const entities: {
     id: string;
@@ -480,9 +484,21 @@ export function CommandPalette({
           route: STORAGES,
           label: storageI18n("add"),
           to: `${STORAGES}?name=*`,
-          keywords: ["new", "add", "create", "storage", "新建", "添加", "创建"],
+          keywords: [
+            "new",
+            "add",
+            "create",
+            "storage",
+            "include",
+            "新建",
+            "添加",
+            "创建",
+          ],
         },
-      ].filter((item) => isNavVisibleInMode(item.route, uiMode, config));
+      ].map((item) => ({
+        ...item,
+        isProOnly: !isNavVisibleInMode(item.route, uiMode, config),
+      }));
 
   return (
     <CommandDialog
@@ -512,7 +528,15 @@ export function CommandPalette({
                 onSelect={() => go(page.to)}
               >
                 <Icon className="size-4 shrink-0" />
-                <span>{page.label}</span>
+                <span className="min-w-0 flex-1 truncate">{page.label}</span>
+                {page.isProOnly && (
+                  <Badge
+                    variant="outline"
+                    className="ml-auto shrink-0 px-1.5 py-0 text-[10px] font-medium text-muted-foreground"
+                  >
+                    {navI18n("uiModePro")}
+                  </Badge>
+                )}
               </CommandItem>
             );
           })}
@@ -587,7 +611,17 @@ export function CommandPalette({
                     }}
                   >
                     <Icon className="size-4 shrink-0" />
-                    <span>{item.label}</span>
+                    <span className="min-w-0 flex-1 truncate">
+                      {item.label}
+                    </span>
+                    {item.isProOnly && (
+                      <Badge
+                        variant="outline"
+                        className="ml-auto shrink-0 px-1.5 py-0 text-[10px] font-medium text-muted-foreground"
+                      >
+                        {navI18n("uiModePro")}
+                      </Badge>
+                    )}
                   </CommandItem>
                 );
               })}

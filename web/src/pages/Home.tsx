@@ -921,7 +921,7 @@ export default function Home() {
       }
       actions={
         <div className="flex flex-wrap items-center gap-2">
-          {onboardingDismissed && (
+          {onboardingDismissed && !basicInfo.read_only && (
             <Button
               type="button"
               variant="outline"
@@ -1035,7 +1035,7 @@ export default function Home() {
 
       <TrafficPanel />
 
-      {!onboardingDismissed && (
+      {!onboardingDismissed && !basicInfo.read_only && (
         <section className="mt-4 overflow-hidden rounded-lg border border-border bg-card">
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border bg-surface-subtle px-4 py-3 sm:px-5">
             <div className="min-w-0 flex-1">

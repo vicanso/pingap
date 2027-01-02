@@ -6,7 +6,8 @@ import useConfigState, {
   compareLocationsByPriority,
   Server,
 } from "@/states/config";
-import { ExForm, ExFormItem } from "@/components/ex-form";
+import { ExForm, type ExFormHandle, ExFormItem } from "@/components/ex-form";
+import { Button } from "@/components/ui/button";
 import { sortIntoSections } from "@/components/ex-form-sections";
 import { z } from "zod";
 import { useI18n } from "@/i18n";
@@ -77,6 +78,7 @@ export default function Servers() {
 
   // No `name` in the url means the category overview, `*` means the create form.
   const currentServer = searchParams.get("name") || "";
+  const exFormRef = React.useRef<ExFormHandle | null>(null);
   const patchScope = `${currentServer}-${version}`;
   const [liveState, setLiveState] = React.useState<{
     scope: string;
@@ -736,13 +738,29 @@ export default function Servers() {
       {showPort443NoTls && (
         <div
           role="status"
-          className="mb-4 flex items-start gap-2.5 rounded-lg border border-warn/35 bg-warn/[0.08] px-3.5 py-2.5 text-xs text-foreground"
+          className="mb-4 flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-warn/35 bg-warn/[0.08] px-3.5 py-2.5 text-xs text-foreground"
         >
-          <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warn" />
-          <span>{serverI18n("tls443Warning")}</span>
+          <div className="flex min-w-0 flex-1 items-start gap-2.5">
+            <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warn" />
+            <span>{serverI18n("tls443Warning")}</span>
+          </div>
+          {!basicInfo.read_only && (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="h-7 shrink-0 cursor-pointer border-warn/40 bg-card/80 text-xs hover:bg-card"
+              onClick={() => {
+                exFormRef.current?.applyValues({ global_certificates: true });
+              }}
+            >
+              {serverI18n("enableGlobalCertificates")}
+            </Button>
+          )}
         </div>
       )}
       <ExForm
+        formRef={exFormRef}
         category="server"
         key={`${currentServer}-${version}`}
         items={items}

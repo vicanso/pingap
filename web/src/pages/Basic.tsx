@@ -45,6 +45,7 @@ import {
   parseDurationSeconds,
 } from "@/helpers/util";
 import useBasicState from "@/states/basic";
+import { useSearchParams } from "react-router-dom";
 import { useShallow } from "zustand/react/shallow";
 import History from "@/pages/History";
 import { PageShell } from "@/components/page-shell";
@@ -74,6 +75,9 @@ import { cn } from "@/lib/utils";
 export default function Basic() {
   const { t } = useTranslation();
   const basicI18n = useI18n("basic");
+  const [searchParams] = useSearchParams();
+  const forceExpandNotify = searchParams.get("section") === "notify";
+  const notifySectionTitle = basicI18n("sectionNotify");
   const [basicInfo, basicInitialized, fetchBasicInfo, restartProcess] =
     useBasicState(
       useShallow((state) => [
@@ -116,6 +120,22 @@ export default function Basic() {
     restartRequired: boolean;
   } | null>(null);
   const [presetConflictBusy, setPresetConflictBusy] = React.useState(false);
+
+  React.useEffect(() => {
+    if (!initialized || !basicInitialized || !forceExpandNotify) {
+      return;
+    }
+    const frame = window.requestAnimationFrame(() => {
+      const sections = document.querySelectorAll<HTMLElement>(
+        "section[data-section-title]",
+      );
+      const target = Array.from(sections).find(
+        (el) => el.dataset.sectionTitle === notifySectionTitle,
+      );
+      target?.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [initialized, basicInitialized, forceExpandNotify, notifySectionTitle, formKey]);
 
   if (!initialized || !basicInitialized) {
     return <LoadingPage />;
@@ -1292,7 +1312,7 @@ export default function Basic() {
         category="basic"
         items={items}
         schema={schema}
-        defaultShow={defaultShow}
+        defaultShow={forceExpandNotify ? items.length : defaultShow}
         sectionActions={{
           [sec.notify]: (
             <Button

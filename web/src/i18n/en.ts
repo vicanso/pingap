@@ -775,7 +775,7 @@ export default {
     onboardingStepPending: "Pending",
     onboardingAdminAuthTitle: "Secure Admin Access",
     onboardingAdminAuthDesc:
-      "Configure admin password/token authentication (and optional TOTP 2FA) so the control plane is not open without credentials.",
+      "Configure admin password/token authentication (and optional TOTP 2FA) on an admin plugin (or start Pingap with --admin credentials) so the control plane is not open without credentials.",
     onboardingAdminAuthCta: "Configure Auth",
     onboardingFirstSiteTitle: "Publish Your First Site",
     onboardingFirstSiteDesc:
@@ -1070,6 +1070,7 @@ export default {
     title: "Server",
     tls443Warning:
       "Listening on port 443 without Global Certificates enabled — enable Global Certificates in the TLS section (and add a Certificate) so HTTPS handshakes succeed.",
+    enableGlobalCertificates: "Enable Global Certificates",
     description:
       "Configure the listen address, TLS and locations of the server",
     add: "New Server",

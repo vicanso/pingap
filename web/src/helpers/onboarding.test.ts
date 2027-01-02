@@ -39,7 +39,7 @@ test("evaluateOnboardingChecklist reports 0/5 for blank setup and provides expec
       {
         id: "admin_auth",
         done: false,
-        ctaTo: "/plugins",
+        ctaTo: "/plugins?name=*&category=admin",
         ctaAction: undefined,
         totpActive: false,
       },
@@ -60,7 +60,7 @@ test("evaluateOnboardingChecklist reports 0/5 for blank setup and provides expec
       {
         id: "notifications",
         done: false,
-        ctaTo: "/basic",
+        ctaTo: "/basic?section=notify",
         ctaAction: undefined,
         totpActive: undefined,
       },

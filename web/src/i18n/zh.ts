@@ -752,7 +752,7 @@ export default {
     onboardingStepPending: "待配置",
     onboardingAdminAuthTitle: "开启管理后台鉴权",
     onboardingAdminAuthDesc:
-      "配置管理员账号密码或 API Token（可选开启 TOTP 双因素认证），避免管理后台暴露在无鉴权状态。",
+      "在 Admin 插件中配置管理员账号密码或 API Token（可选开启 TOTP 双因素认证），或通过 --admin 启动参数配置鉴权，避免管理后台暴露在无鉴权状态。",
     onboardingAdminAuthCta: "配置鉴权",
     onboardingFirstSiteTitle: "配置首个代理或静态站点",
     onboardingFirstSiteDesc:
@@ -1022,6 +1022,7 @@ export default {
     title: "服务配置",
     tls443Warning:
       "当前监听包含 443 端口但未开启“全局证书”——请在 TLS 分组开启全局证书并配置证书，否则 HTTPS 握手将失败。",
+    enableGlobalCertificates: "开启全局证书",
     description: "配置服务的监听地址、TLS 以及关联的路由",
     add: "新增服务",
     summary_one: "已配置 {{count}} 个服务",

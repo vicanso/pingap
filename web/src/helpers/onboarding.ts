@@ -104,7 +104,7 @@ export function evaluateOnboardingChecklist({
       done: adminAuthDone,
       ctaTo: firstAdminPluginName
         ? `${PLUGINS}?name=${encodeURIComponent(firstAdminPluginName)}`
-        : PLUGINS,
+        : `${PLUGINS}?name=*&category=admin`,
       totpActive: Boolean(basicInfo.totp_enabled),
     },
     {
@@ -120,7 +120,7 @@ export function evaluateOnboardingChecklist({
     {
       id: "notifications",
       done: notificationsDone,
-      ctaTo: BASIC,
+      ctaTo: `${BASIC}?section=notify`,
     },
     {
       id: "first_backup",

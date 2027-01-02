@@ -90,20 +90,42 @@ export default function Plugins() {
 
   // No `name` in the url means the category overview, `*` means the create form.
   const currentPlugin = searchParams.get("name") || "";
+  const urlCategoryParam =
+    currentPlugin === newPlugin
+      ? (searchParams.get("category") || "").trim()
+      : "";
+  const validUrlCategory =
+    basicInitialized &&
+    urlCategoryParam &&
+    basicInfo.supported_plugins.includes(urlCategoryParam)
+      ? urlCategoryParam
+      : "";
   const pluginConfig = getPluginConfig(currentPlugin, config.plugins);
   const [prevPlugin, setPrevPlugin] = React.useState(currentPlugin);
+  const [prevUrlCategory, setPrevUrlCategory] =
+    React.useState(validUrlCategory);
   const [currentCategory, setCurrentCategory] = React.useState(
-    (pluginConfig.category as string) || "",
+    currentPlugin === newPlugin
+      ? validUrlCategory
+      : (pluginConfig.category as string) || "",
   );
   const [draftName, setDraftName] = React.useState("");
   const [pendingCategory, setPendingCategory] = React.useState<string | null>(
     null,
   );
   const [formNonce, setFormNonce] = React.useState(0);
-  if (currentPlugin !== prevPlugin) {
+  if (currentPlugin !== prevPlugin || validUrlCategory !== prevUrlCategory) {
+    const pluginChanged = currentPlugin !== prevPlugin;
     setPrevPlugin(currentPlugin);
-    setCurrentCategory((pluginConfig.category as string) || "");
-    setDraftName("");
+    setPrevUrlCategory(validUrlCategory);
+    setCurrentCategory(
+      currentPlugin === newPlugin
+        ? validUrlCategory
+        : (pluginConfig.category as string) || "",
+    );
+    if (pluginChanged) {
+      setDraftName("");
+    }
     setPendingCategory(null);
   }
   const exFormRef = React.useRef<ExFormHandle | null>(null);
@@ -215,6 +237,7 @@ export default function Plugins() {
       (prev) => {
         const next = new URLSearchParams(prev);
         next.set("name", name);
+        next.delete("category");
         return next;
       },
       wasCreate ? { replace: true } : undefined,
@@ -231,6 +254,7 @@ export default function Plugins() {
       (prev) => {
         const next = new URLSearchParams(prev);
         next.delete("name");
+        next.delete("category");
         return next;
       },
       { replace: true },
@@ -258,7 +282,7 @@ export default function Plugins() {
         section: sec.basic,
         label: pluginI18n("category"),
         placeholder: "",
-        defaultValue: "",
+        defaultValue: validUrlCategory,
         category: ExFormItemCategory.PLUGIN_CATEGORY,
         span: 6,
         options: newStringOptions(basicInfo.supported_plugins, false),
@@ -578,7 +602,7 @@ export default function Plugins() {
               pendingCreateSyncRef.current = null;
               hasEditedOptionsRef.current = false;
               setPendingCategory(null);
-              setCurrentCategory("");
+              setCurrentCategory(validUrlCategory);
               return;
             }
           }
