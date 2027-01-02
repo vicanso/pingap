@@ -1328,6 +1328,11 @@ export default {
     mountOnSaveHint:
       "Selected servers will start routing traffic to this location immediately.",
     associatedListeners: "Associated Listeners (Servers & Streams)",
+    allListeners: "All",
+    showMoreListeners: "+{{count}} more",
+    showLessListeners: "Show less",
+    l4StreamsSummary_one: "{{count}} L4 Stream",
+    l4StreamsSummary_other: "{{count}} L4 Streams",
     mountedRoutesCount: "{{count}} route(s)",
     l4Forwarding: "L4 Stream",
     routeListTitle: "Routes (by priority weight)",

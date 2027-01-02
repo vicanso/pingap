@@ -361,9 +361,6 @@ export function ExForm({
   const explicitUiMode = useUiModeState((state) => state.explicitMode);
   const uiMode = resolveEffectiveUiMode(explicitUiMode, configData);
   const readOnly = basicInfo.read_only;
-  // One column on phones so span-3/6 fields don't squeeze into unreadably
-  // narrow halves of a still-six-column grid.
-  const effectiveCols = isMobile ? 1 : cols;
   const maxCount = items.length;
   let showAllKey = "";
   if (category) {
@@ -415,6 +412,32 @@ export function ExForm({
   );
   const updatedValuesRef = React.useRef<Record<string, unknown>>({});
   const formElRef = React.useRef<HTMLFormElement>(null);
+  const [widthTier, setWidthTier] = React.useState<
+    "narrow" | "compact" | "wide" | null
+  >(null);
+  React.useEffect(() => {
+    const el = formElRef.current;
+    if (!el || typeof ResizeObserver === "undefined") {
+      return;
+    }
+    const observer = new ResizeObserver((entries) => {
+      const width = entries[0]?.contentRect.width;
+      if (typeof width !== "number" || width <= 0) {
+        return;
+      }
+      const nextTier: "narrow" | "compact" | "wide" =
+        width < 640 ? "narrow" : width < 860 ? "compact" : "wide";
+      setWidthTier((prev) => (prev === nextTier ? prev : nextTier));
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+  const resolvedTier: "narrow" | "compact" | "wide" =
+    widthTier ?? (isMobile ? "narrow" : "wide");
+  // One column on phones or narrow split panes (<640px) so fields stay readable.
+  const effectiveCols = resolvedTier === "narrow" ? 1 : cols;
+  const gridGapXClass =
+    resolvedTier === "compact" ? "gap-x-4" : "gap-x-6 lg:gap-x-8";
   const [updatedCount, setUpdatedCount] = React.useState(0);
   const [resetNonce, setResetNonce] = React.useState(0);
   const [overrideDefaults, setOverrideDefaults] = React.useState<
@@ -860,7 +883,13 @@ export function ExForm({
 
     let fieldClass = "";
     if (item.span) {
-      fieldClass = `col-span-${isMobile ? 1 : item.span}`;
+      const resolvedSpan =
+        resolvedTier === "narrow"
+          ? 1
+          : resolvedTier === "compact" && item.span === 2
+            ? 3
+            : Math.min(item.span, effectiveCols);
+      fieldClass = `col-span-${resolvedSpan}`;
     }
     const fieldReadOnly = Boolean(readOnly || item.readOnly);
     const effectiveDefaultValue = Object.prototype.hasOwnProperty.call(
@@ -1497,7 +1526,7 @@ export function ExForm({
                 </div>
               )}
               <div
-                className="grid gap-x-8 gap-y-5 p-5 sm:p-6"
+                className={cn("grid gap-y-5 p-5 sm:p-6", gridGapXClass)}
                 style={{
                   gridTemplateColumns: `repeat(${effectiveCols}, minmax(0, 1fr))`,
                 }}

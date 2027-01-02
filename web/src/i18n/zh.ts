@@ -1269,6 +1269,11 @@ export default {
     mountOnSaveHint:
       "选中的 Server 会自动将此 Location 加入路由列表，避免保存后忘挂载导致 404。",
     associatedListeners: "关联监听服务 (Servers & Streams)",
+    allListeners: "全部",
+    showMoreListeners: "+{{count}} 更多",
+    showLessListeners: "收起",
+    l4StreamsSummary_one: "{{count}} 个 L4 转发",
+    l4StreamsSummary_other: "{{count}} 个 L4 转发",
     mountedRoutesCount: "已挂载 {{count}} 路由",
     l4Forwarding: "L4 转发",
     routeListTitle: "路由列表（按匹配权重降序）",

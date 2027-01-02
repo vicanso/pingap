@@ -9,7 +9,6 @@ import {
   PlugZap,
   Plus,
   Search,
-  Server as ServerIcon,
   ShieldCheck,
   X,
 } from "lucide-react";
@@ -185,6 +184,7 @@ export default function Locations() {
     null,
   );
   const [serverFilter, setServerFilter] = React.useState<string | null>(null);
+  const [showAllListeners, setShowAllListeners] = React.useState(false);
   const [searchQuery, setSearchQuery] = React.useState("");
   const [formNonce, setFormNonce] = React.useState(0);
   const [presetScope, setPresetScope] = React.useState<
@@ -464,7 +464,7 @@ export default function Locations() {
       label: locationI18n("proxySetHeaders"),
       placeholder: locationI18n("proxySetHeadersPlaceholder"),
       defaultValue: locationConfig.proxy_set_headers,
-      span: 3,
+      span: 6,
       category: ExFormItemCategory.KV_LIST,
     },
     {
@@ -473,7 +473,7 @@ export default function Locations() {
       label: locationI18n("proxyAddHeaders"),
       placeholder: locationI18n("proxyAddHeadersPlaceholder"),
       defaultValue: locationConfig.proxy_add_headers,
-      span: 3,
+      span: 6,
       category: ExFormItemCategory.KV_LIST,
     },
     {
@@ -815,136 +815,141 @@ export default function Locations() {
     }
   };
 
+  const maxCollapsedServers = 6;
+  const baseVisibleServers =
+    showAllListeners || serverNames.length <= maxCollapsedServers
+      ? serverNames
+      : serverNames.slice(0, maxCollapsedServers);
+  const visibleServers =
+    activeServerFilter && !baseVisibleServers.includes(activeServerFilter)
+      ? [...baseVisibleServers, activeServerFilter]
+      : baseVisibleServers;
+  const hiddenServerCount = Math.max(
+    0,
+    serverNames.length - visibleServers.length,
+  );
+
   const listenersStrip = (serverNames.length > 0 || streamNames.length > 0) && (
-    <section className="mb-4">
-      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-        <span className="region-label">
-          {locationI18n("associatedListeners")}
-        </span>
-        {activeServerFilter && (
-          <div className="flex flex-wrap items-center gap-2 text-xs">
-            <span className="machine text-muted-foreground">
+    <section className="mb-4 rounded-lg border border-border bg-card px-3.5 py-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <span className="region-label">
+            {locationI18n("associatedListeners")}
+          </span>
+          {activeServerFilter && (
+            <span
+              className="machine truncate text-xs text-muted-foreground"
+              title={activeServerFilter}
+            >
               {locationI18n("filterByServer", { server: activeServerFilter })}
             </span>
-            <button
-              type="button"
-              onClick={() => applyServerFilterChange(null)}
-              className="inline-flex cursor-pointer items-center gap-1 rounded border border-border bg-card px-2 py-0.5 text-[11px] font-medium text-foreground transition-colors hover:bg-accent"
-            >
-              <X className="size-3" />
-              {locationI18n("clearServerFilter")}
-            </button>
-          </div>
+          )}
+        </div>
+        {streamNames.length > 0 && (
+          <Link
+            to={STREAMS}
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-border bg-surface-subtle px-2 py-1 text-xs font-medium text-muted-foreground transition-colors hover:border-foreground/25 hover:text-foreground"
+          >
+            <Network className="size-3.5 shrink-0" />
+            <span className="figure">
+              {locationI18n("l4StreamsSummary", { count: streamNames.length })}
+            </span>
+            <ArrowRight className="size-3 shrink-0" />
+          </Link>
         )}
       </div>
-      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-        {serverNames.map((srvName) => {
-          const srv = config.servers?.[srvName];
-          const routeCount = (srv?.locations || []).length;
-          const isSelected = activeServerFilter === srvName;
-          return (
-            <div
-              key={srvName}
-              className={cn(
-                "flex min-w-0 items-stretch overflow-hidden rounded-md border bg-card transition-colors",
-                isSelected
-                  ? "border-signal bg-signal/[0.06]"
-                  : "border-border hover:border-foreground/25",
-              )}
-            >
-              <button
-                type="button"
-                aria-pressed={isSelected}
-                onClick={() =>
-                  applyServerFilterChange(isSelected ? null : srvName)
-                }
-                className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 px-3 py-2 text-left transition-colors hover:bg-accent/35"
+      {serverNames.length > 0 && (
+        <div className="mt-2 flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            aria-pressed={!activeServerFilter}
+            onClick={() => applyServerFilterChange(null)}
+            className={cn(
+              "inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs transition-colors",
+              !activeServerFilter
+                ? "border-signal bg-signal/[0.08] font-medium text-foreground"
+                : "border-border bg-surface-subtle text-muted-foreground hover:border-foreground/25 hover:text-foreground",
+            )}
+          >
+            <span>{locationI18n("allListeners")}</span>
+            <span className="figure machine rounded border border-border bg-card px-1 py-0.5 text-[10px] leading-none text-muted-foreground">
+              {allLocations.length}
+            </span>
+          </button>
+          {visibleServers.map((srvName) => {
+            const srv = config.servers?.[srvName];
+            const routeCount = (srv?.locations || []).length;
+            const isSelected = activeServerFilter === srvName;
+            const srvTitle = srv?.addr
+              ? `${srvName} (${srv.addr})`
+              : srvName;
+            return (
+              <div
+                key={srvName}
+                className={cn(
+                  "inline-flex min-w-0 max-w-full items-stretch overflow-hidden rounded-md border transition-colors",
+                  isSelected
+                    ? "border-signal bg-signal/[0.08]"
+                    : "border-border bg-card hover:border-foreground/25",
+                )}
               >
-                <ServerIcon
-                  className={cn(
-                    "size-3.5 shrink-0",
-                    isSelected ? "text-signal" : "text-muted-foreground",
-                  )}
-                />
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="flex min-w-0 items-center gap-1.5">
-                      <span
-                        className={cn(
-                          "size-1.5 shrink-0 rounded-full",
-                          isSelected
-                            ? "bg-signal"
-                            : routeCount > 0
-                              ? "bg-ok"
-                              : "bg-muted-foreground/50",
-                        )}
-                      />
-                      <span
-                        className="machine truncate text-xs font-semibold text-foreground"
-                        title={srvName}
-                      >
-                        {srvName}
-                      </span>
-                    </span>
-                    <span className="figure machine shrink-0 rounded border border-border bg-surface-subtle px-1.5 py-0.5 text-[10px] text-muted-foreground">
-                      {locationI18n("mountedRoutesCount", {
-                        count: routeCount,
-                      })}
-                    </span>
-                  </div>
-                  <div
-                    className="machine mt-0.5 truncate text-[11px] text-muted-foreground"
-                    title={srv?.addr}
-                  >
-                    {srv?.addr || "—"}
-                  </div>
-                </div>
-              </button>
-              <Link
-                to={`${SERVERS}?name=${encodeURIComponent(srvName)}`}
-                title={locationI18n("openServer", { server: srvName })}
-                aria-label={locationI18n("openServer", { server: srvName })}
-                className="flex shrink-0 items-center border-l border-border/70 px-2 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-              >
-                <ArrowRight className="size-3.5" />
-              </Link>
-            </div>
-          );
-        })}
-        {streamNames.map((streamName) => {
-          const st = config.streams?.[streamName];
-          const streamDetail = `${st?.addr || "—"} → ${st?.upstream || "—"}`;
-          return (
-            <Link
-              key={`stream-${streamName}`}
-              to={`${STREAMS}?name=${encodeURIComponent(streamName)}`}
-              className="flex min-w-0 items-center justify-between gap-2 rounded-md border border-border bg-card px-3 py-2 transition-colors hover:border-foreground/25 hover:bg-accent/35"
-            >
-              <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-1.5">
-                  <Network className="size-3.5 shrink-0 text-muted-foreground" />
-                  <span
-                    className="machine truncate text-xs font-semibold text-foreground"
-                    title={streamName}
-                  >
-                    {streamName}
-                  </span>
-                  <span className="machine shrink-0 rounded border border-border bg-surface-subtle px-1.5 py-0.5 text-[10px] uppercase text-muted-foreground">
-                    {locationI18n("l4Forwarding")}
-                  </span>
-                </div>
-                <div
-                  className="machine mt-0.5 truncate text-[11px] text-muted-foreground"
-                  title={streamDetail}
+                <button
+                  type="button"
+                  aria-pressed={isSelected}
+                  title={srvTitle}
+                  onClick={() =>
+                    applyServerFilterChange(isSelected ? null : srvName)
+                  }
+                  className="flex min-w-0 cursor-pointer items-center gap-1.5 px-2.5 py-1 text-left text-xs transition-colors hover:bg-accent/35"
                 >
-                  {streamDetail}
-                </div>
+                  <span
+                    className={cn(
+                      "size-1.5 shrink-0 rounded-full",
+                      isSelected
+                        ? "bg-signal"
+                        : routeCount > 0
+                          ? "bg-ok"
+                          : "bg-muted-foreground/50",
+                    )}
+                  />
+                  <span className="machine max-w-[160px] truncate font-medium text-foreground">
+                    {srvName}
+                  </span>
+                  <span
+                    className="figure machine shrink-0 rounded border border-border bg-surface-subtle px-1 py-0.5 text-[10px] leading-none text-muted-foreground"
+                    title={locationI18n("mountedRoutesCount", {
+                      count: routeCount,
+                    })}
+                  >
+                    {routeCount}
+                  </span>
+                </button>
+                <Link
+                  to={`${SERVERS}?name=${encodeURIComponent(srvName)}`}
+                  title={locationI18n("openServer", { server: srvName })}
+                  aria-label={locationI18n("openServer", { server: srvName })}
+                  className="flex shrink-0 items-center border-l border-border/70 px-1.5 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                >
+                  <ArrowRight className="size-3" />
+                </Link>
               </div>
-              <ArrowRight className="size-3.5 shrink-0 text-muted-foreground" />
-            </Link>
-          );
-        })}
-      </div>
+            );
+          })}
+          {serverNames.length > maxCollapsedServers && (
+            <button
+              type="button"
+              onClick={() => setShowAllListeners((prev) => !prev)}
+              className="inline-flex cursor-pointer items-center rounded-md border border-dashed border-border bg-surface-subtle/60 px-2.5 py-1 text-xs font-medium text-muted-foreground transition-colors hover:border-foreground/25 hover:text-foreground"
+            >
+              {showAllListeners
+                ? locationI18n("showLessListeners")
+                : locationI18n("showMoreListeners", {
+                    count: hiddenServerCount,
+                  })}
+            </button>
+          )}
+        </div>
+      )}
     </section>
   );
 
