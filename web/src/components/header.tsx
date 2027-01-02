@@ -1,6 +1,7 @@
 import React from "react";
 import { cn } from "@/lib/utils";
 import {
+  AlertTriangle,
   Check,
   Sun,
   Moon,
@@ -105,11 +106,38 @@ export function MainHeader({
       state.initialized,
     ]),
   );
-  const configData = useConfigState((state) => state.data);
+  const [
+    configData,
+    pendingRestart,
+    pendingRestartItems,
+    clearPendingRestart,
+  ] = useConfigState(
+    useShallow((state) => [
+      state.data,
+      state.pendingRestart,
+      state.pendingRestartItems,
+      state.clearPendingRestart,
+    ]),
+  );
   const [explicitUiMode, setUiMode] = useUiModeState(
     useShallow((state) => [state.explicitMode, state.setMode]),
   );
   const uiMode = resolveEffectiveUiMode(explicitUiMode, configData);
+
+  const prevStartTimeRef = React.useRef<number>(
+    basicInfo.start_time > 0 ? basicInfo.start_time : 0,
+  );
+  React.useEffect(() => {
+    const currentStartTime = basicInfo.start_time;
+    if (currentStartTime <= 0) {
+      return;
+    }
+    const prevStartTime = prevStartTimeRef.current;
+    if (prevStartTime > 0 && currentStartTime !== prevStartTime) {
+      clearPendingRestart();
+    }
+    prevStartTimeRef.current = currentStartTime;
+  }, [basicInfo.start_time, clearPendingRestart]);
 
   // Uptime is derived from a fixed start_time, so it only advances if something
   // re-renders. The dashboard polls /basic every 5s; every other page would
@@ -163,6 +191,7 @@ export function MainHeader({
     const toastId = toast.loading(t("restartPending"));
     try {
       await restart();
+      clearPendingRestart();
       await fetchBasicInfo().catch(() => undefined);
       toast.success(t("restartSuccess"), { id: toastId });
     } catch (err) {
@@ -184,6 +213,27 @@ export function MainHeader({
     ? restartUnsupported[basicInfo.restart_unsupported] ||
       restartUnsupported.foreground
     : "";
+
+  const showRestartBadge = pendingRestart || pendingRestartItems.length > 0;
+  const pendingItemsPreview = pendingRestartItems.slice(0, 4).join(", ");
+  const pendingExtraCount = Math.max(0, pendingRestartItems.length - 4);
+  const restartTooltipParts = [
+    t("saveRestartRequiredTitle"),
+    pendingItemsPreview
+      ? t("saveRestartRequiredDescription", {
+          items:
+            pendingExtraCount > 0
+              ? `${pendingItemsPreview} (+${pendingExtraCount})`
+              : pendingItemsPreview,
+        })
+      : t("diffDialog.restartRequiredDesc"),
+  ];
+  if (noRestart) {
+    restartTooltipParts.push(noRestart);
+  } else if (basicInfo.read_only) {
+    restartTooltipParts.push(t("readOnlyTips"));
+  }
+  const restartTooltip = restartTooltipParts.join("\n");
 
   const zhLang = "zh";
   const enLang = "en";
@@ -474,6 +524,20 @@ export function MainHeader({
                 {noRestart || t("restartDescription")}
               </AlertDialogDescription>
             </AlertDialogHeader>
+            {pendingRestartItems.length > 0 && (
+              <div className="rounded-md border border-warn/35 bg-warn/[0.08] px-3 py-2 text-xs text-foreground">
+                <div className="mb-1 font-medium text-warn">
+                  {t("diffDialog.restartItemsLabel")}:
+                </div>
+                <ul className="machine max-h-28 space-y-0.5 overflow-y-auto overscroll-contain text-[11px] leading-relaxed text-secondary-foreground">
+                  {pendingRestartItems.map((item) => (
+                    <li key={item} className="break-all">
+                      {item}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
             <AlertDialogFooter>
               <AlertDialogCancel className="cursor-pointer">
                 {noRestart ? t("confirm") : t("cancel")}
@@ -716,6 +780,51 @@ export function MainHeader({
       {liveReadout}
       <div className="flex-1" />
       <div className="flex shrink-0 items-center gap-1 sm:gap-1.5 xl:gap-2">
+        {showRestartBadge &&
+          (basicInfo.read_only ? (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <span
+                  role="status"
+                  title={restartTooltip}
+                  className="inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-warn/35 bg-warn/15 px-2.5 text-xs font-medium text-warn"
+                >
+                  <AlertTriangle className="size-3.5 shrink-0" />
+                  <span className="max-w-[116px] truncate sm:max-w-none">
+                    {t("restartRequiredBadge")}
+                  </span>
+                </span>
+              </TooltipTrigger>
+              <TooltipContent
+                side="bottom"
+                className="max-w-xs whitespace-pre-line text-xs"
+              >
+                {restartTooltip}
+              </TooltipContent>
+            </Tooltip>
+          ) : (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <button
+                  type="button"
+                  title={restartTooltip}
+                  onClick={() => setRestartDialogOpen(true)}
+                  className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-full border border-warn/40 bg-warn/15 px-2.5 text-xs font-medium text-warn transition-[color,background-color,transform] duration-150 ease-out hover:bg-warn/20 active:scale-[0.98]"
+                >
+                  <AlertTriangle className="size-3.5 shrink-0" />
+                  <span className="max-w-[116px] truncate sm:max-w-none">
+                    {t("restartRequiredBadge")}
+                  </span>
+                </button>
+              </TooltipTrigger>
+              <TooltipContent
+                side="bottom"
+                className="max-w-xs whitespace-pre-line text-xs"
+              >
+                {restartTooltip}
+              </TooltipContent>
+            </Tooltip>
+          ))}
         {onOpenCommandPalette && (
           <>
             <Button

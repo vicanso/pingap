@@ -402,6 +402,10 @@ export default {
     verifyNoMatchHint:
       "No location matched in current runtime table yet (hot reload may still be propagating).",
     verifyRetry: "Re-verify Route",
+    restartRequiredTitle: "Pingap restart required before traffic can connect",
+    restartRequiredDesc:
+      "Server {{server}} ({{addr}}) added or changed a listener port. Hot reload cannot bind new ports — restart Pingap before opening the preview URL to avoid connection refused errors.",
+    restartNowButton: "Restart Now",
     createAnother: "Create Another",
     done: "Done",
     pickContainerToggle: "Pick Running Container",

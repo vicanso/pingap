@@ -389,6 +389,10 @@ export default {
     verifyNoMatchHint:
       "当前运行时路由表中暂未命中该路由（热重载可能尚未完成同步）。",
     verifyRetry: "重新验证路由",
+    restartRequiredTitle: "需重启 Pingap 后新端口才能接收流量",
+    restartRequiredDesc:
+      "服务 {{server}}（{{addr}}）新增或修改了监听端口。热重载无法绑定新端口，请先重启 Pingap 再访问预览链接，以免出现连接被拒绝错误。",
+    restartNowButton: "立即重启",
     createAnother: "继续新建站点",
     done: "完成",
     pickContainerToggle: "从运行中的 Docker 容器选择",

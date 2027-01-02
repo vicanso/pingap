@@ -102,11 +102,13 @@ import {
   type SiteTlsMode,
 } from "@/helpers/sites";
 import useConfigState, {
+  hasDiffRestartRequired,
   isConfigConflictError,
   type BatchDeleteOp,
   type BatchUpsertOp,
   type CertificateInfo,
   type ConfigConflictDetail,
+  type ConfigDiffResult,
 } from "@/states/config";
 import useBasicState from "@/states/basic";
 import {
@@ -120,6 +122,58 @@ import {
 } from "@/routers";
 
 type SiteFilterMode = "all" | "tls" | "attention" | "catchAll";
+
+function notifySiteBatchResultToast({
+  diffResult,
+  successMessage,
+  readOnly,
+  restartUnsupported,
+  restartProcess,
+  fetchBasicInfo,
+  clearPendingRestart,
+  commonI18n,
+}: {
+  diffResult?: ConfigDiffResult | null;
+  successMessage: string;
+  readOnly: boolean;
+  restartUnsupported: string;
+  restartProcess: () => Promise<void>;
+  fetchBasicInfo: () => Promise<unknown>;
+  clearPendingRestart: () => void;
+  commonI18n: (key: string, params?: Record<string, string>) => string;
+}) {
+  if (!hasDiffRestartRequired(diffResult)) {
+    toast.success(successMessage);
+    return;
+  }
+  const itemsList = (diffResult?.left_for_restart || []).slice(0, 2).join(", ");
+  toast.warning(commonI18n("saveRestartRequiredTitle"), {
+    description: itemsList
+      ? commonI18n("saveRestartRequiredDescription", { items: itemsList })
+      : commonI18n("diffDialog.restartRequiredDesc"),
+    action:
+      !readOnly && !restartUnsupported
+        ? {
+            label: commonI18n("restart"),
+            onClick: () => {
+              const toastId = toast.loading(commonI18n("restartPending"));
+              restartProcess()
+                .then(async () => {
+                  clearPendingRestart();
+                  await fetchBasicInfo().catch(() => undefined);
+                  toast.success(commonI18n("restartSuccess"), { id: toastId });
+                })
+                .catch((err) =>
+                  toast.error(commonI18n("restartFail"), {
+                    id: toastId,
+                    description: formatError(err),
+                  }),
+                );
+            },
+          }
+        : undefined,
+  });
+}
 
 interface SiteEditDraft {
   key: string;
@@ -344,8 +398,16 @@ function EditSiteDialogContent({
   const sitesI18n = useI18n("sites");
   const commonI18n = useI18n();
   const tlsModeLabelId = React.useId();
-  const [batchUpdate, getCertificateInfos] = useConfigState(
-    useShallow((state) => [state.batchUpdate, state.getCertificateInfos]),
+  const [batchUpdate, getCertificateInfos, clearPendingRestart] =
+    useConfigState(
+      useShallow((state) => [
+        state.batchUpdate,
+        state.getCertificateInfos,
+        state.clearPendingRestart,
+      ]),
+    );
+  const [basicInfo, restartProcess, fetchBasicInfo] = useBasicState(
+    useShallow((state) => [state.data, state.restart, state.fetch]),
   );
 
   const initialDefaults = React.useMemo(
@@ -587,21 +649,31 @@ function EditSiteDialogContent({
         name: op.name,
       }));
 
-    const runSave = async () => {
-      await batchUpdate({
+    const runSave = async (): Promise<ConfigDiffResult> => {
+      const diffResult = await batchUpdate({
         upserts,
         deletes,
         remark: `edit site ${site.id}`,
       });
       await getCertificateInfos().catch(() => undefined);
+      return diffResult;
     };
 
     setSaving(true);
     leavingOnPurpose.current = true;
     try {
-      await runSave();
+      const diffResult = await runSave();
       dirtyRef.current = false;
-      toast.success(sitesI18n("editSuccess"));
+      notifySiteBatchResultToast({
+        diffResult,
+        successMessage: sitesI18n("editSuccess"),
+        readOnly: basicInfo.read_only,
+        restartUnsupported: basicInfo.restart_unsupported,
+        restartProcess,
+        fetchBasicInfo,
+        clearPendingRestart,
+        commonI18n,
+      });
       onSavedClose(domains);
     } catch (err) {
       if (isConfigConflictError(err)) {
@@ -615,8 +687,17 @@ function EditSiteDialogContent({
           failTitle: sitesI18n("editFail"),
           pendingPayload: failedOp?.data,
           retry: async () => {
-            await runSave();
-            toast.success(sitesI18n("editSuccess"));
+            const diffResult = await runSave();
+            notifySiteBatchResultToast({
+              diffResult,
+              successMessage: sitesI18n("editSuccess"),
+              readOnly: basicInfo.read_only,
+              restartUnsupported: basicInfo.restart_unsupported,
+              restartProcess,
+              fetchBasicInfo,
+              clearPendingRestart,
+              commonI18n,
+            });
             onSavedClose(domains);
           },
         });
@@ -1111,7 +1192,12 @@ function DeleteSiteDialogContent({
 }) {
   const sitesI18n = useI18n("sites");
   const commonI18n = useI18n();
-  const batchUpdate = useConfigState((state) => state.batchUpdate);
+  const [batchUpdate, clearPendingRestart] = useConfigState(
+    useShallow((state) => [state.batchUpdate, state.clearPendingRestart]),
+  );
+  const [basicInfo, restartProcess, fetchBasicInfo] = useBasicState(
+    useShallow((state) => [state.data, state.restart, state.fetch]),
+  );
   const [deleting, setDeleting] = React.useState(false);
 
   const plan: SiteDeletePlan = React.useMemo(
@@ -1163,11 +1249,11 @@ function DeleteSiteDialogContent({
     })),
   ];
 
-  const runDelete = async () => {
+  const runDelete = async (): Promise<ConfigDiffResult | null> => {
     if (upserts.length === 0 && deletes.length === 0) {
-      return;
+      return null;
     }
-    await batchUpdate({
+    return await batchUpdate({
       upserts,
       deletes,
       remark: `delete site ${site.id}`,
@@ -1180,8 +1266,17 @@ function DeleteSiteDialogContent({
     }
     setDeleting(true);
     try {
-      await runDelete();
-      toast.success(sitesI18n("deleteSuccess"));
+      const diffResult = await runDelete();
+      notifySiteBatchResultToast({
+        diffResult,
+        successMessage: sitesI18n("deleteSuccess"),
+        readOnly: basicInfo.read_only,
+        restartUnsupported: basicInfo.restart_unsupported,
+        restartProcess,
+        fetchBasicInfo,
+        clearPendingRestart,
+        commonI18n,
+      });
       onDeleted?.();
       onClose();
     } catch (err) {
@@ -1205,8 +1300,17 @@ function DeleteSiteDialogContent({
                 }
               : undefined,
           retry: async () => {
-            await runDelete();
-            toast.success(sitesI18n("deleteSuccess"));
+            const diffResult = await runDelete();
+            notifySiteBatchResultToast({
+              diffResult,
+              successMessage: sitesI18n("deleteSuccess"),
+              readOnly: basicInfo.read_only,
+              restartUnsupported: basicInfo.restart_unsupported,
+              restartProcess,
+              fetchBasicInfo,
+              clearPendingRestart,
+              commonI18n,
+            });
             onDeleted?.();
             onClose();
           },

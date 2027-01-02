@@ -60,6 +60,7 @@ import { InputSelect } from "./input_select";
 import { useIsMobile } from "@/hooks/use-mobile";
 import useBasicState from "@/states/basic";
 import useUiModeState, { resolveEffectiveUiMode } from "@/states/ui-mode";
+import { useShallow } from "zustand/react/shallow";
 import {
   Tooltip,
   TooltipContent,
@@ -353,8 +354,9 @@ export function ExForm({
   const isMobile = useIsMobile();
   // An account that may not change anything has no use for the buttons
   // that do.
-  const basicInfo = useBasicState((state) => state.data);
-  const restartProcess = useBasicState((state) => state.restart);
+  const [basicInfo, restartProcess, fetchBasicInfo] = useBasicState(
+    useShallow((state) => [state.data, state.restart, state.fetch]),
+  );
   const configData = useConfigState((state) => state.data);
   const explicitUiMode = useUiModeState((state) => state.explicitMode);
   const uiMode = resolveEffectiveUiMode(explicitUiMode, configData);
@@ -400,6 +402,10 @@ export function ExForm({
     localPayload?: Record<string, unknown>;
   } | null>(null);
   const captureDryRun = useConfigState((state) => state.captureDryRun);
+  const recordDiffResult = useConfigState((state) => state.recordDiffResult);
+  const clearPendingRestart = useConfigState(
+    (state) => state.clearPendingRestart,
+  );
   const reloadLatest = useConfigState((state) => state.reloadLatest);
   const runForceWrite = useConfigState((state) => state.runForceWrite);
   const runCreateOnly = useConfigState((state) => state.runCreateOnly);
@@ -542,6 +548,45 @@ export function ExForm({
     }
   };
 
+  const notifySaveResult = (preview?: ConfigDiffResult | null) => {
+    const needsRestart = recordDiffResult(preview);
+    if (needsRestart && preview) {
+      const itemsList = (preview.left_for_restart || []).slice(0, 2).join(", ");
+      toast.warning(t("saveRestartRequiredTitle"), {
+        description: itemsList
+          ? t("saveRestartRequiredDescription", { items: itemsList })
+          : t("diffDialog.restartRequiredDesc"),
+        action:
+          !basicInfo.read_only && !basicInfo.restart_unsupported
+            ? {
+                label: t("restart"),
+                onClick: () => {
+                  const toastId = toast.loading(t("restartPending"));
+                  restartProcess()
+                    .then(async () => {
+                      clearPendingRestart();
+                      await fetchBasicInfo().catch(() => undefined);
+                      toast.success(t("restartSuccess"), { id: toastId });
+                    })
+                    .catch((err) =>
+                      toast.error(t("restartFail"), {
+                        id: toastId,
+                        description: formatError(err),
+                      }),
+                    );
+                },
+              }
+            : undefined,
+      });
+    } else {
+      toast.success(t("saveSuccessTitle"), {
+        description: preview
+          ? t("diffDialog.hotReloadOk")
+          : t("saveSuccessDescription"),
+      });
+    }
+  };
+
   // 2. Define a submit handler.
   async function onSubmit(
     knownDiff?: ConfigDiffResult | null,
@@ -561,44 +606,7 @@ export function ExForm({
             : null;
       await invokeSave(data);
       clearUpdatedValues();
-      if (
-        preview &&
-        (preview.restart_required ||
-          (preview.left_for_restart?.length ?? 0) > 0)
-      ) {
-        const itemsList = (preview.left_for_restart || [])
-          .slice(0, 2)
-          .join(", ");
-        toast.warning(t("saveRestartRequiredTitle"), {
-          description: itemsList
-            ? t("saveRestartRequiredDescription", { items: itemsList })
-            : t("diffDialog.restartRequiredDesc"),
-          action: !basicInfo.restart_unsupported
-            ? {
-                label: t("restart"),
-                onClick: () => {
-                  const toastId = toast.loading(t("restartPending"));
-                  restartProcess()
-                    .then(() =>
-                      toast.success(t("restartSuccess"), { id: toastId }),
-                    )
-                    .catch((err) =>
-                      toast.error(t("restartFail"), {
-                        id: toastId,
-                        description: formatError(err),
-                      }),
-                    );
-                },
-              }
-            : undefined,
-        });
-      } else {
-        toast.success(t("saveSuccessTitle"), {
-          description: preview
-            ? t("diffDialog.hotReloadOk")
-            : t("saveSuccessDescription"),
-        });
-      }
+      notifySaveResult(preview);
       return true;
     } catch (err) {
       if (isConfigConflictError(err)) {
@@ -786,20 +794,28 @@ export function ExForm({
     setConflictBusy(true);
     leavingOnPurpose.current = true;
     try {
-      await runForceWrite(async () => {
-        if (conflictState.action === "save" && onSave) {
-          await onSave(conflictState.localPayload || {});
+      if (conflictState.action === "save" && onSave) {
+        const payload = conflictState.localPayload || {};
+        const preview = category
+          ? await captureDryRun(() =>
+              runForceWrite(async () => {
+                await onSave(payload);
+              }),
+            ).catch(() => null)
+          : null;
+        await runForceWrite(async () => {
+          await onSave(payload);
           clearUpdatedValues();
-          toast.success(t("saveSuccessTitle"), {
-            description: t("saveSuccessDescription"),
-          });
-        } else if (conflictState.action === "remove" && onRemove) {
+        });
+        notifySaveResult(preview);
+      } else if (conflictState.action === "remove" && onRemove) {
+        await runForceWrite(async () => {
           await onRemove();
           toast.success(t("removeSuccessTitle"), {
             description: t("removeSuccessDescription"),
           });
-        }
-      });
+        });
+      }
       setConflictOpen(false);
       setConflictState(null);
     } catch (err) {

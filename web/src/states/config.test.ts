@@ -59,7 +59,19 @@ registerHooks({
     if (url === "stub:request") {
       return {
         format: "module",
-        source: "export default {};",
+        source: `
+          const fallback = async () => ({ data: {} });
+          const state = (globalThis.__pingapTestRequest ??= {
+            get: fallback,
+            post: fallback,
+            delete: fallback,
+          });
+          export default {
+            get: (...args) => state.get(...args),
+            post: (...args) => state.post(...args),
+            delete: (...args) => state.delete(...args),
+          };
+        `,
         shortCircuit: true,
       };
     }
@@ -68,10 +80,32 @@ registerHooks({
 });
 
 const {
+  default: useConfigState,
   compareLocationsByPriority,
+  getBackupRestartState,
   getLocationPredicateCount,
   getLocationWeight,
+  hasDiffRestartRequired,
+  mergePendingRestartItems,
 } = await import("./config.ts");
+
+type RequestStub = {
+  get: (...args: unknown[]) => Promise<{ data: unknown }>;
+  post: (...args: unknown[]) => Promise<{ data: unknown }>;
+  delete: (...args: unknown[]) => Promise<{ data: unknown }>;
+};
+
+function setRequestStub(overrides: Partial<RequestStub>) {
+  const target = (globalThis as { __pingapTestRequest?: RequestStub })
+    .__pingapTestRequest;
+  if (!target) {
+    throw new Error("missing __pingapTestRequest stub");
+  }
+  const noop = async () => ({ data: {} });
+  target.get = overrides.get ?? noop;
+  target.post = overrides.post ?? noop;
+  target.delete = overrides.delete ?? noop;
+}
 
 function loc(overrides: Partial<Location>): Location {
   return { upstream: "up", ...overrides };
@@ -165,4 +199,191 @@ test("compareLocationsByPriority orders by weight desc then active predicate_cou
   );
   assert.ok(compareLocationsByPriority(explicitZeroWeight, undefined) < 0);
   assert.ok(compareLocationsByPriority(undefined, explicitZeroWeight) > 0);
+});
+
+test("pendingRestart helpers deduplicate items and detect restart conditions", () => {
+  assert.equal(hasDiffRestartRequired(null), false);
+  assert.equal(
+    hasDiffRestartRequired({ restart_required: false, left_for_restart: [] }),
+    false,
+  );
+  assert.equal(
+    hasDiffRestartRequired({ restart_required: true, left_for_restart: [] }),
+    true,
+  );
+  assert.equal(
+    hasDiffRestartRequired({
+      restart_required: false,
+      left_for_restart: ["  server:edge  "],
+    }),
+    true,
+  );
+
+  assert.deepEqual(
+    mergePendingRestartItems(["server:a", "basic.threads"], [
+      " server:a ",
+      "",
+      "server:b",
+    ]),
+    ["server:a", "basic.threads", "server:b"],
+  );
+
+  assert.deepEqual(
+    getBackupRestartState({
+      applied: true,
+      categories_changed: ["upstream", "location"],
+    }),
+    { restartRequired: false, items: [] },
+  );
+  assert.deepEqual(
+    getBackupRestartState({
+      applied: true,
+      categories_changed: ["server", "upstream", "basic"],
+    }),
+    { restartRequired: true, items: ["server", "basic"] },
+  );
+  assert.deepEqual(
+    getBackupRestartState({
+      applied: true,
+      categories_changed: ["upstream"],
+      restart_required: true,
+      left_for_restart: ["basic.threads"],
+    }),
+    { restartRequired: true, items: ["basic.threads"] },
+  );
+});
+
+test("useConfigState tracks and clears pending restart across batchUpdate, dry-run, and quick-site", async () => {
+  const store = useConfigState;
+  store.getState().clearPendingRestart();
+  assert.equal(store.getState().pendingRestart, false);
+  assert.deepEqual(store.getState().pendingRestartItems, []);
+
+  // Hot-reloadable diff must not mark pendingRestart.
+  assert.equal(
+    store.getState().recordDiffResult({
+      restart_required: false,
+      left_for_restart: [],
+    }),
+    false,
+  );
+  assert.equal(store.getState().pendingRestart, false);
+
+  // Restart-required diff marks pendingRestart and merges items cleanly.
+  assert.equal(
+    store.getState().recordDiffResult({
+      restart_required: true,
+      left_for_restart: ["server:web"],
+    }),
+    true,
+  );
+  assert.equal(store.getState().pendingRestart, true);
+  assert.deepEqual(store.getState().pendingRestartItems, ["server:web"]);
+
+  // A subsequent hot-reloadable diff preserves earlier pending restart items.
+  assert.equal(
+    store.getState().recordDiffResult({
+      restart_required: false,
+      left_for_restart: [],
+    }),
+    false,
+  );
+  assert.equal(store.getState().pendingRestart, true);
+  assert.deepEqual(store.getState().pendingRestartItems, ["server:web"]);
+
+  store.getState().clearPendingRestart();
+  assert.equal(store.getState().pendingRestart, false);
+  assert.deepEqual(store.getState().pendingRestartItems, []);
+
+  // Dry-run batchUpdate must not mutate pendingRestart.
+  setRequestStub({
+    post: async (url) => {
+      if (url === "/configs/batch?dry_run=1") {
+        return {
+          data: {
+            valid: true,
+            updated_categories: ["server"],
+            diff: ["++ server:preview"],
+            restart_required: true,
+            left_for_restart: ["server:preview"],
+            restart_unsupported: "",
+          },
+        };
+      }
+      return { data: {} };
+    },
+  });
+  const preview = await store.getState().captureDryRun(async () => {
+    await store.getState().batchUpdate({
+      upserts: [{ category: "server", name: "preview", config: {} }],
+    });
+  });
+  assert.equal(preview?.restart_required, true);
+  assert.equal(store.getState().pendingRestart, false);
+
+  // Non-dry-run batchUpdate automatically records pendingRestart.
+  setRequestStub({
+    get: async () => ({ data: { basic: {} } }),
+    post: async () => ({
+      data: {
+        valid: true,
+        updated_categories: ["server"],
+        diff: ["++ server:edge"],
+        restart_required: true,
+        left_for_restart: ["server:edge"],
+        restart_unsupported: "",
+      },
+    }),
+  });
+  await store.getState().batchUpdate({
+    upserts: [{ category: "server", name: "edge", config: {} }],
+  });
+  assert.equal(store.getState().pendingRestart, true);
+  assert.deepEqual(store.getState().pendingRestartItems, ["server:edge"]);
+
+  // createQuickSite marks pendingRestart only when server_created is true.
+  store.getState().clearPendingRestart();
+  setRequestStub({
+    get: async () => ({ data: { basic: {} } }),
+    post: async () => ({
+      data: {
+        server: "existing",
+        server_created: false,
+        location: "app",
+        upstream: "app",
+        plugins: [],
+      },
+    }),
+  });
+  await store.getState().createQuickSite({
+    name: "app",
+    domains: ["app.example.com"],
+    upstreams: ["127.0.0.1:3000"],
+    tls_mode: "none",
+  });
+  assert.equal(store.getState().pendingRestart, false);
+
+  setRequestStub({
+    get: async () => ({ data: { basic: {} } }),
+    post: async () => ({
+      data: {
+        server: "site-new",
+        server_created: true,
+        location: "site-new",
+        upstream: "site-new",
+        plugins: [],
+      },
+    }),
+  });
+  await store.getState().createQuickSite({
+    name: "site-new",
+    domains: ["new.example.com"],
+    upstreams: ["127.0.0.1:4000"],
+    tls_mode: "none",
+  });
+  assert.equal(store.getState().pendingRestart, true);
+  assert.deepEqual(store.getState().pendingRestartItems, ["server:site-new"]);
+
+  store.getState().clearPendingRestart();
+  setRequestStub({});
 });

@@ -12,6 +12,7 @@ import {
   LoaderCircle,
   Lock,
   Play,
+  PowerOff,
   Radio,
   RefreshCw,
   Shield,
@@ -49,6 +50,7 @@ import request from "@/helpers/request";
 import useBasicState from "@/states/basic";
 import useConfigState, {
   type BatchUpsertOp,
+  type ConfigDiffResult,
   type QuickSitePayload,
   type Server,
 } from "@/states/config";
@@ -122,6 +124,8 @@ interface SavedVerificationState {
   tlsMode: "none" | "acme" | "local_ca" | "custom";
   listenAddr: string;
   isStatic?: boolean;
+  restartRequired: boolean;
+  restartItems: string[];
 }
 
 interface WizardFormBaseline {
@@ -293,16 +297,27 @@ export function QuickSiteWizard({
   const commonI18n = useI18n();
   const sitesI18n = useI18n("sites");
   const navigate = useNavigate();
-  const readOnly = useBasicState((state) => state.data.read_only);
-  const [config, createQuickSite, batchUpdate, getCertificateInfos] =
-    useConfigState(
-      useShallow((state) => [
-        state.data,
-        state.createQuickSite,
-        state.batchUpdate,
-        state.getCertificateInfos,
-      ]),
-    );
+  const [basicInfo, restartProcess, fetchBasicInfo] = useBasicState(
+    useShallow((state) => [state.data, state.restart, state.fetch]),
+  );
+  const readOnly = basicInfo.read_only;
+  const [
+    config,
+    createQuickSite,
+    batchUpdate,
+    getCertificateInfos,
+    markPendingRestart,
+    clearPendingRestart,
+  ] = useConfigState(
+    useShallow((state) => [
+      state.data,
+      state.createQuickSite,
+      state.batchUpdate,
+      state.getCertificateInfos,
+      state.markPendingRestart,
+      state.clearPendingRestart,
+    ]),
+  );
 
   const existingServers = useMemo(
     () => Object.keys(config.servers || {}).sort(),
@@ -362,6 +377,8 @@ export function QuickSiteWizard({
   const [savedInfo, setSavedInfo] = useState<SavedVerificationState | null>(
     null,
   );
+  const [restartingNow, setRestartingNow] = useState(false);
+  const [restartedNow, setRestartedNow] = useState(false);
   const [verifyingRoute, setVerifyingRoute] = useState(false);
   const [routeVerifyResult, setRouteVerifyResult] =
     useState<RouteMatchResponse | null>(null);
@@ -430,6 +447,8 @@ export function QuickSiteWizard({
     setEnableCompression(nextBaseline.enableCompression);
     setEnableSecurityHeaders(nextBaseline.enableSecurityHeaders);
     setSavedInfo(null);
+    setRestartingNow(false);
+    setRestartedNow(false);
     setVerifyingRoute(false);
     setRouteVerifyResult(null);
     setRouteVerifyError("");
@@ -688,6 +707,75 @@ export function QuickSiteWizard({
         ? "127.0.0.1:8443"
         : "0.0.0.0:443");
 
+  const restartUnsupportedMessages: Record<string, string> = {
+    container: t("restartUnsupportedContainer"),
+    foreground: t("restartUnsupportedForeground"),
+    platform: t("restartUnsupportedPlatform"),
+  };
+  const noRestartReason = basicInfo.restart_unsupported
+    ? restartUnsupportedMessages[basicInfo.restart_unsupported] ||
+      restartUnsupportedMessages.foreground
+    : "";
+
+  const resolveBatchRestartState = (
+    batchResult: ConfigDiffResult,
+    createdServer: string,
+    isNewServer: boolean,
+  ): { restartRequired: boolean; restartItems: string[] } => {
+    const items = (batchResult.left_for_restart || [])
+      .map((item) => item.trim())
+      .filter(Boolean);
+    const fallbackItems =
+      items.length > 0
+        ? items
+        : isNewServer && createdServer
+          ? [`server:${createdServer}`]
+          : [];
+    const restartRequired =
+      Boolean(batchResult.restart_required) ||
+      fallbackItems.length > 0 ||
+      isNewServer;
+    if (
+      restartRequired &&
+      !batchResult.restart_required &&
+      (batchResult.left_for_restart?.length ?? 0) === 0
+    ) {
+      markPendingRestart(fallbackItems);
+    }
+    return {
+      restartRequired,
+      restartItems: fallbackItems,
+    };
+  };
+
+  const handleRestartNow = async () => {
+    if (restartingNow || readOnly || basicInfo.restart_unsupported) {
+      return;
+    }
+    setRestartingNow(true);
+    const toastId = toast.loading(t("restartPending"));
+    try {
+      await restartProcess();
+      clearPendingRestart();
+      setRestartedNow(true);
+      setSavedInfo((prev) =>
+        prev ? { ...prev, restartRequired: false } : prev,
+      );
+      await fetchBasicInfo().catch(() => undefined);
+      toast.success(t("restartSuccess"), { id: toastId });
+      if (savedInfo) {
+        void runRouteVerification(savedInfo);
+      }
+    } catch (err) {
+      toast.error(t("restartFail"), {
+        id: toastId,
+        description: formatError(err),
+      });
+    } finally {
+      setRestartingNow(false);
+    }
+  };
+
   const needsDirectory = scenario === "static" || scenario === "spa_api";
   const needsUpstream = scenario !== "static";
 
@@ -945,6 +1033,7 @@ export function QuickSiteWizard({
       setSubmitting(true);
       try {
         const result = await createQuickSite(payload);
+        const serverCreated = Boolean(result.server_created);
         const target: SavedVerificationState = {
           server: result.server,
           location: result.location,
@@ -953,7 +1042,11 @@ export function QuickSiteWizard({
           path: testPath,
           tlsMode,
           listenAddr: resolvedListenAddr,
+          restartRequired: serverCreated,
+          restartItems:
+            serverCreated && result.server ? [`server:${result.server}`] : [],
         };
+        setRestartedNow(false);
         setSavedInfo(target);
         toast.success(wizardI18n("createSuccessTitle"), {
           description: wizardI18n("createSuccessDescription", {
@@ -1094,10 +1187,18 @@ export function QuickSiteWizard({
             locationsToMount: [trimmedName],
           });
         upserts.push(...tlsAndServerOps);
-        await batchUpdate({ upserts, remark: "quick-site" });
+        const batchResult = await batchUpdate({
+          upserts,
+          remark: "quick-site",
+        });
         if (tlsMode !== "none") {
           await getCertificateInfos().catch(() => undefined);
         }
+        const restartState = resolveBatchRestartState(
+          batchResult,
+          createdServer,
+          serverMode !== "existing" || !existingServer,
+        );
         const target: SavedVerificationState = {
           server: createdServer,
           location: trimmedName,
@@ -1107,7 +1208,9 @@ export function QuickSiteWizard({
           tlsMode,
           listenAddr: resolvedListenAddr,
           isStatic: true,
+          ...restartState,
         };
+        setRestartedNow(false);
         setSavedInfo(target);
         toast.success(wizardI18n("createSuccessTitle"), {
           description: wizardI18n("createStaticSuccessDescription", {
@@ -1174,10 +1277,18 @@ export function QuickSiteWizard({
             locationsToMount: [apiName, trimmedName],
           });
         upserts.push(...tlsAndServerOps);
-        await batchUpdate({ upserts, remark: "quick-site" });
+        const batchResult = await batchUpdate({
+          upserts,
+          remark: "quick-site",
+        });
         if (tlsMode !== "none") {
           await getCertificateInfos().catch(() => undefined);
         }
+        const restartState = resolveBatchRestartState(
+          batchResult,
+          createdServer,
+          serverMode !== "existing" || !existingServer,
+        );
         const target: SavedVerificationState = {
           server: createdServer,
           location: trimmedName,
@@ -1186,7 +1297,9 @@ export function QuickSiteWizard({
           path: testPath,
           tlsMode,
           listenAddr: resolvedListenAddr,
+          ...restartState,
         };
+        setRestartedNow(false);
         setSavedInfo(target);
         toast.success(wizardI18n("createSuccessTitle"), {
           description: wizardI18n("createSuccessDescription", {
@@ -1281,11 +1394,19 @@ export function QuickSiteWizard({
           locationsToMount: [trimmedName],
         });
       upserts.push(...tlsAndServerOps);
-      await batchUpdate({ upserts, remark: "quick-site" });
+      const batchResult = await batchUpdate({
+        upserts,
+        remark: "quick-site",
+      });
       if (tlsMode !== "none") {
         await getCertificateInfos().catch(() => undefined);
       }
 
+      const restartState = resolveBatchRestartState(
+        batchResult,
+        createdServer,
+        serverMode !== "existing" || !existingServer,
+      );
       const target: SavedVerificationState = {
         server: createdServer,
         location: trimmedName,
@@ -1294,7 +1415,9 @@ export function QuickSiteWizard({
         path: testPath,
         tlsMode,
         listenAddr: resolvedListenAddr,
+        ...restartState,
       };
+      setRestartedNow(false);
       setSavedInfo(target);
       toast.success(wizardI18n("createSuccessTitle"), {
         description: wizardI18n("createSuccessDescription", {
@@ -1378,6 +1501,67 @@ export function QuickSiteWizard({
                     </p>
                   </div>
                 </div>
+
+                {restartedNow ? (
+                  <div className="flex items-center gap-2.5 rounded-lg border border-ok/35 bg-ok/10 px-4 py-3 text-xs text-foreground">
+                    <CheckCircle2 className="size-4 shrink-0 text-ok" />
+                    <span className="font-medium">{t("restartSuccess")}</span>
+                  </div>
+                ) : (
+                  savedInfo.restartRequired && (
+                    <div className="flex items-start gap-3 rounded-lg border border-warn/40 bg-warn/10 p-4">
+                      <AlertTriangle className="mt-0.5 size-5 shrink-0 text-warn" />
+                      <div className="min-w-0 flex-1 space-y-2.5">
+                        <div className="space-y-1">
+                          <p className="text-sm font-semibold text-foreground">
+                            {wizardI18n("restartRequiredTitle")}
+                          </p>
+                          <p className="text-xs leading-relaxed break-words text-secondary-foreground">
+                            {wizardI18n("restartRequiredDesc", {
+                              server: savedInfo.server,
+                              addr: savedInfo.listenAddr || "-",
+                            })}
+                          </p>
+                        </div>
+                        {savedInfo.restartItems.length > 0 && (
+                          <div className="flex flex-wrap gap-1.5">
+                            {savedInfo.restartItems.map((item) => (
+                              <Badge
+                                key={item}
+                                variant="outline"
+                                className="machine border-warn/40 bg-card/70 text-[11px] font-normal text-foreground"
+                              >
+                                {item}
+                              </Badge>
+                            ))}
+                          </div>
+                        )}
+                        {!readOnly && !basicInfo.restart_unsupported ? (
+                          <Button
+                            type="button"
+                            size="sm"
+                            disabled={restartingNow}
+                            className="cursor-pointer gap-1.5"
+                            onClick={() => void handleRestartNow()}
+                          >
+                            {restartingNow ? (
+                              <LoaderCircle className="size-3.5 animate-spin" />
+                            ) : (
+                              <PowerOff className="size-3.5" />
+                            )}
+                            {restartingNow
+                              ? t("restartPending")
+                              : wizardI18n("restartNowButton")}
+                          </Button>
+                        ) : (
+                          <p className="text-xs leading-relaxed text-secondary-foreground">
+                            {noRestartReason || t("readOnlyTips")}
+                          </p>
+                        )}
+                      </div>
+                    </div>
+                  )
+                )}
 
                 <div className="space-y-3 rounded-lg border border-border bg-card p-4">
                   <div className="flex flex-wrap items-center justify-between gap-2">

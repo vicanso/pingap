@@ -1,4 +1,5 @@
 import useConfigState, {
+  getBackupRestartState,
   type Basic,
   type ConfigConflictDetail,
   type ConfigDiffResult,
@@ -127,6 +128,55 @@ function isMaskedPassphrase(value?: string | null): boolean {
   return value === "******" || value.startsWith("crc32:");
 }
 
+function showConfigRestartWarningToast({
+  t,
+  items,
+  readOnly,
+  restartUnsupported,
+  restartProcess,
+  fetchBasicInfo,
+  clearPendingRestart,
+  toastId,
+}: {
+  t: ReturnType<typeof useTranslation>["t"];
+  items: string[];
+  readOnly: boolean;
+  restartUnsupported: string;
+  restartProcess: () => Promise<void>;
+  fetchBasicInfo: () => Promise<unknown>;
+  clearPendingRestart: () => void;
+  toastId?: string | number;
+}) {
+  const itemsList = items.slice(0, 2).join(", ");
+  toast.warning(t("saveRestartRequiredTitle"), {
+    ...(toastId !== undefined ? { id: toastId } : {}),
+    description: itemsList
+      ? t("saveRestartRequiredDescription", { items: itemsList })
+      : t("diffDialog.restartRequiredDesc"),
+    action:
+      !readOnly && !restartUnsupported
+        ? {
+            label: t("restart"),
+            onClick: () => {
+              const restartToastId = toast.loading(t("restartPending"));
+              restartProcess()
+                .then(async () => {
+                  clearPendingRestart();
+                  await fetchBasicInfo().catch(() => undefined);
+                  toast.success(t("restartSuccess"), { id: restartToastId });
+                })
+                .catch((err) =>
+                  toast.error(t("restartFail"), {
+                    id: restartToastId,
+                    description: formatError(err),
+                  }),
+                );
+            },
+          }
+        : undefined,
+  });
+}
+
 function AutoBackupCard({
   basic,
   readOnly,
@@ -141,12 +191,23 @@ function AutoBackupCard({
   onRestored?: () => Promise<void> | void;
 }) {
   const { t } = useTranslation();
-  const [updateConfig, reloadLatest, runForceWrite] = useConfigState(
+  const [
+    updateConfig,
+    reloadLatest,
+    runForceWrite,
+    markPendingRestart,
+    clearPendingRestart,
+  ] = useConfigState(
     useShallow((state) => [
       state.update,
       state.reloadLatest,
       state.runForceWrite,
+      state.markPendingRestart,
+      state.clearPendingRestart,
     ]),
+  );
+  const [basicInfo, restartProcess, fetchBasicInfo] = useBasicState(
+    useShallow((state) => [state.data, state.restart, state.fetch]),
   );
 
   const [status, setStatus] = React.useState<AutoBackupStatus | null>(null);
@@ -468,14 +529,35 @@ function AutoBackupCard({
     setRestoringFile(autoRestoreState.file);
     const toastId = toast.loading(t("configPage.restoring"));
     try {
-      await request.post("/backup/auto/restore", {
-        file: autoRestoreState.file,
-        passphrase: autoRestoreState.passphrase || undefined,
-      });
+      const res = await request.post<BackupDryRunSummary>(
+        "/backup/auto/restore",
+        {
+          file: autoRestoreState.file,
+          passphrase: autoRestoreState.passphrase || undefined,
+        },
+      );
+      const summary = res.data ?? autoRestoreState.summary;
+      const backupRestart = getBackupRestartState(summary);
+      if (backupRestart.restartRequired) {
+        markPendingRestart(backupRestart.items);
+      }
       await onRestored?.();
       await handleRefresh();
       setAutoRestoreState(null);
-      toast.success(t("configPage.restoreSuccess"), { id: toastId });
+      if (backupRestart.restartRequired) {
+        showConfigRestartWarningToast({
+          t,
+          items: backupRestart.items,
+          readOnly,
+          restartUnsupported: basicInfo.restart_unsupported,
+          restartProcess,
+          fetchBasicInfo,
+          clearPendingRestart,
+          toastId,
+        });
+      } else {
+        toast.success(t("configPage.restoreSuccess"), { id: toastId });
+      }
     } catch (err) {
       toast.error(t("configPage.restoreFail"), {
         id: toastId,
@@ -1115,6 +1197,8 @@ function AutoBackupCard({
 }
 
 interface BackupDryRunSummary {
+  dry_run?: boolean;
+  applied?: boolean;
   categories_changed: string[] | number;
   items_added: number;
   items_updated: number;
@@ -1123,6 +1207,8 @@ interface BackupDryRunSummary {
   acme_files_count: number;
   local_ca_files_count?: number;
   has_traffic_snapshot: boolean;
+  restart_required?: boolean;
+  left_for_restart?: string[];
 }
 
 function downloadTextFile(
@@ -1304,7 +1390,10 @@ export default function Config() {
 
   // An import replaces the configuration: not for an account that may
   // only look.
-  const readOnly = useBasicState((state) => state.data.read_only);
+  const [basicInfo, restartProcess, fetchBasicInfo] = useBasicState(
+    useShallow((state) => [state.data, state.restart, state.fetch]),
+  );
+  const readOnly = basicInfo.read_only;
   const validTabs: ConfigTabValue[] = readOnly
     ? ["original", "full", "hcl", "kdl", "snapshots", "backup"]
     : ["original", "full", "hcl", "kdl", "snapshots", "import", "backup"];
@@ -1363,6 +1452,9 @@ export default function Config() {
     fetchFullConfig,
     importToml,
     previewImportDiff,
+    recordDiffResult,
+    markPendingRestart,
+    clearPendingRestart,
     getSnapshots,
     createSnapshot,
     fullToml,
@@ -1378,6 +1470,9 @@ export default function Config() {
       state.fetchFullConfig,
       state.importToml,
       state.previewImportDiff,
+      state.recordDiffResult,
+      state.markPendingRestart,
+      state.clearPendingRestart,
       state.getSnapshots,
       state.createSnapshot,
       state.fullToml,
@@ -1550,15 +1645,34 @@ export default function Config() {
     setImporting(true);
     leavingImportRef.current = true;
     try {
+      const diffForRestart =
+        importDiffResult ??
+        (await previewImportDiff(trimmed, effectiveImportFormat).catch(
+          () => null,
+        ));
       await importToml(trimmed, effectiveImportFormat);
+      const needsRestart = recordDiffResult(diffForRestart);
       setImportDiffOpen(false);
+      setImportDiffResult(null);
       setImportText("");
       setSourceText("");
       setUploadedFiles({});
       setConvertWarnings([]);
-      toast.success(t("importSuccess"), {
-        description: t("importSuccessDescription"),
-      });
+      if (needsRestart) {
+        showConfigRestartWarningToast({
+          t,
+          items: diffForRestart?.left_for_restart || [],
+          readOnly,
+          restartUnsupported: basicInfo.restart_unsupported,
+          restartProcess,
+          fetchBasicInfo,
+          clearPendingRestart,
+        });
+      } else {
+        toast.success(t("importSuccess"), {
+          description: t("importSuccessDescription"),
+        });
+      }
       // An import replaces the whole config, so nothing on this page still
       // describes what is running. Reload it and show the dashboard.
       goToHome();
@@ -1813,12 +1927,31 @@ export default function Config() {
     }
     setRollingBack(true);
     try {
+      const diffForRestart =
+        rollbackDiffResult ??
+        (await previewImportDiff(rollbackSnapshot.toml, "toml").catch(
+          () => null,
+        ));
       await importToml(rollbackSnapshot.toml, "toml");
+      const needsRestart = recordDiffResult(diffForRestart);
       await fetchFullConfig();
       await loadSnapshots();
       setRollbackDiffOpen(false);
       setRollbackSnapshot(null);
-      toast.success(t("configPage.snapshotRollbackSuccess"));
+      setRollbackDiffResult(null);
+      if (needsRestart) {
+        showConfigRestartWarningToast({
+          t,
+          items: diffForRestart?.left_for_restart || [],
+          readOnly,
+          restartUnsupported: basicInfo.restart_unsupported,
+          restartProcess,
+          fetchBasicInfo,
+          clearPendingRestart,
+        });
+      } else {
+        toast.success(t("configPage.snapshotRollbackSuccess"));
+      }
     } catch (err) {
       toast.error(t("importFail"), {
         description: formatError(err),
@@ -1944,16 +2077,34 @@ export default function Config() {
     setRestoringBackup(true);
     const toastId = toast.loading(t("configPage.restoring"));
     try {
-      await request.post("/restore", {
+      const res = await request.post<BackupDryRunSummary>("/restore", {
         backup: restorePayload,
         passphrase: restorePassphrase || undefined,
       });
+      const summary = res.data ?? restoreDiff;
+      const backupRestart = getBackupRestartState(summary);
+      if (backupRestart.restartRequired) {
+        markPendingRestart(backupRestart.items);
+      }
       await refreshAfterRestore();
       setRestoreDiff(null);
       setRestorePayload(null);
       setRestoreFileName("");
       setRestorePassphrase("");
-      toast.success(t("configPage.restoreSuccess"), { id: toastId });
+      if (backupRestart.restartRequired) {
+        showConfigRestartWarningToast({
+          t,
+          items: backupRestart.items,
+          readOnly,
+          restartUnsupported: basicInfo.restart_unsupported,
+          restartProcess,
+          fetchBasicInfo,
+          clearPendingRestart,
+          toastId,
+        });
+      } else {
+        toast.success(t("configPage.restoreSuccess"), { id: toastId });
+      }
     } catch (err) {
       toast.error(t("configPage.restoreFail"), {
         id: toastId,

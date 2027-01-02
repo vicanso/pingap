@@ -137,10 +137,22 @@ export default function HistorySheet(props: {
   name: string;
   onRestore: (data: Record<string, unknown>) => Promise<void>;
 }) {
-  const [getHistory, captureDryRun] = useConfigState(
-    useShallow((state) => [state.getHistory, state.captureDryRun]),
+  const [
+    getHistory,
+    captureDryRun,
+    recordDiffResult,
+    clearPendingRestart,
+  ] = useConfigState(
+    useShallow((state) => [
+      state.getHistory,
+      state.captureDryRun,
+      state.recordDiffResult,
+      state.clearPendingRestart,
+    ]),
   );
-  const [basicInfo] = useBasicState(useShallow((state) => [state.data]));
+  const [basicInfo, restartProcess, fetchBasicInfo] = useBasicState(
+    useShallow((state) => [state.data, state.restart, state.fetch]),
+  );
   const [fetching, setFetching] = React.useState(false);
   const [history, setHistory] = React.useState<History[]>([]);
   const [open, setOpen] = React.useState(false);
@@ -183,17 +195,58 @@ export default function HistorySheet(props: {
       setFetching(false);
     }
   };
-  const handleRestore = async (data: Record<string, unknown>) => {
+  const handleRestore = async (
+    data: Record<string, unknown>,
+    knownDiff?: ConfigDiffResult | null,
+  ) => {
     if (restoring) {
       return;
     }
     setRestoring(true);
     try {
+      const effectiveDiff =
+        knownDiff !== undefined
+          ? knownDiff
+          : await captureDryRun(() => props.onRestore(data)).catch(() => null);
       await props.onRestore(data);
-      toast.success(historyI18n("restoreSuccess"));
+      const needsRestart = recordDiffResult(effectiveDiff);
+      if (needsRestart && effectiveDiff) {
+        const itemsList = (effectiveDiff.left_for_restart || [])
+          .slice(0, 2)
+          .join(", ");
+        toast.warning(t("saveRestartRequiredTitle"), {
+          description: itemsList
+            ? t("saveRestartRequiredDescription", { items: itemsList })
+            : t("diffDialog.restartRequiredDesc"),
+          action:
+            !basicInfo.read_only && !basicInfo.restart_unsupported
+              ? {
+                  label: t("restart"),
+                  onClick: () => {
+                    const toastId = toast.loading(t("restartPending"));
+                    restartProcess()
+                      .then(async () => {
+                        clearPendingRestart();
+                        await fetchBasicInfo().catch(() => undefined);
+                        toast.success(t("restartSuccess"), { id: toastId });
+                      })
+                      .catch((err) =>
+                        toast.error(t("restartFail"), {
+                          id: toastId,
+                          description: formatError(err),
+                        }),
+                      );
+                  },
+                }
+              : undefined,
+        });
+      } else {
+        toast.success(historyI18n("restoreSuccess"));
+      }
       setDiffOpen(false);
       setFallbackConfirmOpen(false);
       setPendingItem(null);
+      setDiffResult(null);
       setOpen(false);
     } catch (err) {
       if (isConfigConflictError(err)) {
@@ -420,7 +473,7 @@ export default function HistorySheet(props: {
         applying={restoring}
         onConfirm={async () => {
           if (pendingItem) {
-            await handleRestore(pendingItem.data);
+            await handleRestore(pendingItem.data, diffResult);
           }
         }}
       />
@@ -447,7 +500,7 @@ export default function HistorySheet(props: {
               disabled={restoring}
               onClick={() => {
                 if (pendingItem) {
-                  void handleRestore(pendingItem.data);
+                  void handleRestore(pendingItem.data, null);
                 }
               }}
             >

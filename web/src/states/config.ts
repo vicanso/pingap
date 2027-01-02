@@ -26,6 +26,80 @@ export interface ConfigDiffResult {
   restart_unsupported: string;
 }
 
+export interface BackupRestoreResult {
+  dry_run?: boolean;
+  applied?: boolean;
+  categories_changed?: string[] | number;
+  restart_required?: boolean;
+  left_for_restart?: string[];
+}
+
+const RESTART_SENSITIVE_BACKUP_CATEGORIES = new Set([
+  "basic",
+  "server",
+  "stream",
+]);
+
+export function normalizeRestartItems(items?: string[]): string[] {
+  if (!items || items.length === 0) {
+    return [];
+  }
+  const seen = new Set<string>();
+  const normalized: string[] = [];
+  for (const raw of items) {
+    const trimmed = raw.trim();
+    if (trimmed && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      normalized.push(trimmed);
+    }
+  }
+  return normalized;
+}
+
+export function mergePendingRestartItems(
+  existing: string[],
+  incoming?: string[],
+): string[] {
+  return normalizeRestartItems([...existing, ...(incoming || [])]);
+}
+
+export function hasDiffRestartRequired(
+  result?: Pick<
+    ConfigDiffResult,
+    "restart_required" | "left_for_restart"
+  > | null,
+): boolean {
+  if (!result) {
+    return false;
+  }
+  return (
+    Boolean(result.restart_required) ||
+    normalizeRestartItems(result.left_for_restart).length > 0
+  );
+}
+
+export function getBackupRestartState(summary?: BackupRestoreResult | null): {
+  restartRequired: boolean;
+  items: string[];
+} {
+  if (!summary) {
+    return { restartRequired: false, items: [] };
+  }
+  const explicitItems = normalizeRestartItems(summary.left_for_restart);
+  if (Boolean(summary.restart_required) || explicitItems.length > 0) {
+    return { restartRequired: true, items: explicitItems };
+  }
+  const changedCategories = Array.isArray(summary.categories_changed)
+    ? normalizeRestartItems(summary.categories_changed).filter((cat) =>
+        RESTART_SENSITIVE_BACKUP_CATEGORIES.has(cat),
+      )
+    : [];
+  if (changedCategories.length > 0) {
+    return { restartRequired: true, items: changedCategories };
+  }
+  return { restartRequired: false, items: [] };
+}
+
 export interface ConfigDigests {
   basic?: string;
   servers?: Record<string, string>;
@@ -573,6 +647,16 @@ interface ConfigState {
   kdl: string;
   initialized: boolean;
   version: string;
+  pendingRestartItems: string[];
+  pendingRestart: boolean;
+  recordDiffResult: (
+    result?: Pick<
+      ConfigDiffResult,
+      "restart_required" | "left_for_restart"
+    > | null,
+  ) => boolean;
+  markPendingRestart: (items?: string[]) => void;
+  clearPendingRestart: () => void;
   fetch: () => Promise<Config>;
   reloadLatest: () => Promise<Config>;
   getEntryDigest: (category: string, name: string) => string | undefined;
@@ -649,6 +733,30 @@ const useConfigState = create<ConfigState>()((set, get) => ({
   kdl: "",
   version: random(),
   initialized: false,
+  pendingRestartItems: [],
+  pendingRestart: false,
+  markPendingRestart: (items?: string[]) => {
+    set((state) => ({
+      pendingRestart: true,
+      pendingRestartItems: mergePendingRestartItems(
+        state.pendingRestartItems,
+        items,
+      ),
+    }));
+  },
+  clearPendingRestart: () => {
+    set({
+      pendingRestart: false,
+      pendingRestartItems: [],
+    });
+  },
+  recordDiffResult: (result) => {
+    if (!hasDiffRestartRequired(result)) {
+      return false;
+    }
+    get().markPendingRestart(result?.left_for_restart);
+    return true;
+  },
   fetch: async () => {
     const { data } = await request.get<Config & { digests?: ConfigDigests }>(
       "/configs",
@@ -847,6 +955,7 @@ const useConfigState = create<ConfigState>()((set, get) => ({
       body,
     );
     await get().fetch();
+    get().recordDiffResult(diffResult);
     set({
       version: random(),
     });
@@ -983,6 +1092,9 @@ const useConfigState = create<ConfigState>()((set, get) => ({
       await get().getCertificateInfos();
     } catch {
       // Certificate metadata refresh is best-effort.
+    }
+    if (data.server_created) {
+      get().markPendingRestart(data.server ? [`server:${data.server}`] : []);
     }
     set({
       version: random(),
