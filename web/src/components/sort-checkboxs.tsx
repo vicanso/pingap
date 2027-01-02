@@ -127,6 +127,11 @@ export const SortCheckboxs = React.forwardRef<
                 disabled={disabled}
                 value={filter}
                 onChange={(e) => setFilter(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                  }
+                }}
                 placeholder={t("formControls.filterOptions", {
                   defaultValue: "Filter options…",
                 })}

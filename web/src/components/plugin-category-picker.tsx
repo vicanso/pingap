@@ -194,6 +194,11 @@ export function PluginCategoryPicker({
             value={query}
             disabled={disabled}
             onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+              }
+            }}
             placeholder={pluginI18n("categorySearchPlaceholder")}
             className="h-8 pl-8 pr-7 text-base sm:text-[13px]"
           />

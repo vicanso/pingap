@@ -12,7 +12,7 @@ export function isError(err: Error | HTTPError | unknown, category: string) {
 
 export function newZodNumber() {
   const reg = /^($|\$(?:ENV|FILE):.+|\d+)$/;
-  return z.string().regex(reg, {
+  return z.string().refine((val) => reg.test(val.trim()), {
     error: () => i18n.t("validation.number"),
   });
 }
@@ -20,7 +20,7 @@ export function newZodNumber() {
 export function newZodBytes() {
   const reg =
     /^($|\$(?:ENV|FILE):.+|0|\d+(?:\.\d+)?\s*(?:[kmgtp]i?b|b|[kmgtp]))$/i;
-  return z.string().regex(reg, {
+  return z.string().refine((val) => reg.test(val.trim()), {
     error: () => i18n.t("validation.bytes"),
   });
 }
@@ -28,7 +28,7 @@ export function newZodBytes() {
 export function newZodDuration() {
   const reg =
     /^($|\$(?:ENV|FILE):.+|0|(?:\d+(?:\.\d+)?\s*(?:nanos|nsec|ns|usec|us|µs|millis|msec|ms|seconds|second|secs|sec|s|minutes|minute|mins|min|m|hours|hour|hrs|hr|h|days|day|d|weeks|week|wks|wk|w|months|month|M|years|year|yrs|yr|y)\s*)+)$/;
-  return z.string().regex(reg, {
+  return z.string().refine((val) => reg.test(val.trim()), {
     error: () => i18n.t("validation.duration"),
   });
 }

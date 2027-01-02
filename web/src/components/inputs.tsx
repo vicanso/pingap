@@ -119,11 +119,11 @@ export const Inputs = React.forwardRef<HTMLDivElement, InputsProps>(
         return;
       }
       const text = e.clipboardData.getData("text");
-      if (!/[\n,]/.test(text)) {
+      if (!/\r?\n/.test(text)) {
         return;
       }
       const parts = text
-        .split(/[\n,]+/)
+        .split(/\r?\n/)
         .map((s) => s.trim())
         .filter((s) => s.length > 0);
       if (parts.length <= 1) {

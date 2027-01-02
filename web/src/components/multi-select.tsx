@@ -162,7 +162,7 @@ export const MultiSelect = React.forwardRef<
                   return (
                     <span
                       key={value}
-                      className="pointer-events-auto inline-flex items-center gap-1 rounded border border-border/80 bg-secondary py-0.5 pl-1.5 pr-0.5 text-xs font-normal text-secondary-foreground"
+                      className="inline-flex items-center gap-1 rounded border border-border/80 bg-secondary py-0.5 pl-1.5 pr-0.5 text-xs font-normal text-secondary-foreground"
                     >
                       {IconComponent && (
                         <IconComponent className="size-3 shrink-0" />
@@ -174,7 +174,7 @@ export const MultiSelect = React.forwardRef<
                         type="button"
                         disabled={disabled}
                         aria-label={`${t("formControls.removeItem")} ${optionLabel}`}
-                        className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-sm text-muted-foreground hover:bg-accent hover:text-foreground disabled:pointer-events-none"
+                        className="pointer-events-auto inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-sm text-muted-foreground hover:bg-accent hover:text-foreground disabled:pointer-events-none"
                         onClick={() => toggleOption(value)}
                       >
                         <X className="size-3" />
@@ -183,7 +183,7 @@ export const MultiSelect = React.forwardRef<
                   );
                 })}
                 {selectedValues.length > maxCount && (
-                  <span className="pointer-events-auto inline-flex items-center gap-1 rounded border border-border bg-muted py-0.5 pl-1.5 pr-0.5 text-xs font-medium text-muted-foreground">
+                  <span className="inline-flex items-center gap-1 rounded border border-border bg-muted py-0.5 pl-1.5 pr-0.5 text-xs font-medium text-muted-foreground">
                     <span className="figure">
                       {t("multiSelect.moreCount", {
                         count: selectedValues.length - maxCount,
@@ -193,7 +193,7 @@ export const MultiSelect = React.forwardRef<
                       type="button"
                       disabled={disabled}
                       aria-label={t("multiSelect.clear")}
-                      className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-sm hover:bg-accent hover:text-foreground disabled:pointer-events-none"
+                      className="pointer-events-auto inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-sm hover:bg-accent hover:text-foreground disabled:pointer-events-none"
                       onClick={clearExtraOptions}
                     >
                       <X className="size-3" />
