@@ -8,6 +8,14 @@ export interface CertificateFormLike {
   local_ca?: boolean;
   dns_challenge?: boolean;
   tls_alpn_challenge?: boolean;
+  dns_provider?: string;
+  dns_service_url?: string;
+  acme_directory?: string;
+  acme_ca?: string;
+  acme_eab_kid?: string;
+  acme_eab_hmac?: string;
+  acme_contact?: string;
+  acme_key_type?: string;
 }
 
 export function detectCertSourceFilter(
@@ -29,22 +37,44 @@ function hasNonEmptyString(value: unknown): boolean {
   return typeof value === "string" && value.trim().length > 0;
 }
 
-const LOCAL_CA_CONFLICT_KEYS = [
+const ACME_EXCLUSIVE_KEYS = [
   "acme",
   "dns_challenge",
   "tls_alpn_challenge",
+  "dns_provider",
+  "dns_service_url",
+  "acme_directory",
+  "acme_ca",
+  "acme_eab_kid",
+  "acme_eab_hmac",
+  "acme_contact",
+  "acme_key_type",
+] as const;
+
+const LOCAL_CA_CONFLICT_KEYS = [
+  ...ACME_EXCLUSIVE_KEYS,
   "tls_cert",
   "tls_key",
 ] as const;
 
 const ACME_CONFLICT_KEYS = ["local_ca", "tls_cert", "tls_key"] as const;
 
-const CUSTOM_CONFLICT_KEYS = [
-  "acme",
-  "dns_challenge",
-  "tls_alpn_challenge",
-  "local_ca",
-] as const;
+const CUSTOM_CONFLICT_KEYS = [...ACME_EXCLUSIVE_KEYS, "local_ca"] as const;
+
+export function getCertConflictKeys(
+  sourceFilter: CertSourceFilter,
+): readonly string[] {
+  switch (sourceFilter) {
+    case "local_ca":
+      return LOCAL_CA_CONFLICT_KEYS;
+    case "acme":
+      return ACME_CONFLICT_KEYS;
+    case "custom":
+      return CUSTOM_CONFLICT_KEYS;
+    default:
+      return [];
+  }
+}
 
 function resolveCertificateSaveMode(
   existingCert: CertificateFormLike | undefined,
@@ -117,14 +147,7 @@ export function normalizeCertificateSaveData(
   };
 
   const mode = resolveCertificateSaveMode(existingCert, data, sourceFilter);
-  const keysToClear =
-    mode === "local_ca"
-      ? LOCAL_CA_CONFLICT_KEYS
-      : mode === "acme"
-        ? ACME_CONFLICT_KEYS
-        : mode === "custom"
-          ? CUSTOM_CONFLICT_KEYS
-          : [];
+  const keysToClear = mode ? getCertConflictKeys(mode) : [];
 
   for (const key of keysToClear) {
     delete data[key];

@@ -415,7 +415,7 @@ export function ExForm({
     Record<string, unknown>
   >({});
   const [presetAppliedValues, setPresetAppliedValues] = React.useState<
-    Record<string, { nonce: number; value: string[] }>
+    Record<string, number>
   >({});
   const defaultValues: Record<string, unknown> = {};
   const originalValues: Record<string, unknown> = {};
@@ -441,6 +441,14 @@ export function ExForm({
     const nextValues = { ...updatedValuesRef.current };
     if (isFieldEqual(originalValues[key], value)) {
       delete nextValues[key];
+      setOverrideDefaults((prev) => {
+        if (!Object.prototype.hasOwnProperty.call(prev, key)) {
+          return prev;
+        }
+        const copy = { ...prev };
+        delete copy[key];
+        return copy;
+      });
     } else {
       nextValues[key] = value;
     }
@@ -840,11 +848,13 @@ export function ExForm({
     }
     const fieldReadOnly = Boolean(readOnly || item.readOnly);
     const effectiveDefaultValue = Object.prototype.hasOwnProperty.call(
-      overrideDefaults,
+      updatedValues,
       item.name,
     )
-      ? overrideDefaults[item.name]
-      : item.defaultValue;
+      ? updatedValues[item.name]
+      : Object.prototype.hasOwnProperty.call(overrideDefaults, item.name)
+        ? overrideDefaults[item.name]
+        : item.defaultValue;
     const field = (
       <div
         key={item.name}
@@ -1203,7 +1213,7 @@ export function ExForm({
                 );
               }
               case ExFormItemCategory.TEXTS: {
-                const presetState = presetAppliedValues[item.name];
+                const presetNonce = presetAppliedValues[item.name] ?? 0;
                 const currentList = (
                   (field.value as string[] | undefined) ??
                   (effectiveDefaultValue as string[] | undefined) ??
@@ -1218,12 +1228,9 @@ export function ExForm({
                     />
                     <FormControl>
                       <Inputs
-                        key={presetState?.nonce ?? 0}
+                        key={`${resetNonce}-${presetNonce}`}
                         disabled={fieldReadOnly}
-                        defaultValue={
-                          presetState?.value ??
-                          ((effectiveDefaultValue || []) as string[])
-                        }
+                        defaultValue={(effectiveDefaultValue || []) as string[]}
                         placeholder={item.placeholder}
                         credentialHelper={item.credentialHelper}
                         onValueChange={(values) => {
@@ -1251,10 +1258,7 @@ export function ExForm({
                           setUpdated(item.name, nextList);
                           setPresetAppliedValues((prev) => ({
                             ...prev,
-                            [item.name]: {
-                              nonce: (prev[item.name]?.nonce ?? 0) + 1,
-                              value: nextList,
-                            },
+                            [item.name]: (prev[item.name] ?? 0) + 1,
                           }));
                         }}
                       />

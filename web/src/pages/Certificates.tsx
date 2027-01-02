@@ -21,6 +21,7 @@ import { copyToClipboard, daysUntil, formatError } from "@/helpers/util";
 import {
   type CertSourceFilter,
   detectCertSourceFilter,
+  getCertConflictKeys,
   normalizeCertificateSaveData,
 } from "@/helpers/certificate-form";
 import { findCertificateMatchedDomains } from "@/helpers/config-relations";
@@ -896,17 +897,44 @@ export default function Certificates() {
     }
   };
 
+  const buildConflictResetValues = (nextFilter: CertSourceFilter) => {
+    const conflictKeys = getCertConflictKeys(nextFilter);
+    const resetValues: Record<string, unknown> = {};
+    for (const key of conflictKeys) {
+      if (Object.prototype.hasOwnProperty.call(livePatch, key)) {
+        const item = items.find((entry) => entry.name === key);
+        resetValues[key] = item ? item.defaultValue : undefined;
+      }
+    }
+    return resetValues;
+  };
+
+  const handleSourceFilterChange = (nextFilter: CertSourceFilter) => {
+    if (nextFilter === sourceFilter) {
+      return;
+    }
+    if (!basicInfo.read_only) {
+      const resetValues = buildConflictResetValues(nextFilter);
+      if (Object.keys(resetValues).length > 0) {
+        exFormRef.current?.applyValues(resetValues);
+      }
+    }
+    setSourceFilterState({ formKey: certFormKey, filter: nextFilter });
+  };
+
   const handleSwitchToLocalCa = () => {
     if (basicInfo.read_only) {
       return;
     }
-    setSourceFilterState({ formKey: certFormKey, filter: "local_ca" });
+    const resetValues = buildConflictResetValues("local_ca");
     exFormRef.current?.applyValues({
+      ...resetValues,
       acme: "",
       dns_challenge: null,
       tls_alpn_challenge: null,
       local_ca: true,
     });
+    setSourceFilterState({ formKey: certFormKey, filter: "local_ca" });
     toast.success(certificateI18n("preflightSwitchedLocalCa"));
   };
 
@@ -1104,9 +1132,7 @@ export default function Certificates() {
                 key={value}
                 type="button"
                 aria-pressed={active}
-                onClick={() =>
-                  setSourceFilterState({ formKey: certFormKey, filter: value })
-                }
+                onClick={() => handleSourceFilterChange(value)}
                 className={cn(
                   "cursor-pointer rounded-md px-2.5 py-1 text-xs font-medium transition-[color,background-color,box-shadow,transform] duration-150 ease-out active:scale-[0.98]",
                   active
