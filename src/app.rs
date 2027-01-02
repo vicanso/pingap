@@ -238,11 +238,11 @@ struct Args {
     /// Convert configuration to KDL format and output
     #[arg(long)]
     to_kdl: bool,
-    /// Import an Nginx configuration file and output Pingap TOML
-    #[arg(long, value_name = "FILE", conflicts_with = "from_caddy")]
+    /// Import an Nginx configuration file or directory and output Pingap TOML
+    #[arg(long, value_name = "PATH", conflicts_with = "from_caddy")]
     from_nginx: Option<String>,
-    /// Import a Caddyfile and output Pingap TOML
-    #[arg(long, value_name = "FILE", conflicts_with = "from_nginx")]
+    /// Import a Caddyfile or directory and output Pingap TOML
+    #[arg(long, value_name = "PATH", conflicts_with = "from_nginx")]
     from_caddy: Option<String>,
     /// Export the local development Root CA public certificate to PATH and exit
     #[arg(long, value_name = "PATH")]
@@ -1075,6 +1075,36 @@ where
     })
 }
 
+fn format_import_output(
+    converted: &pingap_config::import::ImportResult,
+    to_hcl: bool,
+    to_kdl: bool,
+) -> Result<String, Box<dyn Error>> {
+    if to_hcl {
+        let mut hcl = pingap_config::hcl::convert_toml_to_hcl(&converted.toml)?;
+        if !converted.warnings.is_empty() {
+            let mut header = String::new();
+            for w in &converted.warnings {
+                header.push_str(&format!("# TODO: {w}\n"));
+            }
+            hcl = format!("{header}\n{hcl}");
+        }
+        return Ok(hcl);
+    }
+    if to_kdl {
+        let mut kdl = pingap_config::kdl::convert_toml_to_kdl(&converted.toml)?;
+        if !converted.warnings.is_empty() {
+            let mut header = String::new();
+            for w in &converted.warnings {
+                header.push_str(&format!("// TODO: {w}\n"));
+            }
+            kdl = format!("{header}\n{kdl}");
+        }
+        return Ok(kdl);
+    }
+    Ok(converted.toml.clone())
+}
+
 fn handle_import_args(args: &Args) -> Result<bool, Box<dyn Error>> {
     let (path, is_nginx) = if let Some(path) = args.from_nginx.as_deref() {
         (path, true)
@@ -1083,17 +1113,17 @@ fn handle_import_args(args: &Args) -> Result<bool, Box<dyn Error>> {
     } else {
         return Ok(false);
     };
-    let content = std::fs::read_to_string(path)
-        .map_err(|e| format!("read {path} failed: {e}"))?;
+    let target = std::path::Path::new(path);
     let converted = if is_nginx {
-        pingap_config::import::convert_nginx_to_toml(&content)
+        pingap_config::import::convert_nginx_path_to_toml(target)
     } else {
-        pingap_config::import::convert_caddy_to_toml(&content)
+        pingap_config::import::convert_caddy_path_to_toml(target)
     }?;
     for warning in &converted.warnings {
         eprintln!("warning: {warning}");
     }
-    print!("{}", converted.toml);
+    let output = format_import_output(&converted, args.to_hcl, args.to_kdl)?;
+    print!("{output}");
     Ok(true)
 }
 
@@ -2687,5 +2717,36 @@ rewrite = "^([unclosed /$1"
             startup_missing_reference(false, false, false),
             pingap_config::MissingReference::Refuse
         ));
+    }
+
+    #[test]
+    fn test_handle_import_args_directory_and_formats() {
+        let dir = tempfile::tempdir().unwrap();
+        let nginx_dir = dir.path().join("nginx");
+        std::fs::create_dir_all(nginx_dir.join("conf.d")).unwrap();
+        std::fs::write(
+            nginx_dir.join("nginx.conf"),
+            "http { include conf.d/*.conf; }",
+        )
+        .unwrap();
+        std::fs::write(
+            nginx_dir.join("conf.d/app.conf"),
+            "server { listen 80; server_name dir.test; location / { proxy_pass http://127.0.0.1:8080; } }",
+        )
+        .unwrap();
+
+        let args = Args {
+            from_nginx: Some(nginx_dir.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        assert_eq!(true, handle_import_args(&args).unwrap());
+
+        let converted =
+            pingap_config::import::convert_nginx_path_to_toml(&nginx_dir)
+                .unwrap();
+        let hcl = format_import_output(&converted, true, false).unwrap();
+        assert_eq!(true, hcl.contains("dir.test"));
+        let kdl = format_import_output(&converted, false, true).unwrap();
+        assert_eq!(true, kdl.contains("dir.test"));
     }
 }

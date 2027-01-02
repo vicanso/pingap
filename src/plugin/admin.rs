@@ -2783,6 +2783,8 @@ struct RouteMatchResponse {
 struct ConvertConfigRequest {
     format: String,
     content: String,
+    #[serde(default)]
+    files: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Serialize)]
@@ -3146,10 +3148,24 @@ pub(super) fn convert_config_from_bytes(
     let format = params.format.trim().to_ascii_lowercase();
     let converted = match format.as_str() {
         "nginx" => {
-            pingap_config::import::convert_nginx_to_toml(&params.content)
+            if params.files.is_empty() {
+                pingap_config::import::convert_nginx_to_toml(&params.content)
+            } else {
+                pingap_config::import::convert_nginx_with_files_to_toml(
+                    &params.content,
+                    &params.files,
+                )
+            }
         },
         "caddy" | "caddyfile" => {
-            pingap_config::import::convert_caddy_to_toml(&params.content)
+            if params.files.is_empty() {
+                pingap_config::import::convert_caddy_to_toml(&params.content)
+            } else {
+                pingap_config::import::convert_caddy_with_files_to_toml(
+                    &params.content,
+                    &params.files,
+                )
+            }
         },
         _ => {
             return Err(pingap_core::new_internal_error(
@@ -5277,6 +5293,26 @@ locations = ["items_all", "items_read"]
         assert_eq!(
             true,
             resp["toml"].as_str().unwrap().contains("127.0.0.1:3000")
+        );
+
+        let (code, body) = post(
+            &admin,
+            "/api/convert-config",
+            &serde_json::json!({
+                "format": "nginx",
+                "content": "http { include conf.d/*.conf; }",
+                "files": {
+                    "conf.d/site.conf": "server { listen 80; server_name vfs.local; location / { proxy_pass http://127.0.0.1:3001; } }"
+                }
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(200, code, "{body}");
+        let resp: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            true,
+            resp["toml"].as_str().unwrap().contains("127.0.0.1:3001")
         );
 
         let (bad_code, _) = post(

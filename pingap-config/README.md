@@ -500,6 +500,8 @@ Conversion and migration on the command line:
 ```bash
 pingap -c /opt/pingap/conf --to-hcl > conf.hcl        # dump as HCL
 pingap -c /opt/pingap/conf --to-kdl > conf.kdl        # dump as KDL
+pingap --from-nginx /etc/nginx > conf.toml            # import Nginx file or dir
+pingap --from-caddy /etc/caddy/Caddyfile > conf.toml  # import Caddy file or dir
 pingap -c /opt/pingap/conf --sync etcd://127.0.0.1:2379/pingap   # file -> etcd
 pingap --template > pingap.toml                       # starter config
 pingap -c /opt/pingap/conf -t                         # validate and exit

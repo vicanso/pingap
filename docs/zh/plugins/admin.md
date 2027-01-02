@@ -174,7 +174,7 @@ readonly_tokens = ["monitor:9c2b...7d"]
 | `GET` | `/certificates` | 已加载证书的 `domains`、`acme`、`not_after`、`not_before`、`issuer`、`issuer_cn`、`is_ca`、`ocsp_stapling`、`ocsp_stapled`、`chain_count` 与 `renewal_days`。不包含证书本身和私钥：以前这两项都在响应里，配置里只写了文件路径的私钥也会从文件里读出来返回。 |
 | `GET` | `/certificates/local-ca` | 返回 Pingap 内置本地 Root CA 公钥证书 PEM 与各系统信任安装命令（`{ pem, instructions }`，缺失时自动生成，绝不返回 `rootCA-key.pem`；只读与可写凭证均可调用） |
 | `POST` | `/aes` | UI 用于密钥的 AES 加解密辅助 |
-| `POST` | `/convert-config` | 将 Nginx 配置或 Caddyfile（`{ format, content }`）转换为 Pingap TOML 与转换告警（`{ toml, warnings }`），供导入前预览 |
+| `POST` | `/convert-config` | 将 Nginx 配置或 Caddyfile（`{ format, content, files? }`）转换为 Pingap TOML 与转换告警（`{ toml, warnings }`）供导入前预览；可选 `files` 映射用于在内存中展开 `include` / `import` 与 `.htpasswd` 引用 |
 | `POST` | `/debug/route-match` | 无副作用仿真请求路由匹配（复用真实 `normalize_path`、`HostIndex`、条件匹配与 `rewrite`），返回命中路由、插件链与各候选规则判定原因 |
 | `GET` | `/debug/events` | 从按类别独立隔离（每类最多 200 条）的内存诊断环中读取近期事件（支持 `kind=5xx` / `slow` / `stream_error` / `dry_run` / `reload_fail`、`limit=1..200`） |
 | `POST` | `/mcp` | 无状态 MCP Streamable HTTP 接口（JSON-RPC 2.0，`protocolVersion: "2025-03-26"`）。需配置 `enable_mcp = true` 开启（未启用返回 `404`，非 `POST` 请求返回 `405` 与 `Allow: POST`） |

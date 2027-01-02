@@ -278,6 +278,33 @@ NGX
     fail "--from-nginx" "$(plain <"$DIR/from_nginx.err" | tail -5)"
   fi
 
+  mkdir -p "$DIR/nginx-dir/conf.d" "$DIR/nginx-dir/snippets"
+  cat >"$DIR/nginx-dir/snippets/proxy.conf" <<'NGX_SNIP'
+proxy_set_header X-Real-IP $remote_addr;
+NGX_SNIP
+  cat >"$DIR/nginx-dir/nginx.conf" <<'NGX_MAIN'
+http {
+    gzip on;
+    include conf.d/*.conf;
+}
+NGX_MAIN
+  cat >"$DIR/nginx-dir/conf.d/app.conf" <<'NGX_APP'
+server {
+    listen 8081;
+    server_name dir.example.test;
+    location / {
+        include snippets/proxy.conf;
+        proxy_pass http://127.0.0.1:8003;
+    }
+}
+NGX_APP
+  if "$BIN" --from-nginx "$DIR/nginx-dir" >"$DIR/from_nginx_dir.toml" 2>"$DIR/from_nginx_dir.err"; then
+    out=$("$BIN" -t --strict -c "$DIR/from_nginx_dir.toml" 2>&1 | plain)
+    expect_match "--from-nginx directory with includes validates with --strict" 'Validate config success' "$out"
+  else
+    fail "--from-nginx directory" "$(plain <"$DIR/from_nginx_dir.err" | tail -5)"
+  fi
+
   cat >"$DIR/Caddyfile" <<'CADDY'
 api.example.test {
     reverse_proxy 127.0.0.1:3001

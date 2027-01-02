@@ -169,6 +169,8 @@ export default {
     snapshotCreateFail: "Create Snapshot Fail",
     snapshotRollbackSuccess: "Rolled back to selected snapshot",
     loadFile: "Load File…",
+    loadFolder: "Load Folder…",
+    loadedFolderHint: "{{count}} config file(s) loaded for include resolution",
     loadFileFail: "Load File Fail",
     showContent: "Show TOML",
     hideContent: "Hide TOML",

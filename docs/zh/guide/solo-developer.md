@@ -221,16 +221,19 @@ plugins = ["statusPage"]
 
 ### 3.1 导入预览与 Simple / Pro 模式
 
-Pingap 原生支持将 Nginx 配置与 Caddyfile 转换为 Pingap TOML（并可在 Web 中转存为 HCL / KDL）：
+Pingap 原生支持将 Nginx 配置与 Caddyfile 转换为 Pingap TOML（并可在 Web 或 CLI 中转存为 HCL / KDL）：
 
-- **Web 管理后台**：进入 **配置管理 → 导入**，选择 **Nginx** 或 **Caddy** 标签页粘贴配置后点击 **预览差异**，先查看转换告警和新增/变更条目再确认应用。
-- **命令行转换**：先输出预览并用 `-t` 校验：
+- **Web 管理后台**：进入 **配置管理 → 导入**，选择 **Nginx** 或 **Caddy** 标签页粘贴配置，或点击 **从文件加载…** / **从目录加载…**（支持多文件与目录级 `include` / `import` 展开），点击 **预览差异** 查看转换告警和新增/变更条目后再确认应用。
+- **命令行转换**：支持传入单个文件或配置目录（如 `/etc/nginx` 或 `/etc/nginx/conf.d`），递归展开 `include` 并输出预览，再用 `-t` 校验（也可配合 `--to-hcl` 或 `--to-kdl` 直接输出对应格式）：
 
 ```bash
+pingap --from-nginx /etc/nginx > /opt/pingap/conf/app.toml
 pingap --from-nginx /etc/nginx/conf.d/app.conf > /opt/pingap/conf/app.toml
 pingap --from-caddy /etc/caddy/Caddyfile > /opt/pingap/conf/caddy.toml
 pingap -c /opt/pingap/conf -t
 ```
+
+Nginx 转换器会自动迁移 `http` 与四层 `stream` 配置（含 `upstream` 负载均衡算法/backup/熔断参数、`map $ssl_preread_server_name` SNI 路由、`proxy_pass`/`grpc_pass`、TLS/mTLS、`proxy_protocol`、`set_real_ip_from`、`gzip`/`brotli`、`proxy_cache*`、`limit_req`/`limit_conn`/`limit_rate`、`allow`/`deny`、`auth_basic` 与 bcrypt/argon2 `.htpasswd`、`auth_request`、`mirror`、`sub_filter`、`root`/`alias` 静态站点、`return`/`rewrite` 与 `stub_status`），并对 `fastcgi_pass`、动态 `$var` 目标或 Lua/njs 脚本等无法直译的指令给出明确的 `# TODO:` 迁移提示。
 
 日常维护可在 Web 管理后台使用 **简洁模式（Simple）** 聚焦站点、证书与基础设置；需要配置四层 `Streams`、`Storages` 或精细参数时切换到 **专业模式（Pro）**。
 

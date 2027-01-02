@@ -164,6 +164,8 @@ export default {
     snapshotCreateFail: "创建快照失败",
     snapshotRollbackSuccess: "已回滚到所选快照配置",
     loadFile: "从文件加载…",
+    loadFolder: "从目录加载…",
+    loadedFolderHint: "已载入 {{count}} 个配置文件用于 include 展开",
     loadFileFail: "读取文件失败",
     showContent: "展开 TOML",
     hideContent: "收起 TOML",

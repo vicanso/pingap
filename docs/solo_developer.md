@@ -224,14 +224,17 @@ No public IP at all? Pair Pingap with `cloudflared` or `frp` as shown in [Homela
 
 Pingap translates existing Nginx configs and Caddyfiles into Pingap TOML/HCL/KDL:
 
-- **Web Admin**: Go to **Config → Import**, choose **Nginx** or **Caddy**, paste your configuration, and click **Preview Diff** to inspect conversion warnings and exact entity additions/changes before applying.
-- **CLI**: preview conversion to stdout without touching running state:
+- **Web Admin**: Go to **Config → Import**, choose **Nginx** or **Caddy**, paste your configuration or click **Load File…** / **Load Folder…** (to resolve `include` / `import` across multiple files), and click **Preview Diff** to inspect conversion warnings and exact entity additions/changes before applying.
+- **CLI**: pass either a single file or a directory (e.g., `/etc/nginx` or `/etc/nginx/conf.d`) to recursively expand `include` globs and preview conversion to stdout without touching running state (optionally combine with `--to-hcl` or `--to-kdl`):
 
 ```bash
+pingap --from-nginx /etc/nginx > /opt/pingap/conf/app.toml
 pingap --from-nginx /etc/nginx/conf.d/app.conf > /opt/pingap/conf/app.toml
 pingap --from-caddy /etc/caddy/Caddyfile > /opt/pingap/conf/caddy.toml
 pingap -c /opt/pingap/conf -t
 ```
+
+The Nginx importer translates `http` and Layer-4 `stream` blocks (`upstream` algorithms/backup/circuit-breaker settings, `map $ssl_preread_server_name` SNI routing, `proxy_pass`/`grpc_pass`, TLS/mTLS, `proxy_protocol`, `set_real_ip_from`, `gzip`/`brotli`, `proxy_cache*`, `limit_req`/`limit_conn`/`limit_rate`, `allow`/`deny`, `auth_basic` with bcrypt/argon2 `.htpasswd`, `auth_request`, `mirror`, `sub_filter`, `root`/`alias` static sites, `return`/`rewrite`, and `stub_status`), while emitting actionable `# TODO:` guidance for non-translatable directives such as `fastcgi_pass`, dynamic `$var` targets, or Lua/njs scripts.
 
 Use the **Simple / Pro** mode switch in Web Admin to keep day-to-day views focused on **Sites**, **Certificates**, and **Basic**, switching to **Pro** whenever you need **Streams**, **Storages**, or low-level **Servers** / **Locations** / **Upstreams** tuning.
 

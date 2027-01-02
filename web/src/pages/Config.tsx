@@ -1248,6 +1248,9 @@ export default function Config() {
   const [previewingImport, setPreviewingImport] = React.useState(false);
   const [converting, setConverting] = React.useState(false);
   const [sourceText, setSourceText] = React.useState("");
+  const [uploadedFiles, setUploadedFiles] = React.useState<
+    Record<string, string>
+  >({});
   const [convertWarnings, setConvertWarnings] = React.useState<string[]>([]);
   const [importText, setImportText] = React.useState("");
 
@@ -1255,6 +1258,7 @@ export default function Config() {
     React.useState<ConfigDiffResult | null>(null);
   const [importDiffOpen, setImportDiffOpen] = React.useState(false);
   const fileInputRef = React.useRef<HTMLInputElement | null>(null);
+  const folderInputRef = React.useRef<HTMLInputElement | null>(null);
 
   const [snapshots, setSnapshots] = React.useState<ConfigSnapshotItem[]>([]);
   const [loadingSnapshots, setLoadingSnapshots] = React.useState(true);
@@ -1467,6 +1471,8 @@ export default function Config() {
         {
           format: importFormat === "caddy" ? "caddyfile" : importFormat,
           content: sourceText,
+          files:
+            Object.keys(uploadedFiles).length > 0 ? uploadedFiles : undefined,
         },
       );
       setImportText(res.data.toml || "");
@@ -1548,6 +1554,7 @@ export default function Config() {
       setImportDiffOpen(false);
       setImportText("");
       setSourceText("");
+      setUploadedFiles({});
       setConvertWarnings([]);
       toast.success(t("importSuccess"), {
         description: t("importSuccessDescription"),
@@ -1565,77 +1572,196 @@ export default function Config() {
     }
   };
 
-  const handleLoadImportFile = async (
+  const isIgnoredImportPath = (relPath: string, hasEnabledDirs: boolean) => {
+    const normalized = relPath.replace(/\\/g, "/");
+    const segments = normalized.split("/").filter(Boolean);
+    const fileName = segments[segments.length - 1] || "";
+    const lowerName = fileName.toLowerCase();
+    if (!fileName) {
+      return true;
+    }
+    if (
+      hasEnabledDirs &&
+      segments.some(
+        (seg) => seg === "sites-available" || seg === "modules-available",
+      )
+    ) {
+      return true;
+    }
+    if (segments.some((seg) => seg.startsWith(".") && seg !== ".htpasswd")) {
+      return true;
+    }
+    if (
+      [
+        "mime.types",
+        "fastcgi_params",
+        "fastcgi.conf",
+        "uwsgi_params",
+        "scgi_params",
+        "koi-utf",
+        "koi-win",
+        "win-utf",
+      ].includes(lowerName)
+    ) {
+      return true;
+    }
+    const ignoredSuffixes = [
+      "~",
+      ".bak",
+      ".old",
+      ".orig",
+      ".swp",
+      ".swo",
+      ".save",
+      ".sample",
+      ".default",
+      ".pem",
+      ".crt",
+      ".cer",
+      ".key",
+      ".der",
+      ".pfx",
+      ".p12",
+      ".csr",
+      ".srl",
+      ".crl",
+      ".log",
+      ".pid",
+      ".sock",
+      ".html",
+      ".htm",
+      ".png",
+      ".jpg",
+      ".jpeg",
+      ".gif",
+      ".webp",
+      ".ico",
+      ".svg",
+      ".woff",
+      ".woff2",
+    ];
+    return ignoredSuffixes.some((suffix) => lowerName.endsWith(suffix));
+  };
+
+  const handleLoadImportFiles = async (
     e: React.ChangeEvent<HTMLInputElement>,
+    fromFolder = false,
   ) => {
-    const file = e.target.files?.[0];
+    const picked = Array.from(e.target.files ?? []);
     e.target.value = "";
-    if (!file) {
+    if (picked.length === 0) {
       return;
     }
     try {
-      const content = await file.text();
-      const lowerName = file.name.toLowerCase();
       setConvertWarnings([]);
+      if (!fromFolder && picked.length === 1) {
+        setUploadedFiles({});
+        const file = picked[0];
+        const content = await file.text();
+        const lowerName = file.name.toLowerCase();
 
-      if (lowerName.endsWith(".json")) {
-        const parsed = JSON.parse(content) as {
-          original_toml?: unknown;
-          full_toml?: unknown;
-          toml?: unknown;
-        };
-        const extracted =
-          (typeof parsed.original_toml === "string" && parsed.original_toml) ||
-          (typeof parsed.full_toml === "string" && parsed.full_toml) ||
-          (typeof parsed.toml === "string" && parsed.toml) ||
-          "";
-        if (!extracted.trim()) {
-          throw new Error(
-            "JSON bundle does not contain original_toml, full_toml, or toml.",
-          );
+        if (lowerName.endsWith(".json")) {
+          const parsed = JSON.parse(content) as {
+            original_toml?: unknown;
+            full_toml?: unknown;
+            toml?: unknown;
+          };
+          const extracted =
+            (typeof parsed.original_toml === "string" && parsed.original_toml) ||
+            (typeof parsed.full_toml === "string" && parsed.full_toml) ||
+            (typeof parsed.toml === "string" && parsed.toml) ||
+            "";
+          if (!extracted.trim()) {
+            throw new Error(
+              "JSON bundle does not contain original_toml, full_toml, or toml.",
+            );
+          }
+          setImportFormat("toml");
+          setImportText(extracted);
+          return;
         }
-        setImportFormat("toml");
-        setImportText(extracted);
+        if (lowerName.endsWith(".hcl")) {
+          setImportFormat("hcl");
+          setImportText(content);
+          return;
+        }
+        if (lowerName.endsWith(".kdl")) {
+          setImportFormat("kdl");
+          setImportText(content);
+          return;
+        }
+        if (lowerName.endsWith(".toml")) {
+          setImportFormat("toml");
+          setImportText(content);
+          return;
+        }
+        if (lowerName.endsWith(".conf") || lowerName.includes("nginx")) {
+          setImportFormat("nginx");
+          setSourceText(content);
+          setImportText("");
+          return;
+        }
+        if (lowerName.includes("caddy")) {
+          setImportFormat("caddy");
+          setSourceText(content);
+          setImportText("");
+          return;
+        }
+        if (importFormat === "nginx" || importFormat === "caddy") {
+          setSourceText(content);
+        } else {
+          setImportText(content);
+        }
         return;
       }
 
-      if (lowerName.endsWith(".hcl")) {
-        setImportFormat("hcl");
-        setImportText(content);
-        return;
+      const rawPaths = picked.map((f) => {
+        const rel = (f as File & { webkitRelativePath?: string })
+          .webkitRelativePath;
+        if (!rel) {
+          return f.name;
+        }
+        const slash = rel.indexOf("/");
+        return slash >= 0 ? rel.slice(slash + 1) : rel;
+      });
+      const hasEnabledDirs = rawPaths.some(
+        (p) => p.includes("sites-enabled/") || p.includes("modules-enabled/"),
+      );
+      const filesMap: Record<string, string> = {};
+      for (let i = 0; i < picked.length; i += 1) {
+        const relPath = rawPaths[i];
+        if (!relPath || isIgnoredImportPath(relPath, hasEnabledDirs)) {
+          continue;
+        }
+        filesMap[relPath] = await picked[i].text();
       }
-
-      if (lowerName.endsWith(".kdl")) {
-        setImportFormat("kdl");
-        setImportText(content);
-        return;
+      const keys = Object.keys(filesMap).sort();
+      if (keys.length === 0) {
+        throw new Error("No readable configuration files found.");
       }
-
-      if (lowerName.endsWith(".toml")) {
-        setImportFormat("toml");
-        setImportText(content);
-        return;
-      }
-
-      if (lowerName.endsWith(".conf") || lowerName.includes("nginx")) {
+      setUploadedFiles(filesMap);
+      setImportText("");
+      if (keys.includes("nginx.conf")) {
         setImportFormat("nginx");
-        setSourceText(content);
-        setImportText("");
+        setSourceText(filesMap["nginx.conf"]);
         return;
       }
-
-      if (lowerName.includes("caddy")) {
+      if (keys.includes("Caddyfile")) {
         setImportFormat("caddy");
-        setSourceText(content);
-        setImportText("");
+        setSourceText(filesMap["Caddyfile"]);
         return;
       }
-
-      if (importFormat === "nginx" || importFormat === "caddy") {
-        setSourceText(content);
-      } else {
-        setImportText(content);
-      }
+      const hasCaddy = keys.some(
+        (k) =>
+          k.toLowerCase().includes("caddy") ||
+          k.toLowerCase().endsWith(".caddy"),
+      );
+      setImportFormat(hasCaddy ? "caddy" : "nginx");
+      const combined = keys
+        .filter((k) => !k.endsWith(".htpasswd") && !k.endsWith(".passwd"))
+        .map((k) => `# --- ${k} ---\n${filesMap[k]}`)
+        .join("\n\n");
+      setSourceText(combined);
     } catch (err) {
       toast.error(t("configPage.loadFileFail"), {
         description: formatError(err),
@@ -2173,10 +2299,25 @@ export default function Config() {
                   <input
                     ref={fileInputRef}
                     type="file"
-                    accept=".toml,.hcl,.kdl,.json,.conf,.txt"
+                    multiple
+                    accept=".toml,.hcl,.kdl,.json,.conf,.txt,.caddy"
                     className="hidden"
                     onChange={(e) => {
-                      void handleLoadImportFile(e);
+                      void handleLoadImportFiles(e, false);
+                    }}
+                  />
+                  <input
+                    ref={(el) => {
+                      folderInputRef.current = el;
+                      if (el) {
+                        el.setAttribute("webkitdirectory", "");
+                      }
+                    }}
+                    type="file"
+                    multiple
+                    className="hidden"
+                    onChange={(e) => {
+                      void handleLoadImportFiles(e, true);
                     }}
                   />
                   <Button
@@ -2189,6 +2330,16 @@ export default function Config() {
                     <FileUp className="h-3.5 w-3.5" />
                     {t("configPage.loadFile")}
                   </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="h-8 cursor-pointer gap-1.5 text-xs"
+                    onClick={() => folderInputRef.current?.click()}
+                  >
+                    <Folder className="h-3.5 w-3.5" />
+                    {t("configPage.loadFolder")}
+                  </Button>
                   <Label className="text-xs text-muted-foreground">
                     {t("configPage.importFormat")}
                   </Label>
@@ -2198,6 +2349,9 @@ export default function Config() {
                       const fmt = value as ImportSourceFormat;
                       setImportFormat(fmt);
                       setConvertWarnings([]);
+                      if (fmt === "toml" || fmt === "hcl" || fmt === "kdl") {
+                        setUploadedFiles({});
+                      }
                     }}
                   >
                     <SelectTrigger className="h-8 w-44 cursor-pointer text-xs">
@@ -2232,12 +2386,24 @@ export default function Config() {
                 ) : (
                   <div className="grid shrink-0 grid-cols-1 gap-3 lg:min-h-0 lg:flex-1 lg:grid-cols-2">
                     <div className="flex min-h-0 flex-col gap-2">
-                      <div className="flex min-h-7 items-center justify-between gap-2">
-                        <Label className="text-xs font-medium text-muted-foreground">
-                          {importFormat === "nginx"
-                            ? "nginx.conf"
-                            : "Caddyfile"}
-                        </Label>
+                      <div className="flex min-h-7 flex-wrap items-center justify-between gap-2">
+                        <div className="flex min-w-0 items-center gap-2">
+                          <Label className="text-xs font-medium text-muted-foreground">
+                            {importFormat === "nginx"
+                              ? "nginx.conf"
+                              : "Caddyfile"}
+                          </Label>
+                          {Object.keys(uploadedFiles).length > 0 && (
+                            <span
+                              className="truncate text-[11px] text-muted-foreground"
+                              title={Object.keys(uploadedFiles).join(", ")}
+                            >
+                              {t("configPage.loadedFolderHint", {
+                                count: Object.keys(uploadedFiles).length,
+                              })}
+                            </span>
+                          )}
+                        </div>
                         <Button
                           type="button"
                           size="sm"
