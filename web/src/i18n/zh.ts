@@ -114,6 +114,7 @@ export default {
     empty: "无匹配选项",
     selectAll: "全选",
     clear: "清空",
+    trimOverflow: "移除多出的 {{count}} 项",
     close: "关闭",
     moreCount: "+{{count}}",
   },

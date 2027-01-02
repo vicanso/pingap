@@ -182,12 +182,14 @@ function AutoBackupCard({
   restorePassphrase,
   onConfigUpdated,
   onRestored,
+  onDirtyChange,
 }: {
   basic: Basic;
   readOnly: boolean;
   restorePassphrase?: string;
   onConfigUpdated: () => Promise<void> | void;
   onRestored?: () => Promise<void> | void;
+  onDirtyChange?: (dirty: boolean) => void;
 }) {
   const { t } = useTranslation();
   const [
@@ -574,6 +576,30 @@ function AutoBackupCard({
     !AUTO_BACKUP_PRESET_INTERVALS.includes(
       intervalValue as (typeof AUTO_BACKUP_PRESET_INTERVALS)[number],
     );
+  const baselineInterval = normalizeAutoBackupIntervalSelect(
+    basic.auto_backup_interval,
+  );
+  const baselineDir = basic.auto_backup_dir || "";
+  const baselineMaxCount =
+    basic.auto_backup_max_count != null
+      ? String(basic.auto_backup_max_count)
+      : "";
+  const autoBackupDirty =
+    !readOnly &&
+    (intervalValue !== baselineInterval ||
+      dirValue.trim() !== baselineDir.trim() ||
+      maxCountValue.trim() !== baselineMaxCount.trim() ||
+      passphraseMode === "clear" ||
+      (passphraseMode === "set" &&
+        passphraseInput.length > 0 &&
+        !isMaskedPassphrase(passphraseInput)));
+
+  React.useEffect(() => {
+    onDirtyChange?.(autoBackupDirty);
+    return () => {
+      onDirtyChange?.(false);
+    };
+  }, [autoBackupDirty, onDirtyChange]);
   const retainedFiles = status?.files || [];
 
   return (
@@ -771,6 +797,9 @@ function AutoBackupCard({
                   <Input
                     id="auto-backup-dir"
                     type="text"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
                     className="machine text-base sm:text-sm"
                     value={dirValue}
                     onChange={(e) => setDirValue(e.target.value)}
@@ -1610,22 +1639,24 @@ export default function Config() {
     }
   };
 
+  const [autoBackupDirty, setAutoBackupDirty] = React.useState(false);
   const importDirty =
     !readOnly && (importText.trim().length > 0 || sourceText.trim().length > 0);
+  const pageDirty = importDirty || autoBackupDirty;
   const leavingImportRef = React.useRef(false);
 
   React.useEffect(() => {
-    if (!importDirty) {
+    if (!pageDirty) {
       return;
     }
     const confirmClose = (e: BeforeUnloadEvent) => e.preventDefault();
     window.addEventListener("beforeunload", confirmClose);
     return () => window.removeEventListener("beforeunload", confirmClose);
-  }, [importDirty]);
+  }, [pageDirty]);
 
   const blocker = useBlocker(
     ({ currentLocation, nextLocation }) =>
-      importDirty &&
+      pageDirty &&
       !leavingImportRef.current &&
       currentLocation.pathname !== nextLocation.pathname,
   );
@@ -2327,7 +2358,7 @@ export default function Config() {
                 {!readOnly && (
                   <>
                     <Input
-                      className="h-9 w-full min-w-[200px] bg-background text-base sm:h-8 sm:w-64 sm:text-sm md:w-80"
+                      className="h-9 w-full min-w-[200px] text-base sm:h-8 sm:w-64 sm:text-sm md:w-80"
                       placeholder={t("configPage.snapshotRemarkPlaceholder")}
                       value={snapshotRemark}
                       onChange={(e) => setSnapshotRemark(e.target.value)}
@@ -2757,6 +2788,7 @@ export default function Config() {
                   restorePassphrase={restorePassphrase}
                   onConfigUpdated={() => fetchFullConfig()}
                   onRestored={refreshAfterRestore}
+                  onDirtyChange={setAutoBackupDirty}
                 />
               </div>
 

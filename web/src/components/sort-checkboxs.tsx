@@ -176,7 +176,10 @@ export const SortCheckboxs = React.forwardRef<
                         handleSelect(item.value, state === true)
                       }
                     />
-                    <span className="min-w-0 flex-1 truncate font-medium">
+                    <span
+                      className="min-w-0 flex-1 truncate font-medium"
+                      title={item.label}
+                    >
                       {item.label}
                     </span>
                     {item.badge && (
@@ -207,7 +210,9 @@ export const SortCheckboxs = React.forwardRef<
           ) : (
             <div className="max-h-64 divide-y divide-border/50 overflow-y-auto overscroll-contain">
               {selectedItems.map((value, index) => {
-                const badge = optionByValue.get(value)?.badge;
+                const option = optionByValue.get(value);
+                const selectedLabel = option?.label || value;
+                const badge = option?.badge;
                 return (
                   <div
                     key={value}
@@ -218,8 +223,11 @@ export const SortCheckboxs = React.forwardRef<
                     </span>
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="machine min-w-0 truncate">
-                          {optionByValue.get(value)?.label || value}
+                        <span
+                          className="machine min-w-0 truncate"
+                          title={selectedLabel}
+                        >
+                          {selectedLabel}
                         </span>
                         {badge && (
                           <span className="machine inline-flex shrink-0 rounded border border-border bg-muted/60 px-1.5 py-0.5 text-[10.5px] text-muted-foreground">
@@ -241,7 +249,7 @@ export const SortCheckboxs = React.forwardRef<
                         variant="ghost"
                         size="icon"
                         disabled={disabled || index === 0}
-                        aria-label={t("formControls.moveUp")}
+                        aria-label={`${t("formControls.moveUp")}: ${selectedLabel}`}
                         className="size-8 cursor-pointer text-muted-foreground hover:text-foreground disabled:opacity-30"
                         onClick={() => handleMove(index, -1)}
                       >
@@ -261,7 +269,7 @@ export const SortCheckboxs = React.forwardRef<
                         disabled={
                           disabled || index === selectedItems.length - 1
                         }
-                        aria-label={t("formControls.moveDown")}
+                        aria-label={`${t("formControls.moveDown")}: ${selectedLabel}`}
                         className="size-8 cursor-pointer text-muted-foreground hover:text-foreground disabled:opacity-30"
                         onClick={() => handleMove(index, 1)}
                       >
@@ -272,7 +280,7 @@ export const SortCheckboxs = React.forwardRef<
                         variant="ghost"
                         size="icon"
                         disabled={disabled}
-                        aria-label={t("formControls.removeItem")}
+                        aria-label={`${t("formControls.removeItem")}: ${selectedLabel}`}
                         className="size-8 cursor-pointer text-muted-foreground hover:text-destructive"
                         onClick={() => handleSelect(value, false)}
                       >

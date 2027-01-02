@@ -116,7 +116,7 @@ function LocalCaDownloadAction() {
               {certificateI18n("localCaDialogDesc")}
             </DialogDescription>
           </DialogHeader>
-          <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
+          <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-5 py-4">
             <pre className="machine rounded-md border border-border bg-muted/40 p-3 text-xs whitespace-pre-wrap break-all text-foreground">
               {instructions}
             </pre>

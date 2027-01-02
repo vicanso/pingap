@@ -1787,7 +1787,10 @@ function SiteCard({
                       ) : (
                         <span className="inline-flex min-w-0 items-center gap-1 text-muted-foreground">
                           <FolderOpen className="size-3 shrink-0" />
-                          <span className="truncate">
+                          <span
+                            className="truncate"
+                            title={staticDirPath || sitesI18n("staticTarget")}
+                          >
                             {staticDirPath || sitesI18n("staticTarget")}
                           </span>
                         </span>
@@ -1860,6 +1863,7 @@ function SiteCard({
                     )}
                   />
                   <span
+                    title={certExpiryText}
                     className={cn(
                       "figure truncate",
                       certExpiryTone === "down"

@@ -167,7 +167,10 @@ export const MultiSelect = React.forwardRef<
                       {IconComponent && (
                         <IconComponent className="size-3 shrink-0" />
                       )}
-                      <span className="max-w-[180px] truncate">
+                      <span
+                        className="max-w-[180px] truncate"
+                        title={optionLabel}
+                      >
                         {optionLabel}
                       </span>
                       <button
@@ -192,7 +195,9 @@ export const MultiSelect = React.forwardRef<
                     <button
                       type="button"
                       disabled={disabled}
-                      aria-label={t("multiSelect.clear")}
+                      aria-label={t("multiSelect.trimOverflow", {
+                        count: selectedValues.length - maxCount,
+                      })}
                       className="pointer-events-auto inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-sm hover:bg-accent hover:text-foreground disabled:pointer-events-none"
                       onClick={clearExtraOptions}
                     >

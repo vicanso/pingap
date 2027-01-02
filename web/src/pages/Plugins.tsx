@@ -540,7 +540,10 @@ export default function Plugins() {
                           onClick={() => handleToggleMountLocation(locName)}
                           className="flex w-full cursor-pointer items-center justify-between gap-2 rounded px-2 py-1.5 text-left text-xs transition-colors hover:bg-accent disabled:opacity-60"
                         >
-                          <span className="machine min-w-0 truncate">
+                          <span
+                            className="machine min-w-0 truncate"
+                            title={locName}
+                          >
                             {locName}
                           </span>
                           {busy ? (

@@ -1273,7 +1273,13 @@ export function ExForm({
                         readOnly={fieldReadOnly}
                         disabled={fieldReadOnly}
                         type="text"
-                        inputMode="numeric"
+                        inputMode={
+                          item.step === "any" ||
+                          (typeof item.step === "number" &&
+                            !Number.isInteger(item.step))
+                            ? "decimal"
+                            : "numeric"
+                        }
                         autoCapitalize="none"
                         autoCorrect="off"
                         spellCheck={false}

@@ -185,7 +185,7 @@ export function ConfigDiffDialog({
           <Button
             type="button"
             className="cursor-pointer"
-            disabled={applying || !result}
+            disabled={applying || !result || diffLines.length === 0}
             onClick={() => {
               void onConfirm();
             }}

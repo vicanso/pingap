@@ -1153,40 +1153,57 @@ export default function Basic() {
                           <span>{basicI18n("resourcePresetColMode")}</span>
                         </div>
                         <ul className="divide-y divide-border-subtle">
-                          {selectedDiffs.map((item) => (
-                            <li
-                              key={item.field}
-                              className="grid grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)_minmax(0,1fr)_auto] items-center gap-2 px-3 py-2 text-xs"
-                            >
-                              <div className="min-w-0">
-                                <div className="truncate font-medium text-foreground">
-                                  {fieldLabel(item.field)}
-                                </div>
-                                <div className="machine truncate text-[11px] text-muted-foreground">
-                                  {item.field}
-                                </div>
-                              </div>
-                              <span className="machine min-w-0 truncate text-muted-foreground">
-                                {formatScalar(item.currentValue)}
-                              </span>
-                              <span className="machine min-w-0 truncate font-medium text-foreground">
-                                {formatScalar(item.targetValue)}
-                              </span>
-                              <Badge
-                                variant="outline"
-                                className={cn(
-                                  "text-[10.5px] font-normal",
-                                  item.restartRequired
-                                    ? "border-warn/40 bg-warn/10 text-warn"
-                                    : "border-ok/30 bg-ok/10 text-ok",
-                                )}
+                          {selectedDiffs.map((item) => {
+                            const label = fieldLabel(item.field);
+                            const currentText = formatScalar(item.currentValue);
+                            const targetText = formatScalar(item.targetValue);
+                            return (
+                              <li
+                                key={item.field}
+                                className="grid grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)_minmax(0,1fr)_auto] items-center gap-2 px-3 py-2 text-xs"
                               >
-                                {item.restartRequired
-                                  ? basicI18n("resourcePresetModeRestart")
-                                  : basicI18n("resourcePresetModeHotReload")}
-                              </Badge>
-                            </li>
-                          ))}
+                                <div className="min-w-0">
+                                  <div
+                                    className="truncate font-medium text-foreground"
+                                    title={label}
+                                  >
+                                    {label}
+                                  </div>
+                                  <div
+                                    className="machine truncate text-[11px] text-muted-foreground"
+                                    title={item.field}
+                                  >
+                                    {item.field}
+                                  </div>
+                                </div>
+                                <span
+                                  className="machine min-w-0 truncate text-muted-foreground"
+                                  title={currentText}
+                                >
+                                  {currentText}
+                                </span>
+                                <span
+                                  className="machine min-w-0 truncate font-medium text-foreground"
+                                  title={targetText}
+                                >
+                                  {targetText}
+                                </span>
+                                <Badge
+                                  variant="outline"
+                                  className={cn(
+                                    "text-[10.5px] font-normal",
+                                    item.restartRequired
+                                      ? "border-warn/40 bg-warn/10 text-warn"
+                                      : "border-ok/30 bg-ok/10 text-ok",
+                                  )}
+                                >
+                                  {item.restartRequired
+                                    ? basicI18n("resourcePresetModeRestart")
+                                    : basicI18n("resourcePresetModeHotReload")}
+                                </Badge>
+                              </li>
+                            );
+                          })}
                         </ul>
                       </div>
                     </>

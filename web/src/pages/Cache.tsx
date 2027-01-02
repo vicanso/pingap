@@ -1438,7 +1438,7 @@ export default function Cache() {
                     <CardContent className="space-y-1.5 p-4 text-xs sm:px-5">
                       <p
                         className="machine truncate text-muted-foreground"
-                        title={sliceInfo.backend_id}
+                        title={`${sliceInfo.backend_id} · ${sliceInfo.manifest_key}`}
                       >
                         {sliceInfo.backend_id} · {sliceInfo.manifest_key}
                       </p>

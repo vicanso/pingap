@@ -1735,17 +1735,21 @@ export function QuickSiteWizard({
                         <button
                           key={id}
                           type="button"
+                          title={label}
                           aria-pressed={active}
                           onClick={() => handleSelectScenario(id)}
                           className={cn(
-                            "flex min-w-0 cursor-pointer items-center gap-1.5 rounded-md px-2.5 py-1.5 text-left text-xs font-medium transition-[background-color,color,transform] duration-150 ease-out active:scale-[0.98]",
+                            "flex min-w-0 cursor-pointer items-center gap-2 rounded-md px-2.5 py-2 text-left text-xs font-medium transition-[background-color,color,transform] duration-150 ease-out active:scale-[0.98]",
                             active
                               ? "bg-card text-foreground shadow-2xs dark:bg-surface-subtle"
                               : "text-muted-foreground hover:text-foreground",
                           )}
                         >
                           <Icon className="size-3.5 shrink-0" />
-                          <span className="min-w-0 truncate" title={label}>
+                          <span
+                            className="min-w-0 leading-snug break-words"
+                            title={label}
+                          >
                             {label}
                           </span>
                         </button>

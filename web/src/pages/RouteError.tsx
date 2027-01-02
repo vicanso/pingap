@@ -36,7 +36,7 @@ export default function RouteError() {
             {i18n("description")}
           </p>
         </div>
-        <pre className="max-h-40 overflow-auto rounded-md bg-muted/60 p-3 text-left font-mono text-xs break-all whitespace-pre-wrap text-muted-foreground">
+        <pre className="max-h-40 overflow-auto overscroll-contain rounded-md bg-muted/60 p-3 text-left font-mono text-xs break-all whitespace-pre-wrap text-muted-foreground">
           {describe(error)}
         </pre>
         <div className="flex flex-col-reverse justify-center gap-2 sm:flex-row">

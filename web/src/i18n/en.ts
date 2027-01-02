@@ -120,6 +120,7 @@ export default {
     empty: "No results found",
     selectAll: "Select All",
     clear: "Clear",
+    trimOverflow: "Remove {{count}} overflow option(s)",
     close: "Close",
     moreCount: "+{{count}}",
   },
