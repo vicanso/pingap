@@ -194,14 +194,14 @@ export function MainHeader({
   // Compact padding on small screens so the bar stays one row.
   const languageSwitch = (
     <div
-      className="flex gap-0.5 rounded-lg border border-border/80 bg-muted/75 p-[3px] dark:bg-canvas"
+      className="flex shrink-0 gap-0.5 whitespace-nowrap rounded-lg border border-border/80 bg-muted/75 p-[3px] dark:bg-canvas"
       role="group"
       aria-label="Language"
     >
       <button
         type="button"
         className={cn(
-          "cursor-pointer rounded-md px-2 py-1 text-[12.5px] font-medium transition-[color,background-color,transform] duration-150 ease-out active:scale-[0.98] sm:px-3",
+          "shrink-0 cursor-pointer whitespace-nowrap rounded-md px-2 py-1 text-[12.5px] font-medium transition-[color,background-color,transform] duration-150 ease-out active:scale-[0.98] xl:px-3",
           isZh
             ? "bg-card text-foreground shadow-2xs dark:bg-surface-subtle"
             : "text-muted-foreground hover:text-foreground",
@@ -216,7 +216,7 @@ export function MainHeader({
       <button
         type="button"
         className={cn(
-          "cursor-pointer rounded-md px-2 py-1 text-[12.5px] font-medium transition-[color,background-color,transform] duration-150 ease-out active:scale-[0.98] sm:px-3",
+          "shrink-0 cursor-pointer whitespace-nowrap rounded-md px-2 py-1 text-[12.5px] font-medium transition-[color,background-color,transform] duration-150 ease-out active:scale-[0.98] xl:px-3",
           !isZh
             ? "bg-card text-foreground shadow-2xs dark:bg-surface-subtle"
             : "text-muted-foreground hover:text-foreground",
@@ -239,23 +239,23 @@ export function MainHeader({
   // still up and still taking traffic.
   const uptime = formatUptime(basicInfo.start_time);
   const liveReadout = initialized && basicInfo.start_time > 0 && (
-    <div className="figure flex min-w-0 items-center gap-2 overflow-hidden rounded-full border border-border/75 bg-card/85 px-2.5 py-1 text-[12px] text-muted-foreground dark:rounded-md dark:border-transparent dark:bg-transparent dark:px-1">
+    <div className="figure flex min-w-0 items-center gap-1.5 overflow-hidden rounded-full border border-border/75 bg-card/85 px-2 py-1 text-[12px] text-muted-foreground xl:gap-2 xl:px-2.5 dark:rounded-md dark:border-transparent dark:bg-transparent dark:px-1">
       <span className="inline-flex size-1.5 shrink-0 rounded-full bg-ok" />
       <span className="shrink-0 whitespace-nowrap font-medium text-ok dark:text-foreground">
         {t("header.live")}
       </span>
       {basicInfo.pid && (
         <>
-          <span className="hidden text-border md:inline">·</span>
+          <span className="hidden shrink-0 text-border lg:inline">·</span>
           <span
-            className="machine hidden max-w-[140px] truncate md:inline"
+            className="machine hidden max-w-[140px] shrink-0 truncate whitespace-nowrap lg:inline"
             title={`PID ${basicInfo.pid}`}
           >
             PID <span className="text-foreground">{basicInfo.pid}</span>
           </span>
         </>
       )}
-      <span className="hidden text-border sm:inline">·</span>
+      <span className="hidden shrink-0 text-border sm:inline">·</span>
       <span className="hidden shrink-0 whitespace-nowrap sm:inline">
         {t("header.concurrency")}{" "}
         <strong className="machine font-medium text-foreground">
@@ -264,9 +264,9 @@ export function MainHeader({
       </span>
       {basicInfo.memory && (
         <>
-          <span className="hidden text-border lg:inline">·</span>
+          <span className="hidden shrink-0 text-border xl:inline">·</span>
           <span
-            className="hidden max-w-[140px] truncate lg:inline"
+            className="hidden max-w-[140px] shrink-0 truncate whitespace-nowrap xl:inline"
             title={basicInfo.memory}
           >
             {t("header.memory")}{" "}
@@ -278,9 +278,9 @@ export function MainHeader({
       )}
       {uptime && (
         <>
-          <span className="hidden text-border xl:inline">·</span>
+          <span className="hidden shrink-0 text-border 2xl:inline">·</span>
           <span
-            className="hidden max-w-[120px] truncate xl:inline"
+            className="hidden max-w-[120px] shrink-0 truncate whitespace-nowrap 2xl:inline"
             title={uptime}
           >
             {t("header.uptime")}{" "}
@@ -707,15 +707,15 @@ export function MainHeader({
   return (
     <header
       className={cn(
-        "flex h-[calc(3rem+env(safe-area-inset-top))] min-h-12 shrink-0 items-center gap-1.5 bg-background pt-[env(safe-area-inset-top)] pr-[max(0.75rem,env(safe-area-inset-right))] pl-[max(0.75rem,env(safe-area-inset-left))] sm:gap-2 sm:pr-[max(1.25rem,env(safe-area-inset-right))] sm:pl-[max(1.25rem,env(safe-area-inset-left))]",
+        "flex h-[calc(3rem+env(safe-area-inset-top))] min-h-12 shrink-0 items-center gap-1.5 bg-background pt-[env(safe-area-inset-top)] pr-[max(0.75rem,env(safe-area-inset-right))] pl-[max(0.75rem,env(safe-area-inset-left))] xl:gap-2 xl:pr-[max(1.25rem,env(safe-area-inset-right))] xl:pl-[max(1.25rem,env(safe-area-inset-left))]",
         className,
       )}
     >
       <SidebarTrigger className={cn(iconBtnClass, "-ml-0.5")} />
-      <div className="mx-1 h-4 w-px shrink-0 bg-border" />
+      <div className="mx-0.5 h-4 w-px shrink-0 bg-border xl:mx-1" />
       {liveReadout}
       <div className="flex-1" />
-      <div className="flex items-center gap-1 sm:gap-2">
+      <div className="flex shrink-0 items-center gap-1 sm:gap-1.5 xl:gap-2">
         {onOpenCommandPalette && (
           <>
             <Button
@@ -731,7 +731,7 @@ export function MainHeader({
             <button
               type="button"
               onClick={onOpenCommandPalette}
-              className="hidden h-8 cursor-pointer items-center gap-2 rounded-md border border-border bg-card/70 px-2.5 text-xs text-muted-foreground transition-[color,background-color,transform] duration-150 ease-out hover:bg-card hover:text-foreground active:scale-[0.98] md:inline-flex"
+              className="hidden h-8 shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-md border border-border bg-card/70 px-2 text-xs text-muted-foreground transition-[color,background-color,transform] duration-150 ease-out hover:bg-card hover:text-foreground active:scale-[0.98] md:inline-flex xl:gap-2 xl:px-2.5"
             >
               <Search className="size-3.5 shrink-0" />
               <span>{t("header.search")}</span>
@@ -742,7 +742,7 @@ export function MainHeader({
           </>
         )}
         {/* Language pill is wide; on phones it moves into Settings. */}
-        <div className="hidden sm:block">{languageSwitch}</div>
+        <div className="hidden shrink-0 sm:block">{languageSwitch}</div>
         {devSlot}
         <Popover>
           <Tooltip>
