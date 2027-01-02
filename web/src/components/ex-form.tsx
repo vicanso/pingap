@@ -846,7 +846,11 @@ export function ExForm({
       ? overrideDefaults[item.name]
       : item.defaultValue;
     const field = (
-      <div key={item.name} data-field-name={item.name} className={fieldClass}>
+      <div
+        key={item.name}
+        data-field-name={item.name}
+        className={cn("min-w-0", fieldClass)}
+      >
         <FormField
           name={item.name}
           control={form.control}
