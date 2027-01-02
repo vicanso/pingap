@@ -604,10 +604,15 @@ export default function Certificates() {
       label: certificateI18n("acmeDirectory"),
       placeholder: certificateI18n("acmeDirectoryPlaceholder"),
       tips: certificateI18n("acmeDirectoryTips"),
-      defaultValue: certificateConfig.acme_directory,
+      defaultValue: certificateConfig.acme_directory || "",
       span: 3,
       category: ExFormItemCategory.INPUT_SELECT,
       options: [
+        {
+          label: i18n("optionUnset"),
+          option: "none",
+          value: "",
+        },
         {
           label: "Let's Encrypt Production",
           option: "https://acme-v02.api.letsencrypt.org/directory",

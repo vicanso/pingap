@@ -18,6 +18,8 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 
+const CUSTOM_OPTION_VALUE = "__pingap_input_select_custom__";
+
 interface InputSelectProps extends React.HTMLAttributes<HTMLDivElement> {
   defaultValue?: string;
   value?: string;
@@ -71,6 +73,13 @@ export const InputSelect = React.forwardRef<HTMLDivElement, InputSelectProps>(
     const toggleLabel = isInputMode
       ? t("formControls.presetSelectTips")
       : t("formControls.customInputTips");
+    const matchedPreset = currentValue
+      ? options?.find((opt) => String(opt.value ?? "") === currentValue)
+      : undefined;
+    const hasCustomOption = Boolean(currentValue) && !matchedPreset;
+    const selectValue = hasCustomOption
+      ? CUSTOM_OPTION_VALUE
+      : (matchedPreset?.option ?? "");
 
     return (
       <div
@@ -101,12 +110,18 @@ export const InputSelect = React.forwardRef<HTMLDivElement, InputSelectProps>(
           ) : (
             <Select
               disabled={disabled}
-              value={currentValue}
+              value={selectValue}
               onValueChange={(option) => {
-                if (disabled) {
+                if (disabled || option === CUSTOM_OPTION_VALUE) {
                   return;
                 }
-                const next = option === "none" ? "" : option;
+                const matched = options?.find((opt) => opt.option === option);
+                const next =
+                  option === "none"
+                    ? ""
+                    : matched
+                      ? String(matched.value ?? "")
+                      : option;
                 setCurrentValue(next);
                 onValueChange(next);
               }}
@@ -115,8 +130,16 @@ export const InputSelect = React.forwardRef<HTMLDivElement, InputSelectProps>(
                 <SelectValue placeholder={selectPlaceholder} />
               </SelectTrigger>
               <SelectContent>
+                {hasCustomOption && (
+                  <SelectItem
+                    key={`${name}-custom`}
+                    value={CUSTOM_OPTION_VALUE}
+                  >
+                    {currentValue}
+                  </SelectItem>
+                )}
                 {options?.map((opt) => (
-                  <SelectItem key={`${name}-${opt.value}`} value={opt.option}>
+                  <SelectItem key={`${name}-${opt.option}`} value={opt.option}>
                     {opt.label}
                   </SelectItem>
                 ))}
