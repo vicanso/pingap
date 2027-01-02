@@ -2966,6 +2966,15 @@ export default {
     unmountedHint:
       "{{count}} location(s) exist in configuration without a server mount — open Locations to mount them.",
     manageLocations: "Open Locations",
+    unmountedServersHint_one:
+      "1 server ({{servers}}) has no mounted locations, so it does not appear in Sites yet.",
+    unmountedServersHint_other:
+      "{{count}} servers ({{servers}}) have no mounted locations, so they do not appear in Sites yet.",
+    manageServers: "Open Servers",
+    showMoreItems: "+{{count}} more",
+    showLessItems: "Show less",
+    editScopeSiteWide: "Site-wide",
+    editScopeRoute: "Route: {{location}}",
     filterPlaceholder: "Filter by domain, server, path, upstream, or plugin…",
     filterEmpty: "No matching sites found",
     filterGroupLabel: "Filter sites",

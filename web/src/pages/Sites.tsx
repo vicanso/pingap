@@ -397,7 +397,6 @@ function EditSiteDialogContent({
 }) {
   const sitesI18n = useI18n("sites");
   const commonI18n = useI18n();
-  const tlsModeLabelId = React.useId();
   const [batchUpdate, getCertificateInfos, clearPendingRestart] =
     useConfigState(
       useShallow((state) => [
@@ -734,6 +733,22 @@ function EditSiteDialogContent({
     { value: "custom", label: sitesI18n("editTlsCustom") },
   ];
 
+  const isMultiLocation = site.locations.length > 1;
+  const routeScopeBadge =
+    isMultiLocation && targetLocation ? (
+      <span
+        title={sitesI18n("editScopeRoute", { location: targetLocation })}
+        className="machine max-w-[200px] shrink-0 truncate rounded border border-signal/35 bg-signal/[0.08] px-1.5 py-0.5 text-[10.5px] font-medium text-signal"
+      >
+        {sitesI18n("editScopeRoute", { location: targetLocation })}
+      </span>
+    ) : null;
+  const siteScopeBadge = isMultiLocation ? (
+    <span className="shrink-0 rounded border border-border bg-surface-subtle px-1.5 py-0.5 text-[10.5px] font-medium text-muted-foreground dark:bg-input-surface">
+      {sitesI18n("editScopeSiteWide")}
+    </span>
+  ) : null;
+
   return (
     <>
       <form
@@ -770,7 +785,7 @@ function EditSiteDialogContent({
       </div>
 
       <div className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain px-5 py-4">
-        {site.locations.length > 1 && (
+        {isMultiLocation && (
           <div className="space-y-1.5">
             <Label htmlFor="site-edit-location">
               {sitesI18n("editLocationLabel")}
@@ -791,9 +806,12 @@ function EditSiteDialogContent({
         )}
 
         <div className="space-y-1.5">
-          <Label htmlFor="site-edit-domains">
-            {sitesI18n("editDomainsLabel")}
-          </Label>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <Label htmlFor="site-edit-domains" className="min-w-0 flex-1">
+              {sitesI18n("editDomainsLabel")}
+            </Label>
+            {siteScopeBadge}
+          </div>
           <Input
             id="site-edit-domains"
             autoCapitalize="none"
@@ -809,14 +827,15 @@ function EditSiteDialogContent({
         <div className="space-y-1.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <Label htmlFor="site-edit-path">{sitesI18n("editPathLabel")}</Label>
-            {targetLocation && (
-              <span
-                title={targetLocation}
-                className="machine max-w-[180px] truncate rounded border border-border bg-surface-subtle px-1.5 py-0.5 text-[11px] text-muted-foreground dark:bg-input-surface"
-              >
-                {targetLocation}
-              </span>
-            )}
+            {routeScopeBadge ??
+              (targetLocation && (
+                <span
+                  title={targetLocation}
+                  className="machine max-w-[180px] truncate rounded border border-border bg-surface-subtle px-1.5 py-0.5 text-[11px] text-muted-foreground dark:bg-input-surface"
+                >
+                  {targetLocation}
+                </span>
+              ))}
           </div>
           <Input
             id="site-edit-path"
@@ -832,9 +851,12 @@ function EditSiteDialogContent({
 
         {activeUpstreamName ? (
           <div className="space-y-1.5">
-            <Label htmlFor="site-edit-upstreams">
-              {sitesI18n("editUpstreamsLabel", { name: activeUpstreamName })}
-            </Label>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <Label htmlFor="site-edit-upstreams" className="min-w-0 flex-1">
+                {sitesI18n("editUpstreamsLabel", { name: activeUpstreamName })}
+              </Label>
+              {routeScopeBadge}
+            </div>
             <Textarea
               id="site-edit-upstreams"
               rows={2}
@@ -859,70 +881,50 @@ function EditSiteDialogContent({
             )}
           </div>
         ) : (
-          <div className="rounded-md border border-border bg-surface-subtle/50 px-3 py-2 text-xs text-muted-foreground">
-            {sitesI18n("editUpstreamsStaticHint")}
+          <div className="space-y-1.5 rounded-md border border-border bg-surface-subtle/50 px-3 py-2 text-xs text-muted-foreground">
+            {routeScopeBadge && (
+              <div className="flex justify-end">{routeScopeBadge}</div>
+            )}
+            <p>{sitesI18n("editUpstreamsStaticHint")}</p>
           </div>
         )}
 
         <Separator />
 
         <div className="space-y-2.5">
-          <Label id={tlsModeLabelId}>{sitesI18n("editTlsModeLabel")}</Label>
-          <div
-            className="space-y-1.5"
-            role="radiogroup"
-            aria-labelledby={tlsModeLabelId}
-          >
-            {tlsOptions.map((opt) => {
-              const selected = tlsMode === opt.value;
-              return (
-                <label
-                  key={opt.value}
-                  className={cn(
-                    "flex cursor-pointer items-start gap-2.5 rounded-lg border px-3 py-2 transition-colors has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-ring",
-                    selected
-                      ? "border-signal bg-signal/[0.08]"
-                      : "border-border bg-card hover:border-foreground/25 dark:bg-input-surface/60",
-                  )}
-                >
-                  <input
-                    type="radio"
-                    name="site_edit_tls_mode"
-                    value={opt.value}
-                    checked={selected}
-                    onChange={() => updateDraft({ tlsMode: opt.value })}
-                    className="sr-only"
-                  />
-                  <span
-                    aria-hidden="true"
-                    className={cn(
-                      "mt-0.5 flex size-3.5 shrink-0 items-center justify-center rounded-full border",
-                      selected ? "border-signal" : "border-muted-foreground/60",
-                    )}
-                  >
-                    {selected && (
-                      <span className="size-2 rounded-full bg-signal" />
-                    )}
-                  </span>
-                  <div className="min-w-0 flex-1">
-                    <div
-                      className={cn(
-                        "text-xs font-medium",
-                        selected ? "text-foreground" : "text-secondary-foreground",
-                      )}
-                    >
-                      {opt.label}
-                    </div>
-                    {opt.detail && selected && (
-                      <div className="machine mt-0.5 truncate text-[11px] text-muted-foreground">
-                        {opt.detail}
-                      </div>
-                    )}
-                  </div>
-                </label>
-              );
-            })}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <Label htmlFor="site-edit-tls-mode">
+              {sitesI18n("editTlsModeLabel")}
+            </Label>
+            {siteScopeBadge}
           </div>
+          <Select
+            value={tlsMode}
+            onValueChange={(value) =>
+              updateDraft({ tlsMode: value as SiteTlsMode })
+            }
+          >
+            <SelectTrigger id="site-edit-tls-mode" className="w-full">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {tlsOptions.map((opt) => (
+                <SelectItem key={opt.value} value={opt.value}>
+                  {opt.label}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+          {tlsMode === "acme" && site.certificate && (
+            <p
+              className="machine truncate text-[11px] text-muted-foreground"
+              title={sitesI18n("editTlsAcmeLinked", {
+                name: site.certificate.name,
+              })}
+            >
+              {sitesI18n("editTlsAcmeLinked", { name: site.certificate.name })}
+            </p>
+          )}
 
           {tlsMode === "existing" && (
             <div className="space-y-1.5 pt-1">
@@ -1015,7 +1017,10 @@ function EditSiteDialogContent({
         <Separator />
 
         <div className="space-y-2.5">
-          <p className="region-label">{sitesI18n("editPluginsTitle")}</p>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="region-label">{sitesI18n("editPluginsTitle")}</p>
+            {routeScopeBadge}
+          </div>
 
           <div className="flex items-start justify-between gap-3 rounded-lg border border-border bg-surface-subtle/40 px-3 py-2.5 dark:bg-input-surface/60">
             <div className="min-w-0">
@@ -1449,6 +1454,8 @@ function SiteCard({
   onDelete: (site: DerivedSite) => void;
 }) {
   const sitesI18n = useI18n("sites");
+  const [showAllServers, setShowAllServers] = React.useState(false);
+  const [showAllRoutes, setShowAllRoutes] = React.useState(false);
 
   const hasTls = site.servers.some((s) => s.tls);
   const hasHttp = site.servers.some((s) => !s.tls);
@@ -1537,6 +1544,17 @@ function SiteCard({
 
   const showPluginsCol =
     !compactGrid && uniquePlugins.length > 0 && uniquePlugins.length <= 4;
+  const maxCollapsedItems = 4;
+  const visibleServers =
+    showAllServers || site.servers.length <= maxCollapsedItems
+      ? site.servers
+      : site.servers.slice(0, maxCollapsedItems);
+  const hiddenServersCount = site.servers.length - visibleServers.length;
+  const visibleLocations =
+    showAllRoutes || site.locations.length <= maxCollapsedItems
+      ? site.locations
+      : site.locations.slice(0, maxCollapsedItems);
+  const hiddenRoutesCount = site.locations.length - visibleLocations.length;
 
   return (
     <Card
@@ -1552,12 +1570,12 @@ function SiteCard({
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-2">
               {site.isCatchAll ? (
-                <h2 className="machine min-w-0 break-all text-base font-semibold text-foreground">
+                <h2 className="machine min-w-0 break-words text-base font-semibold text-foreground">
                   {site.id}
                 </h2>
               ) : (
                 <h2
-                  className="machine min-w-0 break-all text-base font-semibold text-foreground"
+                  className="machine min-w-0 break-words text-base font-semibold text-foreground"
                   title={site.domains.join(", ")}
                 >
                   {site.domains.join(", ")}
@@ -1670,25 +1688,41 @@ function SiteCard({
               {sitesI18n("serversLabel")}
             </p>
             <div className="space-y-1">
-              {site.servers.map((srv) => (
+              {visibleServers.map((srv) => (
                 <Link
                   key={srv.name}
                   to={`${SERVERS}?name=${encodeURIComponent(srv.name)}`}
-                  title={`${srv.name} (${srv.addr})`}
-                  className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs text-foreground hover:text-signal"
+                  title={`${srv.name}${srv.addr ? ` (${srv.addr})` : ""}`}
+                  className="flex min-w-0 items-center gap-1.5 text-xs text-foreground hover:text-signal"
                 >
                   <ServerIcon className="size-3 shrink-0 text-muted-foreground" />
-                  <span className="machine truncate font-medium">
+                  <span className="machine min-w-0 truncate font-medium">
                     {srv.name}
                   </span>
                   {srv.addr && (
-                    <span className="machine truncate rounded border border-border bg-surface-subtle px-1.5 py-0.5 text-[11px] text-muted-foreground dark:bg-input-surface">
+                    <span
+                      title={srv.addr}
+                      className="machine max-w-[55%] shrink-0 truncate rounded border border-border bg-surface-subtle px-1.5 py-0.5 text-[11px] text-muted-foreground dark:bg-input-surface"
+                    >
                       {srv.addr}
                     </span>
                   )}
                   {srv.tls && <Lock className="size-3 shrink-0 text-ok" />}
                 </Link>
               ))}
+              {site.servers.length > maxCollapsedItems && (
+                <button
+                  type="button"
+                  onClick={() => setShowAllServers((prev) => !prev)}
+                  className="inline-flex cursor-pointer items-center text-[11.5px] font-medium text-primary hover:underline"
+                >
+                  {showAllServers
+                    ? sitesI18n("showLessItems")
+                    : sitesI18n("showMoreItems", {
+                        count: hiddenServersCount,
+                      })}
+                </button>
+              )}
               <p className="text-[11.5px] text-muted-foreground">
                 {protocolLabel}
               </p>
@@ -1701,7 +1735,7 @@ function SiteCard({
               {sitesI18n("routesLabel")}
             </p>
             <div className="space-y-1.5">
-              {site.locations.map((loc) => {
+              {visibleLocations.map((loc) => {
                 const upstream = loc.upstream
                   ? upstreamMap[loc.upstream]
                   : undefined;
@@ -1782,6 +1816,17 @@ function SiteCard({
                   </div>
                 );
               })}
+              {site.locations.length > maxCollapsedItems && (
+                <button
+                  type="button"
+                  onClick={() => setShowAllRoutes((prev) => !prev)}
+                  className="inline-flex cursor-pointer items-center text-[11.5px] font-medium text-primary hover:underline"
+                >
+                  {showAllRoutes
+                    ? sitesI18n("showLessItems")
+                    : sitesI18n("showMoreItems", { count: hiddenRoutesCount })}
+                </button>
+              )}
             </div>
           </div>
 
@@ -2039,6 +2084,18 @@ export default function Sites() {
     () => getUnmountedLocationNames(config),
     [config],
   );
+  const unmountedServers = React.useMemo(
+    () =>
+      Object.entries(config.servers || {})
+        .filter(([, srv]) => (srv?.locations || []).length === 0)
+        .map(([name]) => name)
+        .sort(),
+    [config.servers],
+  );
+  const unmountedServersPreview =
+    unmountedServers.length > 3
+      ? `${unmountedServers.slice(0, 3).join(", ")} +${unmountedServers.length - 3}`
+      : unmountedServers.join(", ");
 
   const focusedName = searchParams.get("name")?.trim() || "";
 
@@ -2355,6 +2412,39 @@ export default function Sites() {
           <Button variant="outline" size="sm" className="h-7 text-xs" asChild>
             <Link to={LOCATIONS}>{sitesI18n("manageLocations")}</Link>
           </Button>
+        </div>
+      )}
+
+      {unmountedServers.length > 0 && (
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-border bg-surface-subtle/60 px-3.5 py-2.5 text-xs text-foreground">
+          <div className="flex min-w-0 items-center gap-2">
+            <ServerIcon className="size-4 shrink-0 text-muted-foreground" />
+            <span
+              className="min-w-0 break-words"
+              title={unmountedServers.join(", ")}
+            >
+              {sitesI18n("unmountedServersHint", {
+                count: unmountedServers.length,
+                servers: unmountedServersPreview,
+              })}
+            </span>
+          </div>
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
+            <Button variant="outline" size="sm" className="h-7 text-xs" asChild>
+              <Link to={LOCATIONS}>{sitesI18n("manageLocations")}</Link>
+            </Button>
+            <Button variant="outline" size="sm" className="h-7 text-xs" asChild>
+              <Link
+                to={
+                  unmountedServers.length === 1
+                    ? `${SERVERS}?name=${encodeURIComponent(unmountedServers[0])}`
+                    : SERVERS
+                }
+              >
+                {sitesI18n("manageServers")}
+              </Link>
+            </Button>
+          </div>
         </div>
       )}
 

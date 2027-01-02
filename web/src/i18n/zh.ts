@@ -2828,6 +2828,15 @@ export default {
     unmountedHint:
       "配置中有 {{count}} 个 Location 尚未挂载到任何 Server — 前往路由配置挂载。",
     manageLocations: "查看路由配置",
+    unmountedServersHint_one:
+      "有 1 个 Server（{{servers}}）尚未挂载任何 Location，因此暂不会显示在站点列表中。",
+    unmountedServersHint_other:
+      "有 {{count}} 个 Server（{{servers}}）尚未挂载任何 Location，因此暂不会显示在站点列表中。",
+    manageServers: "查看服务配置",
+    showMoreItems: "+{{count}} 更多",
+    showLessItems: "收起",
+    editScopeSiteWide: "整站通用",
+    editScopeRoute: "当前路由：{{location}}",
     filterPlaceholder: "按域名、服务端口、路径、上游或插件搜索…",
     filterEmpty: "没有匹配的站点",
     filterGroupLabel: "筛选站点",
