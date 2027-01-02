@@ -169,6 +169,47 @@ function getCertificateConfig(
   return (certificates[name] || {}) as Certificate;
 }
 
+/**
+ * Expand trailing partial-row items within each section so a following
+ * full-width field or section boundary leaves no orphan gap in the 6-col grid.
+ */
+function balanceGridSpans(list: ExFormItem[]): ExFormItem[] {
+  const result = list.map((item) => ({ ...item }));
+  let rowFill = 0;
+  let currentSection: string | undefined;
+
+  const widenPreviousToFillRow = (idx: number) => {
+    if (rowFill > 0 && idx > 0) {
+      const prevSpan = result[idx - 1].span || 6;
+      result[idx - 1].span = Math.min(6, prevSpan + (6 - rowFill));
+    }
+  };
+
+  for (let i = 0; i < result.length; i += 1) {
+    const item = result[i];
+    const span = item.span || 6;
+
+    if (item.section && item.section !== currentSection) {
+      widenPreviousToFillRow(i);
+      currentSection = item.section;
+      rowFill = 0;
+    }
+
+    if (rowFill > 0 && rowFill + span > 6) {
+      widenPreviousToFillRow(i);
+      rowFill = 0;
+    }
+
+    rowFill += span;
+    if (rowFill >= 6) {
+      rowFill = 0;
+    }
+  }
+
+  widenPreviousToFillRow(result.length);
+  return result;
+}
+
 const CERT_COMMON_KEYS = new Set(["name", "domains", "is_default", "remark"]);
 const CERT_ACME_KEYS = new Set([
   "acme",
@@ -737,10 +778,10 @@ export default function Certificates() {
       name: "tls_client_auth",
       section: sec.clientTls,
       label: certificateI18n("tlsClientAuth"),
-      placeholder: "",
+      placeholder: i18n("optionUnset"),
       defaultValue: certificateConfig.tls_client_auth || "",
       span: 6,
-      category: ExFormItemCategory.RADIOS,
+      category: ExFormItemCategory.SELECT,
       options: [
         { label: i18n("optionUnset"), option: "unset", value: "" },
         { label: "require", option: "require", value: "require" },
@@ -811,7 +852,7 @@ export default function Certificates() {
       ? sourceFilterState.filter
       : initialSourceFilter;
 
-  const visibleItems =
+  const visibleItems = balanceGridSpans(
     sourceFilter === "all"
       ? items
       : items.filter((item) => {
@@ -828,7 +869,8 @@ export default function Certificates() {
             return CERT_LOCAL_CA_KEYS.has(item.name);
           }
           return CERT_CUSTOM_KEYS.has(item.name);
-        });
+        }),
+  );
 
   const defaultShow =
     initialSourceFilter === "all" && sourceFilter === "all"

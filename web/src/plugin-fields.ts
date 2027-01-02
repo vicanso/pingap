@@ -1753,7 +1753,7 @@ export const PLUGIN_FIELDS: Partial<
       span: 3,
       category: ExFormItemCategory.TEXT,
     },
-    dryRunField(conf, t, 6),
+    dryRunField(conf, t, 3),
   ],
   [PluginCategory.SUB_FILTER]: (conf, t) => [
     {
