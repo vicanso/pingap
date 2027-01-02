@@ -56,7 +56,6 @@ import { cn } from "@/lib/utils";
 import { Textarea } from "@/components/ui/textarea";
 import { PageShell } from "@/components/page-shell";
 import { recordStoredLastBackupAt } from "@/helpers/onboarding";
-import { goToHome } from "@/routers";
 import React from "react";
 import { useBlocker, useSearchParams } from "react-router-dom";
 import useBasicState from "@/states/basic";
@@ -1631,6 +1630,58 @@ export default function Config() {
       currentLocation.pathname !== nextLocation.pathname,
   );
 
+  const [loadingCurrentImport, setLoadingCurrentImport] = React.useState(false);
+
+  const handleLoadCurrentConfig = async () => {
+    if (
+      loadingCurrentImport ||
+      (importFormat !== "toml" &&
+        importFormat !== "hcl" &&
+        importFormat !== "kdl")
+    ) {
+      return;
+    }
+    const pickText = (state: {
+      originalToml: string;
+      hcl: string;
+      kdl: string;
+    }) => {
+      if (importFormat === "hcl") {
+        return state.hcl;
+      }
+      if (importFormat === "kdl") {
+        return state.kdl;
+      }
+      return state.originalToml;
+    };
+    let nextText = pickText(useConfigState.getState());
+    if (!nextText) {
+      setLoadingCurrentImport(true);
+      try {
+        await fetchFullConfig();
+        nextText = pickText(useConfigState.getState());
+      } catch (err) {
+        toast.error(t("fetchFail"), {
+          description: formatError(err),
+        });
+        return;
+      } finally {
+        setLoadingCurrentImport(false);
+      }
+    }
+    if (!nextText) {
+      return;
+    }
+    setUploadedFiles({});
+    setConvertWarnings([]);
+    setImportText(nextText);
+    toast.success(
+      t("configPage.loadedCurrentConfig", {
+        format: importFormat.toUpperCase(),
+      }),
+    );
+  };
+
   const handleConfirmImport = async () => {
     if (importing) {
       return;
@@ -1658,6 +1709,8 @@ export default function Config() {
       setSourceText("");
       setUploadedFiles({});
       setConvertWarnings([]);
+      await refreshAfterRestore().catch(() => undefined);
+      setActiveTab("original");
       if (needsRestart) {
         showConfigRestartWarningToast({
           t,
@@ -1673,15 +1726,12 @@ export default function Config() {
           description: t("importSuccessDescription"),
         });
       }
-      // An import replaces the whole config, so nothing on this page still
-      // describes what is running. Reload it and show the dashboard.
-      goToHome();
     } catch (err) {
-      leavingImportRef.current = false;
       toast.error(t("importFail"), {
         description: formatError(err),
       });
     } finally {
+      leavingImportRef.current = false;
       setImporting(false);
     }
   };
@@ -2528,6 +2578,27 @@ export default function Config() {
                     <Folder className="h-3.5 w-3.5" />
                     {t("configPage.loadFolder")}
                   </Button>
+                  {(importFormat === "toml" ||
+                    importFormat === "hcl" ||
+                    importFormat === "kdl") && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="h-8 cursor-pointer gap-1.5 text-xs"
+                      disabled={loadingCurrentImport}
+                      onClick={() => {
+                        void handleLoadCurrentConfig();
+                      }}
+                    >
+                      {loadingCurrentImport ? (
+                        <LoaderCircle className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Download className="h-3.5 w-3.5" />
+                      )}
+                      {t("configPage.loadCurrentConfig")}
+                    </Button>
+                  )}
                   <Label className="text-xs text-muted-foreground">
                     {t("configPage.importFormat")}
                   </Label>

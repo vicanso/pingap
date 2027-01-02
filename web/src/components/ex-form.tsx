@@ -562,6 +562,7 @@ export function ExForm({
     },
   }));
   const dirty = !readOnly && updatedCount > 0;
+  const stickyFooter = !readOnly && (dirty || hasIncompleteKv);
   // Saving and removing navigate on their way out (to the saved entity, or back
   // to the list). Those redirects run before the dirty count is cleared, so the
   // guard has to know to stand down for them. A ref, because useBlocker reads it
@@ -933,6 +934,7 @@ export function ExForm({
 
   const sectionGroups: {
     title?: string;
+    startIndex: number;
     fields: React.JSX.Element[];
   }[] = [];
   let currentSectionTitle: string | undefined;
@@ -951,6 +953,7 @@ export function ExForm({
       }
       group = {
         title: item.section || currentSectionTitle,
+        startIndex: index,
         fields: [],
       };
       sectionGroups.push(group);
@@ -1535,9 +1538,10 @@ export function ExForm({
     sectionGroups[sectionGroups.length - 1]?.fields.push(field);
   });
 
+  const hasToggle = defaultShow > 0 && defaultShow < maxCount;
+  const expanded = hasToggle && showCount > defaultShow;
   let showButton: React.JSX.Element | null = null;
-  if (defaultShow > 0 && defaultShow < maxCount) {
-    const expanded = showCount > defaultShow;
+  if (hasToggle) {
     const hiddenCount = Math.max(0, maxCount - showCount);
     const tips = expanded
       ? t("lessSettings")
@@ -1569,6 +1573,17 @@ export function ExForm({
       </Button>
     );
   }
+  const firstAdvancedGroupIdx = expanded
+    ? sectionGroups.findIndex((group) => group.startIndex >= defaultShow)
+    : -1;
+  const boundaryToggleStrip = showButton ? (
+    <div className="flex items-center gap-3 py-0.5">
+      <div className="h-px flex-1 bg-border" />
+      {showButton}
+      <div className="h-px flex-1 bg-border" />
+    </div>
+  ) : null;
+  const showFooterToggle = expanded && firstAdvancedGroupIdx >= 0;
 
   return (
     <Form {...form}>
@@ -1591,58 +1606,73 @@ export function ExForm({
             column instead of the row.
           */}
           {sectionGroups.map((group, groupIdx) => (
-            <section
-              key={group.title || `section-${groupIdx}`}
-              data-section-title={group.title || undefined}
-              className="overflow-hidden rounded-lg border border-border bg-card"
-            >
-              {group.title && (
-                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-surface-subtle px-5 py-3">
-                  <div className="flex items-center gap-2">
-                    <span
-                      className="h-3.5 w-1 shrink-0 rounded-full bg-signal"
-                      aria-hidden="true"
-                    />
-                    <h3 className="region-label">{group.title}</h3>
-                  </div>
-                  {sectionActions?.[group.title]}
-                </div>
-              )}
-              <div
-                className={cn("grid gap-y-5 p-5 sm:p-6", gridGapXClass)}
-                style={{
-                  gridTemplateColumns: `repeat(${effectiveCols}, minmax(0, 1fr))`,
-                }}
+            <React.Fragment key={group.title || `section-${groupIdx}`}>
+              {expanded && groupIdx === firstAdvancedGroupIdx
+                ? boundaryToggleStrip
+                : null}
+              <section
+                data-section-title={group.title || undefined}
+                className="overflow-hidden rounded-lg border border-border bg-card"
               >
-                {group.fields}
-              </div>
-            </section>
+                {group.title && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-surface-subtle px-5 py-3">
+                    <div className="flex items-center gap-2">
+                      <span
+                        className="h-3.5 w-1 shrink-0 rounded-full bg-signal"
+                        aria-hidden="true"
+                      />
+                      <h3 className="region-label">{group.title}</h3>
+                    </div>
+                    {sectionActions?.[group.title]}
+                  </div>
+                )}
+                <div
+                  className={cn("grid gap-y-5 p-5 sm:p-6", gridGapXClass)}
+                  style={{
+                    gridTemplateColumns: `repeat(${effectiveCols}, minmax(0, 1fr))`,
+                  }}
+                >
+                  {group.fields}
+                </div>
+              </section>
+            </React.Fragment>
           ))}
+          {hasToggle && (!expanded || firstAdvancedGroupIdx === -1)
+            ? boundaryToggleStrip
+            : null}
         </div>
 
-        {(onSave || onRemove || showButton) && (
+        {(onSave || onRemove || showFooterToggle) && (
           <div
             className={cn(
-              "sticky bottom-2 z-10 mt-4 flex flex-wrap items-center gap-2 rounded-lg border border-border bg-card px-3 py-2.5 sm:gap-3 sm:px-4 sm:py-3",
-              // Keep the bar clear of the home indicator on notched phones.
-              "pb-[max(0.625rem,env(safe-area-inset-bottom))] sm:pb-[max(0.75rem,env(safe-area-inset-bottom))]",
-              dirty && "border-signal/50 ring-1 ring-signal/25",
+              stickyFooter
+                ? "sticky bottom-0 z-10 mt-4 bg-canvas pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))]"
+                : "mt-4",
             )}
           >
-            {dirty && (
-              <div className="machine hidden items-center gap-1.5 rounded border border-signal/50 bg-surface-subtle px-2.5 py-0.5 text-[11.5px] font-medium text-foreground dark:bg-input-surface sm:inline-flex">
-                <span className="size-1.5 shrink-0 rounded-full bg-signal" />
-                <span>
-                  {updatedCount} {t("modified") || "modified"}
+            <div
+              className={cn(
+                "flex flex-wrap items-center gap-2 rounded-lg border border-border bg-card px-3 py-2.5 sm:gap-3 sm:px-4 sm:py-3",
+                !stickyFooter &&
+                  // Keep normal-flow footer clear of the home indicator on notched phones.
+                  "pb-[max(0.625rem,env(safe-area-inset-bottom))] sm:pb-[max(0.75rem,env(safe-area-inset-bottom))]",
+                stickyFooter && "border-signal/50 ring-1 ring-signal/25",
+              )}
+            >
+              {dirty && (
+                <div className="machine hidden items-center gap-1.5 rounded border border-signal/50 bg-surface-subtle px-2.5 py-0.5 text-[11.5px] font-medium text-foreground dark:bg-input-surface sm:inline-flex">
+                  <span className="size-1.5 shrink-0 rounded-full bg-signal" />
+                  <span>
+                    {updatedCount} {t("modified") || "modified"}
+                  </span>
+                </div>
+              )}
+              {readOnly && (onSave || onRemove) && (
+                <span className="text-sm text-muted-foreground">
+                  {t("readOnlyTips")}
                 </span>
-              </div>
-            )}
-            {readOnly && (onSave || onRemove) && (
-              <span className="text-sm text-muted-foreground">
-                {t("readOnlyTips")}
-              </span>
-            )}
-            {onSave && !readOnly && (updatedCount > 0 || hasIncompleteKv) && (
+              )}
+              {onSave && !readOnly && (updatedCount > 0 || hasIncompleteKv) && (
               <Button
                 type="button"
                 variant="outline"
@@ -1779,7 +1809,10 @@ export function ExForm({
                 </PopoverContent>
               </Popover>
             )}
-            {showButton && <div className="ml-auto">{showButton}</div>}
+            {showFooterToggle && showButton && (
+              <div className="ml-auto">{showButton}</div>
+            )}
+            </div>
           </div>
         )}
       </form>

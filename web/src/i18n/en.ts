@@ -176,6 +176,8 @@ export default {
     snapshotRollbackSuccess: "Rolled back to selected snapshot",
     loadFile: "Load File…",
     loadFolder: "Load Folder…",
+    loadCurrentConfig: "Load Current Config",
+    loadedCurrentConfig: "Loaded current {{format}} config into editor.",
     loadedFolderHint: "{{count}} config file(s) loaded for include resolution",
     loadFileFail: "Load File Fail",
     showContent: "Show TOML",
@@ -541,7 +543,7 @@ export default {
   configDiffHint: "Runtime config differs from the stored original",
   importFail: "Import TOML Fail",
   importSuccess: "Import TOML Success",
-  importSuccessDescription: "Config imported. Opening the dashboard.",
+  importSuccessDescription: "Config imported and reloaded.",
   aesGcm: "AES-GCM",
   aesTips: "Use AES-GCM to encrypt and decrypt data",
   encrypt: "Encrypt",
@@ -1362,6 +1364,8 @@ export default {
     description:
       "Configure the routing rules, upstream and plugins of the location",
     add: "New Location",
+    newUpstreamAction: "New Upstream",
+    newPluginAction: "New Plugin",
     summary_one: "{{count}} location configured",
     summary_other: "{{count}} locations configured",
     empty: "No location configured yet",
@@ -2652,6 +2656,9 @@ export default {
     restoreConfirmDescription:
       "The current entry will be overwritten with this snapshot and saved immediately.",
     restoreSuccess: "Configuration restored successfully",
+    snapshotsFallbackTitle: "Config Snapshots",
+    snapshotsFallbackTooltip:
+      "Per-entry history is unavailable in file storage mode. Open Config Snapshots.",
   },
   diagnostics: {
     title: "Diagnostics",

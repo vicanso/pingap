@@ -16,6 +16,8 @@ import {
 } from "@/components/ui/sheet";
 import { Button } from "@/components/ui/button";
 import React from "react";
+import { Link } from "react-router-dom";
+import { CONFIG } from "@/routers";
 import { toast } from "sonner";
 import { formatError } from "@/helpers/util";
 import { Loading } from "@/components/loading";
@@ -177,7 +179,28 @@ export default function HistorySheet(props: {
   const { t } = useTranslation();
   const historyI18n = useI18n("history");
   if (!basicInfo.support_history) {
-    return <></>;
+    return (
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <Button
+            asChild
+            variant="outline"
+            size="icon"
+            className="size-8 cursor-pointer text-muted-foreground hover:text-foreground"
+          >
+            <Link
+              to={`${CONFIG}?tab=snapshots`}
+              aria-label={historyI18n("snapshotsFallbackTitle")}
+            >
+              <HistoryIcon className="size-4" />
+            </Link>
+          </Button>
+        </TooltipTrigger>
+        <TooltipContent side="bottom" className="max-w-xs">
+          {historyI18n("snapshotsFallbackTooltip")}
+        </TooltipContent>
+      </Tooltip>
+    );
   }
   const fetchHistory = async () => {
     if (fetching) {

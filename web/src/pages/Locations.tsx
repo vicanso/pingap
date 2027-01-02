@@ -12,7 +12,7 @@ import {
   ShieldCheck,
   X,
 } from "lucide-react";
-import { Link, useSearchParams } from "react-router-dom";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
 import { LoadingPage } from "@/components/loading";
 import { useI18n } from "@/i18n";
@@ -135,6 +135,7 @@ export default function Locations() {
   const presetI18n = useI18n("pluginPreset");
   const i18n = useI18n();
   const [searchParams, setSearchParams] = useSearchParams();
+  const navigate = useNavigate();
   const isCompact = useIsCompact();
 
   const [
@@ -294,6 +295,17 @@ export default function Locations() {
       return;
     }
     action();
+  };
+
+  const openNewResource = (route: string) => {
+    const target = `${route}?name=${encodeURIComponent("*")}`;
+    if (isFormDirty) {
+      guardDirtyAction(() => {
+        window.setTimeout(() => navigate(target), 0);
+      });
+      return;
+    }
+    navigate(target);
   };
 
   const applySearchQueryChange = (nextQuery: string) => {
@@ -1430,6 +1442,36 @@ export default function Locations() {
         schema={schema}
         defaultShow={defaultShow}
         deleteBlockers={deleteBlockers}
+        sectionActions={
+          !basicInfo.read_only
+            ? {
+                [sec.upstream]: (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="h-7 cursor-pointer gap-1 px-2.5 text-xs"
+                    onClick={() => openNewResource(UPSTREAMS)}
+                  >
+                    <Plus className="size-3.5" />
+                    {locationI18n("newUpstreamAction")}
+                  </Button>
+                ),
+                [sec.plugins]: (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="h-7 cursor-pointer gap-1 px-2.5 text-xs"
+                    onClick={() => openNewResource(PLUGINS)}
+                  >
+                    <Plus className="size-3.5" />
+                    {locationI18n("newPluginAction")}
+                  </Button>
+                ),
+              }
+            : undefined
+        }
         onValueChange={(nextPatch) => {
           setPatchState({
             formKey,
