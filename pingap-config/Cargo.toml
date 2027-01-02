@@ -55,6 +55,7 @@ ignored = ["hcl-rs", "kdl"]
 pretty_assertions = { workspace = true }
 tokio-test = { workspace = true }
 nanoid = { workspace = true }
+tonic = { workspace = true }
 
 [lints]
 workspace = true

@@ -286,7 +286,7 @@ impl Plugin for ForwardAuth {
             // place, a client's own `X-User-Id: admin` reached the upstream
             // as if the auth service had vouched for it (including `_`/`-`
             // folded forms such as `X_User_Id`).
-            crate::jwt::strip_claim_headers(req_header, &self.add_headers);
+            crate::claims::strip_claim_headers(req_header, &self.add_headers);
             for (name, value) in to_add {
                 let _ = req_header.insert_header(name, value);
             }

@@ -1,9 +1,5 @@
 import React, { useMemo, useState } from "react";
 import {
-  AlertTriangle,
-  CheckCircle2,
-  ChevronDown,
-  ChevronUp,
   Container,
   FolderOpen,
   Globe,
@@ -11,10 +7,7 @@ import {
   Layers,
   LoaderCircle,
   Lock,
-  Play,
-  PowerOff,
   Radio,
-  RefreshCw,
   Shield,
   Sparkles,
 } from "lucide-react";
@@ -25,36 +18,49 @@ import { useShallow } from "zustand/react/shallow";
 import { useI18n } from "@/i18n";
 import { CERTIFICATES, DIAGNOSTICS } from "@/routers";
 import { CertPreflightPanel } from "@/components/cert-preflight-panel";
-import { LocalCaTrustCard } from "@/components/local-ca-trust-card";
+import { DockerContainerPicker } from "@/components/quick-site/docker-container-picker";
+import {
+  QuickSiteVerifyPanel,
+  type QuickSiteRouteMatchResponse,
+  type SavedVerificationState,
+} from "@/components/quick-site/quick-site-verify-panel";
 import {
   buildQuickSitePreflightPayload,
   type CertPreflightResponse,
 } from "@/helpers/cert-preflight";
 import {
-  buildLocalDevPreviewUrl,
   LOCAL_DEV_LISTEN_ADDR_PRESETS,
   LOCAL_DEV_UPSTREAM_PRESETS,
 } from "@/helpers/local-ca";
 import {
-  encodeBasicAuthCredential,
-  normalizeUpstreamAddressInput,
-} from "@/helpers/config-relations";
-import {
   deriveContainerExposePlan,
-  formatDockerPorts,
-  isContainerExposed,
   type DockerContainersResponse,
   type LocalDockerContainer,
 } from "@/helpers/docker";
+import {
+  applyWizardScenarioTransition,
+  buildQuickSitePreviewItems,
+  buildQuickSiteProxyPayload,
+  buildQuickSiteScenarioPlan,
+  buildWizardBaseline,
+  checkQuickSiteNameCollisions,
+  DEFAULT_LAN_ALLOW_IPS,
+  isWizardFormDirty,
+  normalizeUpstreamsList,
+  parseBasicAuthAccountLine,
+  resolveBatchRestartState,
+  resolveEffectiveWizardAddr,
+  splitCommaList,
+  suggestSiteName,
+  toDiagnosticsTestPath,
+  type QuickSiteScenario,
+  type QuickSiteTlsMode,
+  type WizardFormBaseline,
+} from "@/helpers/quick-site";
 import request from "@/helpers/request";
 import useBasicState from "@/states/basic";
-import useConfigState, {
-  type BatchUpsertOp,
-  type ConfigDiffResult,
-  type QuickSitePayload,
-  type Server,
-} from "@/states/config";
-import { decodeBase64Utf8, formatError } from "@/helpers/util";
+import useConfigState from "@/states/config";
+import { formatError } from "@/helpers/util";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -65,7 +71,6 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -90,184 +95,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Separator } from "@/components/ui/separator";
 import { cn } from "@/lib/utils";
 
-export type QuickSiteScenario =
-  | "proxy"
-  | "static"
-  | "spa_api"
-  | "auth_app"
-  | "docker"
-  | "ws_grpc"
-  | "lan_only"
-  | "local_dev";
-
-interface MatchedRouteDetail {
-  name: string;
-  weight: number;
-  upstream: string;
-  fallback_upstream: string;
-  plugins: string[];
-  rewritten_uri?: string | null;
-}
-
-interface RouteMatchResponse {
-  server: string;
-  normalized_path: string;
-  matched: MatchedRouteDetail | null;
-}
-
-interface SavedVerificationState {
-  server: string;
-  location: string;
-  upstream: string;
-  host: string;
-  path: string;
-  tlsMode: "none" | "acme" | "local_ca" | "custom";
-  listenAddr: string;
-  isStatic?: boolean;
-  restartRequired: boolean;
-  restartItems: string[];
-}
-
-interface WizardFormBaseline {
-  scenario: QuickSiteScenario;
-  name: string;
-  domainsInput: string;
-  upstreamsInput: string;
-  dirPath: string;
-  spaFallback: boolean;
-  autoIndex: boolean;
-  apiPath: string;
-  stripApiPrefix: boolean;
-  authType: "basic_auth" | "forward_auth";
-  basicAuthAccounts: string;
-  forwardAuthUrl: string;
-  realtimeMode: "websocket" | "grpc_web";
-  lanAllowIps: string;
-  path: string;
-  serverMode: "new" | "existing";
-  existingServer: string;
-  addr: string;
-  tlsMode: "none" | "acme" | "local_ca" | "custom";
-  tlsCert: string;
-  tlsKey: string;
-  enableProxyHeaders: boolean;
-  enableCompression: boolean;
-  enableSecurityHeaders: boolean;
-}
-
-const DEFAULT_LAN_ALLOW_IPS =
-  "127.0.0.1, ::1, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16";
-
-function buildWizardBaseline(overrides?: {
-  name?: string;
-  upstreams?: string;
-  domains?: string;
-  scenario?: QuickSiteScenario;
-  defaultScenario?: QuickSiteScenario;
-  existingServers?: string[];
-}): WizardFormBaseline {
-  const effectiveScenario =
-    overrides?.scenario ?? overrides?.defaultScenario ?? "proxy";
-  const isLocalDev = effectiveScenario === "local_dev";
-  return {
-    scenario: effectiveScenario,
-    name: overrides?.name ?? (isLocalDev ? "app" : ""),
-    domainsInput: overrides?.domains ?? (isLocalDev ? "app.localhost" : ""),
-    upstreamsInput:
-      overrides?.upstreams ?? (isLocalDev ? "127.0.0.1:5173" : ""),
-    dirPath: "",
-    spaFallback: true,
-    autoIndex: false,
-    apiPath: "/api/",
-    stripApiPrefix: false,
-    authType: "basic_auth",
-    basicAuthAccounts: "",
-    forwardAuthUrl: "",
-    realtimeMode: "websocket",
-    lanAllowIps: DEFAULT_LAN_ALLOW_IPS,
-    path: "/",
-    serverMode: "new",
-    existingServer: overrides?.existingServers?.[0] || "",
-    addr: isLocalDev ? "127.0.0.1:8443" : "",
-    tlsMode: isLocalDev ? "local_ca" : "none",
-    tlsCert: "",
-    tlsKey: "",
-    enableProxyHeaders: true,
-    enableCompression: !isLocalDev,
-    enableSecurityHeaders: true,
-  };
-}
-
-function splitCommaList(value: string): string[] {
-  return value
-    .split(/[\n,]+/)
-    .map((item) => item.trim())
-    .filter((item) => item.length > 0);
-}
-
-function suggestSiteName(domainsInput: string): string {
-  const first = splitCommaList(domainsInput)[0] || "";
-  if (!first) {
-    return "";
-  }
-  const stripped = first.replace(/^\*\./, "").replace(/^www\./i, "");
-  const firstLabel = stripped.split(".")[0] || stripped;
-  return firstLabel
-    .toLowerCase()
-    .replace(/[^a-z0-9._-]+/g, "-")
-    .replace(/^-+|-+$/g, "");
-}
-
-function normalizeUpstreamsList(raw: string): {
-  items: string[];
-  cleaned: boolean;
-} {
-  let cleaned = false;
-  const items = splitCommaList(raw)
-    .map((entry) => {
-      const result = normalizeUpstreamAddressInput(entry);
-      if (result.cleanedScheme) {
-        cleaned = true;
-      }
-      return result.addr;
-    })
-    .filter((entry) => entry.length > 0);
-  return { items, cleaned };
-}
-
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-function parseBasicAuthAccountLine(raw: string): string | null {
-  const trimmed = raw.trim();
-  if (!trimmed) {
-    return null;
-  }
-  if (trimmed.includes(":")) {
-    return encodeBasicAuthCredential(trimmed);
-  }
-  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(trimmed) || trimmed.length % 4 !== 0) {
-    return null;
-  }
-  try {
-    const decoded = decodeBase64Utf8(trimmed);
-    return encodeBasicAuthCredential(decoded) ? trimmed : null;
-  } catch {
-    return null;
-  }
-}
-
-function toDiagnosticsTestPath(rawPath: string): string {
-  const trimmed = rawPath.trim() || "/";
-  if (trimmed.startsWith("=")) {
-    return trimmed.slice(1).trim() || "/";
-  }
-  if (trimmed.startsWith("~")) {
-    return "/";
-  }
-  return trimmed;
-}
+export type { QuickSiteScenario };
 
 interface QuickSiteWizardProps {
   variant?: "default" | "outline";
@@ -295,7 +123,6 @@ export function QuickSiteWizard({
   const { t } = useTranslation();
   const wizardI18n = useI18n("quickSite");
   const commonI18n = useI18n();
-  const sitesI18n = useI18n("sites");
   const navigate = useNavigate();
   const [basicInfo, restartProcess, fetchBasicInfo] = useBasicState(
     useShallow((state) => [state.data, state.restart, state.fetch]),
@@ -356,24 +183,19 @@ export function QuickSiteWizard({
   const [realtimeMode, setRealtimeMode] = useState<"websocket" | "grpc_web">(
     "websocket",
   );
-  const [lanAllowIps, setLanAllowIps] = useState(
-    "127.0.0.1, ::1, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16",
-  );
+  const [lanAllowIps, setLanAllowIps] = useState(DEFAULT_LAN_ALLOW_IPS);
 
   const [path, setPath] = useState("/");
   const [serverMode, setServerMode] = useState<"new" | "existing">("new");
   const [existingServer, setExistingServer] = useState("");
   const [addr, setAddr] = useState("");
-  const [tlsMode, setTlsMode] = useState<
-    "none" | "acme" | "local_ca" | "custom"
-  >("none");
+  const [tlsMode, setTlsMode] = useState<QuickSiteTlsMode>("none");
   const [tlsCert, setTlsCert] = useState("");
   const [tlsKey, setTlsKey] = useState("");
   const [enableProxyHeaders, setEnableProxyHeaders] = useState(true);
   const [enableCompression, setEnableCompression] = useState(true);
   const [enableSecurityHeaders, setEnableSecurityHeaders] = useState(true);
 
-  // Post-save route verification state
   const [savedInfo, setSavedInfo] = useState<SavedVerificationState | null>(
     null,
   );
@@ -381,10 +203,9 @@ export function QuickSiteWizard({
   const [restartedNow, setRestartedNow] = useState(false);
   const [verifyingRoute, setVerifyingRoute] = useState(false);
   const [routeVerifyResult, setRouteVerifyResult] =
-    useState<RouteMatchResponse | null>(null);
+    useState<QuickSiteRouteMatchResponse | null>(null);
   const [routeVerifyError, setRouteVerifyError] = useState("");
 
-  // Inline running Docker container picker
   const [containerPickerOpen, setContainerPickerOpen] = useState(false);
   const [loadingContainers, setLoadingContainers] = useState(false);
   const [dockerResponse, setDockerResponse] =
@@ -463,55 +284,34 @@ export function QuickSiteWizard({
   };
 
   const handleSelectScenario = (nextId: QuickSiteScenario) => {
-    const prevId = scenario;
-    setScenarioChoice(nextId);
-    if (nextId === "local_dev") {
-      if (!domainsInput.trim()) {
-        setDomainsInput("app.localhost");
-        if (!nameTouched && !name.trim()) {
-          setName("app");
-        }
-      }
-      if (!upstreamsInput.trim()) {
-        setUpstreamsInput("127.0.0.1:5173");
-      }
-      if (
-        !addr.trim() ||
-        addr.trim() === "0.0.0.0:80" ||
-        addr.trim() === "0.0.0.0:443"
-      ) {
-        setAddr("127.0.0.1:8443");
-      }
-      setTlsMode("local_ca");
+    const patch = applyWizardScenarioTransition(
+      {
+        scenario,
+        domainsInput,
+        name,
+        nameTouched,
+        upstreamsInput,
+        addr,
+        tlsMode,
+      },
+      nextId,
+      { initialName, initialUpstreams, initialDomains },
+    );
+    setScenarioChoice(patch.scenario);
+    if (patch.domainsInput !== undefined) setDomainsInput(patch.domainsInput);
+    if (patch.name !== undefined) setName(patch.name);
+    if (patch.upstreamsInput !== undefined)
+      setUpstreamsInput(patch.upstreamsInput);
+    if (patch.addr !== undefined) setAddr(patch.addr);
+    if (patch.tlsMode !== undefined) setTlsMode(patch.tlsMode);
+    if (patch.clearPreflight) {
       setPreflightResult(null);
       setPreflightError("");
-      setEnableCompression(false);
-      setEnableProxyHeaders(true);
-    } else if (prevId === "local_dev") {
-      const domainUntouched = domainsInput.trim() === "app.localhost";
-      if (domainUntouched) {
-        setDomainsInput(initialDomains ?? "");
-      }
-      if (
-        !nameTouched &&
-        name.trim() === "app" &&
-        (domainUntouched || !domainsInput.trim())
-      ) {
-        setName(initialName ?? "");
-      }
-      if (upstreamsInput.trim() === "127.0.0.1:5173") {
-        setUpstreamsInput(initialUpstreams ?? "");
-      }
-      if (addr.trim() === "127.0.0.1:8443") {
-        setAddr("");
-      }
-      if (tlsMode === "local_ca") {
-        setTlsMode("none");
-        setPreflightResult(null);
-        setPreflightError("");
-      }
-      setEnableCompression(true);
     }
+    if (patch.enableCompression !== undefined)
+      setEnableCompression(patch.enableCompression);
+    if (patch.enableProxyHeaders !== undefined)
+      setEnableProxyHeaders(patch.enableProxyHeaders);
   };
 
   const initialSyncKey = `${open ? 1 : 0}|${defaultScenario}|${initialName ?? ""}|${initialUpstreams ?? ""}|${initialDomains ?? ""}`;
@@ -601,65 +401,67 @@ export function QuickSiteWizard({
     }
   };
 
-  const hasUnsavedChanges = useMemo(() => {
-    if (savedInfo) {
-      return false;
-    }
-    return (
-      scenario !== baseline.scenario ||
-      name !== baseline.name ||
-      domainsInput !== baseline.domainsInput ||
-      upstreamsInput !== baseline.upstreamsInput ||
-      dirPath !== baseline.dirPath ||
-      spaFallback !== baseline.spaFallback ||
-      autoIndex !== baseline.autoIndex ||
-      apiPath !== baseline.apiPath ||
-      stripApiPrefix !== baseline.stripApiPrefix ||
-      authType !== baseline.authType ||
-      basicAuthAccounts !== baseline.basicAuthAccounts ||
-      forwardAuthUrl !== baseline.forwardAuthUrl ||
-      realtimeMode !== baseline.realtimeMode ||
-      lanAllowIps !== baseline.lanAllowIps ||
-      path !== baseline.path ||
-      serverMode !== baseline.serverMode ||
-      (serverMode === "existing" &&
-        existingServer !== baseline.existingServer) ||
-      addr !== baseline.addr ||
-      tlsMode !== baseline.tlsMode ||
-      tlsCert !== baseline.tlsCert ||
-      tlsKey !== baseline.tlsKey ||
-      enableProxyHeaders !== baseline.enableProxyHeaders ||
-      enableCompression !== baseline.enableCompression ||
-      enableSecurityHeaders !== baseline.enableSecurityHeaders
-    );
-  }, [
-    savedInfo,
-    baseline,
-    scenario,
-    name,
-    domainsInput,
-    upstreamsInput,
-    dirPath,
-    spaFallback,
-    autoIndex,
-    apiPath,
-    stripApiPrefix,
-    authType,
-    basicAuthAccounts,
-    forwardAuthUrl,
-    realtimeMode,
-    lanAllowIps,
-    path,
-    serverMode,
-    existingServer,
-    addr,
-    tlsMode,
-    tlsCert,
-    tlsKey,
-    enableProxyHeaders,
-    enableCompression,
-    enableSecurityHeaders,
-  ]);
+  const hasUnsavedChanges = useMemo(
+    () =>
+      isWizardFormDirty(
+        {
+          scenario,
+          name,
+          domainsInput,
+          upstreamsInput,
+          dirPath,
+          spaFallback,
+          autoIndex,
+          apiPath,
+          stripApiPrefix,
+          authType,
+          basicAuthAccounts,
+          forwardAuthUrl,
+          realtimeMode,
+          lanAllowIps,
+          path,
+          serverMode,
+          existingServer,
+          addr,
+          tlsMode,
+          tlsCert,
+          tlsKey,
+          enableProxyHeaders,
+          enableCompression,
+          enableSecurityHeaders,
+        },
+        baseline,
+        Boolean(savedInfo),
+      ),
+    [
+      savedInfo,
+      baseline,
+      scenario,
+      name,
+      domainsInput,
+      upstreamsInput,
+      dirPath,
+      spaFallback,
+      autoIndex,
+      apiPath,
+      stripApiPrefix,
+      authType,
+      basicAuthAccounts,
+      forwardAuthUrl,
+      realtimeMode,
+      lanAllowIps,
+      path,
+      serverMode,
+      existingServer,
+      addr,
+      tlsMode,
+      tlsCert,
+      tlsKey,
+      enableProxyHeaders,
+      enableCompression,
+      enableSecurityHeaders,
+    ],
+  );
 
   const handleOpenChange = (nextOpen: boolean) => {
     if (nextOpen) {
@@ -699,13 +501,7 @@ export function QuickSiteWizard({
   };
 
   const effectiveName = name.trim() || "<name>";
-  const effectiveAddr =
-    addr.trim() ||
-    (tlsMode === "none"
-      ? "0.0.0.0:80"
-      : scenario === "local_dev"
-        ? "127.0.0.1:8443"
-        : "0.0.0.0:443");
+  const effectiveAddr = resolveEffectiveWizardAddr(addr, tlsMode, scenario);
 
   const restartUnsupportedMessages: Record<string, string> = {
     container: t("restartUnsupportedContainer"),
@@ -717,35 +513,26 @@ export function QuickSiteWizard({
       restartUnsupportedMessages.foreground
     : "";
 
-  const resolveBatchRestartState = (
-    batchResult: ConfigDiffResult,
-    createdServer: string,
-    isNewServer: boolean,
-  ): { restartRequired: boolean; restartItems: string[] } => {
-    const items = (batchResult.left_for_restart || [])
-      .map((item) => item.trim())
-      .filter(Boolean);
-    const fallbackItems =
-      items.length > 0
-        ? items
-        : isNewServer && createdServer
-          ? [`server:${createdServer}`]
-          : [];
-    const restartRequired =
-      Boolean(batchResult.restart_required) ||
-      fallbackItems.length > 0 ||
-      isNewServer;
-    if (
-      restartRequired &&
-      !batchResult.restart_required &&
-      (batchResult.left_for_restart?.length ?? 0) === 0
-    ) {
-      markPendingRestart(fallbackItems);
+  const runRouteVerification = async (target: SavedVerificationState) => {
+    setVerifyingRoute(true);
+    setRouteVerifyError("");
+    setRouteVerifyResult(null);
+    try {
+      const res = await request.post<QuickSiteRouteMatchResponse>(
+        "/debug/route-match",
+        {
+          server: target.server || undefined,
+          method: "GET",
+          host: target.host || undefined,
+          path: target.path || "/",
+        },
+      );
+      setRouteVerifyResult(res.data);
+    } catch (err) {
+      setRouteVerifyError(formatError(err));
+    } finally {
+      setVerifyingRoute(false);
     }
-    return {
-      restartRequired,
-      restartItems: fallbackItems,
-    };
   };
 
   const handleRestartNow = async () => {
@@ -779,187 +566,38 @@ export function QuickSiteWizard({
   const needsDirectory = scenario === "static" || scenario === "spa_api";
   const needsUpstream = scenario !== "static";
 
-  const previewItems = useMemo(() => {
-    const items: string[] = [];
-    if (scenario === "static") {
-      items.push(`Plugin: ${effectiveName}-static`);
-      items.push(`Location: ${effectiveName}`);
-    } else if (scenario === "spa_api") {
-      items.push(`Plugin: ${effectiveName}-static`);
-      items.push(`Location: ${effectiveName} (SPA)`);
-      items.push(`Upstream: ${effectiveName}-api`);
-      items.push(`Location: ${effectiveName}-api`);
-    } else {
-      items.push(`Upstream: ${effectiveName}`);
-      items.push(`Location: ${effectiveName}`);
-    }
-    if (scenario === "auth_app") {
-      items.push(`Plugin: ${effectiveName}-auth (${authType})`);
-    }
-    if (scenario === "lan_only") {
-      items.push(`Plugin: ${effectiveName}-lan-allow (ip_restriction)`);
-    }
-    if (tlsMode === "local_ca") {
-      items.push(`Certificate: ${effectiveName} (Local CA)`);
-    } else if (tlsMode !== "none") {
-      items.push(`Certificate: ${effectiveName}`);
-    }
-    if (enableCompression) {
-      items.push(`Plugin: ${effectiveName}-compression`);
-    }
-    if (enableSecurityHeaders) {
-      items.push(`Plugin: ${effectiveName}-security-headers`);
-    }
-    if (serverMode === "existing" && existingServer) {
-      items.push(wizardI18n("previewAttachServer", { server: existingServer }));
-    } else {
-      items.push(`Server: ${effectiveName} (${effectiveAddr})`);
-    }
-    return items;
-  }, [
-    scenario,
-    authType,
-    effectiveName,
-    effectiveAddr,
-    tlsMode,
-    enableCompression,
-    enableSecurityHeaders,
-    serverMode,
-    existingServer,
-    wizardI18n,
-  ]);
+  const attachServerLabel =
+    serverMode === "existing" && existingServer
+      ? wizardI18n("previewAttachServer", { server: existingServer })
+      : undefined;
 
-  const runRouteVerification = async (target: SavedVerificationState) => {
-    setVerifyingRoute(true);
-    setRouteVerifyError("");
-    setRouteVerifyResult(null);
-    try {
-      const res = await request.post<RouteMatchResponse>("/debug/route-match", {
-        server: target.server || undefined,
-        method: "GET",
-        host: target.host || undefined,
-        path: target.path || "/",
-      });
-      setRouteVerifyResult(res.data);
-    } catch (err) {
-      setRouteVerifyError(formatError(err));
-    } finally {
-      setVerifyingRoute(false);
-    }
-  };
-
-  const buildTlsAndServerUpserts = (params: {
-    trimmedName: string;
-    domains: string[];
-    locationsToMount: string[];
-  }): { upserts: BatchUpsertOp[]; createdServer: string } => {
-    const ops: BatchUpsertOp[] = [];
-    const hasTls = tlsMode !== "none";
-    if (tlsMode === "acme") {
-      ops.push({
-        category: "certificate",
-        name: params.trimmedName,
-        config: {
-          domains: params.domains.join(","),
-          acme: "lets_encrypt",
-        },
-      });
-    } else if (tlsMode === "local_ca") {
-      ops.push({
-        category: "certificate",
-        name: params.trimmedName,
-        config: {
-          domains: params.domains.join(","),
-          local_ca: true,
-        },
-      });
-    } else if (tlsMode === "custom") {
-      ops.push({
-        category: "certificate",
-        name: params.trimmedName,
-        config: {
-          ...(params.domains.length > 0
-            ? { domains: params.domains.join(",") }
-            : {}),
-          tls_cert: tlsCert.trim(),
-          tls_key: tlsKey.trim(),
-        },
-      });
-    }
-
-    let createdServer = params.trimmedName;
-    if (serverMode === "existing" && existingServer) {
-      createdServer = existingServer;
-      const existingSrv = (useConfigState.getState().data.servers?.[
-        existingServer
-      ] || {}) as Partial<Server>;
-      ops.push({
-        category: "server",
-        name: existingServer,
-        config: {
-          ...existingSrv,
-          locations: Array.from(
-            new Set([
-              ...(existingSrv.locations || []),
-              ...params.locationsToMount,
-            ]),
-          ),
-          ...(hasTls && existingSrv.global_certificates === undefined
-            ? { global_certificates: true }
-            : {}),
-          ...(hasTls && existingSrv.enabled_h2 === undefined
-            ? { enabled_h2: true }
-            : {}),
-        },
-      });
-    } else {
-      ops.push({
-        category: "server",
-        name: params.trimmedName,
-        config: {
-          addr: effectiveAddr,
-          access_log: "combined",
-          locations: params.locationsToMount,
-          ...(hasTls ? { global_certificates: true, enabled_h2: true } : {}),
-        },
-      });
-    }
-    return { upserts: ops, createdServer };
-  };
-
-  const buildCommonPluginUpserts = (
-    trimmedName: string,
-  ): { upserts: BatchUpsertOp[]; pluginNames: string[] } => {
-    const ops: BatchUpsertOp[] = [];
-    const pluginNames: string[] = [];
-    if (enableCompression) {
-      const compressionName = `${trimmedName}-compression`;
-      ops.push({
-        category: "plugin",
-        name: compressionName,
-        config: {
-          category: "compression",
-          gzip_level: 6,
-          br_level: 6,
-          zstd_level: 3,
-        },
-      });
-      pluginNames.push(compressionName);
-    }
-    if (enableSecurityHeaders) {
-      const headersName = `${trimmedName}-security-headers`;
-      ops.push({
-        category: "plugin",
-        name: headersName,
-        config: {
-          category: "response_headers",
-          preset: "security",
-        },
-      });
-      pluginNames.push(headersName);
-    }
-    return { upserts: ops, pluginNames };
-  };
+  const previewItems = useMemo(
+    () =>
+      buildQuickSitePreviewItems({
+        scenario,
+        effectiveName,
+        effectiveAddr,
+        authType,
+        tlsMode,
+        enableCompression,
+        enableSecurityHeaders,
+        serverMode,
+        existingServer,
+        attachServerLabel,
+      }),
+    [
+      scenario,
+      authType,
+      effectiveName,
+      effectiveAddr,
+      tlsMode,
+      enableCompression,
+      enableSecurityHeaders,
+      serverMode,
+      existingServer,
+      attachServerLabel,
+    ],
+  );
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1010,25 +648,21 @@ export function QuickSiteWizard({
         return;
       }
 
-      const payload: QuickSitePayload = {
-        name: trimmedName,
+      const payload = buildQuickSiteProxyPayload({
+        trimmedName,
         domains,
         upstreams,
-        path: path.trim() || "/",
-        tls_mode: tlsMode,
-        enable_reverse_proxy_headers: enableProxyHeaders,
-        enable_compression: enableCompression,
-        enable_security_headers: enableSecurityHeaders,
-      };
-      if (serverMode === "existing" && existingServer) {
-        payload.existing_server = existingServer;
-      } else if (effectiveAddr) {
-        payload.addr = effectiveAddr;
-      }
-      if (tlsMode === "custom") {
-        payload.tls_cert = tlsCert.trim();
-        payload.tls_key = tlsKey.trim();
-      }
+        path,
+        tlsMode,
+        tlsCert,
+        tlsKey,
+        serverMode,
+        existingServer,
+        effectiveAddr,
+        enableProxyHeaders,
+        enableCompression,
+        enableSecurityHeaders,
+      });
 
       setSubmitting(true);
       try {
@@ -1066,7 +700,6 @@ export function QuickSiteWizard({
       return;
     }
 
-    // Validate inputs for remaining scenarios before mutating any config.
     const trimmedDirPath = dirPath.trim();
     if (needsDirectory && !trimmedDirPath) {
       toast.error(wizardI18n("dirPathRequired"));
@@ -1125,306 +758,96 @@ export function QuickSiteWizard({
       }
     }
 
-    const checkCollisions = [
-      Boolean(config.locations?.[trimmedName]),
-      needsDirectory && Boolean(config.plugins?.[`${trimmedName}-static`]),
-      scenario === "spa_api" &&
-        (Boolean(config.locations?.[`${trimmedName}-api`]) ||
-          Boolean(config.upstreams?.[`${trimmedName}-api`])),
-      scenario !== "static" &&
-        scenario !== "spa_api" &&
-        Boolean(config.upstreams?.[trimmedName]),
-      scenario === "auth_app" &&
-        Boolean(config.plugins?.[`${trimmedName}-auth`]),
-      scenario === "lan_only" &&
-        Boolean(config.plugins?.[`${trimmedName}-lan-allow`]),
-      enableCompression &&
-        Boolean(config.plugins?.[`${trimmedName}-compression`]),
-      enableSecurityHeaders &&
-        Boolean(config.plugins?.[`${trimmedName}-security-headers`]),
-      tlsMode !== "none" && Boolean(config.certificates?.[trimmedName]),
-      (serverMode !== "existing" || !existingServer) &&
-        Boolean(config.servers?.[trimmedName]),
-    ].some(Boolean);
-
-    if (checkCollisions) {
+    if (
+      checkQuickSiteNameCollisions(config, {
+        trimmedName,
+        scenario,
+        tlsMode,
+        serverMode,
+        existingServer,
+        enableCompression,
+        enableSecurityHeaders,
+      })
+    ) {
       toast.error(wizardI18n("nameExists", { name: trimmedName }));
       return;
     }
 
     setSubmitting(true);
     try {
-      const { upserts: commonPluginUpserts, pluginNames: commonPlugins } =
-        buildCommonPluginUpserts(trimmedName);
-      const upserts: BatchUpsertOp[] = [...commonPluginUpserts];
-
-      if (scenario === "static") {
-        const staticPluginName = `${trimmedName}-static`;
-        upserts.push({
-          category: "plugin",
-          name: staticPluginName,
-          config: {
-            category: "directory",
-            path: trimmedDirPath,
-            index: "/index.html",
-            autoindex: autoIndex,
-            ...(spaFallback ? { fallback: "index.html" } : {}),
-          },
-        });
-        upserts.push({
-          category: "location",
-          name: trimmedName,
-          config: {
-            path: path.trim() || "/",
-            ...(domains.length > 0 ? { host: domains.join(",") } : {}),
-            plugins: [...commonPlugins, staticPluginName],
-          },
-        });
-        const { upserts: tlsAndServerOps, createdServer } =
-          buildTlsAndServerUpserts({
-            trimmedName,
-            domains,
-            locationsToMount: [trimmedName],
-          });
-        upserts.push(...tlsAndServerOps);
-        const batchResult = await batchUpdate({
-          upserts,
-          remark: "quick-site",
-        });
-        if (tlsMode !== "none") {
-          await getCertificateInfos().catch(() => undefined);
-        }
-        const restartState = resolveBatchRestartState(
-          batchResult,
-          createdServer,
-          serverMode !== "existing" || !existingServer,
-        );
-        const target: SavedVerificationState = {
-          server: createdServer,
-          location: trimmedName,
-          upstream: staticPluginName,
-          host: firstDomain,
-          path: testPath,
-          tlsMode,
-          listenAddr: resolvedListenAddr,
-          isStatic: true,
-          ...restartState,
-        };
-        setRestartedNow(false);
-        setSavedInfo(target);
-        toast.success(wizardI18n("createSuccessTitle"), {
-          description: wizardI18n("createStaticSuccessDescription", {
-            server: createdServer,
-            location: trimmedName,
-            plugin: staticPluginName,
-          }),
-        });
-        void runRouteVerification(target);
-        return;
-      }
-
-      if (scenario === "spa_api") {
-        const staticPluginName = `${trimmedName}-static`;
-        const apiName = `${trimmedName}-api`;
-        const effectiveApiPath = apiPath.trim() || "/api/";
-        upserts.push({
-          category: "plugin",
-          name: staticPluginName,
-          config: {
-            category: "directory",
-            path: trimmedDirPath,
-            index: "/index.html",
-            autoindex: autoIndex,
-            ...(spaFallback ? { fallback: "index.html" } : {}),
-          },
-        });
-        upserts.push({
-          category: "upstream",
-          name: apiName,
-          config: {
-            addrs: upstreams,
-          },
-        });
-        upserts.push({
-          category: "location",
-          name: apiName,
-          config: {
-            path: effectiveApiPath,
-            ...(domains.length > 0 ? { host: domains.join(",") } : {}),
-            upstream: apiName,
-            enable_reverse_proxy_headers: enableProxyHeaders,
-            ...(stripApiPrefix
-              ? {
-                  rewrite: `^${escapeRegExp(effectiveApiPath.replace(/\/$/, ""))}/(.*) /$1`,
-                }
-              : {}),
-            ...(commonPlugins.length > 0 ? { plugins: commonPlugins } : {}),
-          },
-        });
-        upserts.push({
-          category: "location",
-          name: trimmedName,
-          config: {
-            path: path.trim() || "/",
-            ...(domains.length > 0 ? { host: domains.join(",") } : {}),
-            plugins: [...commonPlugins, staticPluginName],
-          },
-        });
-        const { upserts: tlsAndServerOps, createdServer } =
-          buildTlsAndServerUpserts({
-            trimmedName,
-            domains,
-            locationsToMount: [apiName, trimmedName],
-          });
-        upserts.push(...tlsAndServerOps);
-        const batchResult = await batchUpdate({
-          upserts,
-          remark: "quick-site",
-        });
-        if (tlsMode !== "none") {
-          await getCertificateInfos().catch(() => undefined);
-        }
-        const restartState = resolveBatchRestartState(
-          batchResult,
-          createdServer,
-          serverMode !== "existing" || !existingServer,
-        );
-        const target: SavedVerificationState = {
-          server: createdServer,
-          location: trimmedName,
-          upstream: apiName,
-          host: firstDomain,
-          path: testPath,
-          tlsMode,
-          listenAddr: resolvedListenAddr,
-          ...restartState,
-        };
-        setRestartedNow(false);
-        setSavedInfo(target);
-        toast.success(wizardI18n("createSuccessTitle"), {
-          description: wizardI18n("createSuccessDescription", {
-            server: createdServer,
-            location: trimmedName,
-            upstream: apiName,
-          }),
-        });
-        void runRouteVerification(target);
-        return;
-      }
-
-      // Proxy-backed scenarios: auth_app, docker, ws_grpc, lan_only
-      const upstreamPayload: Record<string, unknown> = {
-        addrs: upstreams,
-      };
-      if (scenario === "docker") {
-        upstreamPayload.discovery = "docker";
-      } else if (scenario === "ws_grpc") {
-        if (realtimeMode === "websocket") {
-          upstreamPayload.h1_upgrade = "websocket_only";
-          upstreamPayload.read_timeout = "5m";
-          upstreamPayload.idle_timeout = "5m";
-        } else {
-          upstreamPayload.alpn = "H2";
-        }
-      }
-      upserts.push({
-        category: "upstream",
-        name: trimmedName,
-        config: upstreamPayload,
+      const existingServerConfig =
+        serverMode === "existing" && existingServer
+          ? useConfigState.getState().data.servers?.[existingServer]
+          : undefined;
+      const plan = buildQuickSiteScenarioPlan({
+        scenario,
+        trimmedName,
+        domains,
+        path,
+        dirPath: trimmedDirPath,
+        spaFallback,
+        autoIndex,
+        apiPath,
+        stripApiPrefix,
+        upstreams,
+        authType,
+        encodedBasicAuths,
+        forwardAuthUrl,
+        realtimeMode,
+        allowIps,
+        tlsMode,
+        tlsCert,
+        tlsKey,
+        serverMode,
+        existingServer,
+        existingServerConfig,
+        effectiveAddr,
+        enableProxyHeaders,
+        enableCompression,
+        enableSecurityHeaders,
       });
 
-      const locationPlugins: string[] = [];
-      if (scenario === "auth_app") {
-        const authPluginName = `${trimmedName}-auth`;
-        if (authType === "basic_auth") {
-          upserts.push({
-            category: "plugin",
-            name: authPluginName,
-            config: {
-              category: "basic_auth",
-              authorizations: encodedBasicAuths,
-              hide_credentials: true,
-            },
-          });
-        } else {
-          upserts.push({
-            category: "plugin",
-            name: authPluginName,
-            config: {
-              category: "forward_auth",
-              auth_url: forwardAuthUrl.trim(),
-            },
-          });
-        }
-        locationPlugins.push(authPluginName);
-      } else if (scenario === "lan_only") {
-        const lanPluginName = `${trimmedName}-lan-allow`;
-        upserts.push({
-          category: "plugin",
-          name: lanPluginName,
-          config: {
-            category: "ip_restriction",
-            type: "allow",
-            ip_list: allowIps,
-          },
-        });
-        locationPlugins.push(lanPluginName);
-      }
-      locationPlugins.push(...commonPlugins);
-
-      upserts.push({
-        category: "location",
-        name: trimmedName,
-        config: {
-          path: path.trim() || "/",
-          ...(domains.length > 0 ? { host: domains.join(",") } : {}),
-          upstream: trimmedName,
-          enable_reverse_proxy_headers: enableProxyHeaders,
-          ...(scenario === "ws_grpc" && realtimeMode === "grpc_web"
-            ? { grpc_web: true }
-            : {}),
-          ...(locationPlugins.length > 0 ? { plugins: locationPlugins } : {}),
-        },
-      });
-
-      const { upserts: tlsAndServerOps, createdServer } =
-        buildTlsAndServerUpserts({
-          trimmedName,
-          domains,
-          locationsToMount: [trimmedName],
-        });
-      upserts.push(...tlsAndServerOps);
       const batchResult = await batchUpdate({
-        upserts,
+        upserts: plan.upserts,
         remark: "quick-site",
       });
       if (tlsMode !== "none") {
         await getCertificateInfos().catch(() => undefined);
       }
-
       const restartState = resolveBatchRestartState(
         batchResult,
-        createdServer,
+        plan.createdServer,
         serverMode !== "existing" || !existingServer,
       );
+      if (restartState.shouldMarkPendingRestart) {
+        markPendingRestart(restartState.restartItems);
+      }
       const target: SavedVerificationState = {
-        server: createdServer,
-        location: trimmedName,
-        upstream: trimmedName,
+        server: plan.createdServer,
+        location: plan.location,
+        upstream: plan.upstream,
         host: firstDomain,
         path: testPath,
         tlsMode,
         listenAddr: resolvedListenAddr,
-        ...restartState,
+        isStatic: plan.isStatic,
+        restartRequired: restartState.restartRequired,
+        restartItems: restartState.restartItems,
       };
       setRestartedNow(false);
       setSavedInfo(target);
       toast.success(wizardI18n("createSuccessTitle"), {
-        description: wizardI18n("createSuccessDescription", {
-          server: createdServer,
-          location: trimmedName,
-          upstream: trimmedName,
-        }),
+        description: plan.isStatic
+          ? wizardI18n("createStaticSuccessDescription", {
+              server: plan.createdServer,
+              location: plan.location,
+              plugin: plan.upstream,
+            })
+          : wizardI18n("createSuccessDescription", {
+              server: plan.createdServer,
+              location: plan.location,
+              upstream: plan.upstream,
+            }),
       });
       void runRouteVerification(target);
     } catch (err) {
@@ -1451,11 +874,6 @@ export function QuickSiteWizard({
     { id: "lan_only", label: wizardI18n("scenarioLanOnly"), Icon: Shield },
   ];
 
-  const routeVerifiedExact =
-    Boolean(savedInfo) &&
-    routeVerifyResult?.matched?.name === savedInfo?.location;
-  const routeVerifiedAny = Boolean(routeVerifyResult?.matched);
-
   if (readOnly && !hideTrigger) {
     return null;
   }
@@ -1478,248 +896,29 @@ export function QuickSiteWizard({
           </DialogHeader>
 
           {savedInfo ? (
-            <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-              <div className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain px-5 py-5 sm:px-6">
-                <div className="flex items-start gap-3 rounded-lg border border-ok/35 bg-ok/10 p-4">
-                  <CheckCircle2 className="mt-0.5 size-5 shrink-0 text-ok" />
-                  <div className="min-w-0 flex-1 space-y-1">
-                    <p className="text-sm font-semibold text-foreground">
-                      {wizardI18n("createSuccessTitle")}
-                    </p>
-                    <p className="text-xs leading-relaxed break-words text-secondary-foreground">
-                      {savedInfo.isStatic
-                        ? wizardI18n("createStaticSuccessDescription", {
-                            server: savedInfo.server,
-                            location: savedInfo.location,
-                            plugin: savedInfo.upstream,
-                          })
-                        : wizardI18n("createSuccessDescription", {
-                            server: savedInfo.server,
-                            location: savedInfo.location,
-                            upstream: savedInfo.upstream,
-                          })}
-                    </p>
-                  </div>
-                </div>
-
-                {restartedNow ? (
-                  <div className="flex items-center gap-2.5 rounded-lg border border-ok/35 bg-ok/10 px-4 py-3 text-xs text-foreground">
-                    <CheckCircle2 className="size-4 shrink-0 text-ok" />
-                    <span className="font-medium">{t("restartSuccess")}</span>
-                  </div>
-                ) : (
-                  savedInfo.restartRequired && (
-                    <div className="flex items-start gap-3 rounded-lg border border-warn/40 bg-warn/10 p-4">
-                      <AlertTriangle className="mt-0.5 size-5 shrink-0 text-warn" />
-                      <div className="min-w-0 flex-1 space-y-2.5">
-                        <div className="space-y-1">
-                          <p className="text-sm font-semibold text-foreground">
-                            {wizardI18n("restartRequiredTitle")}
-                          </p>
-                          <p className="text-xs leading-relaxed break-words text-secondary-foreground">
-                            {wizardI18n("restartRequiredDesc", {
-                              server: savedInfo.server,
-                              addr: savedInfo.listenAddr || "-",
-                            })}
-                          </p>
-                        </div>
-                        {savedInfo.restartItems.length > 0 && (
-                          <div className="flex flex-wrap gap-1.5">
-                            {savedInfo.restartItems.map((item) => (
-                              <Badge
-                                key={item}
-                                variant="outline"
-                                className="machine border-warn/40 bg-card/70 text-[11px] font-normal text-foreground"
-                              >
-                                {item}
-                              </Badge>
-                            ))}
-                          </div>
-                        )}
-                        {!readOnly && !basicInfo.restart_unsupported ? (
-                          <Button
-                            type="button"
-                            size="sm"
-                            disabled={restartingNow}
-                            className="cursor-pointer gap-1.5"
-                            onClick={() => void handleRestartNow()}
-                          >
-                            {restartingNow ? (
-                              <LoaderCircle className="size-3.5 animate-spin" />
-                            ) : (
-                              <PowerOff className="size-3.5" />
-                            )}
-                            {restartingNow
-                              ? t("restartPending")
-                              : wizardI18n("restartNowButton")}
-                          </Button>
-                        ) : (
-                          <p className="text-xs leading-relaxed text-secondary-foreground">
-                            {noRestartReason || t("readOnlyTips")}
-                          </p>
-                        )}
-                      </div>
-                    </div>
-                  )
-                )}
-
-                <div className="space-y-3 rounded-lg border border-border bg-card p-4">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="region-label">
-                      {wizardI18n("verifyTitle")}
-                    </span>
-                    {verifyingRoute ? (
-                      <Badge variant="outline" className="gap-1.5 text-xs">
-                        <LoaderCircle className="size-3 animate-spin" />
-                        {wizardI18n("verifyRunning")}
-                      </Badge>
-                    ) : routeVerifiedExact ? (
-                      <Badge
-                        variant="secondary"
-                        className="gap-1 border border-ok/35 bg-ok/15 text-ok hover:bg-ok/20"
-                      >
-                        <CheckCircle2 className="size-3" />
-                        {wizardI18n("verifyMatched")}
-                      </Badge>
-                    ) : routeVerifiedAny ? (
-                      <Badge
-                        variant="secondary"
-                        className="gap-1 border border-warn/35 bg-warn/15 text-warn"
-                      >
-                        <AlertTriangle className="size-3" />
-                        {wizardI18n("verifyDifferentRoute")}
-                      </Badge>
-                    ) : (
-                      <Badge
-                        variant="secondary"
-                        className="gap-1 border border-warn/35 bg-warn/15 text-warn"
-                      >
-                        <AlertTriangle className="size-3" />
-                        {wizardI18n("verifyPending")}
-                      </Badge>
-                    )}
-                  </div>
-
-                  {routeVerifyError ? (
-                    <p className="min-w-0 break-words text-xs text-down">
-                      {routeVerifyError}
-                    </p>
-                  ) : routeVerifyResult ? (
-                    <div className="space-y-2 text-xs">
-                      <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
-                        <span className="text-muted-foreground">
-                          {wizardI18n("verifyServer")}:{" "}
-                          <span className="machine font-medium text-foreground">
-                            {routeVerifyResult.server}
-                          </span>
-                        </span>
-                        <span className="text-muted-foreground">
-                          {wizardI18n("verifyPath")}:{" "}
-                          <span className="machine font-medium text-foreground">
-                            {routeVerifyResult.normalized_path}
-                          </span>
-                        </span>
-                      </div>
-                      {routeVerifyResult.matched ? (
-                        <div className="space-y-1.5 rounded border border-border bg-surface-subtle/50 p-2.5">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="text-muted-foreground">
-                              {wizardI18n("verifyLocation")}:
-                            </span>
-                            <span className="machine font-medium text-foreground">
-                              {routeVerifyResult.matched.name}
-                            </span>
-                            {routeVerifyResult.matched.upstream && (
-                              <>
-                                <span className="text-muted-foreground">→</span>
-                                <span className="machine font-medium text-primary">
-                                  {routeVerifyResult.matched.upstream}
-                                </span>
-                              </>
-                            )}
-                          </div>
-                          {routeVerifyResult.matched.plugins.length > 0 && (
-                            <div className="flex flex-wrap gap-1">
-                              {routeVerifyResult.matched.plugins.map(
-                                (p, idx) => (
-                                  <Badge
-                                    key={`${p}-${idx}`}
-                                    variant="secondary"
-                                    className="machine text-[11px] font-normal"
-                                  >
-                                    {idx + 1}. {p}
-                                  </Badge>
-                                ),
-                              )}
-                            </div>
-                          )}
-                        </div>
-                      ) : (
-                        <p className="text-muted-foreground">
-                          {wizardI18n("verifyNoMatchHint")}
-                        </p>
-                      )}
-                    </div>
-                  ) : null}
-
-                  <div className="flex flex-wrap items-center gap-2 pt-1">
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      className="h-7 cursor-pointer gap-1.5 text-xs"
-                      disabled={verifyingRoute}
-                      onClick={() => void runRouteVerification(savedInfo)}
-                    >
-                      <Play className="size-3" />
-                      {wizardI18n("verifyRetry")}
-                    </Button>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="ghost"
-                      className="h-7 cursor-pointer gap-1.5 text-xs"
-                      onClick={() => {
-                        const diagnosticsUrl = `${DIAGNOSTICS}?server=${encodeURIComponent(savedInfo.server)}&path=${encodeURIComponent(savedInfo.path)}&host=${encodeURIComponent(savedInfo.host)}&autorun=1`;
-                        setOpen(false);
-                        navigate(diagnosticsUrl);
-                      }}
-                    >
-                      {wizardI18n("testRoute")}
-                    </Button>
-                  </div>
-                </div>
-
-                {savedInfo.tlsMode === "local_ca" && (
-                  <LocalCaTrustCard
-                    previewUrl={buildLocalDevPreviewUrl(
-                      savedInfo.host,
-                      savedInfo.listenAddr,
-                      savedInfo.path,
-                    )}
-                  />
-                )}
-              </div>
-
-              <DialogFooter className="shrink-0 border-t border-border bg-surface-subtle px-5 py-3.5 sm:px-6">
-                <Button
-                  type="button"
-                  variant="outline"
-                  onClick={() => resetForm()}
-                >
-                  {wizardI18n("createAnother")}
-                </Button>
-                <Button
-                  type="button"
-                  onClick={() => {
-                    resetForm();
-                    setOpen(false);
-                  }}
-                >
-                  {wizardI18n("done")}
-                </Button>
-              </DialogFooter>
-            </div>
+            <QuickSiteVerifyPanel
+              savedInfo={savedInfo}
+              restartedNow={restartedNow}
+              restartingNow={restartingNow}
+              readOnly={readOnly}
+              restartUnsupported={basicInfo.restart_unsupported}
+              noRestartReason={noRestartReason}
+              verifyingRoute={verifyingRoute}
+              routeVerifyResult={routeVerifyResult}
+              routeVerifyError={routeVerifyError}
+              onRestartNow={() => void handleRestartNow()}
+              onRetryVerify={() => void runRouteVerification(savedInfo)}
+              onOpenDiagnostics={() => {
+                const diagnosticsUrl = `${DIAGNOSTICS}?server=${encodeURIComponent(savedInfo.server)}&path=${encodeURIComponent(savedInfo.path)}&host=${encodeURIComponent(savedInfo.host)}&autorun=1`;
+                setOpen(false);
+                navigate(diagnosticsUrl);
+              }}
+              onCreateAnother={() => resetForm()}
+              onDone={() => {
+                resetForm();
+                setOpen(false);
+              }}
+            />
           ) : (
             <form
               onSubmit={handleSubmit}
@@ -1939,168 +1138,18 @@ export function QuickSiteWizard({
                 )}
 
                 {(scenario === "proxy" || scenario === "docker") && (
-                  <div className="space-y-2 rounded-md border border-border bg-surface-subtle/50 p-3">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <button
-                        type="button"
-                        className="flex cursor-pointer items-center gap-1.5 text-xs font-medium text-foreground hover:text-primary"
-                        onClick={handleToggleContainerPicker}
-                      >
-                        <Container className="size-3.5 text-primary" />
-                        <span>{wizardI18n("pickContainerToggle")}</span>
-                        {containerPickerOpen ? (
-                          <ChevronUp className="size-3.5 text-muted-foreground" />
-                        ) : (
-                          <ChevronDown className="size-3.5 text-muted-foreground" />
-                        )}
-                      </button>
-                      {containerPickerOpen && (
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="sm"
-                          disabled={loadingContainers}
-                          className="h-6 cursor-pointer gap-1 px-2 text-[11.5px]"
-                          onClick={() => void fetchContainers()}
-                        >
-                          <RefreshCw
-                            className={cn(
-                              "size-3",
-                              loadingContainers && "animate-spin",
-                            )}
-                          />
-                          {wizardI18n("pickContainerRefresh")}
-                        </Button>
-                      )}
-                    </div>
-
-                    {containerPickerOpen && (
-                      <div className="space-y-2 pt-1">
-                        {scenario === "docker" && (
-                          <p className="text-[11px] leading-relaxed text-muted-foreground">
-                            {wizardI18n("pickContainerDockerNote")}
-                          </p>
-                        )}
-                        {loadingContainers && !dockerResponse ? (
-                          <div className="flex items-center gap-2 py-2 text-xs text-muted-foreground">
-                            <LoaderCircle className="size-3.5 animate-spin" />
-                            <span>{wizardI18n("pickContainerLoading")}</span>
-                          </div>
-                        ) : dockerError ||
-                          (dockerResponse && !dockerResponse.available) ? (
-                          <div className="space-y-1 rounded border border-warn/40 bg-warn/10 p-2.5 text-xs">
-                            <p className="font-medium text-foreground">
-                              {wizardI18n("pickContainerUnavailable")}
-                            </p>
-                            {(dockerError || dockerResponse?.error) && (
-                              <p className="machine break-all text-[11px] text-muted-foreground">
-                                {dockerError || dockerResponse?.error}
-                              </p>
-                            )}
-                            <p className="text-[11px] text-muted-foreground">
-                              {wizardI18n("pickContainerSocketHint")}
-                            </p>
-                          </div>
-                        ) : !dockerResponse ||
-                          dockerResponse.containers.length === 0 ? (
-                          <p className="py-1 text-xs text-muted-foreground">
-                            {wizardI18n("pickContainerEmpty")}
-                          </p>
-                        ) : (
-                          <div className="max-h-56 space-y-1.5 overflow-y-auto overscroll-contain pr-0.5">
-                            {dockerResponse.containers.map((container) => {
-                              const plan = deriveContainerExposePlan(container);
-                              const canApply =
-                                scenario === "docker"
-                                  ? Boolean(
-                                      plan.dockerLabelSelector || plan.upstream,
-                                    )
-                                  : plan.canExpose;
-                              const displayTarget =
-                                scenario === "docker" &&
-                                plan.dockerLabelSelector
-                                  ? plan.dockerLabelSelector
-                                  : plan.upstream;
-                              const portsText = formatDockerPorts(
-                                container.ports,
-                              ).join(", ");
-                              const exposed = isContainerExposed(container);
-                              const selected =
-                                selectedContainerId === container.id;
-
-                              return (
-                                <button
-                                  key={container.id}
-                                  type="button"
-                                  disabled={readOnly || !canApply}
-                                  onClick={() =>
-                                    handleSelectContainer(container)
-                                  }
-                                  className={cn(
-                                    "flex w-full cursor-pointer flex-col gap-1 rounded border px-2.5 py-2 text-left text-xs transition-colors disabled:cursor-not-allowed disabled:opacity-55",
-                                    selected
-                                      ? "border-primary bg-primary/8"
-                                      : "border-border bg-card hover:border-primary/50 hover:bg-accent/40",
-                                  )}
-                                >
-                                  <div className="flex flex-wrap items-center justify-between gap-2">
-                                    <div className="flex min-w-0 items-center gap-1.5">
-                                      <span className="machine truncate font-medium text-foreground">
-                                        {container.name}
-                                      </span>
-                                      {exposed && (
-                                        <Badge
-                                          variant="outline"
-                                          className="border-ok/30 bg-ok/10 text-[10.5px] font-normal text-ok"
-                                        >
-                                          {sitesI18n("dockerAlreadyExposed")}
-                                        </Badge>
-                                      )}
-                                      {selected && (
-                                        <Badge className="text-[10.5px]">
-                                          {wizardI18n("pickContainerSelected")}
-                                        </Badge>
-                                      )}
-                                    </div>
-                                    <span className="machine shrink-0 text-[11px] font-medium text-primary">
-                                      {displayTarget ||
-                                        wizardI18n("pickContainerNoEndpoint")}
-                                    </span>
-                                  </div>
-                                  <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-muted-foreground">
-                                    <span className="machine truncate">
-                                      {container.image}
-                                    </span>
-                                    <span>
-                                      {container.status || container.state}
-                                    </span>
-                                    {portsText && (
-                                      <span className="machine truncate">
-                                        {portsText}
-                                      </span>
-                                    )}
-                                    {exposed && (
-                                      <span className="machine truncate text-ok">
-                                        {wizardI18n(
-                                          "pickContainerMatchedHint",
-                                          {
-                                            upstreams:
-                                              container.matched_upstreams.join(
-                                                ", ",
-                                              ),
-                                          },
-                                        )}
-                                      </span>
-                                    )}
-                                  </div>
-                                </button>
-                              );
-                            })}
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
+                  <DockerContainerPicker
+                    scenario={scenario}
+                    readOnly={readOnly}
+                    open={containerPickerOpen}
+                    loading={loadingContainers}
+                    dockerResponse={dockerResponse}
+                    dockerError={dockerError}
+                    selectedContainerId={selectedContainerId}
+                    onToggle={handleToggleContainerPicker}
+                    onRefresh={() => void fetchContainers()}
+                    onSelect={handleSelectContainer}
+                  />
                 )}
 
                 {scenario === "auth_app" && (
@@ -2218,8 +1267,7 @@ export function QuickSiteWizard({
                     <Select
                       value={tlsMode}
                       onValueChange={(v) => {
-                        const nextMode = v as
-                          "none" | "acme" | "local_ca" | "custom";
+                        const nextMode = v as QuickSiteTlsMode;
                         setTlsMode(nextMode);
                         if (nextMode !== "acme") {
                           setPreflightResult(null);

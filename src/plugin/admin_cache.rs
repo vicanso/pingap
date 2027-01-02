@@ -1026,7 +1026,7 @@ pub(super) async fn execute_cache_lookup(
 }
 
 #[cfg(test)]
-pub(super) static CACHE_PURGE_TEST_LOCK: tokio::sync::Mutex<()> =
+pub(crate) static CACHE_PURGE_TEST_LOCK: tokio::sync::Mutex<()> =
     tokio::sync::Mutex::const_new(());
 
 #[cfg(test)]
@@ -1343,6 +1343,213 @@ namespace = "media"
                 .await
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn test_normalize_backend_id_and_target_directory() {
+        assert_eq!(("memory://".to_string(), None), normalize_backend_id(""));
+        assert_eq!(
+            ("memory://".to_string(), None),
+            normalize_backend_id("  memory://?max_size=10mb ")
+        );
+
+        let expected_dir = pingap_util::resolve_path("/tmp/pingap-cache-test");
+        assert_eq!(
+            (expected_dir.clone(), Some(expected_dir.clone())),
+            normalize_backend_id("/tmp/pingap-cache-test?levels=1:2")
+        );
+
+        assert_eq!(None, normalize_target_directory(None));
+        assert_eq!(None, normalize_target_directory(Some("   ")));
+        assert_eq!(
+            Some(None),
+            normalize_target_directory(Some("memory://?max_size=1mb"))
+        );
+        assert_eq!(
+            Some(Some(expected_dir)),
+            normalize_target_directory(Some(
+                " /tmp/pingap-cache-test?levels=1:2 "
+            ))
+        );
+    }
+
+    #[test]
+    fn test_parse_purge_url_valid_wildcard_and_errors() {
+        let missing_scheme = parse_purge_url("example.com/assets/app.js");
+        assert_eq!(true, missing_scheme.is_err());
+
+        let missing_host = parse_purge_url("file:///etc/passwd");
+        assert_eq!(true, missing_host.is_err());
+        assert_eq!(true, missing_host.unwrap_err().contains("missing host"));
+
+        let invalid = parse_purge_url("http://[::1");
+        assert_eq!(true, invalid.is_err());
+
+        assert_eq!(
+            Ok(("example.com".to_string(), "/assets/".to_string(), true)),
+            parse_purge_url("https://example.com/assets/*")
+        );
+        assert_eq!(
+            Ok((
+                "example.com".to_string(),
+                "/assets/*?v=1".to_string(),
+                false
+            )),
+            parse_purge_url("https://example.com/assets/*?v=1")
+        );
+        assert_eq!(
+            Ok(("example.com".to_string(), "/items?id=42".to_string(), false)),
+            parse_purge_url("https://example.com/items?id=42")
+        );
+        assert_eq!(
+            Ok(("example.com".to_string(), "/".to_string(), false)),
+            parse_purge_url("https://example.com")
+        );
+    }
+
+    #[test]
+    fn test_parse_cache_purge_selector_rejections_and_variants() {
+        let empty_req = CachePurgeRequest::default();
+        assert_eq!(true, parse_cache_purge_selector(&empty_req, None).is_err());
+        assert_eq!(
+            true,
+            matches!(
+                parse_cache_purge_selector(&empty_req, Some("ns1")),
+                Ok(CachePurgeSelector::NamespaceOnly)
+            )
+        );
+
+        let clear_with_key = CachePurgeRequest {
+            clear_all: Some(true),
+            key: Some("k1".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            true,
+            parse_cache_purge_selector(&clear_with_key, None).is_err()
+        );
+
+        let clear_with_ns = CachePurgeRequest {
+            clear_all: Some(true),
+            namespace: Some("ns1".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            true,
+            parse_cache_purge_selector(&clear_with_ns, None).is_err()
+        );
+
+        let key_and_url = CachePurgeRequest {
+            key: Some("k1".to_string()),
+            url: Some("https://example.com/a".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            true,
+            parse_cache_purge_selector(&key_and_url, None).is_err()
+        );
+
+        let empty_tag = CachePurgeRequest {
+            tag: Some(" , , ".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(true, parse_cache_purge_selector(&empty_tag, None).is_err());
+
+        let valid_clear = CachePurgeRequest {
+            clear_all: Some(true),
+            ..Default::default()
+        };
+        assert_eq!(
+            true,
+            matches!(
+                parse_cache_purge_selector(&valid_clear, None),
+                Ok(CachePurgeSelector::ClearAll)
+            )
+        );
+
+        let valid_key = CachePurgeRequest {
+            key: Some(" abc ".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            true,
+            matches!(
+                parse_cache_purge_selector(&valid_key, None),
+                Ok(CachePurgeSelector::Key(ref k)) if k == "abc"
+            )
+        );
+    }
+
+    #[test]
+    fn test_compute_hit_rate() {
+        let only_bypasses = CachePhaseCounts {
+            bypasses: 10,
+            ..Default::default()
+        };
+        assert_eq!(None, compute_hit_rate(&only_bypasses));
+
+        let mixed = CachePhaseCounts {
+            hits: 3,
+            stales: 1,
+            revalidated: 1,
+            misses: 4,
+            expired: 1,
+            bypasses: 99,
+        };
+        assert_eq!(Some(50.0), compute_hit_rate(&mixed));
+
+        let rounded = CachePhaseCounts {
+            hits: 2,
+            misses: 1,
+            ..Default::default()
+        };
+        assert_eq!(Some(66.67), compute_hit_rate(&rounded));
+    }
+
+    #[test]
+    fn test_mask_sensitive_entry_headers() {
+        let mut entry = InspectedCacheEntry {
+            key: "k1".to_string(),
+            primary: None,
+            namespace: "ns".to_string(),
+            storage_tier: "memory",
+            status: 200,
+            headers: vec![
+                ("Set-Cookie".to_string(), "sid=abc".to_string()),
+                ("cookie".to_string(), "theme=dark".to_string()),
+                ("AUTHORIZATION".to_string(), "Bearer tok".to_string()),
+                ("Proxy-Authorization".to_string(), "Basic xyz".to_string()),
+                ("X-Api-Key".to_string(), "key-123".to_string()),
+                ("x-auth-token".to_string(), "auth-999".to_string()),
+                ("Content-Type".to_string(), "application/json".to_string()),
+                ("ETag".to_string(), "\"v1\"".to_string()),
+            ],
+            tags: vec![],
+            body_size: 16,
+            created_at: 1,
+            updated_at: 1,
+            fresh_until: 60,
+            stale_while_revalidate_secs: 0,
+            stale_if_error_secs: 0,
+            freshness: "fresh",
+            has_variance: false,
+        };
+
+        mask_sensitive_entry_headers(&mut entry);
+
+        assert_eq!(
+            vec![
+                ("Set-Cookie".to_string(), "******".to_string()),
+                ("cookie".to_string(), "******".to_string()),
+                ("AUTHORIZATION".to_string(), "******".to_string()),
+                ("Proxy-Authorization".to_string(), "******".to_string()),
+                ("X-Api-Key".to_string(), "******".to_string()),
+                ("x-auth-token".to_string(), "******".to_string()),
+                ("Content-Type".to_string(), "application/json".to_string()),
+                ("ETag".to_string(), "\"v1\"".to_string()),
+            ],
+            entry.headers
         );
     }
 }

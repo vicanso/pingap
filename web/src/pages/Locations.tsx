@@ -1,24 +1,11 @@
 import React from "react";
-import {
-  AlertTriangle,
-  ArrowRight,
-  Check,
-  LoaderCircle,
-  Network,
-  Play,
-  PlugZap,
-  Plus,
-  Search,
-  ShieldCheck,
-  X,
-} from "lucide-react";
+import { AlertTriangle, Plus, ShieldCheck } from "lucide-react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
 import { LoadingPage } from "@/components/loading";
 import { useI18n } from "@/i18n";
 import useConfigState, {
   compareLocationsByPriority,
-  getLocationWeight,
   Location,
 } from "@/states/config";
 import useBasicState, { getBuiltinProxyPlugins } from "@/states/basic";
@@ -43,15 +30,21 @@ import {
   getDeleteBlockers,
   getLocationMountedServers,
 } from "@/helpers/config-relations";
+import {
+  filterLocationNames,
+  resolveActiveLocationName,
+  samplePathFromLocation,
+} from "@/helpers/locations-upstreams";
 import { useShallow } from "zustand/react/shallow";
-import History from "@/pages/History";
 import { EntityBadge } from "@/components/config-entity-badge";
 import { PageShell } from "@/components/page-shell";
 import { ConfigEntitySummary } from "@/components/config-entity-summary";
+import { LocationInspectorHeader } from "@/components/locations/location-inspector-header";
+import { LocationListenersStrip } from "@/components/locations/location-listeners-strip";
+import { LocationRouteListPanel } from "@/components/locations/location-route-list-panel";
 import { PluginPresetDialog } from "@/components/plugin-preset-dialog";
 import { QuickSiteWizard } from "@/components/quick-site-wizard";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -63,13 +56,11 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { useIsCompact } from "@/hooks/use-mobile";
-import { cn } from "@/lib/utils";
 import {
   DIAGNOSTICS,
   LOCATIONS,
   PLUGINS,
   SERVERS,
-  STREAMS,
   UPSTREAMS,
 } from "@/routers";
 
@@ -78,56 +69,6 @@ function getLocationConfig(name: string, locations?: Record<string, Location>) {
     return {} as Location;
   }
   return (locations[name] || {}) as Location;
-}
-
-function samplePathFromLocation(rawPath?: string): string {
-  const trimmed = (rawPath || "").trim();
-  if (!trimmed) {
-    return "/";
-  }
-  if (trimmed.startsWith("=")) {
-    return trimmed.slice(1).trim() || "/";
-  }
-  if (!trimmed.startsWith("~")) {
-    return trimmed;
-  }
-  let expr = trimmed.replace(/^~\*?/, "").trim();
-  expr = expr.replace(/^\(\?[a-zA-Z-]+\)/, "");
-  expr = expr.replace(/^\^/, "").replace(/\$$/, "");
-  expr = expr.replace(/\\([./_-])/g, "$1");
-  expr = expr
-    .replace(/\\d(?:\+|\*|\{\d+(?:,\d*)?\})?/g, "1")
-    .replace(/\\w(?:\+|\*|\{\d+(?:,\d*)?\})?/g, "a");
-  expr = expr.replace(
-    /\[([^\]]+)\](?:[+*?]|\{\d+(?:,\d*)?\})?/g,
-    (_match, cls: string) => {
-      if (cls.includes("0-9")) {
-        return "1";
-      }
-      if (cls.includes("a-z") || cls.includes("A-Z")) {
-        return "a";
-      }
-      const first = cls.replace(/^\^/, "")[0];
-      return first && first !== "\\" ? first : "a";
-    },
-  );
-  expr = expr.replace(
-    /\((?:\?:)?([^()]+)\)(?:[+*?]|\{\d+(?:,\d*)?\})?/g,
-    (_match, inner: string) => {
-      const firstAlt = inner.split("|")[0] || "";
-      return firstAlt.replace(/[.*+?]/g, "");
-    },
-  );
-  expr = expr
-    .replace(/\.\*/g, "sample")
-    .replace(/\.\+/g, "sample")
-    .replace(/\{[\d,]+\}/g, "")
-    .replace(/[*+?()^$|\\]/g, "");
-  expr = (expr.split("|")[0] || "").trim();
-  if (!expr) {
-    return "/";
-  }
-  return expr.startsWith("/") ? expr : `/${expr}`;
 }
 
 export default function Locations() {
@@ -199,42 +140,17 @@ export default function Locations() {
     dirty: boolean;
   }>({ formKey: "", dirty: false });
 
-  const filterLocationsFor = (query: string, srvFilter: string | null) => {
-    const effectiveServerFilter =
-      srvFilter && config.servers?.[srvFilter] ? srvFilter : null;
-    const normalizedQuery = query.trim().toLowerCase();
-    return allLocations.filter((name) => {
-      const loc = config.locations?.[name];
-      const mounted = getLocationMountedServers(config, name);
-      if (effectiveServerFilter && !mounted.includes(effectiveServerFilter)) {
-        return false;
-      }
-      if (!normalizedQuery) {
-        return true;
-      }
-      return [
-        name,
-        loc?.host || "",
-        loc?.path || "",
-        loc?.upstream || "",
-        mounted.join(" "),
-        (loc?.plugins || []).join(" "),
-      ]
-        .join(" ")
-        .toLowerCase()
-        .includes(normalizedQuery);
-    });
-  };
+  const filterLocationsFor = (query: string, srvFilter: string | null) =>
+    filterLocationNames(config, allLocations, query, srvFilter);
 
   const currentLocation = searchParams.get("name") || "";
   const resolveActiveLocationFor = (filtered: string[]) =>
-    isCompact
-      ? currentLocation
-      : currentLocation === newLocation
-        ? newLocation
-        : currentLocation && filtered.includes(currentLocation)
-          ? currentLocation
-          : filtered[0] || "";
+    resolveActiveLocationName({
+      isCompact,
+      currentLocation,
+      newLocation,
+      filteredLocations: filtered,
+    });
 
   const activeServerFilter =
     serverFilter && config.servers?.[serverFilter] ? serverFilter : null;
@@ -831,316 +747,34 @@ export default function Locations() {
     }
   };
 
-  const maxCollapsedServers = 6;
-  const baseVisibleServers =
-    showAllListeners || serverNames.length <= maxCollapsedServers
-      ? serverNames
-      : serverNames.slice(0, maxCollapsedServers);
-  const visibleServers =
-    activeServerFilter && !baseVisibleServers.includes(activeServerFilter)
-      ? [...baseVisibleServers, activeServerFilter]
-      : baseVisibleServers;
-  const hiddenServerCount = Math.max(
-    0,
-    serverNames.length - visibleServers.length,
-  );
-
-  const listenersStrip = (serverNames.length > 0 || streamNames.length > 0) && (
-    <section className="mb-4 rounded-lg border border-border bg-card px-3.5 py-2.5">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <span className="region-label">
-            {locationI18n("associatedListeners")}
-          </span>
-          {activeServerFilter && (
-            <span
-              className="machine truncate text-xs text-muted-foreground"
-              title={activeServerFilter}
-            >
-              {locationI18n("filterByServer", { server: activeServerFilter })}
-            </span>
-          )}
-        </div>
-        {streamNames.length > 0 && (
-          <Link
-            to={STREAMS}
-            className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-border bg-surface-subtle px-2 py-1 text-xs font-medium text-muted-foreground transition-colors hover:border-foreground/25 hover:text-foreground"
-          >
-            <Network className="size-3.5 shrink-0" />
-            <span className="figure">
-              {locationI18n("l4StreamsSummary", { count: streamNames.length })}
-            </span>
-            <ArrowRight className="size-3 shrink-0" />
-          </Link>
-        )}
-      </div>
-      {serverNames.length > 0 && (
-        <div className="mt-2 flex flex-wrap items-center gap-1.5">
-          <button
-            type="button"
-            aria-pressed={!activeServerFilter}
-            onClick={() => applyServerFilterChange(null)}
-            className={cn(
-              "inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs transition-colors",
-              !activeServerFilter
-                ? "border-signal bg-signal/[0.08] font-medium text-foreground"
-                : "border-border bg-surface-subtle text-muted-foreground hover:border-foreground/25 hover:text-foreground",
-            )}
-          >
-            <span>{locationI18n("allListeners")}</span>
-            <span className="figure machine rounded border border-border bg-card px-1 py-0.5 text-[10px] leading-none text-muted-foreground">
-              {allLocations.length}
-            </span>
-          </button>
-          {visibleServers.map((srvName) => {
-            const srv = config.servers?.[srvName];
-            const routeCount = (srv?.locations || []).length;
-            const isSelected = activeServerFilter === srvName;
-            const srvTitle = srv?.addr
-              ? `${srvName} (${srv.addr})`
-              : srvName;
-            return (
-              <div
-                key={srvName}
-                className={cn(
-                  "inline-flex min-w-0 max-w-full items-stretch overflow-hidden rounded-md border transition-colors",
-                  isSelected
-                    ? "border-signal bg-signal/[0.08]"
-                    : "border-border bg-card hover:border-foreground/25",
-                )}
-              >
-                <button
-                  type="button"
-                  aria-pressed={isSelected}
-                  title={srvTitle}
-                  onClick={() =>
-                    applyServerFilterChange(isSelected ? null : srvName)
-                  }
-                  className="flex min-w-0 cursor-pointer items-center gap-1.5 px-2.5 py-1 text-left text-xs transition-colors hover:bg-accent/35"
-                >
-                  <span
-                    className={cn(
-                      "size-1.5 shrink-0 rounded-full",
-                      isSelected
-                        ? "bg-signal"
-                        : routeCount > 0
-                          ? "bg-ok"
-                          : "bg-muted-foreground/50",
-                    )}
-                  />
-                  <span className="machine max-w-[160px] truncate font-medium text-foreground">
-                    {srvName}
-                  </span>
-                  <span
-                    className="figure machine shrink-0 rounded border border-border bg-surface-subtle px-1 py-0.5 text-[10px] leading-none text-muted-foreground"
-                    title={locationI18n("mountedRoutesCount", {
-                      count: routeCount,
-                    })}
-                  >
-                    {routeCount}
-                  </span>
-                </button>
-                <Link
-                  to={`${SERVERS}?name=${encodeURIComponent(srvName)}`}
-                  title={locationI18n("openServer", { server: srvName })}
-                  aria-label={locationI18n("openServer", { server: srvName })}
-                  className="flex shrink-0 items-center border-l border-border/70 px-1.5 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-                >
-                  <ArrowRight className="size-3" />
-                </Link>
-              </div>
-            );
-          })}
-          {serverNames.length > maxCollapsedServers && (
-            <button
-              type="button"
-              onClick={() => setShowAllListeners((prev) => !prev)}
-              className="inline-flex cursor-pointer items-center rounded-md border border-dashed border-border bg-surface-subtle/60 px-2.5 py-1 text-xs font-medium text-muted-foreground transition-colors hover:border-foreground/25 hover:text-foreground"
-            >
-              {showAllListeners
-                ? locationI18n("showLessListeners")
-                : locationI18n("showMoreListeners", {
-                    count: hiddenServerCount,
-                  })}
-            </button>
-          )}
-        </div>
-      )}
-    </section>
+  const listenersStrip = (
+    <LocationListenersStrip
+      serverNames={serverNames}
+      streamNames={streamNames}
+      servers={config.servers}
+      allLocationsCount={allLocations.length}
+      activeServerFilter={activeServerFilter}
+      showAllListeners={showAllListeners}
+      onSelectServerFilter={applyServerFilterChange}
+      onToggleShowAll={() => setShowAllListeners((prev) => !prev)}
+    />
   );
 
   const routeListPanel = (
-    <div className="overflow-hidden rounded-lg border border-border bg-card">
-      <div className="flex items-center justify-between gap-2 border-b border-border bg-surface-subtle/75 px-3.5 py-2.5 dark:bg-surface-subtle/40">
-        <span className="truncate text-xs font-semibold tracking-tight text-foreground">
-          {locationI18n("routeListTitle")}
-        </span>
-        <span className="figure machine shrink-0 rounded border border-border bg-card px-1.5 py-0.5 text-[11px] text-muted-foreground">
-          {filteredLocations.length.toLocaleString()}
-        </span>
-      </div>
-      <div className="border-b border-border px-3 py-2">
-        <div className="relative flex items-center">
-          <Search className="pointer-events-none absolute left-2.5 size-3.5 text-muted-foreground" />
-          <Input
-            value={searchQuery}
-            onChange={(e) => {
-              applySearchQueryChange(e.target.value);
-            }}
-            placeholder={locationI18n("searchPlaceholder")}
-            autoCapitalize="none"
-            autoCorrect="off"
-            spellCheck={false}
-            enterKeyHint="search"
-            className="machine h-8 pl-8 pr-7 text-base md:text-xs"
-          />
-          {searchQuery && (
-            <button
-              type="button"
-              onClick={() => applySearchQueryChange("")}
-              aria-label={i18n("clearSearch")}
-              className="absolute right-2 cursor-pointer text-muted-foreground hover:text-foreground"
-            >
-              <X className="size-3.5" />
-            </button>
-          )}
-        </div>
-      </div>
-      <div
-        className={cn(
-          "divide-y divide-border",
-          !isCompact && "max-h-[calc(100dvh-20rem)] overflow-y-auto overscroll-contain",
-        )}
-      >
-        {filteredLocations.length === 0 ? (
-          <div className="px-4 py-8 text-center">
-            <p className="text-xs text-muted-foreground">
-              {allLocations.length === 0
-                ? locationI18n("empty")
-                : locationI18n("emptyFiltered")}
-            </p>
-            <div className="mt-3 flex flex-wrap justify-center gap-2">
-              {activeServerFilter && (
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  onClick={() => applyServerFilterChange(null)}
-                >
-                  {locationI18n("clearServerFilter")}
-                </Button>
-              )}
-              {trimmedQuery && (
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  onClick={() => applySearchQueryChange("")}
-                >
-                  {i18n("clearSearch")}
-                </Button>
-              )}
-              {allLocations.length === 0 && !basicInfo.read_only && (
-                <Button
-                  type="button"
-                  size="sm"
-                  onClick={() => handleSelectLocation(newLocation)}
-                >
-                  <Plus className="size-3.5" />
-                  {locationI18n("add")}
-                </Button>
-              )}
-            </div>
-          </div>
-        ) : (
-          filteredLocations.map((locName) => {
-            const loc = config.locations?.[locName];
-            const mounted = getLocationMountedServers(config, locName);
-            const weight = loc ? getLocationWeight(loc) : 0;
-            const pluginCount = (loc?.plugins || []).length;
-            const isSelected = !isCompact && !isCreating && activeLocation === locName;
-            const matchPattern = loc?.host
-              ? `${loc.host}${loc.path || "/"}`
-              : loc?.path || "/";
-            const targetText = loc?.upstream
-              ? `→ ${loc.upstream}`
-              : locationI18n("directResponse");
-            return (
-              <Link
-                key={locName}
-                to={`${LOCATIONS}?name=${encodeURIComponent(locName)}`}
-                aria-current={isSelected ? "page" : undefined}
-                onClick={(e) => {
-                  if (isSelected) {
-                    e.preventDefault();
-                  }
-                }}
-                className={cn(
-                  "relative block min-w-0 px-3.5 py-2.5 transition-colors hover:bg-accent/45",
-                  isSelected &&
-                    "bg-accent/70 before:absolute before:inset-y-0 before:left-0 before:w-[3px] before:bg-signal",
-                )}
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="flex min-w-0 items-center gap-2">
-                    <span
-                      className={cn(
-                        "size-1.5 shrink-0 rounded-full",
-                        mounted.length > 0 ? "bg-ok" : "bg-warn",
-                      )}
-                    />
-                    <span
-                      className="machine truncate text-[13px] font-semibold text-foreground"
-                      title={locName}
-                    >
-                      {locName}
-                    </span>
-                  </span>
-                  <span className="figure machine shrink-0 rounded border border-border bg-surface-subtle px-1.5 py-0.5 text-[10px] text-muted-foreground">
-                    {locationI18n("weightBadge", { weight })}
-                  </span>
-                </div>
-                <div className="mt-1 flex min-w-0 items-center justify-between gap-2 text-xs">
-                  <span
-                    className="machine min-w-0 truncate text-muted-foreground"
-                    title={matchPattern}
-                  >
-                    {matchPattern}
-                  </span>
-                  <span
-                    className="machine max-w-[45%] shrink-0 truncate text-foreground/85"
-                    title={targetText}
-                  >
-                    {targetText}
-                  </span>
-                </div>
-                <div className="mt-1.5 flex min-w-0 flex-wrap items-center justify-between gap-1.5 text-[11px]">
-                  {mounted.length > 0 ? (
-                    <span
-                      className="machine min-w-0 truncate text-muted-foreground"
-                      title={mounted.join(", ")}
-                    >
-                      {locationI18n("mountedOn", {
-                        servers: mounted.join(", "),
-                      })}
-                    </span>
-                  ) : (
-                    <span className="font-medium text-warn">
-                      {locationI18n("unmountedBadge")}
-                    </span>
-                  )}
-                  {pluginCount > 0 && (
-                    <span className="figure machine shrink-0 rounded border border-border bg-surface-subtle px-1.5 py-0.5 text-[10px] text-muted-foreground">
-                      {locationI18n("pluginsCount", { count: pluginCount })}
-                    </span>
-                  )}
-                </div>
-              </Link>
-            );
-          })
-        )}
-      </div>
-    </div>
+    <LocationRouteListPanel
+      isCompact={isCompact}
+      isCreating={isCreating}
+      readOnly={Boolean(basicInfo.read_only)}
+      activeLocation={activeLocation}
+      allLocationsCount={allLocations.length}
+      filteredLocations={filteredLocations}
+      config={config}
+      searchQuery={searchQuery}
+      activeServerFilter={activeServerFilter}
+      onSearchQueryChange={applySearchQueryChange}
+      onClearServerFilter={() => applyServerFilterChange(null)}
+      onSelectNewLocation={() => handleSelectLocation(newLocation)}
+    />
   );
 
   const isFilteredEmpty =
@@ -1191,148 +825,23 @@ export default function Locations() {
     </div>
   ) : (
     <>
-      <div className="mb-4 overflow-hidden rounded-lg border border-border bg-card">
-        <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-border bg-surface-subtle/75 px-4 py-3 dark:bg-surface-subtle/40">
-          <div className="flex min-w-0 flex-wrap items-center gap-2">
-            <h2
-              className="min-w-0 truncate text-sm font-semibold text-foreground"
-              title={
-                isCreating
-                  ? locationI18n("add")
-                  : locationI18n("editRouteTitle", { name: activeLocation })
-              }
-            >
-              {isCreating
-                ? locationI18n("add")
-                : locationI18n("editRouteTitle", { name: activeLocation })}
-            </h2>
-            <EntityBadge name={activeLocation} isNew={isCreating} />
-            {!isCreating && (
-              <span className="figure machine rounded border border-border bg-card px-1.5 py-0.5 text-[11px] text-muted-foreground">
-                {locationI18n("weightBadge", {
-                  weight: getLocationWeight(locationConfig),
-                })}
-              </span>
-            )}
-          </div>
-          {!isCreating && (
-            <div className="flex flex-wrap items-center gap-2">
-              <Button variant="outline" size="sm" asChild>
-                <Link to={testRouteUrl}>
-                  <Play className="size-3.5" />
-                  {locationI18n("testRoute")}
-                </Link>
-              </Button>
-              {!basicInfo.read_only && (
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  className="cursor-pointer"
-                  onClick={() =>
-                    guardDirtyAction(() => setPresetScope("active"))
-                  }
-                >
-                  <ShieldCheck className="size-4" />
-                  {presetI18n("trigger")}
-                </Button>
-              )}
-              <History
-                category="location"
-                name={activeLocation}
-                onRestore={async (data) => {
-                  await update("location", activeLocation, data);
-                  setFormNonce((n) => n + 1);
-                }}
-              />
-            </div>
-          )}
-        </div>
-        {!isCreating && serverNames.length > 0 && (
-          <div className="border-b border-border px-4 py-3">
-            <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-              <span className="region-label">
-                {locationI18n("mountedServersToggleTitle")}
-              </span>
-              {mountedServers.length === 0 && (
-                <span className="inline-flex items-center gap-1.5 text-xs font-medium text-warn">
-                  <span className="size-1.5 rounded-full bg-warn" />
-                  {locationI18n("unmountedBadge")}
-                </span>
-              )}
-            </div>
-            <div className="flex flex-wrap gap-1.5">
-              {serverNames.map((srvName) => {
-                const isMounted = mountedServers.includes(srvName);
-                return (
-                  <button
-                    key={srvName}
-                    type="button"
-                    aria-pressed={isMounted}
-                    disabled={basicInfo.read_only || attachingServer !== null}
-                    onClick={() => handleToggleServerMount(srvName)}
-                    className={cn(
-                      "machine inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs transition-colors disabled:cursor-not-allowed disabled:opacity-60",
-                      isMounted
-                        ? "border-primary/50 bg-primary/10 font-medium text-primary hover:bg-primary/15"
-                        : "border-border bg-surface-subtle text-muted-foreground hover:border-foreground/25 hover:text-foreground",
-                    )}
-                  >
-                    {attachingServer === srvName ? (
-                      <LoaderCircle className="size-3 animate-spin" />
-                    ) : isMounted ? (
-                      <Check className="size-3" />
-                    ) : (
-                      <Plus className="size-3" />
-                    )}
-                    <span>{srvName}</span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        )}
-        {!isCreating && (locationConfig.plugins || []).length > 0 && (
-          <div className="px-4 py-3">
-            <div className="mb-2 flex items-center gap-1.5">
-              <PlugZap className="size-3.5 text-signal" />
-              <span className="region-label">
-                {locationI18n("pluginChainTitle")}
-              </span>
-            </div>
-            <div className="flex flex-wrap items-center gap-1.5">
-              {(locationConfig.plugins || []).map((pluginName, idx) => {
-                const meta = resolvePluginMeta(pluginName);
-                return (
-                  <React.Fragment key={`${pluginName}-${idx}`}>
-                    {idx > 0 && (
-                      <ArrowRight className="size-3.5 shrink-0 text-muted-foreground" />
-                    )}
-                    <Link
-                      to={`${PLUGINS}?name=${encodeURIComponent(pluginName)}`}
-                      title={
-                        meta.category
-                          ? `${pluginName} (${meta.category}${meta.step ? ` · ${meta.step}` : ""})`
-                          : pluginName
-                      }
-                      className="inline-flex min-w-0 items-center gap-1.5 rounded border border-border bg-surface-subtle px-2 py-1 text-xs transition-colors hover:border-primary/50 hover:bg-accent"
-                    >
-                      {meta.step && (
-                        <span className="machine shrink-0 rounded bg-card px-1 py-0.5 text-[10px] text-muted-foreground">
-                          {meta.step}
-                        </span>
-                      )}
-                      <span className="machine truncate font-medium text-foreground">
-                        {pluginName}
-                      </span>
-                    </Link>
-                  </React.Fragment>
-                );
-              })}
-            </div>
-          </div>
-        )}
-      </div>
+      <LocationInspectorHeader
+        activeLocation={activeLocation}
+        isCreating={isCreating}
+        readOnly={Boolean(basicInfo.read_only)}
+        locationConfig={locationConfig}
+        testRouteUrl={testRouteUrl}
+        serverNames={serverNames}
+        mountedServers={mountedServers}
+        attachingServer={attachingServer}
+        resolvePluginMeta={resolvePluginMeta}
+        onOpenPresets={() => guardDirtyAction(() => setPresetScope("active"))}
+        onRestoreHistory={async (data) => {
+          await update("location", activeLocation, data);
+          setFormNonce((n) => n + 1);
+        }}
+        onToggleServerMount={handleToggleServerMount}
+      />
 
       {!isCreating && (
         <ConfigEntitySummary

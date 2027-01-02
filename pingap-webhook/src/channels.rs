@@ -448,3 +448,214 @@ pub(crate) fn serverchan_payload(
     data.insert("desp".to_string(), Value::String(desp));
     data
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pretty_assertions::assert_eq;
+    use reqwest::StatusCode;
+
+    #[test]
+    fn test_truncate_chars_and_shortened_utf8_boundaries() {
+        assert_eq!("", truncate_chars("", 0));
+        assert_eq!("", truncate_chars("hello", 0));
+        assert_eq!("", truncate_chars("🎉中文", 0));
+
+        assert_eq!("…", truncate_chars("🎉中文", 1));
+        assert_eq!("🎉…", truncate_chars("🎉中文", 2));
+        assert_eq!("中…", truncate_chars("中文🎉", 2));
+        assert_eq!("中文🎉", truncate_chars("中文🎉", 3));
+        assert_eq!("a中…", truncate_chars("a中🎉b", 3));
+
+        assert_eq!("", shortened("", 0));
+        assert_eq!("…", shortened("abc", 0));
+        // "a中b": 'a' (1B), '中' (3B at 1..4), 'b' (1B)
+        assert_eq!("a…", shortened("a中b", 2));
+        assert_eq!("a…", shortened("a中b", 3));
+        assert_eq!("a中…", shortened("a中b", 4));
+        // "🎉a": '🎉' (4B at 0..4), 'a' (1B)
+        assert_eq!("…", shortened("🎉a", 3));
+        assert_eq!("🎉…", shortened("🎉a", 4));
+        // Exact byte budget returns input untouched.
+        assert_eq!("中🎉", shortened("中🎉", 7));
+    }
+
+    #[test]
+    fn test_parse_telegram_url_validation_and_fragment_stripping() {
+        // spellchecker:off
+        assert_eq!(
+            Err("telegram webhook url is invalid".to_string()),
+            parse_telegram_url("not a url")
+        );
+        assert_eq!(
+            Err("telegram webhook url must be http or https".to_string()),
+            parse_telegram_url(
+                "ftp://api.telegram.org/botTOKEN/sendMessage?chat_id=1",
+            )
+        );
+        assert_eq!(
+            Err("telegram webhook url must be http or https".to_string()),
+            parse_telegram_url("file:///botTOKEN/sendMessage?chat_id=1")
+        );
+        assert_eq!(
+            Err("telegram webhook url is invalid".to_string()),
+            parse_telegram_url("https://?chat_id=1")
+        );
+        assert_eq!(
+            Err("telegram webhook url is invalid".to_string()),
+            parse_telegram_url("http://:8080/botTOKEN/sendMessage?chat_id=1")
+        );
+        assert_eq!(
+            Err("telegram webhook message_thread_id must be an integer"
+                .to_string()),
+            parse_telegram_url(
+                "https://api.telegram.org/botTOKEN/sendMessage?chat_id=1&message_thread_id=abc",
+            )
+        );
+        assert_eq!(
+            Err("telegram webhook url is missing chat_id query parameter"
+                .to_string()),
+            parse_telegram_url(
+                "https://api.telegram.org/botTOKEN/sendMessage?message_thread_id=1",
+            )
+        );
+
+        let with_fragment = parse_telegram_url(
+            "https://api.telegram.org/botTOKEN/sendMessage?chat_id=-10042&message_thread_id=9&extra=secret#frag",
+        )
+        .unwrap();
+        assert_eq!(
+            TelegramTarget {
+                url: "https://api.telegram.org/botTOKEN/sendMessage"
+                    .to_string(),
+                chat_id: "-10042".to_string(),
+                message_thread_id: Some(9),
+            },
+            with_fragment
+        );
+
+        let http_no_thread = parse_telegram_url(
+            "http://127.0.0.1:8081/botTOKEN/sendMessage?chat_id=99&message_thread_id=#top",
+        )
+        .unwrap();
+        assert_eq!(
+            TelegramTarget {
+                url: "http://127.0.0.1:8081/botTOKEN/sendMessage".to_string(),
+                chat_id: "99".to_string(),
+                message_thread_id: None,
+            },
+            http_no_thread
+        );
+        // spellchecker:on
+    }
+
+    #[test]
+    fn test_json_code_error_string_code_and_telegram_error_fallbacks() {
+        assert_eq!(
+            Some("code 500: internal error".to_string()),
+            json_code_error(r#"{"code":"500","message":"internal error"}"#, 0)
+        );
+        assert_eq!(
+            Some("code 500: bad".to_string()),
+            json_code_error(r#"{"code":" 500 ","msg":" bad "}"#, 200)
+        );
+        assert_eq!(
+            Some("code 500".to_string()),
+            json_code_error(r#"{"code":"500"}"#, 0)
+        );
+        assert_eq!(None, json_code_error(r#"{"code":"200"}"#, 200));
+        assert_eq!(None, json_code_error(r#"{"code":"not_a_num"}"#, 0));
+        assert_eq!(None, json_code_error("not json", 0));
+
+        assert_eq!(
+            Some("error_code 429".to_string()),
+            telegram_error(r#"{"ok":false,"error_code":429}"#)
+        );
+        assert_eq!(
+            Some("error_code 401".to_string()),
+            telegram_error(
+                r#"{"ok":false,"error_code":401,"description":"   "}"#,
+            )
+        );
+        assert_eq!(
+            Some("telegram request rejected".to_string()),
+            telegram_error(r#"{"ok":false}"#)
+        );
+        assert_eq!(
+            Some("Bad Request".to_string()),
+            telegram_error(r#"{"ok":false,"description":"  Bad Request  "}"#)
+        );
+        assert_eq!(None, telegram_error(r#"{"ok":true}"#));
+        assert_eq!(None, telegram_error("oops"));
+    }
+
+    #[test]
+    fn test_inspect_response_429_vs_4xx_and_success_shapes() {
+        assert_eq!(
+            Outcome::Failed("status 429 Too Many Requests".to_string()),
+            inspect_response(Kind::Other, StatusCode::TOO_MANY_REQUESTS, "")
+        );
+        assert_eq!(
+            Outcome::Failed(
+                "status 429 Too Many Requests: rate limited".to_string()
+            ),
+            inspect_response(
+                Kind::Ntfy,
+                StatusCode::TOO_MANY_REQUESTS,
+                r#"{"error":"rate limited"}"#,
+            )
+        );
+        assert_eq!(
+            Outcome::Failed(
+                "status 429 Too Many Requests: error_code 429".to_string()
+            ),
+            inspect_response(
+                Kind::Telegram,
+                StatusCode::TOO_MANY_REQUESTS,
+                r#"{"ok":false,"error_code":429}"#,
+            )
+        );
+        assert_eq!(
+            Outcome::Failed(
+                "status 503 Service Unavailable: code 500: upstream down"
+                    .to_string()
+            ),
+            inspect_response(
+                Kind::Feishu,
+                StatusCode::SERVICE_UNAVAILABLE,
+                r#"{"code":"500","message":"upstream down"}"#,
+            )
+        );
+
+        assert_eq!(
+            Outcome::Refused("status 400 Bad Request".to_string()),
+            inspect_response(Kind::Other, StatusCode::BAD_REQUEST, "bad")
+        );
+        assert_eq!(
+            Outcome::Refused(
+                "status 403 Forbidden: code 500: forbidden".to_string()
+            ),
+            inspect_response(
+                Kind::Feishu,
+                StatusCode::FORBIDDEN,
+                r#"{"code":"500","msg":"forbidden"}"#,
+            )
+        );
+        assert_eq!(
+            Outcome::Refused("chat not found".to_string()),
+            inspect_response(
+                Kind::Telegram,
+                StatusCode::BAD_REQUEST,
+                r#"{"ok":false,"description":"chat not found"}"#,
+            )
+        );
+        assert_eq!(
+            Outcome::Refused("status 404 Not Found".to_string()),
+            inspect_response(Kind::Telegram, StatusCode::NOT_FOUND, "html")
+        );
+        assert_eq!(
+            Outcome::Sent,
+            inspect_response(Kind::Slack, StatusCode::OK, "ok")
+        );
+    }
+}

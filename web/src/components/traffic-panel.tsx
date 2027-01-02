@@ -8,34 +8,19 @@ import { Sparkline, TimeChart } from "@/components/time-chart";
 import { Card, CardContent } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import useConfigState from "@/states/config";
-import { formatBytes, useTrafficState } from "@/states/traffic";
+import { useTrafficState } from "@/states/traffic";
+import {
+  deriveStreamBreakdownRows,
+  formatBytes,
+  formatMs,
+  formatRate,
+  formatShare,
+  sum,
+  weightedAvg,
+} from "@/helpers/traffic-stats";
 
 /** The buckets of the last minute: six of ten seconds. */
 const RECENT = 6;
-
-const sum = (values: number[]) => values.reduce((a, b) => a + b, 0);
-
-const formatRate = (value: number) =>
-  value === 0
-    ? "0"
-    : value < 10
-      ? value.toFixed(1)
-      : Math.round(value).toLocaleString();
-
-const formatMs = (value: number) =>
-  value >= 1000 ? `${(value / 1000).toFixed(1)} s` : `${Math.round(value)} ms`;
-
-const formatShare = (part: number, whole: number) =>
-  whole === 0 ? "—" : `${((part / whole) * 100).toFixed(part ? 1 : 0)}%`;
-
-/** The average of averages, each weighed by its number of requests. */
-const weighted = (averages: number[], counts: number[]) => {
-  const total = sum(counts);
-  if (total === 0) {
-    return 0;
-  }
-  return sum(averages.map((value, i) => value * counts[i])) / total;
-};
 
 /**
  * The requests of the last fifteen minutes: rate, status and latency over
@@ -131,17 +116,7 @@ export function TrafficPanel() {
   }
 
   const evictions = traffic.cache_memory_evictions ?? 0;
-  const streamEntries = Object.entries(traffic.streams || {})
-    .map(([name, summary]) => ({
-      name,
-      ...summary,
-    }))
-    .sort(
-      (a, b) =>
-        b.active_connections - a.active_connections ||
-        b.connections_total - a.connections_total ||
-        a.name.localeCompare(b.name),
-    );
+  const streamEntries = deriveStreamBreakdownRows(traffic.streams);
 
   if (
     traffic.time.length < 2 &&
@@ -325,7 +300,7 @@ export function TrafficPanel() {
   const recent5xx = sum(recent(traffic.status_5xx));
   const recentTimed = sum(recent(traffic.latency_count));
   const recentLatencyAvg = recentTimed
-    ? weighted(recent(traffic.latency_avg), recent(traffic.latency_count))
+    ? weightedAvg(recent(traffic.latency_avg), recent(traffic.latency_count))
     : 0;
   const recentLatencyP95 = recentTimed
     ? Math.max(...recent(traffic.latency_p95))
@@ -341,7 +316,7 @@ export function TrafficPanel() {
         errors: sum(recent(upstream.errors)),
         requests,
         timed,
-        latency: weighted(
+        latency: weightedAvg(
           recent(upstream.latency_avg),
           recent(upstream.latency_count),
         ),

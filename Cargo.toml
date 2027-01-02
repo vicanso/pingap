@@ -170,6 +170,7 @@ criterion = { workspace = true }
 pretty_assertions = { workspace = true }
 tokio-test = { workspace = true }
 tempfile = { workspace = true }
+tracing-subscriber = { workspace = true }
 
 
 [profile.release]

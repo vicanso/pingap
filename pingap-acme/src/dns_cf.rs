@@ -621,4 +621,68 @@ mod tests {
         assert_eq!(3, delete_attempts.load(Ordering::SeqCst));
         assert_eq!(5, requests.lock().await.len());
     }
+
+    #[tokio::test]
+    async fn test_cf_dns_malformed_json_on_add_and_done() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Malformed JSON on POST add_cf_dns_record.
+        let (base_url, _) = spawn_cf_server(|req| {
+            if req.method == "GET" {
+                (
+                    "200 OK",
+                    r#"{"success":true,"result":[{"id":"z1","name":"example.com"}],"errors":[]}"#
+                        .to_string(),
+                )
+            } else {
+                ("200 OK", "{not-json".to_string())
+            }
+        })
+        .await;
+        let err = new_mock_task(&base_url)
+            .add_txt_record("_acme-challenge.example.com", "v")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("category: cf"), "{err}");
+
+        // Malformed JSON on DELETE in done() fails and retains record id.
+        let delete_attempts = std::sync::Arc::new(AtomicUsize::new(0));
+        let delete_attempts_srv = delete_attempts.clone();
+        let (base_url, _) = spawn_cf_server(move |req| {
+            match req.method.as_str() {
+                "GET" => (
+                    "200 OK",
+                    r#"{"success":true,"result":[{"id":"z1","name":"example.com"}],"errors":[]}"#
+                        .to_string(),
+                ),
+                "POST" => (
+                    "200 OK",
+                    r#"{"success":true,"result":{"id":"rec-bad-json"},"errors":[]}"#
+                        .to_string(),
+                ),
+                "DELETE" => {
+                    if delete_attempts_srv.fetch_add(1, Ordering::SeqCst) == 0 {
+                        ("200 OK", "not-valid-json".to_string())
+                    } else {
+                        (
+                            "200 OK",
+                            r#"{"success":true,"result":{},"errors":[]}"#
+                                .to_string(),
+                        )
+                    }
+                },
+                _ => ("404 Not Found", "{}".to_string()),
+            }
+        })
+        .await;
+        let task = new_mock_task(&base_url);
+        task.add_txt_record("_acme-challenge.example.com", "v")
+            .await
+            .unwrap();
+        let err = task.done().await.unwrap_err().to_string();
+        assert!(err.contains("category: cf"), "{err}");
+        task.done().await.unwrap();
+        assert_eq!(2, delete_attempts.load(Ordering::SeqCst));
+    }
 }

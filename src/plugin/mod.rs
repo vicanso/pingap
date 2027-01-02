@@ -48,6 +48,8 @@ mod stats;
 mod status_page;
 
 pub(crate) use admin_backup::new_auto_backup_task;
+#[cfg(test)]
+pub(crate) use admin_cache::CACHE_PURGE_TEST_LOCK;
 pub(crate) use admin_security::check_and_record_admin_insecure_http;
 
 /// The factory every plugin of this build is created by. pingap-plugin

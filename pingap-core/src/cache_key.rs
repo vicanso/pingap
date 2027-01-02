@@ -15,9 +15,8 @@
 //! Pure cache keyspace addressing, variant expansion, and primary-key offset
 //! parsing shared across cache indexing, runtime proxying, and admin tools.
 
-use crate::ctx::{CacheKeyVariant, CacheQueryRule, Ctx};
+use crate::ctx::{CacheQueryRule, Ctx};
 use crate::http_header::{get_request_host, strip_port};
-use ahash::AHashSet;
 use pingora::cache::CacheKey;
 use pingora::http::RequestHeader;
 use serde::{Deserialize, Serialize};
@@ -26,16 +25,14 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fmt::Write as _;
 
-/// Hard ceiling on expanded variant prefix combinations per resource (`1024`).
-pub const MAX_CACHE_VARIANT_COMBINATIONS: usize = 1024;
+mod offsets;
+mod variants;
 
-const SLICE_SLOT_PREFIX: &str = "slice=";
+pub use offsets::*;
+pub use variants::*;
+
+pub(super) const SLICE_SLOT_PREFIX: &str = "slice=";
 const SLICE_META_SLOT: &str = "slice=meta";
-
-const KIND_INVALID: u8 = 0;
-const KIND_REPRESENTATION: u8 = 1;
-const KIND_SLICE_MANIFEST: u8 = 2;
-const KIND_SLICE_SEGMENT: u8 = 3;
 
 #[inline]
 fn is_plain_cache_host_byte(byte: u8) -> bool {
@@ -486,7 +483,7 @@ pub struct CacheResourceKeyspace {
 
 impl CacheResourceKeyspace {
     /// Extracts the resource keyspace from a live [`Ctx`] and [`RequestHeader`],
-    /// stripping negotiated [`CacheKeyVariant`] slices from `fixed_keys`.
+    /// stripping negotiated [`CacheKeyVariant`](crate::CacheKeyVariant) slices from `fixed_keys`.
     /// Returns `None` when `ctx.cache` is unset.
     #[must_use]
     pub fn from_ctx(ctx: &Ctx, header: &RequestHeader) -> Option<Self> {
@@ -660,617 +657,6 @@ impl CacheResourceKeyspace {
     #[must_use]
     pub fn slice_key(&self, slot: SliceSlot) -> CacheKey {
         self.key_for(CacheSlot::Slice(slot))
-    }
-}
-
-/// Built-in content codings added to cache keys by upstream-mode `compression`.
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    Serialize,
-    Deserialize,
-)]
-#[serde(rename_all = "lowercase")]
-pub enum CacheCoding {
-    /// Zstandard (`"zstd"`).
-    Zstd,
-    /// Brotli (`"br"`).
-    Br,
-    /// Gzip (`"gzip"`).
-    Gzip,
-}
-
-impl CacheCoding {
-    /// All built-in codings in canonical priority order (`[Zstd, Br, Gzip]`).
-    pub const ALL: [Self; 3] = [Self::Zstd, Self::Br, Self::Gzip];
-
-    /// Collects enabled codings (`level > 0`) in canonical priority order.
-    #[must_use]
-    pub fn from_levels(
-        zstd_level: u32,
-        br_level: u32,
-        gzip_level: u32,
-    ) -> Vec<Self> {
-        let mut codings = Vec::with_capacity(3);
-        if zstd_level > 0 {
-            codings.push(Self::Zstd);
-        }
-        if br_level > 0 {
-            codings.push(Self::Br);
-        }
-        if gzip_level > 0 {
-            codings.push(Self::Gzip);
-        }
-        codings
-    }
-
-    /// Returns the wire token placed in cache-key prefix lists.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Zstd => "zstd",
-            Self::Br => "br",
-            Self::Gzip => "gzip",
-        }
-    }
-}
-
-/// Built-in output media formats added to cache keys by `image_optim`.
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    Serialize,
-    Deserialize,
-)]
-#[serde(rename_all = "lowercase")]
-pub enum CacheImageFormat {
-    /// `"image/avif"`.
-    Avif,
-    /// `"image/jpeg"`.
-    Jpeg,
-    /// `"image/png"`.
-    Png,
-    /// `"image/webp"`.
-    Webp,
-}
-
-impl CacheImageFormat {
-    /// All built-in output image formats in canonical sorted MIME order.
-    pub const ALL: [Self; 4] = [Self::Avif, Self::Jpeg, Self::Png, Self::Webp];
-
-    /// Parses `"avif" | "jpeg" | "png" | "webp"` (with or without `"image/"`).
-    #[must_use]
-    pub fn parse(token: &str) -> Option<Self> {
-        let trimmed = token.trim();
-        let name = trimmed.strip_prefix("image/").unwrap_or(trimmed);
-        match name.to_ascii_lowercase().as_str() {
-            "avif" => Some(Self::Avif),
-            "jpeg" => Some(Self::Jpeg),
-            "png" => Some(Self::Png),
-            "webp" => Some(Self::Webp),
-            _ => None,
-        }
-    }
-
-    /// Parses, sorts in MIME order, and deduplicates format tokens.
-    #[must_use]
-    pub fn parse_list<'a>(
-        tokens: impl IntoIterator<Item = &'a str>,
-    ) -> Vec<Self> {
-        let mut parsed: Vec<Self> =
-            tokens.into_iter().filter_map(Self::parse).collect();
-        parsed.sort();
-        parsed.dedup();
-        parsed
-    }
-
-    /// Returns the MIME wire token placed in cache-key prefix lists.
-    #[must_use]
-    pub const fn mime_str(self) -> &'static str {
-        match self {
-            Self::Avif => "image/avif",
-            Self::Jpeg => "image/jpeg",
-            Self::Png => "image/png",
-            Self::Webp => "image/webp",
-        }
-    }
-}
-
-/// One content-negotiation variant dimension in a cache key prefix.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "axis", content = "values", rename_all = "snake_case")]
-pub enum VariantAxis {
-    /// Identity `[]` plus `[coding.as_str()]` for each enabled coding.
-    Coding(Vec<CacheCoding>),
-    /// Sorted power-set selections (`[]` first) over enabled image formats.
-    ImageFormats(Vec<CacheImageFormat>),
-    /// Arbitrary plugin-provided alternative component vectors.
-    Custom(Vec<Vec<String>>),
-}
-
-impl VariantAxis {
-    /// Expands this axis into its ordered list of prefix component vectors
-    /// (`[]` first for built-in axes).
-    #[must_use]
-    pub fn expand(&self) -> Vec<Vec<String>> {
-        match self {
-            Self::Coding(codings) => {
-                let mut out = Vec::with_capacity(codings.len() + 1);
-                out.push(Vec::new());
-                for coding in codings {
-                    out.push(vec![coding.as_str().to_string()]);
-                }
-                out
-            },
-            Self::ImageFormats(formats) => expand_image_format_subsets(formats),
-            Self::Custom(alts) if alts.is_empty() => vec![Vec::new()],
-            Self::Custom(alts) => alts.clone(),
-        }
-    }
-}
-
-fn expand_image_format_subsets(
-    formats: &[CacheImageFormat],
-) -> Vec<Vec<String>> {
-    let mut sorted = formats.to_vec();
-    sorted.sort();
-    sorted.dedup();
-    let total = 1usize << sorted.len();
-    let mut out = Vec::with_capacity(total);
-    for mask in 0..total {
-        let mut selection = Vec::new();
-        for (idx, fmt) in sorted.iter().enumerate() {
-            if mask & (1 << idx) != 0 {
-                selection.push(fmt.mime_str().to_string());
-            }
-        }
-        out.push(selection);
-    }
-    out
-}
-
-/// One element inside an ordered variant prefix pipeline.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
-pub enum PrefixSegmentSpec {
-    /// Static custom component included in every representation and slice key.
-    Fixed(String),
-    /// Negotiated axis expanded into alternative representation keys.
-    Axis(VariantAxis),
-}
-
-/// Declarative variant-expansion specification for resource lookup and purge.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "mode", content = "pipelines", rename_all = "snake_case")]
-pub enum VariantSpec {
-    /// Full builtin matrix across `CacheCoding::ALL` and sorted subsets of
-    /// `CacheImageFormat::ALL` in both plugin execution orders (109 prefixes).
-    #[default]
-    BuiltinMatrix,
-    /// Explicit ordered pipelines (`Fixed` + `Axis`) derived from a live
-    /// [`Ctx`] or known location configuration(s).
-    Pipelines(Vec<Vec<PrefixSegmentSpec>>),
-}
-
-fn append_ctx_fixed_segments(
-    pipeline: &mut Vec<PrefixSegmentSpec>,
-    fixed: &[String],
-) {
-    for item in fixed {
-        pipeline.push(PrefixSegmentSpec::Fixed(item.clone()));
-    }
-}
-
-fn pipeline_combination_count(pipeline: &[PrefixSegmentSpec]) -> Option<usize> {
-    pipeline.iter().try_fold(1usize, |count, seg| match seg {
-        PrefixSegmentSpec::Fixed(_) => Some(count),
-        PrefixSegmentSpec::Axis(axis) => {
-            let len = match axis {
-                VariantAxis::Coding(c) => c.len() + 1,
-                VariantAxis::ImageFormats(f) => {
-                    1usize.checked_shl(f.len().min(30) as u32)?
-                },
-                VariantAxis::Custom(a) => a.len().max(1),
-            };
-            count.checked_mul(len)
-        },
-    })
-}
-
-fn expand_single_pipeline(pipeline: &[PrefixSegmentSpec]) -> Vec<Vec<String>> {
-    let mut lists = vec![Vec::new()];
-    for seg in pipeline {
-        match seg {
-            PrefixSegmentSpec::Fixed(key) => {
-                for list in &mut lists {
-                    list.push(key.clone());
-                }
-            },
-            PrefixSegmentSpec::Axis(axis) => {
-                let choices = axis.expand();
-                let mut next = Vec::with_capacity(lists.len() * choices.len());
-                for list in lists {
-                    for choice in &choices {
-                        let mut extended = list.clone();
-                        extended.extend_from_slice(choice);
-                        next.push(extended);
-                    }
-                }
-                lists = next;
-            },
-        }
-    }
-    lists
-}
-
-impl VariantSpec {
-    /// Builds a single-pipeline [`VariantSpec`] from ordered segments.
-    #[must_use]
-    pub fn pipeline(segments: Vec<PrefixSegmentSpec>) -> Self {
-        Self::Pipelines(vec![segments])
-    }
-
-    /// Builds a [`VariantSpec`] covering the plain identity slot (`[]`) only.
-    #[must_use]
-    pub fn plain_only() -> Self {
-        Self::Pipelines(vec![Vec::new()])
-    }
-
-    /// Captures the exact [`VariantSpec`] recorded on a live [`Ctx`], falling
-    /// back to the active request's `keys` list when total combinations exceed
-    /// [`MAX_CACHE_VARIANT_COMBINATIONS`].
-    #[must_use]
-    pub fn from_ctx(ctx: &Ctx) -> Self {
-        let Some(cache_info) = ctx.cache.as_deref() else {
-            return Self::plain_only();
-        };
-        let keys = cache_info.keys.as_deref().unwrap_or_default();
-        let variants = cache_info.key_variants.as_deref().unwrap_or_default();
-        let mut pipeline = Vec::new();
-        let mut cursor = 0;
-        for CacheKeyVariant {
-            at,
-            len,
-            alternatives,
-        } in variants
-        {
-            if let Some(fixed) = keys.get(cursor..*at) {
-                append_ctx_fixed_segments(&mut pipeline, fixed);
-            }
-            pipeline.push(PrefixSegmentSpec::Axis(VariantAxis::Custom(
-                (**alternatives).clone(),
-            )));
-            cursor = at.saturating_add(*len).min(keys.len());
-        }
-        if let Some(tail) = keys.get(cursor..) {
-            append_ctx_fixed_segments(&mut pipeline, tail);
-        }
-        if pipeline_combination_count(&pipeline)
-            .is_none_or(|n| n > MAX_CACHE_VARIANT_COMBINATIONS)
-        {
-            tracing::warn!(
-                target: "pingap::core",
-                variants = variants.len(),
-                "too many cache key alternatives, only the key of this request is used"
-            );
-            let mut active = Vec::with_capacity(keys.len());
-            append_ctx_fixed_segments(&mut active, keys);
-            return Self::pipeline(active);
-        }
-        Self::pipeline(pipeline)
-    }
-
-    /// Expands all deduplicated prefix vectors described by this spec (preserving
-    /// order and capping at [`MAX_CACHE_VARIANT_COMBINATIONS`]).
-    #[must_use]
-    pub fn expand_prefixes(&self) -> Vec<Vec<String>> {
-        let coding_all = VariantAxis::Coding(CacheCoding::ALL.to_vec());
-        let image_all =
-            VariantAxis::ImageFormats(CacheImageFormat::ALL.to_vec());
-        let builtin_pipelines;
-        let pipelines: &[Vec<PrefixSegmentSpec>] = match self {
-            Self::BuiltinMatrix => {
-                builtin_pipelines = [
-                    vec![
-                        PrefixSegmentSpec::Axis(coding_all.clone()),
-                        PrefixSegmentSpec::Axis(image_all.clone()),
-                    ],
-                    vec![
-                        PrefixSegmentSpec::Axis(image_all),
-                        PrefixSegmentSpec::Axis(coding_all),
-                    ],
-                ];
-                &builtin_pipelines
-            },
-            Self::Pipelines(list) if list.is_empty() => {
-                return vec![Vec::new()];
-            },
-            Self::Pipelines(list) => list,
-        };
-        let mut seen = AHashSet::new();
-        let mut out = Vec::new();
-        for pipeline in pipelines {
-            if pipeline_combination_count(pipeline)
-                .is_none_or(|n| n > MAX_CACHE_VARIANT_COMBINATIONS)
-            {
-                continue;
-            }
-            for item in expand_single_pipeline(pipeline) {
-                if out.len() >= MAX_CACHE_VARIANT_COMBINATIONS {
-                    return out;
-                }
-                if seen.insert(item.clone()) {
-                    out.push(item);
-                }
-            }
-        }
-        if out.is_empty() {
-            out.push(Vec::new());
-        }
-        out
-    }
-}
-
-#[inline]
-fn is_method_token(seg: &str) -> bool {
-    matches!(
-        seg,
-        "GET"
-            | "HEAD"
-            | "POST"
-            | "PUT"
-            | "DELETE"
-            | "OPTIONS"
-            | "PATCH"
-            | "CONNECT"
-            | "TRACE"
-            | "PURGE"
-            | "PROPFIND"
-            | "PROPPATCH"
-            | "MKCOL"
-            | "COPY"
-            | "MOVE"
-            | "LOCK"
-            | "UNLOCK"
-            | "REPORT"
-            | "SEARCH"
-            | "QUERY"
-    )
-}
-
-#[inline]
-fn is_valid_bracketed_ipv6(host: &str) -> bool {
-    let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
-    else {
-        return false;
-    };
-    !inner.is_empty()
-        && inner.contains(':')
-        && !inner.contains(['[', ']', ' ', ',', ';'])
-}
-
-#[inline]
-fn valid_target_host(tail: &str) -> Option<&str> {
-    if tail.is_empty() {
-        return None;
-    }
-    let (host, has_slash) = match tail.find(['/', '?']) {
-        Some(idx) => (&tail[..idx], tail.as_bytes()[idx] == b'/'),
-        None => (tail, false),
-    };
-    if host.is_empty() {
-        return has_slash.then_some(host);
-    }
-    if host.starts_with('[') || host.ends_with(']') {
-        return is_valid_bracketed_ipv6(host).then_some(host);
-    }
-    (!host.contains([':', '[', ']', ' ', ',', ';'])).then_some(host)
-}
-
-#[inline]
-fn is_strong_target_host(host: &str) -> bool {
-    host.contains('.')
-        || host.starts_with('[')
-        || host.eq_ignore_ascii_case("localhost")
-}
-
-#[inline]
-fn parse_slice_prefix(rest: &str, rest_start: usize) -> (u8, usize, u32) {
-    if rest.starts_with(SLICE_SLOT_PREFIX)
-        && let Some((seg, _)) = rest.split_once(':')
-        && let Some(slot) = SliceSlot::parse_prefixed(seg)
-    {
-        let base_start = rest_start + seg.len() + 1;
-        let kind = match slot {
-            SliceSlot::Manifest => KIND_SLICE_MANIFEST,
-            SliceSlot::Segment { .. } => KIND_SLICE_SEGMENT,
-        };
-        return (kind, base_start, base_start as u32);
-    }
-    (KIND_REPRESENTATION, rest_start, 0)
-}
-
-fn find_method_offsets(primary: &str, scan_start: usize) -> Option<(u32, u32)> {
-    let mut fallback: Option<(usize, u32, u32)> = None;
-    let mut pos = scan_start;
-    while let Some((seg, tail)) = primary[pos..].split_once(':') {
-        let next_pos = pos + seg.len() + 1;
-        if let Some(host) = is_method_token(seg)
-            .then(|| valid_target_host(tail))
-            .flatten()
-        {
-            let m_start = pos as u32;
-            let m_end = (pos + seg.len()) as u32;
-            if is_strong_target_host(host)
-                && !fallback
-                    .is_some_and(|(p, _, _)| primary[p..pos].contains('?'))
-            {
-                return Some((m_start, m_end));
-            }
-            fallback.get_or_insert((pos, m_start, m_end));
-        }
-        pos = next_pos;
-    }
-    fallback.map(|(_, m_start, m_end)| (m_start, m_end))
-}
-
-/// Pre-parsed byte offsets into a primary cache key string
-/// (`"{namespace}{prefix_keys:}{METHOD}:{host}{path}[?{query}]"`).
-///
-/// Parsed once at metadata index insertion so prefix, exact-target, and slice
-/// membership checks execute in `O(1)` slice comparisons without re-scanning.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct PrimaryKeyOffsets {
-    method_start: u32,
-    method_end: u32,
-    target_start: u32,
-    slice_base_rest_start: u32,
-    kind: u8,
-}
-
-impl PrimaryKeyOffsets {
-    /// Parses byte offsets of `primary` within `namespace`.
-    #[must_use]
-    pub fn parse(namespace: &str, primary: &str) -> Self {
-        if primary.is_empty() || primary.len() > u32::MAX as usize {
-            return Self::default();
-        }
-        let rest_start = if primary.starts_with(namespace) {
-            namespace.len()
-        } else {
-            0
-        };
-        let (kind, scan_start, slice_base_rest_start) =
-            parse_slice_prefix(&primary[rest_start..], rest_start);
-        let Some((method_start, method_end)) =
-            find_method_offsets(primary, scan_start)
-        else {
-            return Self::default();
-        };
-        Self {
-            method_start,
-            method_end,
-            target_start: method_end + 1,
-            slice_base_rest_start,
-            kind,
-        }
-    }
-
-    /// Returns `true` when `primary` parsed as a valid key structure.
-    #[inline]
-    #[must_use]
-    pub const fn is_valid(self) -> bool {
-        self.kind != KIND_INVALID
-    }
-
-    /// Returns `true` when `primary` addresses a `slice=meta` or `slice={start}-{end}` entry.
-    #[inline]
-    #[must_use]
-    pub const fn is_slice(self) -> bool {
-        matches!(self.kind, KIND_SLICE_MANIFEST | KIND_SLICE_SEGMENT)
-    }
-
-    /// Returns `true` when `primary` addresses a `slice=meta` manifest entry.
-    #[inline]
-    #[must_use]
-    pub const fn is_slice_manifest(self) -> bool {
-        self.kind == KIND_SLICE_MANIFEST
-    }
-
-    /// Returns the `{METHOD}` slice in `O(1)`.
-    #[inline]
-    #[must_use]
-    pub fn method(self, primary: &str) -> Option<&str> {
-        if !self.is_valid() {
-            return None;
-        }
-        primary.get(self.method_start as usize..self.method_end as usize)
-    }
-
-    /// Returns `{normalized_host}{path}[?{settled_query}]` in `O(1)`.
-    #[inline]
-    #[must_use]
-    pub fn target(self, primary: &str) -> Option<&str> {
-        if !self.is_valid() {
-            return None;
-        }
-        primary.get(self.target_start as usize..)
-    }
-
-    /// Returns `{base_rest}` following `slice=meta:` or `slice={start}-{end}:` in `O(1)`.
-    #[inline]
-    #[must_use]
-    pub fn slice_base_rest(self, primary: &str) -> Option<&str> {
-        if !self.is_slice() {
-            return None;
-        }
-        primary.get(self.slice_base_rest_start as usize..)
-    }
-
-    /// Returns whether this entry (representation or slice) matches `(target_ns, host_and_prefix)`.
-    #[inline]
-    #[must_use]
-    pub fn matches_prefix(
-        self,
-        entry_ns: &str,
-        primary: &str,
-        target_ns: &str,
-        host_and_prefix: &str,
-    ) -> bool {
-        entry_ns == target_ns
-            && !host_and_prefix.is_empty()
-            && self
-                .target(primary)
-                .is_some_and(|t| t.starts_with(host_and_prefix))
-    }
-
-    /// Returns whether this non-slice entry matches `(target_ns, method_filter, target)`.
-    #[inline]
-    #[must_use]
-    pub fn matches_exact_representation(
-        self,
-        entry_ns: &str,
-        primary: &str,
-        target_ns: &str,
-        method_filter: Option<&str>,
-        target: &str,
-    ) -> bool {
-        if entry_ns != target_ns || target.is_empty() || self.is_slice() {
-            return false;
-        }
-        method_filter.is_none_or(|m| self.method(primary) == Some(m))
-            && self.target(primary) == Some(target)
-    }
-
-    /// Returns whether this entry is a `Cache Slice` manifest or segment of `base_primary`.
-    #[inline]
-    #[must_use]
-    pub fn is_slice_of_base(
-        self,
-        entry_ns: &str,
-        primary: &str,
-        target_ns: &str,
-        base_primary: &str,
-    ) -> bool {
-        if entry_ns != target_ns || base_primary.is_empty() {
-            return false;
-        }
-        let Some(base_rest) = base_primary.strip_prefix(target_ns) else {
-            return false;
-        };
-        self.slice_base_rest(primary) == Some(base_rest)
     }
 }
 
@@ -1559,189 +945,107 @@ mod tests {
     }
 
     #[test]
-    fn test_variant_spec_builtin_matrix_includes_png_and_jpeg() {
-        let matrix = VariantSpec::BuiltinMatrix.expand_prefixes();
-        // 16 image subsets x 4 codings in both orders deduplicated = 109.
-        assert_eq!(109, matrix.len());
-        assert!(matrix[0].is_empty());
-        assert!(matrix.contains(&vec!["image/png".to_string()]));
-        assert!(matrix.contains(&vec!["image/jpeg".to_string()]));
-        assert!(matrix.contains(&vec![
-            "br".to_string(),
-            "image/jpeg".to_string(),
-            "image/png".to_string(),
-        ]));
-        assert!(
-            matrix
-                .contains(&vec!["image/png".to_string(), "zstd".to_string(),])
+    fn test_cache_resource_keyspace_from_ctx_strips_variants() {
+        let req = {
+            let mut r =
+                RequestHeader::build("GET", b"/media/img?b=2&utm=x&a=1", None)
+                    .unwrap();
+            r.insert_header("Host", "CDN.Example.com:8443").unwrap();
+            r.insert_header("X-Region", "us-east:1").unwrap();
+            r
+        };
+
+        // Returns None when ctx.cache is unset.
+        assert_eq!(
+            None,
+            CacheResourceKeyspace::from_ctx(&Ctx::default(), &req)
         );
 
-        let mut unique = AHashSet::new();
-        for item in &matrix {
-            assert!(unique.insert(item.clone()), "duplicate {item:?}");
+        let mut ctx = Ctx::default();
+        ctx.push_cache_key("fixed-head".to_string());
+        ctx.push_cache_key_variant(
+            vec!["br".to_string()],
+            Arc::new(vec![
+                vec![],
+                vec!["br".to_string()],
+                vec!["gzip".to_string()],
+            ]),
+        );
+        ctx.push_cache_key("fixed-mid".to_string());
+        ctx.push_cache_key_variant(
+            vec!["image/webp".to_string()],
+            Arc::new(vec![vec![], vec!["image/webp".to_string()]]),
+        );
+        ctx.push_cache_key("fixed-tail".to_string());
+        {
+            let cache = ctx.cache.as_mut().unwrap();
+            cache.namespace = Some("ns:".to_string());
+            cache.key_headers = Some(Arc::new(vec!["x-region".to_string()]));
+            cache.query_rule =
+                Some(Arc::new(CacheQueryRule::Ignore(vec!["utm".to_string()])));
         }
+
+        let ks = CacheResourceKeyspace::from_ctx(&ctx, &req).unwrap();
+        assert_eq!("ns:", ks.namespace());
+        assert_eq!(&["fixed-head", "fixed-mid", "fixed-tail"], ks.fixed_keys());
+        assert_eq!(&["us-east%3A1"], ks.header_keys());
+        assert_eq!("cdn.example.com/media/img?a=1&b=2", ks.target().as_str());
+        assert_eq!(
+            Some(
+                "ns:fixed-head:fixed-mid:fixed-tail:us-east%3A1:GET:cdn.example.com/media/img?a=1&b=2"
+            ),
+            ks.plain_representation_key("GET").primary_key_str()
+        );
+        assert_eq!(
+            Some(
+                "ns:slice=meta:fixed-head:fixed-mid:fixed-tail:us-east%3A1:GET:cdn.example.com/media/img?a=1&b=2"
+            ),
+            ks.slice_key(SliceSlot::Manifest).primary_key_str()
+        );
     }
 
     #[test]
-    fn test_primary_key_offsets_and_matching() {
-        let p_std = "nsGET:a.com/blog/post";
-        let o_std = PrimaryKeyOffsets::parse("ns", p_std);
-        assert_eq!(Some("GET"), o_std.method(p_std));
-        assert_eq!(Some("a.com/blog/post"), o_std.target(p_std));
-        assert!(!o_std.is_slice());
-        assert!(o_std.matches_prefix("ns", p_std, "ns", "a.com/blog/"));
-
-        let p_ipv6 = "nsUS:GET:[::1]/blog/post";
-        let o_ipv6 = PrimaryKeyOffsets::parse("ns", p_ipv6);
-        assert_eq!(Some("GET"), o_ipv6.method(p_ipv6));
-        assert_eq!(Some("[::1]/blog/post"), o_ipv6.target(p_ipv6));
-        assert!(o_ipv6.matches_prefix("ns", p_ipv6, "ns", "[::1]/blog/"));
-
-        let p_adv = "nsGET:a.com/other?next=GET:a.com/blog/post";
-        let o_adv = PrimaryKeyOffsets::parse("ns", p_adv);
-        assert!(!o_adv.matches_prefix("ns", p_adv, "ns", "a.com/blog/"));
-
-        let p_slice = "nsslice=meta:custom:GET:a.com/file.bin";
-        let o_slice = PrimaryKeyOffsets::parse("ns", p_slice);
-        assert!(o_slice.is_slice());
-        assert!(o_slice.is_slice_manifest());
+    fn test_extract_map_header_key_slots_host_fallback() {
         assert_eq!(
-            Some("custom:GET:a.com/file.bin"),
-            o_slice.slice_base_rest(p_slice)
-        );
-        assert!(o_slice.is_slice_of_base(
-            "ns",
-            p_slice,
-            "ns",
-            "nscustom:GET:a.com/file.bin"
-        ));
-        assert!(!o_slice.matches_exact_representation(
-            "ns",
-            p_slice,
-            "ns",
-            None,
-            "a.com/file.bin"
-        ));
-
-        let invalid = PrimaryKeyOffsets::parse("ns", "nsslice=meta");
-        assert!(!invalid.is_valid());
-        assert!(!invalid.is_slice());
-
-        // Uppercase header/custom prefix before a `/` slot or unclosed `[`
-        // must not hijack method/target parsing.
-        let p_country = "nsUS:text/html:GET:shop.example.com/a";
-        let o_country = PrimaryKeyOffsets::parse("ns", p_country);
-        assert_eq!(Some("GET"), o_country.method(p_country));
-        assert_eq!(Some("shop.example.com/a"), o_country.target(p_country));
-        assert!(o_country.matches_prefix(
-            "ns",
-            p_country,
-            "ns",
-            "shop.example.com/"
-        ));
-        assert!(!o_country.matches_prefix("ns", p_country, "ns", "text/html"));
-
-        let p_bracket = "nsMOBILE:[v1:GET:shop.example.com/a";
-        let o_bracket = PrimaryKeyOffsets::parse("ns", p_bracket);
-        assert_eq!(Some("GET"), o_bracket.method(p_bracket));
-        assert_eq!(Some("shop.example.com/a"), o_bracket.target(p_bracket));
-
-        // Header value matching an HTTP method followed by a `/` header slot
-        // must resolve the later real method + host, while paths containing
-        // `:GET:` after the host's `/` must keep the outer method + target.
-        let p_method_hdr = "nsGET:text/html:OPTIONS:shop.example.com/api";
-        let o_method_hdr = PrimaryKeyOffsets::parse("ns", p_method_hdr);
-        assert_eq!(Some("OPTIONS"), o_method_hdr.method(p_method_hdr));
-        assert_eq!(
-            Some("shop.example.com/api"),
-            o_method_hdr.target(p_method_hdr)
+            Vec::<String>::new(),
+            extract_map_header_key_slots(None, Some("a.com"), None)
         );
 
-        let p_wiki = "nsGET:shop.example.com/wiki/Category:GET:started/intro";
-        let o_wiki = PrimaryKeyOffsets::parse("ns", p_wiki);
-        assert_eq!(Some("GET"), o_wiki.method(p_wiki));
+        let keys = vec!["Host".to_string(), "X-Tenant".to_string()];
+
+        // Falls back to `raw_host` when `Host` is absent from the map, and
+        // escapes `:` / `%` in extracted values.
+        let map_no_host = BTreeMap::from([(
+            "x-tenant".to_string(),
+            "acme:prod%1".to_string(),
+        )]);
         assert_eq!(
-            Some("shop.example.com/wiki/Category:GET:started/intro"),
-            o_wiki.target(p_wiki)
+            vec!["a.com%3A8080".to_string(), "acme%3Aprod%251".to_string()],
+            extract_map_header_key_slots(
+                Some(&map_no_host),
+                Some("a.com:8080"),
+                Some(&keys),
+            )
         );
 
-        let p_local_wiki = "nsGET:localhost/wiki/Category:GET:started/intro";
-        let o_local_wiki = PrimaryKeyOffsets::parse("ns", p_local_wiki);
-        assert_eq!(Some("GET"), o_local_wiki.method(p_local_wiki));
+        // Explicit `Host` in map takes precedence over `raw_host` (case-insensitive).
+        let map_with_host = BTreeMap::from([
+            ("HOST".to_string(), "override.example:443".to_string()),
+            ("X-TENANT".to_string(), "beta".to_string()),
+        ]);
         assert_eq!(
-            Some("localhost/wiki/Category:GET:started/intro"),
-            o_local_wiki.target(p_local_wiki)
+            vec!["override.example%3A443".to_string(), "beta".to_string()],
+            extract_map_header_key_slots(
+                Some(&map_with_host),
+                Some("fallback.example"),
+                Some(&keys),
+            )
         );
 
-        let p_backend_query = "nsGET:backend/other?next=GET:a.com/blog/post";
-        let o_backend_query = PrimaryKeyOffsets::parse("ns", p_backend_query);
-        assert_eq!(Some("GET"), o_backend_query.method(p_backend_query));
+        // Missing every configured header returns empty Vec rather than empty slots.
         assert_eq!(
-            Some("backend/other?next=GET:a.com/blog/post"),
-            o_backend_query.target(p_backend_query)
-        );
-
-        // Hostless, slashless, bracketed IPv6, malformed brackets, and WebDAV/QUERY methods.
-        let p_hostless = "cluster-nsGET:/assets/app.js";
-        let o_hostless = PrimaryKeyOffsets::parse("cluster-ns", p_hostless);
-        assert_eq!(Some("GET"), o_hostless.method(p_hostless));
-        assert_eq!(Some("/assets/app.js"), o_hostless.target(p_hostless));
-
-        let p_no_slash = "nsGET:shop.example.com";
-        let o_no_slash = PrimaryKeyOffsets::parse("ns", p_no_slash);
-        assert_eq!(Some("GET"), o_no_slash.method(p_no_slash));
-        assert_eq!(Some("shop.example.com"), o_no_slash.target(p_no_slash));
-
-        let p_ipv6_no_slash = "nsGET:[::1]";
-        let o_ipv6_no_slash = PrimaryKeyOffsets::parse("ns", p_ipv6_no_slash);
-        assert_eq!(Some("GET"), o_ipv6_no_slash.method(p_ipv6_no_slash));
-        assert_eq!(Some("[::1]"), o_ipv6_no_slash.target(p_ipv6_no_slash));
-
-        assert!(!PrimaryKeyOffsets::parse("ns", "nsGET:[v1]/a").is_valid());
-        assert!(
-            !PrimaryKeyOffsets::parse("ns", "nsGET:[::1][::2]/a").is_valid()
-        );
-        assert!(!PrimaryKeyOffsets::parse("ns", "nsGET:").is_valid());
-        assert!(!PrimaryKeyOffsets::parse("ns", "nsGET:?a=1").is_valid());
-        assert!(!PrimaryKeyOffsets::parse("ns", "nsFOO:a.com/a").is_valid());
-
-        for method in [
-            "GET",
-            "HEAD",
-            "POST",
-            "PUT",
-            "DELETE",
-            "OPTIONS",
-            "PATCH",
-            "CONNECT",
-            "TRACE",
-            "PURGE",
-            "PROPFIND",
-            "PROPPATCH",
-            "MKCOL",
-            "COPY",
-            "MOVE",
-            "LOCK",
-            "UNLOCK",
-            "REPORT",
-            "SEARCH",
-            "QUERY",
-        ] {
-            let key = format!("nsUS:{method}:a.com/x");
-            let parsed = PrimaryKeyOffsets::parse("ns", &key);
-            assert_eq!(Some(method), parsed.method(&key), "{method}");
-            assert_eq!(Some("a.com/x"), parsed.target(&key), "{method}");
-        }
-
-        let p_slice_pfx = "nsslice=0-99:US:text/html:GET:shop.example.com/a";
-        let o_slice_pfx = PrimaryKeyOffsets::parse("ns", p_slice_pfx);
-        assert!(o_slice_pfx.is_slice());
-        assert!(!o_slice_pfx.is_slice_manifest());
-        assert_eq!(Some("GET"), o_slice_pfx.method(p_slice_pfx));
-        assert_eq!(Some("shop.example.com/a"), o_slice_pfx.target(p_slice_pfx));
-        assert_eq!(
-            Some("US:text/html:GET:shop.example.com/a"),
-            o_slice_pfx.slice_base_rest(p_slice_pfx)
+            Vec::<String>::new(),
+            extract_map_header_key_slots(None, None, Some(&keys))
         );
     }
 }

@@ -1,73 +1,23 @@
 import {
-  LoaderCircle,
-  UnfoldVertical,
-  FoldVertical,
-  CircleHelp,
-  RotateCcw,
-  GitCompare,
   AlertTriangle,
+  FoldVertical,
+  GitCompare,
+  LoaderCircle,
+  RotateCcw,
+  UnfoldVertical,
 } from "lucide-react";
+import React from "react";
+import { type FieldValues, type Resolver, useForm } from "react-hook-form";
+import { useTranslation } from "react-i18next";
+import { Link, useBlocker } from "react-router-dom";
+import { toast } from "sonner";
+import { z } from "zod";
+import { useShallow } from "zustand/react/shallow";
+import { zodResolver } from "@hookform/resolvers/zod";
 import { ConfigConflictDialog } from "@/components/config-conflict-dialog";
 import { ConfigDiffDialog } from "@/components/config-diff-dialog";
+import { ExFormFieldControl } from "@/components/ex-form-field";
 import { HoldDeleteButton } from "@/components/hold-delete-button";
-import type { EntityReference } from "@/helpers/config-relations";
-import useConfigState, {
-  type ConfigConflictDetail,
-  type ConfigDiffResult,
-  isConfigConflictError,
-} from "@/states/config";
-import { PluginCategoryPicker } from "@/components/plugin-category-picker";
-import { Input } from "@/components/ui/input";
-import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
-import { Label } from "@/components/ui/label";
-import { Textarea } from "@/components/ui/textarea";
-import { toast } from "sonner";
-import { cn } from "@/lib/utils";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
-import {
-  Form,
-  FormControl,
-  FormItem,
-  FormLabel,
-  FormMessage,
-  FormField,
-} from "@/components/ui/form";
-import { zodResolver } from "@hookform/resolvers/zod";
-import { type FieldValues, type Resolver, useForm } from "react-hook-form";
-import { z } from "zod";
-import { MultiSelect } from "@/components/multi-select";
-import { Button } from "@/components/ui/button";
-import React from "react";
-import { useTranslation } from "react-i18next";
-import HTTPError from "@/helpers/http-error";
-import { formatError } from "@/helpers/util";
-import { KvInputs } from "@/components/kv-inputs";
-import { SortCheckboxs } from "@/components/sort-checkboxs";
-import { ExFormOption, ExFormItemCategory } from "@/constants";
-import { Inputs } from "@/components/inputs";
-import { CombinedAuths } from "@/components/combined-auths";
-import {
-  Popover,
-  PopoverContent,
-  PopoverTrigger,
-} from "@/components/ui/popover";
-import { InputSelect } from "./input_select";
-import { useIsMobile } from "@/hooks/use-mobile";
-import useBasicState from "@/states/basic";
-import useUiModeState, { resolveEffectiveUiMode } from "@/states/ui-mode";
-import { useShallow } from "zustand/react/shallow";
-import {
-  Tooltip,
-  TooltipContent,
-  TooltipTrigger,
-} from "@/components/ui/tooltip";
-import { Link, useBlocker } from "react-router-dom";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -78,34 +28,31 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
-
-function getOption(
-  value: string | number | boolean | null | undefined,
-  options?: ExFormOption[],
-) {
-  const found = options?.find((item) => {
-    if (item.value == value) {
-      return true;
-    }
-    return false;
-  });
-  if (!found) {
-    return "";
-  }
-  return found.option;
-}
-function getOptionValue(option: string, options?: ExFormOption[]) {
-  const found = options?.find((item) => {
-    if (item.option == option) {
-      return true;
-    }
-    return false;
-  });
-  if (!found) {
-    return null;
-  }
-  return found.value;
-}
+import { Button } from "@/components/ui/button";
+import { Form } from "@/components/ui/form";
+import {
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+} from "@/components/ui/popover";
+import { ExFormItemCategory, type ExFormOption } from "@/constants";
+import type { EntityReference } from "@/helpers/config-relations";
+import {
+  findMatchingFieldFromErrorMessage,
+  isFieldEqual,
+  toFormFieldValue,
+} from "@/helpers/ex-form-utils";
+import HTTPError from "@/helpers/http-error";
+import { formatError } from "@/helpers/util";
+import { useIsMobile } from "@/hooks/use-mobile";
+import { cn } from "@/lib/utils";
+import useBasicState from "@/states/basic";
+import useConfigState, {
+  isConfigConflictError,
+  type ConfigConflictDetail,
+  type ConfigDiffResult,
+} from "@/states/config";
+import useUiModeState, { resolveEffectiveUiMode } from "@/states/ui-mode";
 
 export interface ExFormItem {
   name: string;
@@ -137,177 +84,6 @@ export interface ExFormItem {
   /** Allow KV_LIST rows with a non-empty key and empty value to be treated as complete. */
   optionalValue?: boolean;
   defaultValue: string[] | string | number | boolean | null | undefined;
-}
-
-function isUnsetValue(value: unknown): boolean {
-  return value === undefined || value === null || value === "";
-}
-
-function isFieldEqual(a: unknown, b: unknown): boolean {
-  if (Object.is(a, b)) {
-    return true;
-  }
-  if (isUnsetValue(a) && isUnsetValue(b)) {
-    return true;
-  }
-  if (
-    (a == null && Array.isArray(b) && b.length === 0) ||
-    (b == null && Array.isArray(a) && a.length === 0)
-  ) {
-    return true;
-  }
-  if (Array.isArray(a) && Array.isArray(b)) {
-    if (a.length !== b.length) {
-      return false;
-    }
-    for (let i = 0; i < a.length; i += 1) {
-      if (!isFieldEqual(a[i], b[i])) {
-        return false;
-      }
-    }
-    return true;
-  }
-  if (
-    a !== null &&
-    b !== null &&
-    typeof a === "object" &&
-    typeof b === "object" &&
-    !Array.isArray(a) &&
-    !Array.isArray(b)
-  ) {
-    const objA = a as Record<string, unknown>;
-    const objB = b as Record<string, unknown>;
-    const keys = new Set([...Object.keys(objA), ...Object.keys(objB)]);
-    for (const k of keys) {
-      if (!isFieldEqual(objA[k], objB[k])) {
-        return false;
-      }
-    }
-    return true;
-  }
-  return false;
-}
-
-function toFormFieldValue(
-  category: ExFormItemCategory | undefined,
-  value: unknown,
-): unknown {
-  if (value == null) {
-    switch (category) {
-      case ExFormItemCategory.NUMBER:
-      case ExFormItemCategory.TEXTAREA:
-      case ExFormItemCategory.PASSWORD:
-      case ExFormItemCategory.TEXT:
-        return "";
-      default:
-        return value;
-    }
-  }
-  if (category === ExFormItemCategory.NUMBER) {
-    return String(value);
-  }
-  return value;
-}
-
-function FieldLabel({
-  label,
-  tips,
-  restartRequired,
-}: {
-  label: string;
-  tips?: string;
-  restartRequired?: boolean;
-}) {
-  const { t } = useTranslation();
-  const [pinnedOpen, setPinnedOpen] = React.useState(false);
-
-  if (!tips && !restartRequired) {
-    return <FormLabel>{label}</FormLabel>;
-  }
-  // Keep the help control outside <FormLabel> so it is not folded into the
-  // input's accessible name ("Threads Help"). Click/tap pins inline text so
-  // mobile/touch users can read guidance while typing.
-  return (
-    <div>
-      <div className="flex flex-wrap items-center gap-1.5">
-        <FormLabel className="!mt-0">{label}</FormLabel>
-        {restartRequired && (
-          <span className="inline-flex items-center rounded border border-warn/35 bg-warn/12 px-1.5 py-0.5 text-[10.5px] leading-none font-medium text-warn">
-            {t("restartRequiredBadge", { defaultValue: "Restart required" })}
-          </span>
-        )}
-        {tips && (
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <button
-                type="button"
-                aria-expanded={pinnedOpen}
-                className={cn(
-                  "inline-flex size-4 shrink-0 cursor-help items-center justify-center rounded-sm outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring",
-                  pinnedOpen
-                    ? "text-primary"
-                    : "text-muted-foreground hover:text-foreground",
-                )}
-                aria-label={t("helpLabel", { defaultValue: "Help" })}
-                onClick={(e) => {
-                  e.preventDefault();
-                  setPinnedOpen((prev) => !prev);
-                }}
-              >
-                <CircleHelp className="size-3.5" strokeWidth={1.8} />
-              </button>
-            </TooltipTrigger>
-            <TooltipContent
-              side="top"
-              className="max-w-xs border border-border bg-popover text-xs leading-relaxed text-popover-foreground shadow-md"
-            >
-              {tips}
-            </TooltipContent>
-          </Tooltip>
-        )}
-      </div>
-      {tips && pinnedOpen && (
-        <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-          {tips}
-        </p>
-      )}
-    </div>
-  );
-}
-
-function PresetChips({
-  presets,
-  currentValue,
-  onPick,
-}: {
-  presets: { label: string; value: string }[];
-  currentValue?: string | string[];
-  onPick: (value: string) => void;
-}) {
-  return (
-    <div className="flex flex-wrap items-center gap-1.5 pt-1">
-      {presets.map((preset) => {
-        const active = Array.isArray(currentValue)
-          ? currentValue.includes(preset.value)
-          : currentValue === preset.value;
-        return (
-          <button
-            key={`${preset.label}-${preset.value}`}
-            type="button"
-            onClick={() => onPick(preset.value)}
-            className={cn(
-              "machine cursor-pointer rounded border px-2 py-0.5 text-[11px] transition-[color,background-color,border-color,transform] duration-150 ease-out active:scale-[0.98]",
-              active
-                ? "border-primary/50 bg-primary/10 text-foreground"
-                : "border-border bg-surface-subtle text-muted-foreground hover:border-primary/45 hover:text-foreground",
-            )}
-          >
-            {preset.label}
-          </button>
-        );
-      })}
-    </div>
-  );
 }
 
 export interface ExFormHandle {
@@ -353,8 +129,6 @@ export function ExForm({
 }: ExFormProps) {
   const { t } = useTranslation();
   const isMobile = useIsMobile();
-  // An account that may not change anything has no use for the buttons
-  // that do.
   const [basicInfo, restartProcess, fetchBasicInfo] = useBasicState(
     useShallow((state) => [state.data, state.restart, state.fetch]),
   );
@@ -466,7 +240,6 @@ export function ExForm({
   }, []);
   const resolvedTier: "narrow" | "compact" | "wide" =
     widthTier ?? (isMobile ? "narrow" : "wide");
-  // One column on phones or narrow split panes (<640px) so fields stay readable.
   const effectiveCols = resolvedTier === "narrow" ? 1 : cols;
   const gridGapXClass =
     resolvedTier === "compact" ? "gap-x-4" : "gap-x-6 lg:gap-x-8";
@@ -497,9 +270,6 @@ export function ExForm({
     if (readOnly) {
       return;
     }
-    // Compute from a ref so rapid edits never race on a stale closure, while
-    // keeping sibling state setters and `onValueChange` outside any state
-    // updater (React 19 forbids cross-component updates during render).
     const nextValues = { ...updatedValuesRef.current };
     if (isFieldEqual(originalValues[key], value)) {
       delete nextValues[key];
@@ -563,13 +333,8 @@ export function ExForm({
   }));
   const dirty = !readOnly && updatedCount > 0;
   const stickyFooter = !readOnly && (dirty || hasIncompleteKv);
-  // Saving and removing navigate on their way out (to the saved entity, or back
-  // to the list). Those redirects run before the dirty count is cleared, so the
-  // guard has to know to stand down for them. A ref, because useBlocker reads it
-  // at navigation time rather than at render time.
   const leavingOnPurpose = React.useRef(false);
 
-  // Closing the tab or reloading: the browser shows its own confirmation.
   React.useEffect(() => {
     if (!dirty) {
       return;
@@ -579,7 +344,6 @@ export function ExForm({
     return () => window.removeEventListener("beforeunload", confirmClose);
   }, [dirty]);
 
-  // Navigating inside the app: react-router hands us the decision.
   const blocker = useBlocker(
     ({ currentLocation, nextLocation }) =>
       dirty &&
@@ -687,7 +451,6 @@ export function ExForm({
     return true;
   };
 
-  // 2. Define a submit handler.
   async function onSubmit(
     knownDiff?: ConfigDiffResult | null,
   ): Promise<boolean> {
@@ -727,14 +490,7 @@ export function ExForm({
         (err instanceof HTTPError && err.status === 400) ||
         !(err instanceof HTTPError)
       ) {
-        const matched = [...items]
-          .sort((a, b) => b.name.length - a.name.length)
-          .find((item) => {
-            const escaped = item.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-            return new RegExp(
-              `(?<![a-zA-Z0-9_])${escaped}(?![a-zA-Z0-9_])`,
-            ).test(message);
-          });
+        const matched = findMatchingFieldFromErrorMessage(items, message);
         if (matched) {
           focusFieldByName(matched.name);
         }
@@ -940,10 +696,8 @@ export function ExForm({
   let currentSectionTitle: string | undefined;
 
   items.map((item, index) => {
-    if (defaultShow > 0) {
-      if (index > showCount - 1) {
-        return;
-      }
+    if (defaultShow > 0 && index > showCount - 1) {
+      return;
     }
 
     let group = sectionGroups[sectionGroups.length - 1];
@@ -978,570 +732,27 @@ export function ExForm({
       : Object.prototype.hasOwnProperty.call(overrideDefaults, item.name)
         ? overrideDefaults[item.name]
         : item.defaultValue;
-    const field = (
-      <div
+
+    group.fields.push(
+      <ExFormFieldControl
         key={item.name}
-        data-field-name={item.name}
-        className={cn("min-w-0", fieldClass)}
-      >
-        <FormField
-          name={item.name}
-          control={form.control}
-          render={({ field }) => {
-            switch (item.category) {
-              case ExFormItemCategory.PLUGIN_CATEGORY: {
-                const selectedValue =
-                  (field.value as string | undefined) ??
-                  (effectiveDefaultValue as string) ??
-                  "";
-                return (
-                  <FormItem>
-                    <FieldLabel
-                      label={item.label}
-                      tips={item.tips}
-                      restartRequired={item.restartRequired}
-                    />
-                    <FormControl>
-                      <PluginCategoryPicker
-                        options={item.options || []}
-                        disabled={fieldReadOnly}
-                        value={selectedValue}
-                        onChange={(value) => {
-                          if (fieldReadOnly) {
-                            return;
-                          }
-                          form.setValue(item.name, value, {
-                            shouldValidate: form.formState.isSubmitted,
-                          });
-                          setUpdated(item.name, value);
-                        }}
-                      />
-                    </FormControl>
-                    <FormMessage />
-                  </FormItem>
-                );
-              }
-              case ExFormItemCategory.RADIOS: {
-                const rawValue =
-                  field.value !== undefined
-                    ? field.value
-                    : effectiveDefaultValue;
-                const selectedOption =
-                  getOption(
-                    rawValue as string | number | boolean | null | undefined,
-                    item.options,
-                  ) || "";
-                const radios = item.options?.map(
-                  (opt: ExFormOption, index: number) => {
-                    const id = `${item.name}-${index}`;
-                    const checked = selectedOption === opt.option;
-                    return (
-                      <Label
-                        key={id}
-                        htmlFor={id}
-                        className={cn(
-                          "inline-flex cursor-pointer items-center gap-2 rounded-md border px-3 py-1.5 text-[13px] font-normal transition-[color,background-color,border-color,transform] duration-150 ease-out active:scale-[0.98]",
-                          checked
-                            ? "border-primary/60 bg-primary/[0.06] font-medium text-foreground"
-                            : "border-border bg-card text-muted-foreground hover:border-foreground/25 hover:text-foreground",
-                          fieldReadOnly && "pointer-events-none opacity-60",
-                        )}
-                      >
-                        <RadioGroupItem value={opt.option} id={id} />
-                        <span>{opt.label}</span>
-                      </Label>
-                    );
-                  },
-                );
-                return (
-                  <FormItem>
-                    <FieldLabel
-                      label={item.label}
-                      tips={item.tips}
-                      restartRequired={item.restartRequired}
-                    />
-                    <FormControl>
-                      <RadioGroup
-                        disabled={fieldReadOnly}
-                        value={selectedOption}
-                        className="flex flex-wrap items-center gap-2 pt-1.5"
-                        onValueChange={(option) => {
-                          if (fieldReadOnly) {
-                            return;
-                          }
-                          const value = getOptionValue(option, item.options);
-                          form.setValue(item.name, value, {
-                            shouldValidate: form.formState.isSubmitted,
-                          });
-                          setUpdated(item.name, value);
-                        }}
-                      >
-                        {radios}
-                      </RadioGroup>
-                    </FormControl>
-                    <FormMessage />
-                  </FormItem>
-                );
-              }
-              case ExFormItemCategory.MULTI_SELECT: {
-                const options = item.options?.map((opt) => {
-                  return {
-                    value: opt.option,
-                    label: opt.label,
-                  };
-                });
-
-                return (
-                  <FormItem>
-                    <FieldLabel
-                      label={item.label}
-                      tips={item.tips}
-                      restartRequired={item.restartRequired}
-                    />
-                    <FormControl>
-                      <MultiSelect
-                        disabled={fieldReadOnly}
-                        defaultValue={(effectiveDefaultValue || []) as string[]}
-                        options={options || []}
-                        onValueChange={(values) => {
-                          if (fieldReadOnly) {
-                            return;
-                          }
-                          form.setValue(item.name, values, {
-                            shouldValidate: form.formState.isSubmitted,
-                          });
-                          setUpdated(item.name, values);
-                        }}
-                        placeholder={item.placeholder}
-                      />
-                    </FormControl>
-                    <FormMessage />
-                  </FormItem>
-                );
-              }
-              case ExFormItemCategory.SELECT: {
-                const rawValue =
-                  field.value !== undefined
-                    ? field.value
-                    : effectiveDefaultValue;
-                const selectedOption =
-                  getOption(
-                    rawValue as string | number | boolean | null | undefined,
-                    item.options,
-                  ) || "";
-                const options = item.options?.map((opt) => {
-                  return (
-                    <SelectItem
-                      key={`${item.name}-${opt.value}`}
-                      value={opt.option}
-                    >
-                      {opt.label}
-                    </SelectItem>
-                  );
-                });
-                return (
-                  <FormItem>
-                    <FieldLabel
-                      label={item.label}
-                      tips={item.tips}
-                      restartRequired={item.restartRequired}
-                    />
-                    <Select
-                      disabled={fieldReadOnly}
-                      value={selectedOption}
-                      onValueChange={(option) => {
-                        if (fieldReadOnly) {
-                          return;
-                        }
-                        const value = getOptionValue(option, item.options);
-                        form.setValue(item.name, value, {
-                          shouldValidate: form.formState.isSubmitted,
-                        });
-                        setUpdated(item.name, value);
-                      }}
-                    >
-                      <FormControl>
-                        <SelectTrigger className="w-full">
-                          <SelectValue placeholder={item.placeholder} />
-                        </SelectTrigger>
-                      </FormControl>
-                      <SelectContent>{options}</SelectContent>
-                    </Select>
-                    <FormMessage />
-                  </FormItem>
-                );
-              }
-              case ExFormItemCategory.INPUT_SELECT: {
-                const placeholders = item.placeholder.split(" : ");
-                return (
-                  <FormItem>
-                    <FieldLabel
-                      label={item.label}
-                      tips={item.tips}
-                      restartRequired={item.restartRequired}
-                    />
-                    <FormControl>
-                      <InputSelect
-                        disabled={fieldReadOnly}
-                        defaultValue={effectiveDefaultValue as string}
-                        value={(field.value as string) ?? ""}
-                        name={item.name}
-                        selectPlaceholder={placeholders[0]}
-                        inputPlaceholder={placeholders[1]}
-                        onValueChange={(option) => {
-                          if (fieldReadOnly) {
-                            return;
-                          }
-                          form.setValue(item.name, option, {
-                            shouldValidate: form.formState.isSubmitted,
-                          });
-                          setUpdated(item.name, option);
-                        }}
-                        options={item.options}
-                      />
-                    </FormControl>
-                    {!fieldReadOnly && item.presets?.length ? (
-                      <PresetChips
-                        presets={item.presets}
-                        currentValue={(field.value as string) ?? ""}
-                        onPick={(val) => {
-                          form.setValue(item.name, val, {
-                            shouldValidate: true,
-                          });
-                          setUpdated(item.name, val);
-                        }}
-                      />
-                    ) : null}
-                    <FormMessage />
-                  </FormItem>
-                );
-              }
-              case ExFormItemCategory.TEXTAREA: {
-                return (
-                  <FormItem>
-                    <FieldLabel
-                      label={item.label}
-                      tips={item.tips}
-                      restartRequired={item.restartRequired}
-                    />
-                    <FormControl>
-                      <Textarea
-                        placeholder={item.placeholder}
-                        rows={item.rows}
-                        readOnly={fieldReadOnly}
-                        disabled={fieldReadOnly}
-                        autoCapitalize="none"
-                        autoCorrect="off"
-                        spellCheck={false}
-                        defaultValue={(effectiveDefaultValue as string) || ""}
-                        onChange={(e) => {
-                          if (fieldReadOnly) {
-                            return;
-                          }
-                          let value: string | null = e.target.value;
-                          if (!item.notTrim) {
-                            value = value.trim();
-                          }
-                          if (item.nullAsEmpty && !value) {
-                            value = null;
-                          }
-                          form.setValue(item.name, value, {
-                            shouldValidate: form.formState.isSubmitted,
-                          });
-                          setUpdated(item.name, value);
-                        }}
-                        onBlur={field.onBlur}
-                        name={field.name}
-                        ref={field.ref}
-                      />
-                    </FormControl>
-                    <FormMessage />
-                  </FormItem>
-                );
-              }
-              case ExFormItemCategory.NUMBER: {
-                return (
-                  <FormItem>
-                    <FieldLabel
-                      label={item.label}
-                      tips={item.tips}
-                      restartRequired={item.restartRequired}
-                    />
-                    <FormControl>
-                      <Input
-                        placeholder={item.placeholder}
-                        readOnly={fieldReadOnly}
-                        disabled={fieldReadOnly}
-                        type="text"
-                        inputMode={
-                          item.step === "any" ||
-                          (typeof item.step === "number" &&
-                            !Number.isInteger(item.step))
-                            ? "decimal"
-                            : "numeric"
-                        }
-                        autoCapitalize="none"
-                        autoCorrect="off"
-                        spellCheck={false}
-                        value={(field.value as string) ?? ""}
-                        onChange={(e) => {
-                          if (fieldReadOnly) {
-                            return;
-                          }
-                          field.onChange(e);
-                          const trimmed = e.target.value.trim();
-                          if (!trimmed) {
-                            setUpdated(item.name, null);
-                          } else if (/^-?\d+(?:\.\d+)?$/.test(trimmed)) {
-                            setUpdated(item.name, Number(trimmed));
-                          } else {
-                            setUpdated(item.name, trimmed);
-                          }
-                        }}
-                        onBlur={field.onBlur}
-                        name={field.name}
-                        ref={field.ref}
-                      />
-                    </FormControl>
-                    <FormMessage />
-                  </FormItem>
-                );
-              }
-              case ExFormItemCategory.KV_LIST: {
-                const placeholders = item.placeholder.split(" : ");
-                return (
-                  <FormItem>
-                    <FieldLabel
-                      label={item.label}
-                      tips={item.tips}
-                      restartRequired={item.restartRequired}
-                    />
-                    <FormControl>
-                      <KvInputs
-                        key={resetNonce}
-                        disabled={fieldReadOnly}
-                        emitIncomplete={item.emitIncomplete}
-                        optionalValue={item.optionalValue}
-                        cols={item.cols}
-                        separator={item.separator}
-                        defaultValue={(effectiveDefaultValue || []) as string[]}
-                        keyPlaceholder={placeholders[0]}
-                        valuePlaceholder={placeholders[1]}
-                        onIncompleteChange={
-                          item.emitIncomplete
-                            ? undefined
-                            : (incomplete) =>
-                                setKvIncomplete(item.name, incomplete)
-                        }
-                        onValueChange={(values) => {
-                          if (fieldReadOnly) {
-                            return;
-                          }
-                          setUpdated(item.name, values);
-                          form.setValue(item.name, values, {
-                            shouldValidate: form.formState.isSubmitted,
-                          });
-                        }}
-                      />
-                    </FormControl>
-                    <FormMessage />
-                  </FormItem>
-                );
-              }
-              case ExFormItemCategory.TEXTS: {
-                const presetNonce = presetAppliedValues[item.name] ?? 0;
-                const currentList = (
-                  (field.value as string[] | undefined) ??
-                  (effectiveDefaultValue as string[] | undefined) ??
-                  []
-                ).filter(Boolean);
-                return (
-                  <FormItem>
-                    <FieldLabel
-                      label={item.label}
-                      tips={item.tips}
-                      restartRequired={item.restartRequired}
-                    />
-                    <FormControl>
-                      <Inputs
-                        key={`${resetNonce}-${presetNonce}`}
-                        disabled={fieldReadOnly}
-                        defaultValue={(effectiveDefaultValue || []) as string[]}
-                        placeholder={item.placeholder}
-                        credentialHelper={item.credentialHelper}
-                        onValueChange={(values) => {
-                          if (fieldReadOnly) {
-                            return;
-                          }
-                          form.setValue(item.name, values, {
-                            shouldValidate: form.formState.isSubmitted,
-                          });
-                          setUpdated(item.name, values);
-                        }}
-                      />
-                    </FormControl>
-                    {!fieldReadOnly && item.presets?.length ? (
-                      <PresetChips
-                        presets={item.presets}
-                        currentValue={currentList}
-                        onPick={(val) => {
-                          const nextList = currentList.includes(val)
-                            ? currentList.filter((entry) => entry !== val)
-                            : [...currentList, val];
-                          form.setValue(item.name, nextList, {
-                            shouldValidate: form.formState.isSubmitted,
-                          });
-                          setUpdated(item.name, nextList);
-                          setPresetAppliedValues((prev) => ({
-                            ...prev,
-                            [item.name]: (prev[item.name] ?? 0) + 1,
-                          }));
-                        }}
-                      />
-                    ) : null}
-                    <FormMessage />
-                  </FormItem>
-                );
-              }
-              case ExFormItemCategory.SORT_CHECKBOXS: {
-                const options = item.options?.map((opt) => {
-                  return {
-                    label: opt.label,
-                    value: opt.value as string,
-                    badge: opt.badge,
-                  };
-                });
-                return (
-                  <FormItem>
-                    <FieldLabel
-                      label={item.label}
-                      tips={item.tips}
-                      restartRequired={item.restartRequired}
-                    />
-                    <FormControl>
-                      <SortCheckboxs
-                        disabled={fieldReadOnly}
-                        options={options || []}
-                        defaultValue={(effectiveDefaultValue || []) as string[]}
-                        onValueChange={(values) => {
-                          if (fieldReadOnly) {
-                            return;
-                          }
-                          form.setValue(item.name, values, {
-                            shouldValidate: form.formState.isSubmitted,
-                          });
-                          setUpdated(item.name, values);
-                        }}
-                      />
-                    </FormControl>
-                    <FormMessage />
-                  </FormItem>
-                );
-              }
-              case ExFormItemCategory.LABEL: {
-                const text =
-                  effectiveDefaultValue !== undefined &&
-                  effectiveDefaultValue !== null &&
-                  effectiveDefaultValue !== ""
-                    ? String(effectiveDefaultValue)
-                    : "—";
-                return (
-                  <FormItem>
-                    <FieldLabel
-                      label={item.label}
-                      tips={item.tips}
-                      restartRequired={item.restartRequired}
-                    />
-                    <div className="machine flex min-h-9 min-w-0 items-center rounded-md border border-border bg-muted/40 px-3 py-1.5 text-[13px] break-all text-foreground">
-                      {text}
-                    </div>
-                  </FormItem>
-                );
-              }
-              case ExFormItemCategory.COMBINED_AUTHS: {
-                return (
-                  <FormItem>
-                    <FieldLabel
-                      label={item.label}
-                      tips={item.tips}
-                      restartRequired={item.restartRequired}
-                    />
-                    <FormControl>
-                      <CombinedAuths
-                        disabled={fieldReadOnly}
-                        defaultValue={effectiveDefaultValue as []}
-                        onValueChange={(value) => {
-                          if (fieldReadOnly) {
-                            return;
-                          }
-                          form.setValue(item.name, value, {
-                            shouldValidate: form.formState.isSubmitted,
-                          });
-                          setUpdated(item.name, value);
-                        }}
-                      />
-                    </FormControl>
-                    <FormMessage />
-                  </FormItem>
-                );
-              }
-              default: {
-                return (
-                  <FormItem>
-                    <FieldLabel
-                      label={item.label}
-                      tips={item.tips}
-                      restartRequired={item.restartRequired}
-                    />
-                    <FormControl>
-                      <Input
-                        type={item.category}
-                        autoCapitalize="none"
-                        autoCorrect="off"
-                        spellCheck={false}
-                        placeholder={item.placeholder}
-                        readOnly={fieldReadOnly}
-                        disabled={fieldReadOnly}
-                        value={(field.value as string) ?? ""}
-                        onChange={(e) => {
-                          if (fieldReadOnly) {
-                            return;
-                          }
-                          field.onChange(e);
-                          let value = e.target.value || "";
-                          if (!item.notTrim) {
-                            value = value.trim();
-                          }
-                          setUpdated(item.name, value);
-                        }}
-                        onBlur={field.onBlur}
-                        name={field.name}
-                        ref={field.ref}
-                      />
-                    </FormControl>
-                    {!fieldReadOnly && item.presets?.length ? (
-                      <PresetChips
-                        presets={item.presets}
-                        currentValue={(field.value as string) ?? ""}
-                        onPick={(val) => {
-                          form.setValue(item.name, val, {
-                            shouldValidate: true,
-                          });
-                          setUpdated(item.name, val);
-                        }}
-                      />
-                    ) : null}
-                    <FormMessage />
-                  </FormItem>
-                );
-              }
-            }
-          }}
-        ></FormField>
-      </div>
+        item={item}
+        fieldClass={fieldClass}
+        fieldReadOnly={fieldReadOnly}
+        effectiveDefaultValue={effectiveDefaultValue}
+        resetNonce={resetNonce}
+        presetNonce={presetAppliedValues[item.name] ?? 0}
+        form={form}
+        onSetUpdated={setUpdated}
+        onSetKvIncomplete={setKvIncomplete}
+        onBumpPresetNonce={(name) =>
+          setPresetAppliedValues((prev) => ({
+            ...prev,
+            [name]: (prev[name] ?? 0) + 1,
+          }))
+        }
+      />,
     );
-
-    sectionGroups[sectionGroups.length - 1]?.fields.push(field);
   });
 
   const hasToggle = defaultShow > 0 && defaultShow < maxCount;
@@ -1597,20 +808,10 @@ export function ExForm({
       <span className="col-span-1 col-span-2 col-span-3 col-span-4 col-span-5 col-span-6 col-span-full" />
       <form
         ref={formElRef}
-        // Built inside the handler, not during render: onSubmit now touches a
-        // ref, and calling handleSubmit() while rendering would read it there.
         onSubmit={(e) => form.handleSubmit(() => onSubmit(), onInvalid)(e)}
         className="relative space-y-0"
       >
         <div key={resetNonce} className="space-y-4">
-          {/*
-            The template is inline, not `grid-cols-${cols}`: that class is built
-            at runtime so tailwind never emits a rule for it, leaving the grid
-            with no explicit columns. Spans then created implicit columns of
-            uneven width, and `col-span-full` (grid-column: 1/-1) resolved
-            against the empty explicit grid, so section headers spanned one
-            column instead of the row.
-          */}
           {sectionGroups.map((group, groupIdx) => (
             <React.Fragment key={group.title || `section-${groupIdx}`}>
               {expanded && groupIdx === firstAdvancedGroupIdx
@@ -1660,7 +861,6 @@ export function ExForm({
               className={cn(
                 "flex flex-wrap items-center gap-2 rounded-lg border border-border bg-card px-3 py-2.5 sm:gap-3 sm:px-4 sm:py-3",
                 !stickyFooter &&
-                  // Keep normal-flow footer clear of the home indicator on notched phones.
                   "pb-[max(0.625rem,env(safe-area-inset-bottom))] sm:pb-[max(0.75rem,env(safe-area-inset-bottom))]",
                 stickyFooter && "border-signal/50 ring-1 ring-signal/25",
               )}
@@ -1679,145 +879,145 @@ export function ExForm({
                 </span>
               )}
               {onSave && !readOnly && (updatedCount > 0 || hasIncompleteKv) && (
-              <Button
-                type="button"
-                variant="outline"
-                className="h-8 cursor-pointer px-2.5 text-xs has-[>svg]:px-2.5 sm:h-9 sm:px-4 sm:text-sm sm:has-[>svg]:px-3"
-                disabled={processing || previewing}
-                onClick={() => {
-                  setOverrideDefaults({});
-                  setPresetAppliedValues({});
-                  form.reset(defaultValues);
-                  clearUpdatedValues();
-                  setResetNonce((prev) => prev + 1);
-                }}
-              >
-                <RotateCcw className="mr-1 size-3 sm:mr-1.5 sm:size-3.5" />
-                {t("formControls.reset")}
-              </Button>
-            )}
-            {onSave &&
-              !readOnly &&
-              (updatedCount > 0 || hasIncompleteKv) &&
-              category && (
                 <Button
                   type="button"
                   variant="outline"
                   className="h-8 cursor-pointer px-2.5 text-xs has-[>svg]:px-2.5 sm:h-9 sm:px-4 sm:text-sm sm:has-[>svg]:px-3"
                   disabled={processing || previewing}
                   onClick={() => {
-                    void handlePreviewDiff();
+                    setOverrideDefaults({});
+                    setPresetAppliedValues({});
+                    form.reset(defaultValues);
+                    clearUpdatedValues();
+                    setResetNonce((prev) => prev + 1);
                   }}
                 >
-                  {previewing ? (
-                    <LoaderCircle className="mr-1 size-3 animate-spin sm:mr-1.5 sm:size-3.5" />
-                  ) : (
-                    <GitCompare className="mr-1 size-3 sm:mr-1.5 sm:size-3.5" />
-                  )}
-                  {t("diffDialog.previewButton")}
+                  <RotateCcw className="mr-1 size-3 sm:mr-1.5 sm:size-3.5" />
+                  {t("formControls.reset")}
                 </Button>
               )}
-            {onSave && !readOnly && (
-              <Button
-                className="h-8 cursor-pointer px-2.5 text-xs has-[>svg]:px-2.5 sm:h-9 sm:min-w-[120px] sm:px-4 sm:text-sm sm:has-[>svg]:px-3"
-                type="submit"
-                disabled={
-                  (updatedCount === 0 && !allowSave && !hasIncompleteKv) ||
-                  processing ||
-                  previewing
-                }
-              >
-                {processing && (
-                  <LoaderCircle className="mr-1.5 inline h-3.5 w-3.5 animate-spin sm:mr-2 sm:h-4 sm:w-4" />
-                )}
-                {t("save")}
-                {updatedCount > 0 && (
-                  <span className="ml-1.5 rounded bg-primary-foreground/20 px-1.5 text-xs">
-                    {updatedCount}
-                  </span>
-                )}
-                {(updatedCount > 0 || allowSave || hasIncompleteKv) &&
-                  !processing &&
-                  !previewing && (
-                    <kbd className="machine ml-1.5 hidden rounded bg-primary-foreground/15 px-1 py-0.5 text-[10px] font-normal sm:inline">
-                      ⌘S
-                    </kbd>
-                  )}
-              </Button>
-            )}
-            {onRemove && !readOnly && (
-              <Popover open={removeOpen} onOpenChange={setRemoveOpen}>
-                <PopoverTrigger asChild>
+              {onSave &&
+                !readOnly &&
+                (updatedCount > 0 || hasIncompleteKv) &&
+                category && (
                   <Button
-                    variant="outline"
                     type="button"
-                    className="h-8 cursor-pointer px-2.5 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive has-[>svg]:px-2.5 sm:h-9 sm:min-w-[100px] sm:px-4 sm:text-sm sm:has-[>svg]:px-3"
+                    variant="outline"
+                    className="h-8 cursor-pointer px-2.5 text-xs has-[>svg]:px-2.5 sm:h-9 sm:px-4 sm:text-sm sm:has-[>svg]:px-3"
+                    disabled={processing || previewing}
+                    onClick={() => {
+                      void handlePreviewDiff();
+                    }}
                   >
-                    {processing && (
-                      <LoaderCircle className="mr-1.5 inline h-3.5 w-3.5 animate-spin sm:mr-2 sm:h-4 sm:w-4" />
+                    {previewing ? (
+                      <LoaderCircle className="mr-1 size-3 animate-spin sm:mr-1.5 sm:size-3.5" />
+                    ) : (
+                      <GitCompare className="mr-1 size-3 sm:mr-1.5 sm:size-3.5" />
                     )}
-                    {t("remove")}
+                    {t("diffDialog.previewButton")}
                   </Button>
-                </PopoverTrigger>
-                <PopoverContent className="w-72" align="start">
-                  {deleteBlockers && deleteBlockers.length > 0 ? (
-                    <div className="grid gap-2.5">
-                      <div className="flex items-start gap-2">
-                        <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warn" />
-                        <div className="space-y-1">
-                          <h4 className="text-sm font-medium leading-none">
-                            {t("removeBlockedTitle")}
-                          </h4>
-                          <p className="text-xs leading-relaxed text-muted-foreground">
-                            {t("removeBlockedTips")}
-                          </p>
+                )}
+              {onSave && !readOnly && (
+                <Button
+                  className="h-8 cursor-pointer px-2.5 text-xs has-[>svg]:px-2.5 sm:h-9 sm:min-w-[120px] sm:px-4 sm:text-sm sm:has-[>svg]:px-3"
+                  type="submit"
+                  disabled={
+                    (updatedCount === 0 && !allowSave && !hasIncompleteKv) ||
+                    processing ||
+                    previewing
+                  }
+                >
+                  {processing && (
+                    <LoaderCircle className="mr-1.5 inline h-3.5 w-3.5 animate-spin sm:mr-2 sm:h-4 sm:w-4" />
+                  )}
+                  {t("save")}
+                  {updatedCount > 0 && (
+                    <span className="ml-1.5 rounded bg-primary-foreground/20 px-1.5 text-xs">
+                      {updatedCount}
+                    </span>
+                  )}
+                  {(updatedCount > 0 || allowSave || hasIncompleteKv) &&
+                    !processing &&
+                    !previewing && (
+                      <kbd className="machine ml-1.5 hidden rounded bg-primary-foreground/15 px-1 py-0.5 text-[10px] font-normal sm:inline">
+                        ⌘S
+                      </kbd>
+                    )}
+                </Button>
+              )}
+              {onRemove && !readOnly && (
+                <Popover open={removeOpen} onOpenChange={setRemoveOpen}>
+                  <PopoverTrigger asChild>
+                    <Button
+                      variant="outline"
+                      type="button"
+                      className="h-8 cursor-pointer px-2.5 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive has-[>svg]:px-2.5 sm:h-9 sm:min-w-[100px] sm:px-4 sm:text-sm sm:has-[>svg]:px-3"
+                    >
+                      {processing && (
+                        <LoaderCircle className="mr-1.5 inline h-3.5 w-3.5 animate-spin sm:mr-2 sm:h-4 sm:w-4" />
+                      )}
+                      {t("remove")}
+                    </Button>
+                  </PopoverTrigger>
+                  <PopoverContent className="w-72" align="start">
+                    {deleteBlockers && deleteBlockers.length > 0 ? (
+                      <div className="grid gap-2.5">
+                        <div className="flex items-start gap-2">
+                          <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warn" />
+                          <div className="space-y-1">
+                            <h4 className="text-sm font-medium leading-none">
+                              {t("removeBlockedTitle")}
+                            </h4>
+                            <p className="text-xs leading-relaxed text-muted-foreground">
+                              {t("removeBlockedTips")}
+                            </p>
+                          </div>
+                        </div>
+                        <div className="max-h-40 space-y-1 overflow-y-auto overscroll-contain rounded-md border border-border bg-surface-subtle p-1.5">
+                          {deleteBlockers.map((ref) => (
+                            <Link
+                              key={`${ref.category}:${ref.name}`}
+                              to={ref.to}
+                              onClick={() => setRemoveOpen(false)}
+                              className="flex items-center justify-between gap-2 rounded px-2 py-1 text-xs transition-colors hover:bg-accent"
+                            >
+                              <span className="machine min-w-0 truncate font-medium text-foreground">
+                                {ref.name}
+                              </span>
+                              <span className="shrink-0 rounded border border-border bg-card px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                                {ref.category}
+                              </span>
+                            </Link>
+                          ))}
                         </div>
                       </div>
-                      <div className="max-h-40 space-y-1 overflow-y-auto overscroll-contain rounded-md border border-border bg-surface-subtle p-1.5">
-                        {deleteBlockers.map((ref) => (
-                          <Link
-                            key={`${ref.category}:${ref.name}`}
-                            to={ref.to}
-                            onClick={() => setRemoveOpen(false)}
-                            className="flex items-center justify-between gap-2 rounded px-2 py-1 text-xs transition-colors hover:bg-accent"
-                          >
-                            <span className="machine min-w-0 truncate font-medium text-foreground">
-                              {ref.name}
-                            </span>
-                            <span className="shrink-0 rounded border border-border bg-card px-1.5 py-0.5 text-[10px] text-muted-foreground">
-                              {ref.category}
-                            </span>
-                          </Link>
-                        ))}
+                    ) : (
+                      <div className="grid gap-3">
+                        <div className="space-y-1">
+                          <h4 className="text-sm font-medium leading-none">
+                            {t("removeConfirm")}
+                          </h4>
+                          <p className="text-xs leading-relaxed text-muted-foreground">
+                            {t("holdToRemoveTips")}
+                          </p>
+                        </div>
+                        <HoldDeleteButton
+                          label={t("holdToRemove")}
+                          holdingLabel={t("holdingToRemove")}
+                          loading={processing}
+                          onConfirm={async () => {
+                            await handleRemove();
+                            setRemoveOpen(false);
+                          }}
+                        />
                       </div>
-                    </div>
-                  ) : (
-                    <div className="grid gap-3">
-                      <div className="space-y-1">
-                        <h4 className="text-sm font-medium leading-none">
-                          {t("removeConfirm")}
-                        </h4>
-                        <p className="text-xs leading-relaxed text-muted-foreground">
-                          {t("holdToRemoveTips")}
-                        </p>
-                      </div>
-                      <HoldDeleteButton
-                        label={t("holdToRemove")}
-                        holdingLabel={t("holdingToRemove")}
-                        loading={processing}
-                        onConfirm={async () => {
-                          await handleRemove();
-                          setRemoveOpen(false);
-                        }}
-                      />
-                    </div>
-                  )}
-                </PopoverContent>
-              </Popover>
-            )}
-            {showFooterToggle && showButton && (
-              <div className="ml-auto">{showButton}</div>
-            )}
+                    )}
+                  </PopoverContent>
+                </Popover>
+              )}
+              {showFooterToggle && showButton && (
+                <div className="ml-auto">{showButton}</div>
+              )}
             </div>
           </div>
         )}

@@ -1212,4 +1212,76 @@ mod tests {
 
         task.abort();
     }
+
+    #[tokio::test]
+    async fn test_redacted_url_label_strips_userinfo_and_query_tokens() {
+        use pingap_core::{Notification, NotificationData};
+
+        struct RecordingNotifier(Arc<Mutex<Vec<NotificationData>>>);
+        #[async_trait]
+        impl Notification for RecordingNotifier {
+            async fn notify(&self, data: NotificationData) {
+                self.0.lock().await.push(data);
+            }
+        }
+
+        // spellchecker:off
+        let u1 = Url::parse(
+            "https://admin:s3cr3t_pw@consul.internal:8500/v1/health/service/api?token=tok_secret&passing=true#section",
+        )
+        .unwrap();
+        assert_eq!(
+            "https://consul.internal/v1/health/service/api",
+            redacted_url_label(&u1)
+        );
+
+        let u2 = Url::parse(
+            "http://onlyuser@127.0.0.1:8080/endpoints?api_key=leak_key",
+        )
+        .unwrap();
+        assert_eq!("http://127.0.0.1/endpoints", redacted_url_label(&u2));
+
+        let u3 = Url::parse("https://registry.example.com").unwrap();
+        assert_eq!("https://registry.example.com/", redacted_url_label(&u3));
+
+        // Failure notification uses `redacted_url_label` and never leaks
+        // userinfo or query tokens from the configured URL.
+        let (base, task) = spawn_sequence_http_server(|_, _| {
+            (500, vec![], "unavailable".to_string())
+        })
+        .await;
+        let auth_base =
+            base.replacen("http://", "http://svc_user:svc_s3cr3t@", 1);
+        let secret_url = format!("{auth_base}/registry?token=leak_token_999");
+
+        let notes = Arc::new(Mutex::new(Vec::<NotificationData>::new()));
+        let sender: NotificationSender =
+            Box::new(RecordingNotifier(notes.clone()));
+        let backends = new_http_discover_backends(
+            &Discovery::new(vec![secret_url])
+                .with_sender(Some(Arc::new(sender))),
+        )
+        .unwrap();
+
+        let err = backends.update(|_| {}).await.expect_err("cold start 500");
+        let err_msg = err.to_string();
+        assert_eq!(false, err_msg.contains("svc_user"), "{err_msg}");
+        assert_eq!(false, err_msg.contains("svc_s3cr3t"), "{err_msg}");
+        assert_eq!(false, err_msg.contains("leak_token_999"), "{err_msg}");
+
+        let recorded = notes.lock().await;
+        assert_eq!(1, recorded.len());
+        let note_msg = &recorded[0].message;
+        assert_eq!(
+            true,
+            note_msg.contains("http://127.0.0.1/registry"),
+            "{note_msg}"
+        );
+        assert_eq!(false, note_msg.contains("svc_user"), "{note_msg}");
+        assert_eq!(false, note_msg.contains("svc_s3cr3t"), "{note_msg}");
+        assert_eq!(false, note_msg.contains("leak_token_999"), "{note_msg}");
+        // spellchecker:on
+
+        task.abort();
+    }
 }

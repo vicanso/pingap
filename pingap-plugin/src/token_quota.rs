@@ -2516,4 +2516,114 @@ sync_interval = "100ms"
         );
         drop(live);
     }
+
+    #[test]
+    fn test_balanced_brace_end_and_find_last_json_object_after_edge_cases() {
+        // 1. Escaped quotes `\"`, escaped backslashes `\\`, and nested `{}`
+        //    inside JSON string literals must not confuse brace depth tracking.
+        let nested_braces_in_str =
+            br#"{"note":"{ignored} {still\"ignored}","n":1}"#;
+        assert_eq!(
+            Some(nested_braces_in_str.len() - 1),
+            balanced_brace_end(nested_braces_in_str)
+        );
+
+        // Trailing escaped backslash (`\\`) ends the string normally at `"`.
+        let trailing_backslash =
+            br#"{"path":"C:\\","nested":{"k":"a\\b"},"n":2}"#;
+        assert_eq!(
+            Some(trailing_backslash.len() - 1),
+            balanced_brace_end(trailing_backslash)
+        );
+
+        // Odd (`\\\\\"`) vs even (`\\\\"`) consecutive backslashes before `"`.
+        let mixed_escapes =
+            br#"{"keep":"x\\\\\"}{","close":"y\\\\","ok":true}"#;
+        assert_eq!(
+            Some(mixed_escapes.len() - 1),
+            balanced_brace_end(mixed_escapes)
+        );
+
+        // Trailing garbage after the outer `}` stops at the exact outer `}`.
+        let with_trailing = br#"{"a":"\"}\\\""} trailing {"b":1}"#;
+        let end = balanced_brace_end(with_trailing).unwrap();
+        assert_eq!(br#"{"a":"\"}\\\""}"#, &with_trailing[..=end]);
+
+        // Unbalanced / unclosed / leading-close inputs return `None`.
+        for bad in [
+            br"".as_slice(),
+            br#"}"#.as_slice(),
+            br#"{"a":"unclosed}"#.as_slice(),
+            br#"{"a":{"b":1}"#.as_slice(),
+            br#"{"a":"\"}"#.as_slice(),
+        ] {
+            assert_eq!(
+                None,
+                balanced_brace_end(bad),
+                "{}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+
+        // 2. `find_last_json_object_after` skips earlier occurrences and
+        //    correctly parses `\"`, `\\`, and `{}` inside the trailing object.
+        let buf = br#"{"delta":"\"usage\": {\"prompt_tokens\":1}","usage":{"meta":"a\\\"}{b\\\\","prompt_tokens":13,"completion_tokens":7,"total_tokens":20},"done":true}"#;
+        let extracted = find_last_json_object_after(buf, b"\"usage\"").unwrap();
+        let parsed: serde_json::Value =
+            serde_json::from_slice(extracted).unwrap();
+        assert_eq!(13, parsed["prompt_tokens"]);
+        assert_eq!(7, parsed["completion_tokens"]);
+        assert_eq!(20, parsed["total_tokens"]);
+
+        assert_eq!(
+            None,
+            find_last_json_object_after(br#"{"other":{}}"#, b"\"usage\"")
+        );
+        assert_eq!(
+            None,
+            find_last_json_object_after(br#"{"usage" {}}"#, b"\"usage\"")
+        );
+        assert_eq!(
+            None,
+            find_last_json_object_after(br#"{"usage": 123}"#, b"\"usage\"")
+        );
+        assert_eq!(
+            None,
+            find_last_json_object_after(
+                br#"{"usage":{"a":{"b":1}"#,
+                b"\"usage\""
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn test_tail_window_fallback_handles_escapes_and_braces_in_strings() {
+        let plugin = TokenQuota::new(&parse_conf(
+            r#"category = "token_quota"
+tag = "header"
+key = "x-tenant"
+max = 0"#,
+        ))
+        .unwrap();
+
+        let big_pad = "x".repeat(300 * 1024);
+        // Padding includes an earlier decoy `"usage"` mention inside content,
+        // and the final `usage` object carries escaped quotes, backslashes,
+        // and braces inside a string literal.
+        let tail = br#"","usage":"decoy","usage":{"debug":"C:\\dir\\\"{nested}\\\"" ,"prompt_tokens":21,"completion_tokens":34,"total_tokens":55}}"#;
+        let (_, _, usage) = run_json_exchange(
+            &plugin,
+            "x-tenant: tail-escapes",
+            &[br#"{"data":""#, big_pad.as_bytes(), tail],
+        )
+        .await;
+        assert_eq!(
+            Some(LlmTokenUsage {
+                prompt_tokens: Some(21),
+                completion_tokens: Some(34),
+                total_tokens: Some(55),
+            }),
+            usage
+        );
+    }
 }

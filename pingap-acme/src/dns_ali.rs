@@ -809,4 +809,116 @@ mod tests {
         assert_eq!(2, delete_attempts.load(Ordering::SeqCst));
         assert_eq!(None, *sig_mismatch.lock().unwrap());
     }
+
+    #[tokio::test]
+    async fn test_ali_dns_non_json_error_and_duplicate_lookup_malformed_json() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener =
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let delete_attempts = Arc::new(AtomicUsize::new(0));
+        let delete_attempts_srv = delete_attempts.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let delete_attempts_srv = delete_attempts_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let target = head.split(' ').nth(1).unwrap_or_default();
+                    let query = target.split_once('?').map_or("", |(_, q)| q);
+                    let param = |name: &str| {
+                        url::form_urlencoded::parse(query.as_bytes())
+                            .find(|(key, _)| key == name)
+                            .map(|(_, value)| value.to_string())
+                            .unwrap_or_default()
+                    };
+                    let (status, body) = match param("Action").as_str() {
+                        "AddDomainRecord" => match param("Value").as_str() {
+                            "plain-502" => (
+                                "502 Bad Gateway",
+                                "upstream gateway error".to_string(),
+                            ),
+                            "dup-malformed" => {
+                                ("400 Bad Request", DUPLICATE.to_string())
+                            },
+                            _ => (
+                                "200 OK",
+                                r#"{"RequestId":"r","RecordId":"rec-503"}"#
+                                    .to_string(),
+                            ),
+                        },
+                        "DescribeSubDomainRecords" => {
+                            ("200 OK", "{malformed-json".to_string())
+                        },
+                        "DeleteDomainRecord" => {
+                            if delete_attempts_srv
+                                .fetch_add(1, Ordering::SeqCst)
+                                == 0
+                            {
+                                (
+                                    "503 Service Unavailable",
+                                    "temporarily unavailable".to_string(),
+                                )
+                            } else {
+                                ("200 OK", r#"{"RequestId":"r"}"#.to_string())
+                            }
+                        },
+                        _ => ("400 Bad Request", "{}".to_string()),
+                    };
+                    let _ = stream
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let url = format!(
+            "http://{addr}/?access_key_id=test-id&access_key_secret=test-sec"
+        );
+        let new_task = || {
+            let mut task = AliDnsTask::new(&url).unwrap();
+            task.client =
+                reqwest::Client::builder().no_proxy().build().unwrap();
+            task
+        };
+
+        // Non-2xx plain-text error body in add_txt_record surfaces HTTP status.
+        let err = new_task()
+            .add_txt_record("_acme-challenge.example.com", "plain-502")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("category: ali"), "{err}");
+        assert!(err.contains("API Error: 502"), "{err}");
+        assert!(err.contains("upstream gateway error"), "{err}");
+
+        // Malformed JSON on duplicate takeover lookup leaves record_id empty.
+        let dup_task = new_task();
+        dup_task
+            .add_txt_record("_acme-challenge.example.com", "dup-malformed")
+            .await
+            .unwrap();
+        dup_task.done().await.unwrap();
+        assert_eq!(0, delete_attempts.load(Ordering::SeqCst));
+
+        // Non-2xx plain-text error in done() fails and retries on next done().
+        let task = new_task();
+        task.add_txt_record("_acme-challenge.example.com", "ok")
+            .await
+            .unwrap();
+        let del_err = task.done().await.unwrap_err().to_string();
+        assert!(del_err.contains("API Error: 503"), "{del_err}");
+        assert!(del_err.contains("temporarily unavailable"), "{del_err}");
+        task.done().await.unwrap();
+        assert_eq!(2, delete_attempts.load(Ordering::SeqCst));
+    }
 }

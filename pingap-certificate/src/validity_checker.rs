@@ -299,4 +299,151 @@ mod tests {
             *messages.lock().unwrap()
         );
     }
+
+    /// Creates a certificate valid from `lifetime_days_before` days ago until
+    /// `remaining_hours` hours from now.
+    fn expiring_hours(
+        domain: &str,
+        acme: bool,
+        lifetime_days_before: u32,
+        remaining_hours: i64,
+        buffer_days: Option<u16>,
+    ) -> CertificateConf {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params =
+            rcgen::CertificateParams::new(vec![domain.to_string()]).unwrap();
+        let now = time::OffsetDateTime::now_utc();
+        params.not_before =
+            now - time::Duration::days(lifetime_days_before as i64);
+        params.not_after = now + time::Duration::hours(remaining_hours);
+        let cert = params.self_signed(&key).unwrap();
+        CertificateConf {
+            domains: Some(domain.to_string()),
+            tls_cert: Some(cert.pem()),
+            tls_key: Some(key.serialize_pem()),
+            acme: acme.then(|| "lets_encrypt".to_string()),
+            buffer_days,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_validity_check_acme_renewal_margin_suppression_and_alert() {
+        let configs = HashMap::from([
+            // Default 90-day ACME cert: renewal_margin = 14d, alert offset = 7d.
+            // 20 days left (outside renewal_margin) -> suppressed.
+            (
+                "acme-outside".to_string(),
+                expiring_hours("outside.test", true, 70, 20 * 24, None),
+            ),
+            // 10 days left (inside 14d renewal_margin, before 7d alert) -> suppressed.
+            (
+                "acme-in-margin".to_string(),
+                expiring_hours("inmargin.test", true, 80, 10 * 24, None),
+            ),
+            // 6 days left (inside alert window) -> alerts.
+            (
+                "acme-alert".to_string(),
+                expiring_hours("alert.test", true, 84, 6 * 24, None),
+            ),
+            // Explicit buffer_days = 10: renewal_margin = 10d, ACME offset = 5d.
+            // 8 days left -> ACME suppressed, manual (offset = 10d) alerts.
+            (
+                "acme-buf-ok".to_string(),
+                expiring_hours("bufok.test", true, 60, 8 * 24, Some(10)),
+            ),
+            (
+                "manual-buf-warn".to_string(),
+                expiring_hours("manualbuf.test", false, 60, 8 * 24, Some(10)),
+            ),
+            // 4 days left (< 5d ACME offset) -> alerts.
+            (
+                "acme-buf-warn".to_string(),
+                expiring_hours("bufwarn.test", true, 60, 4 * 24, Some(10)),
+            ),
+            // Short-lived 6-day ACME cert: renewal_margin = lifetime/3 = 2d,
+            // alert offset = 1d (24h). 36h left is suppressed; 12h left alerts.
+            (
+                "acme-short-ok".to_string(),
+                expiring_hours("shortok.test", true, 5, 36, None),
+            ),
+            (
+                "acme-short-warn".to_string(),
+                expiring_hours("shortwarn.test", true, 6, 12, None),
+            ),
+        ]);
+        let (certificates, errors, _) =
+            update_certificates(&configs, &DynamicCertificates::default());
+        assert_eq!(true, errors.is_empty(), "{errors:?}");
+
+        let messages = Arc::new(Mutex::new(vec![]));
+        let sender: NotificationSender = Box::new(Recorder(messages.clone()));
+        let checked = do_validity_check(
+            0,
+            Arc::new(Store(certificates)),
+            Some(Arc::new(sender)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(true, checked);
+        assert_eq!(
+            vec![
+                "certificate acme-alert,acme-buf-warn,acme-short-warn,manual-buf-warn will be expired"
+                    .to_string(),
+            ],
+            *messages.lock().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_validity_check_handles_unused_certificate_keys() {
+        use crate::is_unused_certificate_key;
+
+        // `alpha` claims `dup.test` (valid 30d); `beta` shares `dup.test` with
+        // the same key kind (ECDSA) so it is kept under `unused_certificate_key`.
+        // `empty-domains` has blank domains so it is also kept under an unused key.
+        let configs = HashMap::from([
+            ("alpha".to_string(), expiring("dup.test", false, 30)),
+            ("beta".to_string(), expiring("dup.test", false, 2)),
+            (
+                "empty-valid".to_string(),
+                CertificateConf {
+                    domains: Some(" , ".to_string()),
+                    ..expiring("unused-ok.test", false, 30)
+                },
+            ),
+            (
+                "empty-expiring".to_string(),
+                CertificateConf {
+                    domains: Some(" , ".to_string()),
+                    ..expiring("unused-exp.test", false, 2)
+                },
+            ),
+        ]);
+        let (certificates, errors, _) =
+            update_certificates(&configs, &DynamicCertificates::default());
+        assert_eq!(true, errors.is_empty(), "{errors:?}");
+        assert_eq!(
+            3,
+            certificates
+                .keys()
+                .filter(|k| is_unused_certificate_key(k))
+                .count()
+        );
+
+        let messages = Arc::new(Mutex::new(vec![]));
+        let sender: NotificationSender = Box::new(Recorder(messages.clone()));
+        let checked = do_validity_check(
+            0,
+            Arc::new(Store(certificates)),
+            Some(Arc::new(sender)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(true, checked);
+        assert_eq!(
+            vec!["certificate beta,empty-expiring will be expired".to_string()],
+            *messages.lock().unwrap()
+        );
+    }
 }

@@ -1330,6 +1330,7 @@ mod tests {
         processing: AtomicI32,
         slow_threshold: Option<Duration>,
         host: Option<HeaderValue>,
+        host_authority: Option<http::uri::Authority>,
         transport_failures: parking_lot::Mutex<Vec<String>>,
         responses: parking_lot::Mutex<Vec<(String, u16, Option<Duration>)>>,
     }
@@ -1341,6 +1342,7 @@ mod tests {
                 processing: AtomicI32::new(0),
                 slow_threshold: None,
                 host: None,
+                host_authority: None,
                 transport_failures: parking_lot::Mutex::new(Vec::new()),
                 responses: parking_lot::Mutex::new(Vec::new()),
             })
@@ -1354,6 +1356,15 @@ mod tests {
         fn with_host(mut self: Arc<Self>, host: &str) -> Arc<Self> {
             Arc::get_mut(&mut self).unwrap().host =
                 Some(HeaderValue::from_str(host).unwrap());
+            self
+        }
+
+        fn with_host_authority(
+            mut self: Arc<Self>,
+            authority: &str,
+        ) -> Arc<Self> {
+            Arc::get_mut(&mut self).unwrap().host_authority =
+                Some(authority.parse().unwrap());
             self
         }
     }
@@ -1385,6 +1396,9 @@ mod tests {
         }
         fn host_header(&self) -> Option<&HeaderValue> {
             self.host.as_ref()
+        }
+        fn host_authority(&self) -> Option<&http::uri::Authority> {
+            self.host_authority.as_ref()
         }
     }
 
@@ -1969,5 +1983,192 @@ mod tests {
         );
         assert_eq!(false, conn_expired.retry());
         assert_eq!(false, ctx_exp.attempt().is_on_fallback());
+    }
+
+    #[tokio::test]
+    async fn test_select_peer_503_and_passed_over_recovery() {
+        let empty_primary = FakeUpstream::new("empty_primary");
+        let empty_backup = FakeUpstream::new("empty_backup");
+        let live_primary = FakeUpstream::new("live_primary");
+        let mut resolver = FakeResolver::new()
+            .insert("empty_primary", empty_primary, vec![])
+            .insert("empty_backup", empty_backup, vec![])
+            .insert("live_primary", live_primary, vec!["10.0.0.9:80"]);
+
+        // 1. NotFound -> 503.
+        let mut ctx_nf = Ctx::default();
+        ctx_nf.upstream.location = Arc::from("lo_nf");
+        ctx_nf.upstream.location_instance =
+            Some(Arc::new(FakeLocation::new("missing")));
+        let err_nf = ctx_nf
+            .attempt_mut()
+            .select_peer_at(&mut resolver, Instant::now())
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(ErrorType::HTTPStatus(503), err_nf.etype);
+
+        // 2. NoBackend -> 503 and records queried upstream name.
+        let mut ctx_nb = Ctx::default();
+        ctx_nb.upstream.location = Arc::from("lo_nb");
+        ctx_nb.upstream.location_instance =
+            Some(Arc::new(FakeLocation::new("empty_primary")));
+        let err_nb = ctx_nb
+            .attempt_mut()
+            .select_peer_at(&mut resolver, Instant::now())
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(ErrorType::HTTPStatus(503), err_nb.etype);
+        assert_eq!("empty_primary", ctx_nb.upstream.name.as_ref());
+
+        // 3. Primary has only an already-failed backend (`passed_over`), while
+        //    fallback has NoBackend -> recovers `passed_over` instead of 503.
+        let mut loc_recover = FakeLocation::new("live_primary");
+        loc_recover.fallback = "empty_backup".to_string();
+        let mut ctx_rec = Ctx::default();
+        ctx_rec.upstream.location = Arc::from("lo_rec");
+        ctx_rec.upstream.location_instance = Some(Arc::new(loc_recover));
+        ctx_rec
+            .attempt
+            .failed_addresses
+            .push("10.0.0.9:80".to_string());
+        let recovered = ctx_rec
+            .attempt_mut()
+            .select_peer_at(&mut resolver, Instant::now())
+            .await
+            .unwrap();
+        assert_eq!("10.0.0.9:80", recovered);
+        assert_eq!(false, ctx_rec.attempt().is_on_fallback());
+    }
+
+    #[test]
+    fn test_h2_host_override_and_enforce_body_size_413() {
+        // 1. Pre-parsed host_authority updates H2 absolute URI authority and Host header.
+        let up_auth = FakeUpstream::new("h2_up")
+            .with_host("backend.internal:8443")
+            .with_host_authority("backend.internal:8443");
+        let mut h2_req = RequestHeader::build("GET", b"/", None).unwrap();
+        h2_req.set_uri("https://client.example/v1/items?a=1".parse().unwrap());
+        apply_upstream_host_override(Some(&*up_auth), &mut h2_req).unwrap();
+        assert_eq!(
+            "backend.internal:8443",
+            h2_req.headers[http::header::HOST].to_str().unwrap()
+        );
+        assert_eq!(
+            Some("backend.internal:8443"),
+            h2_req.uri.authority().map(|a| a.as_str())
+        );
+        assert_eq!(
+            "https://backend.internal:8443/v1/items?a=1",
+            h2_req.uri.to_string()
+        );
+
+        // Fallback parsing from host_header when host_authority() is None.
+        let up_hdr_only =
+            FakeUpstream::new("h2_up_fallback").with_host("edge.internal");
+        let mut h2_req2 = RequestHeader::build("GET", b"/", None).unwrap();
+        h2_req2.set_uri("https://client.example/v2".parse().unwrap());
+        apply_upstream_host_override(Some(&*up_hdr_only), &mut h2_req2)
+            .unwrap();
+        assert_eq!(
+            Some("edge.internal"),
+            h2_req2.uri.authority().map(|a| a.as_str())
+        );
+        assert_eq!("https://edge.internal/v2", h2_req2.uri.to_string());
+
+        // 2. enforce_body_size returns HTTP 413 once cumulative payload exceeds limit.
+        let mut loc = FakeLocation::new("h2_up");
+        loc.max_body_size = 10;
+        let mut ctx = Ctx::default();
+        ctx.upstream.location_instance = Some(Arc::new(loc));
+        let c1 = Bytes::from_static(b"123456");
+        enforce_body_size(&mut ctx, Some(&c1), false).unwrap();
+        assert_eq!(6, ctx.state.payload_size);
+        let c2 = Bytes::from_static(b"78901");
+        let err_413 =
+            enforce_body_size(&mut ctx, Some(&c2), false).err().unwrap();
+        assert_eq!(ErrorType::HTTPStatus(413), err_413.etype);
+    }
+
+    #[tokio::test]
+    async fn test_fallback_blocks_retry_status_codes_but_allows_fresh_credential()
+     {
+        struct RotateAfterFallbackHook {
+            allow_rotate: bool,
+        }
+        impl UpstreamAttemptHook for RotateAfterFallbackHook {
+            fn prepare_upstream_request(
+                &mut self,
+                _: &str,
+                _: &mut RequestHeader,
+            ) -> pingora::Result<()> {
+                Ok(())
+            }
+            fn on_upstream_status(
+                &mut self,
+                _: &str,
+                status: StatusCode,
+            ) -> UpstreamAttemptAction {
+                if self.allow_rotate && status == StatusCode::UNAUTHORIZED {
+                    self.allow_rotate = false;
+                    UpstreamAttemptAction::RetryWithFreshCredential
+                } else {
+                    UpstreamAttemptAction::None
+                }
+            }
+        }
+
+        let backup = FakeUpstream::new("backup");
+        let mut resolver = FakeResolver::new().insert(
+            "backup",
+            backup.clone(),
+            vec!["10.0.0.2:80"],
+        );
+        let mut loc = FakeLocation::new("primary");
+        loc.fallback = "backup".to_string();
+        loc.retry_codes = vec![503, 401];
+        let loc_arc = Arc::new(loc);
+
+        // On RouteTarget::Fallback, retry_status_codes (503) is blocked (Accept).
+        let mut ctx = Ctx::default();
+        ctx.upstream.location_instance = Some(loc_arc.clone());
+        ctx.upstream.max_retries = Some(2);
+        ctx.attempt.route = RouteTarget::Fallback;
+        ctx.push_upstream_attempt_hook(Box::new(RotateAfterFallbackHook {
+            allow_rotate: true,
+        }));
+
+        ctx.attempt_mut().select_peer(&mut resolver).await.unwrap();
+        let mut req = RequestHeader::build("GET", b"/", None).unwrap();
+        ctx.attempt_mut().prepare_request(&mut req).unwrap();
+        assert!(matches!(
+            ctx.attempt_mut().evaluate_status(
+                AttemptRequestFacts::idempotent(),
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            UpstreamStatusOutcome::Accept { .. }
+        ));
+
+        // On RouteTarget::Fallback, FreshCredential is STILL allowed.
+        ctx.attempt_mut().prepare_request(&mut req).unwrap();
+        let UpstreamStatusOutcome::Abort { error, .. } =
+            ctx.attempt_mut().evaluate_status(
+                AttemptRequestFacts::non_idempotent(),
+                StatusCode::UNAUTHORIZED,
+            )
+        else {
+            panic!("expected FreshCredential abort on fallback");
+        };
+        let committed = ctx.attempt_mut().on_proxy_error(
+            "10.0.0.2:80",
+            AttemptRequestFacts::non_idempotent(),
+            error,
+            false,
+        );
+        assert_eq!(true, committed.retry());
+        assert_eq!(true, ctx.attempt().is_on_fallback());
+        assert_eq!(1, ctx.upstream.retries);
+        assert!(ctx.attempt().failed_addresses().is_empty());
     }
 }

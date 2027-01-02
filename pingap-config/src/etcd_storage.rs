@@ -1732,4 +1732,137 @@ mod tests {
 
         remove_all(&node, &node.snapshots_path).await;
     }
+
+    #[test]
+    fn test_collect_guard_revisions_unit() {
+        let empty = collect_guard_revisions(&[]);
+        assert_eq!(Some(BTreeMap::new()), empty);
+
+        let consistent_guards = [
+            StorageRevisionGuard {
+                key: "servers/web.toml".to_string(),
+                expected_revision: 10,
+            },
+            StorageRevisionGuard {
+                key: "basic.toml".to_string(),
+                expected_revision: 3,
+            },
+            StorageRevisionGuard {
+                key: "servers/web.toml".to_string(),
+                expected_revision: 10,
+            },
+        ];
+        let consistent = collect_guard_revisions(&consistent_guards);
+        assert_eq!(
+            Some(BTreeMap::from([
+                ("basic.toml", 3),
+                ("servers/web.toml", 10)
+            ])),
+            consistent
+        );
+
+        let conflicting_guards = [
+            StorageRevisionGuard {
+                key: "servers/web.toml".to_string(),
+                expected_revision: 10,
+            },
+            StorageRevisionGuard {
+                key: "servers/web.toml".to_string(),
+                expected_revision: 11,
+            },
+        ];
+        let conflicting = collect_guard_revisions(&conflicting_guards);
+        assert_eq!(None, conflicting);
+    }
+
+    #[test]
+    fn test_is_too_large_grpc_and_non_grpc() {
+        let wrap_grpc = |status: tonic::Status| Error::Etcd {
+            source: Box::new(etcd_client::Error::GRpcStatus(status)),
+        };
+
+        // gRPC RESOURCE_EXHAUSTED (code 8) and OUT_OF_RANGE (code 11)
+        assert_eq!(
+            true,
+            is_too_large(&wrap_grpc(tonic::Status::resource_exhausted(
+                "max message size exceeded"
+            )))
+        );
+        assert_eq!(
+            true,
+            is_too_large(&wrap_grpc(tonic::Status::out_of_range(
+                "grpc: received message larger than max"
+            )))
+        );
+
+        // Other gRPC statuses must return false
+        assert_eq!(
+            false,
+            is_too_large(&wrap_grpc(tonic::Status::unavailable("down")))
+        );
+        assert_eq!(
+            false,
+            is_too_large(&wrap_grpc(tonic::Status::invalid_argument("bad")))
+        );
+        assert_eq!(
+            false,
+            is_too_large(&wrap_grpc(tonic::Status::internal("err")))
+        );
+
+        // Non-GRpcStatus etcd error and non-Etcd Error must return false
+        assert_eq!(
+            false,
+            is_too_large(&Error::Etcd {
+                source: Box::new(etcd_client::Error::InvalidArgs(
+                    "missing endpoint".to_string()
+                )),
+            })
+        );
+        assert_eq!(
+            false,
+            is_too_large(&Error::Invalid {
+                message: "not etcd".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn test_as_prefix_and_params_validation() {
+        assert_eq!("/", as_prefix(""));
+        assert_eq!("/", as_prefix("/"));
+        assert_eq!("/", as_prefix("///"));
+        assert_eq!("/pingap/", as_prefix("/pingap"));
+        assert_eq!("/pingap/", as_prefix("/pingap///"));
+        assert_eq!("pingap/", as_prefix("pingap"));
+
+        let empty_params: EtcdStorageParams = "".parse().unwrap();
+        assert_eq!(EtcdStorageParams::default(), empty_params);
+        assert_eq!(true, empty_params.tls_options().unwrap().is_none());
+
+        let invalid_timeout =
+            "timeout=not-a-duration".parse::<EtcdStorageParams>();
+        assert_eq!(true, invalid_timeout.is_err());
+
+        let invalid_flag =
+            "enable_history=not-a-bool".parse::<EtcdStorageParams>();
+        assert_eq!(true, invalid_flag.is_err());
+
+        let key_only =
+            "key=/tmp/client.key".parse::<EtcdStorageParams>().unwrap();
+        let err = key_only.tls_options().err().unwrap().to_string();
+        assert_eq!(
+            "Invalid error etcd: cert and key should be set together",
+            err
+        );
+
+        let missing_host =
+            EtcdStorage::new("etcd://").err().unwrap().to_string();
+        assert_eq!(true, missing_host.contains("Invalid"));
+
+        let bad_scheme_params =
+            EtcdStorage::new("etcd://127.0.0.1:2379/pingap?timeout=bad")
+                .err()
+                .unwrap();
+        assert_eq!(true, bad_scheme_params.to_string().contains("Invalid"));
+    }
 }

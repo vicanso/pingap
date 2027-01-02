@@ -353,3 +353,185 @@ pub(super) fn handle_delete_ban(raw_ip_segment: &str) -> HttpResponse {
     HttpResponse::try_from_json(&UnbanResponse { removed })
         .unwrap_or_else(|_| HttpResponse::unknown_error("Json serde fail"))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pingap_core::{is_live_tail_active, unban_ip};
+    use pretty_assertions::assert_eq;
+    use tokio_test::io::Builder;
+
+    async fn build_post_ban_session(body: &str) -> Session {
+        let raw = format!(
+            "POST /api/bans HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let mock_io = Builder::new().read(raw.as_bytes()).build();
+        let mut session = Session::new_h1(Box::new(mock_io));
+        session.read_request().await.unwrap();
+        session
+    }
+
+    #[test]
+    fn test_parse_live_filter_and_entry_matching() {
+        let default_filter = parse_live_filter(None);
+        assert_eq!(DEFAULT_LIVE_LIMIT, default_filter.limit);
+        assert_eq!(None, default_filter.host);
+        assert_eq!(None, default_filter.status);
+
+        let clamped_low =
+            parse_live_filter(Some("limit=0&host=%20&status=%205xx%20"));
+        assert_eq!(1, clamped_low.limit);
+        assert_eq!(None, clamped_low.host);
+        assert_eq!(Some("5xx".to_string()), clamped_low.status);
+
+        let parsed = parse_live_filter(Some(
+            "host=api.example.com&status=5xx&path_prefix=/v1&location=api&method=post&limit=9999",
+        ));
+        assert_eq!(MAX_LIVE_REQUESTS, parsed.limit);
+        assert_eq!(Some("api.example.com".to_string()), parsed.host);
+        assert_eq!(Some("5xx".to_string()), parsed.status);
+        assert_eq!(Some("/v1".to_string()), parsed.path_prefix);
+        assert_eq!(Some("api".to_string()), parsed.location);
+        assert_eq!(Some("post".to_string()), parsed.method);
+
+        let mut entry = LiveRequestEntry {
+            host: "API.example.com".to_string(),
+            method: "POST".to_string(),
+            location: "api".to_string(),
+            path: "/v1/items".to_string(),
+            uri: "/v1/items?page=1".to_string(),
+            status: 503,
+            ..Default::default()
+        };
+        assert_eq!(true, entry.matches(&parsed));
+
+        entry.status = 404;
+        assert_eq!(false, entry.matches(&parsed));
+
+        let class_4xx = parse_live_filter(Some("status=4xx"));
+        assert_eq!(true, entry.matches(&class_4xx));
+
+        let exact_404 = parse_live_filter(Some("status=404"));
+        assert_eq!(true, entry.matches(&exact_404));
+
+        let exact_500 = parse_live_filter(Some("status=500"));
+        assert_eq!(false, entry.matches(&exact_500));
+    }
+
+    #[test]
+    fn test_mask_live_entry_redacts_secrets_only_for_readonly() {
+        let entry = LiveRequestEntry {
+            uri: "/v1/orders?token=secret-jwt&api_key=abc123&page=2#top"
+                .to_string(),
+            path: "/v1/orders".to_string(),
+            ..Default::default()
+        };
+
+        let full = mask_live_entry(entry.clone(), false);
+        assert_eq!(
+            "/v1/orders?token=secret-jwt&api_key=abc123&page=2#top",
+            full.uri
+        );
+
+        let redacted = mask_live_entry(entry, true);
+        assert_eq!(true, redacted.uri.starts_with("/v1/orders?"));
+        assert_eq!(true, redacted.uri.contains("page=2#top"));
+        assert_eq!(false, redacted.uri.contains("secret-jwt"));
+        assert_eq!(false, redacted.uri.contains("abc123"));
+        assert_eq!("/v1/orders", redacted.path);
+    }
+
+    #[tokio::test]
+    async fn test_apply_live_controls_updates_sample_rate_and_lease() {
+        let _guard = LIVE_TAIL_TEST_LOCK.lock().await;
+        set_live_tail_sample_rate(100);
+        touch_live_tail_lease(0);
+
+        apply_live_controls(Some("sample_rate=25&lease_secs=15"), false, false);
+        assert_eq!(100, live_tail_sample_rate());
+
+        apply_live_controls(Some("sample_rate=25"), true, false);
+        assert_eq!(25, live_tail_sample_rate());
+
+        apply_live_controls(Some("sample_rate=0"), true, false);
+        assert_eq!(25, live_tail_sample_rate());
+
+        apply_live_controls(Some("sample_rate=101"), true, false);
+        assert_eq!(25, live_tail_sample_rate());
+
+        apply_live_controls(Some("sample_rate=not-a-num"), true, false);
+        assert_eq!(25, live_tail_sample_rate());
+
+        apply_live_controls(Some("lease_secs=15"), false, true);
+        assert_eq!(true, is_live_tail_active());
+
+        set_live_tail_sample_rate(100);
+        touch_live_tail_lease(0);
+    }
+
+    #[tokio::test]
+    async fn test_handle_post_and_delete_ban_edge_cases() {
+        let mut bad_json = build_post_ban_session("{").await;
+        let bad_json_resp = handle_post_ban(&mut bad_json).await.unwrap();
+        assert_eq!(StatusCode::BAD_REQUEST, bad_json_resp.status);
+
+        let mut bad_ip =
+            build_post_ban_session(r#"{"ip":"not-an-ip","duration_secs":60}"#)
+                .await;
+        let bad_ip_resp = handle_post_ban(&mut bad_ip).await.unwrap();
+        assert_eq!(StatusCode::BAD_REQUEST, bad_ip_resp.status);
+
+        let mut neg_dur = build_post_ban_session(
+            r#"{"ip":"198.51.100.42","duration_secs":-5}"#,
+        )
+        .await;
+        let neg_dur_resp = handle_post_ban(&mut neg_dur).await.unwrap();
+        assert_eq!(StatusCode::BAD_REQUEST, neg_dur_resp.status);
+
+        let mut zero_dur = build_post_ban_session(
+            r#"{"ip":"198.51.100.42","duration_secs":0,"reason":"   "}"#,
+        )
+        .await;
+        let zero_dur_resp = handle_post_ban(&mut zero_dur).await.unwrap();
+        assert_eq!(StatusCode::OK, zero_dur_resp.status);
+        let created: serde_json::Value =
+            serde_json::from_slice(&zero_dur_resp.body).unwrap();
+        assert_eq!("198.51.100.42", created["ban"]["ip"]);
+        assert_eq!("Manual ban", created["ban"]["reason"]);
+        assert_eq!(
+            true,
+            created["ban"]["expires_at"].as_u64().unwrap()
+                > created["ban"]["banned_at"].as_u64().unwrap()
+        );
+        assert_eq!(true, unban_ip("198.51.100.42"));
+
+        let mut ipv6_session = build_post_ban_session(
+            r#"{"ip":"2001:0db8::0001","duration_secs":30,"reason":"probe"}"#,
+        )
+        .await;
+        let ipv6_resp = handle_post_ban(&mut ipv6_session).await.unwrap();
+        assert_eq!(StatusCode::OK, ipv6_resp.status);
+        let created_v6: serde_json::Value =
+            serde_json::from_slice(&ipv6_resp.body).unwrap();
+        assert_eq!("2001:db8::1", created_v6["ban"]["ip"]);
+        assert_eq!("probe", created_v6["ban"]["reason"]);
+
+        let del_v6 = handle_delete_ban("2001%3Adb8%3A%3A1");
+        assert_eq!(StatusCode::OK, del_v6.status);
+        let del_v6_body: serde_json::Value =
+            serde_json::from_slice(&del_v6.body).unwrap();
+        assert_eq!(true, del_v6_body["removed"]);
+
+        let del_again = handle_delete_ban("2001%3Adb8%3A%3A1");
+        let del_again_body: serde_json::Value =
+            serde_json::from_slice(&del_again.body).unwrap();
+        assert_eq!(false, del_again_body["removed"]);
+
+        let del_invalid = handle_delete_ban("not%20an%20ip");
+        let del_invalid_body: serde_json::Value =
+            serde_json::from_slice(&del_invalid.body).unwrap();
+        assert_eq!(false, del_invalid_body["removed"]);
+    }
+}

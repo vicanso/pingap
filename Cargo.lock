@@ -3991,6 +3991,7 @@ dependencies = [
  "tokio-test",
  "toml",
  "tracing",
+ "tracing-subscriber",
  "url",
  "urlencoding",
  "vergen",
@@ -4133,6 +4134,7 @@ dependencies = [
  "tokio",
  "tokio-test",
  "toml",
+ "tonic",
  "tracing",
  "url",
 ]

@@ -533,4 +533,161 @@ mod tests {
             .expect("AutoRestartService must exit promptly on shutdown")
             .unwrap();
     }
+
+    #[tokio::test]
+    async fn test_auto_restart_service_run_tick_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let conf_path = dir.path().join("pingap.toml");
+        let base_toml = "[basic]\nthreads = 2\nlog_level = \"error\"\n";
+        std::fs::write(&conf_path, base_toml).unwrap();
+
+        let manager = Arc::new(
+            pingap_config::new_file_config_manager(
+                &conf_path.to_string_lossy(),
+            )
+            .unwrap(),
+        );
+        let initial = manager
+            .load_all()
+            .await
+            .unwrap()
+            .to_running_config(MissingReference::Refuse)
+            .unwrap();
+        manager.set_current_config(initial);
+
+        // Write a restart-only change (`threads`) so `AutoRestart` triggers
+        // `request_restart` while `HotReloadOnly` leaves it pending.
+        std::fs::write(
+            &conf_path,
+            "[basic]\nthreads = 4\nlog_level = \"error\"\n",
+        )
+        .unwrap();
+
+        let (rt, effects) = ProxyRuntime::new_for_test(manager.clone());
+        let service = new_auto_restart_service(rt, Duration::from_secs(10));
+
+        // Tick 0 always stays in `HotReloadOnly`.
+        service.run_tick(0, 2).await;
+        assert_eq!(true, service.running_hot_reload.load(Ordering::Relaxed));
+        assert_eq!(0, effects.restart_requests.load(Ordering::Relaxed));
+
+        // Tick 1 is not a multiple of `restart_unit = 2`: stays `HotReloadOnly`.
+        service.run_tick(1, 2).await;
+        assert_eq!(true, service.running_hot_reload.load(Ordering::Relaxed));
+        assert_eq!(0, effects.restart_requests.load(Ordering::Relaxed));
+
+        // Tick 2 is a multiple of `restart_unit = 2`: upgrades to `AutoRestart`.
+        service.run_tick(2, 2).await;
+        assert_eq!(false, service.running_hot_reload.load(Ordering::Relaxed));
+        assert_eq!(1, effects.restart_requests.load(Ordering::Relaxed));
+
+        // When `only_hot_reload` is true on the runtime, `restart_unit` multiples
+        // still stay in `HotReloadOnly`.
+        let manager_hot = Arc::new(
+            pingap_config::new_file_config_manager(
+                &conf_path.to_string_lossy(),
+            )
+            .unwrap(),
+        );
+        manager_hot.set_current_config(
+            pingap_config::PingapTomlConfig::from_toml(base_toml)
+                .unwrap()
+                .to_running_config(MissingReference::Refuse)
+                .unwrap(),
+        );
+        let rt_hot = ProxyRuntime::new(manager_hot, None, None, true);
+        let service_hot =
+            new_auto_restart_service(rt_hot, Duration::from_secs(10));
+        service_hot.run_tick(2, 2).await;
+        assert_eq!(
+            true,
+            service_hot.running_hot_reload.load(Ordering::Relaxed)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_config_observer_service_handle_watch_result_backoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let conf_path = dir.path().join("pingap.toml");
+        std::fs::write(&conf_path, "[basic]\nlog_level = \"error\"\n").unwrap();
+        let manager = Arc::new(
+            pingap_config::new_file_config_manager(
+                &conf_path.to_string_lossy(),
+            )
+            .unwrap(),
+        );
+        let (rt, _) = ProxyRuntime::new_for_test(manager);
+        let service = new_observer_service(rt, Duration::from_secs(30));
+
+        let (_shutdown_tx, mut shutdown_rx) =
+            tokio::sync::watch::channel(false);
+        let mut current_interval = Duration::from_secs(30);
+        let mut period = build_delayed_interval(current_interval);
+        let mut watching_since: Option<Instant> = None;
+
+        // `WatchEvent::Started` records `watching_since` and runs initial sync.
+        let stop = service
+            .handle_watch_result(
+                Ok(WatchEvent::Started),
+                &mut watching_since,
+                &mut shutdown_rx,
+                &mut current_interval,
+                &mut period,
+            )
+            .await;
+        assert_eq!(false, stop);
+        assert_eq!(true, watching_since.is_some());
+
+        // `WatchEvent::Changed` resets elevated backoff delay to `MIN_DELAY`.
+        service.delay.store(4_000, Ordering::Relaxed);
+        let stop = service
+            .handle_watch_result(
+                Ok(WatchEvent::Changed),
+                &mut watching_since,
+                &mut shutdown_rx,
+                &mut current_interval,
+                &mut period,
+            )
+            .await;
+        assert_eq!(false, stop);
+        assert_eq!(MIN_DELAY, service.delay.load(Ordering::Relaxed));
+
+        // When watch held >= WATCH_HELD before erroring, delay resets to
+        // `MIN_DELAY` before waiting and then doubles to `MIN_DELAY * 2`.
+        service.delay.store(8_000, Ordering::Relaxed);
+        watching_since =
+            Some(Instant::now() - WATCH_HELD - Duration::from_secs(1));
+        let stop = service
+            .handle_watch_result(
+                Err(pingap_config::Error::Invalid {
+                    message: "watch dropped after long hold".to_string(),
+                }),
+                &mut watching_since,
+                &mut shutdown_rx,
+                &mut current_interval,
+                &mut period,
+            )
+            .await;
+        assert_eq!(false, stop);
+        assert_eq!(None, watching_since);
+        assert_eq!(MIN_DELAY * 2, service.delay.load(Ordering::Relaxed));
+
+        // When watch failed before `WATCH_HELD`, delay doubles without reset.
+        service.delay.store(4_000, Ordering::Relaxed);
+        watching_since = Some(Instant::now());
+        let stop = service
+            .handle_watch_result(
+                Err(pingap_config::Error::Invalid {
+                    message: "quick disconnect".to_string(),
+                }),
+                &mut watching_since,
+                &mut shutdown_rx,
+                &mut current_interval,
+                &mut period,
+            )
+            .await;
+        assert_eq!(false, stop);
+        assert_eq!(None, watching_since);
+        assert_eq!(8_000, service.delay.load(Ordering::Relaxed));
+    }
 }

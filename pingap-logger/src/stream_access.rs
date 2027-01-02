@@ -14,16 +14,18 @@
 
 //! Configurable Layer 4 stream access log formatter and filter.
 
+use super::fmt_buf::{
+    DEFAULT_IDENTITY, EMPTY_FIELD, JsonKind, JsonSlot, current_now_ms,
+    escape_json, escape_text, parse_template_tags, put_json_field,
+    put_json_text, put_local_rfc3339, put_utc_rfc3339, put_value,
+};
 use super::{AccessLogFilter, Error, check_access_log_target};
 use bytes::{BufMut, BytesMut};
 use pingap_core::{
     HOST_NAME_TAG, Identity, ProxyProtocolTlvs, TlsClientCert, format_duration,
     get_hostname, load_identity,
 };
-use std::cell::Cell;
-use std::sync::LazyLock;
 use std::time::Duration;
-use time::{OffsetDateTime, UtcOffset};
 
 type Result<T> = std::result::Result<T, Error>;
 
@@ -31,10 +33,6 @@ const COMBINED: &str = r#"{client_ip} [{when}] {stream} "{sni}" -> {upstream} ({
 const COMMON: &str = r#"{client_ip} [{when}] {stream} {upstream} {result} {bytes_rx} {bytes_tx} {duration_ms}"#;
 const SHORT: &str = r#"{client_ip} {stream} {upstream} {result} {bytes_rx}/{bytes_tx} {duration_ms}ms"#;
 const TINY: &str = r#"{stream} {upstream} {result} {duration_ms}ms"#;
-
-const EMPTY_FIELD: &[u8] = b"-";
-const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
-const RFC3339_CACHE_CAP: usize = 40;
 
 /// Per-connection metadata passed to [`StreamLogParser`] and [`StreamLogger`].
 #[derive(Debug, Clone, Copy, Default)]
@@ -93,14 +91,6 @@ enum StreamTagCategory {
     WhenUnix,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-enum JsonSlot {
-    #[default]
-    Literal,
-    InString,
-    Value,
-}
-
 #[derive(Debug, Clone)]
 struct StreamTag {
     category: StreamTagCategory,
@@ -126,15 +116,6 @@ impl StreamTag {
     }
 }
 
-#[derive(Clone, Copy)]
-enum JsonKind {
-    String,
-    Number,
-    Bool,
-}
-
-static DEFAULT_IDENTITY: LazyLock<Identity> = LazyLock::new(Identity::default);
-
 /// Formatter for Layer 4 stream access logs supporting presets (`combined`,
 /// `common`, `short`, `tiny`, `json`), custom `{...}` templates, and JSON.
 #[derive(Debug, Default, Clone)]
@@ -145,40 +126,6 @@ pub struct StreamLogParser {
     tags: Vec<StreamTag>,
     json: bool,
     preset_json: bool,
-}
-
-#[derive(Default)]
-struct JsonStringState {
-    in_string: bool,
-    escaped: bool,
-}
-
-impl JsonStringState {
-    fn scan(&mut self, text: &str) {
-        for b in text.bytes() {
-            if self.escaped {
-                self.escaped = false;
-            } else if b == b'\\' && self.in_string {
-                self.escaped = true;
-            } else if b == b'"' {
-                self.in_string = !self.in_string;
-            }
-        }
-    }
-
-    fn slot(&self) -> JsonSlot {
-        if self.in_string {
-            JsonSlot::InString
-        } else {
-            JsonSlot::Value
-        }
-    }
-}
-
-#[inline]
-fn is_tag_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric()
-        || matches!(b, b'_' | b'-' | b'<' | b'>' | b'~' | b':' | b'$')
 }
 
 fn format_extra_tag(key: &str) -> Option<StreamTag> {
@@ -240,38 +187,11 @@ fn parse_tag(key: &str) -> Option<StreamTag> {
 }
 
 fn parse_tags(value: &str) -> Vec<StreamTag> {
-    let mut tags = vec![];
-    let bytes = value.as_bytes();
-    let mut fill_start = 0;
-    let mut pos = 0;
-    let mut json = JsonStringState::default();
-    while let Some(offset) = value[pos..].find('{') {
-        let start = pos + offset;
-        let name_len = bytes[start + 1..]
-            .iter()
-            .take_while(|b| is_tag_byte(**b))
-            .count();
-        let end = start + 1 + name_len + 1;
-        if name_len == 0 || bytes.get(end - 1) != Some(&b'}') {
-            pos = start + 1;
-            continue;
-        }
-        if fill_start < start {
-            let text = &value[fill_start..start];
-            json.scan(text);
-            tags.push(StreamTag::fill(text));
-        }
-        if let Some(mut tag) = parse_tag(&value[start..end]) {
-            tag.json = json.slot();
-            tags.push(tag);
-        }
-        fill_start = end;
-        pos = end;
-    }
-    if fill_start < value.len() {
-        tags.push(StreamTag::fill(&value[fill_start..]));
-    }
-    tags
+    parse_template_tags(value, StreamTag::fill, |key, slot| {
+        let mut tag = parse_tag(key)?;
+        tag.json = slot;
+        Some(tag)
+    })
 }
 
 fn is_json_format(value: &str) -> bool {
@@ -280,242 +200,6 @@ fn is_json_format(value: &str) -> bool {
         .strip_prefix('{')
         .is_some_and(|rest| rest.trim_start().starts_with('"'))
         && trimmed.ends_with('}')
-}
-
-#[inline]
-fn put_digits(buf: &mut BytesMut, mut value: u32, width: usize) {
-    let mut digits = [b'0'; 10];
-    let mut i = digits.len();
-    while i > digits.len() - width {
-        i -= 1;
-        digits[i] = b'0' + (value % 10) as u8;
-        value /= 10;
-    }
-    buf.put_slice(&digits[digits.len() - width..]);
-}
-
-fn put_rfc3339_millis_pos(
-    buf: &mut BytesMut,
-    time: &OffsetDateTime,
-    use_z: bool,
-) -> usize {
-    let year = time.year();
-    if (0..=9999).contains(&year) {
-        put_digits(buf, year as u32, 4);
-    } else {
-        buf.put_slice(itoa::Buffer::new().format(year).as_bytes());
-    }
-    buf.put_u8(b'-');
-    put_digits(buf, u32::from(u8::from(time.month())), 2);
-    buf.put_u8(b'-');
-    put_digits(buf, u32::from(time.day()), 2);
-    buf.put_u8(b'T');
-    put_digits(buf, u32::from(time.hour()), 2);
-    buf.put_u8(b':');
-    put_digits(buf, u32::from(time.minute()), 2);
-    buf.put_u8(b':');
-    put_digits(buf, u32::from(time.second()), 2);
-    buf.put_u8(b'.');
-    let ms_pos = buf.len();
-    put_digits(buf, u32::from(time.millisecond()), 3);
-    let offset = time.offset().whole_seconds();
-    if offset == 0 && use_z {
-        buf.put_u8(b'Z');
-        return ms_pos;
-    }
-    buf.put_u8(if offset < 0 { b'-' } else { b'+' });
-    let offset = offset.unsigned_abs();
-    put_digits(buf, offset / 3600, 2);
-    buf.put_u8(b':');
-    put_digits(buf, (offset % 3600) / 60, 2);
-    ms_pos
-}
-
-#[derive(Clone, Copy)]
-struct CachedRfc3339 {
-    sec: i64,
-    millis: i64,
-    len: u8,
-    ms_pos: u8,
-    bytes: [u8; RFC3339_CACHE_CAP],
-}
-
-impl CachedRfc3339 {
-    const EMPTY: Self = Self {
-        sec: i64::MIN,
-        millis: i64::MIN,
-        len: 0,
-        ms_pos: 0,
-        bytes: [0; RFC3339_CACHE_CAP],
-    };
-}
-
-thread_local! {
-    static STREAM_LOCAL_RFC3339_CACHE: Cell<CachedRfc3339> =
-        const { Cell::new(CachedRfc3339::EMPTY) };
-    static STREAM_UTC_RFC3339_CACHE: Cell<CachedRfc3339> =
-        const { Cell::new(CachedRfc3339::EMPTY) };
-}
-
-#[inline]
-fn put_cached_rfc3339(
-    buf: &mut BytesMut,
-    now_ms: i64,
-    utc_mode: bool,
-    slot: &Cell<CachedRfc3339>,
-) -> bool {
-    let mut cached = slot.get();
-    if cached.len > 0 && cached.millis == now_ms {
-        buf.put_slice(&cached.bytes[..usize::from(cached.len)]);
-        return true;
-    }
-    let sec = now_ms.div_euclid(1_000);
-    if cached.len > 0 && cached.sec == sec {
-        let subsec_ms = now_ms.rem_euclid(1_000) as u32;
-        let pos = usize::from(cached.ms_pos);
-        cached.bytes[pos] = b'0' + (subsec_ms / 100) as u8;
-        cached.bytes[pos + 1] = b'0' + ((subsec_ms / 10) % 10) as u8;
-        cached.bytes[pos + 2] = b'0' + (subsec_ms % 10) as u8;
-        cached.millis = now_ms;
-        slot.set(cached);
-        buf.put_slice(&cached.bytes[..usize::from(cached.len)]);
-        return true;
-    }
-    let Ok(utc) = OffsetDateTime::from_unix_timestamp_nanos(
-        i128::from(now_ms) * 1_000_000,
-    ) else {
-        return false;
-    };
-    let start = buf.len();
-    let ms_pos_abs = if utc_mode {
-        put_rfc3339_millis_pos(buf, &utc, true)
-    } else {
-        let offset = UtcOffset::local_offset_at(utc).unwrap_or(UtcOffset::UTC);
-        put_rfc3339_millis_pos(buf, &utc.to_offset(offset), false)
-    };
-    let formatted = &buf[start..];
-    if formatted.len() <= RFC3339_CACHE_CAP {
-        let mut next = CachedRfc3339::EMPTY;
-        next.sec = sec;
-        next.millis = now_ms;
-        next.len = formatted.len() as u8;
-        next.ms_pos = (ms_pos_abs - start) as u8;
-        next.bytes[..formatted.len()].copy_from_slice(formatted);
-        slot.set(next);
-    }
-    true
-}
-
-const fn needs_escape(b: u8) -> bool {
-    b < 0x20 || b == b'"' || b == b'\\'
-}
-
-fn escape_json(buf: &mut BytesMut, start: usize) {
-    let value = &buf[start..];
-    let Some(first) =
-        value.iter().position(|b| needs_escape(*b) || !b.is_ascii())
-    else {
-        return;
-    };
-    let rest = &value[first..];
-    if !rest.iter().any(|b| needs_escape(*b))
-        && std::str::from_utf8(rest).is_ok()
-    {
-        return;
-    }
-    let raw = value.to_vec();
-    buf.truncate(start);
-    for chunk in raw.utf8_chunks() {
-        let text = chunk.valid().as_bytes();
-        let mut done = 0;
-        for (i, b) in text.iter().enumerate() {
-            let escaped: &[u8] = match b {
-                b'"' => b"\\\"",
-                b'\\' => b"\\\\",
-                b'\n' => b"\\n",
-                b'\r' => b"\\r",
-                b'\t' => b"\\t",
-                0..=0x1f => b"",
-                _ => continue,
-            };
-            buf.put_slice(&text[done..i]);
-            if escaped.is_empty() {
-                buf.put_slice(b"\\u00");
-                buf.put_u8(HEX_DIGITS[(b >> 4) as usize]);
-                buf.put_u8(HEX_DIGITS[(b & 0x0f) as usize]);
-            } else {
-                buf.put_slice(escaped);
-            }
-            done = i + 1;
-        }
-        buf.put_slice(&text[done..]);
-        if !chunk.invalid().is_empty() {
-            buf.put_slice(b"\\ufffd");
-        }
-    }
-}
-
-const fn needs_text_escape(b: u8) -> bool {
-    (b < 0x20) | (b == b'"') | (b == b'\\') | (b == 0x7f)
-}
-
-#[inline(always)]
-fn escape_text(buf: &mut BytesMut, start: usize) {
-    let found = buf[start..]
-        .iter()
-        .fold(false, |found, b| found | needs_text_escape(*b));
-    if found {
-        escape_text_bytes(buf, start);
-    }
-}
-
-#[cold]
-fn escape_text_bytes(buf: &mut BytesMut, start: usize) {
-    let raw = buf.split_off(start);
-    for b in raw.iter().copied() {
-        match b {
-            b'"' => buf.put_slice(b"\\\""),
-            b'\\' => buf.put_slice(b"\\\\"),
-            b if needs_text_escape(b) => {
-                buf.put_slice(b"\\x");
-                buf.put_u8(HEX_DIGITS[(b >> 4) as usize]);
-                buf.put_u8(HEX_DIGITS[(b & 0x0f) as usize]);
-            },
-            b => buf.put_u8(b),
-        }
-    }
-}
-
-fn put_json_text(buf: &mut BytesMut, slot: JsonSlot, text: &[u8]) {
-    match slot {
-        JsonSlot::Literal => buf.put_slice(text),
-        JsonSlot::InString => {
-            let start = buf.len();
-            buf.put_slice(text);
-            escape_json(buf, start);
-        },
-        JsonSlot::Value if text.is_empty() => buf.put_slice(b"null"),
-        JsonSlot::Value => {
-            buf.put_u8(b'"');
-            let start = buf.len();
-            buf.put_slice(text);
-            escape_json(buf, start);
-            buf.put_u8(b'"');
-        },
-    }
-}
-
-fn is_json_number(value: &[u8]) -> bool {
-    let digits = value.strip_prefix(b"-").unwrap_or(value);
-    let (int, frac) = match digits.iter().position(|b| *b == b'.') {
-        Some(dot) => (&digits[..dot], Some(&digits[dot + 1..])),
-        None => (digits, None),
-    };
-    let all_digits =
-        |part: &[u8]| !part.is_empty() && part.iter().all(u8::is_ascii_digit);
-    all_digits(int)
-        && (int.len() == 1 || int[0] != b'0')
-        && frac.is_none_or(all_digits)
 }
 
 fn json_kind(category: &StreamTagCategory) -> JsonKind {
@@ -546,15 +230,6 @@ const fn is_outside_text(category: &StreamTagCategory) -> bool {
             | StreamTagCategory::PpTlsCipher
             | StreamTagCategory::PpAwsVpceId
     )
-}
-
-#[inline]
-fn put_value(buf: &mut BytesMut, value: &[u8]) -> bool {
-    if value.is_empty() {
-        return false;
-    }
-    buf.put_slice(value);
-    true
 }
 
 #[inline]
@@ -683,14 +358,12 @@ fn put_tag(
         | StreamTagCategory::PpAwsVpceId => {
             put_pp_field(buf, ctx.proxy_protocol_tlvs, &tag.category)
         },
-        StreamTagCategory::When => now_ms.is_some_and(|ms| {
-            STREAM_LOCAL_RFC3339_CACHE
-                .with(|slot| put_cached_rfc3339(buf, ms, false, slot))
-        }),
-        StreamTagCategory::WhenUtcIso => now_ms.is_some_and(|ms| {
-            STREAM_UTC_RFC3339_CACHE
-                .with(|slot| put_cached_rfc3339(buf, ms, true, slot))
-        }),
+        StreamTagCategory::When => {
+            now_ms.is_some_and(|ms| put_local_rfc3339(buf, ms))
+        },
+        StreamTagCategory::WhenUtcIso => {
+            now_ms.is_some_and(|ms| put_utc_rfc3339(buf, ms))
+        },
         StreamTagCategory::WhenUnix => now_ms.is_some_and(|ms| {
             buf.put_slice(itoa::Buffer::new().format(ms).as_bytes());
             true
@@ -705,38 +378,9 @@ fn put_json_tag(
     now_ms: Option<i64>,
     identity: &Identity,
 ) {
-    let start = buf.len();
-    if tag.json != JsonSlot::Value {
-        if put_tag(buf, tag, ctx, now_ms, identity) {
-            escape_json(buf, start);
-        }
-        return;
-    }
-    match json_kind(&tag.category) {
-        JsonKind::String => {
-            buf.put_u8(b'"');
-            if put_tag(buf, tag, ctx, now_ms, identity) {
-                escape_json(buf, start + 1);
-                buf.put_u8(b'"');
-            } else {
-                buf.truncate(start);
-                buf.put_slice(b"null");
-            }
-        },
-        kind => {
-            let valid = put_tag(buf, tag, ctx, now_ms, identity)
-                && match kind {
-                    JsonKind::Bool => {
-                        matches!(&buf[start..], b"true" | b"false")
-                    },
-                    _ => is_json_number(&buf[start..]),
-                };
-            if !valid {
-                buf.truncate(start);
-                buf.put_slice(b"null");
-            }
-        },
-    }
+    put_json_field(buf, tag.json, json_kind(&tag.category), |buf| {
+        put_tag(buf, tag, ctx, now_ms, identity)
+    });
 }
 
 fn push_json_str_literal(buf: &mut BytesMut, value: &str) {
@@ -802,8 +446,7 @@ fn format_json_preset(
 ) -> BytesMut {
     let mut buf = BytesMut::with_capacity(384);
     buf.put_slice(b"{\"when\":\"");
-    STREAM_LOCAL_RFC3339_CACHE
-        .with(|slot| put_cached_rfc3339(&mut buf, now_ms, false, slot));
+    let _ = put_local_rfc3339(&mut buf, now_ms);
     buf.put_u8(b'"');
 
     push_json_kv_str(&mut buf, "stream", ctx.stream);
@@ -858,10 +501,6 @@ fn format_json_preset(
     push_json_identity(&mut buf, identity);
     buf.put_u8(b'}');
     buf
-}
-
-fn current_now_ms() -> i64 {
-    (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64
 }
 
 impl From<&str> for StreamLogParser {
@@ -1062,6 +701,7 @@ impl StreamLogger {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fmt_buf::{CachedRfc3339, is_json_number, put_cached_rfc3339};
     use pingap_core::get_identity;
     use pretty_assertions::assert_eq;
 

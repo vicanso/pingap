@@ -1051,4 +1051,182 @@ mod tests {
 
         task.abort();
     }
+
+    #[tokio::test]
+    async fn test_k8s_readiness_namespace_fallback_and_cache_retention() {
+        use pingap_core::{Notification, NotificationData, NotificationSender};
+
+        struct RecordingNotifier(Arc<Mutex<Vec<NotificationData>>>);
+        #[async_trait]
+        impl Notification for RecordingNotifier {
+            async fn notify(&self, data: NotificationData) {
+                self.0.lock().await.push(data);
+            }
+        }
+
+        // 1. `is_endpoint_ready` combinations (`ready: Some(false)`,
+        //    `terminating: Some(true)` without `ready: Some(true)`, and
+        //    `ready: None` defaulting to ready).
+        assert_eq!(true, is_endpoint_ready(None));
+        assert_eq!(
+            true,
+            is_endpoint_ready(Some(&K8sEndpointConditions {
+                ready: None,
+                terminating: None,
+            }))
+        );
+        assert_eq!(
+            true,
+            is_endpoint_ready(Some(&K8sEndpointConditions {
+                ready: None,
+                terminating: Some(false),
+            }))
+        );
+        assert_eq!(
+            false,
+            is_endpoint_ready(Some(&K8sEndpointConditions {
+                ready: None,
+                terminating: Some(true),
+            }))
+        );
+        for terminating in [None, Some(false), Some(true)] {
+            assert_eq!(
+                false,
+                is_endpoint_ready(Some(&K8sEndpointConditions {
+                    ready: Some(false),
+                    terminating,
+                }))
+            );
+            assert_eq!(
+                true,
+                is_endpoint_ready(Some(&K8sEndpointConditions {
+                    ready: Some(true),
+                    terminating,
+                }))
+            );
+        }
+
+        // JSON payload with Kubernetes `serving: true` + `terminating: true`
+        // (and no `ready`) is excluded, while missing conditions defaults ready.
+        let source =
+            parse_k8s_source("api:8080", false, DEFAULT_SA_NAMESPACE_PATH)
+                .unwrap();
+        let slice_json = r#"{
+            "kind": "EndpointSlice",
+            "ports": [{"port": 8080}],
+            "endpoints": [
+                {"addresses": ["127.0.0.10"]},
+                {"addresses": ["127.0.0.11"], "conditions": {"serving": true, "terminating": true}},
+                {"addresses": ["127.0.0.12"], "conditions": {"ready": false, "serving": true}},
+                {"addresses": ["127.0.0.13"], "conditions": {"serving": true}}
+            ]
+        }"#;
+        let parsed = parse_endpointslices_body(slice_json, &source, false)
+            .await
+            .unwrap();
+        let addrs: Vec<String> =
+            parsed.iter().map(|b| b.addr.to_string()).collect();
+        assert_eq!(
+            vec!["127.0.0.10:8080".to_string(), "127.0.0.13:8080".to_string()],
+            addrs
+        );
+
+        // 2. `read_default_namespace` missing / empty / populated fallback.
+        let dir = tempfile::tempdir().unwrap();
+        let missing_ns = dir.path().join("missing-namespace");
+        assert_eq!(
+            "default",
+            read_default_namespace(missing_ns.to_str().unwrap())
+        );
+        let empty_ns = dir.path().join("empty-namespace");
+        std::fs::write(&empty_ns, "   \n\t ").unwrap();
+        assert_eq!(
+            "default",
+            read_default_namespace(empty_ns.to_str().unwrap())
+        );
+        let valid_ns = dir.path().join("valid-namespace");
+        std::fs::write(&valid_ns, "  edge-prod\n").unwrap();
+        assert_eq!(
+            "edge-prod",
+            read_default_namespace(valid_ns.to_str().unwrap())
+        );
+
+        // 3. `fallback_or_fail` & `discover`: fails cold start when uncached,
+        //    retains cached backends on transient 5xx.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seq = Arc::new(AtomicUsize::new(0));
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let idx = seq.fetch_add(1, Ordering::Relaxed);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let (status, body) = if idx == 1 {
+                        (
+                            "200 OK",
+                            r#"{"kind":"EndpointSlice","ports":[{"port":8080}],"endpoints":[{"addresses":["127.0.0.21"],"conditions":{"ready":true}}]}"#,
+                        )
+                    } else {
+                        ("503 Service Unavailable", "backend error")
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let notes = Arc::new(Mutex::new(Vec::<NotificationData>::new()));
+        let sender: NotificationSender =
+            Box::new(RecordingNotifier(notes.clone()));
+        let source_url = format!(
+            "http://sa_user:sa_pass@{addr}/apis/discovery.k8s.io/v1/namespaces/default/endpointslices?token=secret_tok"
+        );
+        let svc = KubernetesDiscoveryService {
+            sources: vec![
+                parse_k8s_source(&source_url, false, DEFAULT_SA_NAMESPACE_PATH)
+                    .unwrap(),
+            ],
+            ipv4_only: false,
+            client: build_k8s_client(Path::new("/nonexistent")).unwrap(),
+            token_path: dir.path().join("no-token"),
+            attach_bearer_over_http: false,
+            caches: vec![Mutex::new(K8sSourceCache::default())],
+            sender: Some(Arc::new(sender)),
+            failure_notified: AtomicBool::new(false),
+        };
+
+        // Cold start 503 when uncached -> fails and emits redacted notification.
+        assert_eq!(true, svc.discover().await.is_err());
+        let first_notes = notes.lock().await;
+        assert_eq!(1, first_notes.len());
+        assert_eq!(false, first_notes[0].message.contains("sa_pass"));
+        assert_eq!(false, first_notes[0].message.contains("secret_tok"));
+        drop(first_notes);
+
+        // Successful poll seeds cache (and clears failure_notified).
+        let (fresh, _) = svc.discover().await.unwrap();
+        let fresh_addrs: Vec<String> =
+            fresh.iter().map(|b| b.addr.to_string()).collect();
+        assert_eq!(vec!["127.0.0.21:8080".to_string()], fresh_addrs);
+
+        // Subsequent 503 retains cached backends via `fallback_or_fail`.
+        let (retained, _) = svc.discover().await.unwrap();
+        let retained_addrs: Vec<String> =
+            retained.iter().map(|b| b.addr.to_string()).collect();
+        assert_eq!(fresh_addrs, retained_addrs);
+
+        assert!(matches!(
+            svc.fallback_or_fail(0, "simulated 503".to_string()).await,
+            K8sPollOutcome::CachedFallback(set) if set == fresh
+        ));
+
+        task.abort();
+    }
 }

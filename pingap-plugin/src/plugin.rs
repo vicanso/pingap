@@ -605,4 +605,240 @@ mod tests {
         drop(plugin);
         assert_eq!(0, reg.active_buckets());
     }
+
+    #[test]
+    fn test_register_with_ctx_refuses_empty_or_duplicate_category() {
+        struct CtxProbePlugin(&'static str);
+        impl Plugin for CtxProbePlugin {
+            fn config_key(&self) -> std::borrow::Cow<'_, str> {
+                std::borrow::Cow::Borrowed(self.0)
+            }
+        }
+
+        let factory = PluginFactory::new();
+        let empty_err = factory
+            .register_with_ctx("", |_conf, _ctx| {
+                Ok(Arc::new(CtxProbePlugin("empty")))
+            })
+            .err()
+            .unwrap();
+        assert_eq!(
+            "Plugin unknown invalid, message: category is empty",
+            empty_err.to_string()
+        );
+
+        factory
+            .register_with_ctx("ctx_probe", |_conf, _ctx| {
+                Ok(Arc::new(CtxProbePlugin("first")))
+            })
+            .unwrap();
+
+        let dup_ctx_err = factory
+            .register_with_ctx("ctx_probe", |_conf, _ctx| {
+                Ok(Arc::new(CtxProbePlugin("second")))
+            })
+            .err()
+            .unwrap();
+        assert_eq!(
+            "Plugin ctx_probe invalid, message: category is already registered",
+            dup_ctx_err.to_string()
+        );
+
+        let dup_stateless_err = factory
+            .register("ctx_probe", |_conf| {
+                Ok(Arc::new(CtxProbePlugin("third")))
+            })
+            .err()
+            .unwrap();
+        assert_eq!(
+            "Plugin ctx_probe invalid, message: category is already registered",
+            dup_stateless_err.to_string()
+        );
+
+        let mut conf = PluginConf::new();
+        conf.insert(
+            "category".to_string(),
+            toml::Value::String("ctx_probe".to_string()),
+        );
+        let created = factory.create(&conf).unwrap();
+        assert_eq!("first", created.config_key().as_ref());
+    }
+
+    #[test]
+    fn test_plugin_effects_merge_and_staged_parts() {
+        use super::PluginEffects;
+        use pingap_core::{
+            CredentialPoolHealthSnapshot, CredentialPoolMetricsSource,
+        };
+
+        struct DummyPool;
+        impl CredentialPoolMetricsSource for DummyPool {
+            fn snapshot(&self, _now: u64) -> CredentialPoolHealthSnapshot {
+                CredentialPoolHealthSnapshot {
+                    healthy: 1,
+                    cooled: 0,
+                }
+            }
+        }
+
+        let mut empty = PluginEffects::default();
+        assert_eq!(true, empty.is_empty());
+        empty.merge(PluginEffects::default());
+        assert_eq!(true, empty.is_empty());
+
+        let reg = Arc::new(ClusterQuotaRegistry::new());
+        let ctx_a = PluginBuildCtx::live("pool_a", reg.clone());
+        let rate_a = ctx_a.stage_cluster_exact_rate(
+            "limit",
+            "hash_a",
+            10,
+            Duration::from_secs(60),
+            true,
+            Duration::from_millis(50),
+        );
+        let mut effects_a = ctx_a.into_effects();
+        assert_eq!(false, effects_a.is_empty());
+
+        let pool = Arc::new(DummyPool);
+        let ctx_b = PluginBuildCtx::live("pool_b", reg.clone());
+        let rate_b = ctx_b.stage_cluster_exact_rate(
+            "token_quota",
+            "hash_b",
+            10,
+            Duration::from_secs(60),
+            true,
+            Duration::from_millis(50),
+        );
+        ctx_b.stage_credential_pool_metrics(
+            "test_merge_pool_unique_id",
+            Arc::downgrade(&pool) as _,
+        );
+        let effects_b = ctx_b.into_effects();
+        assert_eq!(false, effects_b.is_empty());
+
+        effects_a.merge(effects_b);
+        assert_eq!(0, reg.active_buckets());
+
+        effects_a.commit();
+        assert_eq!(2, reg.active_buckets());
+
+        drop(rate_a);
+        drop(rate_b);
+        assert_eq!(0, reg.active_buckets());
+
+        // `dry_run` suppresses side effects and `discard_effects` drops them cleanly.
+        struct ProbePlugin;
+        impl Plugin for ProbePlugin {
+            fn config_key(&self) -> std::borrow::Cow<'_, str> {
+                std::borrow::Cow::Borrowed("probe")
+            }
+        }
+        let factory = PluginFactory::new();
+        factory
+            .register_with_ctx("probe", |_conf, ctx| {
+                let _rate = ctx.stage_cluster_exact_rate(
+                    "probe",
+                    "hash_c",
+                    10,
+                    Duration::from_secs(60),
+                    true,
+                    Duration::from_millis(50),
+                );
+                Ok(Arc::new(ProbePlugin))
+            })
+            .unwrap();
+        let conf: PluginConf = toml::from_str("category = \"probe\"").unwrap();
+        let dry_staged = factory
+            .build_staged(&conf, PluginBuildCtx::dry_run("dry_p", reg.clone()))
+            .unwrap();
+        let (_plugin, dry_effects) = dry_staged.into_parts();
+        assert_eq!(true, dry_effects.is_empty());
+        assert_eq!(0, reg.active_buckets());
+
+        let live_staged = factory
+            .build_staged(&conf, PluginBuildCtx::live("live_p", reg.clone()))
+            .unwrap();
+        let discarded = live_staged.discard_effects();
+        assert_eq!("probe", discarded.config_key().as_ref());
+        assert_eq!(0, reg.active_buckets());
+    }
+
+    #[test]
+    fn test_build_staged_error_propagation() {
+        let factory = PluginFactory::new();
+        factory
+            .register("stateless_err", failing("boom stateless"))
+            .unwrap();
+        factory
+            .register_with_ctx("ctx_err", |conf, ctx| {
+                let _rate = ctx.stage_cluster_exact_rate(
+                    "ctx_err",
+                    "hash",
+                    10,
+                    Duration::from_secs(60),
+                    true,
+                    Duration::from_millis(50),
+                );
+                // Even when a wrong-typed field is read, the constructor's own
+                // specific error propagates first and staged effects roll back.
+                let _ = crate::get_bool_conf(conf, "enabled");
+                Err(Error::Invalid {
+                    category: "ctx_err".to_string(),
+                    message: "boom ctx".to_string(),
+                })
+            })
+            .unwrap();
+
+        let reg = Arc::new(ClusterQuotaRegistry::new());
+        let missing = PluginConf::new();
+        assert_eq!(
+            "Plugin unknown not found",
+            factory
+                .build_staged(&missing, PluginBuildCtx::live("x", reg.clone()),)
+                .err()
+                .unwrap()
+                .to_string()
+        );
+
+        let unknown: PluginConf =
+            toml::from_str("category = \"no_such_plugin\"").unwrap();
+        assert_eq!(
+            "Plugin no_such_plugin not found",
+            factory
+                .build_staged(&unknown, PluginBuildCtx::live("x", reg.clone()),)
+                .err()
+                .unwrap()
+                .to_string()
+        );
+
+        let stateless_conf: PluginConf =
+            toml::from_str("category = \"stateless_err\"").unwrap();
+        assert_eq!(
+            "Plugin probe invalid, message: boom stateless",
+            factory
+                .build_staged(
+                    &stateless_conf,
+                    PluginBuildCtx::live("s", reg.clone()),
+                )
+                .err()
+                .unwrap()
+                .to_string()
+        );
+
+        let ctx_conf: PluginConf =
+            toml::from_str("category = \"ctx_err\"\nenabled = \"bad\"")
+                .unwrap();
+        assert_eq!(
+            "Plugin ctx_err invalid, message: boom ctx",
+            factory
+                .build_staged(
+                    &ctx_conf,
+                    PluginBuildCtx::live("c", reg.clone()),
+                )
+                .err()
+                .unwrap()
+                .to_string()
+        );
+        assert_eq!(0, reg.active_buckets());
+    }
 }

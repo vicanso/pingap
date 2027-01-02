@@ -432,4 +432,65 @@ mod tests {
         assert_eq!("_acme-challenge", payloads[0]["record"]);
         assert_eq!("internal.local", payloads[0]["zone"]);
     }
+
+    #[tokio::test]
+    async fn test_webhook_dns_add_and_done_non_2xx_error_mapping() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let (_, body) =
+                        raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+                    let (status, reply_body) =
+                        if body.contains("reject-present") {
+                            ("422 Unprocessable Entity", "invalid zone")
+                        } else if body.contains("\"cleanup\"") {
+                            ("502 Bad Gateway", "cleanup rejected")
+                        } else {
+                            ("200 OK", "ok")
+                        };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply_body}",
+                        reply_body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let mut task =
+            WebhookDnsTask::new(&format!("http://{addr}/acme")).unwrap();
+        task.client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let add_err = task
+            .add_txt_record("_acme-challenge.example.com", "reject-present")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(add_err.contains("category: webhook"), "{add_err}");
+        assert!(
+            add_err.contains("webhook present failed with 422"),
+            "{add_err}"
+        );
+        assert!(add_err.contains("invalid zone"), "{add_err}");
+
+        task.add_txt_record("_acme-challenge.example.com", "good-val")
+            .await
+            .unwrap();
+        let done_err = task.done().await.unwrap_err().to_string();
+        assert!(done_err.contains("category: webhook"), "{done_err}");
+        assert!(
+            done_err.contains("webhook cleanup failed with 502"),
+            "{done_err}"
+        );
+        assert!(done_err.contains("cleanup rejected"), "{done_err}");
+    }
 }

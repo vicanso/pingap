@@ -1022,4 +1022,205 @@ mod tests {
         assert_eq!(5, exported[0].errors);
         assert_eq!(25 * 512, exported[0].bytes);
     }
+
+    #[test]
+    fn test_normalize_client_ip_and_country() {
+        assert_eq!(None, normalize_client_ip(""));
+        assert_eq!(None, normalize_client_ip("   \t\n "));
+        assert_eq!(Some("192.0.2.10"), normalize_client_ip(" 192.0.2.10 "));
+        assert_eq!(Some("2001:db8::1"), normalize_client_ip("2001:db8::1\r\n"));
+
+        let long_ip = "1".repeat(300);
+        let truncated_ip = normalize_client_ip(&long_ip).unwrap();
+        assert_eq!(MAX_KEY_BYTES, truncated_ip.len());
+
+        // 4-byte emoji prefix (> 256 bytes) truncates on valid UTF-8 boundary.
+        let utf8_ip = format!("a{}", "🚀".repeat(80));
+        let truncated_utf8_ip = normalize_client_ip(&utf8_ip).unwrap();
+        assert_eq!(253, truncated_utf8_ip.len());
+        assert_eq!(
+            true,
+            std::str::from_utf8(truncated_utf8_ip.as_bytes()).is_ok()
+        );
+
+        assert_eq!(None, normalize_country(None));
+        assert_eq!(None, normalize_country(Some("")));
+        assert_eq!(None, normalize_country(Some("  \t ")));
+        assert_eq!(Some("US"), normalize_country(Some(" US ")));
+        assert_eq!(Some("JP"), normalize_country(Some("JP")));
+
+        let long_country = "中".repeat(120);
+        let truncated_country = normalize_country(Some(&long_country)).unwrap();
+        assert_eq!(255, truncated_country.len());
+        assert_eq!(
+            true,
+            std::str::from_utf8(truncated_country.as_bytes()).is_ok()
+        );
+    }
+
+    #[test]
+    fn test_top_n_collector_export_import_truncation_and_stale_epochs() {
+        let now = 3_600 * 5_000;
+        let stale_8d = now - 8 * 86_400;
+        let mid_2d = now - 2 * 86_400;
+        let future = now + 20_000;
+
+        let make_overfull_items = |tag: &str| {
+            let mut items = Vec::with_capacity(MAX_TOP_N_TRACKED + 22);
+            // Skipped invalid items (empty key and zero-request count).
+            items.push(TopTrafficItem {
+                key: "   ".to_string(),
+                requests: 500,
+                errors: 0,
+                bytes: 500,
+            });
+            items.push(TopTrafficItem {
+                key: format!("/{tag}/zero"),
+                requests: 0,
+                errors: 0,
+                bytes: 0,
+            });
+            // Cold items fill capacity past MAX_TOP_N_TRACKED, followed by
+            // heavy hitters that must survive Space-Saving admission.
+            for i in 0..(MAX_TOP_N_TRACKED + 16) {
+                items.push(TopTrafficItem {
+                    key: format!("/{tag}/cold/{i:03}"),
+                    requests: 1,
+                    errors: 0,
+                    bytes: 64,
+                });
+            }
+            items.push(TopTrafficItem {
+                key: format!("/{tag}/hot-1"),
+                requests: 500,
+                errors: 10,
+                bytes: 50_000,
+            });
+            items.push(TopTrafficItem {
+                key: format!("/{tag}/hot-2"),
+                requests: 250,
+                errors: 5,
+                bytes: 25_000,
+            });
+            items
+        };
+
+        let make_tiers =
+            |dim_tag: &str| -> [Vec<PersistedTopNBucket>; TIER_COUNT] {
+                std::array::from_fn(|t| {
+                    let interval = TIER_INTERVALS[t];
+                    vec![
+                        PersistedTopNBucket {
+                            epoch: stale_8d / interval,
+                            items: vec![TopTrafficItem {
+                                key: format!("{dim_tag}-stale-8d-t{t}"),
+                                requests: 999,
+                                errors: 0,
+                                bytes: 999,
+                            }],
+                        },
+                        PersistedTopNBucket {
+                            epoch: mid_2d / interval,
+                            items: vec![TopTrafficItem {
+                                key: format!("{dim_tag}-mid-2d-t{t}"),
+                                requests: 88,
+                                errors: 1,
+                                bytes: 880,
+                            }],
+                        },
+                        PersistedTopNBucket {
+                            epoch: future / interval,
+                            items: vec![TopTrafficItem {
+                                key: format!("{dim_tag}-future-t{t}"),
+                                requests: 777,
+                                errors: 0,
+                                bytes: 777,
+                            }],
+                        },
+                        PersistedTopNBucket {
+                            epoch: now / interval,
+                            items: make_overfull_items(&format!(
+                                "{dim_tag}-t{t}"
+                            )),
+                        },
+                    ]
+                })
+            };
+
+        let collector = TopNCollector::new();
+        let client_ips = make_tiers("ip");
+        let paths = make_tiers("path");
+        let referrers = make_tiers("ref");
+        let countries = make_tiers("country");
+        collector.import(now, &client_ips, &paths, &referrers, &countries);
+
+        let exported = collector.export(now);
+        // Tiers 0..=2 (15m, 1h, 24h) keep only `now`, dropping 8d, 2d, and future.
+        for t in 0..3 {
+            assert_eq!(1, exported.paths[t].len(), "tier {t}");
+            assert_eq!(now / TIER_INTERVALS[t], exported.paths[t][0].epoch);
+            assert_eq!(MAX_TOP_N_TRACKED, exported.paths[t][0].items.len());
+            assert_eq!(
+                format!("/path-t{t}/hot-1"),
+                exported.paths[t][0].items[0].key
+            );
+            assert_eq!(500, exported.paths[t][0].items[0].requests);
+            assert_eq!(
+                format!("/path-t{t}/hot-2"),
+                exported.paths[t][0].items[1].key
+            );
+            assert_eq!(250, exported.paths[t][0].items[1].requests);
+        }
+
+        // Tier 3 (7d) keeps `mid_2d` and `now`, while dropping >7d (`stale_8d`)
+        // and `future`.
+        assert_eq!(2, exported.paths[3].len());
+        assert_eq!(mid_2d / TIER_INTERVALS[3], exported.paths[3][0].epoch);
+        assert_eq!(
+            "path-mid-2d-t3",
+            exported.paths[3][0].items[0].key.as_str()
+        );
+        assert_eq!(now / TIER_INTERVALS[3], exported.paths[3][1].epoch);
+        assert_eq!(MAX_TOP_N_TRACKED, exported.paths[3][1].items.len());
+        assert_eq!("/path-t3/hot-1", exported.paths[3][1].items[0].key);
+
+        // Snapshots match tier windows and cap to MAX_TOP_N_ITEMS.
+        let mut snap_15m = TrafficSnapshot::default();
+        collector.fill_snapshot(
+            now,
+            TrafficWindow::FifteenMinutes,
+            &mut snap_15m,
+        );
+        assert_eq!(MAX_TOP_N_ITEMS, snap_15m.top_paths.len());
+        assert_eq!("/path-t0/hot-1", snap_15m.top_paths[0].key);
+        assert_eq!("/ip-t0/hot-1", snap_15m.top_client_ips[0].key);
+        // spellchecker:off
+        assert_eq!("/ref-t0/hot-1", snap_15m.top_referers[0].key);
+        // spellchecker:on
+        assert_eq!("/country-t0/hot-1", snap_15m.top_countries[0].key);
+
+        // Advancing time >7 days causes `export` to prune old epochs across
+        // every tier and retain only fresh buckets.
+        let after_8d = now + 8 * 86_400;
+        collector.record(
+            after_8d / crate::traffic::TRAFFIC_INTERVAL,
+            &TopNRecord {
+                path: "/fresh",
+                client_ip: Some("203.0.113.9"),
+                referer: Cow::Borrowed("fresh.example.com"),
+                country: Some("CA"),
+                is_error: false,
+                bytes: 128,
+            },
+        );
+        let aged_export = collector.export(after_8d);
+        for t in 0..TIER_COUNT {
+            assert_eq!(1, aged_export.paths[t].len(), "tier {t}");
+            assert_eq!(
+                after_8d / TIER_INTERVALS[t],
+                aged_export.paths[t][0].epoch
+            );
+            assert_eq!("/fresh", aged_export.paths[t][0].items[0].key);
+        }
+    }
 }

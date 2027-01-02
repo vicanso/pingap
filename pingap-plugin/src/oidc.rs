@@ -12,12 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::jwt::{
-    ClaimMap, JwksSource, claim_header_value, parse_claims_to_headers,
-    strip_claim_headers, try_claim_refresh,
-};
 use super::{Error, get_duration_conf, get_hash_key, get_str_conf};
 use super::{get_step_conf_in, get_str_slice_conf};
+use crate::claims::{
+    ClaimMap, claim_header_value, parse_claims_to_headers, strip_claim_headers,
+};
+use crate::jwks::{JwksSource, try_claim_refresh};
 use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};

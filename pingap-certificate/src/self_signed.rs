@@ -212,7 +212,7 @@ fn add_certificate_within(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::SelfSignedCertificate;
     use super::{
         add_self_signed_certificate, do_self_signed_certificate_validity,
@@ -229,7 +229,7 @@ mod tests {
     }
     use pretty_assertions::assert_eq;
 
-    static SELF_SIGNED_TEST_LOCK: tokio::sync::Mutex<()> =
+    pub(crate) static SELF_SIGNED_TEST_LOCK: tokio::sync::Mutex<()> =
         tokio::sync::Mutex::const_new(());
 
     #[tokio::test]

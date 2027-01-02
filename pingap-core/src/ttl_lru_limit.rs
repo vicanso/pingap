@@ -1320,4 +1320,64 @@ mod test {
         assert_eq!(true, init1.saturating_sub(init0) >= 128);
         assert_eq!(0, init0 % 128);
     }
+
+    #[test]
+    fn test_exact_seconds_to_reset_and_window_roll_to_multi_epoch_gap() {
+        // 1. exact_seconds_to_reset branches: empty, prev-only, active curr, sub-second floor.
+        assert_eq!(
+            0,
+            super::exact_seconds_to_reset(Duration::from_secs(60), 0, 0, 0.5)
+        );
+        assert_eq!(
+            45,
+            super::exact_seconds_to_reset(Duration::from_secs(60), 10, 0, 0.25)
+        );
+        assert_eq!(
+            1,
+            super::exact_seconds_to_reset(
+                Duration::from_secs(60),
+                10,
+                0,
+                0.999
+            )
+        );
+        assert_eq!(
+            105,
+            super::exact_seconds_to_reset(Duration::from_secs(60), 0, 5, 0.25)
+        );
+        assert_eq!(
+            120,
+            super::exact_seconds_to_reset(Duration::from_secs(60), 3, 5, 0.0)
+        );
+        assert_eq!(
+            1,
+            super::exact_seconds_to_reset(
+                Duration::from_millis(200),
+                0,
+                1,
+                0.5
+            )
+        );
+
+        // 2. ExactRateWindow::roll_to same/past epoch, single-step roll, and multi-epoch idle gap.
+        let mut w = super::ExactRateWindow {
+            epoch: 10,
+            prev: 4,
+            curr: 12,
+        };
+        // Earlier or equal epoch is a no-op.
+        w.roll_to(9);
+        assert_eq!((10, 4, 12), (w.epoch, w.prev, w.curr));
+        w.roll_to(10);
+        assert_eq!((10, 4, 12), (w.epoch, w.prev, w.curr));
+
+        // Adjacent epoch (+1) shifts curr into prev.
+        w.roll_to(11);
+        assert_eq!((11, 12, 0), (w.epoch, w.prev, w.curr));
+
+        // Multi-epoch idle gap (+3 from 11 -> 14) zeroes both prev and curr.
+        w.curr = 25;
+        w.roll_to(14);
+        assert_eq!((14, 0, 0), (w.epoch, w.prev, w.curr));
+    }
 }

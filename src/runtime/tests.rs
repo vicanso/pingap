@@ -1761,3 +1761,436 @@ tls_client_ca = "{ca}"
         );
     }
 }
+
+#[tokio::test]
+async fn test_execute_reload_concurrent_mutation_retries_and_exhausts_max_retries()
+ {
+    let base = test_config(
+        r#"
+[basic]
+name = "v0"
+docker_labels_enabled = true
+docker_labels_server = "web"
+
+[upstreams.api]
+addrs = ["127.0.0.1:9000"]
+
+[locations.root]
+path = "/"
+upstream = "api"
+
+[servers.web]
+addr = "127.0.0.1:18080"
+locations = ["root"]
+"#,
+    );
+
+    // 1. Single concurrent mutation of `current_config` between `prepare_reload`
+    //    and `try_commit_prepared` triggers CAS retry and converges cleanly.
+    let (rt, effects) = test_runtime_with(&base);
+    let mut wanted = base.clone();
+    wanted.upstreams.get_mut("api").unwrap().addrs =
+        vec!["127.0.0.1:9001".to_string()];
+
+    let mut concurrent_cfg = base.clone();
+    concurrent_cfg.basic.name = Some("concurrent-1".to_string());
+    let mgr_hook = rt.config_manager().clone();
+    *effects.before_commit_hook.lock() = Some(Box::new(move || {
+        mgr_hook.set_current_config(concurrent_cfg.clone());
+    }));
+
+    let outcome = rt
+        .apply_config(&wanted, ReloadMode::HotReloadOnly)
+        .await
+        .unwrap();
+    assert_eq!(true, outcome.applied_whole);
+    assert_eq!(true, outcome.applied_diff);
+    assert_eq!(
+        vec!["127.0.0.1:9001".to_string()],
+        rt.config_manager().get_current_config().upstreams["api"].addrs
+    );
+
+    // 2. Single concurrent mutation of `docker_state` between `prepare_reload`
+    //    and `try_commit_prepared` triggers CAS retry and converges.
+    let dir = tempfile::tempdir().unwrap();
+    let conf_path = dir.path().join("pingap.toml");
+    let v1_toml = r#"
+[basic]
+name = "static-v1"
+docker_labels_enabled = true
+docker_labels_server = "web"
+
+[upstreams.api]
+addrs = ["127.0.0.1:9000"]
+
+[locations.root]
+path = "/"
+upstream = "api"
+
+[servers.web]
+addr = "127.0.0.1:18080"
+locations = ["root"]
+"#;
+    std::fs::write(&conf_path, v1_toml).unwrap();
+    let file_mgr = Arc::new(
+        pingap_config::new_file_config_manager(&conf_path.to_string_lossy())
+            .unwrap(),
+    );
+    let (docker_rt, docker_effects) = ProxyRuntime::new_for_test(file_mgr);
+    docker_rt.initialize_from_config(&base, true).unwrap();
+    docker_rt.set_docker_labels_reloadable(true);
+    docker_rt.set_static_base_config(&base);
+
+    let v2_toml = v1_toml.replace("127.0.0.1:9000", "127.0.0.1:9002");
+    std::fs::write(&conf_path, v2_toml).unwrap();
+    let rt_hook = docker_rt.clone();
+    *docker_effects.before_commit_hook.lock() = Some(Box::new(move || {
+        rt_hook.set_docker_routes_for_test(vec![DockerLabelRoute {
+            name: "sidecar".to_string(),
+            addrs: vec!["127.0.0.1:9191".to_string()],
+            hosts: vec!["sidecar.example.test".to_string()],
+            path: Some("/sidecar".to_string()),
+            tls: None,
+            plugins: vec![],
+            server: None,
+            weight: None,
+        }]);
+    }));
+
+    let docker_outcome = docker_rt
+        .sync_storage(ReloadMode::HotReloadOnly)
+        .await
+        .unwrap();
+    assert_eq!(true, docker_outcome.applied_whole);
+    let merged_cfg = docker_rt.config_manager().get_current_config();
+    assert_eq!(
+        vec!["127.0.0.1:9002".to_string()],
+        merged_cfg.upstreams["api"].addrs
+    );
+    assert_eq!(true, merged_cfg.locations.contains_key("docker_sidecar"));
+
+    // 3. Persistent concurrent mutation on every attempt exhausts
+    //    `MAX_PREPARE_COMMIT_RETRIES` (3) and returns the conflict error.
+    struct ContendingEffects {
+        inner: Arc<InspectingReloadEffects>,
+        active: std::sync::atomic::AtomicBool,
+        attempts: std::sync::atomic::AtomicUsize,
+        manager: Arc<pingap_config::ConfigManager>,
+        base: PingapConfig,
+    }
+
+    impl super::effects::ReloadEffects for ContendingEffects {
+        fn apply_identity(
+            &self,
+            name: Option<&str>,
+            labels: Option<&[String]>,
+        ) -> Result<(), String> {
+            self.inner.apply_identity(name, labels)
+        }
+        fn reload_webhook(
+            &self,
+            current: &mut pingap_config::BasicConf,
+            next: &pingap_config::BasicConf,
+        ) -> bool {
+            self.inner.reload_webhook(current, next)
+        }
+        fn webhook_sender(
+            &self,
+        ) -> Option<Arc<pingap_core::NotificationSender>> {
+            if self.active.load(Ordering::SeqCst) {
+                let n = self.attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                let mut raced = self.base.clone();
+                raced.basic.name = Some(format!("raced-{n}"));
+                self.manager.set_current_config(raced);
+            }
+            None
+        }
+        fn apply_trusted_proxies(&self, proxies: Option<&[String]>) {
+            self.inner.apply_trusted_proxies(proxies);
+        }
+        fn apply_process_timeouts(
+            &self,
+            shutdown_drain_delay: Option<Duration>,
+            restart_ready_timeout: Option<Duration>,
+        ) {
+            self.inner.apply_process_timeouts(
+                shutdown_drain_delay,
+                restart_ready_timeout,
+            );
+        }
+        fn apply_traffic_config(&self, basic: &pingap_config::BasicConf) {
+            self.inner.apply_traffic_config(basic);
+        }
+        fn reload_log_level(
+            &self,
+            level: Option<&str>,
+        ) -> Result<bool, String> {
+            self.inner.reload_log_level(level)
+        }
+        fn validate_server_observability(
+            &self,
+            name: &str,
+            conf: &pingap_config::ServerConf,
+        ) -> Result<(), String> {
+            self.inner.validate_server_observability(name, conf)
+        }
+        fn reload_server_tracer(
+            &self,
+            name: &str,
+            endpoint: Option<&str>,
+        ) -> Result<(), String> {
+            self.inner.reload_server_tracer(name, endpoint)
+        }
+        fn forget_removed_streams(&self, active_names: &[&str]) {
+            self.inner.forget_removed_streams(active_names);
+        }
+        fn hand_over_acme(&self, handed: &[String]) {
+            self.inner.hand_over_acme(handed);
+        }
+        fn record_config_reload(&self, success: bool) {
+            self.inner.record_config_reload(success);
+        }
+        fn notify<'a>(
+            &'a self,
+            data: pingap_core::NotificationData,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>>
+        {
+            self.inner.notify(data)
+        }
+        fn request_restart<'a>(
+            &'a self,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<(), String>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            self.inner.request_restart()
+        }
+    }
+
+    let contend_mgr = Arc::new(new_memory_config_manager("", None));
+    let contend_effects = Arc::new(ContendingEffects {
+        inner: InspectingReloadEffects::new(false),
+        active: std::sync::atomic::AtomicBool::new(false),
+        attempts: std::sync::atomic::AtomicUsize::new(0),
+        manager: contend_mgr.clone(),
+        base: base.clone(),
+    });
+    let contend_rt = ProxyRuntime::with_effects(
+        contend_mgr,
+        contend_effects.clone(),
+        None,
+        false,
+    );
+    contend_rt.initialize_from_config(&base, true).unwrap();
+    contend_effects.active.store(true, Ordering::SeqCst);
+
+    let err = contend_rt
+        .apply_config(&wanted, ReloadMode::HotReloadOnly)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        "concurrent configuration changes prevented reload commit",
+        err
+    );
+    assert_eq!(3, contend_effects.attempts.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn test_sync_storage_load_failure_dedup_and_rearm() {
+    let dir = tempfile::tempdir().unwrap();
+    let conf_path = dir.path().join("pingap.toml");
+    // Write invalid TOML so `load_storage_document` (`config_manager.load_all`)
+    // fails during storage parsing.
+    std::fs::write(&conf_path, b"not valid = [toml").unwrap();
+    let mgr = Arc::new(
+        pingap_config::new_file_config_manager(&conf_path.to_string_lossy())
+            .unwrap(),
+    );
+    let (rt, effects) = ProxyRuntime::new_for_test(mgr);
+
+    // Consecutive load failures emit only one `reload_config_fail` alert.
+    assert_eq!(
+        true,
+        rt.sync_storage(ReloadMode::HotReloadOnly).await.is_err()
+    );
+    assert_eq!(
+        true,
+        rt.sync_storage(ReloadMode::HotReloadOnly).await.is_err()
+    );
+    assert_eq!(
+        1,
+        effects
+            .notifications
+            .lock()
+            .iter()
+            .filter(|n| n.category == "reload_config_fail")
+            .count()
+    );
+
+    // A successful load clears `load_failing` (`mark_load_succeeded`).
+    std::fs::write(
+        &conf_path,
+        "[basic]\nname = \"recovered\"\n[upstreams.u]\naddrs = [\"127.0.0.1:9000\"]\n",
+    )
+    .unwrap();
+    let ok = rt.sync_storage(ReloadMode::HotReloadOnly).await.unwrap();
+    assert_eq!(true, ok.applied_whole);
+
+    // Corrupting the config again re-arms load failure alerting.
+    std::fs::write(&conf_path, b"still broken = [").unwrap();
+    assert_eq!(
+        true,
+        rt.sync_storage(ReloadMode::HotReloadOnly).await.is_err()
+    );
+    assert_eq!(
+        2,
+        effects
+            .notifications
+            .lock()
+            .iter()
+            .filter(|n| n.category == "reload_config_fail")
+            .count()
+    );
+}
+
+#[tokio::test]
+async fn test_sync_storage_mode_upgrade_bypass_triggers_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let conf_path = dir.path().join("pingap.toml");
+    let base_toml = r#"
+[basic]
+threads = 2
+
+[upstreams.api]
+addrs = ["127.0.0.1:9000"]
+
+[locations.root]
+path = "/"
+upstream = "api"
+
+[servers.web]
+addr = "127.0.0.1:18080"
+locations = ["root"]
+"#;
+    std::fs::write(&conf_path, base_toml).unwrap();
+    let base = test_config(base_toml);
+    let mgr = Arc::new(
+        pingap_config::new_file_config_manager(&conf_path.to_string_lossy())
+            .unwrap(),
+    );
+    let (rt, effects) = ProxyRuntime::new_for_test(mgr);
+    rt.initialize_from_config(&base, true).unwrap();
+
+    // Write a restart-only change (`threads = 4`).
+    std::fs::write(&conf_path, base_toml.replace("threads = 2", "threads = 4"))
+        .unwrap();
+
+    // First poll under `HotReloadOnly` records hash with `restart_eligible = false`.
+    let first = rt.sync_storage(ReloadMode::HotReloadOnly).await.unwrap();
+    assert_eq!(true, first.applied_whole);
+    assert_eq!(false, first.restart_requested);
+    assert_eq!(false, first.left_for_restart.is_empty());
+    assert_eq!(0, effects.restart_requests.load(Ordering::Relaxed));
+
+    // Second poll under `HotReloadOnly` skips the unchanged hash.
+    let second = rt.sync_storage(ReloadMode::HotReloadOnly).await.unwrap();
+    assert_eq!(ReloadOutcome::default(), second);
+    assert_eq!(0, effects.restart_requests.load(Ordering::Relaxed));
+
+    // Polling the exact same hash under `AutoRestart` bypasses the skip and
+    // triggers `request_restart()`.
+    let upgraded = rt.sync_storage(ReloadMode::AutoRestart).await.unwrap();
+    assert_eq!(true, upgraded.applied_whole);
+    assert_eq!(true, upgraded.restart_requested);
+    assert_eq!(1, effects.restart_requests.load(Ordering::Relaxed));
+}
+
+#[tokio::test]
+async fn test_commit_under_lock_log_level_failure_rollback() {
+    let dir = tempfile::tempdir().unwrap();
+    let conf_path = dir.path().join("pingap.toml");
+    let base_toml = r#"
+[basic]
+name = "v1"
+log_level = "info"
+docker_labels_enabled = true
+docker_labels_server = "web"
+
+[upstreams.api]
+addrs = ["127.0.0.1:9000"]
+
+[locations.root]
+path = "/"
+upstream = "api"
+
+[servers.web]
+addr = "127.0.0.1:18080"
+locations = ["root"]
+"#;
+    std::fs::write(&conf_path, base_toml).unwrap();
+    let base = test_config(base_toml);
+    let mgr = Arc::new(
+        pingap_config::new_file_config_manager(&conf_path.to_string_lossy())
+            .unwrap(),
+    );
+    let (rt, effects) = ProxyRuntime::new_for_test(mgr);
+    rt.initialize_from_config(&base, true).unwrap();
+    rt.set_docker_labels_reloadable(true);
+    rt.set_static_base_config(&base);
+    effects.fail_log_level.store(true, Ordering::Relaxed);
+
+    // 1. Log-level-only failure rolls back completely (`applied_diff = false`).
+    std::fs::write(
+        &conf_path,
+        base_toml.replace("log_level = \"info\"", "log_level = \"debug\""),
+    )
+    .unwrap();
+    let only_level = rt.sync_storage(ReloadMode::HotReloadOnly).await.unwrap();
+    assert_eq!(false, only_level.applied_diff);
+    assert_eq!(false, only_level.applied_whole);
+    assert_eq!(
+        Some("info"),
+        rt.config_manager()
+            .get_current_config()
+            .basic
+            .log_level
+            .as_deref()
+    );
+    assert_eq!(
+        Some("info"),
+        rt.static_base_config_for_test()
+            .unwrap()
+            .basic
+            .log_level
+            .as_deref()
+    );
+    assert_eq!(
+        true,
+        effects
+            .notifications
+            .lock()
+            .iter()
+            .any(|n| n.category == "reload_config_fail"
+                && n.message.contains("log level reload fail"))
+    );
+
+    // 2. Partial failure (`name` succeeds while `log_level` fails) rolls back
+    //    `log_level` in both `running_config` and `static_base_config`.
+    effects.notifications.lock().clear();
+    let mixed_toml = base_toml
+        .replace("name = \"v1\"", "name = \"v2\"")
+        .replace("log_level = \"info\"", "log_level = \"trace\"");
+    std::fs::write(&conf_path, mixed_toml).unwrap();
+    let partial = rt.sync_storage(ReloadMode::HotReloadOnly).await.unwrap();
+    assert_eq!(true, partial.applied_diff);
+    assert_eq!(false, partial.applied_whole);
+    let running = rt.config_manager().get_current_config();
+    assert_eq!(Some("v2"), running.basic.name.as_deref());
+    assert_eq!(Some("info"), running.basic.log_level.as_deref());
+    let static_base = rt.static_base_config_for_test().unwrap();
+    assert_eq!(Some("v2"), static_base.basic.name.as_deref());
+    assert_eq!(Some("info"), static_base.basic.log_level.as_deref());
+}

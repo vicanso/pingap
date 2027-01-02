@@ -23,21 +23,24 @@
 //! storage, because a change it accepted and startup then refuses stops
 //! every reload after it and the next cold start.
 
+mod trusted_proxies;
+
 use crate::plugin;
-use async_trait::async_trait;
 use pingap_certificate::{TlsCertificate, validate_tls_config};
 use pingap_config::{
-    ConfigManager, MissingReference, PingapConfig, PingapTomlConfig, PluginConf,
-};
-use pingap_core::{
-    BackgroundTask, BackgroundTaskService, Error as ServiceError,
+    MissingReference, PingapConfig, PingapTomlConfig, PluginConf,
 };
 use std::error::Error;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
 use tracing::warn;
+
+#[cfg(test)]
+pub(crate) use trusted_proxies::TRUSTED_PROXIES_TEST_LOCK;
+pub use trusted_proxies::{
+    apply_stored_trusted_proxies, new_trusted_proxies_service,
+};
 
 static LOG_TARGET: &str = "validate";
 
@@ -59,115 +62,9 @@ pub fn is_control_panel() -> bool {
     CONTROL_PANEL.load(Ordering::Relaxed)
 }
 
-/// The `basic.trusted_proxies` a stored document has, as they are to be
-/// used on this machine: a reference to its environment or to a file is
-/// replaced when it names something here, and stays as it is written
-/// (which is no address, and is left out when the list is used) when not.
-///
-/// An error when the basic settings are not ones that can be read: the
-/// list written as a text, say. That is not a document without a list.
-fn stored_trusted_proxies(
-    document: PingapTomlConfig,
-) -> Result<Option<Vec<String>>, String> {
-    // Of the document only this: the rest of it is for other machines,
-    // and what is wrong with it there is no reason to go without here.
-    let basic = PingapTomlConfig {
-        basic: document.basic,
-        ..Default::default()
-    };
-    let config = match basic.to_running_config(MissingReference::Refuse) {
-        Ok(config) => config,
-        Err(_) => basic
-            .to_running_config(MissingReference::Keep)
-            .map_err(|e| e.to_string())?,
-    };
-    Ok(config.basic.trusted_proxies)
-}
-
-/// Whether the trusted proxies of the stored configuration could not be
-/// had the last time they were asked for: said when it starts, not every
-/// minute.
-static TRUSTED_PROXIES_UNREAD: AtomicBool = AtomicBool::new(false);
-
-/// One at a time: the list that is set is the one of the storage as it
-/// was last read, not of a read that began earlier and ended later.
-static TRUSTED_PROXIES_APPLYING: tokio::sync::Mutex<()> =
-    tokio::sync::Mutex::const_new(());
-
-/// Puts the `basic.trusted_proxies` of the stored configuration to use
-/// on a control panel node.
-///
-/// Such a node runs none of what it stores, so the setting never reached
-/// it: behind an ingress every administrator had the address of the
-/// ingress, and the failed logins of any of them - ten in five minutes -
-/// locked all of them out. It is read when the node starts, every minute
-/// after that, and when the basic settings are changed through it. A
-/// storage that does not read, or whose basic settings do not, leaves
-/// things as they are.
-///
-/// The whole of the stored configuration is read for it, as it is
-/// loaded: the basic settings are not in a file of their own in every
-/// directory.
-pub async fn apply_stored_trusted_proxies(manager: &ConfigManager) {
-    if !CONTROL_PANEL.load(Ordering::Relaxed) {
-        return;
-    }
-    let _guard = TRUSTED_PROXIES_APPLYING.lock().await;
-    let trusted = match manager.load_all().await {
-        // Off this thread: a reference to a file is read from disk.
-        Ok(document) => tokio::task::spawn_blocking(move || {
-            stored_trusted_proxies(document)
-        })
-        .await
-        .unwrap_or_else(|e| Err(e.to_string())),
-        Err(e) => Err(e.to_string()),
-    };
-    match trusted {
-        Ok(trusted) => {
-            TRUSTED_PROXIES_UNREAD.store(false, Ordering::Relaxed);
-            pingap_core::set_trusted_proxies(&trusted);
-        },
-        Err(error) => {
-            if !TRUSTED_PROXIES_UNREAD.swap(true, Ordering::Relaxed) {
-                warn!(
-                    target: LOG_TARGET,
-                    error,
-                    "the trusted proxies of the stored configuration could not be read, the ones in use stay"
-                );
-            }
-        },
-    }
-}
-
-struct TrustedProxiesRefresh {
-    manager: Arc<ConfigManager>,
-}
-
-#[async_trait]
-impl BackgroundTask for TrustedProxiesRefresh {
-    async fn execute(&self, _count: u32) -> Result<bool, ServiceError> {
-        apply_stored_trusted_proxies(&self.manager).await;
-        Ok(true)
-    }
-}
-
-/// The service of a control panel node that keeps its trusted proxies
-/// those of the stored configuration: read as it starts and every minute.
-/// A storage that is not there yet when the node starts - an etcd that
-/// comes up after it - is so read once it is, and a change made through
-/// another node or in the storage itself arrives without a restart.
-pub fn new_trusted_proxies_service(
-    manager: Arc<ConfigManager>,
-) -> BackgroundTaskService {
-    let name = "trusted_proxies";
-    let mut service = BackgroundTaskService::new_single(
-        name,
-        Duration::from_secs(60),
-        name,
-        Box::new(TrustedProxiesRefresh { manager }),
-    );
-    service.set_immediately(true);
-    service
+#[cfg(test)]
+pub(super) fn set_control_panel_for_test(enabled: bool) -> bool {
+    CONTROL_PANEL.swap(enabled, Ordering::Relaxed)
 }
 
 /// `--strict`: what the configuration has that pingap does not read is an
@@ -690,8 +587,29 @@ pub(crate) fn check_build_keys_with_strict(
     refuse_build_keys(&found, strict)
 }
 
-/// And of what goes by a fingerprint where there is none.
-static JA4_REPORTED: AtomicU64 = AtomicU64::new(0);
+/// Deduplication slots for [`check_settings_without_effect`]:
+/// `ja4`, `unread_keys`, `port_443`, `circuit_breaker`, and `cluster_sync`.
+struct SettingsReportSlots {
+    ja4: AtomicU64,
+    unread_keys: AtomicU64,
+    port_443: AtomicU64,
+    circuit_breaker: AtomicU64,
+    cluster_sync: AtomicU64,
+}
+
+impl SettingsReportSlots {
+    const fn new() -> Self {
+        Self {
+            ja4: AtomicU64::new(0),
+            unread_keys: AtomicU64::new(0),
+            port_443: AtomicU64::new(0),
+            circuit_breaker: AtomicU64::new(0),
+            cluster_sync: AtomicU64::new(0),
+        }
+    }
+}
+
+static SETTINGS_REPORTED: SettingsReportSlots = SettingsReportSlots::new();
 
 /// Returns whether an upstream `addrs` entry targets port 443 (`host:443`,
 /// `ipv4:443`, or `[ipv6]:443`, ignoring trailing weight and bare IPv6 literals).
@@ -770,18 +688,6 @@ fn upstreams_circuit_breaker_without_stats(
     found
 }
 
-/// And of what plugins have and do not read.
-static UNREAD_KEYS_REPORTED: AtomicU64 = AtomicU64::new(0);
-
-/// And of upstreams targeting port 443 without `sni`.
-static PORT_443_WITHOUT_SNI_REPORTED: AtomicU64 = AtomicU64::new(0);
-
-/// And of upstreams disabling `enable_backend_stats` while configuring circuit breaking.
-static CIRCUIT_BREAKER_WITHOUT_STATS_REPORTED: AtomicU64 = AtomicU64::new(0);
-
-/// And of `cluster_sync = true` plugins when no cluster event bus is active.
-static CLUSTER_SYNC_WITHOUT_BUS_REPORTED: AtomicU64 = AtomicU64::new(0);
-
 fn has_effective_cluster_sync(conf: &PluginConf) -> bool {
     let cluster_sync = conf
         .get("cluster_sync")
@@ -845,19 +751,30 @@ pub fn check_settings_without_effect(
     running: &PingapConfig,
     has_event_bus: bool,
 ) {
-    // Each list on its own: a change of one does not say the other again.
-    warn_once(&JA4_REPORTED, &ja4_without_fingerprint(config, running));
-    warn_once(&UNREAD_KEYS_REPORTED, &unread_plugin_keys(config));
-    warn_once(
-        &PORT_443_WITHOUT_SNI_REPORTED,
-        &upstreams_port_443_without_sni(config),
+    check_settings_without_effect_with_slots(
+        config,
+        running,
+        has_event_bus,
+        &SETTINGS_REPORTED,
     );
+}
+
+fn check_settings_without_effect_with_slots(
+    config: &PingapConfig,
+    running: &PingapConfig,
+    has_event_bus: bool,
+    slots: &SettingsReportSlots,
+) {
+    // Each list on its own: a change of one does not say the other again.
+    warn_once(&slots.ja4, &ja4_without_fingerprint(config, running));
+    warn_once(&slots.unread_keys, &unread_plugin_keys(config));
+    warn_once(&slots.port_443, &upstreams_port_443_without_sni(config));
     warn_once(
-        &CIRCUIT_BREAKER_WITHOUT_STATS_REPORTED,
+        &slots.circuit_breaker,
         &upstreams_circuit_breaker_without_stats(config),
     );
     warn_once(
-        &CLUSTER_SYNC_WITHOUT_BUS_REPORTED,
+        &slots.cluster_sync,
         &plugins_cluster_sync_without_event_bus(config, has_event_bus),
     );
 }
@@ -892,55 +809,6 @@ mod tests {
 
     fn toml_config(data: &str) -> PingapTomlConfig {
         PingapTomlConfig::from_toml(data).unwrap()
-    }
-
-    /// What a control panel node takes from the configuration it stores:
-    /// the trusted proxies, and those whatever else the document holds.
-    #[test]
-    fn test_stored_trusted_proxies() {
-        let list = |items: &[&str]| -> Result<Option<Vec<String>>, String> {
-            Ok(Some(items.iter().map(|item| item.to_string()).collect()))
-        };
-        assert_eq!(
-            list(&["10.0.0.0/8", "192.168.1.1"]),
-            stored_trusted_proxies(toml_config(
-                "[basic]\ntrusted_proxies = [\"10.0.0.0/8\", \"192.168.1.1\"]\n"
-            ))
-        );
-        assert_eq!(
-            Ok(None),
-            stored_trusted_proxies(toml_config("[basic]\nname = \"x\"\n"))
-        );
-        assert_eq!(Ok(None), stored_trusted_proxies(toml_config("")));
-        // The rest of the document is for the machines that run it: an
-        // entry of it that would not load there, or a secret that is not
-        // on this machine, does not stand in the way.
-        assert_eq!(
-            list(&["10.0.0.0/8"]),
-            stored_trusted_proxies(toml_config(
-                r#"
-[basic]
-trusted_proxies = ["10.0.0.0/8"]
-webhook = "$ENV:PINGAP_TEST_NO_SUCH_VARIABLE"
-
-[upstreams.broken]
-addrs = 1
-
-[plugins.auth]
-category = "jwt"
-secret = "$FILE:/no/such/file"
-"#
-            ))
-        );
-        // Basic settings that do not read are not settings without a
-        // list: the list in use is not to be dropped for them.
-        assert_eq!(
-            true,
-            stored_trusted_proxies(toml_config(
-                "[basic]\ntrusted_proxies = \"10.0.0.0/8\"\n"
-            ))
-            .is_err()
-        );
     }
 
     const VALID: &str = r#"
@@ -1512,11 +1380,9 @@ backend_slow_threshold = "500ms"
             ],
             warnings
         );
-        check_settings_without_effect(&cfg, &cfg, false);
-        assert_ne!(
-            0,
-            CIRCUIT_BREAKER_WITHOUT_STATS_REPORTED.load(Ordering::Relaxed)
-        );
+        let slots = SettingsReportSlots::new();
+        check_settings_without_effect_with_slots(&cfg, &cfg, false, &slots);
+        assert_ne!(0, slots.circuit_breaker.load(Ordering::Relaxed));
     }
 
     #[test]
@@ -1557,22 +1423,12 @@ max = 0
 
         // Even with no process-default ProxyRuntime (cold start / `pingap -t`),
         // passing an explicit event bus (`etcd://`) emits no warning, while
-        // standalone (`false`) marks `CLUSTER_SYNC_WITHOUT_BUS_REPORTED`.
-        static BUS_REPORTED_LOCK: parking_lot::Mutex<()> =
-            parking_lot::Mutex::new(());
-        let _guard = BUS_REPORTED_LOCK.lock();
-        CLUSTER_SYNC_WITHOUT_BUS_REPORTED.store(0, Ordering::Relaxed);
-        check_settings_without_effect(&cfg, &cfg, true);
-        assert_eq!(
-            0,
-            CLUSTER_SYNC_WITHOUT_BUS_REPORTED.load(Ordering::Relaxed)
-        );
-        check_settings_without_effect(&cfg, &cfg, false);
-        assert_ne!(
-            0,
-            CLUSTER_SYNC_WITHOUT_BUS_REPORTED.load(Ordering::Relaxed)
-        );
-        CLUSTER_SYNC_WITHOUT_BUS_REPORTED.store(0, Ordering::Relaxed);
+        // standalone (`false`) marks `slots.cluster_sync`.
+        let slots = SettingsReportSlots::new();
+        check_settings_without_effect_with_slots(&cfg, &cfg, true, &slots);
+        assert_eq!(0, slots.cluster_sync.load(Ordering::Relaxed));
+        check_settings_without_effect_with_slots(&cfg, &cfg, false, &slots);
+        assert_ne!(0, slots.cluster_sync.load(Ordering::Relaxed));
     }
 
     #[test]
@@ -1598,5 +1454,98 @@ is_default = true
                 "{err}"
             );
         }
+    }
+
+    #[test]
+    fn test_validate_streams_tls_syntax_and_client_auth() {
+        // Hold the address open while validating to prove `validate_streams`
+        // does not bind sockets.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let stream_cfg = |extra: &str| {
+            toml_config(&format!(
+                "{VALID}\n[streams.s]\naddr = \"{addr}\"\nupstream = \"u1\"\n{extra}\n"
+            ))
+            .to_pingap_config(false)
+            .unwrap()
+        };
+
+        // Plain TCP, UDP, and TLS streams with `global_certificates = true`
+        // (even without any configured certificates) validate cleanly.
+        validate_streams(&stream_cfg("")).unwrap();
+        validate_streams(&stream_cfg("protocol = \"udp\"")).unwrap();
+        validate_streams(&stream_cfg("global_certificates = true")).unwrap();
+        validate_streams(&toml_config(VALID).to_pingap_config(false).unwrap())
+            .unwrap();
+
+        // Invalid client auth settings are rejected by `validate_streams`.
+        for extra in [
+            "global_certificates = true\ntls_client_auth = \"bogus\"",
+            "global_certificates = true\ntls_client_ca = \"/nonexistent/pingap-ca.pem\"",
+            "global_certificates = true\ntls_client_auth = \"require\"",
+        ] {
+            let err = validate_streams(&stream_cfg(extra))
+                .unwrap_err()
+                .to_string();
+            assert_eq!(
+                true,
+                err.starts_with("stream \"s\" is invalid: "),
+                "{extra}: {err}"
+            );
+        }
+
+        // Invalid runtime ACL syntax fails on all backends.
+        let bad_acl =
+            validate_streams(&stream_cfg("allow_ips = [\"not-an-ip\"]"))
+                .unwrap_err()
+                .to_string();
+        assert_eq!(
+            true,
+            bad_acl.starts_with("stream \"s\" is invalid: "),
+            "{bad_acl}"
+        );
+
+        // Backend-specific TLS syntax checks (`validate_streams` on OpenSSL,
+        // `validate_built` -> `validate_tls_config` on rustls).
+        #[cfg(feature = "openssl")]
+        for (extra, part) in [
+            (
+                "tls_min_version = \"tlsv9\"",
+                "tls version \"tlsv9\" is invalid",
+            ),
+            ("tls_cipher_list = \"NOT-A-CIPHER\"", "set cipher list fail"),
+            (
+                "tls_ciphersuites = \"NOT_A_SUITE\"",
+                "set cipher suites fail",
+            ),
+        ] {
+            let cfg =
+                stream_cfg(&format!("global_certificates = true\n{extra}"));
+            let msg = validate_streams(&cfg).unwrap_err().to_string();
+            assert_eq!(
+                true,
+                msg.starts_with("stream \"s\" is invalid: "),
+                "{msg}"
+            );
+            assert_eq!(true, msg.contains(part), "{msg}");
+            let built_msg = validate_built(&cfg).unwrap_err().to_string();
+            assert_eq!(true, built_msg.contains(part), "{built_msg}");
+        }
+
+        #[cfg(feature = "tls-rustls")]
+        {
+            let cfg = stream_cfg(
+                "global_certificates = true\ntls_min_version = \"tlsv1.2\"",
+            );
+            let built_msg = validate_built(&cfg).unwrap_err().to_string();
+            assert_eq!(
+                true,
+                built_msg.contains("tls_min_version"),
+                "{built_msg}"
+            );
+        }
+
+        assert_eq!(addr, listener.local_addr().unwrap());
     }
 }

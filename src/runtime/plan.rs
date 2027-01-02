@@ -869,4 +869,246 @@ upstream = "api"
             with_docker.projected.basic.docker_labels_enabled
         );
     }
+
+    #[test]
+    fn test_copy_hot_reload_basic_selective_fields() {
+        use std::time::Duration;
+
+        let mut target = BasicConf {
+            pid_file: Some("/run/original.pid".to_string()),
+            user: Some("www".to_string()),
+            group: Some("www".to_string()),
+            threads: Some(4),
+            work_stealing: Some(false),
+            grace_period: Some(Duration::from_secs(15)),
+            graceful_shutdown_timeout: Some(Duration::from_secs(10)),
+            upstream_keepalive_pool_size: Some(128),
+            max_blocking_threads: Some(32),
+            listener_tasks_per_fd: Some(2),
+            working_directory: Some("/srv/pingap".to_string()),
+            error_log: Some("/var/log/err.log".to_string()),
+            sentry: Some("https://old@sentry.io/1".to_string()),
+            pyroscope: Some("http://pyro.local:4040".to_string()),
+            downstream_tls_offload_threadpools: Some(2),
+            downstream_tls_offload_thread_per_pool: Some(4),
+            upstream_connect_offload_threadpools: Some(2),
+            upstream_connect_offload_thread_per_pool: Some(4),
+            ..Default::default()
+        };
+
+        let source = BasicConf {
+            name: Some("edge-new".to_string()),
+            labels: Some(vec!["env:prod".to_string()]),
+            log_level: Some("debug".to_string()),
+            trusted_proxies: Some(vec!["10.0.0.0/8".to_string()]),
+            shutdown_drain_delay: Some(Duration::from_secs(3)),
+            restart_ready_timeout: Some(Duration::from_secs(20)),
+            auto_restart_check_interval: Some(Duration::from_secs(5)),
+            error_template: Some("err: {content}".to_string()),
+            upgrade_sock: Some("/tmp/new_upgrade.sock".to_string()),
+            traffic_enabled: Some(false),
+            traffic_file: Some("/tmp/traffic.json".to_string()),
+            webhook: Some("https://hooks.example.test".to_string()),
+            webhook_type: Some("normal".to_string()),
+            webhook_notifications: Some(vec!["restart".to_string()]),
+            webhook_batch_window: Some(Duration::from_secs(2)),
+            webhook_batch_max_events: Some(16),
+            webhook_min_level: Some("warn".to_string()),
+            webhook_headers: Some(vec!["X-Hook: 1".to_string()]),
+            webhook_secret: Some("sec".to_string()),
+            webhook_template: Some("tpl".to_string()),
+            webhook_retries: Some(3),
+            auto_backup_interval: Some(Duration::from_secs(3600)),
+            auto_backup_dir: Some("/tmp/backup".to_string()),
+            auto_backup_max_count: Some(7),
+            auto_backup_passphrase: Some("pass".to_string()),
+            docker_labels_enabled: Some(true),
+            docker_labels_server: Some("web".to_string()),
+            docker_labels_tls_server: Some("tls".to_string()),
+            log_compress_algorithm: Some("gzip".to_string()),
+            log_compress_level: Some(6),
+            log_compress_days_ago: Some(2),
+            log_compress_time_point_hour: Some(3),
+            // Cold-start fields differ in `source` and must NOT overwrite `target`.
+            pid_file: Some("/run/ignored.pid".to_string()),
+            user: Some("nobody".to_string()),
+            group: Some("nogroup".to_string()),
+            threads: Some(16),
+            work_stealing: Some(true),
+            grace_period: Some(Duration::from_secs(99)),
+            graceful_shutdown_timeout: Some(Duration::from_secs(99)),
+            upstream_keepalive_pool_size: Some(999),
+            max_blocking_threads: Some(99),
+            listener_tasks_per_fd: Some(8),
+            working_directory: Some("/other".to_string()),
+            error_log: Some("/var/log/other.log".to_string()),
+            sentry: Some("https://new@sentry.io/2".to_string()),
+            pyroscope: Some("http://other:4040".to_string()),
+            downstream_tls_offload_threadpools: Some(9),
+            downstream_tls_offload_thread_per_pool: Some(9),
+            upstream_connect_offload_threadpools: Some(9),
+            upstream_connect_offload_thread_per_pool: Some(9),
+            ..Default::default()
+        };
+
+        let expected_cold = target.clone();
+        copy_hot_reload_basic(
+            &mut target,
+            &source,
+            RuntimeCapabilities {
+                docker_labels_reloadable: false,
+                ..Default::default()
+            },
+        );
+        assert_eq!(source.name, target.name);
+        assert_eq!(source.labels, target.labels);
+        assert_eq!(source.log_level, target.log_level);
+        assert_eq!(source.trusted_proxies, target.trusted_proxies);
+        assert_eq!(source.shutdown_drain_delay, target.shutdown_drain_delay);
+        assert_eq!(source.restart_ready_timeout, target.restart_ready_timeout);
+        assert_eq!(
+            source.auto_restart_check_interval,
+            target.auto_restart_check_interval
+        );
+        assert_eq!(source.error_template, target.error_template);
+        assert_eq!(source.upgrade_sock, target.upgrade_sock);
+        assert_eq!(source.traffic_enabled, target.traffic_enabled);
+        assert_eq!(source.traffic_file, target.traffic_file);
+        assert_eq!(source.webhook, target.webhook);
+        assert_eq!(source.webhook_retries, target.webhook_retries);
+        assert_eq!(source.auto_backup_dir, target.auto_backup_dir);
+        assert_eq!(source.log_compress_level, target.log_compress_level);
+        assert_eq!(source.docker_labels_server, target.docker_labels_server);
+        assert_eq!(None, target.docker_labels_enabled);
+
+        // Cold-start fields remain unchanged.
+        assert_eq!(expected_cold.pid_file, target.pid_file);
+        assert_eq!(expected_cold.user, target.user);
+        assert_eq!(expected_cold.group, target.group);
+        assert_eq!(expected_cold.threads, target.threads);
+        assert_eq!(expected_cold.work_stealing, target.work_stealing);
+        assert_eq!(expected_cold.grace_period, target.grace_period);
+        assert_eq!(
+            expected_cold.graceful_shutdown_timeout,
+            target.graceful_shutdown_timeout
+        );
+        assert_eq!(
+            expected_cold.upstream_keepalive_pool_size,
+            target.upstream_keepalive_pool_size
+        );
+        assert_eq!(
+            expected_cold.max_blocking_threads,
+            target.max_blocking_threads
+        );
+        assert_eq!(
+            expected_cold.listener_tasks_per_fd,
+            target.listener_tasks_per_fd
+        );
+        assert_eq!(expected_cold.working_directory, target.working_directory);
+        assert_eq!(expected_cold.error_log, target.error_log);
+        assert_eq!(expected_cold.sentry, target.sentry);
+        assert_eq!(expected_cold.pyroscope, target.pyroscope);
+        assert_eq!(
+            expected_cold.downstream_tls_offload_threadpools,
+            target.downstream_tls_offload_threadpools
+        );
+        assert_eq!(
+            expected_cold.upstream_connect_offload_threadpools,
+            target.upstream_connect_offload_threadpools
+        );
+
+        // When `docker_labels_reloadable` is true, enabling docker labels copies.
+        copy_hot_reload_basic(
+            &mut target,
+            &source,
+            RuntimeCapabilities {
+                docker_labels_reloadable: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(Some(true), target.docker_labels_enabled);
+    }
+
+    #[test]
+    fn test_merge_and_restore_server_runtime_fields_symmetry() {
+        use std::time::Duration;
+
+        let original = PingapServerConf {
+            addr: "127.0.0.1:8443".to_string(),
+            global_certificates: Some(true),
+            access_log: Some("combined".to_string()),
+            remark: Some("old".to_string()),
+            strict_sni: Some(false),
+            enable_server_timing: Some(false),
+            downstream_read_timeout: Some(Duration::from_secs(10)),
+            downstream_write_timeout: Some(Duration::from_secs(10)),
+            h1_pipelining: Some(false),
+            allow_ips: Some(vec!["127.0.0.1".to_string()]),
+            deny_ips: Some(vec!["10.0.0.1".to_string()]),
+            min_send_rate: serde_json::from_str("1024").unwrap(),
+            total_drain_timeout: Some(Duration::from_secs(5)),
+            keepalive_request_limit: Some(100),
+            modules: Some(vec!["m1".to_string()]),
+            tls_client_ca: Some("ca-old".to_string()),
+            tls_client_auth: Some("optional".to_string()),
+            tls_client_crl: Some("crl-old".to_string()),
+            ja4: Some(false),
+            #[cfg(feature = "tracing")]
+            prometheus_metrics: Some("http://127.0.0.1:9091/push".to_string()),
+            #[cfg(feature = "tracing")]
+            otlp_exporter: Some("http://127.0.0.1:4317".to_string()),
+            ..Default::default()
+        };
+
+        // Remark-only change reports `any_changed = true`, `runtime_changed = false`.
+        let mut remark_only = original.clone();
+        let mut remark_source = original.clone();
+        remark_source.remark = Some("only-remark".to_string());
+        assert_eq!(
+            (true, false),
+            merge_server_runtime_fields(
+                "web",
+                &mut remark_only,
+                &remark_source
+            )
+        );
+        assert_eq!(Some("only-remark"), remark_only.remark.as_deref());
+
+        let mutated = PingapServerConf {
+            addr: "127.0.0.1:8443".to_string(),
+            global_certificates: Some(true),
+            access_log: Some("tiny".to_string()),
+            remark: Some("new".to_string()),
+            strict_sni: Some(true),
+            enable_server_timing: Some(true),
+            downstream_read_timeout: Some(Duration::from_secs(30)),
+            downstream_write_timeout: Some(Duration::from_secs(30)),
+            h1_pipelining: Some(true),
+            allow_ips: Some(vec!["192.168.0.0/16".to_string()]),
+            deny_ips: Some(vec!["172.16.0.0/12".to_string()]),
+            min_send_rate: serde_json::from_str("4096").unwrap(),
+            total_drain_timeout: Some(Duration::from_secs(15)),
+            keepalive_request_limit: Some(500),
+            modules: Some(vec!["m2".to_string()]),
+            tls_client_ca: Some("ca-new".to_string()),
+            tls_client_auth: Some("require".to_string()),
+            tls_client_crl: Some("crl-new".to_string()),
+            ja4: Some(true),
+            #[cfg(feature = "tracing")]
+            prometheus_metrics: Some("http://127.0.0.1:9092/push".to_string()),
+            #[cfg(feature = "tracing")]
+            otlp_exporter: Some("http://127.0.0.1:4318".to_string()),
+            ..Default::default()
+        };
+
+        let mut target = original.clone();
+        assert_eq!(
+            (true, true),
+            merge_server_runtime_fields("web", &mut target, &mutated)
+        );
+        assert_eq!(true, same_serde_value(&target, &mutated));
+
+        restore_server_runtime_fields(&mut target, &original);
+        assert_eq!(true, same_serde_value(&target, &original));
+    }
 }

@@ -324,6 +324,7 @@ mod tests {
         use std::time::SystemTime;
         use tokio::sync::watch;
 
+        let _cache_lock = crate::plugin::CACHE_PURGE_TEST_LOCK.lock().await;
         struct ResetBroadcaster;
         impl Drop for ResetBroadcaster {
             fn drop(&mut self) {

@@ -21,6 +21,7 @@ mod access;
 mod async_logger;
 mod file_appender;
 mod filter;
+mod fmt_buf;
 mod stream_access;
 #[cfg(unix)]
 mod syslog;

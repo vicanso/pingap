@@ -12,8 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub(crate) use super::listen_check::{
+    ListenAddress, ListenProtocol, set_listen_addresses,
+};
+#[cfg(unix)]
+use super::listen_check::{
+    check_listen_addresses, resolve_restart_pid_file, stored_restart_pid_file,
+};
+use super::ready_channel::READY_SOCK_ENV;
+pub(crate) use super::ready_channel::new_ready_notify_service;
+#[cfg(unix)]
+use super::ready_channel::{ReadyListener, wait_for_ready};
 use crate::webhook::send_notification;
-use pingap_config::PingapConfig;
 use pingap_core::{NotificationData, NotificationLevel};
 use std::io;
 use std::path::PathBuf;
@@ -24,11 +34,6 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::Duration;
 use tracing::{error, info, warn};
-
-#[cfg(unix)]
-use std::path::Path;
-#[cfg(unix)]
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 static LOG_TARGET: &str = "main::process";
 
@@ -103,9 +108,11 @@ impl RestartProcessCommand {
     /// here therefore threw away every diagnostic the new process produced
     /// before its own logger was up - which is exactly the window where a
     /// failed hot upgrade dies.
+    #[cfg(unix)]
     fn exec(&self) -> io::Result<process::Child> {
         self.command().spawn()
     }
+
     fn command(&self) -> Command {
         let mut command = Command::new(&self.exec_path);
         command
@@ -254,11 +261,6 @@ static PROCESS_RESTARTING: LazyLock<AtomicBool> =
     LazyLock::new(|| AtomicBool::new(false));
 
 /// Environment variable through which a restarting pingap tells its
-/// replacement where to report readiness: set on the spawned process by
-/// [`restart_now`], read by [`new_ready_notify_service`] in the new one.
-pub const READY_SOCK_ENV: &str = "PINGAP_READY_SOCK";
-
-/// Environment variable through which a restarting pingap tells its
 /// replacement which upgrade socket it sends the listening sockets to.
 /// The replacement waits there, whatever `basic.upgrade_sock` is by then.
 pub const UPGRADE_SOCK_ENV: &str = "PINGAP_UPGRADE_SOCK";
@@ -273,423 +275,6 @@ pub fn handed_over_upgrade_sock() -> Option<String> {
 
 /// Default for `basic.restart_ready_timeout`.
 pub const DEFAULT_RESTART_READY_TIMEOUT: Duration = Duration::from_secs(60);
-
-/// Transport protocol for a [`ListenAddress`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ListenProtocol {
-    #[default]
-    Tcp,
-    Udp,
-}
-
-/// An address a server listens on, as pingora is given it, and what
-/// decides whether its socket can be bound.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ListenAddress {
-    pub protocol: ListenProtocol,
-    pub addr: String,
-    /// `SO_REUSEPORT`, as the listener sets it.
-    pub reuse_port: Option<bool>,
-}
-
-/// Works out what a process on a configuration listens on.
-pub type PlannedListenAddresses =
-    fn(&PingapConfig) -> Result<Vec<ListenAddress>, Box<dyn std::error::Error>>;
-
-/// What this process listens on, and how the same is worked out for the
-/// configuration its replacement would be started on.
-#[cfg(unix)]
-struct Listening {
-    held: Vec<ListenAddress>,
-    planned: PlannedListenAddresses,
-}
-
-#[cfg(unix)]
-static LISTENING: OnceLock<Listening> = OnceLock::new();
-
-/// Notes what this process listens on. Once, when its servers are made.
-/// For a restart to go by, which there is none of elsewhere.
-pub fn set_listen_addresses(
-    held: Vec<ListenAddress>,
-    planned: PlannedListenAddresses,
-) {
-    #[cfg(unix)]
-    LISTENING.get_or_init(|| Listening { held, planned });
-    #[cfg(not(unix))]
-    let _ = (held, planned);
-}
-
-/// Binds a socket to `addr` the way pingora does for a listener, and
-/// lets go of it at once. It never listens, so no connection reaches it.
-#[cfg(unix)]
-fn try_bind(
-    addr: std::net::SocketAddr,
-    reuse_port: Option<bool>,
-) -> io::Result<()> {
-    let socket = if addr.is_ipv4() {
-        tokio::net::TcpSocket::new_v4()
-    } else {
-        tokio::net::TcpSocket::new_v6()
-    }?;
-    socket.set_reuseaddr(true)?;
-    if let Some(reuse_port) = reuse_port {
-        socket.set_reuseport(reuse_port)?;
-    }
-    socket.bind(addr)
-}
-
-#[cfg(unix)]
-fn try_bind_udp(
-    addr: std::net::SocketAddr,
-    reuse_port: Option<bool>,
-    ipv6_only: bool,
-) -> io::Result<()> {
-    let socket = socket2::Socket::new(
-        socket2::Domain::for_address(addr),
-        socket2::Type::DGRAM,
-        Some(socket2::Protocol::UDP),
-    )?;
-    if reuse_port.unwrap_or(true) {
-        socket.set_reuse_address(true)?;
-        socket.set_reuse_port(true)?;
-    }
-    if addr.is_ipv6() && ipv6_only {
-        socket.set_only_v6(true)?;
-    }
-    socket.bind(&addr.into())
-}
-
-/// Whether a socket on `released` can be what keeps `wanted` from being
-/// bound: the same port, and the same address or all of them on one side.
-#[cfg(unix)]
-fn overlaps(
-    released: &std::net::SocketAddr,
-    wanted: &std::net::SocketAddr,
-) -> bool {
-    let (ours, theirs) =
-        (released.ip().to_canonical(), wanted.ip().to_canonical());
-    released.port() == wanted.port()
-        && (ours == theirs || ours.is_unspecified() || theirs.is_unspecified())
-}
-
-/// Binds `path` and removes the socket file that bind created. An
-/// address already in use is left as it is: that file is not ours.
-#[cfg(unix)]
-fn try_bind_unix(path: &str) -> io::Result<()> {
-    let listener = std::os::unix::net::UnixListener::bind(path)?;
-    drop(listener);
-    std::fs::remove_file(path)
-}
-
-/// `Some` when `name` is a unix socket address, with the result of
-/// probing it. `None` when it is a TCP address, including `unix:80`
-/// (the host `unix`).
-#[cfg(unix)]
-fn probe_unix(name: &str) -> Option<io::Result<()>> {
-    match pingap_core::unix_socket_path(name.trim()) {
-        Ok(Some(path)) => Some(try_bind_unix(path)),
-        Ok(None) => None,
-        Err(message) => {
-            Some(Err(io::Error::new(io::ErrorKind::InvalidInput, message)))
-        },
-    }
-}
-
-/// Resolves the ports bound by IPv4 UDP listeners in `items`.
-#[cfg(unix)]
-fn collect_udp_v4_ports<F>(
-    items: &[ListenAddress],
-    resolve: &F,
-) -> std::collections::HashSet<u16>
-where
-    F: Fn(&str) -> io::Result<Option<std::net::SocketAddr>>,
-{
-    items
-        .iter()
-        .filter(|item| item.protocol == ListenProtocol::Udp)
-        .filter_map(|item| resolve(&item.addr).ok().flatten())
-        .filter(|addr| addr.is_ipv4())
-        .map(|addr| addr.port())
-        .collect()
-}
-
-/// Resolves the `(addr, ipv6_only)` set of UDP listeners this process already
-/// holds with `SO_REUSEPORT` enabled.
-#[cfg(unix)]
-fn held_reuseport_udp_set<F>(
-    held: &[ListenAddress],
-    resolve: &F,
-) -> std::collections::HashSet<(std::net::SocketAddr, bool)>
-where
-    F: Fn(&str) -> io::Result<Option<std::net::SocketAddr>>,
-{
-    let v4_ports = collect_udp_v4_ports(held, resolve);
-    held.iter()
-        .filter(|item| {
-            item.protocol == ListenProtocol::Udp
-                && item.reuse_port.unwrap_or(true)
-        })
-        .filter_map(|item| {
-            let addr = resolve(&item.addr).ok().flatten()?;
-            Some((addr, addr.is_ipv6() && v4_ports.contains(&addr.port())))
-        })
-        .collect()
-}
-
-/// Probes whether `addr` can be bound by the replacement process.
-#[cfg(unix)]
-fn probe_listen_socket(
-    listen: &ListenAddress,
-    addr: std::net::SocketAddr,
-    wanted_udp_v4_ports: &std::collections::HashSet<u16>,
-    held_reuse_udp: &std::collections::HashSet<(std::net::SocketAddr, bool)>,
-) -> io::Result<()> {
-    match listen.protocol {
-        ListenProtocol::Tcp => try_bind(addr, listen.reuse_port),
-        ListenProtocol::Udp => {
-            let ipv6_only =
-                addr.is_ipv6() && wanted_udp_v4_ports.contains(&addr.port());
-            // Avoid probing a UDP address this process already holds with
-            // SO_REUSEPORT and matching socket options: UDP has no separate
-            // `listen()` step, so a probe socket joins the live SO_REUSEPORT
-            // fan-out group until dropped and could black-hole a datagram.
-            if listen.reuse_port.unwrap_or(true)
-                && held_reuse_udp.contains(&(addr, ipv6_only))
-            {
-                return Ok(());
-            }
-            try_bind_udp(addr, listen.reuse_port, ipv6_only)
-        },
-    }
-}
-
-/// The addresses among `wanted` that a replacement of the process which
-/// listens on `held` could not listen on, each with the reason.
-///
-/// An address this process has is handed over, by the text it is written
-/// as, and is not bound again. Every other one is bound by the
-/// replacement, which can be tried from here: the same socket options,
-/// the same user. One exception: an address that is in use where this
-/// process gives one up with the restart, on the same port and an address
-/// that overlaps. That may be this process itself, under another spelling
-/// of the address, and it lets go of its sockets before the replacement
-/// stops trying. What somebody else holds there as well is not seen.
-///
-/// A `unix:` path is not resolved. One this process already listens on is
-/// handed over with the rest. A new one is bound and, when that succeeds,
-/// the socket file the probe created is removed.
-#[cfg(unix)]
-fn unbindable(held: &[ListenAddress], wanted: &[ListenAddress]) -> Vec<String> {
-    use std::net::ToSocketAddrs;
-    // The first one a name resolves to, which is the one pingora binds.
-    let resolve =
-        |name: &str| name.to_socket_addrs().map(|mut addrs| addrs.next());
-    let kept = |protocol: ListenProtocol, addr: &str| {
-        wanted
-            .iter()
-            .any(|item| item.protocol == protocol && item.addr == addr)
-    };
-    // A unix path is not a name. `to_socket_addrs` must not see it.
-    let inet = |addr: &str| {
-        pingap_core::unix_socket_path(addr.trim())
-            .ok()
-            .flatten()
-            .is_none()
-    };
-    let released: Vec<(ListenProtocol, std::net::SocketAddr)> = held
-        .iter()
-        .filter(|item| !kept(item.protocol, &item.addr))
-        .filter(|item| item.protocol == ListenProtocol::Udp || inet(&item.addr))
-        .filter_map(|item| {
-            resolve(&item.addr)
-                .ok()
-                .flatten()
-                .map(|addr| (item.protocol, addr))
-        })
-        .collect();
-    let wanted_udp_v4_ports = collect_udp_v4_ports(wanted, &resolve);
-    let held_reuse_udp = held_reuseport_udp_set(held, &resolve);
-    let mut tried: Vec<(ListenProtocol, &str)> = vec![];
-    let mut failed = vec![];
-    for listen in wanted {
-        let name = listen.addr.as_str();
-        // TCP listeners matched by name are handed over via `upgrade_sock`;
-        // UDP listeners are resolved first and skip `try_bind_udp` only when
-        // already held with `SO_REUSEPORT` and matching `ipv6_only`.
-        if (listen.protocol == ListenProtocol::Tcp
-            && held.iter().any(|item| {
-                item.protocol == ListenProtocol::Tcp && item.addr == name
-            }))
-            || tried.contains(&(listen.protocol, name))
-        {
-            continue;
-        }
-        tried.push((listen.protocol, name));
-        if listen.protocol == ListenProtocol::Tcp
-            && let Some(probed) = probe_unix(name)
-        {
-            if let Err(e) = probed {
-                failed.push(format!("{name} ({e})"));
-            }
-            continue;
-        }
-        let addr = match resolve(name) {
-            Ok(Some(addr)) => addr,
-            Ok(None) => {
-                failed.push(format!("{name} (resolves to no address)"));
-                continue;
-            },
-            Err(e) => {
-                failed.push(format!("{name} ({e})"));
-                continue;
-            },
-        };
-        let Err(e) = probe_listen_socket(
-            listen,
-            addr,
-            &wanted_udp_v4_ports,
-            &held_reuse_udp,
-        ) else {
-            continue;
-        };
-        // Only TCP sockets are transferred across upgrade_sock; UDP listeners
-        // rebind from scratch and must not be excused by a releasing overlap.
-        let ours = listen.protocol == ListenProtocol::Tcp
-            && e.kind() == io::ErrorKind::AddrInUse
-            && released.iter().any(|(r_proto, r_addr)| {
-                *r_proto == listen.protocol && overlaps(r_addr, &addr)
-            });
-        if !ours {
-            failed.push(format!("{name} ({e})"));
-        }
-    }
-    failed
-}
-
-/// Loads the stored configuration, resolves references, and runs `map` on a
-/// blocking thread (since `$FILE:` reads and `get_pid_file` probing hit disk).
-#[cfg(unix)]
-async fn with_stored_running_config<T, F>(map: F) -> Result<T, String>
-where
-    T: Send + 'static,
-    F: FnOnce(&PingapConfig) -> Result<T, String> + Send + 'static,
-{
-    let manager = crate::runtime::ProxyRuntime::try_process_default()
-        .ok_or_else(|| "config manager not initialized".to_string())?
-        .config_manager()
-        .clone();
-    let document = manager.load_all().await.map_err(|e| e.to_string())?;
-    // Off this thread: a `$FILE:` reference is read from disk.
-    tokio::task::spawn_blocking(move || {
-        let config = document
-            .to_running_config(pingap_config::MissingReference::Refuse)
-            .map_err(|e| e.to_string())?;
-        map(&config)
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-/// What the stored configuration listens on: the configuration a
-/// replacement would be started on.
-#[cfg(unix)]
-async fn stored_listen_addresses(
-    planned: PlannedListenAddresses,
-) -> Result<Vec<ListenAddress>, String> {
-    with_stored_running_config(move |config| {
-        planned(config).map_err(|e| e.to_string())
-    })
-    .await
-}
-
-/// Resolves a replacement process's `pid_file` against `current_dir` when
-/// relative, because a running daemon's cwd is `/` while the replacement is
-/// spawned in `cmd.current_dir`.
-#[cfg(unix)]
-fn resolve_restart_pid_file(
-    pid_file: &str,
-    current_dir: Option<&Path>,
-) -> PathBuf {
-    let path = Path::new(pid_file);
-    if path.is_absolute() {
-        return path.to_path_buf();
-    }
-    if let Some(dir) = current_dir.filter(|d| d.is_dir()) {
-        return dir.join(path);
-    }
-    path.to_path_buf()
-}
-
-/// Returns `basic.pid_file` from the stored configuration that the
-/// replacement will load, falling back to `fallback` if loading fails.
-#[cfg(unix)]
-async fn stored_restart_pid_file(fallback: &str) -> String {
-    match with_stored_running_config(|config| Ok(config.basic.get_pid_file()))
-        .await
-    {
-        Ok(pid_file) => pid_file,
-        Err(error) => {
-            warn!(
-                target: LOG_TARGET,
-                error,
-                "unable to read stored basic.pid_file, falling back to running pid_file"
-            );
-            fallback.to_string()
-        },
-    }
-}
-
-/// Refuses a restart whose replacement could not listen on an address the
-/// stored configuration adds: a port another program has, an address this
-/// machine does not have, a port this user may not bind.
-///
-/// The replacement only finds out when it builds its listeners, and that
-/// is after it has reported ready: this process had signalled itself by
-/// then and closed its own listeners a few seconds later, while the
-/// replacement gave up and exited. Nobody was left to serve, for one new
-/// `addr` that could not be had.
-///
-/// It is a check ahead of time, not a reservation: what takes the port
-/// between here and the replacement's own bind is still not seen.
-#[cfg(unix)]
-async fn check_listen_addresses() -> io::Result<()> {
-    let Some(listening) = LISTENING.get() else {
-        return Ok(());
-    };
-    let wanted = match stored_listen_addresses(listening.planned).await {
-        Ok(wanted) => wanted,
-        // The replacement reads the same and says what is wrong with it,
-        // before it reports ready.
-        Err(error) => {
-            warn!(
-                target: LOG_TARGET,
-                error,
-                "unable to read what the stored configuration listens on, restarting without that check"
-            );
-            return Ok(());
-        },
-    };
-    let held = listening.held.clone();
-    // Off this thread as well: an address given by name is looked up.
-    let failed =
-        tokio::task::spawn_blocking(move || unbindable(&held, &wanted))
-            .await
-            .map_err(io::Error::other)?;
-    if failed.is_empty() {
-        return Ok(());
-    }
-    Err(io::Error::new(
-        io::ErrorKind::AddrNotAvailable,
-        format!(
-            "the stored configuration listens on {}, which cannot be bound here",
-            failed.join(", ")
-        ),
-    ))
-}
-
-/// How often the wait looks at the spawned process and the pid file.
-#[cfg(unix)]
-const READY_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 /// Initiates an immediate process restart.
 ///
@@ -837,202 +422,6 @@ pub async fn restart_now() -> io::Result<()> {
     Ok(())
 }
 
-/// The listening end of the readiness channel. Bound before the replacement
-/// is spawned; the socket file is removed again on drop, whichever way the
-/// restart ends.
-#[cfg(unix)]
-struct ReadyListener {
-    path: PathBuf,
-    listener: tokio::net::UnixListener,
-}
-
-#[cfg(unix)]
-impl ReadyListener {
-    fn bind(path: &Path) -> io::Result<Self> {
-        // A leftover from a restart that never completed would fail the bind.
-        if let Err(e) = std::fs::remove_file(path)
-            && e.kind() != io::ErrorKind::NotFound
-        {
-            return Err(e);
-        }
-        let listener = tokio::net::UnixListener::bind(path)?;
-        Ok(Self {
-            path: path.to_path_buf(),
-            listener,
-        })
-    }
-
-    /// Waits for the replacement to connect and identify itself by pid.
-    async fn accept(&self) -> io::Result<u32> {
-        let (mut stream, _) = self.listener.accept().await?;
-        let mut buf = [0u8; 32];
-        let n = stream.read(&mut buf).await?;
-        Ok(std::str::from_utf8(&buf[..n])
-            .ok()
-            .and_then(|pid| pid.trim().parse().ok())
-            .unwrap_or_default())
-    }
-}
-
-#[cfg(unix)]
-impl Drop for ReadyListener {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
-}
-
-/// Waits until the replacement reports that it is ready for the listening
-/// sockets, or until it is clear that it never will.
-///
-/// Three things end the wait. Success: the replacement connects to the
-/// readiness socket. Failure: the spawned process exits non-zero, or the
-/// daemon it forked - found through the shared pid file - is gone before it
-/// reported, or `ready_timeout` passes. Waiting here cannot deadlock the
-/// hand-over: the replacement reports *before* its bootstrap asks this process
-/// for the sockets, and those only leave on SIGQUIT.
-#[cfg(unix)]
-async fn wait_for_ready(
-    listener: ReadyListener,
-    mut child: process::Child,
-    new_pid: u32,
-    ready_timeout: Duration,
-    pid_file: &Path,
-) -> io::Result<()> {
-    let deadline = tokio::time::Instant::now() + ready_timeout;
-    let mut poll = tokio::time::interval(READY_POLL_INTERVAL);
-    let mut spawned_exited = false;
-    // One accept future for the whole wait. `select!` drops the losing
-    // branch every round, and a fresh `accept()` per iteration could be
-    // dropped by a poll tick between accepting the connection and reading
-    // the pid from it, silently losing the report and timing out.
-    let accept = listener.accept();
-    tokio::pin!(accept);
-    loop {
-        tokio::select! {
-            accepted = &mut accept => {
-                let daemon_pid = accepted?;
-                info!(
-                    target: LOG_TARGET,
-                    new_pid, daemon_pid,
-                    "new pingap process is ready for the sockets"
-                );
-                return Ok(());
-            },
-            _ = poll.tick() => {
-                if !spawned_exited {
-                    match child.try_wait() {
-                        Ok(Some(status)) if !status.success() => {
-                            return Err(io::Error::other(format!(
-                                "new process({new_pid}) exited with {status} before it was ready"
-                            )));
-                        },
-                        // With `-d` the spawned process leaves as soon as it
-                        // has forked the daemon; the pid file tracks it from
-                        // here on.
-                        Ok(Some(_)) => spawned_exited = true,
-                        Ok(None) => {},
-                        Err(e) => warn!(
-                            target: LOG_TARGET,
-                            new_pid, error = %e,
-                            "unable to check the new pingap process"
-                        ),
-                    }
-                } else if let Some(pid) = daemon_pid_from(pid_file)
-                    && !process_is_running(pid)
-                {
-                    return Err(io::Error::other(format!(
-                        "new daemon({pid}) exited before it was ready"
-                    )));
-                }
-                if tokio::time::Instant::now() >= deadline {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        format!(
-                            "new process({new_pid}) did not report readiness within {ready_timeout:?}"
-                        ),
-                    ));
-                }
-            },
-        }
-    }
-}
-
-/// The pid the replacement's daemon wrote to the shared pid file, if any and
-/// if it is not this process's own (pingora renames the old file away before
-/// forking, but be safe).
-#[cfg(unix)]
-fn daemon_pid_from(pid_file: &Path) -> Option<i32> {
-    let pid: i32 = std::fs::read_to_string(pid_file)
-        .ok()?
-        .trim()
-        .parse()
-        .ok()?;
-    (pid != std::process::id() as i32).then_some(pid)
-}
-
-#[cfg(unix)]
-fn process_is_running(pid: i32) -> bool {
-    nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok()
-}
-
-/// Reports readiness to the pingap that spawned this one. Runs as a service
-/// the bootstrap service depends on, so the report goes out right before this
-/// process asks the old one for the listening sockets - which the old one
-/// only sends once it has that report.
-pub struct ReadyNotifyService {
-    path: PathBuf,
-}
-
-/// The service to run before bootstrap when this process was started by a
-/// restart, `None` for a normal start. The variable is left in place: a
-/// restart from this process sets a fresh value on the process it spawns.
-pub fn new_ready_notify_service() -> Option<ReadyNotifyService> {
-    let path = std::env::var_os(READY_SOCK_ENV)?;
-    Some(ReadyNotifyService {
-        path: PathBuf::from(path),
-    })
-}
-
-#[async_trait::async_trait]
-impl pingora::services::background::BackgroundService for ReadyNotifyService {
-    async fn start_with_ready_notifier(
-        &self,
-        _shutdown: pingora::server::ShutdownWatch,
-        ready_notifier: pingora::services::ServiceReadyNotifier,
-    ) {
-        match notify_ready(&self.path).await {
-            Ok(()) => info!(
-                target: LOG_TARGET,
-                path = %self.path.display(),
-                "reported readiness to the previous pingap process"
-            ),
-            // Not fatal here: the old process decides what silence means
-            // (it abandons the restart and keeps serving), and bootstrap
-            // must still run for the failure to surface on this side.
-            Err(e) => warn!(
-                target: LOG_TARGET,
-                path = %self.path.display(), error = %e,
-                "unable to report readiness to the previous pingap process"
-            ),
-        }
-        ready_notifier.notify_ready();
-    }
-}
-
-#[cfg(unix)]
-async fn notify_ready(path: &Path) -> io::Result<()> {
-    let mut stream = tokio::net::UnixStream::connect(path).await?;
-    stream
-        .write_all(std::process::id().to_string().as_bytes())
-        .await?;
-    stream.shutdown().await
-}
-
-#[cfg(not(unix))]
-async fn notify_ready(_path: &PathBuf) -> io::Result<()> {
-    Err(io::Error::other("readiness reporting needs unix sockets"))
-}
-
 /// Initiates an immediate process restart (Windows systems - not supported)
 #[cfg(windows)]
 pub async fn restart_now() -> io::Result<()> {
@@ -1072,318 +461,10 @@ pub async fn restart() {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
-
-    /// Short on purpose: AF_UNIX paths are capped at about 100 bytes and a
-    /// TMPDIR can eat most of that.
-    fn sock_path(tag: &str) -> PathBuf {
-        PathBuf::from(format!(
-            "/tmp/pingap-ready-{}-{tag}.sock",
-            std::process::id()
-        ))
-    }
-
-    #[tokio::test]
-    async fn test_ready_channel_round_trip() {
-        let path = sock_path("ok");
-        let listener = ReadyListener::bind(&path).unwrap();
-        // Stands in for the spawned process: alive for the whole wait.
-        let child = Command::new("sleep").arg("5").spawn().unwrap();
-        let new_pid = child.id();
-        // Report and wait side by side, the way the two processes do.
-        let (waited, reported) = tokio::join!(
-            wait_for_ready(
-                listener,
-                child,
-                new_pid,
-                Duration::from_secs(5),
-                Path::new("/nonexistent/pingap-test.pid"),
-            ),
-            notify_ready(&path),
-        );
-        reported.expect("the report must go through");
-        waited.expect("the report must end the wait");
-        // The socket file does not outlive the wait.
-        assert_eq!(false, path.exists());
-    }
-
-    /// Regression: the replacement was started wherever the old process
-    /// happened to be - `/` for a daemon - and resolved its relative paths
-    /// from there.
-    #[test]
-    fn test_replacement_starts_in_the_original_directory() {
-        // And with the `RUST_LOG` this process had, or none: an empty one
-        // is a level to the replacement, the one that logs errors only.
-        let rust_log = |log_level: &str| {
-            RestartProcessCommand {
-                exec_path: PathBuf::from("pwd"),
-                log_level: log_level.to_string(),
-                ..Default::default()
-            }
-            .command()
-            .get_envs()
-            .find(|(name, _)| *name == "RUST_LOG")
-            .map(|(_, value)| value.map(|value| value.to_os_string()))
-        };
-        assert_eq!(None, rust_log(""));
-        assert_eq!(None, rust_log(" "));
-        assert_eq!(Some(Some("debug".into())), rust_log("debug"));
-
-        let dir = tempfile::tempdir().unwrap();
-        let started_in = |current_dir: Option<PathBuf>| {
-            let output = RestartProcessCommand {
-                exec_path: PathBuf::from("pwd"),
-                current_dir,
-                ..Default::default()
-            }
-            .command()
-            .stdout(Stdio::piped())
-            .output()
-            .unwrap();
-            PathBuf::from(String::from_utf8_lossy(&output.stdout).trim())
-                .canonicalize()
-                .unwrap()
-        };
-        assert_eq!(
-            dir.path().canonicalize().unwrap(),
-            started_in(Some(dir.path().to_path_buf()))
-        );
-        // A directory that no longer exists does not fail the restart.
-        let here = std::env::current_dir().unwrap().canonicalize().unwrap();
-        assert_eq!(here, started_in(Some(dir.path().join("gone"))));
-        assert_eq!(here, started_in(None));
-    }
-
-    /// Regression: a replacement that could not listen on a new address
-    /// was only found out after the running process had given up its own.
-    #[test]
-    fn test_unbindable() {
-        let listen = |addr: &str| ListenAddress {
-            protocol: ListenProtocol::Tcp,
-            addr: addr.to_string(),
-            reuse_port: None,
-        };
-        let none = Vec::<String>::new();
-        // Somebody else has this one.
-        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = taken.local_addr().unwrap().port();
-        let taken_addr = format!("127.0.0.1:{port}");
-        // And any port is one that is free.
-        let free_addr = "127.0.0.1:0";
-
-        let held = [listen("127.0.0.1:6118")];
-        // What is handed over is not bound, in use as it is.
-        assert_eq!(
-            none,
-            unbindable(&[listen(&taken_addr)], &[listen(&taken_addr)])
-        );
-        assert_eq!(
-            none,
-            unbindable(&held, &[listen("127.0.0.1:6118"), listen(free_addr)])
-        );
-        // A port another program listens on, named once however often
-        // it is asked for.
-        let failed = unbindable(
-            &held,
-            &[listen(&taken_addr), listen(free_addr), listen(&taken_addr)],
-        );
-        assert_eq!(1, failed.len(), "{failed:?}");
-        assert_eq!(true, failed[0].starts_with(&taken_addr), "{failed:?}");
-        // An address this machine does not have (TEST-NET-1), and one
-        // that is none.
-        let failed =
-            unbindable(&held, &[listen("192.0.2.1:6200"), listen("nowhere")]);
-        assert_eq!(2, failed.len(), "{failed:?}");
-
-        // In use where this process gives an address up, all of them on
-        // that port here: that may be this process under another name,
-        // which lets go of it.
-        let every = listen(&format!("0.0.0.0:{port}"));
-        assert_eq!(
-            none,
-            unbindable(std::slice::from_ref(&every), &[listen(&taken_addr)])
-        );
-        // Not so when that address is kept: the socket stays as it is,
-        // and the new one next to it cannot be had.
-        let failed = unbindable(
-            std::slice::from_ref(&every),
-            &[every.clone(), listen(&taken_addr)],
-        );
-        assert_eq!(1, failed.len(), "{failed:?}");
-        // Nor when what is given up is another address on that port:
-        // it is not what is in the way.
-        let failed = unbindable(
-            &[listen(&format!("127.0.0.2:{port}"))],
-            &[listen(&taken_addr)],
-        );
-        assert_eq!(1, failed.len(), "{failed:?}");
-        // Nor for an address that fails another way on that port.
-        let failed = unbindable(
-            std::slice::from_ref(&every),
-            &[listen(&format!("192.0.2.1:{port}"))],
-        );
-        assert_eq!(1, failed.len(), "{failed:?}");
-    }
-
-    /// A new unix path is bound and the socket file removed. One that is
-    /// already listening is reported and its file is left in place. A
-    /// path this process holds is handed over and not probed.
-    #[test]
-    fn test_unbindable_unix() {
-        struct DeleteFile(PathBuf);
-        impl Drop for DeleteFile {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_file(&self.0);
-            }
-        }
-        let path = sock_path("bind");
-        let _gone = DeleteFile(path.clone());
-        let listen = |addr: &str| ListenAddress {
-            protocol: ListenProtocol::Tcp,
-            addr: addr.to_string(),
-            reuse_port: None,
-        };
-        let addr = format!("unix:{}", path.display());
-        let none = Vec::<String>::new();
-        assert_eq!(none, unbindable(&[], &[listen(&addr)]));
-        assert!(!path.exists());
-
-        let live = match std::os::unix::net::UnixListener::bind(&path) {
-            Ok(listener) => listener,
-            Err(err) => panic!("bind {path:?}: {err}"),
-        };
-        let failed = unbindable(&[], &[listen(&addr)]);
-        assert_eq!(1, failed.len(), "{failed:?}");
-        assert!(path.exists());
-        // Held by this process: not probed, so the live socket stays.
-        assert_eq!(none, unbindable(&[listen(&addr)], &[listen(&addr)]));
-        assert!(path.exists());
-        drop(live);
-    }
-
-    #[test]
-    fn test_unbindable_udp_and_shared_tcp_port() {
-        let listen_tcp = |addr: &str| ListenAddress {
-            protocol: ListenProtocol::Tcp,
-            addr: addr.to_string(),
-            reuse_port: None,
-        };
-        let listen_udp = |addr: &str, reuse_port: Option<bool>| ListenAddress {
-            protocol: ListenProtocol::Udp,
-            addr: addr.to_string(),
-            reuse_port,
-        };
-        let none = Vec::<String>::new();
-
-        // A TCP listener on a port does not block a UDP stream on the same port.
-        let tcp_taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let tcp_addr = tcp_taken.local_addr().unwrap().to_string();
-        assert_eq!(
-            none,
-            unbindable(
-                &[listen_tcp(&tcp_addr)],
-                &[listen_tcp(&tcp_addr), listen_udp(&tcp_addr, Some(true))],
-            )
-        );
-
-        // An occupied non-reuseport UDP socket rejects a concurrent bind.
-        let udp_no_reuse = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let udp_busy_addr = udp_no_reuse.local_addr().unwrap().to_string();
-        let failed =
-            unbindable(&[], &[listen_udp(&udp_busy_addr, Some(false))]);
-        assert_eq!(1, failed.len(), "{failed:?}");
-
-        // A held SO_REUSEPORT UDP socket allows the replacement to bind concurrently.
-        let reuse_sock = socket2::Socket::new(
-            socket2::Domain::IPV4,
-            socket2::Type::DGRAM,
-            Some(socket2::Protocol::UDP),
-        )
-        .unwrap();
-        reuse_sock.set_reuse_address(true).unwrap();
-        reuse_sock.set_reuse_port(true).unwrap();
-        let bind_addr: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
-        reuse_sock.bind(&bind_addr.into()).unwrap();
-        let reuse_addr = reuse_sock.local_addr().unwrap().as_socket().unwrap();
-        let reuse_str = reuse_addr.to_string();
-        assert_eq!(
-            none,
-            unbindable(&[], &[listen_udp(&reuse_str, Some(true))])
-        );
-        assert_eq!(
-            none,
-            unbindable(
-                &[listen_udp(&reuse_str, Some(true))],
-                &[listen_udp(&reuse_str, Some(true))],
-            )
-        );
-    }
-
-    #[test]
-    fn test_unbindable_skips_probe_for_already_held_reuseport_udp() {
-        let listen_udp = |addr: &str, reuse_port: Option<bool>| ListenAddress {
-            protocol: ListenProtocol::Udp,
-            addr: addr.to_string(),
-            reuse_port,
-        };
-        let none = Vec::<String>::new();
-
-        // Non-reuseport socket: a real try_bind_udp probe would fail AddrInUse,
-        // so returning empty proves the probe is skipped when held & wanted
-        // both use SO_REUSEPORT.
-        let busy_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let busy_addr = busy_sock.local_addr().unwrap().to_string();
-        assert_eq!(
-            none,
-            unbindable(
-                &[listen_udp(&busy_addr, Some(true))],
-                &[listen_udp(&busy_addr, Some(true))],
-            )
-        );
-
-        // Flipping reuse_port from false -> true still probes and fails.
-        let failed = unbindable(
-            &[listen_udp(&busy_addr, Some(false))],
-            &[listen_udp(&busy_addr, Some(true))],
-        );
-        assert_eq!(1, failed.len(), "{failed:?}");
-
-        // Flipping reuse_port from true -> false still probes and fails against
-        // a live SO_REUSEPORT socket.
-        let reuse_sock = socket2::Socket::new(
-            socket2::Domain::IPV4,
-            socket2::Type::DGRAM,
-            Some(socket2::Protocol::UDP),
-        )
-        .unwrap();
-        reuse_sock.set_reuse_address(true).unwrap();
-        reuse_sock.set_reuse_port(true).unwrap();
-        let bind_addr: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
-        reuse_sock.bind(&bind_addr.into()).unwrap();
-        let reuse_addr = reuse_sock.local_addr().unwrap().as_socket().unwrap();
-        let reuse_str = reuse_addr.to_string();
-        let failed_disable = unbindable(
-            &[listen_udp(&reuse_str, Some(true))],
-            &[listen_udp(&reuse_str, Some(false))],
-        );
-        assert_eq!(1, failed_disable.len(), "{failed_disable:?}");
-    }
-
-    #[test]
-    fn test_overlaps() {
-        let addr = |text: &str| text.parse::<std::net::SocketAddr>().unwrap();
-        let overlap = |a: &str, b: &str| overlaps(&addr(a), &addr(b));
-        assert_eq!(true, overlap("127.0.0.1:80", "127.0.0.1:80"));
-        assert_eq!(true, overlap("0.0.0.0:80", "127.0.0.1:80"));
-        assert_eq!(true, overlap("127.0.0.1:80", "[::]:80"));
-        assert_eq!(true, overlap("[::ffff:127.0.0.1]:80", "127.0.0.1:80"));
-        assert_eq!(false, overlap("127.0.0.1:80", "127.0.0.2:80"));
-        assert_eq!(false, overlap("127.0.0.1:80", "[::1]:80"));
-        assert_eq!(false, overlap("0.0.0.0:80", "127.0.0.1:81"));
-    }
 
     /// Regression: a restart asked of the first process of a container
     /// handed the sockets to a daemon and exited, which ended the
@@ -1440,59 +521,11 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn test_ready_wait_notices_an_early_exit() {
-        let path = sock_path("exit");
-        let listener = ReadyListener::bind(&path).unwrap();
-        let child = Command::new("sh").args(["-c", "exit 3"]).spawn().unwrap();
-        let new_pid = child.id();
-        let err = wait_for_ready(
-            listener,
-            child,
-            new_pid,
-            Duration::from_secs(5),
-            Path::new("/nonexistent/pingap-test.pid"),
-        )
-        .await
-        .expect_err("must fail");
-        assert_eq!(
-            true,
-            err.to_string()
-                .contains("exited with exit status: 3 before it was ready"),
-            "{err}"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_ready_wait_times_out() {
-        let path = sock_path("timeout");
-        let listener = ReadyListener::bind(&path).unwrap();
-        let child = Command::new("sleep").arg("5").spawn().unwrap();
-        let new_pid = child.id();
-        let err = wait_for_ready(
-            listener,
-            child,
-            new_pid,
-            Duration::from_millis(500),
-            Path::new("/nonexistent/pingap-test.pid"),
-        )
-        .await
-        .expect_err("must time out");
-        assert_eq!(io::ErrorKind::TimedOut, err.kind());
-        assert_eq!(false, path.exists());
-    }
-
-    #[test]
-    fn test_new_ready_notify_service_needs_the_env() {
-        // The variable is never set in the test process.
-        assert_eq!(true, new_ready_notify_service().is_none());
-    }
-
     #[test]
     fn test_restart_command_carries_daemon_and_upgrade_in_env() {
         let cmd = RestartProcessCommand {
             exec_path: PathBuf::from("/bin/true"),
-            ready_sock: sock_path("env-check"),
+            ready_sock: PathBuf::from("/tmp/pingap-ready-env-check.sock"),
             upgrade_sock: "/tmp/pingap_upgrade.sock".to_string(),
             args: vec![
                 "-d".to_string(),
@@ -1523,106 +556,12 @@ mod tests {
                 .any(|(k, v)| k == "PINGAP_UPGRADE" && !v.is_empty()),
             "expected PINGAP_UPGRADE in restart env, got {envs:?}"
         );
-    }
-
-    #[test]
-    fn test_unbindable_udp_released_overlap_is_refused() {
-        let listen_udp = |addr: &str, reuse_port: Option<bool>| ListenAddress {
-            protocol: ListenProtocol::Udp,
-            addr: addr.to_string(),
-            reuse_port,
-        };
-        let held_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let port = held_sock.local_addr().unwrap().port();
-        let failed = unbindable(
-            &[listen_udp(&format!("0.0.0.0:{port}"), Some(false))],
-            &[listen_udp(&format!("127.0.0.1:{port}"), Some(false))],
-        );
-        assert_eq!(
-            1,
-            failed.len(),
-            "UDP does not hand over sockets, so released overlap must not excuse AddrInUse"
-        );
-    }
-
-    #[test]
-    fn test_resolve_restart_pid_file() {
-        let dir = tempfile::tempdir().unwrap();
-        assert_eq!(
-            PathBuf::from("/var/run/pingap.pid"),
-            resolve_restart_pid_file("/var/run/pingap.pid", Some(dir.path()))
-        );
-        assert_eq!(
-            PathBuf::from("/var/run/pingap.pid"),
-            resolve_restart_pid_file("/var/run/pingap.pid", None)
-        );
-        assert_eq!(
-            dir.path().join("run/pingap.pid"),
-            resolve_restart_pid_file("run/pingap.pid", Some(dir.path()))
-        );
-        let missing = dir.path().join("missing");
-        assert_eq!(
-            PathBuf::from("run/pingap.pid"),
-            resolve_restart_pid_file("run/pingap.pid", Some(&missing))
-        );
-        assert_eq!(
-            PathBuf::from("run/pingap.pid"),
-            resolve_restart_pid_file("run/pingap.pid", None)
-        );
-    }
-
-    #[tokio::test]
-    async fn test_ready_wait_watches_updated_pid_file() {
-        let mut dead_child = Command::new("true").spawn().unwrap();
-        let dead_pid = dead_child.id();
-        let _ = dead_child.wait().unwrap();
-        assert_eq!(false, process_is_running(dead_pid as i32));
-
-        let dir = tempfile::tempdir().unwrap();
-        let old_pid_file = dir.path().join("old.pid");
-        let new_pid_file = dir.path().join("new.pid");
-        std::fs::write(&old_pid_file, format!("{}\n", std::process::id()))
-            .unwrap();
-
-        let path = sock_path("updated-pid");
-        let listener = ReadyListener::bind(&path).unwrap();
-        let child = Command::new("sh")
-            .args([
-                "-c",
-                "printf '%s\\n' \"$1\" > \"$2\"",
-                "_",
-                &dead_pid.to_string(),
-                &new_pid_file.to_string_lossy(),
-            ])
-            .spawn()
-            .unwrap();
-        let new_pid = child.id();
-
-        let started = std::time::Instant::now();
-        let err = wait_for_ready(
-            listener,
-            child,
-            new_pid,
-            Duration::from_secs(5),
-            &new_pid_file,
-        )
-        .await
-        .expect_err("must detect dead daemon in new pid_file");
-        let elapsed = started.elapsed();
-
         assert_eq!(
             true,
-            err.to_string().contains(&format!(
-                "new daemon({dead_pid}) exited before it was ready"
-            )),
-            "{err}"
+            envs.iter()
+                .any(|(k, v)| k == READY_SOCK_ENV && !v.is_empty()),
+            "expected {READY_SOCK_ENV} in restart env, got {envs:?}"
         );
-        assert_eq!(
-            true,
-            elapsed < Duration::from_secs(1),
-            "expected immediate failure from new pid_file, took {elapsed:?}"
-        );
-        assert_eq!(None, daemon_pid_from(&old_pid_file));
     }
 
     #[tokio::test]
@@ -1660,5 +599,58 @@ mod tests {
 
         set_restart_ready_timeout(Some(Duration::MAX));
         assert_eq!(Duration::from_millis(u64::MAX), restart_ready_timeout());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod unix_tests {
+    use super::*;
+    use pretty_assertions::assert_eq;
+
+    /// Regression: the replacement was started wherever the old process
+    /// happened to be - `/` for a daemon - and resolved its relative paths
+    /// from there.
+    #[test]
+    fn test_replacement_starts_in_the_original_directory() {
+        // And with the `RUST_LOG` this process had, or none: an empty one
+        // is a level to the replacement, the one that logs errors only.
+        let rust_log = |log_level: &str| {
+            RestartProcessCommand {
+                exec_path: PathBuf::from("pwd"),
+                log_level: log_level.to_string(),
+                ..Default::default()
+            }
+            .command()
+            .get_envs()
+            .find(|(name, _)| *name == "RUST_LOG")
+            .map(|(_, value)| value.map(|value| value.to_os_string()))
+        };
+        assert_eq!(None, rust_log(""));
+        assert_eq!(None, rust_log(" "));
+        assert_eq!(Some(Some("debug".into())), rust_log("debug"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let started_in = |current_dir: Option<PathBuf>| {
+            let output = RestartProcessCommand {
+                exec_path: PathBuf::from("pwd"),
+                current_dir,
+                ..Default::default()
+            }
+            .command()
+            .stdout(Stdio::piped())
+            .output()
+            .unwrap();
+            PathBuf::from(String::from_utf8_lossy(&output.stdout).trim())
+                .canonicalize()
+                .unwrap()
+        };
+        assert_eq!(
+            dir.path().canonicalize().unwrap(),
+            started_in(Some(dir.path().to_path_buf()))
+        );
+        // A directory that no longer exists does not fail the restart.
+        let here = std::env::current_dir().unwrap().canonicalize().unwrap();
+        assert_eq!(here, started_in(Some(dir.path().join("gone"))));
+        assert_eq!(here, started_in(None));
     }
 }

@@ -1,5 +1,8 @@
 import request from "@/helpers/request";
+import { formatBytes } from "@/helpers/traffic-stats";
 import { create } from "zustand";
+
+export { formatBytes };
 
 export type TrafficWindow = "15m" | "1h" | "24h" | "7d";
 
@@ -81,24 +84,6 @@ export interface TrafficSnapshot {
   top_countries?: TopTrafficItem[];
   bot_requests?: number;
   bot_ratio?: number;
-}
-
-/** Formats a byte count into `0 B` or 1-decimal binary units (`KiB`..`TiB`). */
-export function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) {
-    return "0 B";
-  }
-  if (bytes < 1024) {
-    return `${Math.round(bytes)} B`;
-  }
-  const units = ["KiB", "MiB", "GiB", "TiB"];
-  let value = bytes / 1024;
-  let idx = 0;
-  while (value >= 1024 && idx < units.length - 1) {
-    value /= 1024;
-    idx += 1;
-  }
-  return `${value.toFixed(1)} ${units[idx]}`;
 }
 
 export async function fetchTrafficWindow(

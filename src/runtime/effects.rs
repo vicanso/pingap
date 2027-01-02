@@ -270,6 +270,7 @@ pub(crate) mod test_recorder {
         pub(crate) forgotten_stream_snapshots: Mutex<Vec<Vec<String>>>,
         pub(crate) restart_requests: AtomicUsize,
         pub(crate) fail_tracer_reload: AtomicBool,
+        pub(crate) fail_log_level: AtomicBool,
         pub(crate) before_commit_hook:
             Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     }
@@ -354,6 +355,9 @@ pub(crate) mod test_recorder {
             &self,
             level: Option<&str>,
         ) -> Result<bool, String> {
+            if self.fail_log_level.load(Ordering::Relaxed) {
+                return Err("injected log level reload error".to_string());
+            }
             let next = level.unwrap_or_default().to_string();
             let mut levels = self.log_levels.lock();
             if levels.last() == Some(&next) {
@@ -421,5 +425,124 @@ pub(crate) mod test_recorder {
             self.restart_requests.fetch_add(1, Ordering::Relaxed);
             Box::pin(async { Ok(()) })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pretty_assertions::assert_eq;
+    use std::net::IpAddr;
+
+    #[test]
+    fn test_process_reload_effects_apply_identity_rejects_invalid_and_updates_valid()
+     {
+        static IDENTITY_TEST_LOCK: parking_lot::Mutex<()> =
+            parking_lot::Mutex::new(());
+        struct IdentityReset;
+        impl Drop for IdentityReset {
+            fn drop(&mut self) {
+                pingap_core::set_identity(pingap_core::Identity::default());
+            }
+        }
+
+        let _lock = IDENTITY_TEST_LOCK.lock();
+        let _reset = IdentityReset;
+        pingap_core::set_identity(pingap_core::Identity::default());
+
+        let effects = ProcessReloadEffects::default();
+
+        // Invalid labels are rejected before updating global identity.
+        for bad_label in ["missing-colon", "bad.key:val", "env:$FILE:/secret"] {
+            let err = effects
+                .apply_identity(
+                    Some("should-not-apply"),
+                    Some(&[bad_label.to_string()]),
+                )
+                .unwrap_err();
+            assert_eq!(true, err.contains("labels:"), "{bad_label}: {err}");
+            assert_eq!("pingap", pingap_core::get_identity().name);
+        }
+
+        effects
+            .apply_identity(
+                Some("edge-effects"),
+                Some(&["env:staging".to_string()]),
+            )
+            .unwrap();
+        let current = pingap_core::get_identity();
+        assert_eq!("edge-effects", current.name);
+        assert_eq!(Some("staging"), current.label("env"));
+    }
+
+    #[test]
+    fn test_process_reload_effects_reload_log_level_noop_and_reload() {
+        let none_effects = ProcessReloadEffects::new(None);
+        assert_eq!(Ok(false), none_effects.reload_log_level(Some("debug")));
+
+        let (layer, handle): (
+            tracing_subscriber::reload::Layer<_, tracing_subscriber::Registry>,
+            LoggerReloadHandle,
+        ) = tracing_subscriber::reload::Layer::new(
+            pingap_logger::new_env_filter("info"),
+        );
+        let current = Arc::new(ArcSwap::from_pointee("info".to_string()));
+        let effects =
+            ProcessReloadEffects::new(Some((handle, current.clone())));
+
+        // Identical level is a no-op.
+        assert_eq!(Ok(false), effects.reload_log_level(Some("info")));
+        assert_eq!("info", current.load().as_str());
+
+        // Distinct level reloads the filter and updates the tracked level.
+        assert_eq!(Ok(true), effects.reload_log_level(Some("debug")));
+        assert_eq!("debug", current.load().as_str());
+
+        // Dropping the backing layer causes filter modification to fail without
+        // mutating `current`.
+        drop(layer);
+        let err = effects.reload_log_level(Some("warn")).unwrap_err();
+        assert_eq!(false, err.is_empty());
+        assert_eq!("debug", current.load().as_str());
+    }
+
+    #[tokio::test]
+    async fn test_process_reload_effects_trusted_proxies_and_process_timeouts()
+    {
+        struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                pingap_core::set_trusted_proxies(&None);
+                crate::process::set_shutdown_drain_delay(None);
+                crate::process::set_restart_ready_timeout(None);
+            }
+        }
+
+        let _proxy_lock =
+            crate::validate::TRUSTED_PROXIES_TEST_LOCK.lock().await;
+        let _proc_lock = crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
+        let _reset = ResetGuard;
+
+        let effects = ProcessReloadEffects::default();
+        let ip: IpAddr = "10.99.1.2".parse().unwrap();
+        effects.apply_trusted_proxies(Some(&["10.99.0.0/16".to_string()]));
+        assert_eq!(true, pingap_core::has_trusted_proxies());
+        assert_eq!(true, pingap_core::is_trusted_proxy(ip));
+
+        effects.apply_trusted_proxies(None);
+        assert_eq!(false, pingap_core::has_trusted_proxies());
+
+        effects.apply_process_timeouts(
+            Some(Duration::from_secs(7)),
+            Some(Duration::from_secs(19)),
+        );
+        assert_eq!(
+            Duration::from_secs(7),
+            crate::process::shutdown_drain_delay()
+        );
+        assert_eq!(
+            Duration::from_secs(19),
+            crate::process::restart_ready_timeout()
+        );
     }
 }

@@ -802,6 +802,7 @@ mod auto_ban;
 mod bandwidth_limit;
 mod basic_auth;
 mod cache;
+mod claims;
 mod combined_auth;
 mod compression;
 mod cors;
@@ -815,6 +816,7 @@ mod geo_restriction;
 mod hmac_auth;
 mod ip_restriction;
 mod ja4_restriction;
+mod jwks;
 mod jwt;
 mod key_auth;
 mod limit;
@@ -1234,5 +1236,58 @@ number = 1
             "expected matched closure skipped when throttled, called {seen} times"
         );
         drop(dry_run);
+    }
+
+    #[test]
+    fn test_build_plugin_restores_wrong_types_on_panic() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let bad_conf: PluginConf =
+            toml::from_str("max = \"not-an-int\"").unwrap();
+
+        // Top-level panic inside `build_plugin` clears `WRONG_TYPES` back to `None`.
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            let _ = super::build_plugin::<()>("panic_probe", || {
+                let _ = super::get_int_conf(&bad_conf, "max");
+                assert_eq!(
+                    true,
+                    super::wrong_types_error("panic_probe").is_some()
+                );
+                panic!("simulated constructor panic");
+            });
+        }));
+        assert_eq!(true, panicked.is_err());
+        assert_eq!(true, super::wrong_types_error("panic_probe").is_none());
+        assert_eq!(
+            true,
+            super::build_plugin("clean_after_panic", || Ok(())).is_ok()
+        );
+
+        // Nested `build_plugin` panic restores outer `WRONG_TYPES` notes without
+        // leaking the inner note.
+        let outer_conf: PluginConf =
+            toml::from_str("outer_flag = \"nope\"").unwrap();
+        let inner_conf: PluginConf =
+            toml::from_str("inner_flag = \"nope\"").unwrap();
+        let err = super::build_plugin::<()>("outer_probe", || {
+            let _ = super::get_bool_conf(&outer_conf, "outer_flag");
+            let inner_panic = catch_unwind(AssertUnwindSafe(|| {
+                let _ = super::build_plugin::<()>("inner_probe", || {
+                    let _ = super::get_bool_conf(&inner_conf, "inner_flag");
+                    panic!("inner panic");
+                });
+            }));
+            assert_eq!(true, inner_panic.is_err());
+            Ok(())
+        })
+        .unwrap_err()
+        .to_string();
+        assert_eq!(
+            true,
+            err.contains("outer_flag must be true or false"),
+            "{err}"
+        );
+        assert_eq!(false, err.contains("inner_flag"), "{err}");
+        assert_eq!(true, super::wrong_types_error("outer_probe").is_none());
     }
 }

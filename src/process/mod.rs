@@ -4,6 +4,8 @@ mod cluster_quota;
 mod common;
 mod docker_labels;
 mod exit_mark;
+mod listen_check;
+mod ready_channel;
 mod traffic_persist;
 
 pub use auto_restart::*;

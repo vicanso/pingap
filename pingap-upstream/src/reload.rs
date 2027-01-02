@@ -13,8 +13,9 @@
 // limitations under the License.
 
 use crate::backend_stats::BackendStats;
+use crate::slow_start::SlowStart;
 use crate::upstream::{
-    SlowStart, Upstream, UpstreamBuildOptions, build_discovery,
+    Upstream, UpstreamBuildOptions, build_discovery,
     new_circuit_breaker_states, parse_failure_status_codes,
     set_backends_enable,
 };

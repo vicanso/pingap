@@ -632,4 +632,78 @@ mod tests {
                 .sum::<u64>()
         );
     }
+
+    #[test]
+    fn test_traffic_persist_unwritable_candidate_fallback_and_corrupt_skip() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, b"not-a-directory").unwrap();
+        let unwritable_parent_file = blocker.join("traffic.json");
+        let missing_dir_no_create = dir.path().join("absent/traffic.json");
+        let writable = dir.path().join("fallback/traffic.json");
+
+        let state: TrafficPersistedState =
+            serde_json::from_value(serde_json::json!({
+                "version": 1,
+                "saved_at": 1_700_000_000_u64,
+            }))
+            .unwrap();
+
+        // Without `create_parent`, `missing_dir_no_create` and `unwritable_parent_file` fail.
+        assert_eq!(
+            None,
+            write_snapshot_to_candidates(
+                &[
+                    unwritable_parent_file.clone(),
+                    missing_dir_no_create.clone(),
+                ],
+                None,
+                false,
+                &state,
+            )
+        );
+
+        // With `create_parent = true`, unwritable file-parent fails and falls back
+        // to `writable`, creating its parent directory and persisting valid JSON.
+        let written = write_snapshot_to_candidates(
+            &[unwritable_parent_file, writable.clone()],
+            None,
+            true,
+            &state,
+        );
+        assert_eq!(Some(writable.clone()), written);
+        assert_eq!(true, writable.exists());
+
+        // `load_first_snapshot` skips missing, corrupt JSON, and unsupported
+        // version snapshots, returning the first valid v1 snapshot.
+        let missing = dir.path().join("does-not-exist.json");
+        let corrupt = dir.path().join("corrupt.json");
+        std::fs::write(&corrupt, b"{broken json").unwrap();
+        let unsupported_v2 = dir.path().join("v2.json");
+        std::fs::write(
+            &unsupported_v2,
+            serde_json::json!({ "version": 2, "saved_at": 10 }).to_string(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            true,
+            load_first_snapshot(&[
+                missing.clone(),
+                corrupt.clone(),
+                unsupported_v2.clone(),
+            ])
+            .is_none()
+        );
+        let (loaded_path, loaded_state) = load_first_snapshot(&[
+            missing,
+            corrupt,
+            unsupported_v2,
+            writable.clone(),
+        ])
+        .expect("must fall back to valid v1 snapshot");
+        assert_eq!(writable, loaded_path);
+        assert_eq!(1, loaded_state.version);
+        assert_eq!(1_700_000_000, loaded_state.saved_at);
+    }
 }

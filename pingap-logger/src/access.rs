@@ -12,6 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub use super::fmt_buf::JsonSlot;
+use super::fmt_buf::{
+    DEFAULT_IDENTITY, EMPTY_FIELD, JsonKind, current_now_ms, escape_text,
+    parse_template_tags, put_json_field, put_json_text, put_local_rfc3339,
+    put_utc_rfc3339, put_value,
+};
 use bytes::{BufMut, BytesMut};
 use pingap_core::{
     Ctx, CtxLogField, HOST_NAME_TAG, Identity, format_duration, get_hostname,
@@ -20,10 +26,8 @@ use pingap_core::{
 use pingap_util::format_byte_size;
 use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::proxy::Session;
-use std::cell::Cell;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
-use time::{OffsetDateTime, UtcOffset};
 
 // Enum representing different types of log tags that can be used in the logging format
 #[derive(Debug, Clone, PartialEq)]
@@ -59,19 +63,6 @@ pub enum TagCategory {
     RequestId,
 }
 
-/// Where a tag sits in a JSON format.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub enum JsonSlot {
-    /// Text of the format itself.
-    #[default]
-    Literal,
-    /// A placeholder inside a JSON string: its value is escaped into it.
-    InString,
-    /// A placeholder outside any string, standing for a whole JSON value:
-    /// a number, a boolean, a quoted string, or `null` when missing.
-    Value,
-}
-
 // Represents a single tag in the log format
 #[derive(Debug, Clone)]
 pub struct Tag {
@@ -97,7 +88,12 @@ impl Tag {
     }
 }
 
-static DEFAULT_IDENTITY: LazyLock<Identity> = LazyLock::new(Identity::default);
+static LOG_CAPACITY: LazyLock<usize> = LazyLock::new(|| {
+    std::env::var("PINGAP_ACCESS_LOG_CAPACITY")
+        .unwrap_or_default()
+        .parse::<usize>()
+        .unwrap_or_default()
+});
 
 #[derive(Debug, Default, Clone)]
 pub struct Parser {
@@ -186,80 +182,13 @@ fn parse_tag(key: &str) -> Option<Tag> {
     Some(Tag::simple(category))
 }
 
-/// Characters a placeholder name is made of: letters, digits and the
-/// prefixes and separators of header, cookie, context and env tags.
-#[inline]
-fn is_tag_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric()
-        || matches!(b, b'_' | b'-' | b'<' | b'>' | b'~' | b':' | b'$')
-}
-
-/// Follows JSON string boundaries through literal format text, so each
-/// placeholder knows whether it sits inside a string.
-#[derive(Default)]
-struct JsonStringState {
-    in_string: bool,
-    escaped: bool,
-}
-
-impl JsonStringState {
-    fn scan(&mut self, text: &str) {
-        for b in text.bytes() {
-            if self.escaped {
-                self.escaped = false;
-            } else if b == b'\\' && self.in_string {
-                self.escaped = true;
-            } else if b == b'"' {
-                self.in_string = !self.in_string;
-            }
-        }
-    }
-    fn slot(&self) -> JsonSlot {
-        if self.in_string {
-            JsonSlot::InString
-        } else {
-            JsonSlot::Value
-        }
-    }
-}
-
-/// Splits a format string into literal text and `{tag}` placeholders. A
-/// placeholder is `{`, one or more tag characters and `}`; a `{` that is
-/// not followed by that is literal text, as is everything outside
-/// placeholders. A well-formed placeholder that names no tag is dropped.
+/// Splits a format string into literal text and `{tag}` placeholders.
 fn parse_tags(value: &str) -> Vec<Tag> {
-    let mut tags = vec![];
-    let bytes = value.as_bytes();
-    let mut fill_start = 0;
-    let mut pos = 0;
-    let mut json = JsonStringState::default();
-    while let Some(offset) = value[pos..].find('{') {
-        let start = pos + offset;
-        let name_len = bytes[start + 1..]
-            .iter()
-            .take_while(|b| is_tag_byte(**b))
-            .count();
-        let end = start + 1 + name_len + 1;
-        if name_len == 0 || bytes.get(end - 1) != Some(&b'}') {
-            pos = start + 1;
-            continue;
-        }
-        if fill_start < start {
-            let text = &value[fill_start..start];
-            json.scan(text);
-            tags.push(Tag::fill(text));
-        }
-        if let Some(mut tag) = parse_tag(&value[start..end]) {
-            tag.json = json.slot();
-            tags.push(tag);
-        }
-        fill_start = end;
-        pos = end;
-    }
-    if fill_start < value.len() {
-        tags.push(Tag::fill(&value[fill_start..]));
-    }
-    tags
+    parse_template_tags(value, Tag::fill, |key, slot| {
+        let mut tag = parse_tag(key)?;
+        tag.json = slot;
+        Some(tag)
+    })
 }
 
 /// Whether `value` is a JSON object format: `{` and then a `"`, spaces
@@ -353,171 +282,6 @@ fn get_resp_header_value<'a>(
     resp_header.headers.get(key).map(|v| v.as_bytes())
 }
 
-static LOG_CAPACITY: LazyLock<usize> = LazyLock::new(|| {
-    std::env::var("PINGAP_ACCESS_LOG_CAPACITY")
-        .unwrap_or_default()
-        .parse::<usize>()
-        .unwrap_or_default()
-});
-
-const EMPTY_FIELD: &[u8] = b"-";
-
-/// Appends `value` as exactly `width` decimal digits (zero padded).
-#[inline]
-fn put_digits(buf: &mut BytesMut, mut value: u32, width: usize) {
-    let mut digits = [b'0'; 10];
-    let mut i = digits.len();
-    while i > digits.len() - width {
-        i -= 1;
-        digits[i] = b'0' + (value % 10) as u8;
-        value /= 10;
-    }
-    buf.put_slice(&digits[digits.len() - width..]);
-}
-
-/// RFC 3339 with millisecond precision - `2024-01-02T03:04:05.006+08:00`,
-/// or `Z` for an offset of zero when `use_z` - appended without an
-/// intermediate `String`.
-#[cfg(test)]
-fn put_rfc3339_millis(buf: &mut BytesMut, time: &OffsetDateTime, use_z: bool) {
-    let _ = put_rfc3339_millis_pos(buf, time, use_z);
-}
-
-/// Like [`put_rfc3339_millis`], returning the byte offset in `buf` where the
-/// 3 millisecond digits start so callers can patch milliseconds in place
-/// within the same second.
-fn put_rfc3339_millis_pos(
-    buf: &mut BytesMut,
-    time: &OffsetDateTime,
-    use_z: bool,
-) -> usize {
-    let year = time.year();
-    if (0..=9999).contains(&year) {
-        put_digits(buf, year as u32, 4);
-    } else {
-        buf.put_slice(itoa::Buffer::new().format(year).as_bytes());
-    }
-    buf.put_u8(b'-');
-    put_digits(buf, u32::from(u8::from(time.month())), 2);
-    buf.put_u8(b'-');
-    put_digits(buf, u32::from(time.day()), 2);
-    buf.put_u8(b'T');
-    put_digits(buf, u32::from(time.hour()), 2);
-    buf.put_u8(b':');
-    put_digits(buf, u32::from(time.minute()), 2);
-    buf.put_u8(b':');
-    put_digits(buf, u32::from(time.second()), 2);
-    buf.put_u8(b'.');
-    let ms_pos = buf.len();
-    put_digits(buf, u32::from(time.millisecond()), 3);
-    let offset = time.offset().whole_seconds();
-    if offset == 0 && use_z {
-        buf.put_u8(b'Z');
-        return ms_pos;
-    }
-    buf.put_u8(if offset < 0 { b'-' } else { b'+' });
-    let offset = offset.unsigned_abs();
-    put_digits(buf, offset / 3600, 2);
-    buf.put_u8(b':');
-    put_digits(buf, (offset % 3600) / 60, 2);
-    ms_pos
-}
-
-const RFC3339_CACHE_CAP: usize = 40;
-
-#[derive(Clone, Copy)]
-struct CachedRfc3339 {
-    sec: i64,
-    millis: i64,
-    len: u8,
-    ms_pos: u8,
-    bytes: [u8; RFC3339_CACHE_CAP],
-}
-
-impl CachedRfc3339 {
-    const EMPTY: Self = Self {
-        sec: i64::MIN,
-        millis: i64::MIN,
-        len: 0,
-        ms_pos: 0,
-        bytes: [0; RFC3339_CACHE_CAP],
-    };
-}
-
-thread_local! {
-    static LOCAL_RFC3339_CACHE: Cell<CachedRfc3339> =
-        const { Cell::new(CachedRfc3339::EMPTY) };
-    static UTC_RFC3339_CACHE: Cell<CachedRfc3339> =
-        const { Cell::new(CachedRfc3339::EMPTY) };
-}
-
-#[inline]
-fn put_cached_rfc3339(
-    buf: &mut BytesMut,
-    now_ms: i64,
-    utc_mode: bool,
-    slot: &Cell<CachedRfc3339>,
-) -> bool {
-    let mut cached = slot.get();
-    if cached.len > 0 && cached.millis == now_ms {
-        buf.put_slice(&cached.bytes[..usize::from(cached.len)]);
-        return true;
-    }
-    let sec = now_ms.div_euclid(1_000);
-    if cached.len > 0 && cached.sec == sec {
-        let subsec_ms = now_ms.rem_euclid(1_000) as u32;
-        let pos = usize::from(cached.ms_pos);
-        cached.bytes[pos] = b'0' + (subsec_ms / 100) as u8;
-        cached.bytes[pos + 1] = b'0' + ((subsec_ms / 10) % 10) as u8;
-        cached.bytes[pos + 2] = b'0' + (subsec_ms % 10) as u8;
-        cached.millis = now_ms;
-        slot.set(cached);
-        buf.put_slice(&cached.bytes[..usize::from(cached.len)]);
-        return true;
-    }
-    let Ok(utc) = OffsetDateTime::from_unix_timestamp_nanos(
-        i128::from(now_ms) * 1_000_000,
-    ) else {
-        return false;
-    };
-    let start = buf.len();
-    let ms_pos_abs = if utc_mode {
-        put_rfc3339_millis_pos(buf, &utc, true)
-    } else {
-        let offset = UtcOffset::local_offset_at(utc).unwrap_or(UtcOffset::UTC);
-        put_rfc3339_millis_pos(buf, &utc.to_offset(offset), false)
-    };
-    let formatted = &buf[start..];
-    if formatted.len() <= RFC3339_CACHE_CAP {
-        let mut next = CachedRfc3339::EMPTY;
-        next.sec = sec;
-        next.millis = now_ms;
-        next.len = formatted.len() as u8;
-        next.ms_pos = (ms_pos_abs - start) as u8;
-        next.bytes[..formatted.len()].copy_from_slice(formatted);
-        slot.set(next);
-    }
-    true
-}
-
-/// Appends `value` and returns true, or returns false when it is empty.
-#[inline]
-fn put_value(buf: &mut BytesMut, value: &[u8]) -> bool {
-    if value.is_empty() {
-        return false;
-    }
-    buf.put_slice(value);
-    true
-}
-
-/// The JSON type a tag's value takes outside a string.
-#[derive(Clone, Copy, PartialEq)]
-enum JsonKind {
-    String,
-    Number,
-    Bool,
-}
-
 fn json_kind(category: &TagCategory) -> JsonKind {
     match category {
         TagCategory::Status
@@ -563,80 +327,6 @@ fn context_json_kind(field: CtxLogField) -> JsonKind {
     }
 }
 
-/// `-?(0|[1-9][0-9]*)(\.[0-9]+)?`, the shape the numeric tags print.
-/// Anything else, such as the `-` of a missing upstream status, is not a
-/// number and becomes `null`.
-fn is_json_number(value: &[u8]) -> bool {
-    let digits = value.strip_prefix(b"-").unwrap_or(value);
-    let (int, frac) = match digits.iter().position(|b| *b == b'.') {
-        Some(dot) => (&digits[..dot], Some(&digits[dot + 1..])),
-        None => (digits, None),
-    };
-    let all_digits =
-        |part: &[u8]| !part.is_empty() && part.iter().all(u8::is_ascii_digit);
-    all_digits(int)
-        && (int.len() == 1 || int[0] != b'0')
-        && frac.is_none_or(all_digits)
-}
-
-const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
-
-/// The bytes that must be escaped: control characters, quote, backslash.
-const fn needs_escape(b: u8) -> bool {
-    b < 0x20 || b == b'"' || b == b'\\'
-}
-
-/// Escapes `buf[start..]` for use inside a JSON string. Valid UTF-8 with
-/// no quote, backslash or control character - nearly every value - is
-/// left alone without copying; otherwise the value is rewritten, with
-/// invalid UTF-8 replaced by U+FFFD, since a header can carry any byte.
-fn escape_json(buf: &mut BytesMut, start: usize) {
-    let value = &buf[start..];
-    // One pass for plain ASCII, the common case; UTF-8 is only validated
-    // when there is a byte above it.
-    let Some(first) =
-        value.iter().position(|b| needs_escape(*b) || !b.is_ascii())
-    else {
-        return;
-    };
-    let rest = &value[first..];
-    if !rest.iter().any(|b| needs_escape(*b))
-        && std::str::from_utf8(rest).is_ok()
-    {
-        return;
-    }
-    let raw = value.to_vec();
-    buf.truncate(start);
-    for chunk in raw.utf8_chunks() {
-        let text = chunk.valid().as_bytes();
-        let mut done = 0;
-        for (i, b) in text.iter().enumerate() {
-            let escaped: &[u8] = match b {
-                b'"' => b"\\\"",
-                b'\\' => b"\\\\",
-                b'\n' => b"\\n",
-                b'\r' => b"\\r",
-                b'\t' => b"\\t",
-                0..=0x1f => b"",
-                _ => continue,
-            };
-            buf.put_slice(&text[done..i]);
-            if escaped.is_empty() {
-                buf.put_slice(b"\\u00");
-                buf.put_u8(HEX_DIGITS[(b >> 4) as usize]);
-                buf.put_u8(HEX_DIGITS[(b & 0x0f) as usize]);
-            } else {
-                buf.put_slice(escaped);
-            }
-            done = i + 1;
-        }
-        buf.put_slice(&text[done..]);
-        if !chunk.invalid().is_empty() {
-            buf.put_slice(b"\\ufffd");
-        }
-    }
-}
-
 /// Whether a tag's value is text from outside: the request line, a header
 /// of either side, the client address a header can give, the TLS SNI. The
 /// rest is numbers, times and names from the configuration.
@@ -657,69 +347,6 @@ const fn is_outside_text(category: &TagCategory) -> bool {
             | TagCategory::Context(CtxLogField::TlsServerName)
             | TagCategory::Context(CtxLogField::LlmModel)
     )
-}
-
-/// The bytes a line of text cannot carry as they are. Without a branch, so
-/// that the scan over a value can be done several bytes at a time.
-const fn needs_text_escape(b: u8) -> bool {
-    (b < 0x20) | (b == b'"') | (b == b'\\') | (b == 0x7f)
-}
-
-/// Escapes `buf[start..]` for a text format: `\"`, `\\`, and `\xXX` for a
-/// control character.
-///
-/// A header value can hold a quote, and a format quotes its fields
-/// (`"{referer}" "{user_agent}"`): a user agent of `" 200 "-` wrote fields
-/// of its own choosing into its line. Nearly every value has nothing to
-/// escape and costs the one scan.
-#[inline(always)]
-fn escape_text(buf: &mut BytesMut, start: usize) {
-    // Every byte is looked at, with no early exit: there is nearly never
-    // anything to find, and the loop without one is the faster.
-    let found = buf[start..]
-        .iter()
-        .fold(false, |found, b| found | needs_text_escape(*b));
-    if found {
-        escape_text_bytes(buf, start);
-    }
-}
-
-#[cold]
-fn escape_text_bytes(buf: &mut BytesMut, start: usize) {
-    let raw = buf.split_off(start);
-    for b in raw.iter().copied() {
-        match b {
-            b'"' => buf.put_slice(b"\\\""),
-            b'\\' => buf.put_slice(b"\\\\"),
-            b if needs_text_escape(b) => {
-                buf.put_slice(b"\\x");
-                buf.put_u8(HEX_DIGITS[(b >> 4) as usize]);
-                buf.put_u8(HEX_DIGITS[(b & 0x0f) as usize]);
-            },
-            b => buf.put_u8(b),
-        }
-    }
-}
-
-/// Appends `text` for its place in a JSON format: escaped inside a string,
-/// a quoted string (or `null` when empty) as a value of its own.
-fn put_json_text(buf: &mut BytesMut, slot: JsonSlot, text: &[u8]) {
-    match slot {
-        JsonSlot::Literal => buf.put_slice(text),
-        JsonSlot::InString => {
-            let start = buf.len();
-            buf.put_slice(text);
-            escape_json(buf, start);
-        },
-        JsonSlot::Value if text.is_empty() => buf.put_slice(b"null"),
-        JsonSlot::Value => {
-            buf.put_u8(b'"');
-            let start = buf.len();
-            buf.put_slice(text);
-            escape_json(buf, start);
-            buf.put_u8(b'"');
-        },
-    }
 }
 
 /// What one line's values are read from.
@@ -815,14 +442,12 @@ impl LineSource<'_> {
             TagCategory::UserAgent => {
                 put_value(buf, session.get_header_bytes("user-agent"))
             },
-            TagCategory::When => self.now_ms.is_some_and(|now_ms| {
-                LOCAL_RFC3339_CACHE
-                    .with(|slot| put_cached_rfc3339(buf, now_ms, false, slot))
-            }),
-            TagCategory::WhenUtcIso => self.now_ms.is_some_and(|now_ms| {
-                UTC_RFC3339_CACHE
-                    .with(|slot| put_cached_rfc3339(buf, now_ms, true, slot))
-            }),
+            TagCategory::When => self
+                .now_ms
+                .is_some_and(|now_ms| put_local_rfc3339(buf, now_ms)),
+            TagCategory::WhenUtcIso => self
+                .now_ms
+                .is_some_and(|now_ms| put_utc_rfc3339(buf, now_ms)),
             TagCategory::WhenUnix => self.now_ms.is_some_and(|now_ms| {
                 buf.put_slice(itoa::Buffer::new().format(now_ms).as_bytes());
                 true
@@ -905,39 +530,11 @@ impl LineSource<'_> {
     /// Appends the value of `tag` for its place in a JSON format. Inside a
     /// string a missing value is empty; as a value of its own it is `null`,
     /// as is a numeric tag that printed something other than a number.
+    #[inline(always)]
     fn put_json(&self, buf: &mut BytesMut, tag: &Tag) {
-        let start = buf.len();
-        if tag.json != JsonSlot::Value {
-            if self.put(buf, tag) {
-                escape_json(buf, start);
-            }
-            return;
-        }
-        match json_kind(&tag.category) {
-            JsonKind::String => {
-                buf.put_u8(b'"');
-                if self.put(buf, tag) {
-                    escape_json(buf, start + 1);
-                    buf.put_u8(b'"');
-                } else {
-                    buf.truncate(start);
-                    buf.put_slice(b"null");
-                }
-            },
-            kind => {
-                let valid = self.put(buf, tag)
-                    && match kind {
-                        JsonKind::Bool => {
-                            matches!(&buf[start..], b"true" | b"false")
-                        },
-                        _ => is_json_number(&buf[start..]),
-                    };
-                if !valid {
-                    buf.truncate(start);
-                    buf.put_slice(b"null");
-                }
-            },
-        }
+        put_json_field(buf, tag.json, json_kind(&tag.category), |buf| {
+            self.put(buf, tag)
+        });
     }
 }
 
@@ -977,14 +574,7 @@ impl Parser {
     ) -> BytesMut {
         let mut buf = BytesMut::with_capacity(self.capacity);
         // Only read each clock when a tag actually needs it.
-        let now_ms = if self.needs_timestamp {
-            Some(
-                (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000)
-                    as i64,
-            )
-        } else {
-            None
-        };
+        let now_ms = self.needs_timestamp.then(current_now_ms);
         let latency = self.needs_latency.then(|| {
             ctx.timing.completed_elapsed.unwrap_or_else(|| {
                 Instant::now().saturating_duration_since(ctx.timing.created_at)
@@ -1077,7 +667,11 @@ pub fn parse_access_log_directive(
 mod tests {
     use super::{
         Parser, TagCategory, format_extra_tag, get_resp_header_value,
-        parse_access_log_directive, parse_tags, put_rfc3339_millis,
+        parse_access_log_directive, parse_tags,
+    };
+    use crate::fmt_buf::{
+        LOCAL_RFC3339_CACHE, UTC_RFC3339_CACHE, escape_json,
+        put_cached_rfc3339, put_rfc3339_millis,
     };
     use bytes::BytesMut;
     use http::Method;
@@ -1385,7 +979,7 @@ mod tests {
         let escape = |value: &[u8]| {
             let mut buf = BytesMut::from(&b"x"[..]);
             buf.extend_from_slice(value);
-            super::escape_json(&mut buf, 1);
+            escape_json(&mut buf, 1);
             String::from_utf8(buf.to_vec()).unwrap()
         };
         assert_eq!("xplain é", escape("plain é".as_bytes()));
@@ -1483,8 +1077,8 @@ mod tests {
             let mut utc_buf = BytesMut::new();
             assert_eq!(
                 true,
-                super::UTC_RFC3339_CACHE.with(|slot| {
-                    super::put_cached_rfc3339(&mut utc_buf, ms, true, slot)
+                UTC_RFC3339_CACHE.with(|slot| {
+                    put_cached_rfc3339(&mut utc_buf, ms, true, slot)
                 })
             );
             let mut expected_utc = BytesMut::new();
@@ -1500,8 +1094,8 @@ mod tests {
             let mut local_buf = BytesMut::new();
             assert_eq!(
                 true,
-                super::LOCAL_RFC3339_CACHE.with(|slot| {
-                    super::put_cached_rfc3339(&mut local_buf, ms, false, slot)
+                LOCAL_RFC3339_CACHE.with(|slot| {
+                    put_cached_rfc3339(&mut local_buf, ms, false, slot)
                 })
             );
             let mut expected_local = BytesMut::new();

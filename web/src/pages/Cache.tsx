@@ -2,23 +2,13 @@ import React from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
 import { useShallow } from "zustand/react/shallow";
-import {
-  ChevronRight,
-  Database,
-  Eraser,
-  HardDrive,
-  Info,
-  LoaderCircle,
-  RefreshCw,
-  Search,
-  ShieldAlert,
-  Trash2,
-  Zap,
-} from "lucide-react";
-import { LOCATIONS, PLUGINS } from "@/routers";
-import { PageShell } from "@/components/page-shell";
-import { Loading } from "@/components/loading";
+import { Info, LoaderCircle, RefreshCw, ShieldAlert } from "lucide-react";
+import { PLUGINS } from "@/routers";
+import { CacheBackendsCard } from "@/components/cache/cache-backends-card";
+import { CacheProbeTab } from "@/components/cache/cache-probe-tab";
+import { CachePurgeTab } from "@/components/cache/cache-purge-tab";
 import { HoldDeleteButton } from "@/components/hold-delete-button";
+import { PageShell } from "@/components/page-shell";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -29,229 +19,31 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { Input } from "@/components/ui/input";
+import { Card, CardContent } from "@/components/ui/card";
 import { Label } from "@/components/ui/label";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { Textarea } from "@/components/ui/textarea";
+import {
+  ALL_BACKENDS_SENTINEL,
+  buildCacheLookupPayload,
+  buildCachePurgePayload,
+  deriveCacheBackendOptions,
+  MANUAL_SENTINEL,
+  type CacheLookupEntryItem,
+  type CacheLookupResponse,
+  type CachePurgeResponse,
+  type CacheStatusResponse,
+  type LookupMode,
+  type PurgeMode,
+} from "@/helpers/cache";
 import request from "@/helpers/request";
 import { formatError } from "@/helpers/util";
 import { useI18n } from "@/i18n";
-import { cn } from "@/lib/utils";
 import useBasicState from "@/states/basic";
-import { formatBytes } from "@/states/traffic";
-
-interface CacheStorageRuntimeInfo {
-  kind: "memory" | "file";
-  mode?: string;
-  current_size_bytes?: number;
-  max_size_bytes: number;
-  max_object_bytes?: number;
-  hot_cache_max_bytes?: number;
-  inactive_secs?: number;
-  reading?: number;
-  reading_max?: number;
-  writing?: number;
-  writing_max?: number;
-  evictions?: number;
-  size_scan_pending: boolean;
-  evicting: boolean;
-}
-
-interface CachePhaseCounts {
-  hits: number;
-  misses: number;
-  stales: number;
-  revalidated: number;
-  expired: number;
-  bypasses: number;
-}
-
-interface CacheBackendStatusItem {
-  id: string;
-  directory?: string;
-  runtime: CacheStorageRuntimeInfo;
-  meta_index_entries: number;
-  phases: CachePhaseCounts;
-  hit_rate_percent?: number;
-  plugins: string[];
-  locations: string[];
-}
-
-interface CachePluginSummary {
-  name: string;
-  backend_id: string;
-  directory?: string;
-  namespace?: string;
-  max_ttl?: string;
-  default_ttl?: string;
-  slice_size?: string;
-  cluster_purge: boolean;
-  headers: string[];
-  ignore_query: string[];
-  query_allow: string[];
-  locations: string[];
-}
-
-interface CacheStatusResponse {
-  control_panel: boolean;
-  cluster_purge_enabled: boolean;
-  backends: CacheBackendStatusItem[];
-  plugins: CachePluginSummary[];
-}
-
-interface CacheLookupEntryItem {
-  backend_id: string;
-  key: string;
-  primary?: string;
-  namespace: string;
-  storage_tier: "memory" | "disk";
-  status: number;
-  headers: [string, string][];
-  tags: string[];
-  body_size: number;
-  created_at: number;
-  updated_at: number;
-  fresh_until: number;
-  stale_while_revalidate_secs: number;
-  stale_if_error_secs: number;
-  freshness: "fresh" | "stale" | "expired";
-  has_variance: boolean;
-}
-
-interface InspectedSliceGroup {
-  slice_size: number;
-  cached_indices: number[];
-}
-
-interface CacheLookupSliceInfo {
-  backend_id: string;
-  manifest_key: string;
-  groups: InspectedSliceGroup[];
-}
-
-interface CacheLookupResponse {
-  backend_initialized: boolean;
-  computed_primary?: string;
-  computed_key?: string;
-  namespace: string;
-  entries: CacheLookupEntryItem[];
-  slices: CacheLookupSliceInfo[];
-}
-
-interface CachePurgeResponse {
-  removed: number;
-  broadcast: boolean;
-}
-
-type LookupMode = "url" | "key";
-type PurgeMode = "url" | "prefix" | "tag" | "namespace" | "key" | "clear_all";
-
-const MANUAL_SENTINEL = "__manual__";
-const ALL_BACKENDS_SENTINEL = "__all__";
-
-function parseHeaderLines(raw: string): Record<string, string> {
-  const headers: Record<string, string> = {};
-  raw.split("\n").forEach((line) => {
-    const trimmed = line.trim();
-    if (!trimmed) {
-      return;
-    }
-    const idx = trimmed.indexOf(":");
-    if (idx <= 0) {
-      return;
-    }
-    const key = trimmed.slice(0, idx).trim();
-    const val = trimmed.slice(idx + 1).trim();
-    if (key) {
-      headers[key] = val;
-    }
-  });
-  return headers;
-}
-
-function formatDurationSeconds(secs: number): string {
-  const abs = Math.max(0, Math.round(secs));
-  if (abs < 60) {
-    return `${abs}s`;
-  }
-  const mins = Math.floor(abs / 60);
-  const remSecs = abs % 60;
-  if (mins < 60) {
-    return remSecs > 0 ? `${mins}m ${remSecs}s` : `${mins}m`;
-  }
-  const hours = Math.floor(mins / 60);
-  const remMins = mins % 60;
-  if (hours < 24) {
-    return remMins > 0 ? `${hours}h ${remMins}m` : `${hours}h`;
-  }
-  const days = Math.floor(hours / 24);
-  const remHours = hours % 24;
-  return remHours > 0 ? `${days}d ${remHours}h` : `${days}d`;
-}
 
 function currentEpochSec(): number {
   return Math.floor(Date.now() / 1000);
-}
-
-function formatUnixSec(ts: number): string {
-  if (!ts) {
-    return "—";
-  }
-  return new Date(ts * 1000).toLocaleString();
-}
-
-function formatCompactIndices(indices: number[]): string {
-  if (indices.length === 0) {
-    return "—";
-  }
-  const sorted = [...indices].sort((a, b) => a - b);
-  const ranges: string[] = [];
-  let start = sorted[0];
-  let prev = sorted[0];
-  for (let i = 1; i < sorted.length; i += 1) {
-    if (sorted[i] === prev + 1) {
-      prev = sorted[i];
-    } else {
-      ranges.push(start === prev ? `${start}` : `${start}-${prev}`);
-      start = sorted[i];
-      prev = sorted[i];
-    }
-  }
-  ranges.push(start === prev ? `${start}` : `${start}-${prev}`);
-  if (ranges.length > 12) {
-    return `${ranges.slice(0, 12).join(", ")}, … (+${ranges.length - 12})`;
-  }
-  return ranges.join(", ");
-}
-
-function freshnessBadgeClass(freshness: CacheLookupEntryItem["freshness"]) {
-  switch (freshness) {
-    case "fresh":
-      return "border-ok/35 bg-ok/15 text-ok";
-    case "stale":
-      return "border-warn/35 bg-warn/15 text-warn";
-    default:
-      return "border-down/35 bg-down/15 text-down";
-  }
 }
 
 export default function Cache() {
@@ -270,7 +62,6 @@ export default function Cache() {
   const tabParam = searchParams.get("tab");
   const activeTab: "probe" | "purge" = tabParam === "purge" ? "purge" : "probe";
 
-  // Shared context & probe state
   const [probePlugin, setProbePlugin] = React.useState<string>(MANUAL_SENTINEL);
   const [probeBackend, setProbeBackend] = React.useState<string>(
     ALL_BACKENDS_SENTINEL,
@@ -290,7 +81,6 @@ export default function Cache() {
     Record<string, boolean>
   >({});
 
-  // Purge tab state
   const [purgeMode, setPurgeMode] = React.useState<PurgeMode>("url");
   const [purgePlugin, setPurgePlugin] = React.useState<string>(MANUAL_SENTINEL);
   const [purgeBackend, setPurgeBackend] = React.useState<string>(
@@ -302,7 +92,6 @@ export default function Cache() {
   const [purgeKey, setPurgeKey] = React.useState("");
   const [purging, setPurging] = React.useState(false);
 
-  // Confirm dialogs (lifted outside menus per DESIGN.md)
   const [batchConfirmOpen, setBatchConfirmOpen] = React.useState(false);
   const [clearAllConfirmTarget, setClearAllConfirmTarget] = React.useState<{
     directory?: string;
@@ -448,18 +237,10 @@ export default function Cache() {
     () => status?.plugins || [],
     [status?.plugins],
   );
-  const backendOptions = React.useMemo(() => {
-    const map = new Map<string, string>();
-    (status?.backends || []).forEach((b) => {
-      map.set(b.id, b.directory || "memory://");
-    });
-    (status?.plugins || []).forEach((p) => {
-      if (!map.has(p.backend_id)) {
-        map.set(p.backend_id, p.directory || "memory://");
-      }
-    });
-    return Array.from(map.entries()).map(([id, label]) => ({ id, label }));
-  }, [status?.backends, status?.plugins]);
+  const backendOptions = React.useMemo(
+    () => deriveCacheBackendOptions(status),
+    [status],
+  );
 
   const handleSelectProbePlugin = (val: string) => {
     setProbePlugin(val);
@@ -494,21 +275,16 @@ export default function Cache() {
     }
     setProbing(true);
     try {
-      const parsedHeaders = parseHeaderLines(probeHeadersText);
-      const payload: Record<string, unknown> = {
-        plugin: probePlugin === MANUAL_SENTINEL ? undefined : probePlugin,
-        directory:
-          probeBackend === ALL_BACKENDS_SENTINEL ? undefined : probeBackend,
-        namespace: probeNamespace.trim() || undefined,
+      const payload = buildCacheLookupPayload({
+        plugin: probePlugin,
+        backend: probeBackend,
+        namespace: probeNamespace,
         method: probeMethod,
-        headers:
-          Object.keys(parsedHeaders).length > 0 ? parsedHeaders : undefined,
-      };
-      if (lookupMode === "url") {
-        payload.url = probeUrl.trim();
-      } else {
-        payload.key = probeKey.trim();
-      }
+        lookupMode,
+        url: probeUrl,
+        key: probeKey,
+        headersText: probeHeadersText,
+      });
       const res = await request.post<CacheLookupResponse>(
         "/cache/lookup",
         payload,
@@ -567,41 +343,16 @@ export default function Cache() {
     }
   };
 
-  const buildCurrentPurgePayload = (): Record<string, unknown> => {
-    const base: Record<string, unknown> = {
-      plugin: purgePlugin === MANUAL_SENTINEL ? undefined : purgePlugin,
-      directory:
-        purgeBackend === ALL_BACKENDS_SENTINEL ? undefined : purgeBackend,
-    };
-    switch (purgeMode) {
-      case "url":
-      case "prefix":
-        base.url = purgeUrl.trim();
-        if (purgeNamespace.trim()) {
-          base.namespace = purgeNamespace.trim();
-        }
-        break;
-      case "tag":
-        base.tag = purgeTag.trim();
-        if (purgeNamespace.trim()) {
-          base.namespace = purgeNamespace.trim();
-        }
-        break;
-      case "namespace":
-        base.namespace = purgeNamespace.trim();
-        break;
-      case "key":
-        base.key = purgeKey.trim();
-        if (purgeNamespace.trim()) {
-          base.namespace = purgeNamespace.trim();
-        }
-        break;
-      case "clear_all":
-        base.clear_all = true;
-        break;
-    }
-    return base;
-  };
+  const buildCurrentPurgePayload = () =>
+    buildCachePurgePayload({
+      purgeMode,
+      plugin: purgePlugin,
+      backend: purgeBackend,
+      url: purgeUrl,
+      tag: purgeTag,
+      namespace: purgeNamespace,
+      key: purgeKey,
+    });
 
   const targetBackendLabel =
     purgeBackend === ALL_BACKENDS_SENTINEL
@@ -654,7 +405,6 @@ export default function Cache() {
   const canPurgeInCurrentMode =
     !basicInfo.read_only &&
     (!status?.control_panel || Boolean(status?.cluster_purge_enabled));
-  const isMemoryTargetOnly = purgeBackend === "memory://";
   const showEmptyGuide =
     status !== null &&
     status.backends.length === 0 &&
@@ -789,347 +539,23 @@ export default function Cache() {
             </CardContent>
           </Card>
         ) : (
-          <Card className="border-border">
-            <CardHeader className="flex flex-row items-center justify-between gap-2 border-b px-4 py-2.5 sm:px-5">
-              <CardTitle className="region-label flex items-center gap-2">
-                <Database className="size-3.5 text-primary" />
-                <span>{cacheI18n("backendsTitle")}</span>
-              </CardTitle>
-              {status && status.backends.length > 0 && (
-                <span className="figure text-xs text-muted-foreground">
-                  {status.backends.length}
-                </span>
-              )}
-            </CardHeader>
-            <CardContent className="p-0">
-              {statusError && (
-                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-down/30 bg-down/5 px-4 py-2 text-xs">
-                  <div className="flex min-w-0 items-center gap-2 text-down">
-                    <ShieldAlert className="size-3.5 shrink-0" />
-                    <span className="min-w-0 truncate" title={statusError}>
-                      {cacheI18n("fetchStatusFail")}: {statusError}
-                    </span>
-                  </div>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    className="h-6 cursor-pointer px-2 text-xs"
-                    disabled={loadingStatus}
-                    onClick={() => void fetchStatus()}
-                  >
-                    {i18n("retry")}
-                  </Button>
-                </div>
-              )}
-              {loadingStatus && !status ? (
-                <Loading className="p-5" />
-              ) : !status || status.backends.length === 0 ? (
-                <p className="px-5 py-8 text-center text-sm text-muted-foreground">
-                  {cacheI18n("noActiveBackends")}
-                </p>
-              ) : (
-                <>
-                  <div className="hidden md:block">
-                    <Table className="table-fixed">
-                      <colgroup>
-                        <col className="w-[23%]" />
-                        <col className="w-[16%]" />
-                        <col className="w-[24%]" />
-                        <col className="w-[14%]" />
-                        <col className="w-[13%]" />
-                        <col className="w-[10%]" />
-                      </colgroup>
-                      <TableHeader>
-                        <TableRow>
-                          <TableHead className="pl-5">
-                            {cacheI18n("colBackend")}
-                          </TableHead>
-                          <TableHead>{cacheI18n("colUsage")}</TableHead>
-                          <TableHead>{cacheI18n("colHitRate")}</TableHead>
-                          <TableHead>{cacheI18n("colIoIndex")}</TableHead>
-                          <TableHead>{cacheI18n("colBindings")}</TableHead>
-                          <TableHead className="pr-5 text-right">
-                            {cacheI18n("colActions")}
-                          </TableHead>
-                        </TableRow>
-                      </TableHeader>
-                      <TableBody>
-                        {status.backends.map((backend) => {
-                          const isMem = backend.runtime.kind === "memory";
-                          const usedLabel = isMem
-                            ? `Max ${formatBytes(backend.runtime.max_size_bytes)}`
-                            : `${formatBytes(backend.runtime.current_size_bytes || 0)} / ${
-                                backend.runtime.max_size_bytes > 0
-                                  ? formatBytes(backend.runtime.max_size_bytes)
-                                  : cacheI18n("unlimited")
-                              }`;
-                          return (
-                            <TableRow key={backend.id}>
-                              <TableCell className="min-w-0 pl-5">
-                                <div className="flex min-w-0 items-center gap-2">
-                                  {isMem ? (
-                                    <Zap className="size-3.5 shrink-0 text-primary" />
-                                  ) : (
-                                    <HardDrive className="size-3.5 shrink-0 text-primary" />
-                                  )}
-                                  <span
-                                    className="machine min-w-0 truncate text-xs font-medium"
-                                    title={backend.id}
-                                  >
-                                    {backend.id}
-                                  </span>
-                                </div>
-                                <div className="mt-1 flex flex-wrap gap-1">
-                                  <Badge
-                                    variant="outline"
-                                    className="text-[10px]"
-                                  >
-                                    {isMem
-                                      ? `${cacheI18n("memoryBackend")}${backend.runtime.mode ? ` · ${backend.runtime.mode}` : ""}`
-                                      : cacheI18n("fileBackend")}
-                                  </Badge>
-                                  {backend.runtime.hot_cache_max_bytes && (
-                                    <Badge
-                                      variant="secondary"
-                                      className="text-[10px]"
-                                    >
-                                      {cacheI18n("hotLayer", {
-                                        size: formatBytes(
-                                          backend.runtime.hot_cache_max_bytes,
-                                        ),
-                                      })}
-                                    </Badge>
-                                  )}
-                                  {backend.runtime.size_scan_pending && (
-                                    <Badge
-                                      variant="secondary"
-                                      className="text-[10px]"
-                                    >
-                                      {cacheI18n("scanPending")}
-                                    </Badge>
-                                  )}
-                                  {backend.runtime.evicting && (
-                                    <Badge
-                                      variant="secondary"
-                                      className="text-[10px]"
-                                    >
-                                      {cacheI18n("evictingNow")}
-                                    </Badge>
-                                  )}
-                                </div>
-                              </TableCell>
-                              <TableCell>
-                                <div className="figure text-xs font-medium">
-                                  {usedLabel}
-                                </div>
-                                {backend.runtime.evictions !== undefined && (
-                                  <div className="figure mt-0.5 text-[11px] text-muted-foreground">
-                                    {cacheI18n("evictions", {
-                                      total:
-                                        backend.runtime.evictions.toLocaleString(),
-                                    })}
-                                  </div>
-                                )}
-                              </TableCell>
-                              <TableCell>
-                                <div className="figure text-xs font-semibold">
-                                  {backend.hit_rate_percent !== undefined ? (
-                                    <span
-                                      className={
-                                        backend.hit_rate_percent >= 50
-                                          ? "text-ok"
-                                          : "text-warn"
-                                      }
-                                    >
-                                      {backend.hit_rate_percent.toFixed(2)}%
-                                    </span>
-                                  ) : (
-                                    <span className="text-muted-foreground">
-                                      {cacheI18n("noLookupsYet")}
-                                    </span>
-                                  )}
-                                </div>
-                                <div className="figure mt-0.5 text-[11px] text-muted-foreground">
-                                  {cacheI18n("phasesSummary", {
-                                    hit: backend.phases.hits.toLocaleString(),
-                                    miss: backend.phases.misses.toLocaleString(),
-                                    stale:
-                                      backend.phases.stales.toLocaleString(),
-                                    reval:
-                                      backend.phases.revalidated.toLocaleString(),
-                                    bypass:
-                                      backend.phases.bypasses.toLocaleString(),
-                                  })}
-                                </div>
-                              </TableCell>
-                              <TableCell>
-                                <div className="figure text-xs">
-                                  {cacheI18n("metaIndex", {
-                                    total:
-                                      backend.meta_index_entries.toLocaleString(),
-                                  })}
-                                </div>
-                                {backend.runtime.reading !== undefined && (
-                                  <div className="figure mt-0.5 text-[11px] text-muted-foreground">
-                                    {cacheI18n("readingWriting", {
-                                      reading:
-                                        backend.runtime.reading.toLocaleString(),
-                                      writing: (
-                                        backend.runtime.writing || 0
-                                      ).toLocaleString(),
-                                    })}
-                                  </div>
-                                )}
-                              </TableCell>
-                              <TableCell className="min-w-0">
-                                <div className="flex flex-wrap gap-1">
-                                  {backend.plugins.map((name) => (
-                                    <Link
-                                      key={`p:${name}`}
-                                      to={`${PLUGINS}?name=${encodeURIComponent(name)}`}
-                                      title={name}
-                                      className="machine max-w-full truncate rounded border border-border bg-surface-subtle px-1.5 py-0.5 text-[11px] text-primary hover:underline"
-                                    >
-                                      {name}
-                                    </Link>
-                                  ))}
-                                  {backend.locations.map((loc) => (
-                                    <Link
-                                      key={`l:${loc}`}
-                                      to={`${LOCATIONS}?name=${encodeURIComponent(loc)}`}
-                                      title={loc}
-                                      className="machine max-w-full truncate rounded border border-border bg-muted/50 px-1.5 py-0.5 text-[11px] text-foreground hover:underline"
-                                    >
-                                      @{loc}
-                                    </Link>
-                                  ))}
-                                </div>
-                              </TableCell>
-                              <TableCell className="pr-5 text-right">
-                                <div className="flex justify-end gap-1">
-                                  <Button
-                                    type="button"
-                                    variant="ghost"
-                                    size="sm"
-                                    onClick={() => {
-                                      setProbeBackend(backend.id);
-                                      setActiveTab("probe");
-                                    }}
-                                    className="h-7 cursor-pointer px-2 text-xs"
-                                  >
-                                    {cacheI18n("probeBackend")}
-                                  </Button>
-                                  {canPurgeInCurrentMode && (
-                                    <Button
-                                      type="button"
-                                      variant="ghost"
-                                      size="sm"
-                                      onClick={() =>
-                                        setClearAllConfirmTarget({
-                                          directory: backend.id,
-                                          label: backend.id,
-                                        })
-                                      }
-                                      className="h-7 cursor-pointer px-2 text-xs text-destructive hover:text-destructive"
-                                    >
-                                      {cacheI18n("clearBackend")}
-                                    </Button>
-                                  )}
-                                </div>
-                              </TableCell>
-                            </TableRow>
-                          );
-                        })}
-                      </TableBody>
-                    </Table>
-                  </div>
-
-                  <div className="divide-y divide-border md:hidden">
-                    {status.backends.map((backend) => {
-                      const isMem = backend.runtime.kind === "memory";
-                      return (
-                        <div
-                          key={`m:${backend.id}`}
-                          className="space-y-2 px-4 py-3.5"
-                        >
-                          <div className="flex items-start justify-between gap-2">
-                            <div className="min-w-0">
-                              <p
-                                className="machine truncate text-xs font-medium"
-                                title={backend.id}
-                              >
-                                {backend.id}
-                              </p>
-                              <p className="mt-0.5 text-[11px] text-muted-foreground">
-                                {isMem
-                                  ? cacheI18n("memoryBackend")
-                                  : cacheI18n("fileBackend")}
-                              </p>
-                            </div>
-                            <span className="figure shrink-0 text-xs font-semibold">
-                              {backend.hit_rate_percent !== undefined
-                                ? `${backend.hit_rate_percent.toFixed(2)}%`
-                                : "—"}
-                            </span>
-                          </div>
-                          <div className="figure flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
-                            <span>
-                              {isMem
-                                ? `Max ${formatBytes(backend.runtime.max_size_bytes)}`
-                                : `${formatBytes(backend.runtime.current_size_bytes || 0)} / ${
-                                    backend.runtime.max_size_bytes > 0
-                                      ? formatBytes(
-                                          backend.runtime.max_size_bytes,
-                                        )
-                                      : cacheI18n("unlimited")
-                                  }`}
-                            </span>
-                            <span>
-                              {cacheI18n("metaIndex", {
-                                total:
-                                  backend.meta_index_entries.toLocaleString(),
-                              })}
-                            </span>
-                          </div>
-                          <div className="flex flex-wrap gap-1.5 pt-1">
-                            <Button
-                              type="button"
-                              variant="outline"
-                              size="sm"
-                              onClick={() => {
-                                setProbeBackend(backend.id);
-                                setActiveTab("probe");
-                              }}
-                              className="h-7 cursor-pointer px-2.5 text-xs"
-                            >
-                              {cacheI18n("probeBackend")}
-                            </Button>
-                            {canPurgeInCurrentMode && (
-                              <Button
-                                type="button"
-                                variant="outline"
-                                size="sm"
-                                onClick={() =>
-                                  setClearAllConfirmTarget({
-                                    directory: backend.id,
-                                    label: backend.id,
-                                  })
-                                }
-                                className="h-7 cursor-pointer px-2.5 text-xs text-destructive"
-                              >
-                                {cacheI18n("clearBackend")}
-                              </Button>
-                            )}
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </>
-              )}
-            </CardContent>
-          </Card>
+          <CacheBackendsCard
+            status={status}
+            statusError={statusError}
+            loadingStatus={loadingStatus}
+            canPurgeInCurrentMode={canPurgeInCurrentMode}
+            onRetry={() => void fetchStatus()}
+            onProbeBackend={(backendId) => {
+              setProbeBackend(backendId);
+              setActiveTab("probe");
+            }}
+            onClearBackend={(backendId) =>
+              setClearAllConfirmTarget({
+                directory: backendId,
+                label: backendId,
+              })
+            }
+          />
         )}
 
         <Tabs
@@ -1146,795 +572,69 @@ export default function Cache() {
             </TabsTrigger>
           </TabsList>
 
-          <TabsContent value="probe" className="space-y-4">
-            <Card className="border-border">
-              <CardHeader className="border-b px-4 py-2.5 sm:px-5">
-                <CardTitle className="region-label flex items-center gap-2">
-                  <Search className="size-3.5 text-primary" />
-                  <span>{cacheI18n("probeTitle")}</span>
-                </CardTitle>
-              </CardHeader>
-              <CardContent className="p-4 sm:p-5">
-                <form onSubmit={runProbe} className="space-y-4">
-                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-                    <div className="space-y-2">
-                      <Label className="text-[13px] font-medium text-muted-foreground">
-                        {cacheI18n("pluginContext")}
-                      </Label>
-                      <Select
-                        value={probePlugin}
-                        onValueChange={handleSelectProbePlugin}
-                      >
-                        <SelectTrigger className="w-full cursor-pointer">
-                          <SelectValue />
-                        </SelectTrigger>
-                        <SelectContent>
-                          <SelectItem value={MANUAL_SENTINEL}>
-                            {cacheI18n("pluginContextManual")}
-                          </SelectItem>
-                          {pluginOptions.map((p) => (
-                            <SelectItem key={p.name} value={p.name}>
-                              {p.name}
-                            </SelectItem>
-                          ))}
-                        </SelectContent>
-                      </Select>
-                    </div>
-
-                    <div className="space-y-2">
-                      <Label className="text-[13px] font-medium text-muted-foreground">
-                        {cacheI18n("targetBackend")}
-                      </Label>
-                      <Select
-                        value={probeBackend}
-                        onValueChange={setProbeBackend}
-                      >
-                        <SelectTrigger className="w-full cursor-pointer">
-                          <SelectValue />
-                        </SelectTrigger>
-                        <SelectContent>
-                          <SelectItem value={ALL_BACKENDS_SENTINEL}>
-                            {cacheI18n("allBackends")}
-                          </SelectItem>
-                          {backendOptions.map((b) => (
-                            <SelectItem key={b.id} value={b.id}>
-                              {b.label}
-                            </SelectItem>
-                          ))}
-                        </SelectContent>
-                      </Select>
-                    </div>
-
-                    <div className="space-y-2">
-                      <Label className="text-[13px] font-medium text-muted-foreground">
-                        {cacheI18n("lookupMode")}
-                      </Label>
-                      <Select
-                        value={lookupMode}
-                        onValueChange={(val) =>
-                          setLookupMode(val as LookupMode)
-                        }
-                      >
-                        <SelectTrigger className="w-full cursor-pointer">
-                          <SelectValue />
-                        </SelectTrigger>
-                        <SelectContent>
-                          <SelectItem value="url">
-                            {cacheI18n("modeUrl")}
-                          </SelectItem>
-                          <SelectItem value="key">
-                            {cacheI18n("modeKey")}
-                          </SelectItem>
-                        </SelectContent>
-                      </Select>
-                    </div>
-
-                    <div className="space-y-2">
-                      <Label
-                        htmlFor="probe-namespace"
-                        className="text-[13px] font-medium text-muted-foreground"
-                      >
-                        {cacheI18n("namespaceLabel")}
-                      </Label>
-                      <Input
-                        id="probe-namespace"
-                        value={probeNamespace}
-                        onChange={(e) => setProbeNamespace(e.target.value)}
-                        placeholder={cacheI18n("namespacePlaceholder")}
-                        autoCapitalize="none"
-                        autoCorrect="off"
-                        spellCheck={false}
-                      />
-                    </div>
-                  </div>
-
-                  {lookupMode === "url" ? (
-                    <div className="grid grid-cols-1 gap-4 sm:grid-cols-4">
-                      <div className="space-y-2">
-                        <Label className="text-[13px] font-medium text-muted-foreground">
-                          {cacheI18n("methodLabel")}
-                        </Label>
-                        <Select
-                          value={probeMethod}
-                          onValueChange={(val) =>
-                            setProbeMethod(val as "GET" | "HEAD")
-                          }
-                        >
-                          <SelectTrigger className="w-full cursor-pointer">
-                            <SelectValue />
-                          </SelectTrigger>
-                          <SelectContent>
-                            <SelectItem value="GET">GET</SelectItem>
-                            <SelectItem value="HEAD">HEAD</SelectItem>
-                          </SelectContent>
-                        </Select>
-                      </div>
-                      <div className="space-y-2 sm:col-span-3">
-                        <Label
-                          htmlFor="probe-url"
-                          className="text-[13px] font-medium text-muted-foreground"
-                        >
-                          {cacheI18n("urlLabel")}
-                        </Label>
-                        <Input
-                          id="probe-url"
-                          value={probeUrl}
-                          onChange={(e) => setProbeUrl(e.target.value)}
-                          placeholder={cacheI18n("urlPlaceholder")}
-                          autoCapitalize="none"
-                          autoCorrect="off"
-                          spellCheck={false}
-                          enterKeyHint="search"
-                          className="machine"
-                        />
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="space-y-2">
-                      <Label
-                        htmlFor="probe-key"
-                        className="text-[13px] font-medium text-muted-foreground"
-                      >
-                        {cacheI18n("keyLabel")}
-                      </Label>
-                      <Input
-                        id="probe-key"
-                        value={probeKey}
-                        onChange={(e) => setProbeKey(e.target.value)}
-                        placeholder={cacheI18n("keyPlaceholder")}
-                        autoCapitalize="none"
-                        autoCorrect="off"
-                        spellCheck={false}
-                        enterKeyHint="search"
-                        className="machine"
-                      />
-                    </div>
-                  )}
-
-                  {lookupMode === "url" && (
-                    <div className="space-y-2">
-                      <button
-                        type="button"
-                        onClick={() => setProbeHeadersOpen((v) => !v)}
-                        className="inline-flex cursor-pointer items-center gap-1.5 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
-                      >
-                        <ChevronRight
-                          className={cn(
-                            "size-3.5 transition-transform duration-150 ease-out",
-                            probeHeadersOpen && "rotate-90",
-                          )}
-                        />
-                        {cacheI18n("headersToggle")}
-                      </button>
-                      {probeHeadersOpen && (
-                        <div className="space-y-2">
-                          <Label
-                            htmlFor="probe-headers"
-                            className="text-[13px] font-medium text-muted-foreground"
-                          >
-                            {cacheI18n("headersLabel")}
-                          </Label>
-                          <Textarea
-                            id="probe-headers"
-                            rows={3}
-                            value={probeHeadersText}
-                            onChange={(e) =>
-                              setProbeHeadersText(e.target.value)
-                            }
-                            placeholder={cacheI18n("headersPlaceholder")}
-                            autoCapitalize="none"
-                            autoCorrect="off"
-                            spellCheck={false}
-                            className="machine"
-                          />
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  <div className="flex items-center justify-end border-t border-border-subtle pt-4">
-                    <Button
-                      type="submit"
-                      disabled={
-                        probing ||
-                        Boolean(status?.control_panel) ||
-                        (lookupMode === "url"
-                          ? !probeUrl.trim()
-                          : !probeKey.trim())
-                      }
-                      className="cursor-pointer"
-                    >
-                      {probing ? (
-                        <LoaderCircle className="size-4 animate-spin" />
-                      ) : (
-                        <Search className="size-4" />
-                      )}
-                      {probing ? cacheI18n("probing") : cacheI18n("runProbe")}
-                    </Button>
-                  </div>
-                </form>
-              </CardContent>
-            </Card>
-
-            {probeResult && (
-              <div className="space-y-4">
-                <Card className="border-border">
-                  <CardContent className="space-y-2.5 p-4 text-xs sm:px-5">
-                    {probeResult.computed_primary && (
-                      <div className="flex min-w-0 flex-col gap-1 sm:flex-row sm:items-center sm:justify-between">
-                        <span className="shrink-0 text-muted-foreground">
-                          {cacheI18n("computedPrimary")}
-                        </span>
-                        <span
-                          className="machine min-w-0 break-all font-medium"
-                          title={probeResult.computed_primary}
-                        >
-                          {probeResult.computed_primary}
-                        </span>
-                      </div>
-                    )}
-                    {probeResult.computed_key && (
-                      <div className="flex min-w-0 flex-col gap-1 sm:flex-row sm:items-center sm:justify-between">
-                        <span className="shrink-0 text-muted-foreground">
-                          {cacheI18n("computedKey")}
-                        </span>
-                        <span
-                          className="machine min-w-0 break-all font-medium"
-                          title={probeResult.computed_key}
-                        >
-                          {probeResult.computed_key}
-                        </span>
-                      </div>
-                    )}
-                    {!probeResult.backend_initialized ? (
-                      <p className="text-muted-foreground">
-                        {cacheI18n("backendUninitialized")}
-                      </p>
-                    ) : probeResult.entries.length === 0 &&
-                      probeResult.slices.length === 0 ? (
-                      <p className="text-muted-foreground">
-                        {cacheI18n("probeMiss")}
-                      </p>
-                    ) : (
-                      <p className="font-medium text-foreground">
-                        {cacheI18n("probeHitsCount", {
-                          total: probeResult.entries.length.toLocaleString(),
-                        })}
-                      </p>
-                    )}
-                  </CardContent>
-                </Card>
-
-                {probeResult.slices.map((sliceInfo) => (
-                  <Card
-                    key={`${sliceInfo.backend_id}:${sliceInfo.manifest_key}`}
-                    className="border-border"
-                  >
-                    <CardHeader className="border-b px-4 py-2.5 sm:px-5">
-                      <CardTitle className="region-label">
-                        {cacheI18n("sliceManifestTitle")}
-                      </CardTitle>
-                    </CardHeader>
-                    <CardContent className="space-y-1.5 p-4 text-xs sm:px-5">
-                      <p
-                        className="machine truncate text-muted-foreground"
-                        title={`${sliceInfo.backend_id} · ${sliceInfo.manifest_key}`}
-                      >
-                        {sliceInfo.backend_id} · {sliceInfo.manifest_key}
-                      </p>
-                      {sliceInfo.groups.map((g) => (
-                        <p key={g.slice_size} className="machine">
-                          {cacheI18n("sliceChunks", {
-                            size: formatBytes(g.slice_size),
-                            total: g.cached_indices.length.toLocaleString(),
-                            ranges: formatCompactIndices(g.cached_indices),
-                          })}
-                        </p>
-                      ))}
-                    </CardContent>
-                  </Card>
-                ))}
-
-                {probeResult.entries.map((entry) => {
-                  const remainingSec = entry.fresh_until - probeTimestampSec;
-                  const entryId = `${entry.backend_id}:${entry.namespace}:${entry.key}`;
-                  const headersExpanded = Boolean(openHeadersKeys[entryId]);
-                  return (
-                    <Card key={entryId} className="border-border">
-                      <CardHeader className="border-b px-4 py-3 sm:px-5">
-                        <div className="flex flex-wrap items-start justify-between gap-2">
-                          <div className="min-w-0 space-y-1">
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <Badge
-                                variant="outline"
-                                className={freshnessBadgeClass(entry.freshness)}
-                              >
-                                {entry.freshness === "fresh"
-                                  ? cacheI18n("freshnessFresh")
-                                  : entry.freshness === "stale"
-                                    ? cacheI18n("freshnessStale")
-                                    : cacheI18n("freshnessExpired")}
-                              </Badge>
-                              <Badge variant="secondary">
-                                {entry.storage_tier === "memory"
-                                  ? cacheI18n("tierMemory")
-                                  : cacheI18n("tierDisk")}
-                              </Badge>
-                              <Badge variant="outline" className="figure">
-                                {cacheI18n("statusLabel")} {entry.status}
-                              </Badge>
-                              {entry.has_variance && (
-                                <Badge variant="outline">
-                                  {cacheI18n("varyVariant")}
-                                </Badge>
-                              )}
-                              {entry.stale_while_revalidate_secs > 0 && (
-                                <Badge variant="outline" className="figure">
-                                  {cacheI18n("swrWindow", {
-                                    secs: entry.stale_while_revalidate_secs,
-                                  })}
-                                </Badge>
-                              )}
-                              {entry.stale_if_error_secs > 0 && (
-                                <Badge variant="outline" className="figure">
-                                  {cacheI18n("staleIfErrorWindow", {
-                                    secs: entry.stale_if_error_secs,
-                                  })}
-                                </Badge>
-                              )}
-                            </div>
-                            <p
-                              className="machine truncate text-xs text-muted-foreground"
-                              title={entry.primary || entry.key}
-                            >
-                              {entry.primary || entry.key}
-                            </p>
-                          </div>
-                          {!basicInfo.read_only && (
-                            <Button
-                              type="button"
-                              variant="outline"
-                              size="sm"
-                              disabled={purging}
-                              onClick={() => void handlePurgeSingleHit(entry)}
-                              className="cursor-pointer text-destructive hover:text-destructive"
-                            >
-                              <Trash2 className="size-3.5" />
-                              {cacheI18n("purgeThisEntry")}
-                            </Button>
-                          )}
-                        </div>
-                      </CardHeader>
-                      <CardContent className="space-y-3 p-4 text-xs sm:p-5">
-                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
-                          <div className="min-w-0">
-                            <span className="text-muted-foreground">
-                              {cacheI18n("colBackend")}:{" "}
-                            </span>
-                            <span
-                              className="machine block truncate font-medium"
-                              title={entry.backend_id}
-                            >
-                              {entry.backend_id}
-                            </span>
-                          </div>
-                          <div>
-                            <span className="text-muted-foreground">
-                              {cacheI18n("bodySize")}:{" "}
-                            </span>
-                            <span className="figure block font-medium">
-                              {formatBytes(entry.body_size)} (
-                              {entry.body_size.toLocaleString()} B)
-                            </span>
-                          </div>
-                          <div>
-                            <span className="text-muted-foreground">
-                              {cacheI18n("ttlRemaining")}:{" "}
-                            </span>
-                            <span className="figure block font-medium">
-                              {remainingSec >= 0
-                                ? formatDurationSeconds(remainingSec)
-                                : cacheI18n("ttlExpired", {
-                                    ago: formatDurationSeconds(-remainingSec),
-                                  })}
-                            </span>
-                          </div>
-                          <div>
-                            <span className="text-muted-foreground">
-                              {cacheI18n("freshUntil")}:{" "}
-                            </span>
-                            <span className="figure block font-medium">
-                              {formatUnixSec(entry.fresh_until)}
-                            </span>
-                          </div>
-                        </div>
-
-                        {entry.tags.length > 0 && (
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="text-muted-foreground">
-                              Cache-Tag:
-                            </span>
-                            {entry.tags.map((t) => (
-                              <Badge
-                                key={t}
-                                variant="secondary"
-                                className="machine text-[11px]"
-                              >
-                                {t}
-                              </Badge>
-                            ))}
-                          </div>
-                        )}
-
-                        <div className="space-y-1.5">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setOpenHeadersKeys((prev) => ({
-                                ...prev,
-                                [entryId]: !prev[entryId],
-                              }))
-                            }
-                            className="inline-flex cursor-pointer items-center gap-1.5 font-medium text-muted-foreground transition-colors hover:text-foreground"
-                          >
-                            <ChevronRight
-                              className={cn(
-                                "size-3.5 transition-transform duration-150 ease-out",
-                                headersExpanded && "rotate-90",
-                              )}
-                            />
-                            {cacheI18n("responseHeaders", {
-                              total: entry.headers.length.toLocaleString(),
-                            })}
-                          </button>
-                          {headersExpanded && (
-                            <div className="max-h-60 overflow-y-auto overscroll-contain rounded-md border border-border">
-                              <Table>
-                                <TableHeader>
-                                  <TableRow>
-                                    <TableHead className="w-1/3">
-                                      {cacheI18n("headerName")}
-                                    </TableHead>
-                                    <TableHead>
-                                      {cacheI18n("headerValue")}
-                                    </TableHead>
-                                  </TableRow>
-                                </TableHeader>
-                                <TableBody>
-                                  {entry.headers.map(([hName, hVal], idx) => (
-                                    <TableRow key={`${hName}:${idx}`}>
-                                      <TableCell className="machine text-[11px] font-medium">
-                                        {hName}
-                                      </TableCell>
-                                      <TableCell className="machine whitespace-normal break-all text-[11px]">
-                                        {hVal}
-                                      </TableCell>
-                                    </TableRow>
-                                  ))}
-                                </TableBody>
-                              </Table>
-                            </div>
-                          )}
-                        </div>
-                      </CardContent>
-                    </Card>
-                  );
-                })}
-              </div>
-            )}
+          <TabsContent value="probe">
+            <CacheProbeTab
+              readOnly={basicInfo.read_only}
+              controlPanel={status?.control_panel}
+              pluginOptions={pluginOptions}
+              backendOptions={backendOptions}
+              probePlugin={probePlugin}
+              probeBackend={probeBackend}
+              lookupMode={lookupMode}
+              probeMethod={probeMethod}
+              probeUrl={probeUrl}
+              probeKey={probeKey}
+              probeNamespace={probeNamespace}
+              probeHeadersOpen={probeHeadersOpen}
+              probeHeadersText={probeHeadersText}
+              probing={probing}
+              purging={purging}
+              probeResult={probeResult}
+              probeTimestampSec={probeTimestampSec}
+              openHeadersKeys={openHeadersKeys}
+              onSelectPlugin={handleSelectProbePlugin}
+              onBackendChange={setProbeBackend}
+              onLookupModeChange={setLookupMode}
+              onMethodChange={setProbeMethod}
+              onUrlChange={setProbeUrl}
+              onKeyChange={setProbeKey}
+              onNamespaceChange={setProbeNamespace}
+              onToggleHeadersOpen={() => setProbeHeadersOpen((v) => !v)}
+              onHeadersTextChange={setProbeHeadersText}
+              onSubmitProbe={(e) => void runProbe(e)}
+              onToggleEntryHeaders={(entryId) =>
+                setOpenHeadersKeys((prev) => ({
+                  ...prev,
+                  [entryId]: !prev[entryId],
+                }))
+              }
+              onPurgeSingleHit={(entry) => void handlePurgeSingleHit(entry)}
+            />
           </TabsContent>
 
-          <TabsContent value="purge" className="space-y-4">
-            <Card className="border-border">
-              <CardHeader className="border-b px-4 py-2.5 sm:px-5">
-                <CardTitle className="region-label flex items-center gap-2">
-                  <Eraser className="size-3.5 text-primary" />
-                  <span>{cacheI18n("purgeTitle")}</span>
-                </CardTitle>
-              </CardHeader>
-              <CardContent className="p-4 sm:p-5">
-                {basicInfo.read_only ? (
-                  <div className="flex items-center gap-2 rounded-md border border-border bg-muted/40 p-4 text-sm text-muted-foreground">
-                    <ShieldAlert className="size-4 shrink-0" />
-                    <span>{cacheI18n("purgeReadOnly")}</span>
-                  </div>
-                ) : (
-                  <form onSubmit={handleSubmitPurge} className="space-y-4">
-                    <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-                      <div className="space-y-2">
-                        <Label className="text-[13px] font-medium text-muted-foreground">
-                          {cacheI18n("purgeMode")}
-                        </Label>
-                        <Select
-                          value={purgeMode}
-                          onValueChange={(val) =>
-                            setPurgeMode(val as PurgeMode)
-                          }
-                        >
-                          <SelectTrigger className="w-full cursor-pointer">
-                            <SelectValue />
-                          </SelectTrigger>
-                          <SelectContent>
-                            <SelectItem value="url">
-                              {cacheI18n("purgeModeExactUrl")}
-                            </SelectItem>
-                            <SelectItem value="prefix">
-                              {cacheI18n("purgeModePrefixUrl")}
-                            </SelectItem>
-                            <SelectItem value="tag">
-                              {cacheI18n("purgeModeTag")}
-                            </SelectItem>
-                            <SelectItem value="namespace">
-                              {cacheI18n("purgeModeNamespace")}
-                            </SelectItem>
-                            <SelectItem value="key">
-                              {cacheI18n("purgeModeKey")}
-                            </SelectItem>
-                            <SelectItem value="clear_all">
-                              {cacheI18n("purgeModeClearAll")}
-                            </SelectItem>
-                          </SelectContent>
-                        </Select>
-                      </div>
-
-                      <div className="space-y-2">
-                        <Label className="text-[13px] font-medium text-muted-foreground">
-                          {cacheI18n("pluginContext")}
-                        </Label>
-                        <Select
-                          value={purgePlugin}
-                          onValueChange={handleSelectPurgePlugin}
-                          disabled={purgeMode === "clear_all"}
-                        >
-                          <SelectTrigger className="w-full cursor-pointer">
-                            <SelectValue />
-                          </SelectTrigger>
-                          <SelectContent>
-                            <SelectItem value={MANUAL_SENTINEL}>
-                              {cacheI18n("pluginContextManual")}
-                            </SelectItem>
-                            {pluginOptions.map((p) => (
-                              <SelectItem key={p.name} value={p.name}>
-                                {p.name}
-                              </SelectItem>
-                            ))}
-                          </SelectContent>
-                        </Select>
-                      </div>
-
-                      <div className="space-y-2">
-                        <Label className="text-[13px] font-medium text-muted-foreground">
-                          {cacheI18n("targetBackend")}
-                        </Label>
-                        <Select
-                          value={purgeBackend}
-                          onValueChange={setPurgeBackend}
-                        >
-                          <SelectTrigger className="w-full cursor-pointer">
-                            <SelectValue />
-                          </SelectTrigger>
-                          <SelectContent>
-                            <SelectItem value={ALL_BACKENDS_SENTINEL}>
-                              {cacheI18n("allBackends")}
-                            </SelectItem>
-                            {backendOptions.map((b) => (
-                              <SelectItem key={b.id} value={b.id}>
-                                {b.label}
-                              </SelectItem>
-                            ))}
-                          </SelectContent>
-                        </Select>
-                      </div>
-                    </div>
-
-                    {(purgeMode === "url" || purgeMode === "prefix") && (
-                      <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-                        <div className="space-y-2 sm:col-span-2">
-                          <Label
-                            htmlFor="purge-url"
-                            className="text-[13px] font-medium text-muted-foreground"
-                          >
-                            {cacheI18n("urlLabel")}
-                          </Label>
-                          <Input
-                            id="purge-url"
-                            value={purgeUrl}
-                            onChange={(e) => setPurgeUrl(e.target.value)}
-                            placeholder={
-                              purgeMode === "prefix"
-                                ? cacheI18n("prefixUrlPlaceholder")
-                                : cacheI18n("urlPlaceholder")
-                            }
-                            autoCapitalize="none"
-                            autoCorrect="off"
-                            spellCheck={false}
-                            className="machine"
-                          />
-                        </div>
-                        <div className="space-y-2">
-                          <Label
-                            htmlFor="purge-ns-url"
-                            className="text-[13px] font-medium text-muted-foreground"
-                          >
-                            {cacheI18n("namespaceLabel")}
-                          </Label>
-                          <Input
-                            id="purge-ns-url"
-                            value={purgeNamespace}
-                            onChange={(e) => setPurgeNamespace(e.target.value)}
-                            placeholder={cacheI18n("namespacePlaceholder")}
-                            autoCapitalize="none"
-                            autoCorrect="off"
-                            spellCheck={false}
-                          />
-                        </div>
-                      </div>
-                    )}
-
-                    {purgeMode === "tag" && (
-                      <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-                        <div className="space-y-2 sm:col-span-2">
-                          <Label
-                            htmlFor="purge-tag"
-                            className="text-[13px] font-medium text-muted-foreground"
-                          >
-                            {cacheI18n("tagLabel")}
-                          </Label>
-                          <Input
-                            id="purge-tag"
-                            value={purgeTag}
-                            onChange={(e) => setPurgeTag(e.target.value)}
-                            placeholder={cacheI18n("tagPlaceholder")}
-                            autoCapitalize="none"
-                            autoCorrect="off"
-                            spellCheck={false}
-                            className="machine"
-                          />
-                        </div>
-                        <div className="space-y-2">
-                          <Label
-                            htmlFor="purge-ns-tag"
-                            className="text-[13px] font-medium text-muted-foreground"
-                          >
-                            {cacheI18n("namespaceLabel")}
-                          </Label>
-                          <Input
-                            id="purge-ns-tag"
-                            value={purgeNamespace}
-                            onChange={(e) => setPurgeNamespace(e.target.value)}
-                            placeholder={cacheI18n("namespacePlaceholder")}
-                            autoCapitalize="none"
-                            autoCorrect="off"
-                            spellCheck={false}
-                          />
-                        </div>
-                      </div>
-                    )}
-
-                    {purgeMode === "namespace" && (
-                      <div className="space-y-2">
-                        <div className="space-y-2">
-                          <Label
-                            htmlFor="purge-ns-only"
-                            className="text-[13px] font-medium text-muted-foreground"
-                          >
-                            {cacheI18n("namespaceLabel")}
-                          </Label>
-                          <Input
-                            id="purge-ns-only"
-                            value={purgeNamespace}
-                            onChange={(e) => setPurgeNamespace(e.target.value)}
-                            placeholder={cacheI18n("namespacePlaceholder")}
-                            disabled={isMemoryTargetOnly}
-                            autoCapitalize="none"
-                            autoCorrect="off"
-                            spellCheck={false}
-                          />
-                        </div>
-                        {isMemoryTargetOnly && (
-                          <p className="text-xs text-warn">
-                            {cacheI18n("memoryNoNamespaceTips")}
-                          </p>
-                        )}
-                      </div>
-                    )}
-
-                    {purgeMode === "key" && (
-                      <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-                        <div className="space-y-2 sm:col-span-2">
-                          <Label
-                            htmlFor="purge-key"
-                            className="text-[13px] font-medium text-muted-foreground"
-                          >
-                            {cacheI18n("keyLabel")}
-                          </Label>
-                          <Input
-                            id="purge-key"
-                            value={purgeKey}
-                            onChange={(e) => setPurgeKey(e.target.value)}
-                            placeholder={cacheI18n("keyPlaceholder")}
-                            autoCapitalize="none"
-                            autoCorrect="off"
-                            spellCheck={false}
-                            className="machine"
-                          />
-                        </div>
-                        <div className="space-y-2">
-                          <Label
-                            htmlFor="purge-ns-key"
-                            className="text-[13px] font-medium text-muted-foreground"
-                          >
-                            {cacheI18n("namespaceLabel")}
-                          </Label>
-                          <Input
-                            id="purge-ns-key"
-                            value={purgeNamespace}
-                            onChange={(e) => setPurgeNamespace(e.target.value)}
-                            placeholder={cacheI18n("namespacePlaceholder")}
-                            autoCapitalize="none"
-                            autoCorrect="off"
-                            spellCheck={false}
-                          />
-                        </div>
-                      </div>
-                    )}
-
-                    {purgeMode === "clear_all" && (
-                      <div className="rounded-md border border-destructive/30 bg-destructive/5 p-3 text-xs text-destructive">
-                        {cacheI18n("clearAllWarning")}
-                      </div>
-                    )}
-
-                    <div className="flex justify-end border-t border-border-subtle pt-4">
-                      <Button
-                        type="submit"
-                        variant={
-                          purgeMode === "clear_all" ? "destructive" : "default"
-                        }
-                        disabled={
-                          !canPurgeInCurrentMode ||
-                          purging ||
-                          ((purgeMode === "url" || purgeMode === "prefix") &&
-                            !purgeUrl.trim()) ||
-                          (purgeMode === "tag" && !purgeTag.trim()) ||
-                          (purgeMode === "namespace" &&
-                            (!purgeNamespace.trim() || isMemoryTargetOnly)) ||
-                          (purgeMode === "key" && !purgeKey.trim())
-                        }
-                        className="cursor-pointer"
-                      >
-                        {purging ? (
-                          <LoaderCircle className="size-4 animate-spin" />
-                        ) : (
-                          <Trash2 className="size-4" />
-                        )}
-                        {purging ? cacheI18n("purging") : cacheI18n("runPurge")}
-                      </Button>
-                    </div>
-                  </form>
-                )}
-              </CardContent>
-            </Card>
+          <TabsContent value="purge">
+            <CachePurgeTab
+              readOnly={basicInfo.read_only}
+              canPurgeInCurrentMode={canPurgeInCurrentMode}
+              purging={purging}
+              purgeMode={purgeMode}
+              purgePlugin={purgePlugin}
+              purgeBackend={purgeBackend}
+              purgeUrl={purgeUrl}
+              purgeTag={purgeTag}
+              purgeNamespace={purgeNamespace}
+              purgeKey={purgeKey}
+              pluginOptions={pluginOptions}
+              backendOptions={backendOptions}
+              onPurgeModeChange={setPurgeMode}
+              onSelectPlugin={handleSelectPurgePlugin}
+              onBackendChange={setPurgeBackend}
+              onUrlChange={setPurgeUrl}
+              onTagChange={setPurgeTag}
+              onNamespaceChange={setPurgeNamespace}
+              onKeyChange={setPurgeKey}
+              onSubmit={handleSubmitPurge}
+            />
           </TabsContent>
         </Tabs>
       </div>

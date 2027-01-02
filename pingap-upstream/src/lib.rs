@@ -21,8 +21,12 @@ mod backend_circuit_state;
 mod backend_stats;
 mod first_round;
 mod hash_strategy;
+mod health_task;
 mod peer_tracer;
 mod reload;
+mod slow_start;
+mod tls;
+mod transparent_dns;
 mod upstream;
 
 #[cfg(not(any(feature = "openssl", feature = "tls-rustls")))]

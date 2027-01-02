@@ -1027,4 +1027,147 @@ kknq2XUsBMCyIW1BqgLVEyeNxg==
             Some(self.0.clone())
         }
     }
+
+    #[test]
+    fn test_get_self_signed_ip_certificate_reuse_and_no_ip_error() {
+        use crate::parse_ip_addr;
+        use std::net::IpAddr;
+        use x509_parser::extensions::GeneralName;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ca = TlsCertificate::new_local_ca(
+            "localhost,127.0.0.1,[::1]",
+            Some(dir.path()),
+        )
+        .unwrap();
+
+        let first = ca.get_self_signed_ip_certificate().unwrap();
+        let second = ca.get_self_signed_ip_certificate().unwrap();
+        assert_eq!(true, Arc::ptr_eq(&first, &second));
+
+        let der = first.certificate.leaf_der().unwrap();
+        let (_, x509) = x509_parser::parse_x509_certificate(&der).unwrap();
+        let mut dns = Vec::new();
+        let mut ips = Vec::new();
+        for item in &x509
+            .subject_alternative_name()
+            .unwrap()
+            .unwrap()
+            .value
+            .general_names
+        {
+            match item {
+                GeneralName::DNSName(name) => dns.push((*name).to_string()),
+                GeneralName::IPAddress(raw) => {
+                    ips.push(parse_ip_addr(raw).unwrap());
+                },
+                _ => {},
+            }
+        }
+        assert_eq!(Vec::<String>::new(), dns);
+        assert_eq!(
+            vec![
+                "127.0.0.1".parse::<IpAddr>().unwrap(),
+                "::1".parse::<IpAddr>().unwrap(),
+            ],
+            ips
+        );
+
+        // A local_ca entry without IP literals cannot mint an SNI-less IP cert.
+        let dns_only = TlsCertificate::new_local_ca(
+            "localhost,api.app.test",
+            Some(dir.path()),
+        )
+        .unwrap();
+        let err = dns_only.get_self_signed_ip_certificate().unwrap_err();
+        assert_eq!(
+            true,
+            err.to_string().contains("no IP address configured"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_get_self_signed_certificate_expired_leaf_vs_expired_ca_guard()
+    {
+        use super::{LoadedCertificate, add_self_signed_certificate};
+
+        let _guard = crate::self_signed::tests::SELF_SIGNED_TEST_LOCK
+            .lock()
+            .await;
+
+        let make_ca = |not_before_offset: time::Duration,
+                       not_after_offset: time::Duration| {
+            let now_utc = time::OffsetDateTime::now_utc();
+            let mut params =
+                rcgen::CertificateParams::new(vec!["ca.test".to_string()])
+                    .unwrap();
+            params.is_ca =
+                rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+            params.key_usages = vec![
+                rcgen::KeyUsagePurpose::KeyCertSign,
+                rcgen::KeyUsagePurpose::DigitalSignature,
+            ];
+            params.not_before = now_utc + not_before_offset;
+            params.not_after = now_utc + not_after_offset;
+            let key = rcgen::KeyPair::generate().unwrap();
+            let cert = params.self_signed(&key).unwrap();
+            TlsCertificate::try_from(&CertificateConf {
+                tls_cert: Some(cert.pem()),
+                tls_key: Some(key.serialize_pem()),
+                is_ca: Some(true),
+                ..Default::default()
+            })
+            .unwrap()
+        };
+
+        let make_dummy_leaf = || {
+            let key = rcgen::KeyPair::generate().unwrap();
+            let params =
+                rcgen::CertificateParams::new(vec!["leaf.test".to_string()])
+                    .unwrap();
+            let cert = params.self_signed(&key).unwrap();
+            LoadedCertificate::from_pem(
+                &[cert.pem().into_bytes()],
+                key.serialize_pem().as_bytes(),
+            )
+            .unwrap()
+        };
+
+        let now = pingap_core::now_sec() as i64;
+        let host = format!("reissue-{}.example.com", nanoid::nanoid!(10));
+        let cn = TlsCertificate::format_common_name(&host);
+
+        // 1. Expired cached leaf + valid CA -> re-issues a fresh unexpired cert.
+        let valid_ca =
+            make_ca(time::Duration::days(-10), time::Duration::days(30));
+        let valid_key = format!(
+            "{}:{}:{cn}",
+            valid_ca.name.as_deref().unwrap_or_default(),
+            valid_ca.hash_key
+        );
+        let expired_cached =
+            add_self_signed_certificate(valid_key, make_dummy_leaf(), now - 60);
+        assert_eq!(true, expired_cached.is_expired(now));
+        let reissued = valid_ca.get_self_signed_certificate(&host).unwrap();
+        assert_eq!(false, Arc::ptr_eq(&expired_cached, &reissued));
+        assert_eq!(false, reissued.is_expired(now));
+
+        // 2. Expired cached leaf + expired CA -> keeps returning cached entry
+        //    rather than minting a new expired cert on every handshake.
+        let expired_ca =
+            make_ca(time::Duration::days(-30), time::Duration::days(-1));
+        let expired_key = format!(
+            "{}:{}:{cn}",
+            expired_ca.name.as_deref().unwrap_or_default(),
+            expired_ca.hash_key
+        );
+        let cached_for_expired_ca = add_self_signed_certificate(
+            expired_key,
+            make_dummy_leaf(),
+            now - 60,
+        );
+        let returned = expired_ca.get_self_signed_certificate(&host).unwrap();
+        assert_eq!(true, Arc::ptr_eq(&cached_for_expired_ca, &returned));
+    }
 }

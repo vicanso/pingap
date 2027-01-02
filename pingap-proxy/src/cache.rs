@@ -24,11 +24,14 @@ use pingora::cache::cache_control::{
 use pingora::cache::filters::{
     calculate_serve_stale_durations, resp_cacheable,
 };
+use pingora::cache::key::HashBinary;
 use pingora::cache::{
-    CacheMeta, CacheMetaDefaults, NoCacheReason, RespCacheable,
+    CacheMeta, CacheMetaDefaults, NoCacheReason, RespCacheable, VarianceBuilder,
 };
-use pingora::http::ResponseHeader;
+use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::proxy::Session;
+use smallvec::SmallVec;
+use std::borrow::Cow;
 use std::time::{Duration, SystemTime};
 
 #[cfg(feature = "tracing")]
@@ -474,13 +477,86 @@ pub(crate) fn process_cache_timing(
     }
 }
 
+/// The trimmed, non-empty header names an origin response lists in `Vary`.
+pub(crate) fn vary_header_names(
+    headers: &http::HeaderMap,
+) -> impl Iterator<Item = &str> + '_ {
+    headers
+        .get_all(http::header::VARY)
+        .iter()
+        .flat_map(|value| value.as_bytes().split(|&b| b == b','))
+        .map(|part| part.trim_ascii())
+        .filter(|part| !part.is_empty())
+        .filter_map(|part| std::str::from_utf8(part).ok())
+}
+
+/// Builds pingora's variance key for `req` from the response's `Vary`
+/// header: one entry per named request header (an absent header counts as
+/// empty), restricted to `allowed` when the cache plugin configured a list.
+/// `None` when nothing varies, which keeps the single-slot behaviour.
+pub(crate) fn cache_variance(
+    headers: &http::HeaderMap,
+    req: &RequestHeader,
+    allowed: Option<&[String]>,
+) -> Option<HashBinary> {
+    if !headers.contains_key(http::header::VARY) {
+        return None;
+    }
+    let mut names: SmallVec<[Cow<'_, str>; 4]> = vary_header_names(headers)
+        .filter(|name| {
+            allowed.is_none_or(|allowed| {
+                allowed.iter().any(|a| a.eq_ignore_ascii_case(name))
+            })
+        })
+        .map(|name| {
+            if name.bytes().any(|b| b.is_ascii_uppercase()) {
+                Cow::Owned(name.to_ascii_lowercase())
+            } else {
+                Cow::Borrowed(name)
+            }
+        })
+        .collect();
+    if names.is_empty() {
+        return None;
+    }
+    names.sort();
+    names.dedup();
+    let mut builder = VarianceBuilder::new();
+    for name in names.iter() {
+        let mut values = req.headers.get_all(name.as_ref()).iter();
+        match values.next() {
+            None => builder.add_value(name.as_ref(), &[][..]),
+            Some(first) => match values.next() {
+                None => builder.add_value(name.as_ref(), first.as_bytes()),
+                Some(second) => {
+                    let mut joined = Vec::with_capacity(
+                        first.as_bytes().len() + 2 + second.as_bytes().len(),
+                    );
+                    joined.extend_from_slice(first.as_bytes());
+                    joined.extend_from_slice(b", ");
+                    joined.extend_from_slice(second.as_bytes());
+                    for rest in values {
+                        joined.extend_from_slice(b", ");
+                        joined.extend_from_slice(rest.as_bytes());
+                    }
+                    builder.add_owned_value(name.as_ref(), joined);
+                },
+            },
+        }
+    }
+    builder.finalize()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{limit_freshness, process_cache_control};
+    use super::{
+        cache_variance, limit_freshness, process_cache_control,
+        vary_header_names,
+    };
     use pingora::cache::cache_control::{CacheControl, InterpretCacheControl};
     use pingora::cache::filters::resp_cacheable;
     use pingora::cache::{CacheMetaDefaults, RespCacheable};
-    use pingora::http::ResponseHeader;
+    use pingora::http::{RequestHeader, ResponseHeader};
     use pretty_assertions::assert_eq;
     use std::time::Duration;
     use std::time::SystemTime;
@@ -1051,6 +1127,138 @@ mod tests {
         assert!(
             remaining > Duration::from_secs(40)
                 && remaining <= Duration::from_secs(45)
+        );
+    }
+
+    #[test]
+    fn test_cache_variance_multi_value_non_utf8_and_allowed_dedup() {
+        let mut resp_headers = http::HeaderMap::new();
+        resp_headers.append(
+            http::header::VARY,
+            http::HeaderValue::from_static("X-Tag"),
+        );
+
+        let mut req_multi =
+            RequestHeader::build("GET", b"/items", None).unwrap();
+        req_multi.append_header("x-tag", "alpha").unwrap();
+        req_multi.append_header("x-tag", "beta").unwrap();
+        req_multi.append_header("x-tag", "gamma").unwrap();
+
+        let mut req_joined =
+            RequestHeader::build("GET", b"/items", None).unwrap();
+        req_joined
+            .insert_header("x-tag", "alpha, beta, gamma")
+            .unwrap();
+
+        let mut req_two = RequestHeader::build("GET", b"/items", None).unwrap();
+        req_two.append_header("x-tag", "alpha").unwrap();
+        req_two.append_header("x-tag", "beta").unwrap();
+
+        let mut req_single =
+            RequestHeader::build("GET", b"/items", None).unwrap();
+        req_single.insert_header("x-tag", "alpha").unwrap();
+
+        let h_multi = cache_variance(&resp_headers, &req_multi, None);
+        let h_joined = cache_variance(&resp_headers, &req_joined, None);
+        let h_two = cache_variance(&resp_headers, &req_two, None);
+        let h_single = cache_variance(&resp_headers, &req_single, None);
+        assert!(h_multi.is_some());
+        assert_eq!(h_multi, h_joined);
+        assert_ne!(h_multi, h_two);
+        assert_ne!(h_two, h_single);
+
+        // Non-UTF-8 Vary tokens are skipped without panicking, while valid
+        // tokens on the same Vary line still participate cleanly.
+        let mut non_utf8_only = http::HeaderMap::new();
+        non_utf8_only.insert(
+            http::header::VARY,
+            http::HeaderValue::from_bytes(b"\xff\xfe").unwrap(),
+        );
+        assert_eq!(
+            Vec::<&str>::new(),
+            vary_header_names(&non_utf8_only).collect::<Vec<_>>()
+        );
+        assert_eq!(None, cache_variance(&non_utf8_only, &req_single, None));
+
+        let mut non_utf8_mixed = http::HeaderMap::new();
+        non_utf8_mixed.insert(
+            http::header::VARY,
+            http::HeaderValue::from_bytes(b" , \xff , Accept-Encoding , ")
+                .unwrap(),
+        );
+        let mut clean_vary = http::HeaderMap::new();
+        clean_vary.insert(
+            http::header::VARY,
+            http::HeaderValue::from_static("accept-encoding"),
+        );
+        let mut req_ae = RequestHeader::build("GET", b"/items", None).unwrap();
+        req_ae.insert_header("Accept-Encoding", "gzip").unwrap();
+        assert_eq!(
+            vec!["Accept-Encoding"],
+            vary_header_names(&non_utf8_mixed).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            cache_variance(&clean_vary, &req_ae, None),
+            cache_variance(&non_utf8_mixed, &req_ae, None)
+        );
+
+        // Case-normalized deduplication with `allowed` Some vs None.
+        let mut dup_headers = http::HeaderMap::new();
+        dup_headers.append(
+            http::header::VARY,
+            http::HeaderValue::from_static("Accept-Encoding, accept-encoding"),
+        );
+        dup_headers.append(
+            http::header::VARY,
+            http::HeaderValue::from_static("X-Extra, x-extra"),
+        );
+        let mut canon_both = http::HeaderMap::new();
+        canon_both.insert(
+            http::header::VARY,
+            http::HeaderValue::from_static("accept-encoding, x-extra"),
+        );
+
+        let mut req_both =
+            RequestHeader::build("GET", b"/items", None).unwrap();
+        req_both.insert_header("accept-encoding", "br").unwrap();
+        req_both.insert_header("x-extra", "1").unwrap();
+        assert_eq!(
+            cache_variance(&canon_both, &req_both, None),
+            cache_variance(&dup_headers, &req_both, None)
+        );
+
+        let allowed_ae = vec!["ACCEPT-ENCODING".to_string()];
+        let mut req_both_changed_extra =
+            RequestHeader::build("GET", b"/items", None).unwrap();
+        req_both_changed_extra
+            .insert_header("accept-encoding", "br")
+            .unwrap();
+        req_both_changed_extra
+            .insert_header("x-extra", "2")
+            .unwrap();
+        assert_eq!(
+            cache_variance(&clean_vary, &req_ae, None).map(|_| cache_variance(
+                &clean_vary,
+                &req_both,
+                None
+            )),
+            Some(cache_variance(&dup_headers, &req_both, Some(&allowed_ae)))
+        );
+        assert_eq!(
+            cache_variance(&dup_headers, &req_both, Some(&allowed_ae)),
+            cache_variance(
+                &dup_headers,
+                &req_both_changed_extra,
+                Some(&allowed_ae)
+            )
+        );
+        assert_ne!(
+            cache_variance(&dup_headers, &req_both, None),
+            cache_variance(&dup_headers, &req_both_changed_extra, None)
+        );
+        assert_eq!(
+            None,
+            cache_variance(&dup_headers, &req_both, Some(&["X-None".into()]))
         );
     }
 }
