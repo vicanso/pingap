@@ -184,7 +184,7 @@ function Sidebar({
           data-sidebar="sidebar"
           data-slot="sidebar"
           data-mobile="true"
-          className="w-(--sidebar-width) bg-sidebar p-0 pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)] text-sidebar-foreground [&>button]:top-3.5 [&>button]:right-3 [&>button]:cursor-pointer"
+          className="w-(--sidebar-width) bg-sidebar p-0 pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)] text-sidebar-foreground [&>button]:top-[calc(0.875rem+env(safe-area-inset-top))] [&>button]:right-3 [&>button]:cursor-pointer"
           style={
             {
               "--sidebar-width": SIDEBAR_WIDTH_MOBILE,

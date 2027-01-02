@@ -88,7 +88,7 @@ export function ConfigConflictDialog({
         </DialogHeader>
 
         {conflict && (
-          <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden">
+          <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto overscroll-contain">
             <div className="flex flex-wrap items-center gap-2 border-b border-border pb-2.5 text-xs">
               <Badge variant="outline" className="machine font-normal">
                 {target}

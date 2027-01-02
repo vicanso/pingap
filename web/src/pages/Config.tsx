@@ -2008,13 +2008,25 @@ export default function Config() {
         }}
         className="flex min-h-0 flex-1 flex-col overflow-hidden"
       >
-        <TabsList className="mb-3 grid h-auto w-full shrink-0 grid-cols-2 gap-1 sm:inline-flex sm:h-9 sm:w-fit">
-          <TabsTrigger value="original" className="cursor-pointer px-3.5">
-            {t("original")}
+        <TabsList className="mb-3 grid h-auto w-full shrink-0 grid-cols-2 gap-1 sm:flex sm:h-auto sm:w-fit sm:max-w-full sm:flex-wrap">
+          <TabsTrigger
+            value="original"
+            title={t("original")}
+            className="min-w-0 max-w-full cursor-pointer px-2 text-xs sm:flex-none sm:px-3.5 sm:text-[13px]"
+          >
+            <span className="max-sm:min-w-0 max-sm:truncate">
+              {t("original")}
+            </span>
           </TabsTrigger>
           {different && (
-            <TabsTrigger value="full" className="cursor-pointer gap-1.5 px-3.5">
-              {t("full")}
+            <TabsTrigger
+              value="full"
+              title={t("full")}
+              className="min-w-0 max-w-full cursor-pointer gap-1.5 px-2 text-xs sm:flex-none sm:px-3.5 sm:text-[13px]"
+            >
+              <span className="max-sm:min-w-0 max-sm:truncate">
+                {t("full")}
+              </span>
               <span
                 className="size-1.5 shrink-0 rounded-full bg-warn"
                 title={t("configDiffHint")}
@@ -2022,30 +2034,55 @@ export default function Config() {
               />
             </TabsTrigger>
           )}
-          <TabsTrigger value="hcl" className="cursor-pointer px-3.5">
-            HCL
+          <TabsTrigger
+            value="hcl"
+            title="HCL"
+            className="min-w-0 max-w-full cursor-pointer px-2 text-xs sm:flex-none sm:px-3.5 sm:text-[13px]"
+          >
+            <span className="max-sm:min-w-0 max-sm:truncate">HCL</span>
           </TabsTrigger>
-          <TabsTrigger value="kdl" className="cursor-pointer px-3.5">
-            {t("configPage.kdl")}
+          <TabsTrigger
+            value="kdl"
+            title={t("configPage.kdl")}
+            className="min-w-0 max-w-full cursor-pointer px-2 text-xs sm:flex-none sm:px-3.5 sm:text-[13px]"
+          >
+            <span className="max-sm:min-w-0 max-sm:truncate">
+              {t("configPage.kdl")}
+            </span>
           </TabsTrigger>
           <TabsTrigger
             value="snapshots"
-            className="cursor-pointer gap-1.5 px-3.5"
+            title={t("configPage.snapshots")}
+            className="min-w-0 max-w-full cursor-pointer gap-1.5 px-2 text-xs sm:flex-none sm:px-3.5 sm:text-[13px]"
           >
-            {t("configPage.snapshots")}
+            <span className="max-sm:min-w-0 max-sm:truncate">
+              {t("configPage.snapshots")}
+            </span>
             {snapshots.length > 0 && (
-              <span className="figure rounded bg-muted px-1.5 text-[11px] text-muted-foreground">
+              <span className="figure shrink-0 rounded bg-muted px-1.5 text-[11px] text-muted-foreground">
                 {snapshots.length}
               </span>
             )}
           </TabsTrigger>
           {!readOnly && (
-            <TabsTrigger value="import" className="cursor-pointer px-3.5">
-              {t("import")}
+            <TabsTrigger
+              value="import"
+              title={t("import")}
+              className="min-w-0 max-w-full cursor-pointer px-2 text-xs sm:flex-none sm:px-3.5 sm:text-[13px]"
+            >
+              <span className="max-sm:min-w-0 max-sm:truncate">
+                {t("import")}
+              </span>
             </TabsTrigger>
           )}
-          <TabsTrigger value="backup" className="cursor-pointer px-3.5">
-            {t("configPage.backupTab")}
+          <TabsTrigger
+            value="backup"
+            title={t("configPage.backupTab")}
+            className="min-w-0 max-w-full cursor-pointer px-2 text-xs sm:flex-none sm:px-3.5 sm:text-[13px]"
+          >
+            <span className="max-sm:min-w-0 max-sm:truncate">
+              {t("configPage.backupTab")}
+            </span>
           </TabsTrigger>
         </TabsList>
 

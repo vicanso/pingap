@@ -1000,17 +1000,39 @@ export default function Diagnostics() {
         className="space-y-4"
       >
         <TabsList className="grid h-auto w-full grid-cols-2 gap-1 sm:inline-flex sm:h-9 sm:w-fit">
-          <TabsTrigger value="route-match" className="cursor-pointer px-4">
-            {diagI18n("tabRouteMatch")}
+          <TabsTrigger
+            value="route-match"
+            title={diagI18n("tabRouteMatch")}
+            className="min-w-0 max-w-full cursor-pointer px-2 text-xs sm:px-4 sm:text-[13px]"
+          >
+            <span className="min-w-0 truncate">
+              {diagI18n("tabRouteMatch")}
+            </span>
           </TabsTrigger>
-          <TabsTrigger value="live-requests" className="cursor-pointer px-4">
-            {diagI18n("tabLiveRequests")}
+          <TabsTrigger
+            value="live-requests"
+            title={diagI18n("tabLiveRequests")}
+            className="min-w-0 max-w-full cursor-pointer px-2 text-xs sm:px-4 sm:text-[13px]"
+          >
+            <span className="min-w-0 truncate">
+              {diagI18n("tabLiveRequests")}
+            </span>
           </TabsTrigger>
-          <TabsTrigger value="events" className="cursor-pointer px-4">
-            {diagI18n("tabRecentEvents")}
+          <TabsTrigger
+            value="events"
+            title={diagI18n("tabRecentEvents")}
+            className="min-w-0 max-w-full cursor-pointer px-2 text-xs sm:px-4 sm:text-[13px]"
+          >
+            <span className="min-w-0 truncate">
+              {diagI18n("tabRecentEvents")}
+            </span>
           </TabsTrigger>
-          <TabsTrigger value="bans" className="cursor-pointer px-4">
-            {diagI18n("tabBannedIps")}
+          <TabsTrigger
+            value="bans"
+            title={diagI18n("tabBannedIps")}
+            className="min-w-0 max-w-full cursor-pointer px-2 text-xs sm:px-4 sm:text-[13px]"
+          >
+            <span className="min-w-0 truncate">{diagI18n("tabBannedIps")}</span>
           </TabsTrigger>
         </TabsList>
 

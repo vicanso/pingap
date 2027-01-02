@@ -84,11 +84,12 @@ function BrandHeader({
       )}
     >
       <div
-        className={
+        className={cn(
           showBrand
             ? "flex h-full items-center gap-2 px-3"
-            : "flex h-full w-full items-center justify-center"
-        }
+            : "flex h-full w-full items-center justify-center",
+          showBrand && isMobile && "pr-11",
+        )}
       >
         <Button
           size="icon"
