@@ -197,7 +197,7 @@ export default function Storages() {
           ctx.addIssue({
             code: "custom",
             path: ["value"],
-            message: "JSON object required for plugin_preset",
+            message: storageI18n("pluginPresetJsonRequired"),
           });
           return;
         }
@@ -207,14 +207,14 @@ export default function Storages() {
             ctx.addIssue({
               code: "custom",
               path: ["value"],
-              message: "Invalid JSON object for plugin_preset",
+              message: storageI18n("pluginPresetJsonObject"),
             });
           }
         } catch {
           ctx.addIssue({
             code: "custom",
             path: ["value"],
-            message: "Invalid JSON syntax",
+            message: storageI18n("invalidJsonSyntax"),
           });
         }
       }

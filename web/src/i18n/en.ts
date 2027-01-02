@@ -23,6 +23,7 @@ export default {
   removeTips: "The config can't be recovered",
   confirm: "Confirm",
   cancel: "Cancel",
+  close: "Close",
   retry: "Retry",
   restartRequiredBadge: "Restart required",
   clearSearch: "Clear search",
@@ -475,6 +476,8 @@ export default {
     recipeLanAllowlistDesc:
       "Allow only loopback and RFC1918 LAN IPs via ip_restriction.",
     authTypeLabel: "Auth Plugin",
+    authTypeBasic: "Basic Auth (basic_auth)",
+    authTypeForward: "Forward Auth (forward_auth)",
     forwardAuthUrlLabel: "Forward Auth URL",
     enableAutoBanLabel: "Enable automatic IP banning (auto_ban)",
     prefixLabel: "Plugin Name Prefix",
@@ -615,6 +618,9 @@ export default {
     uiModePro: "Pro",
     uiModeSimpleHint: "{{count}} advanced section(s) hidden in Simple mode",
     uiModeToggleTooltip: "Switch to {{mode}} mode",
+    sidebarTitle: "Sidebar",
+    sidebarMobileDescription: "Displays the mobile sidebar.",
+    toggleSidebar: "Toggle Sidebar",
   },
   root: {
     insecureHttpTitle: "Admin UI exposed over plaintext HTTP.",
@@ -1119,7 +1125,9 @@ export default {
     accessLogPlaceholder: "Input the format layout for access",
     accessLogTips:
       'A preset (combined, common, short, tiny, json) or a format of {tags}; one starting with {" is a JSON object with escaped values. Without a destination it goes to the application log; otherwise put a file path, stdout, stderr or a syslog:// URL and a space first, e.g. stdout json. A destination takes parameters after ?, among them which requests are logged (skip, min_status, min_latency, sample) and how long rotated files are kept (keep): /var/log/access.log?min_status=400&keep=14d combined.',
-    enabledH2: "Enable HTTP/2 (h2c)",
+    enabledH2: "Enable HTTP/2",
+    enabledH2Tips:
+      "Enables both TLS ALPN h2 (HTTPS) and cleartext h2c (HTTP) on this listener.",
     h2MaxConcurrentStreams: "H2 Max Concurrent Streams",
     h2MaxConcurrentStreamsPlaceholder:
       "Max concurrent HTTP/2 streams per client connection(default 100)",
@@ -1170,10 +1178,10 @@ export default {
       "Read the PROXY protocol header (v1 or v2) that a load balancer working on connections puts in front of each one, and take the client address from it. Only from the addresses of Trusted Proxies in the basic settings, which must be set; a header from anyone else is not read.",
     modules: "Http Modules",
     modulesPlaceholder: "Select http modules for server",
-    tlsCipherList: "TLS Cipher List",
+    tlsCipherList: "TLS 1.2 Cipher List",
     tlsCipherListPlaceholder:
       "Input the cipher list for protocols before TLSv1.3",
-    tlsCiphersuites: "TLS Ciphers",
+    tlsCiphersuites: "TLS 1.3 Ciphersuites",
     tlsCiphersuitesPlaceholder: "Input the ciphers for protocol TLSv1.3",
     tlsMinVersion: "Min TLS",
     tlsMaxVersion: "Max TLS",
@@ -1206,7 +1214,7 @@ export default {
     tcpProbeCountPlaceholder: "Input TCP keepalive probe count(e.g. 9)",
     prometheusMetrics: "Prometheus",
     prometheusMetricsPlaceholder:
-      "Input the pull path of push gateway for prometheus",
+      "Input Prometheus pull path (e.g. /metrics) or Pushgateway URL",
     otlpExporter: "Otlp Exporter",
     otlpExporterPlaceholder: "Input the exporter for opentelemetry",
     remark: "Remark",
@@ -1264,10 +1272,10 @@ export default {
     globalCertificates: "Terminate TLS (Global Certificates)",
     globalCertificatesTips:
       "Terminate TLS locally on this stream using Pingap's certificate store before forwarding plaintext to the upstream.",
-    tlsCipherList: "TLS Cipher List",
+    tlsCipherList: "TLS 1.2 Cipher List",
     tlsCipherListPlaceholder:
       "Input the cipher list for protocols before TLSv1.3",
-    tlsCiphersuites: "TLS Ciphers",
+    tlsCiphersuites: "TLS 1.3 Ciphersuites",
     tlsCiphersuitesPlaceholder: "Input the ciphers for protocol TLSv1.3",
     tlsMinVersion: "Min TLS",
     tlsMaxVersion: "Max TLS",
@@ -2661,7 +2669,7 @@ export default {
     trafficSplittingWeightPlaceholder: "Input the weight of traffic splitting",
     trafficSplittingStickiness: "Stickiness",
     trafficSplittingStickinessPlaceholder:
-      "Input the stickiness of traffic splitting",
+      "Stick client sessions to the same split upstream by cookie or header",
     trafficSplittingStickyCookie: "Sticky Cookie",
     trafficSplittingStickyCookiePlaceholder:
       "Input the sticky cookie for traffic splitting",
@@ -2849,6 +2857,9 @@ export default {
     createdAtTips:
       "Unix timestamp (seconds) of when the entry was written. ACME http-01 tokens use it for age based cleanup, and a token without it is treated as stale. Usually left as is.",
     value: "Value",
+    pluginPresetJsonRequired: "JSON object required for plugin_preset",
+    pluginPresetJsonObject: "Invalid JSON object for plugin_preset",
+    invalidJsonSyntax: "Invalid JSON syntax",
     remark: "Remark",
   },
   history: {

@@ -619,7 +619,7 @@ export default function Upstreams() {
           value: "H2H1",
         },
         {
-          label: "None",
+          label: i18n("optionUnset"),
           option: "none",
           value: null,
         },
@@ -689,7 +689,7 @@ export default function Upstreams() {
           value: "deny",
         },
         {
-          label: "None",
+          label: i18n("optionUnset"),
           option: "none",
           value: null,
         },

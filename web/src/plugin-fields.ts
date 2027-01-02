@@ -784,7 +784,8 @@ export const PLUGIN_FIELDS: Partial<
     {
       name: "hide_credentials",
       label: t("keyAuthHideCredentials"),
-      placeholder: t("keyAuthHideCredentialsPlaceholder"),
+      placeholder: "",
+      tips: t("keyAuthHideCredentialsPlaceholder"),
       defaultValue: conf.hide_credentials as boolean,
       span: 3,
       category: ExFormItemCategory.RADIOS,
@@ -837,7 +838,8 @@ export const PLUGIN_FIELDS: Partial<
     {
       name: "hide_credentials",
       label: t("basicAuthHideCredentials"),
-      placeholder: t("basicAuthHideCredentialsPlaceholder"),
+      placeholder: "",
+      tips: t("basicAuthHideCredentialsPlaceholder"),
       defaultValue: conf.hide_credentials as boolean,
       span: 6,
       category: ExFormItemCategory.RADIOS,
@@ -2143,7 +2145,8 @@ export const PLUGIN_FIELDS: Partial<
     {
       name: "stickiness",
       label: t("trafficSplittingStickiness"),
-      placeholder: t("trafficSplittingStickinessPlaceholder"),
+      placeholder: "",
+      tips: t("trafficSplittingStickinessPlaceholder"),
       defaultValue: conf.stickiness as boolean,
       span: 3,
       category: ExFormItemCategory.RADIOS,

@@ -22,6 +22,7 @@ export default {
   removeTips: "配置删除后无法恢复",
   confirm: "确定",
   cancel: "取消",
+  close: "关闭",
   retry: "重试",
   restartRequiredBadge: "需重启",
   clearSearch: "清空搜索",
@@ -458,6 +459,8 @@ export default {
     recipeLanAllowlistDesc:
       "通过 ip_restriction 仅放行回环地址与 RFC1918 内网网段。",
     authTypeLabel: "认证插件类型",
+    authTypeBasic: "Basic 基础认证 (basic_auth)",
+    authTypeForward: "外部转发鉴权 (forward_auth)",
     forwardAuthUrlLabel: "Forward Auth 地址",
     enableAutoBanLabel: "同时启用自动封禁恶意 IP（auto_ban）",
     prefixLabel: "插件命名前缀",
@@ -575,7 +578,7 @@ export default {
     server: "服务配置",
     stream: "四层代理",
     location: "路由配置",
-    upstream: "上游服务配置",
+    upstream: "上游服务",
     plugin: "插件配置",
     certificate: "证书配置",
     storage: "存储配置",
@@ -593,6 +596,9 @@ export default {
     uiModePro: "专业",
     uiModeSimpleHint: "简洁模式已收起 {{count}} 个专业模块",
     uiModeToggleTooltip: "切换至{{mode}}模式",
+    sidebarTitle: "侧边导航栏",
+    sidebarMobileDescription: "显示移动端侧边导航菜单。",
+    toggleSidebar: "切换侧边栏",
   },
   root: {
     insecureHttpTitle: "管理后台正通过明文 HTTP 暴露在非回环地址上。",
@@ -882,8 +888,8 @@ export default {
     autoRestartCheckIntervalTips: "文件配置变更轮询间隔（需要重启类变更）。",
     pidFile: "PID 文件",
     pidFilePlaceholder: "输入 PID 文件路径(如/opt/pingap/pingap.pid)",
-    upgradeSock: "更新配置使用的sock",
-    upgradeSockPlaceholder: "输入后台服务更新配置使用的sock",
+    upgradeSock: "平滑升级套接字 (upgrade_sock)",
+    upgradeSockPlaceholder: "输入平滑升级使用的 Unix socket 路径",
     upgradeSockTips:
       "用于零停机热升级的 Unix socket。修改后要停止再启动 pingap 才生效：重启时沿用正在使用的路径。",
     errorLog: "错误日志文件",
@@ -1067,7 +1073,8 @@ export default {
     accessLogPlaceholder: "输入日志格式化模板",
     accessLogTips:
       '预定义格式（combined、common、short、tiny、json）或由 {标签} 组成的格式；以 {" 开头的是 JSON 对象，值会被转义。不写输出目标时写入应用日志；否则在前面加上文件路径、stdout、stderr 或 syslog:// URL 和一个空格，如 stdout json。输出目标可以在 ? 后面带参数，包括记录哪些请求（skip、min_status、min_latency、sample）和轮转文件保留多久（keep）：/var/log/access.log?min_status=400&keep=14d combined。',
-    enabledH2: "启用 HTTP/2 (h2c)",
+    enabledH2: "启用 HTTP/2",
+    enabledH2Tips: "同时启用 HTTPS 下的 TLS ALPN h2 与明文 HTTP 下的 h2c。",
     h2MaxConcurrentStreams: "H2最大并发流",
     h2MaxConcurrentStreamsPlaceholder:
       "每个客户端连接的HTTP/2最大并发流数(默认100)",
@@ -1115,12 +1122,10 @@ export default {
       "读取四层负载均衡器放在每条连接最前面的 PROXY protocol 头（v1 或 v2），用其中的地址作为客户端地址。只接受基础配置中“可信代理”列表里的地址发来的头，该列表必须配置；其他来源的头不会被读取。",
     modules: "Http模块",
     modulesPlaceholder: "选择要使用的http模块",
-    tlsCipherList: "TLS 密码套件列表",
-    tlsCipherListPlaceholder:
-      "输入 TLS 密码套件列表，早于 TLSv1.3 版本认证使用",
-    tlsCiphersuites: "TLS 密码套件列表",
-    tlsCiphersuitesPlaceholder:
-      "输入 TLS 密码套件列表，用于 TLSv1.3 版本认证使用",
+    tlsCipherList: "TLS 1.2 密码套件列表",
+    tlsCipherListPlaceholder: "输入 TLS 1.2 及更早版本使用的密码套件列表",
+    tlsCiphersuites: "TLS 1.3 密码套件",
+    tlsCiphersuitesPlaceholder: "输入 TLS 1.3 协议使用的密码套件",
     tlsMinVersion: "最低 TLS 版本",
     tlsMaxVersion: "最高 TLS 版本",
     tlsClientCa: "客户端 CA",
@@ -1207,12 +1212,10 @@ export default {
     globalCertificates: "终结 TLS（使用全局证书）",
     globalCertificatesTips:
       "使用 Pingap 动态证书库在本监听器上本地终结 TLS，再将明文流转发给上游。",
-    tlsCipherList: "TLS 密码套件列表",
-    tlsCipherListPlaceholder:
-      "输入 TLS 密码套件列表，早于 TLSv1.3 版本认证使用",
-    tlsCiphersuites: "TLS 密码套件列表",
-    tlsCiphersuitesPlaceholder:
-      "输入 TLS 密码套件列表，用于 TLSv1.3 版本认证使用",
+    tlsCipherList: "TLS 1.2 密码套件列表",
+    tlsCipherListPlaceholder: "输入 TLS 1.2 及更早版本使用的密码套件列表",
+    tlsCiphersuites: "TLS 1.3 密码套件",
+    tlsCiphersuitesPlaceholder: "输入 TLS 1.3 协议使用的密码套件",
     tlsMinVersion: "最低 TLS 版本",
     tlsMaxVersion: "最高 TLS 版本",
     tlsSettingsRustlsTips:
@@ -2479,7 +2482,7 @@ export default {
     combinedAuthAuthAppIdPlaceholder: "输入应用id",
     combinedAuthAuthIpListPlaceholder: "输入ip列表",
     combinedAuthAuthSecretPlaceholder: "输入密钥",
-    combinedAuthAuthDeviationPlaceholder: "输入允许时间偏移量(e.g. 10)",
+    combinedAuthAuthDeviationPlaceholder: "例如 10（秒）",
     combinedAuthAuthAdd: "添加",
     combinedAuthAuthRemove: "删除",
     subFilterPath: "路径",
@@ -2535,19 +2538,18 @@ export default {
     imageOptimAvifSpeed: "AVIF 速度",
     imageOptimAvifSpeedPlaceholder: "输入 AVIF 速度(如 3)",
     trafficSplittingUpstream: "上游服务",
-    trafficSplittingUpstreamPlaceholder: "输入traffic splitting的上游服务",
+    trafficSplittingUpstreamPlaceholder: "输入流量切分的目标上游名称",
     trafficSplittingWeight: "权重",
-    trafficSplittingWeightPlaceholder: "输入traffic splitting的权重",
+    trafficSplittingWeightPlaceholder: "输入流量切分的权重比例",
     trafficSplittingStickiness: "粘性",
-    trafficSplittingStickinessPlaceholder: "输入traffic splitting的粘性",
-    trafficSplittingStickyHeader: "粘性header",
-    trafficSplittingStickyHeaderPlaceholder:
-      "输入traffic splitting的粘性header",
+    trafficSplittingStickinessPlaceholder:
+      "按 Cookie 或请求头保持会话粘性，将同一客户端路由到相同上游",
+    trafficSplittingStickyHeader: "粘性请求头",
+    trafficSplittingStickyHeaderPlaceholder: "输入会话粘性使用的请求头名称",
     trafficSplittingMatcher: "匹配器",
-    trafficSplittingMatcherPlaceholder: "输入traffic splitting的匹配器",
-    trafficSplittingStickyCookie: "粘性cookie",
-    trafficSplittingStickyCookiePlaceholder:
-      "输入traffic splitting的粘性cookie",
+    trafficSplittingMatcherPlaceholder: "输入流量切分匹配条件",
+    trafficSplittingStickyCookie: "粘性 Cookie",
+    trafficSplittingStickyCookiePlaceholder: "输入会话粘性使用的 Cookie 名称",
     tokenQuotaTag: "维度",
     tokenQuotaTagTips:
       "用于隔离 Token 预算的请求标识（ip、header、cookie 或 query）。",
@@ -2717,6 +2719,9 @@ export default {
     createdAtTips:
       "条目写入时的 Unix 时间戳(秒)。ACME http-01 token 依据它按时间清理，没有该值的 token 会被视为过期。一般无需修改。",
     value: "数据",
+    pluginPresetJsonRequired: "plugin_preset 必须填写 JSON 对象",
+    pluginPresetJsonObject: "plugin_preset 必须是合法的 JSON 对象",
+    invalidJsonSyntax: "JSON 语法无效",
     remark: "备注",
   },
   history: {
@@ -2915,7 +2920,7 @@ export default {
     staleIfErrorWindow: "stale-if-error {{secs}}s",
     varyVariant: "Vary 变体",
     responseHeaders: "缓存响应头（{{total}} 条）",
-    headerName: "Header",
+    headerName: "请求/响应头",
     headerValue: "值",
     sliceManifestTitle: "分片缓存清单 (Slice Manifest)",
     sliceChunks: "分片大小 {{size}} · 已缓存 {{total}} 片：{{ranges}}",

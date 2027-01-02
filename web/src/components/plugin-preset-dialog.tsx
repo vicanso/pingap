@@ -1104,15 +1104,21 @@ export function PluginPresetDialog({
                             setAuthKind(v as "basic_auth" | "forward_auth")
                           }
                         >
-                          <SelectTrigger className="w-full">
+                          <SelectTrigger className="w-full cursor-pointer">
                             <SelectValue />
                           </SelectTrigger>
                           <SelectContent>
-                            <SelectItem value="basic_auth">
-                              basic_auth
+                            <SelectItem
+                              value="basic_auth"
+                              className="cursor-pointer"
+                            >
+                              {presetI18n("authTypeBasic")}
                             </SelectItem>
-                            <SelectItem value="forward_auth">
-                              forward_auth
+                            <SelectItem
+                              value="forward_auth"
+                              className="cursor-pointer"
+                            >
+                              {presetI18n("authTypeForward")}
                             </SelectItem>
                           </SelectContent>
                         </Select>

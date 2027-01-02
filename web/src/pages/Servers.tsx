@@ -257,6 +257,7 @@ export default function Servers() {
       section: sec.connection,
       label: serverI18n("enabledH2"),
       placeholder: "",
+      tips: serverI18n("enabledH2Tips"),
       defaultValue: serverConfig.enabled_h2,
       span: 3,
       category: ExFormItemCategory.RADIOS,
