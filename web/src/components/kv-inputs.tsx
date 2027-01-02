@@ -9,6 +9,7 @@ import {
   emitKvValues,
   getKvRowStatus,
   parseKvEntries,
+  parsePastedKvLines,
 } from "@/helpers/kv-inputs";
 
 interface KvInputsProps extends React.HTMLAttributes<HTMLDivElement> {
@@ -145,6 +146,49 @@ export const KvInputs = React.forwardRef<HTMLDivElement, KvInputsProps>(
       emit(next);
     };
 
+    const handleKeyPaste = (
+      index: number,
+      e: React.ClipboardEvent<HTMLInputElement>,
+    ) => {
+      if (disabled) {
+        return;
+      }
+      const pasted = e.clipboardData?.getData("text");
+      if (!pasted || !/\r?\n/.test(pasted)) {
+        return;
+      }
+      const parsed = parsePastedKvLines(pasted, separator, optionalValue);
+      if (parsed.length === 0) {
+        return;
+      }
+      e.preventDefault();
+      const pastedRows: KvRow[] = parsed.map((entry) => ({
+        id: random(),
+        key: entry.key,
+        value: entry.value,
+      }));
+      const currentRow = inputs[index];
+      const replaceCurrent =
+        currentRow && !currentRow.key.trim() && !currentRow.value.trim();
+      const next = replaceCurrent
+        ? [
+            ...inputs.slice(0, index),
+            ...pastedRows,
+            ...inputs.slice(index + 1),
+          ]
+        : [
+            ...inputs.slice(0, index + 1),
+            ...pastedRows,
+            ...inputs.slice(index + 1),
+          ];
+      const lastPasted = pastedRows[pastedRows.length - 1];
+      if (lastPasted) {
+        pendingFocus.current = { id: lastPasted.id, field: "key" };
+      }
+      setInputs(next);
+      emit(next);
+    };
+
     const wideKey = (cols[0] ?? 2) > (cols[1] ?? 2);
     const trimmedSep = separator.trim();
     const hasIncomplete = inputs.some(
@@ -185,13 +229,18 @@ export const KvInputs = React.forwardRef<HTMLDivElement, KvInputsProps>(
                   placeholder={keyPlaceholder}
                   value={item.key}
                   onChange={(e) => updateKeyValue(index, e.target.value, true)}
+                  onPaste={(e) => handleKeyPaste(index, e)}
                   onKeyDown={(e) => {
                     if (disabled) {
                       return;
                     }
                     if (e.key === "Enter") {
                       e.preventDefault();
-                      addRow(true);
+                      if (!optionalValue && !item.value.trim()) {
+                        valueRefs.current.get(item.id)?.focus();
+                      } else {
+                        addRow(true);
+                      }
                     } else if (
                       e.key === "Backspace" &&
                       !item.key &&

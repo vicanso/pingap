@@ -31,6 +31,13 @@ function matchesKeyword(value: unknown, keyword: string): boolean {
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import {
   Table,
   TableBody,
   TableCell,
@@ -69,6 +76,7 @@ export interface ConfigEntityListProps<T> {
   values: Record<string, T>;
   columns: ConfigEntityColumn<T>[];
   extraActions?: ReactNode;
+  publicActions?: ReactNode;
   defaultSortKey?: string;
   defaultSortDir?: "asc" | "desc";
 }
@@ -97,6 +105,7 @@ export function ConfigEntityList<T>({
   values,
   columns,
   extraActions,
+  publicActions,
   defaultSortKey,
   defaultSortDir,
 }: ConfigEntityListProps<T>) {
@@ -181,6 +190,27 @@ export function ConfigEntityList<T>({
     );
   };
 
+  const sortableColumns = useMemo(
+    () => columns.filter((col) => Boolean(col.sortValue)),
+    [columns],
+  );
+  const sortSelectValue = sortState.key
+    ? `${sortState.key}:${sortState.dir}`
+    : "__default__";
+  const handleSortSelectChange = (value: string) => {
+    if (value === "__default__") {
+      setSortState({ key: null, dir: "asc" });
+      return;
+    }
+    const splitAt = value.lastIndexOf(":");
+    if (splitAt <= 0) {
+      return;
+    }
+    const key = value.slice(0, splitAt);
+    const dir = value.slice(splitAt + 1) === "desc" ? "desc" : "asc";
+    setSortState({ key, dir });
+  };
+
   const entityUrl = (name: string) =>
     `${basePath}?name=${encodeURIComponent(name)}`;
 
@@ -191,15 +221,18 @@ export function ConfigEntityList<T>({
       // One create CTA only: empty state owns it when the list is empty;
       // the header button appears once there is already something to browse.
       actions={
-        names.length > 0 && !readOnly ? (
+        names.length > 0 && (publicActions || !readOnly) ? (
           <div className="flex flex-wrap items-center gap-2">
-            {extraActions}
-            <Button asChild className="cursor-pointer">
-              <Link to={entityUrl(newValue)}>
-                <Plus className="size-4" />
-                {addLabel}
-              </Link>
-            </Button>
+            {publicActions}
+            {!readOnly && extraActions}
+            {!readOnly && (
+              <Button asChild className="cursor-pointer">
+                <Link to={entityUrl(newValue)}>
+                  <Plus className="size-4" />
+                  {addLabel}
+                </Link>
+              </Button>
+            )}
           </div>
         ) : undefined
       }
@@ -209,15 +242,18 @@ export function ConfigEntityList<T>({
         // the first entry; no picture.
         <div className="flex flex-col items-start rounded-lg border border-dashed border-border px-5 py-6">
           <p className="text-sm text-muted-foreground">{emptyText}</p>
-          {!readOnly && (
+          {(publicActions || !readOnly) && (
             <div className="mt-4 flex flex-wrap items-center gap-2">
-              {extraActions}
-              <Button asChild className="cursor-pointer">
-                <Link to={entityUrl(newValue)}>
-                  <Plus className="size-4" />
-                  {addLabel}
-                </Link>
-              </Button>
+              {publicActions}
+              {!readOnly && extraActions}
+              {!readOnly && (
+                <Button asChild className="cursor-pointer">
+                  <Link to={entityUrl(newValue)}>
+                    <Plus className="size-4" />
+                    {addLabel}
+                  </Link>
+                </Button>
+              )}
             </div>
           )}
         </div>
@@ -225,7 +261,7 @@ export function ConfigEntityList<T>({
         <div className="space-y-3">
           {names.length >= 2 && (
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="relative w-full max-w-sm">
+              <div className="relative min-w-[180px] flex-1 sm:max-w-sm">
                 <Input
                   type="text"
                   autoCapitalize="none"
@@ -249,11 +285,57 @@ export function ConfigEntityList<T>({
                   </button>
                 )}
               </div>
-              {keyword && (
-                <span className="figure text-xs text-muted-foreground">
-                  {filteredNames.length} / {names.length}
-                </span>
-              )}
+              <div className="flex items-center gap-2">
+                {isMobile && (
+                  <Select
+                    value={sortSelectValue}
+                    onValueChange={handleSortSelectChange}
+                  >
+                    <SelectTrigger
+                      aria-label={i18n("sortBy")}
+                      className="h-9 w-auto min-w-[132px] cursor-pointer text-xs"
+                    >
+                      <SelectValue placeholder={i18n("sortBy")} />
+                    </SelectTrigger>
+                    <SelectContent align="end">
+                      {!defaultSortKey && (
+                        <SelectItem value="__default__" className="cursor-pointer">
+                          {i18n("sortDefault")}
+                        </SelectItem>
+                      )}
+                      <SelectItem value="__name__:asc" className="cursor-pointer">
+                        {nameLabel} ↑
+                      </SelectItem>
+                      <SelectItem value="__name__:desc" className="cursor-pointer">
+                        {nameLabel} ↓
+                      </SelectItem>
+                      {sortableColumns.map((col) => (
+                        <SelectItem
+                          key={`${col.key}:asc`}
+                          value={`${col.key}:asc`}
+                          className="cursor-pointer"
+                        >
+                          {col.label} ↑
+                        </SelectItem>
+                      ))}
+                      {sortableColumns.map((col) => (
+                        <SelectItem
+                          key={`${col.key}:desc`}
+                          value={`${col.key}:desc`}
+                          className="cursor-pointer"
+                        >
+                          {col.label} ↓
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                )}
+                {keyword && (
+                  <span className="figure text-xs text-muted-foreground">
+                    {filteredNames.length} / {names.length}
+                  </span>
+                )}
+              </div>
             </div>
           )}
           {filteredNames.length === 0 ? (

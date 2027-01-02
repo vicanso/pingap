@@ -5,6 +5,8 @@ import { useShallow } from "zustand/react/shallow";
 import {
   Activity,
   AppWindow,
+  Archive,
+  Ban,
   BarChart3,
   Container,
   Database,
@@ -12,10 +14,12 @@ import {
   FileUp,
   FolderOpen,
   Globe,
+  History,
   LayoutDashboard,
   Network,
   PlugZap,
   Plus,
+  Radio,
   Server,
   ShieldCheck,
   Sparkles,
@@ -190,7 +194,36 @@ export function CommandPalette({
       label: t("tomlTitle"),
       to: CONFIG,
       icon: FileCode2,
-      keywords: ["config", "toml", "hcl", "import"],
+      keywords: ["config", "toml", "hcl", "kdl", "import"],
+    },
+    {
+      label: t("configPage.backupTab"),
+      to: `${CONFIG}?tab=backup`,
+      icon: Archive,
+      keywords: [
+        "backup",
+        "restore",
+        "export",
+        "encrypt",
+        "备份",
+        "恢复",
+        "导出",
+      ],
+    },
+    {
+      label: t("history.snapshotsFallbackTitle"),
+      to: `${CONFIG}?tab=snapshots`,
+      icon: History,
+      keywords: [
+        "snapshot",
+        "snapshots",
+        "rollback",
+        "diff",
+        "history",
+        "快照",
+        "回滚",
+        "差异",
+      ],
     },
     {
       label: navI18n("diagnostics"),
@@ -206,9 +239,40 @@ export function CommandPalette({
         "dry_run",
       ],
     },
+    {
+      label: t("diagnostics.tabLiveRequests"),
+      to: `${DIAGNOSTICS}?tab=live-requests`,
+      icon: Radio,
+      keywords: [
+        "live",
+        "requests",
+        "stream",
+        "sse",
+        "traffic",
+        "实时",
+        "请求流",
+        "流量",
+      ],
+    },
+    {
+      label: t("diagnostics.tabBannedIps"),
+      to: `${DIAGNOSTICS}?tab=bans`,
+      icon: Ban,
+      keywords: [
+        "ban",
+        "bans",
+        "banned",
+        "ip",
+        "unban",
+        "auto_ban",
+        "封禁",
+        "解封",
+        "黑名单",
+      ],
+    },
   ].map((page) => ({
     ...page,
-    isProOnly: !isNavVisibleInMode(page.to, uiMode, config),
+    isProOnly: !isNavVisibleInMode(page.to.split("?")[0], uiMode, config),
   }));
 
   const entities: {
@@ -567,6 +631,12 @@ export function CommandPalette({
                     >
                       {entity.name}
                     </span>
+                    <Badge
+                      variant="secondary"
+                      className="shrink-0 rounded-full px-1.5 py-0 text-[10px] font-normal text-muted-foreground"
+                    >
+                      {entity.category}
+                    </Badge>
                     {entity.tone && (
                       <span
                         className={cn(

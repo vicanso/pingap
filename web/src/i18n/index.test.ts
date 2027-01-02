@@ -1,5 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import en from "./en.ts";
+import zh from "./zh.ts";
 import type { LocaleBundle, LocaleCode } from "./index.ts";
 import {
   createLanguageSwitchHandler,
@@ -155,4 +158,46 @@ test("createLanguageSwitchHandler drops stale out-of-order async switches", asyn
   applied = [];
   await changeLanguage("zh_CN");
   assert.deepEqual(applied, ["zh"]);
+});
+
+test("en and zh plugin.categoryMeta cover every PluginCategory with non-empty localized metadata", () => {
+  const constantsSrc = readFileSync(
+    new URL("../constants.ts", import.meta.url),
+    "utf8",
+  );
+  const enumBlock = constantsSrc.match(
+    /export enum PluginCategory \{([\s\S]*?)\}/,
+  );
+  assert.ok(enumBlock, "PluginCategory enum block should exist");
+  const categories = Array.from(
+    enumBlock[1].matchAll(/=\s*"([^"]+)"/g),
+    (m) => m[1],
+  );
+  assert.equal(categories.length, 41);
+
+  const enMeta = en.plugin.categoryMeta as Record<
+    string,
+    { name: string; desc: string; keywords: string }
+  >;
+  const zhMeta = zh.plugin.categoryMeta as Record<
+    string,
+    { name: string; desc: string; keywords: string }
+  >;
+
+  assert.deepEqual(Object.keys(enMeta).sort(), [...categories].sort());
+  assert.deepEqual(Object.keys(zhMeta).sort(), [...categories].sort());
+
+  for (const slug of categories) {
+    assert.ok(enMeta[slug]?.name.trim(), `en name missing for ${slug}`);
+    assert.ok(enMeta[slug]?.desc.trim(), `en desc missing for ${slug}`);
+    assert.ok(enMeta[slug]?.keywords.trim(), `en keywords missing for ${slug}`);
+    assert.ok(zhMeta[slug]?.name.trim(), `zh name missing for ${slug}`);
+    assert.ok(zhMeta[slug]?.desc.trim(), `zh desc missing for ${slug}`);
+    assert.ok(zhMeta[slug]?.keywords.trim(), `zh keywords missing for ${slug}`);
+    assert.match(
+      `${zhMeta[slug].name} ${zhMeta[slug].desc}`,
+      /[\u4e00-\u9fff]/,
+      `zh metadata should contain Chinese characters for ${slug}`,
+    );
+  }
 });

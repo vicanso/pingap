@@ -1,6 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { emitKvValues, getKvRowStatus, parseKvEntries } from "./kv-inputs.ts";
+import {
+  emitKvValues,
+  getKvRowStatus,
+  parseKvEntries,
+  parsePastedKvLines,
+} from "./kv-inputs.ts";
 
 test("parseKvEntries splits at first separator and handles weightless entries", () => {
   assert.deepEqual(
@@ -80,4 +85,33 @@ test("getKvRowStatus skips missingVal warning when optionalValue is true while f
     missingVal: false,
     incomplete: false,
   });
+});
+
+test("parsePastedKvLines parses multi-line headers and preserves colon in values", () => {
+  const text =
+    "  Cache-Control: public, max-age=3600 \r\n\r\nLocation: https://example.com:8443/path\nX-Custom:foo=bar";
+  assert.deepEqual(parsePastedKvLines(text, ":", false), [
+    { key: "Cache-Control", value: "public, max-age=3600" },
+    { key: "Location", value: "https://example.com:8443/path" },
+    { key: "X-Custom", value: "foo=bar" },
+  ]);
+});
+
+test("parsePastedKvLines keeps empty value for lines without separator when optionalValue is true", () => {
+  const text = "127.0.0.1:8001 2\n127.0.0.1:8002   \r\n[::1]:8003 4";
+  const parsed = parsePastedKvLines(text, " ", true);
+  assert.deepEqual(parsed, [
+    { key: "127.0.0.1:8001", value: "2" },
+    { key: "127.0.0.1:8002", value: "" },
+    { key: "[::1]:8003", value: "4" },
+  ]);
+  assert.deepEqual(emitKvValues(parsed, " ", { optionalValue: true }), [
+    "127.0.0.1:8001 2",
+    "127.0.0.1:8002",
+    "[::1]:8003 4",
+  ]);
+});
+
+test("parsePastedKvLines returns empty list for blank-only input", () => {
+  assert.deepEqual(parsePastedKvLines("  \r\n\n  \t "), []);
 });

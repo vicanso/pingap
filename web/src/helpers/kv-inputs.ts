@@ -30,6 +30,29 @@ export function parseKvEntries(
   });
 }
 
+export function parsePastedKvLines(
+  text: string,
+  separator = ":",
+  optionalValue = false,
+): KvPair[] {
+  const lines = text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  return lines.map((line) => {
+    const index = line.indexOf(separator);
+    if (index === -1) {
+      return { key: line, value: "" };
+    }
+    const key = line.slice(0, index).trim();
+    const value = line.slice(index + separator.length).trim();
+    return {
+      key,
+      value: value || (optionalValue ? "" : value),
+    };
+  });
+}
+
 export function getKvRowStatus(
   row: KvPair,
   optionalValue = false,

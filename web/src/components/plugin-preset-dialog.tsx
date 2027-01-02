@@ -43,6 +43,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
+import { SortCheckboxs } from "@/components/sort-checkboxs";
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
@@ -253,6 +254,15 @@ export function PluginPresetDialog({
     () => Object.keys(config.plugins || {}).sort(),
     [config.plugins],
   );
+  const existingPluginOptions = useMemo(
+    () =>
+      existingPluginNames.map((name) => ({
+        label: name,
+        value: name,
+        badge: (config.plugins?.[name]?.category as string) || undefined,
+      })),
+    [existingPluginNames, config.plugins],
+  );
   const savedTemplates = useMemo(
     () => parseSavedTemplates(config.storages),
     [config.storages],
@@ -308,6 +318,7 @@ export function PluginPresetDialog({
   const [newTplName, setNewTplName] = useState("");
   const [newTplDesc, setNewTplDesc] = useState("");
   const [newTplPlugins, setNewTplPlugins] = useState<string[]>([]);
+  const [savePluginsKey, setSavePluginsKey] = useState(0);
 
   const [baseline, setBaseline] = useState<PresetDialogBaseline>(() =>
     buildPresetBaseline(defaultLocations),
@@ -342,6 +353,7 @@ export function PluginPresetDialog({
     setNewTplName(nextBaseline.newTplName);
     setNewTplDesc(nextBaseline.newTplDesc);
     setNewTplPlugins(nextBaseline.newTplPlugins);
+    setSavePluginsKey((prev) => prev + 1);
     setDiscardConfirmOpen(false);
     setDeleteTemplateTarget(null);
   };
@@ -856,6 +868,7 @@ export function PluginPresetDialog({
       setNewTplName("");
       setNewTplDesc("");
       setNewTplPlugins([]);
+      setSavePluginsKey((prev) => prev + 1);
     } catch (err) {
       toast.error(presetI18n("applyFailTitle"), {
         description: formatError(err),
@@ -1567,37 +1580,19 @@ export function PluginPresetDialog({
                   </div>
                   <div className="space-y-1.5">
                     <Label>{presetI18n("selectPluginsLabel")}</Label>
-                    <div className="grid max-h-32 grid-cols-2 gap-1.5 overflow-y-auto overscroll-contain rounded-md border border-border p-2 sm:grid-cols-3">
-                      {existingPluginNames.map((name) => (
-                        <label
-                          key={name}
-                          className="flex min-w-0 cursor-pointer items-center gap-2 rounded px-1.5 py-1 text-xs hover:bg-accent/50"
-                        >
-                          <Checkbox
-                            checked={newTplPlugins.includes(name)}
-                            onCheckedChange={(checked) =>
-                              toggleLocation(
-                                newTplPlugins,
-                                setNewTplPlugins,
-                                name,
-                                checked === true,
-                              )
-                            }
-                          />
-                          <span
-                            className="machine min-w-0 truncate"
-                            title={name}
-                          >
-                            {name}
-                          </span>
-                        </label>
-                      ))}
-                    </div>
+                    <SortCheckboxs
+                      key={savePluginsKey}
+                      defaultValue={newTplPlugins}
+                      options={existingPluginOptions}
+                      disabled={submitting || readOnly}
+                      onValueChange={setNewTplPlugins}
+                    />
                   </div>
                   <DialogFooter>
                     <Button
                       type="submit"
                       variant="secondary"
+                      className="cursor-pointer"
                       disabled={submitting || readOnly}
                     >
                       {submitting && (

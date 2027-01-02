@@ -98,6 +98,8 @@ export default {
   backToList: "返回列表",
   listFilterPlaceholder: "搜索名称、地址或配置内容…",
   listFilterEmpty: "没有匹配的条目",
+  sortBy: "排序方式",
+  sortDefault: "默认顺序",
   commandPalette: {
     placeholder: "跳转到页面、配置实体或新建条目…",
     empty: "没有匹配的结果",
@@ -1706,7 +1708,8 @@ export default {
     plugin: "插件",
     pluginPlaceholder: "选择插件",
     category: "类型",
-    categorySearchPlaceholder: "搜索插件名称或标识（如 jwt, limit, cors）…",
+    categorySearchPlaceholder:
+      "搜索插件名称、说明或标识（如 jwt、限流、cors）…",
     categoryEmpty: "没有匹配的插件类型",
     groupAll: "全部",
     groupAuth: "认证与安全",
@@ -1717,6 +1720,213 @@ export default {
     showAllProPlugins: "显示全部专业插件 ({{count}})",
     showSimplePluginsOnly: "仅显示常用插件",
     proBadge: "专业",
+    categoryMeta: {
+      stats: {
+        name: "运行统计",
+        desc: "暴露进程指标与请求统计信息端点",
+        keywords: "stats metrics prometheus 运行 统计 监控 指标",
+      },
+      limit: {
+        name: "限流与并发控制",
+        desc: "按 IP、请求头或自定义键限制请求速率与并发数",
+        keywords: "limit rate throttle concurrency quota 限流 速率 并发 频控",
+      },
+      compression: {
+        name: "响应压缩",
+        desc: "使用 gzip、brotli 或 zstd 自动压缩响应内容",
+        keywords: "compression gzip brotli br zstd 压缩 编码",
+      },
+      accept_encoding: {
+        name: "编码协商改写",
+        desc: "规范化或重写发往上游的 Accept-Encoding 请求头",
+        keywords: "accept_encoding gzip brotli zstd 压缩 编码 请求头",
+      },
+      admin: {
+        name: "管理后台",
+        desc: "挂载 Web 管理界面、配置 API 与 MCP 服务",
+        keywords: "admin ui api mcp console 管理 后台 控制台",
+      },
+      directory: {
+        name: "静态文件目录",
+        desc: "提供本地静态文件、SPA 回退、预压缩与目录索引",
+        keywords: "directory static file spa html index download 静态 文件 目录 下载",
+      },
+      mock: {
+        name: "模拟响应 (Mock)",
+        desc: "直接返回预设状态码、响应体或注入请求延迟",
+        keywords: "mock stub delay latency test 模拟 响应 延迟 测试",
+      },
+      request_id: {
+        name: "请求 ID 追踪",
+        desc: "为每个请求生成或透传唯一的追踪标识头",
+        keywords: "request_id trace uuid ulid 追踪 请求标识",
+      },
+      ip_restriction: {
+        name: "IP 访问控制",
+        desc: "按客户端 IP 或 CIDR 网段设置放行与拦截名单",
+        keywords: "ip_restriction cidr acl allowlist blocklist 白名单 黑名单 放行 拦截",
+      },
+      ua_restriction: {
+        name: "User-Agent 过滤",
+        desc: "按 User-Agent 正则放行或拦截爬虫与客户端",
+        keywords: "ua_restriction user-agent bot crawler 爬虫 客户端 过滤",
+      },
+      ja4_restriction: {
+        name: "JA4 TLS 指纹限制",
+        desc: "基于 TLS JA4 指纹识别并放行或拦截异常客户端",
+        keywords: "ja4_restriction tls fingerprint 防爬 安全 指纹",
+      },
+      key_auth: {
+        name: "API Key 认证",
+        desc: "校验请求头或查询参数中携带的 API 密钥",
+        keywords: "key_auth api key token 鉴权 认证 密钥",
+      },
+      basic_auth: {
+        name: "Basic 基础认证",
+        desc: "通过 HTTP Basic 用户名与密码保护访问路由",
+        keywords: "basic_auth password htpasswd 密码 鉴权 认证 登录",
+      },
+      combined_auth: {
+        name: "组合签名认证",
+        desc: "校验 App ID、时间戳偏差与请求签名凭证",
+        keywords: "combined_auth hmac app id secret signature 签名 密钥 鉴权 认证",
+      },
+      jwt: {
+        name: "JWT 认证",
+        desc: "校验请求中的 JSON Web Token 签名与声明",
+        keywords: "jwt bearer token jwks claim 令牌 鉴权 认证",
+      },
+      cache: {
+        name: "HTTP 缓存",
+        desc: "将上游响应缓存在内存或磁盘以加速后续访问",
+        keywords: "cache ttl purge tinyufo vary 缓存 命中",
+      },
+      redirect: {
+        name: "URL 重定向",
+        desc: "执行 HTTPS 强制跳转、规范域名或正则路径重定向",
+        keywords: "redirect 301 302 308 https rewrite 重定向 跳转 域名",
+      },
+      ping: {
+        name: "Ping 探活端点",
+        desc: "直接返回 pong 响应，用于存活探测与拨测",
+        keywords: "ping pong liveness probe 探活 探测 健康检查",
+      },
+      response_headers: {
+        name: "响应头修改",
+        desc: "添加、覆盖或移除返回给客户端的 HTTP 响应头",
+        keywords: "response_headers hsts cache-control 安全头 响应头 改写",
+      },
+      sub_filter: {
+        name: "响应内容替换",
+        desc: "对文本或 HTML 响应体内容执行字符串替换",
+        keywords: "sub_filter replace rewrite html body 替换 改写 响应体",
+      },
+      referer_restriction: {
+        name: "防盗链 (Referer)",
+        desc: "校验 Referer 来源域名以防止静态资源盗链",
+        keywords: "referer_restriction hotlink anti-leech 防盗链 来源 拦截",
+      },
+      image_optim: {
+        name: "图片优化处理",
+        desc: "实时缩放并转码 PNG、JPEG、WebP 或 AVIF 图片",
+        keywords: "image_optim webp avif png jpeg resize 图片 压缩 缩放 转码",
+      },
+      csrf: {
+        name: "CSRF 防护",
+        desc: "校验跨站请求伪造令牌以保护表单与写操作",
+        keywords: "csrf xsrf cookie token 跨站 防护 安全",
+      },
+      cors: {
+        name: "CORS 跨域",
+        desc: "配置跨域资源共享响应头并处理 OPTIONS 预检",
+        keywords: "cors cross-origin preflight options 跨域 预检 响应头",
+      },
+      traffic_splitting: {
+        name: "流量切分 / 灰度",
+        desc: "按权重将请求分流至灰度或金丝雀上游",
+        keywords: "traffic_splitting canary blue-green weight 灰度 金丝雀 分流 权重",
+      },
+      geo_restriction: {
+        name: "地理位置限制 (GeoIP)",
+        desc: "基于客户端所属国家或地区执行访问放行与拦截",
+        keywords: "geo_restriction geoip country region mmdb 国家 地区 地域 拦截",
+      },
+      forward_auth: {
+        name: "外部转发鉴权",
+        desc: "将请求鉴权委托给外部统一认证服务验证",
+        keywords: "forward_auth sso authelia authentik 外部 鉴权 认证 转发",
+      },
+      request_headers: {
+        name: "请求头修改",
+        desc: "添加、修改或移除转发到上游服务器的请求头",
+        keywords: "request_headers x-forwarded 请求头 改写 透传",
+      },
+      uri_block: {
+        name: "恶意路径拦截",
+        desc: "阻断扫描探测路径、敏感隐藏文件与目录穿越请求",
+        keywords: "uri_block waf scanner dotfiles traversal 扫描 拦截 路径穿越 安全",
+      },
+      maintenance: {
+        name: "维护模式",
+        desc: "开启站点维护公告响应并附带 Retry-After 头",
+        keywords: "maintenance 503 downtime retry-after 维护 下线 公告",
+      },
+      bandwidth_limit: {
+        name: "带宽限速",
+        desc: "限制单个响应或路由的下行传输速率上限",
+        keywords: "bandwidth_limit throttle speed download 带宽 限速 流量",
+      },
+      error_page: {
+        name: "自定义错误页",
+        desc: "将上游返回的 4xx/5xx 错误替换为自定义页面",
+        keywords: "error_page 404 500 502 503 custom html 错误页 页面",
+      },
+      hmac_auth: {
+        name: "HMAC 签名校验",
+        desc: "验证请求中的 SHA-256/SHA-512 HMAC 签名有效性",
+        keywords: "hmac_auth sha256 sha512 webhook signature 签名 校验 鉴权",
+      },
+      mirror: {
+        name: "流量镜像",
+        desc: "将线上流量按比例异步镜像复制到旁路上游",
+        keywords: "mirror shadow copy clone canary 镜像 复制 旁路 压测",
+      },
+      oidc: {
+        name: "OIDC 单点登录",
+        desc: "接入 OpenID Connect 身份提供商实现 SSO 登录",
+        keywords: "oidc oauth2 sso keycloak okta auth0 单点登录 认证",
+      },
+      health: {
+        name: "健康检查端点",
+        desc: "以 JSON 形式输出节点与各上游池的健康状态",
+        keywords: "health readiness liveness probe 就绪 存活 健康检查 状态",
+      },
+      token_quota: {
+        name: "AI Token 配额",
+        desc: "统计并限制 AI / 大模型路由的 Token 消耗额度",
+        keywords: "token_quota ai llm openai budget 配额 额度 大模型",
+      },
+      credential_pool: {
+        name: "上游密钥池",
+        desc: "轮换并自动注入多组上游 API Key，支持失效切换",
+        keywords: "credential_pool api key rotate failover openai llm 密钥池 轮换 大模型",
+      },
+      llm_router: {
+        name: "大模型路由 (LLM)",
+        desc: "按请求模型名称路由至对应上游并支持自动故障转移",
+        keywords: "llm_router ai openai claude model fallback 模型 路由 大模型 网关",
+      },
+      auto_ban: {
+        name: "恶意 IP 自动封禁",
+        desc: "自动统计触发频繁拦截的客户端并临时封禁 IP",
+        keywords: "auto_ban jail blocklist brute force 封禁 黑名单 拉黑 防护",
+      },
+      status_page: {
+        name: "服务状态页",
+        desc: "对外提供实时服务与上游健康状态展示页面",
+        keywords: "status_page uptime health dashboard 状态页 可用性 健康 展示",
+      },
+    },
     step: "执行步骤",
     statsPath: "路径",
     statsPathPlaceholder: "输入响应统计对应的路径",

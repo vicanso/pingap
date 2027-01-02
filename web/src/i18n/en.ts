@@ -104,6 +104,8 @@ export default {
   backToList: "Back to list",
   listFilterPlaceholder: "Filter by name, address, or value…",
   listFilterEmpty: "No matching entries",
+  sortBy: "Sort by",
+  sortDefault: "Default order",
   commandPalette: {
     placeholder: "Jump to a page, entity, or create action…",
     empty: "No matching results",
@@ -1800,7 +1802,7 @@ export default {
     pluginPlaceholder: "Select the plugin",
     category: "Category",
     categorySearchPlaceholder:
-      "Search plugin name or key (e.g. jwt, limit, cors)…",
+      "Search plugin name, description, or key (e.g. jwt, limit, cors)…",
     categoryEmpty: "No matching plugin category",
     groupAll: "All",
     groupAuth: "Auth & Security",
@@ -1811,6 +1813,213 @@ export default {
     showAllProPlugins: "Show all pro plugins ({{count}})",
     showSimplePluginsOnly: "Show common plugins only",
     proBadge: "Pro",
+    categoryMeta: {
+      stats: {
+        name: "Runtime Stats",
+        desc: "Expose process metrics and request statistics endpoint",
+        keywords: "stats metrics prometheus status monitor",
+      },
+      limit: {
+        name: "Rate & Concurrency Limit",
+        desc: "Throttle request rate or concurrent connections by key",
+        keywords: "rate limit throttle concurrency quota sliding window",
+      },
+      compression: {
+        name: "Response Compression",
+        desc: "Compress upstream responses with gzip, brotli, or zstd",
+        keywords: "gzip brotli br zstd compress encoding",
+      },
+      accept_encoding: {
+        name: "Accept-Encoding Rewrite",
+        desc: "Normalize or pin Accept-Encoding sent to upstreams",
+        keywords: "accept-encoding header gzip brotli zstd upstream",
+      },
+      admin: {
+        name: "Admin Console",
+        desc: "Serve the Web Admin UI, REST API, and MCP endpoint",
+        keywords: "admin ui api mcp console dashboard login totp",
+      },
+      directory: {
+        name: "Static Directory",
+        desc: "Serve local files, SPAs, precompressed assets, and indexes",
+        keywords: "static file spa html index download precompressed",
+      },
+      mock: {
+        name: "Mock Response",
+        desc: "Return synthetic status, headers, body, or artificial delay",
+        keywords: "mock stub fake delay latency test response",
+      },
+      request_id: {
+        name: "Request ID",
+        desc: "Generate or preserve a unique trace ID header per request",
+        keywords: "request id trace correlation uuid ulid x-request-id",
+      },
+      ip_restriction: {
+        name: "IP Restriction",
+        desc: "Allow or block client IPs and CIDR ranges",
+        keywords: "ip cidr allow deny allowlist blocklist acl",
+      },
+      ua_restriction: {
+        name: "User-Agent Filter",
+        desc: "Allow or block clients matching User-Agent patterns",
+        keywords: "user-agent ua bot crawler scraper regex",
+      },
+      ja4_restriction: {
+        name: "JA4 TLS Fingerprint",
+        desc: "Allow or block connections by TLS JA4 fingerprint",
+        keywords: "ja4 tls fingerprint bot mitigation security",
+      },
+      key_auth: {
+        name: "API Key Auth",
+        desc: "Authenticate requests via header or query API keys",
+        keywords: "api key token header query auth",
+      },
+      basic_auth: {
+        name: "Basic Auth",
+        desc: "Protect routes with HTTP Basic username and password",
+        keywords: "basic auth password user authorization htpasswd",
+      },
+      combined_auth: {
+        name: "HMAC Signature Auth",
+        desc: "Verify App ID, timestamp skew, and signature headers",
+        keywords: "combined hmac app id secret timestamp signature",
+      },
+      jwt: {
+        name: "JWT Auth",
+        desc: "Validate JSON Web Tokens from headers or cookies",
+        keywords: "jwt bearer token jwks auth claim",
+      },
+      cache: {
+        name: "HTTP Cache",
+        desc: "Cache upstream responses in memory or disk storage",
+        keywords: "cache ttl purge vary tinyufo file cache",
+      },
+      redirect: {
+        name: "URL Redirect",
+        desc: "Redirect HTTP to HTTPS, canonical hosts, or path rules",
+        keywords: "redirect 301 302 308 https canonical host rewrite",
+      },
+      ping: {
+        name: "Ping Endpoint",
+        desc: "Reply immediately with pong for liveness probes",
+        keywords: "ping pong healthcheck probe liveness",
+      },
+      response_headers: {
+        name: "Response Headers",
+        desc: "Add, set, or remove headers returned to the client",
+        keywords: "response header cors security hsts cache-control",
+      },
+      sub_filter: {
+        name: "Response Body Filter",
+        desc: "Search and replace strings or patterns in response bodies",
+        keywords: "sub_filter replace rewrite html body text",
+      },
+      referer_restriction: {
+        name: "Referer Restriction",
+        desc: "Prevent hotlinking by checking the Referer header",
+        keywords: "referer hotlink anti-leech domain allow deny",
+      },
+      image_optim: {
+        name: "Image Optimization",
+        desc: "Resize and re-encode PNG, JPEG, WebP, or AVIF on the fly",
+        keywords: "image optimize webp avif png jpeg resize quality",
+      },
+      csrf: {
+        name: "CSRF Protection",
+        desc: "Validate anti-CSRF tokens on state-changing requests",
+        keywords: "csrf xsrf cookie token security form",
+      },
+      cors: {
+        name: "CORS",
+        desc: "Configure cross-origin headers and preflight responses",
+        keywords: "cors cross-origin preflight options origin header",
+      },
+      traffic_splitting: {
+        name: "Traffic Splitting",
+        desc: "Route weighted traffic slices to canary upstreams",
+        keywords: "traffic splitting canary blue-green weight percentage",
+      },
+      geo_restriction: {
+        name: "GeoIP Restriction",
+        desc: "Allow or block requests based on country/region GeoIP",
+        keywords: "geo geoip country region allow deny mmdb",
+      },
+      forward_auth: {
+        name: "Forward Auth",
+        desc: "Delegate request authentication to an external auth service",
+        keywords: "forward auth sso authelia authentik oauth proxy",
+      },
+      request_headers: {
+        name: "Request Headers",
+        desc: "Add, override, or strip headers forwarded to upstreams",
+        keywords: "request header modify proxy x-forwarded",
+      },
+      uri_block: {
+        name: "URI Scanner Block",
+        desc: "Block suspicious paths, dotfiles, or traversal patterns",
+        keywords: "uri block waf scanner dotfiles traversal dry_run",
+      },
+      maintenance: {
+        name: "Maintenance Mode",
+        desc: "Serve a maintenance notice with Retry-After status",
+        keywords: "maintenance 503 downtime retry-after notice",
+      },
+      bandwidth_limit: {
+        name: "Bandwidth Limit",
+        desc: "Cap response throughput rate per connection or route",
+        keywords: "bandwidth throttle speed bytes rate download",
+      },
+      error_page: {
+        name: "Custom Error Page",
+        desc: "Replace upstream 4xx/5xx errors with branded pages",
+        keywords: "error page 404 500 502 503 custom html",
+      },
+      hmac_auth: {
+        name: "HMAC Request Auth",
+        desc: "Verify SHA-256/SHA-512 HMAC signatures on incoming calls",
+        keywords: "hmac sha256 sha512 webhook signature verify",
+      },
+      mirror: {
+        name: "Traffic Mirroring",
+        desc: "Shadow a sample of live traffic to a secondary upstream",
+        keywords: "mirror shadow copy clone traffic canary",
+      },
+      oidc: {
+        name: "OpenID Connect (OIDC)",
+        desc: "Authenticate browser sessions with an OIDC provider",
+        keywords: "oidc oauth2 sso keycloak okta auth0 google",
+      },
+      health: {
+        name: "Health Endpoint",
+        desc: "Expose local and upstream health status as JSON",
+        keywords: "health readiness liveness upstream json probe",
+      },
+      token_quota: {
+        name: "LLM Token Quota",
+        desc: "Track and enforce token budgets for AI/LLM routes",
+        keywords: "token quota ai llm openai budget rate usage",
+      },
+      credential_pool: {
+        name: "API Credential Pool",
+        desc: "Rotate and inject upstream API keys with failover",
+        keywords: "credential pool api key rotate failover openai llm",
+      },
+      llm_router: {
+        name: "LLM Model Router",
+        desc: "Route AI requests by model name with fallback upstreams",
+        keywords: "llm router openai claude model fallback gateway",
+      },
+      auto_ban: {
+        name: "Auto IP Ban",
+        desc: "Automatically ban abusive IPs that trigger repeated blocks",
+        keywords: "auto ban jail blocklist ips brute force",
+      },
+      status_page: {
+        name: "Public Status Page",
+        desc: "Serve a clean HTML/JSON service status page",
+        keywords: "status page uptime health dashboard public",
+      },
+    },
     step: "Plugin Step",
     statsPath: "Stats Path",
     statsPathPlaceholder: "Input the path for stats",

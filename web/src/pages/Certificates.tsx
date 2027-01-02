@@ -463,7 +463,7 @@ export default function Certificates() {
         names={certificates}
         values={values}
         columns={columns}
-        extraActions={hasLocalCa ? <LocalCaDownloadAction /> : undefined}
+        publicActions={hasLocalCa ? <LocalCaDownloadAction /> : undefined}
       />
     );
   }

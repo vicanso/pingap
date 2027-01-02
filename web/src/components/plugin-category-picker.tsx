@@ -99,7 +99,7 @@ export function PluginCategoryPicker({
   disabled,
   onChange,
 }: PluginCategoryPickerProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const pluginI18n = useI18n("plugin");
   const configData = useConfigState((state) => state.data);
   const explicitUiMode = useUiModeState((state) => state.explicitMode);
@@ -110,19 +110,34 @@ export function PluginCategoryPicker({
   const [showAllPro, setShowAllPro] = React.useState(false);
 
   const normalized = React.useMemo(() => {
+    const activeLanguage = i18n.resolvedLanguage ?? i18n.language;
+    void activeLanguage;
     return options.map((opt) => {
       const slug = getOptionValue(opt);
+      const localizedName = t(`plugin.categoryMeta.${slug}.name`, {
+        defaultValue: "",
+      });
+      const description = t(`plugin.categoryMeta.${slug}.desc`, {
+        defaultValue: "",
+      });
+      const keywords = t(`plugin.categoryMeta.${slug}.keywords`, {
+        defaultValue: "",
+      });
       const displayName =
-        opt.label && opt.label !== slug ? opt.label : pascal(slug);
+        opt.label && opt.label !== slug
+          ? opt.label
+          : localizedName || pascal(slug);
       const itemGroup = resolveGroup(slug);
       return {
         slug,
         displayName,
+        description,
+        keywords,
         group: itemGroup,
         isSimple: isSimplePluginCategory(slug),
       };
     });
-  }, [options]);
+  }, [options, t, i18n.language, i18n.resolvedLanguage]);
 
   const partitioned = React.useMemo(
     () =>
@@ -166,7 +181,9 @@ export function PluginCategoryPicker({
       }
       return (
         item.slug.toLowerCase().includes(q) ||
-        item.displayName.toLowerCase().includes(q)
+        item.displayName.toLowerCase().includes(q) ||
+        item.description.toLowerCase().includes(q) ||
+        item.keywords.toLowerCase().includes(q)
       );
     });
   }, [visiblePool, group, query]);
@@ -249,7 +266,7 @@ export function PluginCategoryPicker({
           {pluginI18n("categoryEmpty")}
         </div>
       ) : (
-        <div className="grid max-h-72 gap-2 overflow-y-auto overscroll-contain p-0.5 pr-1 sm:grid-cols-2 lg:grid-cols-3">
+        <div className="grid max-h-80 gap-2 overflow-y-auto overscroll-contain p-0.5 pr-1 sm:grid-cols-2 lg:grid-cols-3">
           {filtered.map((item) => {
             const selected = item.slug === value;
             return (
@@ -286,7 +303,15 @@ export function PluginCategoryPicker({
                       </Badge>
                     )}
                   </span>
-                  <span className="machine block truncate text-[11.5px] text-muted-foreground">
+                  {item.description && (
+                    <span
+                      className="mt-0.5 block truncate text-[11.5px] text-muted-foreground"
+                      title={item.description}
+                    >
+                      {item.description}
+                    </span>
+                  )}
+                  <span className="machine mt-0.5 block truncate text-[11px] text-muted-foreground/80">
                     {item.slug}
                   </span>
                 </span>
