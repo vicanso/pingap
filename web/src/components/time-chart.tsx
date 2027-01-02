@@ -100,6 +100,7 @@ export function TimeChart({
 }: TimeChartProps) {
   const [hovered, setHovered] = React.useState<number | null>(null);
   const [keyboardScrubbing, setKeyboardScrubbing] = React.useState(false);
+  const plotRef = React.useRef<HTMLDivElement>(null);
   const count = times.length;
   const lastIndex = Math.max(0, count - 1);
   // Not held to a floor of 1: a tenth of a request a second is a line,
@@ -116,20 +117,25 @@ export function TimeChart({
   const topPad = 6;
   const bottomPad = 2;
   const plotHeight = Math.max(1, height - topPad - bottomPad);
-  const x = (i: number) => (count > 1 ? (i / (count - 1)) * WIDTH : 0);
+  const x = (i: number) =>
+    count > 1 ? (i / (count - 1)) * WIDTH : WIDTH / 2;
   const y = (value: number) =>
     height - bottomPad - (value / scaleMax) * plotHeight;
   const points = (values: number[]) =>
     values.map((value, i) => `${x(i)},${y(value)}`).join(" ");
 
-  // Pointer events: a finger on a phone moves the reading as a mouse does.
+  // Pointer events: a finger on a phone moves or taps the reading as a mouse does.
   const onMove = (event: React.PointerEvent<HTMLDivElement>) => {
     const rect = event.currentTarget.getBoundingClientRect();
-    if (count < 2 || rect.width === 0) {
+    if (count === 0 || rect.width === 0) {
+      return;
+    }
+    setKeyboardScrubbing(false);
+    if (count === 1) {
+      setHovered(0);
       return;
     }
     const ratio = (event.clientX - rect.left) / rect.width;
-    setKeyboardScrubbing(false);
     setHovered(
       Math.min(count - 1, Math.max(0, Math.round(ratio * (count - 1)))),
     );
@@ -139,6 +145,25 @@ export function TimeChart({
     setHovered(null);
     setKeyboardScrubbing(false);
   };
+
+  React.useEffect(() => {
+    if (hovered === null) {
+      return;
+    }
+    const handlePointerDownOutside = (event: PointerEvent) => {
+      if (
+        plotRef.current &&
+        event.target instanceof Node &&
+        !plotRef.current.contains(event.target)
+      ) {
+        clearScrub();
+      }
+    };
+    document.addEventListener("pointerdown", handlePointerDownOutside);
+    return () => {
+      document.removeEventListener("pointerdown", handlePointerDownOutside);
+    };
+  }, [hovered]);
 
   const onKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
     if (count === 0) {
@@ -245,13 +270,19 @@ export function TimeChart({
           {format(scaleMax)}
         </span>
         <div
+          ref={plotRef}
           tabIndex={0}
           role="img"
           aria-label={ariaSummary}
           style={{ touchAction: "pan-y" }}
           className="relative touch-pan-y rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          onPointerDown={onMove}
           onPointerMove={onMove}
-          onPointerLeave={clearScrub}
+          onPointerLeave={(event) => {
+            if (event.pointerType === "mouse") {
+              clearScrub();
+            }
+          }}
           onPointerCancel={clearScrub}
           onBlur={clearScrub}
           onKeyDown={onKeyDown}
@@ -283,26 +314,66 @@ export function TimeChart({
               strokeDasharray="3 4"
               vectorEffect="non-scaling-stroke"
             />
-            {series.map((item) => (
-              <g key={item.key} className={item.className}>
-                {item.area && (
-                  <polygon
-                    points={`0,${height} ${points(item.values)} ${x(lastIndex)},${height}`}
-                    fill="currentColor"
-                    fillOpacity={0.08}
+            {series.map((item) => {
+              if (count === 1 && item.values.length === 1) {
+                const py = y(item.values[0]);
+                return (
+                  <g key={item.key} className={item.className}>
+                    {item.area && (
+                      <rect
+                        x={0}
+                        y={py}
+                        width={WIDTH}
+                        height={Math.max(0, height - py)}
+                        fill="currentColor"
+                        fillOpacity={0.08}
+                      />
+                    )}
+                    <line
+                      x1={0}
+                      x2={WIDTH}
+                      y1={py}
+                      y2={py}
+                      stroke="currentColor"
+                      strokeWidth={1.25}
+                      strokeDasharray={item.dashed ? "4 3" : "2 4"}
+                      strokeOpacity={0.55}
+                      vectorEffect="non-scaling-stroke"
+                    />
+                    <line
+                      x1={WIDTH / 2}
+                      x2={WIDTH / 2}
+                      y1={py}
+                      y2={py}
+                      stroke="currentColor"
+                      strokeWidth={6}
+                      strokeLinecap="round"
+                      vectorEffect="non-scaling-stroke"
+                    />
+                  </g>
+                );
+              }
+              return (
+                <g key={item.key} className={item.className}>
+                  {item.area && (
+                    <polygon
+                      points={`0,${height} ${points(item.values)} ${x(lastIndex)},${height}`}
+                      fill="currentColor"
+                      fillOpacity={0.08}
+                    />
+                  )}
+                  <polyline
+                    points={points(item.values)}
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth={1.5}
+                    strokeDasharray={item.dashed ? "4 3" : undefined}
+                    strokeLinejoin="round"
+                    vectorEffect="non-scaling-stroke"
                   />
-                )}
-                <polyline
-                  points={points(item.values)}
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth={1.5}
-                  strokeDasharray={item.dashed ? "4 3" : undefined}
-                  strokeLinejoin="round"
-                  vectorEffect="non-scaling-stroke"
-                />
-              </g>
-            ))}
+                </g>
+              );
+            })}
             {hovered !== null && (
               <line
                 x1={x(hovered)}
@@ -315,6 +386,11 @@ export function TimeChart({
             )}
           </svg>
         </div>
+        {count === 1 && times[0] && (
+          <div className="figure mt-1 flex items-center justify-center text-[11px] leading-4 text-muted-foreground">
+            <span>{formatPointTime(times[0], multiDay)}</span>
+          </div>
+        )}
         {count >= 2 && (
           <div className="figure mt-1 flex items-center justify-between text-[11px] leading-4 text-muted-foreground">
             <span>{formatPointTime(times[0], multiDay)}</span>
@@ -345,6 +421,8 @@ export function Sparkline({
 }) {
   const max = Math.max(0, ...values) || 1;
   const step = values.length > 1 ? width / (values.length - 1) : 0;
+  const singleY =
+    values.length === 1 ? height - (values[0] / max) * (height - 2) - 1 : 0;
   const points = values
     .map(
       (value, i) => `${i * step},${height - (value / max) * (height - 2) - 1}`,
@@ -358,14 +436,39 @@ export function Sparkline({
       style={{ width, maxWidth: "100%", height }}
       aria-hidden="true"
     >
-      <polyline
-        points={points}
-        fill="none"
-        stroke="currentColor"
-        strokeWidth={1.25}
-        strokeLinejoin="round"
-        vectorEffect="non-scaling-stroke"
-      />
+      {values.length === 1 ? (
+        <>
+          <line
+            x1={0}
+            x2={width}
+            y1={singleY}
+            y2={singleY}
+            stroke="currentColor"
+            strokeWidth={1}
+            strokeOpacity={0.45}
+            vectorEffect="non-scaling-stroke"
+          />
+          <line
+            x1={width / 2}
+            x2={width / 2}
+            y1={singleY}
+            y2={singleY}
+            stroke="currentColor"
+            strokeWidth={4}
+            strokeLinecap="round"
+            vectorEffect="non-scaling-stroke"
+          />
+        </>
+      ) : (
+        <polyline
+          points={points}
+          fill="none"
+          stroke="currentColor"
+          strokeWidth={1.25}
+          strokeLinejoin="round"
+          vectorEffect="non-scaling-stroke"
+        />
+      )}
     </svg>
   );
 }

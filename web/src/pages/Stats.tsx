@@ -381,7 +381,10 @@ export default function Stats() {
     snapshot?.latency_count,
   );
   const maxLatency = Math.max(0, ...(snapshot?.latency_max ?? [0]));
-  const p95Latency = Math.max(0, ...(snapshot?.latency_p95 ?? [0]));
+  const p95Latency = weightedAvg(
+    snapshot?.latency_p95,
+    snapshot?.latency_count,
+  );
   const totalPromptTokens = sum(snapshot?.llm_prompt_tokens);
   const totalCompletionTokens = sum(snapshot?.llm_completion_tokens);
   const totalLlmTokens = totalPromptTokens + totalCompletionTokens;

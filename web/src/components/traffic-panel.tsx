@@ -6,6 +6,8 @@ import { cn } from "@/lib/utils";
 import { goToLogin, STATS, STREAMS, UPSTREAMS } from "@/routers";
 import { Sparkline, TimeChart } from "@/components/time-chart";
 import { Card, CardContent } from "@/components/ui/card";
+import { Skeleton } from "@/components/ui/skeleton";
+import useConfigState from "@/states/config";
 import { formatBytes, useTrafficState } from "@/states/traffic";
 
 /** The buckets of the last minute: six of ten seconds. */
@@ -43,9 +45,13 @@ const weighted = (averages: number[], counts: number[]) => {
  */
 export function TrafficPanel() {
   const homeI18n = useI18n("home");
-  const [traffic, fetchTraffic] = useTrafficState(
-    useShallow((state) => [state.data, state.fetch]),
+  const [traffic, trafficInitialized, fetchTraffic] = useTrafficState(
+    useShallow((state) => [state.data, state.initialized, state.fetch]),
   );
+  const trafficEnabledConfigured = useConfigState(
+    (state) => state.data.basic?.traffic_enabled,
+  );
+  const [loadFailed, setLoadFailed] = React.useState(false);
 
   React.useEffect(() => {
     let stopped = false;
@@ -56,14 +62,24 @@ export function TrafficPanel() {
       if (stopped || document.hidden) {
         return;
       }
-      fetchTraffic().catch((err: { status?: number }) => {
-        if (err?.status === 401) {
-          stopped = true;
-          goToLogin();
-        }
-        // Anything else - an older process without the endpoint - leaves
-        // the panel out rather than showing an error on the home page.
-      });
+      fetchTraffic()
+        .then(() => {
+          if (!stopped) {
+            setLoadFailed(false);
+          }
+        })
+        .catch((err: { status?: number }) => {
+          if (err?.status === 401) {
+            stopped = true;
+            goToLogin();
+            return;
+          }
+          // Anything else - an older process without the endpoint - leaves
+          // the panel out rather than showing an error on the home page.
+          if (!stopped) {
+            setLoadFailed(true);
+          }
+        });
     };
     refresh();
     const timer = setInterval(refresh, 10_000);
@@ -74,6 +90,41 @@ export function TrafficPanel() {
       document.removeEventListener("visibilitychange", refresh);
     };
   }, [fetchTraffic]);
+
+  if (!trafficInitialized) {
+    if (trafficEnabledConfigured === false || loadFailed) {
+      return null;
+    }
+    return (
+      <section className="mt-4 space-y-3" aria-hidden="true">
+        <div className="flex items-center justify-between gap-2">
+          <Skeleton className="h-4 w-56" />
+          <Skeleton className="h-4 w-24" />
+        </div>
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+          {[0, 1].map((idx) => (
+            <Card key={idx} className="border-border">
+              <CardContent className="flex flex-col gap-3 p-4 sm:p-5">
+                <div className="space-y-2">
+                  <Skeleton className="h-3.5 w-28" />
+                  <Skeleton className="h-6 w-36" />
+                </div>
+                <Skeleton className="h-3.5 w-44" />
+                <Skeleton className="h-[140px] w-full" />
+              </CardContent>
+            </Card>
+          ))}
+        </div>
+        <Card className="border-border">
+          <CardContent className="space-y-2.5 p-4 sm:p-5">
+            <Skeleton className="h-4 w-full" />
+            <Skeleton className="h-8 w-full" />
+            <Skeleton className="h-4 w-2/3" />
+          </CardContent>
+        </Card>
+      </section>
+    );
+  }
 
   if (!traffic || traffic.enabled === false) {
     return null;
@@ -310,8 +361,8 @@ export function TrafficPanel() {
       {sectionHeader}
 
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-        <Card className="border-border">
-          <CardContent className="flex flex-col gap-3 p-4 sm:p-5">
+        <Card className="flex flex-col border-border">
+          <CardContent className="flex flex-1 flex-col justify-between gap-3 p-4 sm:p-5">
             <div className="flex flex-wrap items-start justify-between gap-2">
               <div className="min-w-0">
                 <div className="text-xs font-medium text-muted-foreground">
@@ -394,42 +445,20 @@ export function TrafficPanel() {
           </CardContent>
         </Card>
 
-        <Card className="border-border">
-          <CardContent className="flex flex-col gap-3 p-4 sm:p-5">
-            <div className="min-w-0">
+        <Card className="flex flex-col border-border">
+          <CardContent className="flex flex-1 flex-col justify-between gap-3 p-4 sm:p-5">
+            <div className="flex flex-wrap items-baseline justify-between gap-2">
               <div className="text-xs font-medium text-muted-foreground">
                 {homeI18n("trafficLatency")}
               </div>
-              <div className="mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs">
-                <span className="inline-flex items-center gap-1.5">
-                  <span className="inline-block h-0.5 w-2.5 bg-chart-1 dark:bg-chart-2" />
-                  <span className="text-muted-foreground">
-                    {homeI18n("trafficAverage")}
-                  </span>
-                  <span className="machine font-semibold text-foreground">
-                    {recentTimed ? formatMs(recentLatencyAvg) : "—"}
+              {upstreamTimedTotal > 0 && (
+                <span className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
+                  <span>{homeI18n("trafficUpstreamWait")}</span>
+                  <span className="machine font-medium text-foreground">
+                    {formatMs(upstreamWaitAvg)}
                   </span>
                 </span>
-                <span className="text-border">·</span>
-                <span className="inline-flex items-center gap-1.5">
-                  <span className="inline-block h-0.5 w-2.5 bg-chart-3 dark:bg-chart-1" />
-                  <span className="text-muted-foreground">p95</span>
-                  <span className="machine font-semibold text-foreground">
-                    {recentTimed ? formatMs(recentLatencyP95) : "—"}
-                  </span>
-                </span>
-                {upstreamTimedTotal > 0 && (
-                  <>
-                    <span className="text-border">·</span>
-                    <span className="inline-flex items-center gap-1.5 text-muted-foreground">
-                      <span>{homeI18n("trafficUpstreamWait")}</span>
-                      <span className="machine font-medium text-foreground">
-                        {formatMs(upstreamWaitAvg)}
-                      </span>
-                    </span>
-                  </>
-                )}
-              </div>
+              )}
             </div>
             <TimeChart
               title={homeI18n("trafficLatency")}
@@ -484,7 +513,7 @@ export function TrafficPanel() {
                         <span className="figure shrink-0 text-[13px] font-medium text-card-foreground">
                           {formatRate(upstream.rate)}{" "}
                           <span className="text-[11.5px] font-normal text-muted-foreground">
-                            {homeI18n("trafficRate")}
+                            {homeI18n("trafficRateUnit")}
                           </span>
                         </span>
                       </div>
