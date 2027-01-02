@@ -23,6 +23,7 @@ export default {
   removeTips: "The config can't be recovered",
   confirm: "Confirm",
   cancel: "Cancel",
+  retry: "Retry",
   restartRequiredBadge: "Restart required",
   clearSearch: "Clear search",
   helpLabel: "Help",
@@ -564,6 +565,8 @@ export default {
   },
   header: {
     live: "Live",
+    offline: "Offline",
+    offlineTips: "Cannot reach Pingap admin API",
     active: "active",
     concurrency: "Concurrency",
     memory: "Mem",

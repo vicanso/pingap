@@ -262,8 +262,11 @@ export default function Cache() {
   const pluginParam = searchParams.get("plugin") || "";
 
   const [status, setStatus] = React.useState<CacheStatusResponse | null>(null);
+  const [statusError, setStatusError] = React.useState<string | null>(null);
   const [loadingStatus, setLoadingStatus] = React.useState(true);
   const [autoRefresh, setAutoRefresh] = React.useState(false);
+  const mountedRef = React.useRef(true);
+  const inFlightStatusRef = React.useRef(false);
   const tabParam = searchParams.get("tab");
   const activeTab: "probe" | "purge" = tabParam === "purge" ? "purge" : "probe";
 
@@ -323,50 +326,60 @@ export default function Cache() {
     [setSearchParams],
   );
 
-  const fetchStatus = React.useCallback(async () => {
-    setLoadingStatus(true);
-    try {
-      const res = await request.get<CacheStatusResponse>("/cache/status");
-      setStatus(res.data);
-    } catch (err) {
-      toast.error(cacheI18n("fetchStatusFail"), {
-        description: formatError(err),
-      });
-    } finally {
-      setLoadingStatus(false);
-    }
-  }, [cacheI18n]);
-
   React.useEffect(() => {
-    let active = true;
-    const loadInitial = async () => {
-      await Promise.resolve();
-      if (!active) {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const fetchStatus = React.useCallback(
+    async (options?: { silent?: boolean }) => {
+      const silent = Boolean(options?.silent);
+      if ((silent && document.hidden) || inFlightStatusRef.current) {
         return;
       }
-      setLoadingStatus(true);
+      inFlightStatusRef.current = true;
+      if (!silent) {
+        setLoadingStatus(true);
+      }
       try {
         const res = await request.get<CacheStatusResponse>("/cache/status");
-        if (active) {
+        if (mountedRef.current) {
           setStatus(res.data);
+          setStatusError(null);
         }
       } catch (err) {
-        if (active) {
-          toast.error(cacheI18n("fetchStatusFail"), {
-            description: formatError(err),
-          });
+        const msg = formatError(err);
+        if (mountedRef.current) {
+          setStatusError(msg);
+          if (!silent) {
+            toast.error(cacheI18n("fetchStatusFail"), {
+              description: msg,
+            });
+          }
         }
       } finally {
-        if (active) {
+        inFlightStatusRef.current = false;
+        if (mountedRef.current && !silent) {
           setLoadingStatus(false);
         }
       }
-    };
-    void loadInitial();
+    },
+    [cacheI18n],
+  );
+
+  React.useEffect(() => {
+    let active = true;
+    void Promise.resolve().then(() => {
+      if (active) {
+        void fetchStatus();
+      }
+    });
     return () => {
       active = false;
     };
-  }, [cacheI18n]);
+  }, [fetchStatus]);
 
   React.useEffect(() => {
     if (!status || !pluginParam) {
@@ -418,10 +431,17 @@ export default function Cache() {
     if (!autoRefresh) {
       return;
     }
-    const timer = window.setInterval(() => {
-      void fetchStatus();
-    }, 5000);
-    return () => window.clearInterval(timer);
+    const tick = () => {
+      if (!document.hidden) {
+        void fetchStatus({ silent: true });
+      }
+    };
+    const timer = window.setInterval(tick, 5000);
+    document.addEventListener("visibilitychange", tick);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", tick);
+    };
   }, [autoRefresh, fetchStatus]);
 
   const pluginOptions = React.useMemo(
@@ -717,7 +737,38 @@ export default function Cache() {
           </Card>
         )}
 
-        {showEmptyGuide ? (
+        {!status && statusError ? (
+          <Card className="border-down/40 bg-down/5">
+            <CardContent className="flex flex-col items-start justify-between gap-4 p-5 sm:flex-row sm:items-center">
+              <div className="flex min-w-0 items-start gap-3">
+                <ShieldAlert className="mt-0.5 size-5 shrink-0 text-down" />
+                <div className="min-w-0 space-y-1 text-sm">
+                  <p className="font-medium text-foreground">
+                    {cacheI18n("fetchStatusFail")}
+                  </p>
+                  <p className="break-words text-xs text-muted-foreground">
+                    {statusError}
+                  </p>
+                </div>
+              </div>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="shrink-0 cursor-pointer gap-1.5"
+                disabled={loadingStatus}
+                onClick={() => void fetchStatus()}
+              >
+                {loadingStatus ? (
+                  <LoaderCircle className="size-3.5 animate-spin" />
+                ) : (
+                  <RefreshCw className="size-3.5" />
+                )}
+                {i18n("retry")}
+              </Button>
+            </CardContent>
+          </Card>
+        ) : showEmptyGuide ? (
           <Card className="border-border">
             <CardContent className="flex flex-col items-start justify-between gap-4 p-6 sm:flex-row sm:items-center">
               <div className="min-w-0 space-y-1">
@@ -751,6 +802,26 @@ export default function Cache() {
               )}
             </CardHeader>
             <CardContent className="p-0">
+              {statusError && (
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-down/30 bg-down/5 px-4 py-2 text-xs">
+                  <div className="flex min-w-0 items-center gap-2 text-down">
+                    <ShieldAlert className="size-3.5 shrink-0" />
+                    <span className="min-w-0 truncate" title={statusError}>
+                      {cacheI18n("fetchStatusFail")}: {statusError}
+                    </span>
+                  </div>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="h-6 cursor-pointer px-2 text-xs"
+                    disabled={loadingStatus}
+                    onClick={() => void fetchStatus()}
+                  >
+                    {i18n("retry")}
+                  </Button>
+                </div>
+              )}
               {loadingStatus && !status ? (
                 <Loading className="p-5" />
               ) : !status || status.backends.length === 0 ? (

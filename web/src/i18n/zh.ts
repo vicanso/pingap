@@ -22,6 +22,7 @@ export default {
   removeTips: "配置删除后无法恢复",
   confirm: "确定",
   cancel: "取消",
+  retry: "重试",
   restartRequiredBadge: "需重启",
   clearSearch: "清空搜索",
   helpLabel: "帮助",
@@ -543,6 +544,8 @@ export default {
   },
   header: {
     live: "运行中",
+    offline: "已离线",
+    offlineTips: "无法连接 Pingap 管理接口",
     active: "并发",
     concurrency: "并发",
     memory: "内存",

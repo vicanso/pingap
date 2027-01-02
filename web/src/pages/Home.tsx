@@ -172,8 +172,8 @@ export default function Home() {
         state.getCertificateInfos,
       ]),
     );
-  const [basicInfo, fetchBasicInfo] = useBasicState(
-    useShallow((state) => [state.data, state.fetch]),
+  const [basicInfo, basicInitialized, fetchBasicInfo] = useBasicState(
+    useShallow((state) => [state.data, state.initialized, state.fetch]),
   );
   const explicitUiMode = useUiModeState((state) => state.explicitMode);
   const uiMode = resolveEffectiveUiMode(explicitUiMode, config);
@@ -264,18 +264,30 @@ export default function Home() {
   // Allow polling when admin auth is disabled or when a login token exists.
   React.useEffect(() => {
     let stopped = false;
+    let inFlight = false;
     const canPoll =
       !(basicInfo.admin_auth_enabled ?? true) || Boolean(getLoginToken());
     const refresh = () => {
-      if (stopped || document.hidden || !canPoll) {
+      if (
+        !basicInitialized ||
+        stopped ||
+        inFlight ||
+        document.hidden ||
+        !canPoll
+      ) {
         return;
       }
-      fetchBasicInfo().catch((err: { status?: number }) => {
-        if (err?.status === 401) {
-          stopped = true;
-          goToLogin();
-        }
-      });
+      inFlight = true;
+      fetchBasicInfo()
+        .catch((err: { status?: number }) => {
+          if (err?.status === 401) {
+            stopped = true;
+            goToLogin();
+          }
+        })
+        .finally(() => {
+          inFlight = false;
+        });
     };
     const timer = setInterval(refresh, 5000);
     document.addEventListener("visibilitychange", refresh);
@@ -284,7 +296,7 @@ export default function Home() {
       clearInterval(timer);
       document.removeEventListener("visibilitychange", refresh);
     };
-  }, [fetchBasicInfo, basicInfo.admin_auth_enabled]);
+  }, [basicInitialized, fetchBasicInfo, basicInfo.admin_auth_enabled]);
 
   useAsync(async () => {
     try {

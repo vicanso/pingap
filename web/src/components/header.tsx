@@ -17,7 +17,8 @@ import {
   Layers,
   SlidersHorizontal,
 } from "lucide-react";
-import { goToConfig, goToLogin } from "@/routers";
+import { HOME, goToConfig, goToLogin } from "@/routers";
+import { useLocation } from "react-router-dom";
 import { getLoginToken, removeLoginToken } from "@/states/token";
 import { useTheme } from "@/components/theme-provider";
 import { Button } from "@/components/ui/button";
@@ -98,14 +99,17 @@ export function MainHeader({
   const [base64Data, setBase64Data] = React.useState("");
   const [restartDialogOpen, setRestartDialogOpen] = React.useState(false);
 
-  const [restart, fetchBasicInfo, basicInfo, initialized] = useBasicState(
-    useShallow((state) => [
-      state.restart,
-      state.fetch,
-      state.data,
-      state.initialized,
-    ]),
-  );
+  const [restart, fetchBasicInfo, basicInfo, initialized, offline, lastError] =
+    useBasicState(
+      useShallow((state) => [
+        state.restart,
+        state.fetch,
+        state.data,
+        state.initialized,
+        state.offline,
+        state.lastError,
+      ]),
+    );
   const [
     configData,
     pendingRestart,
@@ -139,14 +143,55 @@ export function MainHeader({
     prevStartTimeRef.current = currentStartTime;
   }, [basicInfo.start_time, clearPendingRestart]);
 
+  const { pathname } = useLocation();
+  React.useEffect(() => {
+    if (!initialized || pathname === HOME) {
+      return;
+    }
+    const canPoll =
+      !(basicInfo.admin_auth_enabled ?? true) || Boolean(getLoginToken());
+    if (!canPoll) {
+      return;
+    }
+    let stopped = false;
+    let inFlight = false;
+    const heartbeat = () => {
+      if (stopped || inFlight || document.hidden) {
+        return;
+      }
+      inFlight = true;
+      fetchBasicInfo()
+        .catch((err: { status?: number }) => {
+          if (err?.status === 401) {
+            stopped = true;
+            goToLogin();
+          }
+        })
+        .finally(() => {
+          inFlight = false;
+        });
+    };
+    const timer = window.setInterval(heartbeat, 15_000);
+    document.addEventListener("visibilitychange", heartbeat);
+    return () => {
+      stopped = true;
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", heartbeat);
+    };
+  }, [initialized, pathname, basicInfo.admin_auth_enabled, fetchBasicInfo]);
+
   // Uptime is derived from a fixed start_time, so it only advances if something
   // re-renders. The dashboard polls /basic every 5s; every other page would
   // otherwise freeze this readout, which is worse than not showing it.
+  // Stop ticking when the process is unreachable.
   const [, setTick] = React.useState(0);
   React.useEffect(() => {
+    if (offline) {
+      return;
+    }
     const timer = setInterval(() => setTick((n) => n + 1), 30_000);
     return () => clearInterval(timer);
-  }, []);
+  }, [offline]);
 
   const handleAes = async () => {
     const secret = aesData.key;
@@ -287,12 +332,29 @@ export function MainHeader({
   // Proof of life, on every page. While you are half-way through editing an
   // upstream the one thing worth keeping on screen is that the process is
   // still up and still taking traffic.
-  const uptime = formatUptime(basicInfo.start_time);
-  const liveReadout = initialized && basicInfo.start_time > 0 && (
-    <div className="figure flex min-w-0 items-center gap-1.5 overflow-hidden rounded-full border border-border/75 bg-card/85 px-2 py-1 text-[12px] text-muted-foreground xl:gap-2 xl:px-2.5 dark:rounded-md dark:border-transparent dark:bg-transparent dark:px-1">
-      <span className="inline-flex size-1.5 shrink-0 rounded-full bg-ok" />
-      <span className="shrink-0 whitespace-nowrap font-medium text-ok dark:text-foreground">
-        {t("header.live")}
+  const showLiveMetrics = initialized && basicInfo.start_time > 0 && !offline;
+  const uptime = showLiveMetrics ? formatUptime(basicInfo.start_time) : "";
+  const offlineTitle = lastError
+    ? `${t("header.offlineTips")}: ${lastError}`
+    : t("header.offlineTips");
+  const liveReadout = ((initialized && basicInfo.start_time > 0) || offline) && (
+    <div
+      title={offline ? offlineTitle : undefined}
+      className="figure flex min-w-0 items-center gap-1.5 overflow-hidden rounded-full border border-border/75 bg-card/85 px-2 py-1 text-[12px] text-muted-foreground xl:gap-2 xl:px-2.5 dark:rounded-md dark:border-transparent dark:bg-transparent dark:px-1"
+    >
+      <span
+        className={cn(
+          "inline-flex size-1.5 shrink-0 rounded-full",
+          offline ? "bg-down" : "bg-ok",
+        )}
+      />
+      <span
+        className={cn(
+          "shrink-0 whitespace-nowrap font-medium",
+          offline ? "text-down" : "text-ok dark:text-foreground",
+        )}
+      >
+        {offline ? t("header.offline") : t("header.live")}
       </span>
       {basicInfo.pid && (
         <>
@@ -305,39 +367,43 @@ export function MainHeader({
           </span>
         </>
       )}
-      <span className="hidden shrink-0 text-border sm:inline">·</span>
-      <span className="hidden shrink-0 whitespace-nowrap sm:inline">
-        {t("header.concurrency")}{" "}
-        <strong className="machine font-medium text-foreground">
-          {basicInfo.processing.toLocaleString()}
-        </strong>
-      </span>
-      {basicInfo.memory && (
+      {showLiveMetrics && (
         <>
-          <span className="hidden shrink-0 text-border xl:inline">·</span>
-          <span
-            className="hidden max-w-[140px] shrink-0 truncate whitespace-nowrap xl:inline"
-            title={basicInfo.memory}
-          >
-            {t("header.memory")}{" "}
+          <span className="hidden shrink-0 text-border sm:inline">·</span>
+          <span className="hidden shrink-0 whitespace-nowrap sm:inline">
+            {t("header.concurrency")}{" "}
             <strong className="machine font-medium text-foreground">
-              {basicInfo.memory}
+              {basicInfo.processing.toLocaleString()}
             </strong>
           </span>
-        </>
-      )}
-      {uptime && (
-        <>
-          <span className="hidden shrink-0 text-border 2xl:inline">·</span>
-          <span
-            className="hidden max-w-[120px] shrink-0 truncate whitespace-nowrap 2xl:inline"
-            title={uptime}
-          >
-            {t("header.uptime")}{" "}
-            <strong className="machine font-medium text-foreground">
-              {uptime}
-            </strong>
-          </span>
+          {basicInfo.memory && (
+            <>
+              <span className="hidden shrink-0 text-border xl:inline">·</span>
+              <span
+                className="hidden max-w-[140px] shrink-0 truncate whitespace-nowrap xl:inline"
+                title={basicInfo.memory}
+              >
+                {t("header.memory")}{" "}
+                <strong className="machine font-medium text-foreground">
+                  {basicInfo.memory}
+                </strong>
+              </span>
+            </>
+          )}
+          {uptime && (
+            <>
+              <span className="hidden shrink-0 text-border 2xl:inline">·</span>
+              <span
+                className="hidden max-w-[120px] shrink-0 truncate whitespace-nowrap 2xl:inline"
+                title={uptime}
+              >
+                {t("header.uptime")}{" "}
+                <strong className="machine font-medium text-foreground">
+                  {uptime}
+                </strong>
+              </span>
+            </>
+          )}
         </>
       )}
     </div>

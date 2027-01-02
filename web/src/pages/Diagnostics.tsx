@@ -331,6 +331,7 @@ function buildCurlCommand(entry: LiveRequestEntry): string {
 }
 
 export default function Diagnostics() {
+  const i18n = useI18n();
   const diagI18n = useI18n("diagnostics");
   const isMobile = useIsMobile();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -617,8 +618,15 @@ export default function Diagnostics() {
         ) {
           return;
         }
+        const status = (err as { status?: number })?.status;
+        if (status === 401) {
+          removeLoginToken();
+          goToLogin();
+          return;
+        }
         setLiveStreamState("error");
         setLiveStreamError(formatError(err));
+        return;
       }
 
       try {
@@ -789,41 +797,29 @@ export default function Diagnostics() {
   const [loadingEvents, setLoadingEvents] = React.useState(false);
   const [eventsLoaded, setEventsLoaded] = React.useState(false);
   const [events, setEvents] = React.useState<RecentEventItem[]>([]);
-
-  const fetchEvents = React.useCallback(async () => {
-    setLoadingEvents(true);
-    try {
-      const res = await request.get<{ events: RecentEventItem[] }>(
-        "/debug/events",
-        {
-          params: {
-            kind: kindFilter === "all" ? "" : kindFilter,
-            limit: 200,
-          },
-        },
-      );
-      setEvents(res.data.events || []);
-    } catch (err) {
-      toast.error(diagI18n("eventsFetchFail"), {
-        description: formatError(err),
-      });
-    } finally {
-      setEventsLoaded(true);
-      setLoadingEvents(false);
-    }
-  }, [kindFilter, diagI18n]);
+  const [eventsError, setEventsError] = React.useState<string | null>(null);
+  const eventsMountedRef = React.useRef(true);
+  const eventsInFlightRef = React.useRef(false);
+  const eventsReqSeqRef = React.useRef(0);
 
   React.useEffect(() => {
-    if (activeTab !== "events") {
-      return;
-    }
-    let active = true;
-    const loadInitial = async () => {
-      await Promise.resolve();
-      if (!active) {
+    eventsMountedRef.current = true;
+    return () => {
+      eventsMountedRef.current = false;
+    };
+  }, []);
+
+  const fetchEvents = React.useCallback(
+    async (options?: { silent?: boolean }) => {
+      const silent = Boolean(options?.silent);
+      if (silent && (document.hidden || eventsInFlightRef.current)) {
         return;
       }
-      setLoadingEvents(true);
+      const reqId = ++eventsReqSeqRef.current;
+      eventsInFlightRef.current = true;
+      if (!silent) {
+        setLoadingEvents(true);
+      }
       try {
         const res = await request.get<{ events: RecentEventItem[] }>(
           "/debug/events",
@@ -834,36 +830,70 @@ export default function Diagnostics() {
             },
           },
         );
-        if (active) {
+        if (eventsMountedRef.current && reqId === eventsReqSeqRef.current) {
           setEvents(res.data.events || []);
+          setEventsError(null);
         }
       } catch (err) {
-        if (active) {
+        if (!eventsMountedRef.current || reqId !== eventsReqSeqRef.current) {
+          return;
+        }
+        const status = (err as { status?: number })?.status;
+        if (status === 401) {
+          removeLoginToken();
+          goToLogin();
+          return;
+        }
+        const msg = formatError(err);
+        setEventsError(msg);
+        if (!silent) {
           toast.error(diagI18n("eventsFetchFail"), {
-            description: formatError(err),
+            description: msg,
           });
         }
       } finally {
-        if (active) {
+        eventsInFlightRef.current = false;
+        if (eventsMountedRef.current && reqId === eventsReqSeqRef.current) {
           setEventsLoaded(true);
-          setLoadingEvents(false);
+          if (!silent) {
+            setLoadingEvents(false);
+          }
         }
       }
-    };
-    void loadInitial();
+    },
+    [kindFilter, diagI18n],
+  );
+
+  React.useEffect(() => {
+    if (activeTab !== "events") {
+      return;
+    }
+    let active = true;
+    void Promise.resolve().then(() => {
+      if (active) {
+        void fetchEvents();
+      }
+    });
     return () => {
       active = false;
     };
-  }, [activeTab, kindFilter, diagI18n]);
+  }, [activeTab, fetchEvents]);
 
   React.useEffect(() => {
     if (!autoRefresh || activeTab !== "events") {
       return;
     }
-    const id = window.setInterval(() => {
-      void fetchEvents();
-    }, 5000);
-    return () => window.clearInterval(id);
+    const tick = () => {
+      if (!document.hidden) {
+        void fetchEvents({ silent: true });
+      }
+    };
+    const id = window.setInterval(tick, 5000);
+    document.addEventListener("visibilitychange", tick);
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener("visibilitychange", tick);
+    };
   }, [autoRefresh, activeTab, fetchEvents]);
 
   // Banned IPs state
@@ -1924,7 +1954,7 @@ export default function Diagnostics() {
                   variant="outline"
                   className="h-8 cursor-pointer gap-1.5 text-xs"
                   disabled={loadingEvents}
-                  onClick={fetchEvents}
+                  onClick={() => void fetchEvents()}
                 >
                   <RefreshCw
                     className={`h-3.5 w-3.5 ${loadingEvents ? "animate-spin" : ""}`}
@@ -1934,8 +1964,53 @@ export default function Diagnostics() {
               </div>
             </CardHeader>
             <CardContent className="p-0">
+              {eventsError && events.length > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-down/30 bg-down/5 px-4 py-2 text-xs">
+                  <div className="flex min-w-0 items-center gap-2 text-down">
+                    <ShieldAlert className="size-3.5 shrink-0" />
+                    <span className="min-w-0 truncate" title={eventsError}>
+                      {diagI18n("eventsFetchFail")}: {eventsError}
+                    </span>
+                  </div>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="h-6 cursor-pointer px-2 text-xs"
+                    disabled={loadingEvents}
+                    onClick={() => void fetchEvents()}
+                  >
+                    {i18n("retry")}
+                  </Button>
+                </div>
+              )}
               {!eventsLoaded || (loadingEvents && events.length === 0) ? (
                 <Loading className="p-5" />
+              ) : eventsError && events.length === 0 ? (
+                <div className="flex flex-col items-center justify-center gap-3 px-5 py-8 text-center">
+                  <ShieldAlert className="size-5 text-down" />
+                  <div className="space-y-1 text-sm">
+                    <p className="font-medium text-foreground">
+                      {diagI18n("eventsFetchFail")}
+                    </p>
+                    <p className="break-words text-xs text-muted-foreground">
+                      {eventsError}
+                    </p>
+                  </div>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="cursor-pointer gap-1.5"
+                    disabled={loadingEvents}
+                    onClick={() => void fetchEvents()}
+                  >
+                    <RefreshCw
+                      className={`h-3.5 w-3.5 ${loadingEvents ? "animate-spin" : ""}`}
+                    />
+                    {i18n("retry")}
+                  </Button>
+                </div>
               ) : events.length === 0 ? (
                 <div className="py-8 text-center text-sm text-muted-foreground">
                   {diagI18n("noEvents")}

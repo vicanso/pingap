@@ -1,4 +1,6 @@
+import HTTPError from "@/helpers/http-error";
 import request from "@/helpers/request";
+import { formatError } from "@/helpers/util";
 import { create } from "zustand";
 
 interface UpstreamHealthyStatus {
@@ -110,6 +112,9 @@ interface AbnormalExit {
 interface ConfigState {
   data: BasicInfo;
   initialized: boolean;
+  offline: boolean;
+  lastError: string;
+  setOffline: (offline: boolean, lastError?: string) => void;
   fetch: (totpCode?: string, interactive?: boolean) => Promise<BasicInfo>;
   restart: () => Promise<void>;
 }
@@ -145,6 +150,14 @@ const useBasicState = create<ConfigState>()((set) => ({
     restart_unsupported: "",
   },
   initialized: false,
+  offline: false,
+  lastError: "",
+  setOffline: (offline: boolean, lastError = "") => {
+    set({
+      offline,
+      lastError: offline ? lastError : "",
+    });
+  },
   fetch: async (totpCode?: string, interactive?: boolean) => {
     const trimmedTotp = totpCode?.trim();
     const headers: Record<string, string> = {};
@@ -154,15 +167,28 @@ const useBasicState = create<ConfigState>()((set) => ({
     if (interactive) {
       headers["X-Pingap-Totp-Interactive"] = "true";
     }
-    const { data } = await request.get<BasicInfo>(
-      "/basic",
-      Object.keys(headers).length > 0 ? { headers } : undefined,
-    );
-    set({
-      initialized: true,
-      data,
-    });
-    return data;
+    try {
+      const { data } = await request.get<BasicInfo>(
+        "/basic",
+        Object.keys(headers).length > 0 ? { headers } : undefined,
+      );
+      set({
+        initialized: true,
+        data,
+        offline: false,
+        lastError: "",
+      });
+      return data;
+    } catch (err) {
+      const status = (err as HTTPError | { status?: number })?.status;
+      if (status !== 401) {
+        set({
+          offline: true,
+          lastError: formatError(err),
+        });
+      }
+      throw err;
+    }
   },
   restart: async () => {
     // Answered when the new process has reported ready, or when it is
