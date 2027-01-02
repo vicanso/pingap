@@ -18,6 +18,7 @@ interface CombinedAuth {
 interface CombinedAuthRow extends CombinedAuth {
   id: string;
   ipText: string;
+  deviationText: string;
 }
 
 interface CombinedAuthsProps extends Omit<
@@ -31,14 +32,18 @@ interface CombinedAuthsProps extends Omit<
 }
 
 function buildAuthRows(defaultValue: CombinedAuth[]): CombinedAuthRow[] {
-  const rows = defaultValue.map((item) => ({
-    id: random(),
-    app_id: item.app_id || "",
-    ip_list: item.ip_list || [],
-    ipText: (item.ip_list || []).join(","),
-    secret: item.secret || "",
-    deviation: item.deviation ?? 10,
-  }));
+  const rows = defaultValue.map((item) => {
+    const deviation = item.deviation ?? 10;
+    return {
+      id: random(),
+      app_id: item.app_id || "",
+      ip_list: item.ip_list || [],
+      ipText: (item.ip_list || []).join(","),
+      secret: item.secret || "",
+      deviation,
+      deviationText: String(deviation),
+    };
+  });
   if (rows.length === 0) {
     rows.push({
       id: random(),
@@ -47,6 +52,7 @@ function buildAuthRows(defaultValue: CombinedAuth[]): CombinedAuthRow[] {
       ipText: "",
       secret: "",
       deviation: 10,
+      deviationText: "10",
     });
   }
   return rows;
@@ -73,17 +79,25 @@ export const CombinedAuths = React.forwardRef<
       setInputs(next);
       const out: CombinedAuth[] = [];
       next.forEach((item) => {
-        if (!item.app_id || !item.secret) {
+        const appId = item.app_id.trim();
+        const secret = item.secret.trim();
+        if (!appId || !secret) {
           return;
         }
         out.push({
-          app_id: item.app_id,
+          app_id: appId,
           ip_list: item.ip_list,
-          secret: item.secret,
+          secret,
           deviation: item.deviation,
         });
       });
       onValueChange(out);
+    };
+
+    const preventEnterSubmit = (e: React.KeyboardEvent<HTMLInputElement>) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+      }
     };
 
     const updateRow = (
@@ -112,6 +126,7 @@ export const CombinedAuths = React.forwardRef<
           ipText: "",
           secret: "",
           deviation: 10,
+          deviationText: "10",
         },
       ]);
     };
@@ -129,6 +144,7 @@ export const CombinedAuths = React.forwardRef<
             ipText: "",
             secret: "",
             deviation: 10,
+            deviationText: "10",
           },
         ];
         commit(cleared);
@@ -141,14 +157,17 @@ export const CombinedAuths = React.forwardRef<
     return (
       <div className={cn("space-y-3", className)} ref={ref} {...props}>
         {inputs.map((item, index) => {
+          const trimmedAppId = item.app_id.trim();
+          const trimmedSecret = item.secret.trim();
           const hasAnyInput = Boolean(
-            item.app_id ||
-            item.secret ||
-            item.ipText ||
-            item.deviation !== 10 ||
+            trimmedAppId ||
+            trimmedSecret ||
+            item.ipText.trim() ||
+            item.deviationText.trim() !== "10" ||
             inputs.length > 1,
           );
-          const isIncomplete = hasAnyInput && (!item.app_id || !item.secret);
+          const isIncomplete =
+            hasAnyInput && (!trimmedAppId || !trimmedSecret);
           return (
             <div
               key={item.id}
@@ -190,8 +209,9 @@ export const CombinedAuths = React.forwardRef<
                     className="machine"
                     value={item.app_id}
                     placeholder={pluginI18n("combinedAuthAuthAppIdPlaceholder")}
+                    onKeyDown={preventEnterSubmit}
                     onChange={(e) =>
-                      updateRow(index, { app_id: e.target.value.trim() })
+                      updateRow(index, { app_id: e.target.value })
                     }
                   />
                 </div>
@@ -213,8 +233,9 @@ export const CombinedAuths = React.forwardRef<
                     placeholder={pluginI18n(
                       "combinedAuthAuthSecretPlaceholder",
                     )}
+                    onKeyDown={preventEnterSubmit}
                     onChange={(e) =>
-                      updateRow(index, { secret: e.target.value.trim() })
+                      updateRow(index, { secret: e.target.value })
                     }
                   />
                 </div>
@@ -238,6 +259,7 @@ export const CombinedAuths = React.forwardRef<
                     placeholder={pluginI18n(
                       "combinedAuthAuthIpListPlaceholder",
                     )}
+                    onKeyDown={preventEnterSubmit}
                     onChange={(e) => {
                       const ipText = e.target.value;
                       const ipList = ipText
@@ -265,17 +287,20 @@ export const CombinedAuths = React.forwardRef<
                     disabled={disabled}
                     className="machine"
                     type="number"
-                    value={
-                      Number.isFinite(item.deviation) ? item.deviation : ""
-                    }
+                    value={item.deviationText}
                     placeholder={pluginI18n(
                       "combinedAuthAuthDeviationPlaceholder",
                     )}
-                    onChange={(e) =>
+                    onKeyDown={preventEnterSubmit}
+                    onChange={(e) => {
+                      const deviationText = e.target.value;
+                      const trimmed = deviationText.trim();
+                      const parsed = trimmed === "" ? 10 : Number(trimmed);
                       updateRow(index, {
-                        deviation: Number(e.target.value.trim() || 0),
-                      })
-                    }
+                        deviationText,
+                        deviation: Number.isFinite(parsed) ? parsed : 10,
+                      });
+                    }}
                   />
                 </div>
               </div>

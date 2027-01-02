@@ -35,6 +35,7 @@ export default {
   combinedAuthDeviation: "允许时间偏差 (秒)",
   combinedAuthIncomplete: "需同时填写 App ID 与密钥，该条目才会保存生效。",
   kvIncompleteHint: "请同时填写键和值（未填完整的行不会保存）",
+  kvIncompleteSaveError: "保存前请补全或移除“{{field}}”中未填写完整的行。",
   pluginPhaseOrderHint:
     "插件先按生命周期阶段（early_request → request → proxy_upstream → upstream_response → response）先后执行，同一阶段内再按下方顺序执行。",
   nameRequired: "请输入名称",
@@ -76,11 +77,14 @@ export default {
   saveRestartRequiredDescription: "待重启生效项：{{items}}",
   holdToRemove: "长按确认删除",
   holdingToRemove: "继续按住…",
-  holdToRemoveTips: "按住按钮 1.2 秒以永久删除该配置，松开即可取消。",
+  holdToRemoveTips:
+    "按住按钮 1.2 秒（或连续按两次回车/空格键）以永久删除该配置，松开即可取消。",
   removeBlockedTitle: "仍被其他配置引用，无法直接删除",
   removeBlockedTips: "请先前往以下关联配置解除引用后再删除：",
   validation: {
+    required: "此项为必填项",
     number: "请输入非负整数，或 $ENV: / $FILE: 引用",
+    float: "请输入非负数字，或 $ENV: / $FILE: 引用",
     bytes: "字节大小格式无效（例如 10m、512kb、1GiB 或 0）",
     duration: "时长格式无效（例如 500ms、10s、5m、1h 或 0）",
     checkFields: "部分字段格式有误，请检查标红项后再保存。",
@@ -1424,6 +1428,7 @@ export default {
     upstream: "上游服务",
     upstreamPlaceholder: "选择上游服务",
     addrs: "上游服务地址列表",
+    addrsRequired: "请至少填写一个上游服务地址。",
     addrsPlaceholder:
       "host:port、unix:/路径、http/consul 发现 URL，或 [ns/]service[:port]（kubernetes） : 权重",
     discovery: "服务发现",

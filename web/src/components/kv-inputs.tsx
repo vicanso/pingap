@@ -15,6 +15,7 @@ interface KvInputsProps extends React.HTMLAttributes<HTMLDivElement> {
   defaultValue?: string[];
   separator?: string;
   onValueChange: (values: string[]) => void;
+  onIncompleteChange?: (incomplete: boolean) => void;
   keyPlaceholder?: string;
   valuePlaceholder?: string;
   className?: string;
@@ -51,6 +52,7 @@ export const KvInputs = React.forwardRef<HTMLDivElement, KvInputsProps>(
       valuePlaceholder = "Input value",
       className,
       onValueChange,
+      onIncompleteChange,
       cols = [2, 2],
       disabled = false,
       emitIncomplete = false,
@@ -69,6 +71,10 @@ export const KvInputs = React.forwardRef<HTMLDivElement, KvInputsProps>(
       id: string;
       field: "key" | "value";
     } | null>(null);
+    const onIncompleteChangeRef = React.useRef(onIncompleteChange);
+    React.useEffect(() => {
+      onIncompleteChangeRef.current = onIncompleteChange;
+    }, [onIncompleteChange]);
 
     React.useEffect(() => {
       const target = pendingFocus.current;
@@ -145,6 +151,12 @@ export const KvInputs = React.forwardRef<HTMLDivElement, KvInputsProps>(
       (row) => getKvRowStatus(row, optionalValue).incomplete,
     );
 
+    React.useEffect(() => {
+      if (!emitIncomplete) {
+        onIncompleteChangeRef.current?.(hasIncomplete);
+      }
+    }, [emitIncomplete, hasIncomplete]);
+
     return (
       <div className={cn("space-y-2", className)} ref={ref} {...props}>
         {inputs.map((item, index) => {
@@ -168,6 +180,7 @@ export const KvInputs = React.forwardRef<HTMLDivElement, KvInputsProps>(
                   autoCorrect="off"
                   spellCheck={false}
                   disabled={disabled}
+                  data-kv-missing={missingKey ? "true" : undefined}
                   className={cn("machine", missingKey && "border-warn/60")}
                   placeholder={keyPlaceholder}
                   value={item.key}
@@ -210,6 +223,7 @@ export const KvInputs = React.forwardRef<HTMLDivElement, KvInputsProps>(
                   autoCorrect="off"
                   spellCheck={false}
                   disabled={disabled}
+                  data-kv-missing={missingVal ? "true" : undefined}
                   className={cn("machine", missingVal && "border-warn/60")}
                   placeholder={valuePlaceholder}
                   value={item.value}

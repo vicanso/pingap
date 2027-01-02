@@ -37,6 +37,8 @@ export default {
   combinedAuthIncomplete:
     "Both App ID and Secret are required for this entry to be saved.",
   kvIncompleteHint: "Fill both key and value (incomplete rows are omitted)",
+  kvIncompleteSaveError:
+    "Complete or remove incomplete row(s) in \"{{field}}\" before saving.",
   pluginPhaseOrderHint:
     "Plugins run by lifecycle phase (early_request → request → proxy_upstream → upstream_response → response), then in the order below within each phase.",
   nameRequired: "Name is required",
@@ -79,12 +81,15 @@ export default {
   saveRestartRequiredDescription: "Pending restart: {{items}}",
   holdToRemove: "Hold to delete",
   holdingToRemove: "Keep holding…",
-  holdToRemoveTips: "Press and hold for 1.2s to permanently delete this entry.",
+  holdToRemoveTips:
+    "Press and hold for 1.2s (or press Enter or Space twice) to permanently delete this entry.",
   removeBlockedTitle: "Cannot delete while referenced",
   removeBlockedTips:
     "Detach this entry from the following configurations first:",
   validation: {
+    required: "This field is required",
     number: "Must be a non-negative integer or $ENV: / $FILE: reference",
+    float: "Must be a non-negative number or $ENV: / $FILE: reference",
     bytes: "Invalid byte size (e.g. 10m, 512kb, 1GiB, or 0)",
     duration: "Invalid duration (e.g. 500ms, 10s, 5m, 1h, or 0)",
     checkFields: "Please check highlighted fields before saving.",
@@ -1496,6 +1501,7 @@ export default {
     upstream: "Upstream",
     upstreamPlaceholder: "Select the upstream",
     addrs: "Upstream Address",
+    addrsRequired: "At least one upstream address is required.",
     addrsPlaceholder:
       "host:port, unix:/path, discovery URL (http/consul), or [ns/]service[:port] (kubernetes) : weight",
     discovery: "Service Discovery",

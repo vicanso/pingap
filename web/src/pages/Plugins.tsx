@@ -20,6 +20,7 @@ import {
   formatError,
   newZodBytes,
   newZodDuration,
+  newZodNumber,
   omitEmptyArrayString,
 } from "@/helpers/util";
 import {
@@ -355,6 +356,17 @@ export default function Plugins() {
     [sec.basic, sec.options],
   );
 
+  const optionalFloat = z
+    .string()
+    .refine(
+      (val) =>
+        /^($|\$(?:ENV|FILE):.+|(?:\d+(?:\.\d+)?|\.\d+))$/.test(val.trim()),
+      {
+        error: () => i18n("validation.float"),
+      },
+    )
+    .optional();
+
   const schema = z.object({
     ...(currentPlugin === newPlugin
       ? {
@@ -385,13 +397,49 @@ export default function Plugins() {
     max_age: newZodDuration().optional(),
     ttl: newZodDuration().optional(),
     max_size: newZodBytes().optional(),
+    lock: newZodDuration().optional(),
     lock_age: newZodDuration().optional(),
     lock_timeout: newZodDuration().optional(),
     stale_while_revalidate: newZodDuration().optional(),
     stale_if_error: newZodDuration().optional(),
     ip_fail_window: newZodDuration().optional(),
     cooldown: newZodDuration().optional(),
+    delay: newZodDuration().optional(),
+    sync_interval: newZodDuration().optional(),
+    retry_after: newZodDuration().optional(),
     rate: newZodBytes().optional(),
+    after: newZodBytes().optional(),
+    chunk_size: newZodBytes().optional(),
+    max_body_size: newZodBytes().optional(),
+    max_body_bytes: (category === PluginCategory.LLM_ROUTER
+      ? newZodNumber()
+      : newZodBytes()
+    ).optional(),
+    ip_fail_limit: newZodNumber().optional(),
+    status: newZodNumber().optional(),
+    percentage: newZodNumber().optional(),
+    lock_retries: newZodNumber().optional(),
+    min_uses: newZodNumber().optional(),
+    size: newZodNumber().optional(),
+    gzip_level: newZodNumber().optional(),
+    br_level: newZodNumber().optional(),
+    zstd_level: newZodNumber().optional(),
+    min_length: newZodNumber().optional(),
+    max: newZodNumber().optional(),
+    max_keys: newZodNumber().optional(),
+    min_healthy: newZodNumber().optional(),
+    max_inflight: newZodNumber().optional(),
+    png_quality: newZodNumber().optional(),
+    jpeg_quality: newZodNumber().optional(),
+    webp_quality: newZodNumber().optional(),
+    avif_quality: newZodNumber().optional(),
+    avif_speed: newZodNumber().optional(),
+    weight: newZodNumber().optional(),
+    fallback_chars_per_token: newZodNumber().optional(),
+    max_errors: newZodNumber().optional(),
+    block_path_threshold: newZodNumber().optional(),
+    prompt_weight: optionalFloat,
+    completion_weight: optionalFloat,
   });
   const onRemove = async () => {
     return remove("plugin", currentPlugin).then(() => {

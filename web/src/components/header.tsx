@@ -194,7 +194,7 @@ export function MainHeader({
   }, [offline]);
 
   const handleAes = async () => {
-    const secret = aesData.key;
+    const secret = aesData.key.trim();
     const value = aesData.data;
     if (!secret || !value) {
       setAesResult("");
@@ -668,7 +668,7 @@ export function MainHeader({
               className="machine"
               value={aesData.key}
               onChange={(e) => {
-                const key = e.target.value.trim();
+                const key = e.target.value;
                 setAesData((prev) => ({ ...prev, key }));
               }}
             />
@@ -697,7 +697,7 @@ export function MainHeader({
             type="button"
             size="sm"
             className="w-full cursor-pointer"
-            disabled={aesProcessing || !aesData.key || !aesData.data}
+            disabled={aesProcessing || !aesData.key.trim() || !aesData.data}
             onClick={(e) => {
               e.preventDefault();
               handleAes();

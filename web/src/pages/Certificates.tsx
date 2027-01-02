@@ -17,7 +17,12 @@ import {
   newStringOptions,
   newBooleanOptions,
 } from "@/constants";
-import { copyToClipboard, daysUntil, formatError } from "@/helpers/util";
+import {
+  copyToClipboard,
+  daysUntil,
+  formatError,
+  newZodNumber,
+} from "@/helpers/util";
 import {
   type CertSourceFilter,
   detectCertSourceFilter,
@@ -842,6 +847,7 @@ export default function Certificates() {
             }),
         }
       : {}),
+    buffer_days: newZodNumber().optional(),
   });
   const onRemove = async () => {
     return remove("certificate", currentCertificate).then(() => {

@@ -19,6 +19,7 @@ import {
 import {
   newZodBytes,
   newZodDuration,
+  newZodNumber,
   omitEmptyArrayString,
 } from "@/helpers/util";
 import {
@@ -635,7 +636,15 @@ export default function Servers() {
             }),
         }
       : {}),
-    addr: z.string().min(1),
+    addr: z
+      .string({ error: () => i18n("validation.required") })
+      .trim()
+      .min(1, { error: () => i18n("validation.required") }),
+    threads: newZodNumber().optional(),
+    h2_max_concurrent_streams: newZodNumber().optional(),
+    keepalive_request_limit: newZodNumber().optional(),
+    tcp_fastopen: newZodNumber().optional(),
+    tcp_probe_count: newZodNumber().optional(),
     downstream_read_timeout: newZodDuration().optional(),
     downstream_write_timeout: newZodDuration().optional(),
     tcp_user_timeout: newZodDuration().optional(),

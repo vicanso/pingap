@@ -2,6 +2,7 @@ import { LoadingPage } from "@/components/loading";
 import useBasicState from "@/states/basic";
 import useConfigState, { Storage } from "@/states/config";
 import { ExForm, ExFormItem } from "@/components/ex-form";
+import { newZodNumber } from "@/helpers/util";
 import { z } from "zod";
 import { useI18n } from "@/i18n";
 import { ExFormItemCategory, newStringOptions } from "@/constants";
@@ -183,7 +184,10 @@ export default function Storages() {
               }),
           }
         : {}),
-      category: z.enum(["config", "secret", "plugin_preset"]),
+      category: z.enum(["config", "secret", "plugin_preset"], {
+        error: () => i18n("validation.required"),
+      }),
+      created_at: newZodNumber().optional(),
       value: z.string().optional(),
     })
     .superRefine((val, ctx) => {

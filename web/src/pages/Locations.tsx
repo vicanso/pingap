@@ -36,6 +36,7 @@ import {
   formatError,
   newZodBytes,
   newZodDuration,
+  newZodNumber,
   omitEmptyArrayString,
 } from "@/helpers/util";
 import {
@@ -754,6 +755,9 @@ export default function Locations() {
             }),
         }
       : {}),
+    max_retries: newZodNumber().optional(),
+    weight: newZodNumber().optional(),
+    max_processing: newZodNumber().optional(),
     client_max_body_size: newZodBytes().optional(),
     max_retry_window: newZodDuration().optional(),
     retry_status_codes: z.string().optional(),

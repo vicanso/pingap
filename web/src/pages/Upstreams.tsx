@@ -15,6 +15,7 @@ import {
 import {
   newZodBytes,
   newZodDuration,
+  newZodNumber,
   omitEmptyArrayString,
 } from "@/helpers/util";
 import {
@@ -1025,7 +1026,22 @@ export default function Upstreams() {
             }),
         }
       : {}),
-    addrs: z.array(z.string()),
+    addrs: z
+      .array(z.string().trim().min(1), {
+        error: () => upstreamI18n("addrsRequired"),
+      })
+      .min(1, {
+        error: () => upstreamI18n("addrsRequired"),
+      }),
+    max_h2_streams: newZodNumber().optional(),
+    backend_stats_interval: newZodDuration().optional(),
+    circuit_break_max_consecutive_failures: newZodNumber().optional(),
+    circuit_break_max_failure_percent: newZodNumber().optional(),
+    circuit_break_min_requests_threshold: newZodNumber().optional(),
+    circuit_break_half_open_consecutive_success_threshold:
+      newZodNumber().optional(),
+    circuit_break_open_duration: newZodDuration().optional(),
+    tcp_probe_count: newZodNumber().optional(),
     update_frequency: newZodDuration().optional(),
     slow_start: newZodDuration().optional(),
     connection_timeout: newZodDuration().optional(),

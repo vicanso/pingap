@@ -797,14 +797,26 @@ export default function Basic() {
   const schema = z.object({
     name: z.string().optional(),
     threads: newZodNumber().optional(),
+    max_blocking_threads: newZodNumber().optional(),
+    listener_tasks_per_fd: newZodNumber().optional(),
+    downstream_tls_offload_threadpools: newZodNumber().optional(),
+    downstream_tls_offload_thread_per_pool: newZodNumber().optional(),
+    upstream_connect_offload_threadpools: newZodNumber().optional(),
+    upstream_connect_offload_thread_per_pool: newZodNumber().optional(),
+    upstream_keepalive_pool_size: newZodNumber().optional(),
     log_level: z.string().optional().or(z.null()),
     log_buffered_size: newZodBytes().optional(),
+    log_compress_level: newZodNumber().optional(),
+    log_compress_days_ago: newZodNumber().optional(),
+    log_compress_time_point_hour: newZodNumber().optional(),
     grace_period: newZodDuration().optional(),
     graceful_shutdown_timeout: newZodDuration().optional(),
     shutdown_drain_delay: newZodDuration().optional(),
     auto_restart_check_interval: newZodDuration().optional(),
     restart_ready_timeout: newZodDuration().optional(),
     webhook_batch_window: newZodDuration().optional(),
+    webhook_batch_max_events: newZodNumber().optional(),
+    webhook_retries: newZodNumber().optional(),
     auto_backup_interval: newZodDuration()
       .optional()
       .or(z.null())

@@ -45,6 +45,7 @@ import { MultiSelect } from "@/components/multi-select";
 import { Button } from "@/components/ui/button";
 import React from "react";
 import { useTranslation } from "react-i18next";
+import HTTPError from "@/helpers/http-error";
 import { formatError } from "@/helpers/util";
 import { KvInputs } from "@/components/kv-inputs";
 import { SortCheckboxs } from "@/components/sort-checkboxs";
@@ -419,6 +420,28 @@ export function ExForm({
   const [updatedValues, setUpdatedValues] = React.useState(
     {} as Record<string, unknown>,
   );
+  const [incompleteKvFields, setIncompleteKvFields] = React.useState<
+    Record<string, boolean>
+  >({});
+  const setKvIncomplete = React.useCallback(
+    (name: string, incomplete: boolean) => {
+      setIncompleteKvFields((prev) => {
+        const had = Boolean(prev[name]);
+        if (had === incomplete) {
+          return prev;
+        }
+        const next = { ...prev };
+        if (incomplete) {
+          next[name] = true;
+        } else {
+          delete next[name];
+        }
+        return next;
+      });
+    },
+    [],
+  );
+  const hasIncompleteKv = Object.keys(incompleteKvFields).length > 0;
   const updatedValuesRef = React.useRef<Record<string, unknown>>({});
   const formElRef = React.useRef<HTMLFormElement>(null);
   const [widthTier, setWidthTier] = React.useState<
@@ -466,6 +489,7 @@ export function ExForm({
     updatedValuesRef.current = {};
     setUpdatedValues({});
     setUpdatedCount(0);
+    setIncompleteKvFields({});
     onValueChange?.({});
   };
 
@@ -530,6 +554,7 @@ export function ExForm({
       updatedValuesRef.current = nextValues;
       setUpdatedValues(nextValues);
       setUpdatedCount(Object.keys(nextValues).length);
+      setIncompleteKvFields({});
       setOverrideDefaults({ ...nextValues });
       setPresetAppliedValues({});
       setResetNonce((prev) => prev + 1);
@@ -619,11 +644,56 @@ export function ExForm({
     }
   };
 
+  const focusFieldByName = (fieldName: string, focusSelector?: string) => {
+    const idx = items.findIndex((item) => item.name === fieldName);
+    if (defaultShow > 0 && showCount < maxCount && idx >= showCount) {
+      setShowCount(maxCount);
+    }
+    window.requestAnimationFrame(() => {
+      const container = formElRef.current;
+      const wrapper = container?.querySelector<HTMLElement>(
+        `[data-field-name="${CSS.escape(fieldName)}"]`,
+      );
+      const focusable =
+        (focusSelector
+          ? wrapper?.querySelector<HTMLElement>(focusSelector)
+          : null) ??
+        wrapper?.querySelector<HTMLElement>(
+          'input:not([disabled]), textarea:not([disabled]), select:not([disabled]), button:not([disabled]), [role="combobox"]:not([disabled]), [role="radio"]:not([disabled])',
+        );
+      if (focusable) {
+        focusable.focus();
+        focusable.scrollIntoView({ block: "nearest" });
+      } else {
+        wrapper?.scrollIntoView({ block: "nearest" });
+        form.setFocus(fieldName);
+      }
+    });
+  };
+
+  const guardIncompleteKvFields = (): boolean => {
+    const firstIncomplete = items.find(
+      (item) => !item.emitIncomplete && incompleteKvFields[item.name],
+    );
+    if (!firstIncomplete) {
+      return false;
+    }
+    toast.error(t("kvIncompleteSaveError", { field: firstIncomplete.label }));
+    focusFieldByName(
+      firstIncomplete.name,
+      'input[data-kv-missing="true"]:not([disabled])',
+    );
+    return true;
+  };
+
   // 2. Define a submit handler.
   async function onSubmit(
     knownDiff?: ConfigDiffResult | null,
   ): Promise<boolean> {
     if (!onSave || processing) {
+      return false;
+    }
+    if (guardIncompleteKvFields()) {
       return false;
     }
     const data = buildPayload();
@@ -651,8 +721,25 @@ export function ExForm({
         setConflictOpen(true);
         return false;
       }
+      const message = formatError(err);
+      if (
+        (err instanceof HTTPError && err.status === 400) ||
+        !(err instanceof HTTPError)
+      ) {
+        const matched = [...items]
+          .sort((a, b) => b.name.length - a.name.length)
+          .find((item) => {
+            const escaped = item.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            return new RegExp(
+              `(?<![a-zA-Z0-9_])${escaped}(?![a-zA-Z0-9_])`,
+            ).test(message);
+          });
+        if (matched) {
+          focusFieldByName(matched.name);
+        }
+      }
       toast.error(t("saveConfigFail"), {
-        description: formatError(err),
+        description: message,
       });
       return false;
     } finally {
@@ -663,35 +750,11 @@ export function ExForm({
 
   function onInvalid(errors: Record<string, unknown>) {
     const errorKeys = Object.keys(errors);
-    if (
-      defaultShow > 0 &&
-      showCount < maxCount &&
-      errorKeys.some((key) => {
-        const idx = items.findIndex((item) => item.name === key);
-        return idx >= showCount;
-      })
-    ) {
-      setShowCount(maxCount);
-    }
     toast.error(t("validation.checkFields"));
     const firstKey =
       items.find((item) => errorKeys.includes(item.name))?.name ?? errorKeys[0];
     if (firstKey) {
-      window.requestAnimationFrame(() => {
-        const container = formElRef.current;
-        const wrapper = container?.querySelector<HTMLElement>(
-          `[data-field-name="${CSS.escape(firstKey)}"]`,
-        );
-        const focusable = wrapper?.querySelector<HTMLElement>(
-          'input:not([disabled]), textarea:not([disabled]), select:not([disabled]), button:not([disabled]), [role="combobox"]:not([disabled]), [role="radio"]:not([disabled])',
-        );
-        if (focusable) {
-          focusable.focus();
-          focusable.scrollIntoView({ block: "nearest" });
-        } else {
-          form.setFocus(firstKey);
-        }
-      });
+      focusFieldByName(firstKey);
     }
   }
 
@@ -701,7 +764,7 @@ export function ExForm({
       if (
         !onSave ||
         readOnly ||
-        (updatedCount === 0 && !allowSave) ||
+        (updatedCount === 0 && !allowSave && !hasIncompleteKv) ||
         processing ||
         previewing ||
         diffOpen ||
@@ -729,6 +792,9 @@ export function ExForm({
 
   async function handlePreviewDiff() {
     if (!onSave || processing || previewing) {
+      return;
+    }
+    if (guardIncompleteKvFields()) {
       return;
     }
     const valid = await form.trigger();
@@ -1243,6 +1309,7 @@ export function ExForm({
                     />
                     <FormControl>
                       <KvInputs
+                        key={resetNonce}
                         disabled={fieldReadOnly}
                         emitIncomplete={item.emitIncomplete}
                         optionalValue={item.optionalValue}
@@ -1251,6 +1318,12 @@ export function ExForm({
                         defaultValue={(effectiveDefaultValue || []) as string[]}
                         keyPlaceholder={placeholders[0]}
                         valuePlaceholder={placeholders[1]}
+                        onIncompleteChange={
+                          item.emitIncomplete
+                            ? undefined
+                            : (incomplete) =>
+                                setKvIncomplete(item.name, incomplete)
+                        }
                         onValueChange={(values) => {
                           if (fieldReadOnly) {
                             return;
@@ -1569,7 +1642,7 @@ export function ExForm({
                 {t("readOnlyTips")}
               </span>
             )}
-            {onSave && !readOnly && updatedCount > 0 && (
+            {onSave && !readOnly && (updatedCount > 0 || hasIncompleteKv) && (
               <Button
                 type="button"
                 variant="outline"
@@ -1587,30 +1660,35 @@ export function ExForm({
                 {t("formControls.reset")}
               </Button>
             )}
-            {onSave && !readOnly && updatedCount > 0 && category && (
-              <Button
-                type="button"
-                variant="outline"
-                className="h-8 cursor-pointer px-2.5 text-xs has-[>svg]:px-2.5 sm:h-9 sm:px-4 sm:text-sm sm:has-[>svg]:px-3"
-                disabled={processing || previewing}
-                onClick={() => {
-                  void handlePreviewDiff();
-                }}
-              >
-                {previewing ? (
-                  <LoaderCircle className="mr-1 size-3 animate-spin sm:mr-1.5 sm:size-3.5" />
-                ) : (
-                  <GitCompare className="mr-1 size-3 sm:mr-1.5 sm:size-3.5" />
-                )}
-                {t("diffDialog.previewButton")}
-              </Button>
-            )}
+            {onSave &&
+              !readOnly &&
+              (updatedCount > 0 || hasIncompleteKv) &&
+              category && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  className="h-8 cursor-pointer px-2.5 text-xs has-[>svg]:px-2.5 sm:h-9 sm:px-4 sm:text-sm sm:has-[>svg]:px-3"
+                  disabled={processing || previewing}
+                  onClick={() => {
+                    void handlePreviewDiff();
+                  }}
+                >
+                  {previewing ? (
+                    <LoaderCircle className="mr-1 size-3 animate-spin sm:mr-1.5 sm:size-3.5" />
+                  ) : (
+                    <GitCompare className="mr-1 size-3 sm:mr-1.5 sm:size-3.5" />
+                  )}
+                  {t("diffDialog.previewButton")}
+                </Button>
+              )}
             {onSave && !readOnly && (
               <Button
                 className="h-8 cursor-pointer px-2.5 text-xs has-[>svg]:px-2.5 sm:h-9 sm:min-w-[120px] sm:px-4 sm:text-sm sm:has-[>svg]:px-3"
                 type="submit"
                 disabled={
-                  (updatedCount === 0 && !allowSave) || processing || previewing
+                  (updatedCount === 0 && !allowSave && !hasIncompleteKv) ||
+                  processing ||
+                  previewing
                 }
               >
                 {processing && (
@@ -1622,7 +1700,7 @@ export function ExForm({
                     {updatedCount}
                   </span>
                 )}
-                {(updatedCount > 0 || allowSave) &&
+                {(updatedCount > 0 || allowSave || hasIncompleteKv) &&
                   !processing &&
                   !previewing && (
                     <kbd className="machine ml-1.5 hidden rounded bg-primary-foreground/15 px-1 py-0.5 text-[10px] font-normal sm:inline">

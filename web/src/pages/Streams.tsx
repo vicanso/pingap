@@ -13,7 +13,11 @@ import {
   newBooleanOptions,
   newStringOptions,
 } from "@/constants";
-import { newZodDuration, omitEmptyArrayString } from "@/helpers/util";
+import {
+  newZodDuration,
+  newZodNumber,
+  omitEmptyArrayString,
+} from "@/helpers/util";
 import { useSearchParams } from "react-router-dom";
 import { useShallow } from "zustand/react/shallow";
 import History from "@/pages/History";
@@ -628,7 +632,15 @@ export default function Streams() {
             }),
         }
       : {}),
-    addr: z.string().min(1),
+    addr: z
+      .string({ error: () => i18n("validation.required") })
+      .trim()
+      .min(1, { error: () => i18n("validation.required") }),
+    max_connections: newZodNumber().optional(),
+    udp_responses: newZodNumber().optional(),
+    threads: newZodNumber().optional(),
+    tcp_fastopen: newZodNumber().optional(),
+    tcp_probe_count: newZodNumber().optional(),
     sni_routes: z
       .array(z.string())
       .refine(

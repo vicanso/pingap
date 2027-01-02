@@ -29,6 +29,7 @@ export function HoldDeleteButton({
   className,
 }: HoldDeleteButtonProps) {
   const { t } = useTranslation();
+  const tipsId = React.useId();
   const [holding, setHolding] = React.useState(false);
   const [reducedMotion, setReducedMotion] = React.useState(false);
   const timerRef = React.useRef<number | null>(null);
@@ -59,6 +60,22 @@ export function HoldDeleteButton({
       }
     };
   }, []);
+
+  React.useEffect(() => {
+    if (!holding) {
+      return;
+    }
+    const onWindowKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        lastKeyTapRef.current = 0;
+        cancelHold();
+      }
+    };
+    window.addEventListener("keydown", onWindowKeyDown, true);
+    return () => window.removeEventListener("keydown", onWindowKeyDown, true);
+  }, [holding, cancelHold]);
 
   const confirmNow = React.useCallback(() => {
     if (disabled || loading) {
@@ -105,6 +122,7 @@ export function HoldDeleteButton({
     <button
       type="button"
       disabled={disabled || loading}
+      aria-describedby={tipsId}
       aria-description={t("holdToRemoveTips")}
       onContextMenu={(e) => e.preventDefault()}
       onPointerDown={(e) => {
@@ -118,10 +136,34 @@ export function HoldDeleteButton({
         }
         startHold();
       }}
+      onPointerMove={(e) => {
+        if (timerRef.current === null) {
+          return;
+        }
+        const rect = e.currentTarget.getBoundingClientRect();
+        const tolerance = 8;
+        if (
+          e.clientX < rect.left - tolerance ||
+          e.clientX > rect.right + tolerance ||
+          e.clientY < rect.top - tolerance ||
+          e.clientY > rect.bottom + tolerance
+        ) {
+          cancelHold();
+        }
+      }}
       onPointerUp={() => cancelHold()}
       onPointerCancel={() => cancelHold()}
       onLostPointerCapture={() => cancelHold()}
       onKeyDown={(e) => {
+        if (e.key === "Escape") {
+          if (timerRef.current !== null || holding) {
+            e.preventDefault();
+            e.stopPropagation();
+            lastKeyTapRef.current = 0;
+            cancelHold();
+          }
+          return;
+        }
         if (e.key === "Enter" || e.key === " ") {
           e.preventDefault();
           if (e.repeat) {
@@ -160,12 +202,15 @@ export function HoldDeleteButton({
         cancelHold();
       }}
       className={cn(
-        "relative inline-flex h-9 w-full cursor-pointer items-center justify-center gap-1.5 overflow-hidden rounded-md border border-destructive/40 bg-card px-3 text-xs font-medium text-destructive select-none",
+        "relative inline-flex h-9 w-full cursor-pointer items-center justify-center gap-1.5 overflow-hidden rounded-md border border-destructive/40 bg-card px-3 text-xs font-medium text-destructive select-none [-webkit-touch-callout:none]",
         "transition-[transform,border-color,background-color] duration-150 ease-out hover:border-destructive/60 hover:bg-destructive/5 active:scale-[0.98]",
         "focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 focus-visible:outline-none disabled:pointer-events-none disabled:opacity-50",
         className,
       )}
     >
+      <span id={tipsId} className="sr-only">
+        {t("holdToRemoveTips")}
+      </span>
       <span className="relative z-0 flex items-center justify-center gap-1.5">
         {loading ? (
           <LoaderCircle className="size-3.5 animate-spin" />
